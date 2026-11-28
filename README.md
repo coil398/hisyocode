@@ -2,7 +2,7 @@
 
 アプリで始めたスレッドだけを出す。会話の確認・送信・承認ができるデスクトップアプリ。macOS / Linux / Windows で動く。Windows では、この PC と WSL のどちらのエージェントも使える。WSL は無くても動く。
 
-配布ページ: https://coil398.github.io/hisyocode/ 。Windows（x86_64）と Linux（x86_64）の実行ファイルは [リリース](https://github.com/coil398/hisyocode/releases) にある。
+Windows と Linux の配布版（x86_64）は [ダウンロードページ](https://coil398.github.io/hisyocode/) から。
 
 プロバイダーの認証は、各 CLI のログインか環境変数の API キー（`OPENAI_API_KEY` / `XAI_API_KEY`）だけ。他ツールの認証ファイルは読まない。クラウドエージェントの一覧は無い。
 
