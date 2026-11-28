@@ -464,7 +464,7 @@ impl RootView {
         let prefs = model_prefs::load();
         let rows = self.picker_rows(&tabs, &prefs);
         let effort_column = self.picker_effort_model(&rows)
-            .filter(|(_, row)| !row.model.efforts.is_empty())
+            .filter(|(_, row)| !row.model.efforts.is_empty() || row.model.variants.iter().any(|variant| variant.fast))
             .map(|(index, row)| self.render_effort_column(index, row, theme, cx));
         let query = &self.picker.query;
         let searching = !query.trim().is_empty();
@@ -769,7 +769,14 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let chosen = self.chosen_effort();
-        let selected = row.model.effort_or_default(chosen.as_deref());
+        let variant = self.model_variant(row);
+        let selected = variant.map_or_else(|| row.model.effort_or_default(chosen.as_deref()),
+            |variant| variant.effort.as_deref());
+        let fast = variant.or_else(|| row.model.variant_for(selected, false))
+            .is_some_and(|variant| variant.fast);
+        let alternate = row.model.variant_for(selected, !fast)
+            .filter(|variant| variant.fast != fast);
+        let show_fast = row.model.variants.iter().any(|variant| variant.fast);
         let levels = &row.model.efforts;
         let can_edit = self.new_thread.open || self.live_model_options_supported();
         div()
@@ -790,7 +797,7 @@ impl RootView {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(crate::theme::TEXT_XS),
             )
-            .child(subdued("思考量", theme))
+            .when(!levels.is_empty(), |column| column.child(subdued("思考量", theme)))
             .when(!can_edit, |column| {
                 column.child(subdued("新規スレッドで選ぶ", theme))
             })
@@ -822,6 +829,21 @@ impl RootView {
                         ))
                     })
             }))
+            .when(show_fast, |column| {
+                let switch = crate::settings::toggle_switch("model-picker-fast", "Fast", fast, theme);
+                column.child(div().flex().justify_between().items_center().gap_1()
+                    .child(subdued("Fast", theme))
+                    .child(if let Some(variant) = alternate.filter(|_| can_edit) {
+                        let row = row.clone();
+                        let id = variant.id.clone();
+                        switch.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.pick_model_fast(row_index, &row, id.clone());
+                            cx.notify();
+                        }))
+                    } else {
+                        switch.tab_stop(false).opacity(0.48)
+                    }))
+            })
     }
 
     fn render_picker_field(
@@ -872,7 +894,8 @@ impl RootView {
 
     fn recent_folders(&self) -> Vec<String> {
         let location = self.folder_browser_location();
-        let remote = self.folder_browser_remote().and_then(|id| self.remotes.iter().find(|remote| remote.remote.id == id));
+        let remote_id = self.folder_browser_remote();
+        let remote = remote_id.and_then(|id| self.remotes.iter().find(|remote| remote.remote.id == id));
         let mut sessions: Vec<_> = if let Some(remote) = remote {
             remote
                 .panel
@@ -881,6 +904,8 @@ impl RootView {
                 .filter(|thread| thread.location == location)
                 .filter_map(|thread| remote.session(&thread.thread_id))
                 .collect()
+        } else if remote_id.is_some() {
+            Vec::new()
         } else {
             self.list
                 .sessions
@@ -893,46 +918,52 @@ impl RootView {
         };
         sessions
             .sort_by_key(|session| std::cmp::Reverse(session.updated_at.or(session.started_at)));
-        let mut seen = BTreeSet::new();
-        sessions
-            .iter()
-            .filter_map(|session| session.cwd.as_ref())
-            .filter(|folder| seen.insert(*folder))
-            .take(5)
-            .map(|folder| folder.display().to_string())
-            .collect()
+        let mut recent = self.recent_folders.folders(&location, remote_id).to_vec();
+        for folder in sessions.iter().filter_map(|session| session.cwd.as_ref()) {
+            if recent.len() == 10 {
+                break;
+            }
+            let folder = folder.display().to_string();
+            if !recent.iter().any(|item| hisyocode_core::workspaces::same_folder(item, &folder, &location)) {
+                recent.push(folder);
+            }
+        }
+        recent
     }
 
-    pub(in crate::root) fn render_folder_picker(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_folder_picker(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
+        let height = window.viewport_size().height;
+        let (above, below) = self.folder_anchor.get().map_or((height * 0.48, px(0.)), |bounds| {
+            ((bounds.top() - px(8.)).max(px(0.)), (height - bounds.bottom() - px(8.)).max(px(0.)))
+        });
+        let desired = px(360.).min(height * 0.60);
+        let opens_below = below >= desired || below >= above;
+        let max_height = (if opens_below { below } else { above }).min(desired);
+        let pane = popup_surface("folder-picker-popup", theme)
+            .debug_selector(|| "folder-picker-popup".into())
+            .absolute().left_0().w_full()
+            .when(opens_below, |pane| pane.top(gpui::relative(1.)).mt(px(4.)))
+            .when(!opens_below, |pane| pane.bottom(gpui::relative(1.)).mb(px(4.)))
+            .max_h(max_height)
+            .overflow_y_scroll()
+            .child(self.render_folder_browser("fresh-folder-browser", Some(max_height), theme, cx));
+        deferred(pane).with_priority(2)
+    }
+
+    pub(in crate::root) fn render_folder_browser(
+        &self, id: &'static str, max_height: Option<gpui::Pixels>, theme: Theme, cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let recent = self.recent_folders();
         let folder = &self.picker.folder;
         let location = self.folder_browser_location();
         let current = folder.directory();
         let rows: Vec<_> = folder.rows(&self.picker.query).into_iter().cloned().collect();
-        let header_height = px(130. + 32. * recent.len() as f32);
-        let rows_height = px(32. * rows.len().max(1) as f32);
-        let viewport = window.viewport_size();
-        let limit = viewport.height * 0.60;
-        // The path breadcrumbs can wrap. Leave space for the folder button below the list.
-        let desired = (header_height + rows_height + px(32.)).min(limit);
-        let mut popup = anchored().anchor(Corner::TopLeft);
-        let mut max_height = limit;
-        if let Some(bounds) = self.folder_anchor.get() {
-            let below = viewport.height - bounds.bottom() - px(12.);
-            let above = bounds.top() - px(12.);
-            if below >= desired.min(above) {
-                max_height = limit.min(below);
-                popup = popup.position(gpui::point(bounds.left(), bounds.bottom() + px(4.)));
-            } else {
-                max_height = limit.min(above);
-                let sidebar = if self.sidebar.collapsed { 48. } else { self.fill.sidebar.width as f32 };
-                let heading_left = (viewport.width + px(sidebar)) / 2. - px(100.);
-                let left = (heading_left - px(384.)).clamp(px(8.), bounds.left().max(px(8.)));
-                popup = popup.anchor(Corner::BottomLeft).position(gpui::point(left, bounds.top() - px(4.)));
-            }
-        }
-        let list_height = (max_height - header_height).max(px(32.)).min(rows_height);
+        let recent_height = if recent.is_empty() { 0. } else { 24. + 32. * recent.len().min(3) as f32 };
+        let list_limit = max_height.map_or(px(192.), |height| {
+            (height - px(160. + recent_height)).clamp(px(32.), px(192.))
+        });
+        let list_height = list_limit.min(px(32. * rows.len() as f32));
         let message = if self.folder_browser_remote().is_some() {
             Some("つないだ PC のフォルダはパスを入力")
         } else if folder.loading() {
@@ -940,33 +971,28 @@ impl RootView {
         } else {
             folder.error.as_deref()
         };
-        let pane = popup_surface("folder-picker-popup", theme)
-            .w(px(384.))
-            .max_h(max_height)
-            .overflow_hidden()
-            .p_2()
-            .gap_1()
+        div().id(id).debug_selector(move || id.into())
+            .w_full().min_w_0().flex_shrink_0().flex().flex_col().p_2().gap_1()
             .child(self.render_picker_field(
                 "folder-picker-path",
                 "パスを入力して Enter",
                 theme,
                 cx,
             ))
-            .when(!recent.is_empty(), |menu| menu.child(subdued("最近のフォルダ", theme)))
-            .children(
-                recent.into_iter()
-                    .enumerate()
-                    .map(|(index, folder)| {
+            .when(!recent.is_empty(), |menu| menu
+                .child(subdued("最近のフォルダ", theme))
+                .child(div().id("recent-folders").flex().flex_col()
+                    .max_h(px(96.)).overflow_y_scroll()
+                    .children(recent.into_iter().enumerate().map(|(index, folder)| {
                         menu_row(("recent-folder", index), theme)
-                            .cursor_pointer().flex_shrink_0()
+                            .cursor_pointer()
                             .child(crate::theme::single_line(folder.clone()))
                             .tooltip(crate::theme::tooltip(folder.clone()))
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.select_browser_folder(folder.clone());
                                 cx.notify();
                             }))
-                    }),
-            )
+                    }))))
             .when_some(current, |menu, current| {
                 menu.child(
                     div().id("folder-breadcrumb")
@@ -1013,8 +1039,7 @@ impl RootView {
                             cx.notify();
                         })),
                 ))
-            });
-        deferred(popup.child(pane)).with_priority(2)
+            })
     }
 
     pub(in crate::root) fn render_location_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1107,6 +1132,7 @@ impl RootView {
         let terminal_open = self.project_terminal_open();
         let file_open = self.file_view.is_some();
         let folder_anchor = self.folder_anchor.clone();
+        let folder_open = self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Folder);
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
             .text_size(px(26.)).child(self.current_workspace()
@@ -1175,8 +1201,11 @@ impl RootView {
                                     .relative()
                                     .min_w_0()
                                     .flex_shrink()
-                                    .on_children_prepainted(move |bounds, _, _| {
-                                        folder_anchor.set(bounds.first().copied());
+                                    .on_children_prepainted(move |bounds, window, _| {
+                                        let bounds = bounds.first().copied();
+                                        if folder_anchor.replace(bounds) != bounds && folder_open {
+                                            window.refresh();
+                                        }
                                     })
                                     .child(
                                         toolbar_button(
@@ -1189,8 +1218,8 @@ impl RootView {
                                             },
                                             theme,
                                         )
-                                        .min_w_0()
-                                        .max_w(px(192.))
+                                        .debug_selector(|| "fresh-folder".into())
+                                        .min_w_0().w(px(320.)).max_w_full()
                                         .on_click(
                                             cx.listener(|root, _: &ClickEvent, _, cx| {
                                                 root.open_folder_picker();
@@ -1198,12 +1227,9 @@ impl RootView {
                                             }),
                                         ),
                                     )
-                                    .when(
-                                        self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Folder),
-                                        |trigger| {
-                                            trigger.child(self.render_folder_picker(window, cx))
-                                        },
-                                    ),
+                                    .when(folder_open, |trigger| {
+                                        trigger.child(self.render_folder_picker(window, cx))
+                                    }),
                             )
                             .child(
                                 div()

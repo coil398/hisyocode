@@ -54,6 +54,12 @@ impl ModelPrefs {
         )
     }
 
+    pub fn is_catalog_model_hidden(
+        &self, model: &crate::model_catalog::Model, target: impl Fn(&str) -> FavoriteModel,
+    ) -> bool {
+        model.variant_ids().all(|id| self.is_scoped_hidden(&target(id), model.resolved_id.as_deref()))
+    }
+
     pub fn visible<'a>(&self, models: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         models
             .into_iter()

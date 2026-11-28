@@ -187,6 +187,7 @@ pub struct RootView {
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
     workspaces: hisyocode_core::workspaces::Workspaces,
+    recent_folders: hisyocode_core::workspaces::RecentFolders,
     workspace_editor: Option<workspaces::WorkspaceEditor>,
     workspace_error: Option<String>,
     open_children: BTreeMap<ThreadKey, bool>,
@@ -320,7 +321,14 @@ impl RootView {
                 let authenticated = status.auth == hisyocode_core::provider_status::AuthState::Authenticated;
                 let _ = this.update(cx, |root, cx| {
                     if let Some((_, _, current)) = root.settings.provider_status.iter_mut().find(|(name, location, _)| *name == status.provider && *location == status.location) {
-                        *current = Some(status);
+                        if let Some(current) = current {
+                            current.auth = status.auth;
+                            if current.installed == Some(true) {
+                                current.message = status.message;
+                            }
+                        } else {
+                            *current = Some(status);
+                        }
                     }
                     cx.notify();
                 });
@@ -402,6 +410,7 @@ impl RootView {
             sidebar: Sidebar::empty(),
             app_update: app_update::AppUpdate::default(),
             workspaces: Default::default(),
+            recent_folders: Default::default(),
             workspace_editor: None,
             workspace_error: None,
             open_children: BTreeMap::new(),
@@ -2880,7 +2889,7 @@ impl RootView {
     ) -> Result<(), String> {
         let prefs = model_prefs::set_group_visibility(&hisyocode_core::sys::home_dir(), targets, visible)?;
         if let Some((model, provider)) = self.current_model().zip(self.composer_provider()) {
-            if prefs.is_scoped_hidden(&self.scoped_model(&provider, &model.id), model.resolved_id.as_deref()) {
+            if prefs.is_catalog_model_hidden(model, |id| self.scoped_model(&provider, id)) {
                 self.composer.set_model(None);
             }
         }

@@ -33,22 +33,11 @@ pub struct Workspaces {
 
 impl Workspaces {
     pub fn load(home: &Path) -> Result<Self, String> {
-        match fs::read(path(home)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error.to_string()),
-        }
+        load_json(&path(home))
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {
-        let dest = path(home);
-        let dir = dest.parent().unwrap();
-        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
-        serde_json::to_writer_pretty(&mut temp, self).map_err(|error| error.to_string())?;
-        temp.flush().map_err(|error| error.to_string())?;
-        temp.persist(dest).map_err(|error| error.to_string())?;
-        Ok(())
+        save_json(&path(home), self)
     }
 
     pub fn grouped(&self) -> bool {
@@ -110,6 +99,74 @@ impl Workspaces {
     }
 }
 
+const RECENT_LIMIT: usize = 10;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct RecentFolders(Vec<RecentLocation>);
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RecentLocation {
+    location: Location,
+    remote: Option<String>,
+    folders: Vec<String>,
+}
+
+impl RecentFolders {
+    pub fn load(home: &Path) -> Result<Self, String> {
+        load_json(&home.join(".hisyocode/recent-folders.json"))
+    }
+
+    pub fn save(&self, home: &Path) -> Result<(), String> {
+        save_json(&home.join(".hisyocode/recent-folders.json"), self)
+    }
+
+    pub fn folders(&self, location: &Location, remote: Option<&str>) -> &[String] {
+        self.0.iter()
+            .find(|bucket| &bucket.location == location && bucket.remote.as_deref() == remote)
+            .map_or(&[], |bucket| bucket.folders.as_slice())
+    }
+
+    pub fn record(&mut self, location: &Location, remote: Option<&str>, path: &str) {
+        let index = self.0.iter()
+            .position(|bucket| &bucket.location == location && bucket.remote.as_deref() == remote)
+            .unwrap_or_else(|| {
+                self.0.push(RecentLocation {
+                    location: location.clone(),
+                    remote: remote.map(str::to_owned),
+                    folders: Vec::new(),
+                });
+                self.0.len() - 1
+            });
+        let folders = &mut self.0[index].folders;
+        folders.retain(|folder| !same_folder(folder, path, location));
+        folders.insert(0, path.to_owned());
+        folders.truncate(RECENT_LIMIT);
+    }
+}
+
+pub fn same_folder(left: &str, right: &str, location: &Location) -> bool {
+    left == right || path_parts(left, location).zip(path_parts(right, location))
+        .is_some_and(|(left, right)| left == right)
+}
+
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn save_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
+    serde_json::to_writer_pretty(&mut temp, value).map_err(|error| error.to_string())?;
+    temp.flush().map_err(|error| error.to_string())?;
+    temp.persist(path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 fn path(home: &Path) -> PathBuf {
     home.join(".hisyocode/workspaces.json")
 }
@@ -143,6 +200,29 @@ pub fn supports_additional_folders(provider: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_folders_round_trip_with_a_separate_ten_item_history_per_location() {
+        let home = tempfile::tempdir().unwrap();
+        let mut recent = RecentFolders::load(home.path()).unwrap();
+        let native = Location::Native;
+        let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
+        for index in 0..12 {
+            recent.record(&native, None, &format!("/project-{index}"));
+        }
+        recent.record(&native, None, "/project-5/");
+        recent.record(&ubuntu, None, "/project-4");
+        recent.record(&ubuntu, Some("peer"), "/work-server");
+        recent.save(home.path()).unwrap();
+        let recent = RecentFolders::load(home.path()).unwrap();
+        let folders = recent.folders(&native, None);
+        assert_eq!(folders.len(), 10);
+        assert_eq!(&folders[..2], ["/project-5/", "/project-11"]);
+        assert!(!folders.iter().any(|path| path == "/project-5"));
+        assert_eq!(recent.folders(&ubuntu, None), ["/project-4"]);
+        assert_eq!(recent.folders(&ubuntu, Some("peer")), ["/work-server"]);
+        assert!(recent.folders(&native, Some("peer")).is_empty());
+    }
 
     #[test]
     fn workspaces_round_trip_with_explicit_thread_membership() {

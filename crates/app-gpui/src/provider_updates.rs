@@ -1,7 +1,9 @@
 use gpui::Context;
-use hisyocode_core::agent::location::Location;
+use hisyocode_core::agent::location::{LaunchSpec, Location};
 use hisyocode_core::provider_login::{self, ProviderLogin};
-use hisyocode_core::{dlog, provider_status, provider_update};
+use hisyocode_core::provider_status::ProviderStatus;
+use hisyocode_core::provider_update::PackageManager;
+use hisyocode_core::{dlog, provider_status, provider_update, sys, terminal::Terminal};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,6 +34,27 @@ impl UpdateRow {
     }
 }
 
+pub(crate) struct UpdateBatch {
+    count: usize,
+    finished: usize,
+    failed: usize,
+    started: Instant,
+}
+
+impl UpdateBatch {
+    pub(crate) fn label(&self) -> String {
+        if self.finished < self.count {
+            format!("更新中… {}/{} 件", self.finished, self.count)
+        } else {
+            format!(
+                "更新完了 · 成功 {} 件 · 失敗 {} 件",
+                self.count - self.failed,
+                self.failed
+            )
+        }
+    }
+}
+
 pub(crate) fn terminal_key(name: &str, location: &Location) -> String {
     let place = match location {
         Location::Native => "native",
@@ -46,9 +69,15 @@ type LatestCache = BTreeMap<String, Arc<CachedVersion>>;
 fn cached(
     cache: &Mutex<LatestCache>,
     key: String,
+    fresh: bool,
     fetch: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     let entry = cache.lock().ok()?.entry(key).or_default().clone();
+    if fresh {
+        let release = fetch();
+        *entry.lock().ok()? = Some((Instant::now(), release.clone()));
+        return release;
+    }
     let mut entry = entry.lock().ok()?;
     if let Some((_, release)) = entry
         .as_ref()
@@ -99,19 +128,119 @@ pub(super) fn latest_version(
     place: &Location,
     installed: &str,
 ) -> Option<String> {
+    latest_version_with(kind, place, installed, false, |package| {
+        npm_latest("https://registry.npmjs.org", package)
+    })
+}
+
+fn latest_version_with(
+    kind: ProviderLogin,
+    place: &Location,
+    installed: &str,
+    fresh: bool,
+    registry: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
     static CACHE: OnceLock<Mutex<LatestCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
     if let Some(package) = provider_update::registry_package(kind, installed) {
-        return cached(cache, package.into(), || {
-            npm_latest("https://registry.npmjs.org", package)
-        });
+        return cached(cache, package.into(), fresh, || registry(package));
     }
-    if kind == ProviderLogin::Grok {
-        return cached(cache, terminal_key("grok", place), || {
-            provider_update::check_grok(place)
-        });
+    cached(cache, format!("{kind:?}:{place:?}"), fresh, || {
+        provider_update::check_cli(kind, place)
+    })
+}
+
+struct UpdateJob {
+    kind: ProviderLogin,
+    place: Location,
+    version: String,
+    key: String,
+}
+
+type UpdatePlan = Result<LaunchSpec, String>;
+
+fn plan_jobs(jobs: Vec<UpdateJob>) -> Vec<Vec<(UpdateJob, UpdatePlan)>> {
+    let mut lanes = Vec::new();
+    let mut package_lanes = BTreeMap::<PackageManager, Vec<_>>::new();
+    for job in jobs {
+        match provider_update::launch(job.kind, &job.place, &job.version) {
+            Ok((plan, Some(manager))) => package_lanes
+                .entry(manager)
+                .or_default()
+                .push((job, Ok(plan))),
+            Ok((plan, None)) => lanes.push(vec![(job, Ok(plan))]),
+            Err(error) => lanes.push(vec![(job, Err(error))]),
+        }
     }
-    None
+    lanes.extend(package_lanes.into_values());
+    lanes
+}
+
+struct UpdateOutcome {
+    status: ProviderStatus,
+    latest: Option<String>,
+    error: Option<String>,
+    terminal: Option<Terminal>,
+}
+
+fn run_update(
+    job: &UpdateJob,
+    plan: UpdatePlan,
+    registry: impl FnOnce(&str) -> Option<String>,
+) -> UpdateOutcome {
+    let mut terminal = None;
+    let result = plan.and_then(|plan| {
+        let mut command = sys::cmd(&plan.program);
+        command.args(plan.args).envs(plan.env);
+        if let Some(cwd) = plan.cwd {
+            command.current_dir(cwd);
+        }
+        let output = command
+            .output()
+            .map_err(|error| format!("更新コマンドを起動できない（{error}）"))?;
+        let mut console = Terminal::new(&job.key, None);
+        console.feed(&output.stdout);
+        if !output.stdout.is_empty() && !output.stderr.is_empty() && !output.stdout.ends_with(b"\n")
+        {
+            console.feed(b"\n");
+        }
+        console.feed(&output.stderr);
+        terminal = Some(console);
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("更新コマンドが失敗しました（{}）", output.status))
+        }
+    });
+
+    let status = provider_status::probe(job.kind, &job.place);
+    let latest = latest_version_with(
+        job.kind,
+        &job.place,
+        status.version.as_deref().unwrap_or(&job.version),
+        true,
+        registry,
+    );
+    let error = result.err().or_else(|| match status.version.as_deref() {
+        None => Some("更新後のバージョンを確認できない".into()),
+        Some(installed) if provider_update::same_version(&job.version, installed) => {
+            Some("更新できなかった（版が変わらない）".into())
+        }
+        Some(installed)
+            if latest
+                .as_deref()
+                .is_some_and(|latest| provider_update::is_newer(latest, installed)) =>
+        {
+            Some(format!("現在のバージョンは {installed}"))
+        }
+        _ => None,
+    });
+    UpdateOutcome {
+        status,
+        latest,
+        error,
+        terminal,
+    }
 }
 
 impl RootView {
@@ -123,191 +252,178 @@ impl RootView {
     }
 
     pub(crate) fn update_providers(&mut self, only: Option<&str>, cx: &mut Context<Self>) {
-        if self
-            .settings
-            .provider_updates
-            .values()
-            .any(UpdateRow::pending)
+        if self.settings.provider_status_loading > 0
+            || self
+                .settings
+                .provider_updates
+                .values()
+                .any(UpdateRow::pending)
         {
             return;
         }
-        let jobs: Vec<_> = self
-            .settings
-            .provider_status
-            .iter()
-            .filter_map(|(name, place, status)| {
-                let status = status
-                    .as_ref()
-                    .filter(|status| status.installed == Some(true))?;
-                let version = status.version.clone().unwrap_or_default();
-                let key = terminal_key(name, place);
-                let outdated = self
-                    .settings
-                    .provider_updates
-                    .get(&key)
-                    .and_then(|row| row.latest.as_deref())
-                    .is_some_and(|latest| provider_update::is_newer(latest, &version));
-                if only.map_or(outdated, |only| only == key) {
-                    Some((*name, place.clone(), version, key))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if jobs.is_empty() {
-            return;
-        }
-        for (_, _, _, key) in &jobs {
-            let row = self
-                .settings
-                .provider_updates
-                .entry(key.clone())
-                .or_default();
+        let mut locations: Vec<(Location, Vec<UpdateJob>)> = Vec::new();
+        let mut count = 0;
+        for (name, place, status) in &self.settings.provider_status {
+            let Some(kind) = provider_login::from_name(name) else {
+                continue;
+            };
+            let Some(version) = status
+                .as_ref()
+                .filter(|status| status.installed == Some(true))
+                .and_then(|status| status.version.as_deref())
+            else {
+                continue;
+            };
+            let key = terminal_key(name, place);
+            if only.is_some_and(|only| only != key) {
+                continue;
+            }
+            let Some(row) = self.settings.provider_updates.get_mut(&key) else {
+                continue;
+            };
+            if !row
+                .latest
+                .as_deref()
+                .is_some_and(|latest| provider_update::is_newer(latest, version))
+            {
+                continue;
+            }
             row.progress = UpdateProgress::Queued;
             row.error = None;
-        }
-        dlog::kv(
-            "provider_updates_start",
-            &[("count", &jobs.len().to_string())],
-        );
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            for (name, place, version, key) in jobs {
-                let started = Instant::now();
-                let Some(kind) = provider_login::from_name(name) else {
-                    continue;
-                };
-                if this
-                    .update(cx, |root, cx| {
-                        root.settings
-                            .provider_updates
-                            .entry(key.clone())
-                            .or_default()
-                            .progress = UpdateProgress::Running;
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                let launch_place = place.clone();
-                let plan = cx
-                    .background_executor()
-                    .spawn(async move { provider_update::launch(kind, &launch_place, &version) })
-                    .await;
-                let outcome = this.update(cx, |root, cx| {
-                    let spec = plan?;
-                    // The updater belongs to the install location, independent of the active project.
-                    let active = root.active_login_terminal.clone();
-                    let focus = root.focus;
-                    root.open_login_terminal(
-                        key.clone(),
-                        &format!("{name} の更新"),
-                        spec.program,
-                        spec.args,
-                        spec.cwd,
-                    )?;
-                    if !root.settings.open
-                        || root.settings.page() != crate::settings::Page::Providers
-                    {
-                        root.active_login_terminal = active;
-                        root.focus = focus;
-                    }
-                    root.settings
-                        .provider_updates
-                        .entry(key.clone())
-                        .or_default()
-                        .has_terminal = true;
-                    cx.notify();
-                    Ok::<_, String>(())
-                });
-                let result = match outcome {
-                    Ok(Ok(())) => loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(80))
-                            .await;
-                        match this.update(cx, |root, cx| root.update_terminal_exit(&key, cx)) {
-                            Ok(Ok(None)) => {}
-                            Ok(Ok(Some(0))) => break Ok(()),
-                            Ok(Ok(Some(code))) => {
-                                break Err(format!(
-                                    "更新コマンドが失敗しました（終了コード {code}）"
-                                ))
-                            }
-                            Ok(Err(error)) => break Err(error),
-                            Err(_) => return,
-                        }
-                    },
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => return,
-                };
-
-                let probe_place = place.clone();
-                let status = cx
-                    .background_executor()
-                    .spawn(async move { provider_status::probe(kind, &probe_place) })
-                    .await;
-                let _ = this.update(cx, |root, cx| {
-                    let row = root
-                        .settings
-                        .provider_updates
-                        .entry(key.clone())
-                        .or_default();
-                    row.progress = UpdateProgress::Idle;
-                    row.error = result
-                        .err()
-                        .or_else(|| {
-                            (status.installed != Some(true) || status.version.is_none())
-                                .then(|| "更新後のバージョンを確認できない".into())
-                        })
-                        .or_else(|| {
-                            let installed = status.version.as_deref()?;
-                            let latest = row.latest.as_deref()?;
-                            provider_update::is_newer(latest, installed)
-                                .then(|| format!("現在のバージョンは {installed}"))
-                        });
-                    dlog::kv(
-                        "provider_update_done",
-                        &[
-                            ("target", &key),
-                            ("elapsed_ms", &started.elapsed().as_millis().to_string()),
-                            ("result", if row.error.is_some() { "failed" } else { "ok" }),
-                        ],
-                    );
-                    if let Some((_, _, current)) = root
-                        .settings
-                        .provider_status
-                        .iter_mut()
-                        .find(|(provider, location, _)| *provider == name && location == &place)
-                    {
-                        *current = Some(status);
-                    }
-                    cx.notify();
-                });
+            row.has_terminal = false;
+            self.login_terminals.remove(&key);
+            if self.active_login_terminal.as_deref() == Some(&key) {
+                self.active_login_terminal = None;
+                self.focus = Focus::Settings;
             }
-        })
-        .detach();
+            let job = UpdateJob {
+                kind,
+                place: place.clone(),
+                version: version.into(),
+                key,
+            };
+            if let Some((_, jobs)) = locations.iter_mut().find(|(location, _)| location == place) {
+                jobs.push(job);
+            } else {
+                locations.push((place.clone(), vec![job]));
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return;
+        }
+        self.settings.provider_update_batch = Some(UpdateBatch {
+            count,
+            finished: 0,
+            failed: 0,
+            started: Instant::now(),
+        });
+        dlog::kv("provider_updates_start", &[("count", &count.to_string())]);
+        cx.notify();
+
+        for (_, jobs) in locations {
+            let plans = cx
+                .background_executor()
+                .spawn(async move { plan_jobs(jobs) });
+            cx.spawn(async move |this, cx| {
+                for lane in plans.await {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.spawn(async move |this, cx| {
+                            for (job, plan) in lane {
+                                let started = Instant::now();
+                                if this
+                                    .update(cx, |root, cx| {
+                                        root.settings
+                                            .provider_updates
+                                            .get_mut(&job.key)
+                                            .unwrap()
+                                            .progress = UpdateProgress::Running;
+                                        cx.notify();
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                let (job, outcome) = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let outcome = run_update(&job, plan, |package| {
+                                            npm_latest("https://registry.npmjs.org", package)
+                                        });
+                                        (job, outcome)
+                                    })
+                                    .await;
+                                if this
+                                    .update(cx, |root, cx| {
+                                        root.finish_provider_update(job, outcome, started);
+                                        cx.notify();
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        })
+                        .detach();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
-    fn update_terminal_exit(
-        &mut self,
-        key: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<Option<i32>, String> {
-        let terminal = self
-            .login_terminals
-            .get_mut(key)
-            .ok_or("更新端末が見つからない")?;
-        if terminal.poll_changed()? {
-            cx.notify();
+    fn finish_provider_update(&mut self, job: UpdateJob, outcome: UpdateOutcome, started: Instant) {
+        let UpdateOutcome {
+            status,
+            latest,
+            error,
+            terminal,
+        } = outcome;
+        let row = self.settings.provider_updates.get_mut(&job.key).unwrap();
+        row.progress = UpdateProgress::Idle;
+        row.latest = latest;
+        row.error = error;
+        row.has_terminal = terminal.is_some();
+        if let Some(terminal) = terminal {
+            self.login_terminals.insert(job.key.clone(), terminal);
         }
-        let code = terminal.exit_code()?;
-        if code.is_some() {
-            while terminal.poll_changed()? {}
-            terminal.close()?;
-            cx.notify();
+        dlog::kv(
+            "provider_update_done",
+            &[
+                ("target", &job.key),
+                ("before", &job.version),
+                ("after", status.version.as_deref().unwrap_or("unknown")),
+                ("latest", row.latest.as_deref().unwrap_or("unknown")),
+                ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ("result", if row.error.is_some() { "failed" } else { "ok" }),
+                ("error", row.error.as_deref().unwrap_or("")),
+            ],
+        );
+        if let Some((_, _, current)) = self
+            .settings
+            .provider_status
+            .iter_mut()
+            .find(|(provider, location, _)| *provider == status.provider && location == &job.place)
+        {
+            *current = Some(status);
         }
-        Ok(code)
+        if let Some(batch) = &mut self.settings.provider_update_batch {
+            batch.finished += 1;
+            batch.failed += usize::from(row.error.is_some());
+            if batch.finished == batch.count {
+                dlog::kv(
+                    "provider_updates_done",
+                    &[
+                        ("count", &batch.count.to_string()),
+                        ("failed", &batch.failed.to_string()),
+                        (
+                            "elapsed_ms",
+                            &batch.started.elapsed().as_millis().to_string(),
+                        ),
+                    ],
+                );
+            }
+        }
     }
 }
 
@@ -315,6 +431,199 @@ impl RootView {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_batch_runs_independent_clis_together_and_reprobes_each_result() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        const FIXTURE: &str = "HISYOCODE_TEST_BATCH_UPDATES";
+        let Some(dir) = std::env::var_os(FIXTURE) else {
+            let dir = std::env::temp_dir().join("fake-provider-batch");
+            fs::create_dir(&dir).unwrap();
+            let script = r#"#!/bin/sh
+name=${0##*/}
+state=$HISYOCODE_TEST_BATCH_UPDATES
+case "$*" in
+    --version)
+        if [ -f "$state/$name.updated" ]; then
+            echo '2.0.0'
+        else
+            echo '1.0.0'
+        fi ;;
+    models) printf 'neon-high\tNeon (High)\n' ;;
+    'update --help') echo '  --check  Check without installing' ;;
+    'update --check')
+        if [ -f "$state/$name.started" ]; then
+            echo 'Latest version: 2.0.0'
+        else
+            echo 'Latest version: 1.5.0'
+        fi ;;
+    update)
+        : > "$state/$name.started"
+        if [ "$name" = agy ]; then other=grok; else other=agy; fi
+        for step in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            [ -f "$state/$other.started" ] && break
+            /bin/sleep 0.05
+        done
+        [ -f "$state/$other.started" ] || exit 4
+        if [ "$name" = agy ]; then : > "$state/$name.updated"; fi
+        printf 'fake %s update stdout\n' "$name"
+        printf 'fake %s update stderr\n' "$name" >&2 ;;
+    *) exit 6 ;;
+esac
+"#;
+            for name in ["agy", "grok"] {
+                let path = dir.join(name);
+                fs::write(&path, script).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let result = sys::cmd(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::fake_batch_runs_independent_clis_together_and_reprobes_each_result",
+                    ),
+                ])
+                .env(FIXTURE, &dir)
+                .env("PATH", &dir)
+                .env_remove("HISYOCODE_AGY")
+                .env_remove("HISYOCODE_GROK")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        };
+        let place = Location::Native;
+        let jobs = [ProviderLogin::Agy, ProviderLogin::Grok]
+            .into_iter()
+            .map(|kind| {
+                let status = provider_status::probe(kind, &place);
+                let version = status.version.unwrap();
+                assert_eq!(version, "1.0.0");
+                assert_eq!(
+                    latest_version(kind, &place, &version).as_deref(),
+                    Some("1.5.0")
+                );
+                UpdateJob {
+                    key: terminal_key(&status.provider, &place),
+                    kind,
+                    place: place.clone(),
+                    version,
+                }
+            })
+            .collect();
+        let lanes = plan_jobs(jobs);
+        assert_eq!(lanes.len(), 2);
+        let mut root = RootView::new();
+        root.settings.provider_update_batch = Some(UpdateBatch {
+            count: 2,
+            finished: 0,
+            failed: 0,
+            started: Instant::now(),
+        });
+        for kind in ["Antigravity", "Grok"] {
+            let key = terminal_key(kind, &place);
+            root.settings
+                .provider_status
+                .push((kind, place.clone(), None));
+            root.settings.provider_updates.insert(
+                key,
+                UpdateRow {
+                    progress: UpdateProgress::Running,
+                    latest: Some("1.5.0".into()),
+                    ..UpdateRow::default()
+                },
+            );
+        }
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = lanes
+                .into_iter()
+                .map(|lane| {
+                    scope.spawn(move || {
+                        let (job, plan) = lane.into_iter().next().unwrap();
+                        let outcome =
+                            run_update(&job, plan, |_| panic!("no npm registry for these CLIs"));
+                        (job, outcome)
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let (job, outcome) = worker.join().unwrap();
+                root.finish_provider_update(job, outcome, Instant::now());
+            }
+        });
+        assert!(!root
+            .settings
+            .provider_updates
+            .values()
+            .any(UpdateRow::pending));
+        let agy = &root.settings.provider_updates[&terminal_key("Antigravity", &place)];
+        assert_eq!(
+            root.settings.provider_status[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(agy.latest.as_deref(), Some("2.0.0"));
+        assert!(agy.error.is_none());
+        let key = terminal_key("Grok", &place);
+        let grok = &root.settings.provider_updates[&key];
+        assert_eq!(grok.latest.as_deref(), Some("2.0.0"));
+        assert_eq!(
+            grok.error.as_deref(),
+            Some("更新できなかった（版が変わらない）")
+        );
+        assert!(root.login_terminals[&key]
+            .snapshot()
+            .lines
+            .iter()
+            .any(|line| line.contains("fake grok update stderr")));
+        assert_eq!(
+            root.settings
+                .provider_update_batch
+                .as_ref()
+                .unwrap()
+                .label(),
+            "更新完了 · 成功 1 件 · 失敗 1 件"
+        );
+
+        use std::path::PathBuf;
+        let dir = PathBuf::from(dir);
+        for (binary, package) in [
+            ("codex", "@openai/codex"),
+            ("claude", "@anthropic-ai/claude-code"),
+        ] {
+            use std::os::unix::fs::symlink;
+            let package = dir.join("lib/node_modules").join(package);
+            fs::create_dir_all(&package).unwrap();
+            let path = package.join(binary);
+            fs::write(&path, "").unwrap();
+            symlink(path, dir.join(binary)).unwrap();
+        }
+        fs::write(dir.join("npm"), "").unwrap();
+        let jobs = [ProviderLogin::Codex, ProviderLogin::Claude]
+            .into_iter()
+            .map(|kind| UpdateJob {
+                kind,
+                key: format!("{kind:?}"),
+                place: place.clone(),
+                version: "1.0.0".into(),
+            })
+            .collect();
+        let lanes = plan_jobs(jobs);
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].len(), 2);
+        assert!(lanes[0].iter().all(|(_, plan)| plan.is_ok()));
+    }
 
     #[test]
     fn npm_checks_the_scoped_latest_endpoint_and_caches_the_answer() {
@@ -338,18 +647,32 @@ mod tests {
         let cache = Mutex::new(BTreeMap::new());
         let package = "@openai/codex";
         assert_eq!(
-            cached(&cache, package.into(), || npm_latest(&registry, package)).as_deref(),
+            cached(&cache, package.into(), false, || npm_latest(
+                &registry, package
+            ))
+            .as_deref(),
             Some("10.2.3")
         );
         worker.join().unwrap();
         assert_eq!(
-            cached(&cache, package.into(), || panic!("cached")).as_deref(),
+            cached(&cache, package.into(), false, || panic!("cached")).as_deref(),
             Some("10.2.3")
+        );
+        assert_eq!(
+            cached(&cache, package.into(), true, || Some("10.2.5".into())).as_deref(),
+            Some("10.2.5")
+        );
+        assert_eq!(
+            cached(&cache, package.into(), false, || panic!(
+                "cache should hold the re-probe"
+            ))
+            .as_deref(),
+            Some("10.2.5")
         );
         let entry = cache.lock().unwrap()[package].clone();
         *entry.lock().unwrap() = Some((Instant::now() - CHECK_INTERVAL, None));
         assert_eq!(
-            cached(&cache, package.into(), || Some("10.2.4".into())).as_deref(),
+            cached(&cache, package.into(), false, || Some("10.2.4".into())).as_deref(),
             Some("10.2.4")
         );
     }

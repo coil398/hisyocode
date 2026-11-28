@@ -32,11 +32,35 @@ pub struct Model {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    pub id: String,
+    pub effort: Option<String>,
+    pub fast: bool,
 }
 
 impl Model {
     pub fn matches_id(&self, id: &str) -> bool {
         self.id == id || self.resolved_id.as_deref() == Some(id)
+            || self.variants.iter().any(|variant| variant.id == id)
+    }
+
+    pub fn variant(&self, id: &str) -> Option<&ModelVariant> {
+        self.variants.iter().find(|variant| variant.id == id)
+    }
+
+    pub fn variant_for(&self, effort: Option<&str>, fast: bool) -> Option<&ModelVariant> {
+        let mut options = self.variants.iter().filter(|variant| variant.effort.as_deref() == effort);
+        options.clone().find(|variant| variant.fast == fast).or_else(|| options.next())
+    }
+
+    pub fn variant_ids(&self) -> impl Iterator<Item = &str> {
+        self.variants.is_empty().then_some(self.id.as_str()).into_iter()
+            .chain(self.variants.iter().map(|variant| variant.id.as_str()))
     }
 
     pub fn display_name(&self) -> &str {
@@ -403,6 +427,7 @@ fn parse_codex_models(response: Value) -> ProbeResult<(Vec<Model>, Option<String
                 .map(|choice| choice.reasoning_effort)
                 .collect(),
             default_effort: row.default_reasoning_effort,
+            variants: Vec::new(),
         })
         .collect();
     Ok((models, page.next_cursor))
@@ -493,6 +518,7 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
                     Vec::new()
                 },
                 default_effort: None,
+                variants: Vec::new(),
             }
         })
         .collect())
@@ -546,30 +572,38 @@ fn parse_cli(kind: ProviderLogin, output: &str) -> ProbeResult<Vec<Model>> {
     if kind == Devin {
         let catalog: DevinCatalog =
             serde_json::from_str(output).map_err(|_| "model_list_response")?;
-        return Ok(catalog
-            .families
-            .into_iter()
-            .flat_map(|family| family.variants)
-            .map(|variant| Model {
-                id: variant.model_uid,
-                name: variant.label,
-                is_default: false,
-                resolved_id: None,
-                efforts: Vec::new(),
-                default_effort: None,
-            })
-            .collect());
+        return Ok(catalog.families.into_iter().flat_map(|family| {
+            group_variants(family.variants.into_iter().map(move |variant| {
+                let name = variant.label;
+                let (base, parsed_effort, parsed_fast) = variant_label(&name);
+                let effort = variant.effort.as_deref().or(parsed_effort);
+                let fast = variant.fast.unwrap_or(parsed_fast);
+                let base = if base == name && (effort.is_some() || fast) {
+                    family.family_label.as_deref().unwrap_or(base)
+                } else {
+                    base
+                };
+                let group = (effort.is_some() || fast || family.family_label.as_deref() == Some(&name))
+                    .then(|| base.to_owned());
+                let effort = effort.map(str::to_ascii_lowercase);
+                (variant.model_uid, name, group, effort, fast)
+            }))
+        }).collect());
+    }
+    if kind == Agy {
+        return Ok(group_variants(output.lines().filter_map(|line| {
+            // Antigravity separates the wire ID and picker label with a tab.
+            let (id, name) = line.trim().split_once('\t')?;
+            let (base, effort, fast) = variant_label(name);
+            let group = (effort.is_some() || fast).then(|| base.to_owned());
+            Some((id.into(), name.into(), group, effort.map(str::to_owned), fast))
+        })));
     }
     Ok(output
         .lines()
         .filter_map(|line| {
             let line = line.trim();
             let (id, name, is_default) = match kind {
-                // Antigravity separates the wire ID and picker label with a tab.
-                Agy => {
-                    let (id, name) = line.split_once('\t')?;
-                    (id, name, false)
-                }
                 OpenCode => {
                     let (provider, model) = line.split_once('/')?;
                     if provider.is_empty() || model.is_empty() || line.contains(char::is_whitespace)
@@ -608,9 +642,79 @@ fn parse_cli(kind: ProviderLogin, output: &str) -> ProbeResult<Vec<Model>> {
                 resolved_id: None,
                 efforts: Vec::new(),
                 default_effort: None,
+                variants: Vec::new(),
             })
         })
         .collect())
+}
+
+const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn variant_label(label: &str) -> (&str, Option<&'static str>, bool) {
+    if let Some((base, suffix)) = label.strip_suffix(')').and_then(|label| label.rsplit_once(" (")) {
+        let (rest, effort, fast) = effort_suffix(suffix);
+        if rest.is_empty() && (effort.is_some() || fast) {
+            return (base, effort, fast);
+        }
+    }
+    effort_suffix(label)
+}
+
+fn effort_suffix(label: &str) -> (&str, Option<&'static str>, bool) {
+    let fast = label == "Fast" || label.ends_with(" Fast");
+    let normal = label.strip_suffix(" Fast").unwrap_or(if fast { "" } else { label });
+    let thinking = normal.strip_suffix(" Thinking").unwrap_or(normal);
+    let (base, last) = thinking.rsplit_once(' ').unwrap_or(("", thinking));
+    let effort = if last == "No" && normal != thinking {
+        Some("none")
+    } else {
+        EFFORTS.iter().copied().find(|effort| last.eq_ignore_ascii_case(effort))
+    };
+    if effort.is_some() {
+        (base, effort, fast)
+    } else {
+        (normal, None, fast)
+    }
+}
+
+fn group_variants(
+    rows: impl IntoIterator<Item = (String, String, Option<String>, Option<String>, bool)>,
+) -> Vec<Model> {
+    let mut models: Vec<Model> = Vec::new();
+    let mut groups = std::collections::HashMap::new();
+    for (id, label, base, effort, fast) in rows {
+        if let Some(base) = base {
+            let index = *groups.entry(base.clone()).or_insert_with(|| {
+                let index = models.len();
+                models.push(Model {
+                    id: id.clone(), name: base, is_default: false, resolved_id: None,
+                    efforts: Vec::new(), default_effort: None, variants: Vec::new(),
+                });
+                index
+            });
+            let group = &mut models[index];
+            if !group.variants.iter().any(|variant| variant.effort == effort && variant.fast == fast) {
+                if let Some(effort) = effort.as_ref().filter(|effort| !group.efforts.contains(effort)) {
+                    group.efforts.push(effort.clone());
+                }
+                group.variants.push(ModelVariant { id, effort, fast });
+                continue;
+            }
+        }
+        models.push(Model {
+            id, name: label, is_default: false, resolved_id: None, efforts: Vec::new(),
+            default_effort: None, variants: Vec::new(),
+        });
+    }
+    for model in &mut models {
+        if model.variants.len() == 1 && model.variants[0].effort.is_none() && !model.variants[0].fast {
+            model.variants.clear();
+            continue;
+        }
+        model.default_effort = model.variants.iter().find_map(|variant| variant.effort.clone());
+        model.efforts.sort_by_key(|effort| EFFORTS.iter().position(|level| level == effort).unwrap_or(EFFORTS.len()));
+    }
+    models
 }
 
 fn parse_opencode_models(output: &str) -> ProbeResult<Vec<Model>> {
@@ -630,6 +734,7 @@ fn parse_opencode_models(output: &str) -> ProbeResult<Vec<Model>> {
                 .map(|variant| variant.id)
                 .collect(),
             default_effort: None,
+            variants: Vec::new(),
         })
         .collect())
 }
@@ -661,6 +766,7 @@ struct DevinCatalog {
 
 #[derive(Deserialize)]
 struct DevinFamily {
+    family_label: Option<String>,
     variants: Vec<DevinModel>,
 }
 
@@ -668,6 +774,10 @@ struct DevinFamily {
 struct DevinModel {
     model_uid: String,
     label: String,
+    #[serde(alias = "reasoning_effort")]
+    effort: Option<String>,
+    #[serde(alias = "is_fast")]
+    fast: Option<bool>,
 }
 
 #[cfg(test)]
@@ -724,7 +834,7 @@ mod tests {
                 include_str!("../tests/fixtures/models/agy.txt"),
                 3,
                 "gemini-4-neon-high",
-                "Gemini 4 Neon (High)",
+                "Gemini 4 Neon",
                 false,
             ),
             (
@@ -754,7 +864,7 @@ mod tests {
             (
                 Devin,
                 include_str!("../tests/fixtures/models/devin.json"),
-                3,
+                7,
                 "adaptive",
                 "Adaptive",
                 false,
@@ -775,6 +885,41 @@ mod tests {
     }
 
     #[test]
+    fn real_antigravity_and_devin_variants_preserve_effort_and_fast_wire_ids() {
+        let agy = parse_cli(ProviderLogin::Agy, include_str!("../tests/fixtures/models/agy.txt")).unwrap();
+        let neon = &agy[0];
+        assert_eq!(neon.efforts, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(neon.default_effort.as_deref(), Some("high"));
+        assert_eq!(neon.variant_for(Some("xhigh"), false).unwrap().id, "gemini-4-neon-xhigh");
+        assert!(neon.matches_id("gemini-4-neon-low"));
+        assert_eq!(agy[2].name, "Orchestrator (Neon)");
+        assert_eq!(variant_label("Fusion (Claude Fable 5.2 High + SWE-2.1 Medium)"),
+            ("Fusion (Claude Fable 5.2 High + SWE-2.1 Medium)", None, false));
+
+        let devin = parse_cli(ProviderLogin::Devin, include_str!("../tests/fixtures/models/devin.json")).unwrap();
+        let fable = devin.iter().find(|model| model.name == "Claude Fable 5.2").unwrap();
+        assert_eq!(fable.efforts, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(fable.variant_for(Some("max"), true).unwrap().id, "claude-fable-5-2-max-fast");
+        let astra = devin.iter().find(|model| model.name == "GPT-6.2 Astra").unwrap();
+        assert_eq!(astra.variant_for(Some("low"), true).unwrap().id, "gpt-6-2-astra-low-priority");
+        assert!(devin.iter().any(|model| model.name == "Claude Opus 4.6 Thinking 1M"));
+    }
+
+    #[test]
+    fn explicit_devin_effort_and_fast_override_the_label() {
+        let models = parse_cli(ProviderLogin::Devin, r#"{
+            "families": [{"family_label": "Example", "variants": [
+                {"model_uid": "wire-a", "label": "Example High", "effort": "Minimal", "fast": true},
+                {"model_uid": "wire-b", "label": "Example", "effort": "Minimal", "fast": false}
+            ]}]
+        }"#).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].efforts, ["minimal"]);
+        assert_eq!(models[0].variant_for(Some("minimal"), true).unwrap().id, "wire-a");
+        assert_eq!(models[0].variant_for(Some("minimal"), false).unwrap().id, "wire-b");
+    }
+
+    #[test]
     fn cache_keeps_each_location_and_the_last_successful_fetch_time() {
         let home = std::env::temp_dir().join("model-catalog-cache");
         let model = Model {
@@ -784,6 +929,7 @@ mod tests {
             resolved_id: Some("claude-opus-5-5".into()),
             efforts: vec!["high".into()],
             default_effort: Some("high".into()),
+            variants: Vec::new(),
         };
         let native = ModelList {
             provider: "Claude".into(),

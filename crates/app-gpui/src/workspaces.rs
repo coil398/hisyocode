@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, path::Path};
 
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, IntoElement, SharedString, Window};
 use hisyocode_core::{
-    agent::ThreadId,
+    agent::{location::Location, ThreadId},
     threads::ThreadKey,
-    workspaces::{Workspace, Workspaces},
+    workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
 use super::{ComposerMenu, Focus, RootView};
@@ -43,6 +43,19 @@ impl RootView {
         match Workspaces::load(home) {
             Ok(workspaces) => self.workspaces = workspaces,
             Err(error) => self.workspace_error = Some(error),
+        }
+        match RecentFolders::load(home) {
+            Ok(folders) => self.recent_folders = folders,
+            Err(error) => hisyocode_core::dlog::err("recent_folders_load", &error),
+        }
+    }
+
+    pub(super) fn record_recent_folder(&mut self, location: &Location, remote: Option<&str>, path: &str) {
+        self.recent_folders.record(location, remote, path);
+        if let Some(home) = &self.term_base {
+            if let Err(error) = self.recent_folders.save(home) {
+                hisyocode_core::dlog::err("recent_folders_save", &error);
+            }
         }
     }
 
@@ -300,8 +313,10 @@ impl RootView {
             draft.name = folder_name(&draft.folder);
         }
         let id = draft.id;
-        self.change_workspaces(|workspaces| workspaces.put(draft))?;
-        if id != 0 {
+        self.change_workspaces(|workspaces| workspaces.put(draft.clone()))?;
+        if id == 0 {
+            self.record_recent_folder(&draft.location, draft.remote.as_deref(), &draft.folder);
+        } else {
             self.open_sections.insert(group_key(Some(id)), true);
         }
         self.workspace_editor = None;
@@ -356,9 +371,13 @@ impl RootView {
         let Some(editor) = self.workspace_editor.as_mut() else {
             return;
         };
+        let switched = editor.picking_extra != extra;
         editor.picking_extra = extra;
         let folder = editor.draft.folder.clone();
         let remote = editor.draft.remote.is_some();
+        if switched && self.composer_menu == Some(ComposerMenu::Folder) {
+            self.focus_composer();
+        }
         self.start_folder_picker(folder, remote);
     }
 
@@ -405,7 +424,7 @@ impl RootView {
                 },
                 |remote| remote.location_label(&draft.location),
             );
-        let anchor = self.folder_anchor.clone();
+        let browsing = self.composer_menu == Some(ComposerMenu::Folder);
         div().id("workspace-editor").absolute().inset_0().occlude()
             .flex().justify_center().items_center().bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -413,16 +432,17 @@ impl RootView {
                 else { root.workspace_editor = None; }
                 cx.notify();
             }))
-            .child(div().id("workspace-editor-panel").occlude()
-                .flex().flex_col().gap_3().w(px(480.)).p_4()
+            .child(div().id("workspace-editor-panel").debug_selector(|| "workspace-editor-panel".into()).occlude()
+                .flex().flex_col().gap_3().w(px(480.)).max_w(window.viewport_size().width * 0.94)
+                .max_h(window.viewport_size().height * 0.92).overflow_y_scroll().p_4()
                 .rounded(crate::theme::R_MD).border_1().border_color(rgb(theme.line_strong)).bg(rgb(theme.card))
                 .on_click(|_, _, cx| cx.stop_propagation())
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" }))
-                .child(div().px_2().py_1().rounded(crate::theme::R_SM).border_1().border_color(rgb(theme.line))
+                .child(div().flex_shrink_0().px_2().py_1().rounded(crate::theme::R_SM).border_1().border_color(rgb(theme.line))
                     .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)
                         .when(editor.selected_name, |text| text.bg(rgb(theme.bg[2])))))
-                .child(div().relative()
+                .child(div().relative().flex_shrink_0()
                     .child(toolbar_button("workspace-location", &format!("{location} ▾"), "場所を選ぶ", theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.toggle_composer_menu(ComposerMenu::Location);
@@ -432,16 +452,17 @@ impl RootView {
                         gpui::deferred(gpui::anchored().anchor(gpui::Corner::TopLeft)
                             .snap_to_window_with_margin(px(8.)).child(self.render_location_picker(cx))).with_priority(2),
                     )))
-                .child(div().relative().min_w_0()
-                    .on_children_prepainted(move |bounds, _, _| anchor.set(bounds.first().copied()))
+                .child(div().min_w_0().flex_shrink_0()
                     .child(toolbar_button("workspace-folder", if draft.folder.is_empty() { "フォルダを選ぶ" } else { &draft.folder },
                         "メインフォルダを選ぶ", theme).max_w_full()
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                             root.pick_workspace_folder(false);
                             cx.notify();
                         })))
-                    .when(self.composer_menu == Some(ComposerMenu::Folder), |picker| picker.child(self.render_folder_picker(window, cx))))
-                .child(div().flex().flex_col().gap_1().max_h(px(160.)).id("workspace-extra-folders").overflow_y_scroll()
+                    .when(browsing && !editor.picking_extra, |field| field.child(
+                        self.render_folder_browser("workspace-main-browser", None, theme, cx),
+                    )))
+                .child(div().flex().flex_col().gap_1().flex_shrink_0().max_h(px(160.)).id("workspace-extra-folders").overflow_y_scroll()
                     .children(draft.additional_folders.iter().enumerate().map(|(index, path)| {
                         div().flex().items_center().gap_2()
                             .child(crate::theme::single_line(path.clone()).flex_1())
@@ -458,10 +479,13 @@ impl RootView {
                         root.pick_workspace_folder(true);
                         cx.notify();
                     })))
+                .when(browsing && editor.picking_extra, |panel| panel.child(
+                    self.render_folder_browser("workspace-extra-browser", None, theme, cx),
+                ))
                 .when(!draft.additional_folders.is_empty(), |panel| panel.child(div().text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.fg[1])).child("OpenCode・Grok・Devin：このプロバイダーは追加フォルダ未対応")))
                 .when_some(editor.error.as_ref(), |panel, error| panel.child(div().text_color(rgb(theme.danger)).child(error.clone())))
-                .child(div().flex().items_center().gap_2().justify_end()
+                .child(div().flex().flex_shrink_0().items_center().gap_2().justify_end()
                     .when(id != 0, |row| row.child(control_button("workspace-remove", "削除", false, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             if let Err(error) = root.remove_workspace(id) {
@@ -493,4 +517,80 @@ fn folder_name(path: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(path)
         .to_owned()
+}
+
+#[cfg(test)]
+mod recent_folder_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn folder_browser_stays_under_its_workspace_field_or_next_to_the_fresh_button(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::new());
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        view.update(cx, |root, cx| {
+            root.edit_workspace(None);
+            root.pick_workspace_folder(false);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let dialog = cx.debug_bounds("workspace-editor-panel").unwrap();
+        let main = cx.debug_bounds("workspace-main-browser").unwrap();
+        assert!(main.top() > dialog.top() && main.bottom() < dialog.bottom());
+        assert!(cx.debug_bounds("folder-picker-popup").is_none());
+
+        view.update(cx, |root, cx| {
+            root.pick_workspace_folder(true);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(view.read_with(cx, |root, _| root.workspace_editor.as_ref().unwrap().picking_extra));
+        assert!(cx.debug_bounds("workspace-extra-browser").is_some());
+
+        view.update(cx, |root, cx| {
+            root.workspace_editor = None;
+            root.open_new_thread().unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.open_folder_picker();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let button = cx.debug_bounds("fresh-folder").unwrap();
+        let popup = cx.debug_bounds("folder-picker-popup").unwrap();
+        assert_eq!(button.left(), popup.left());
+        assert_eq!(button.size.width, popup.size.width);
+        assert!(popup.bottom() <= button.top() || popup.top() >= button.bottom());
+    }
+
+    #[test]
+    fn folder_picker_and_workspace_creation_record_without_starting_a_thread() {
+        let home = std::env::temp_dir().join("folder-picker-history");
+        let main = home.join("main");
+        let extra = home.join("extra");
+        for path in [&main, &extra] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let main = main.display().to_string();
+        let extra = extra.display().to_string();
+        let mut root = RootView::new();
+        root.term_base = Some(home.clone());
+        root.open_folder_picker();
+        root.select_browser_folder(main.clone());
+        assert_eq!(root.recent_folders.folders(&Location::Native, None), [main.as_str()]);
+
+        root.edit_workspace(None);
+        root.pick_workspace_folder(false);
+        root.select_browser_folder(main.clone());
+        root.pick_workspace_folder(true);
+        root.select_browser_folder(extra.clone());
+        assert_eq!(root.recent_folders.folders(&Location::Native, None), [extra.as_str(), main.as_str()]);
+
+        root.save_workspace_editor().unwrap();
+        let saved = RecentFolders::load(&home).unwrap();
+        assert_eq!(saved.folders(&Location::Native, None), [main.as_str(), extra.as_str()]);
+        assert_eq!(root.workspaces.workspaces[0].additional_folders, [extra]);
+        assert!(root.live.threads.is_empty());
+    }
 }

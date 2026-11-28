@@ -77,6 +77,7 @@ pub struct Settings {
     )>,
     pub provider_status_loading: usize,
     pub(crate) provider_updates: BTreeMap<String, crate::root::provider_updates::UpdateRow>,
+    pub(crate) provider_update_batch: Option<crate::root::provider_updates::UpdateBatch>,
     pub(crate) provider_checked: Option<std::time::Instant>,
     pub provider_status_loaded: bool,
     server: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
@@ -143,6 +144,7 @@ impl Settings {
             provider_status: Vec::new(),
             provider_status_loading: 0,
             provider_updates: BTreeMap::new(),
+            provider_update_batch: None,
             provider_checked: None,
             provider_status_loaded: false,
             server: None,
@@ -939,11 +941,14 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let mut details = div().flex().flex_col().min_w_0().pl_3();
     let mut subtitle = description.to_owned();
     let control = match id {
-        "theme" => chip(cx, "settings-theme", if settings.light { "ライト" } else { "ダーク" }, theme, "settings.toggleTheme").into_any_element(),
+        "theme" => div().flex().items_center().gap_2()
+            .child(hint("ライト", theme))
+            .child(toggle(cx, "settings-theme", "ライト", settings.light, theme, "settings.toggleTheme"))
+            .into_any_element(),
         "language" => setting_value("日本語", theme).into_any_element(),
-        "workspace.toggleGrouping" => toggle(cx, id, root.workspace_grouped(), theme, id).into_any_element(),
+        "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
-        "features.toggleWorking" => toggle(cx, id, root.fill.prefs.show_working, theme, id).into_any_element(),
+        "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
         "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
             .child(chip(cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
             .child(div().min_w(px(36.)).text_center().child(format!("{}%", features.auto_compact_threshold)))
@@ -968,7 +973,6 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 let latest = update.and_then(|row| row.latest.as_deref())
                     .filter(|latest| version.is_some_and(|installed| is_newer(latest, installed)));
                 any_outdated |= latest.is_some();
-                let installed = status.as_ref().is_some_and(|status| status.installed == Some(true));
                 let verb = match update.map(|row| row.progress) {
                     Some(UpdateProgress::Queued) => "更新待ち",
                     Some(UpdateProgress::Running) => "更新中…",
@@ -986,9 +990,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             .when_some(latest, |row, latest| row.child(
                                 div().text_color(rgb(theme.warn)).child(format!("更新あり {latest}")),
                             ))
-                            .when(installed, |row| row.child(
+                            .when(latest.is_some() || update.is_some_and(UpdateRow::pending), |row| row.child(
                                 control_button(update_key.clone(), verb, false, theme)
-                                    .when(!updating, |button| button.on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                    .when(!updating && !checking, |button| button.on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                                         root.update_providers(Some(&update_key), cx);
                                     }))),
                             ))
@@ -1019,6 +1023,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     }))))
                 .child(control_button("provider-status-refresh", if checking { "確認中…" } else { "再確認" }, false, theme)
                     .when(!updating, |button| button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| root.refresh_provider_status(cx)))))
+                .when_some(settings.provider_update_batch.as_ref(), |row, batch| row.child(
+                    div().id("provider-update-summary").text_color(rgb(theme.fg[1])).child(batch.label())
+                ))
                 .into_any_element()
         }
         "provider-versions" => long_value(root.last_probes.clone().unwrap_or_default(), theme).into_any_element(),
@@ -1030,7 +1037,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             );
             details = details.children(root.provider_ids().into_iter().map(|id| {
                 let on = root.providers.is_enabled(&project, &id);
-                setting_row(crate::live::provider_label(&id).to_owned(), "", control_button(format!("provider-toggle-{id}"), on_off(on), on, theme)
+                setting_row(crate::live::provider_label(&id).to_owned(), "", toggle_switch(format!("provider-toggle-{id}"), crate::live::provider_label(&id), on, theme)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.toggle_provider(&id);
                         cx.notify();
@@ -1093,16 +1100,17 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "keys.reset" => chip(cx, "settings-key-reset", "初期化", theme, "keys.reset").into_any_element(),
         "server" => div().flex().items_center().gap_2()
             .child(setting_value(settings.status.clone(), theme))
-            .child(if settings.is_running() {
-                chip(cx, "settings-server-toggle", "停止", theme, "settings.stop")
-            } else {
-                chip(cx, "settings-server-toggle", "起動", theme, "settings.start")
-            }).into_any_element(),
+            .child(toggle(cx, "settings-server-toggle", label, settings.is_running(), theme,
+                if settings.is_running() { "settings.stop" } else { "settings.start" }))
+            .into_any_element(),
         "listen-scope" => {
             if settings.lan {
                 subtitle = "信頼できるネットワークで使う".into();
             }
-            chip(cx, "settings-lan", if settings.lan { "同じネットワーク" } else { "この PC だけ" }, theme, "settings.toggleLan").into_any_element()
+            div().flex().items_center().gap_2()
+                .child(hint(if settings.lan { "同じネットワーク" } else { "この PC だけ" }, theme))
+                .child(toggle(cx, "settings-lan", "同じネットワーク", settings.lan, theme, "settings.toggleLan"))
+                .into_any_element()
         }
         "listen-address" => lan_ip_row(settings, theme, cx).into_any_element(),
         "share-qr" => match settings.share_url().and_then(|url| qr::encode(url).ok()) {
@@ -1151,11 +1159,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let service = root.last_service.as_ref().unwrap_or(&data.service);
             div().flex().items_center().gap_2()
                 .child(setting_value(service.label().trim_start_matches("常駐: ").to_owned(), theme))
-                .child(if service.registered {
-                    chip(cx, "service-remove", "解除", theme, "service.remove")
-                } else {
-                    chip(cx, "service-install", "登録", theme, "service.install")
-                }).into_any_element()
+                .child(toggle(cx, "settings-login-startup", label, service.registered, theme,
+                    if service.registered { "service.remove" } else { "service.install" })).into_any_element()
         }
         "history" => {
             if let Some(dropped) = root.last_prune {
@@ -1269,7 +1274,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     subtitle.push_str(&format!(" · {}", flag.source.label()));
                 }
             }
-            toggle(cx, command, on, theme, command).into_any_element()
+            toggle(cx, command, label, on, theme, command).into_any_element()
         }
     };
     div().id(id).debug_selector(move || format!("settings-row-{id}"))
@@ -1357,7 +1362,7 @@ fn model_visibility_groups(
                 provider: ProviderId(provider.clone()),
                 model: model.to_owned(),
             };
-            let targets: Vec<_> = models.keys().map(|model| target(model)).collect();
+            let targets: Vec<_> = models.values().flat_map(|model| model.variant_ids().map(&target)).collect();
             let actions = div().flex().gap_2().my_1()
                 .children([(true, "すべて表示"), (false, "すべて隠す")].into_iter().map(|(visible, label)| {
                     let targets = targets.clone();
@@ -1375,14 +1380,16 @@ fn model_visibility_groups(
                 String::new()
             };
             group = group.children(models.into_iter().filter(|(_, model)| {
-                model.id.to_lowercase().contains(&query) || model.name.to_lowercase().contains(&query)
+                model.name.to_lowercase().contains(&query)
+                    || model.variant_ids().any(|id| id.to_lowercase().contains(&query))
             }).map(|(key, model)| {
-                let scoped = target(key);
-                let hidden = prefs.is_scoped_hidden(&scoped, model.resolved_id.as_deref());
-                setting_row(model.display_name().to_owned(), "",
-                    control_button(format!("{id}-{key}"), if hidden { "非表示" } else { "表示" }, !hidden, theme)
+                let targets: Vec<_> = model.variant_ids().map(&target).collect();
+                let hidden = prefs.is_catalog_model_hidden(model, &target);
+                let name = model.display_name();
+                setting_row(name.to_owned(), "",
+                    toggle_switch(format!("{id}-{key}"), name, !hidden, theme)
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                            root.last_error = root.set_group_model_visibility(std::slice::from_ref(&scoped), hidden).err();
+                            root.last_error = root.set_group_model_visibility(&targets, hidden).err();
                             cx.notify();
                         })), theme)
             }));
@@ -1390,14 +1397,14 @@ fn model_visibility_groups(
         groups.push(group);
     }
     let unavailable: Vec<_> = prefs.hidden.iter().filter(|id| !root.models.entries.iter()
-        .any(|entry| entry.models.iter().any(|model| model.id == **id || model.resolved_id.as_ref() == Some(id))))
+        .any(|entry| entry.models.iter().any(|model| model.matches_id(id))))
         .cloned().collect();
     if !unavailable.is_empty() {
         let id = "model-group-unavailable";
         let group = collapsible_group(id, format!("取得できていないモデル · {} 件", unavailable.len()), &root.settings, theme, cx);
         groups.push(group.when(root.settings.expanded_groups.contains(id), |group| {
             group.children(unavailable.into_iter().map(|model| setting_row(model.clone(), "",
-                control_button(format!("{id}-{model}"), "非表示", false, theme)
+                toggle_switch(format!("{id}-{model}"), &model, false, theme)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.last_error = root.set_model_visibility(&model, true).err();
                         cx.notify();
@@ -1448,8 +1455,26 @@ fn lan_ip_row(settings: &Settings, theme: Theme, cx: &mut Context<crate::root::R
         }))
 }
 
-fn on_off(on: bool) -> &'static str {
-    if on { "オン" } else { "オフ" }
+pub(crate) fn toggle_switch(
+    id: impl Into<SharedString>,
+    label: &str,
+    on: bool,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    let knob = format!("{id}-knob");
+    let state = if on { "オン" } else { "オフ" };
+    div().id(id.clone()).debug_selector(move || id.to_string())
+        .w(px(36.)).h(px(20.)).px(px(3.))
+        .flex().items_center().flex_shrink_0()
+        .when(on, |track| track.justify_end())
+        .tab_index(1).cursor_pointer()
+        .rounded(px(10.)).border_1().border_color(rgb(if on { theme.accent } else { theme.line_strong }))
+        .focus(move |style| style.border_color(rgb(theme.ring)))
+        .bg(rgb(if on { theme.accent } else { theme.bg[2] }))
+        .tooltip(crate::theme::tooltip(format!("{label} · {state}")))
+        .child(div().id(SharedString::from(knob.clone())).debug_selector(move || knob.clone())
+            .size(px(12.)).rounded(px(6.)).bg(rgb(if on { theme.on_accent } else { theme.fg[1] })))
 }
 
 pub(crate) fn control_button(
@@ -1471,11 +1496,12 @@ pub(crate) fn control_button(
 fn toggle(
     cx: &mut Context<crate::root::RootView>,
     id: &'static str,
+    label: &'static str,
     on: bool,
     theme: Theme,
     command: &'static str,
 ) -> impl IntoElement {
-    control_button(id, on_off(on), on, theme).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+    toggle_switch(id, label, on, theme).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
         let _ = this.dispatch(command);
         this.refresh_frame(cx);
         cx.notify();
@@ -1529,6 +1555,30 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn switch_moves_its_knob_and_can_be_activated_with_space(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.dispatch("settings.open").unwrap();
+            root.settings.select_page(Page::General);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(980.), px(760.)));
+        let id = "workspace.toggleGrouping";
+        let knob = "workspace.toggleGrouping-knob";
+        cx.update(|window, cx| window.draw(cx).clear());
+        let track = cx.debug_bounds(id).unwrap();
+        assert!(cx.debug_bounds(knob).unwrap().center().x < track.center().x);
+        cx.simulate_click(track.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(view.read_with(cx, |root, _| root.workspace_grouped()));
+        assert!(cx.debug_bounds(knob).unwrap().center().x > track.center().x);
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("space").unwrap() });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(!view.read_with(cx, |root, _| root.workspace_grouped()));
+        assert!(cx.debug_bounds(knob).unwrap().center().x < track.center().x);
+    }
+
+    #[gpui::test]
     fn model_groups_start_collapsed_and_filter_only_the_open_group(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::{agent::location::Location, model_catalog::{Model, ModelList, ModelState}};
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -1549,6 +1599,7 @@ mod tests {
                         is_default: index == 0,
                         efforts: vec![],
                         default_effort: None,
+                        variants: Vec::new(),
                     }).collect(),
                 }).collect();
             root
@@ -1812,9 +1863,4 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn switches_use_short_labels() {
-        assert_eq!(on_off(false), "オフ");
-        assert_eq!(on_off(true), "オン");
-    }
 }

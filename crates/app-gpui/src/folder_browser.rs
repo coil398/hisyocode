@@ -350,7 +350,7 @@ impl RootView {
         folder.request = Some(FolderRequest::Navigate(path));
     }
 
-    pub(super) fn select_browser_folder(&mut self, path: String) {
+    pub(in crate::root) fn select_browser_folder(&mut self, path: String) {
         let location = self.folder_browser_location();
         let path = match location {
             Location::Native => Ok(path),
@@ -359,10 +359,15 @@ impl RootView {
             }
         };
         match path {
-            Ok(path) if self.workspace_editor.is_some() => self.apply_workspace_folder(path),
             Ok(path) => {
-                self.set_fresh_folder(path);
-                self.focus_composer();
+                let remote = self.folder_browser_remote().map(str::to_owned);
+                self.record_recent_folder(&location, remote.as_deref(), &path);
+                if self.workspace_editor.is_some() {
+                    self.apply_workspace_folder(path);
+                } else {
+                    self.set_fresh_folder(path);
+                    self.focus_composer();
+                }
             }
             Err(error) => self.picker.folder.error = Some(error),
         }

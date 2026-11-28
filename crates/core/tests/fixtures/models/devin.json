@@ -1,6 +1,8 @@
 {
   "families": [
     {
+      "family_label": "Adaptive",
+      "family_uid": "Adaptive",
       "slug": "adaptive",
       "variants": [
         {
@@ -10,15 +12,119 @@
       ]
     },
     {
-      "slug": "swe-2.1",
+      "family_label": "Claude Fable 5.2",
+      "family_uid": "claude-fable-5-2",
+      "slug": "claude-fable-5.2",
       "variants": [
         {
-          "model_uid": "swe-2-1-medium",
-          "label": "SWE-2.1 Medium"
+          "model_uid": "claude-fable-5-2-medium",
+          "label": "Claude Fable 5.2 Medium"
         },
         {
-          "model_uid": "swe-2-1",
-          "label": "SWE-2.1"
+          "model_uid": "claude-fable-5-2-low",
+          "label": "Claude Fable 5.2 Low"
+        },
+        {
+          "model_uid": "claude-fable-5-2-high",
+          "label": "Claude Fable 5.2 High"
+        },
+        {
+          "model_uid": "claude-fable-5-2-xhigh",
+          "label": "Claude Fable 5.2 XHigh"
+        },
+        {
+          "model_uid": "claude-fable-5-2-max",
+          "label": "Claude Fable 5.2 Max"
+        },
+        {
+          "model_uid": "claude-fable-5-2-low-fast",
+          "label": "Claude Fable 5.2 Low Fast"
+        },
+        {
+          "model_uid": "claude-fable-5-2-medium-fast",
+          "label": "Claude Fable 5.2 Medium Fast"
+        },
+        {
+          "model_uid": "claude-fable-5-2-high-fast",
+          "label": "Claude Fable 5.2 High Fast"
+        },
+        {
+          "model_uid": "claude-fable-5-2-xhigh-fast",
+          "label": "Claude Fable 5.2 XHigh Fast"
+        },
+        {
+          "model_uid": "claude-fable-5-2-max-fast",
+          "label": "Claude Fable 5.2 Max Fast"
+        }
+      ]
+    },
+    {
+      "family_label": "GPT-6.2 Astra",
+      "family_uid": "gpt-6-2-astra",
+      "slug": "gpt-6.2-astra",
+      "variants": [
+        {
+          "model_uid": "gpt-6-2-astra-medium",
+          "label": "GPT-6.2 Astra Medium Thinking"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-low",
+          "label": "GPT-6.2 Astra Low Thinking"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-high",
+          "label": "GPT-6.2 Astra High Thinking"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-xhigh",
+          "label": "GPT-6.2 Astra XHigh Thinking"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-max",
+          "label": "GPT-6.2 Astra Max Thinking"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-low-priority",
+          "label": "GPT-6.2 Astra Low Thinking Fast"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-medium-priority",
+          "label": "GPT-6.2 Astra Medium Thinking Fast"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-high-priority",
+          "label": "GPT-6.2 Astra High Thinking Fast"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-xhigh-priority",
+          "label": "GPT-6.2 Astra XHigh Thinking Fast"
+        },
+        {
+          "model_uid": "gpt-6-2-astra-max-priority",
+          "label": "GPT-6.2 Astra Max Thinking Fast"
+        }
+      ]
+    },
+    {
+      "family_label": "Claude Opus 4.6",
+      "family_uid": "claude-opus-4.6",
+      "slug": "claude-opus-4.6",
+      "variants": [
+        {
+          "model_uid": "claude-opus-4-6",
+          "label": "Claude Opus 4.6"
+        },
+        {
+          "model_uid": "claude-opus-4-6-thinking",
+          "label": "Claude Opus 4.6 Thinking"
+        },
+        {
+          "model_uid": "claude-opus-4-6-1m",
+          "label": "Claude Opus 4.6 1M"
+        },
+        {
+          "model_uid": "claude-opus-4-6-thinking-1m",
+          "label": "Claude Opus 4.6 Thinking 1M"
         }
       ]
     }

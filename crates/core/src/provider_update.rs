@@ -1,4 +1,4 @@
-//! 導入元に合わせて、プロバイダーの更新をアプリ内端末で起動する。
+//! 導入元に合わせてプロバイダーの更新コマンドを選ぶ。
 
 use crate::agent::location::{self, LaunchSpec, Location};
 use crate::provider_login::{self, ProviderLogin};
@@ -24,10 +24,18 @@ pub fn is_newer(latest: &str, installed: &str) -> bool {
         .is_some_and(|(latest, installed)| latest > installed)
 }
 
-fn version(text: &str) -> Option<([u64; 3], bool)> {
+pub fn same_version(before: &str, after: &str) -> bool {
+    match (version_token(before), version_token(after)) {
+        (Some((before, _, _)), Some((after, _, _))) => before == after,
+        _ => before.trim() == after.trim(),
+    }
+}
+
+fn version_token(text: &str) -> Option<(&str, [u64; 3], bool)> {
     text.split_whitespace().find_map(|token| {
         let token = token.trim_matches(|ch: char| matches!(ch, '(' | ')' | ',' | '"' | '\''));
-        let clean = token.trim_start_matches('v').split('+').next()?;
+        let token = token.trim_start_matches('v');
+        let clean = token.split('+').next()?;
         let (core, stable) = clean
             .split_once('-')
             .map_or((clean, true), |(core, _)| (core, false));
@@ -37,8 +45,12 @@ fn version(text: &str) -> Option<([u64; 3], bool)> {
             numbers.next()?.parse().ok()?,
             numbers.next()?.parse().ok()?,
         ];
-        numbers.next().is_none().then_some((version, stable))
+        numbers.next().is_none().then_some((token, version, stable))
     })
+}
+
+fn version(text: &str) -> Option<([u64; 3], bool)> {
+    version_token(text).map(|(_, number, stable)| (number, stable))
 }
 
 fn locate(place: &Location, program: &str) -> Option<(String, String)> {
@@ -89,11 +101,17 @@ fn npm_prefix(path: &str, package: &str) -> Option<String> {
     .then(|| prefix.strip_suffix("/lib").unwrap_or(prefix).to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PackageManager {
+    Brew,
+    Npm,
+}
+
 pub fn launch(
     kind: ProviderLogin,
     place: &Location,
     installed: &str,
-) -> Result<LaunchSpec, String> {
+) -> Result<(LaunchSpec, Option<PackageManager>), String> {
     let command = provider_login::login_cmd(kind);
     let cli = if matches!(place, Location::Native) {
         &command.program
@@ -122,13 +140,15 @@ pub fn launch(
         }
         npm_prefix(&normalized, package)
     });
-    let (program, args) = if let Some((prefix, flag, entry)) = brew_install(&normalized) {
+    let (program, args, manager) = if let Some((prefix, flag, entry)) = brew_install(&normalized) {
         (
             format!("{prefix}/bin/brew"),
             vec!["upgrade".into(), flag.into(), entry.into()],
+            Some(PackageManager::Brew),
         )
     } else if let Some((prefix, package)) = prefix.zip(package) {
-        npm_command(place, &prefix, package)?
+        let (program, args) = npm_command(place, &prefix, package)?;
+        (program, args, Some(PackageManager::Npm))
     } else {
         let args: &[&str] = match kind {
             ProviderLogin::Codex
@@ -146,15 +166,15 @@ pub fn launch(
         {
             return Err("この導入方法の更新コマンドを確認できない".into());
         }
-        (path, args.iter().map(|arg| (*arg).into()).collect())
+        (path, args.iter().map(|arg| (*arg).into()).collect(), None)
     };
-    match place {
-        Location::Native => Ok(LaunchSpec {
+    let spec = match place {
+        Location::Native => LaunchSpec {
             program,
             args,
             cwd: None,
             env: Vec::new(),
-        }),
+        },
         Location::Wsl { distro } => {
             let command = std::iter::once(program.as_str())
                 .chain(args.iter().map(String::as_str))
@@ -165,9 +185,10 @@ pub fn launch(
                 .map(|path| format!("export PATH={}; ", provider_login::shell_quote(&path)))
                 .unwrap_or_default();
             let script = format!("{path}cd && exec {command}");
-            location::wsl_shell_launch(distro, "/", &script).map_err(|err| err.to_string())
+            location::wsl_shell_launch(distro, "/", &script).map_err(|err| err.to_string())?
         }
-    }
+    };
+    Ok((spec, manager))
 }
 
 fn npm_command(
@@ -201,14 +222,29 @@ fn npm_command(
     Ok((npm, update.into()))
 }
 
-pub fn check_grok(place: &Location) -> Option<String> {
-    let cmd = provider_login::login_cmd(ProviderLogin::Grok);
+pub fn check_cli(kind: ProviderLogin, place: &Location) -> Option<String> {
+    let cmd = provider_login::login_cmd(kind);
     let cli = if matches!(place, Location::Native) {
         &cmd.program
     } else {
         cmd.official_name
     };
-    let result = provider_status::run(place, cli, &["update", "--check"])?;
+    // Some versions install immediately without a documented check-only option.
+    let help = provider_status::run(place, cli, &["update", "--help"])?;
+    if !help.success {
+        return None;
+    }
+    let flag = help.output.lines().find_map(|line| {
+        let mut options = line.split_whitespace();
+        let first = options.next()?.trim_end_matches(',');
+        let option = if first.starts_with('-') && !first.starts_with("--") {
+            options.next()?.trim_end_matches(',')
+        } else {
+            first
+        };
+        matches!(option, "--check" | "--check-only").then_some(option)
+    })?;
+    let result = provider_status::run(place, cli, &["update", flag])?;
     if !result.success {
         return None;
     }
@@ -317,8 +353,11 @@ printf '%s\n' 'fake npm output'
             write(
                 &bin.join("grok"),
                 r#"#!/bin/sh
-[ "$*" = 'update --check' ] || exit 7
-printf '%s\n' 'Update available: 1.2.3'
+case "$*" in
+    'update --help') printf '%s\n' '  --check  Check without installing' ;;
+    'update --check') printf '%s\n' 'Update available: 1.2.3' ;;
+    *) exit 7 ;;
+esac
 "#,
             );
             let result = crate::sys::cmd(std::env::current_exe().unwrap())
@@ -344,15 +383,16 @@ printf '%s\n' 'Update available: 1.2.3'
             return;
         };
         let place = Location::Native;
-        assert_eq!(check_grok(&place).as_deref(), Some("1.2.3"));
+        assert_eq!(check_cli(ProviderLogin::Grok, &place).as_deref(), Some("1.2.3"));
         let initial = provider_status::probe(ProviderLogin::Codex, &place);
         assert_eq!(initial.version.as_deref(), Some("codex-cli 10.2.0"));
-        let spec = launch(
+        let (spec, manager) = launch(
             ProviderLogin::Codex,
             &place,
             initial.version.as_deref().unwrap(),
         )
         .unwrap();
+        assert_eq!(manager, Some(PackageManager::Npm));
         assert_eq!(
             spec.program,
             Path::new(&prefix).join("bin/npm").display().to_string()

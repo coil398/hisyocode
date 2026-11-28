@@ -130,6 +130,7 @@ fn search_score(row: &ModelRow, query: &str) -> Option<i32> {
         row.model.id.to_lowercase(),
     ]);
     fields.extend(row.model.resolved_id.as_deref().map(str::to_lowercase));
+    fields.extend(row.model.variants.iter().map(|variant| variant.id.to_lowercase()));
     let mut total = 1;
     for word in query.split_whitespace() {
         let score = fields
@@ -437,6 +438,11 @@ impl RootView {
     }
 
     fn chosen_effort(&self) -> Option<String> {
+        if let Some(variant) = self.current_model().zip(self.current_model_id())
+            .and_then(|(model, id)| model.variant(&id))
+        {
+            return variant.effort.clone();
+        }
         if self.new_thread.open {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
@@ -465,9 +471,33 @@ impl RootView {
     }
 
     fn current_effort(&self) -> Option<String> {
-        self.current_model()?
-            .effort_or_default(self.chosen_effort().as_deref())
-            .map(str::to_owned)
+        let model = self.current_model()?;
+        if let Some(variant) = self.current_model_id().as_deref().and_then(|id| model.variant(id)) {
+            return variant.effort.clone();
+        }
+        model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned)
+    }
+
+    fn model_variant(&self, row: &ModelRow) -> Option<&hisyocode_core::model_catalog::ModelVariant> {
+        if self.composer_provider().as_ref() != Some(&row.provider) {
+            return None;
+        }
+        let model = self.current_model()?;
+        if model.id != row.model.id {
+            return None;
+        }
+        model.variant(&self.current_model_id()?)
+    }
+
+    fn set_variant_id(&mut self, id: String) {
+        if self.new_thread.open {
+            self.composer.set_model(Some(id));
+            self.composer.effort = None;
+        } else if let Some(key) = self.displayed_key() {
+            let options = self.turn_options.entry(key).or_default();
+            options.model = Some(id);
+            options.effort = None;
+        }
     }
 
     pub fn current_permission(&self) -> PermissionMode {
@@ -514,12 +544,21 @@ impl RootView {
     }
 
     fn set_effort(&mut self, effort: String) {
+        if !self.new_thread.open && !self.live_model_options_supported() {
+            return;
+        }
+        if let Some(model) = self.current_model().filter(|model| !model.variants.is_empty()) {
+            let fast = self.current_model_id().as_deref()
+                .and_then(|id| model.variant(id)).is_some_and(|variant| variant.fast);
+            if let Some(variant) = model.variant_for(Some(&effort), fast) {
+                self.set_variant_id(variant.id.clone());
+            }
+            return;
+        }
         if self.new_thread.open {
             self.composer.effort = Some(parse_reasoning_effort(effort));
-        } else if self.live_model_options_supported() {
-            if let Some(key) = self.displayed_key() {
-                self.turn_options.entry(key).or_default().effort = Some(effort);
-            }
+        } else if let Some(key) = self.displayed_key() {
+            self.turn_options.entry(key).or_default().effort = Some(effort);
         }
     }
 
@@ -556,7 +595,7 @@ impl RootView {
             .into_iter()
             .flat_map(|entry| &entry.models)
             .filter(|model| {
-                !prefs.is_scoped_hidden(&self.scoped_model(&tab.id, &model.id), model.resolved_id.as_deref())
+                !prefs.is_catalog_model_hidden(model, |id| self.scoped_model(&tab.id, id))
                     && seen.insert(&model.id)
             })
             .map(|model| ModelRow {
@@ -705,17 +744,23 @@ impl RootView {
                     .model
                     .effort_or_default(self.chosen_effort().as_deref())
                     .map(str::to_owned);
+                let grouped = !row.model.variants.is_empty();
+                let model_id = if grouped && same {
+                    self.current_model_id().unwrap_or(row.model.id)
+                } else {
+                    row.model.variant_for(effort.as_deref(), false)
+                        .map_or_else(|| row.model.id.clone(), |variant| variant.id.clone())
+                };
+                let effort = if grouped { None } else { effort };
                 if self.new_thread.open {
                     self.new_thread.provider = Some(row.provider.clone());
-                    self.composer.set_model(Some(row.model.id));
+                    self.composer.set_model(Some(model_id));
                     if !same {
                         self.composer.effort = effort.map(parse_reasoning_effort);
                     }
                     let permissions = self.composer_permissions();
                     if !permissions.contains(&self.composer.permission) {
-                        self.composer.permission = permissions
-                            .first()
-                            .cloned()
+                        self.composer.permission = permissions.first().cloned()
                             .unwrap_or(PermissionMode::Supervised);
                     }
                 } else if !same {
@@ -724,7 +769,7 @@ impl RootView {
                     }
                     if let Some(key) = self.displayed_key() {
                         let options = self.turn_options.entry(key).or_default();
-                        options.model = Some(row.model.id);
+                        options.model = Some(model_id);
                         options.effort = effort;
                     }
                 }
@@ -759,7 +804,9 @@ impl RootView {
             return;
         }
         let chosen = self.chosen_effort();
-        let selected = row.model.effort_or_default(chosen.as_deref());
+        let variant = self.model_variant(row);
+        let selected = variant.map_or_else(|| row.model.effort_or_default(chosen.as_deref()),
+            |variant| variant.effort.as_deref());
         self.picker.effort_highlight = row.model.efforts.iter()
             .position(|level| Some(level.as_str()) == selected)
             .unwrap_or(0);
@@ -775,6 +822,13 @@ impl RootView {
             self.set_effort(effort.clone());
             self.picker.focus = PickerFocus::Effort;
             self.picker.effort_highlight = effort_index;
+        }
+    }
+
+    fn pick_model_fast(&mut self, row_index: usize, row: &ModelRow, id: String) {
+        if (self.new_thread.open || self.live_model_options_supported())
+            && self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
+            self.set_variant_id(id);
         }
     }
 
@@ -1159,9 +1213,11 @@ impl RootView {
             initial_prompt: None,
             resume_native_id: None,
             fork_from_native_id: None,
-            effort: self
-                .chosen_effort()
-                .filter(|effort| self.effort_levels().contains(effort)),
+            effort: self.chosen_effort().filter(|effort| {
+                self.current_model().is_some_and(|model| {
+                    model.variants.is_empty() && model.efforts.contains(effort)
+                })
+            }),
             location: self.composer_location(),
         };
         Ok((provider, params))
@@ -1347,6 +1403,7 @@ mod tests {
             resolved_id: None,
             efforts: vec!["low".into(), "high".into()],
             default_effort: None,
+            variants: Vec::new(),
         }
     }
 
@@ -1365,6 +1422,7 @@ mod tests {
             id: "sol".into(), resolved_id: Some("gpt-6.2-sol".into()), name: "GPT-6.2-Sol".into(),
             is_default: false, efforts: Vec::new(),
             default_effort: None,
+            variants: Vec::new(),
         }]);
         assert_eq!(root.current_model_label().as_deref(), Some("GPT-6.2-Sol"));
         root.list.sessions[0].model.model = Some("unknown-model".into());
@@ -1530,6 +1588,7 @@ mod tests {
         let fixture = |id, levels: &[&str], default: Option<&str>| Model {
             efforts: levels.iter().map(|level| (*level).into()).collect(),
             default_effort: default.map(str::to_owned),
+            variants: Vec::new(),
             ..model(id, id, false)
         };
         catalog(&mut root, "codex", Location::Native, vec![
@@ -1770,6 +1829,39 @@ mod tests {
             assert_eq!(params.location, Location::Native);
             assert_eq!(params.additional_folders, ["/shared data"]);
         });
+    }
+
+    #[test]
+    fn variant_selection_sends_the_exact_wire_id_instead_of_a_separate_effort() {
+        use hisyocode_core::model_catalog::ModelVariant;
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        let devin = ProviderId("devin".into());
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: devin.clone(), ..root.live.providers[0].clone()
+        });
+        let grouped = Model {
+            variants: [("low", false, "regular-low"), ("high", false, "regular-high"),
+                ("low", true, "priority-low"), ("high", true, "priority-high")]
+                .into_iter().map(|(effort, fast, id)| ModelVariant {
+                    id: id.into(), effort: Some(effort.into()), fast,
+                }).collect(),
+            default_effort: Some("low".into()),
+            ..model("regular-low", "Grouped", false)
+        };
+        catalog(&mut root, "devin", Location::Native, vec![grouped.clone()]);
+        root.open_new_thread().unwrap();
+        root.set_fresh_folder(std::env::temp_dir().display().to_string());
+        let row = ModelRow { provider: devin.clone(), model: grouped, favorite: false };
+        root.pick_model_effort(0, &row, 1);
+        assert_eq!(root.current_model_id().as_deref(), Some("regular-high"));
+        root.pick_model_fast(0, &row, "priority-high".into());
+        root.pick_model_effort(0, &row, 0);
+        assert_eq!(root.current_effort().as_deref(), Some("low"));
+        let (provider, params) = root.fresh_start_params().unwrap();
+        assert_eq!(provider, devin);
+        assert_eq!(params.model.as_deref(), Some("priority-low"));
+        assert_eq!(params.effort, None);
     }
 
     #[test]
