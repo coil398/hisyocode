@@ -9,7 +9,7 @@ use gpui::{
     App, Context, Corner, DispatchPhase, Div, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, HighlightStyle,
     LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
     ShapedLine, SharedString, Stateful, StyledText, Task, TextLayout, TextStyle, UTF16Selection, UnderlineStyle, WhiteSpace,
-    Window,
+    Window, WrappedLineLayout,
 };
 
 use super::{Focus, RootView, Theme};
@@ -17,6 +17,45 @@ use super::{Focus, RootView, Theme};
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
 #[cfg(any(windows, test))]
 const IME_ENTER_GRACE: Duration = Duration::from_millis(80);
+
+#[cfg(windows)]
+mod windows_ime {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::GetFocus,
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_NCDESTROY},
+        },
+    };
+
+    pub(super) fn observe_composition_end() {
+        // Called by GPUI's input handler on the UI thread when the focused window receives preedit.
+        unsafe {
+            let hwnd = GetFocus();
+            if !hwnd.is_null() {
+                SetWindowSubclass(hwnd, Some(ime_window_proc), 0, 0);
+            }
+        }
+    }
+
+    unsafe extern "system" fn ime_window_proc(
+        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
+    ) -> LRESULT {
+        unsafe {
+            if message == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(ime_window_proc), id);
+            }
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
+            if message == WM_IME_ENDCOMPOSITION {
+                // GPUI 0.2.2 forwards an empty WM_IME_COMPOSITION to the input handler,
+                // but leaves WM_IME_ENDCOMPOSITION to DefWindowProc.
+                DefSubclassProc(hwnd, WM_IME_COMPOSITION, 0, 0);
+            }
+            result
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputField {
@@ -189,30 +228,34 @@ struct TextRows {
 
 impl TextRows {
     fn from_layout(text: &str, layout: &TextLayout) -> Self {
-        let height = layout.line_height();
-        let mut rows = Vec::new();
+        let mut result = Self { rows: Vec::new(), height: layout.line_height() };
         let mut origin = layout.bounds().origin;
         let mut line_start = 0;
         for line in text.split('\n') {
             let Some(shaped) = layout.line_layout_for_index(line_start) else { break };
-            let mut start = line_start;
             let line_end = line_start + line.len();
-            for end in shaped.wrap_boundaries().iter().map(|boundary| {
-                line_start + shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index
-            }).take_while(|end| *end < line_end).chain([line_end]) {
-                rows.push(TextRow {
-                    range: start..end,
-                    origin,
-                    layout: RowLayout::Wrapped(shaped.unwrapped_layout.clone()),
-                    line_start,
-                    soft_end: end < line_end,
-                });
-                origin.y += height;
-                start = end;
-            }
+            result.push_wrapped_line(line_start..line_end, &shaped, &mut origin);
             line_start = line_end + 1;
         }
-        Self { rows, height }
+        result
+    }
+
+    fn push_wrapped_line(&mut self, range: Range<usize>, layout: &WrappedLineLayout, origin: &mut Point<Pixels>) {
+        let mut start = range.start;
+        let ends = layout.wrap_boundaries().iter().map(|boundary| {
+            range.start + layout.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index
+        });
+        for end in ends.take_while(|end| *end < range.end).chain([range.end]) {
+            self.rows.push(TextRow {
+                range: start..end,
+                origin: *origin,
+                layout: RowLayout::Wrapped(layout.unwrapped_layout.clone()),
+                line_start: range.start,
+                soft_end: end < range.end,
+            });
+            origin.y += self.height;
+            start = end;
+        }
     }
 
     fn row_at(&self, caret: Caret) -> Option<usize> {
@@ -438,6 +481,30 @@ struct PaintedInput {
     layout: TextLayout,
     rows: TextRows,
     style: TextStyle,
+    width: Pixels,
+    #[cfg(test)]
+    caret_bounds: Option<Bounds<Pixels>>,
+}
+
+impl PaintedInput {
+    fn shape_rows(&self, text: &str, window: &Window) -> Option<TextRows> {
+        let lines = window.text_system().shape_text(
+            text.to_owned().into(),
+            self.style.font_size.to_pixels(window.rem_size()),
+            &[self.style.to_run(text.len())],
+            (self.style.white_space == WhiteSpace::Normal).then_some(self.width),
+            self.style.line_clamp,
+        ).ok()?;
+        let mut rows = TextRows { rows: Vec::new(), height: self.rows.height };
+        let mut origin = self.layout.bounds().origin;
+        let mut start = 0;
+        for line in lines {
+            let end = start + line.len();
+            rows.push_wrapped_line(start..end, &line, &mut origin);
+            start = end + 1;
+        }
+        Some(rows)
+    }
 }
 
 struct InputSelection {
@@ -568,6 +635,8 @@ fn input_field_with_filter(
     let layout = text.layout().clone();
     let left_layout = layout.clone();
     let right_layout = layout.clone();
+    let left_text = visible.clone();
+    let right_text = visible.clone();
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
@@ -591,10 +660,10 @@ fn input_field_with_filter(
         .when(field != InputField::Terminal, |element| {
             element
                 .on_mouse_down(MouseButton::Left, cx.listener(move |root, event, window, cx| {
-                    root.press_text_field(field, left_filter.as_deref(), &left_layout, event, window, cx);
+                    root.press_text_field(field, left_filter.as_deref(), (&left_text, &left_layout), event, window, cx);
                 }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |root, event, window, cx| {
-                    root.press_text_field(field, right_filter.as_deref(), &right_layout, event, window, cx);
+                    root.press_text_field(field, right_filter.as_deref(), (&right_text, &right_layout), event, window, cx);
                 }))
         })
         .child(if single_line {
@@ -620,11 +689,11 @@ fn input_field_with_filter(
                     if window.is_window_active() {
                         rows.paint_selection(selection.range(), rgba((theme.accent << 8) | 0x59), window);
                     }
-                    if selection.range().is_empty() && root.text_input.caret.visible(field, window.is_window_active()) {
-                        window.paint_quad(fill(
-                            Bounds::new(caret_position, size(px(2.), layout.line_height())),
-                            rgb(theme.accent),
-                        ));
+                    let caret_bounds = (selection.range().is_empty()
+                        && root.text_input.caret.visible(field, window.is_window_active()))
+                        .then(|| Bounds::new(caret_position, size(px(2.), layout.line_height())));
+                    if let Some(bounds) = caret_bounds {
+                        window.paint_quad(fill(bounds, rgb(theme.accent)));
                     }
                     let style = window.text_style();
                     entity.update(cx, |root, cx| {
@@ -646,7 +715,11 @@ fn input_field_with_filter(
                                 cx.notify();
                             }
                         }
-                        input.painted = Some(PaintedInput { field, text: visible, layout, rows, style });
+                        input.painted = Some(PaintedInput {
+                            field, text: visible, layout, rows, style, width: bounds.size.width,
+                            #[cfg(test)]
+                            caret_bounds,
+                        });
                     });
                 },
             )
@@ -797,6 +870,16 @@ impl RootView {
         let _ = (field, cx);
     }
 
+    fn cancel_composition(&mut self, field: InputField, cx: &mut Context<Self>) {
+        if self.composition_for(Some(field)).is_some() {
+            self.text_input.composition = None;
+            self.note_composition_end(field, cx);
+            self.text_input.reveal_caret = true;
+            self.reset_text_caret();
+            cx.notify();
+        }
+    }
+
     fn composition_for(&self, field: Option<InputField>) -> Option<&Composition> {
         self.text_input
             .composition
@@ -924,7 +1007,7 @@ impl RootView {
         &mut self,
         field: InputField,
         filter: Option<&str>,
-        layout: &TextLayout,
+        (displayed, layout): (&str, &TextLayout),
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -960,8 +1043,15 @@ impl RootView {
         let (text, previous, marked) = self.current_input(field);
         let extend = same_field && event.modifiers.shift && event.button == MouseButton::Left;
         let count = if event.button == MouseButton::Right { 1 } else { event.click_count };
-        let rows = TextRows::from_layout(text, layout);
-        let hit = rows.hit(event.position, count < 2 || extend);
+        let closest = count < 2 || extend;
+        let hit = if text == displayed {
+            TextRows::from_layout(text, layout).hit(event.position, closest)
+        } else {
+            // A native IME edit can arrive between painting and dispatching this click.
+            self.text_input.painted.as_ref().filter(|value| value.field == field)
+                .and_then(|painted| painted.shape_rows(text, window))
+                .map_or(previous.head, |rows| rows.hit(event.position, closest))
+        };
         let (drag, selection) = SelectionDrag::start(text, previous, hit, count, extend);
         let select = if event.button == MouseButton::Right
             && !previous.range().is_empty() && (previous.range().contains(&hit.byte) || hit.byte == previous.range().end)
@@ -973,6 +1063,7 @@ impl RootView {
         if marked.is_some() {
             self.commit_input(field, text.to_owned(), select.head.byte);
         }
+        self.ime_key_up();
         self.set_input_selection(field, select, None);
         if event.button == MouseButton::Right {
             self.text_input.menu = Some(EditMenu { field, position: event.position });
@@ -1156,9 +1247,11 @@ impl RootView {
             _ => return false,
         };
         let at = selection.head.byte;
-        let rows = self.text_input.painted.as_ref()
-            .filter(|value| value.field == field && value.text.as_ref() == text)
-            .map(|value| &value.rows);
+        let painted = self.text_input.painted.as_ref().filter(|value| value.field == field);
+        let updated_rows = painted.filter(|value| value.text.as_ref() != text)
+            .and_then(|value| value.shape_rows(text, window));
+        let rows = updated_rows.as_ref().or_else(|| painted.filter(|value| value.text.as_ref() == text)
+            .map(|value| &value.rows));
         let row_index = rows.and_then(|rows| rows.row_at(selection.head));
         let mut vertical_x = None;
         let caret = match key {
@@ -1184,14 +1277,27 @@ impl RootView {
                 }),
             _ => {
                 let Some((rows, index)) = rows.zip(row_index) else { return true };
-                let current = &rows.rows[index];
-                let x = self.text_input.selection.as_ref().and_then(|state| state.vertical_x)
-                    .unwrap_or_else(|| current.x(at) - current.origin.x);
-                vertical_x = Some(x);
-                let next = if key == "up" { index.checked_sub(1) } else { Some(index + 1) };
-                next.and_then(|index| rows.rows.get(index))
-                    .map_or_else(|| if key == "up" { 0.into() } else { text.len().into() },
-                        |row| row.hit(row.origin.x + x, true))
+                let up = key == "up";
+                let adjacent = if up { index.checked_sub(1) } else { Some(index + 1) };
+                let adjacent = adjacent.and_then(|index| rows.rows.get(index));
+                if let Some(row) = adjacent {
+                    let current = &rows.rows[index];
+                    let x = self.text_input.selection.as_ref().and_then(|state| state.vertical_x)
+                        .unwrap_or_else(|| current.x(at) - current.origin.x);
+                    vertical_x = Some(x);
+                    row.hit(row.origin.x + x, true)
+                } else {
+                    let boundary = if up { 0 } else { text.len() };
+                    if !extend && range.is_empty() {
+                        let recalled = if up { self.composer.recall_previous() } else { self.composer.recall_next() };
+                        if recalled {
+                            let end = self.composer.draft.len();
+                            self.set_input_selection(field, Selection::at(end.into()), None);
+                            return true;
+                        }
+                    }
+                    boundary.into()
+                }
             }
         };
         self.set_input_selection(field, selection.to(caret, extend), vertical_x);
@@ -1300,13 +1406,18 @@ impl EntityInputHandler for RootView {
         cx: &mut Context<Self>,
     ) {
         if let Some(field) = self.platform_input_target(window) {
-            let composition = self.composition_for(Some(field));
-            // A platform can clear preedit with an empty replacement.
-            if range.is_none() && text.is_empty() && composition.is_none()
-                && self.current_input(field).1.range().is_empty() {
-                return;
+            // Windows sends an empty replacement when composition disappears.
+            // Restore the committed buffer and selection, including on a second end notification.
+            if range.is_none() && text.is_empty() {
+                if cfg!(any(windows, test)) {
+                    self.cancel_composition(field, cx);
+                    return;
+                }
+                if self.composition_for(Some(field)).is_none() && self.current_input(field).1.range().is_empty() {
+                    return;
+                }
             }
-            if composition.is_some() {
+            if self.composition_for(Some(field)).is_some() {
                 self.note_composition_end(field, cx);
             }
             let (value, start) = self.edit_input(field, range, text);
@@ -1326,27 +1437,29 @@ impl EntityInputHandler for RootView {
         let Some(field) = self.platform_input_target(window) else {
             return;
         };
+        if text.is_empty() {
+            self.cancel_composition(field, cx);
+            return;
+        }
+        if self.composition_for(Some(field)).is_none() {
+            self.ime_key_up();
+            #[cfg(windows)]
+            windows_ime::observe_composition_end();
+        }
         self.reset_text_caret();
         self.text_input.reveal_caret = true;
-        if text.is_empty() {
-            if self.composition_for(Some(field)).is_some() {
-                self.note_composition_end(field, cx);
-            }
-            self.text_input.composition = None;
-        } else {
-            let (value, start) = self.edit_input(field, range, text);
-            let end = start + text.len();
-            let selection = selected.map_or(end..end, |range| {
-                let bytes = byte_range(text, range);
-                start + bytes.start..start + bytes.end
-            });
-            self.text_input.composition = Some(Composition {
-                field,
-                text: value,
-                marked: start..end,
-                selection,
-            });
-        }
+        let (value, start) = self.edit_input(field, range, text);
+        let end = start + text.len();
+        let selection = selected.map_or(end..end, |range| {
+            let bytes = byte_range(text, range);
+            start + bytes.start..start + bytes.end
+        });
+        self.text_input.composition = Some(Composition {
+            field,
+            text: value,
+            marked: start..end,
+            selection,
+        });
         cx.notify();
     }
 
@@ -1363,46 +1476,23 @@ impl EntityInputHandler for RootView {
             .painted
             .as_ref()
             .filter(|value| value.field == field)?;
-        let (text, _, _) = self.current_input(field);
+        let (text, selection, _) = self.current_input(field);
         let bytes = byte_range(text, range);
         let line_height = painted.layout.line_height();
-        let (start, end) = if painted.text.as_ref() == text {
-            let selection = self.current_input(field).1;
-            let position = |byte: usize| {
-                let caret = if byte == selection.head.byte { selection.head } else { byte.into() };
-                painted.rows.position(caret)
-            };
-            (position(bytes.start), position(bytes.end))
+        let updated_rows;
+        let rows = if painted.text.as_ref() == text {
+            &painted.rows
         } else {
             // XIM asks for candidate geometry immediately after delivering preedit.
-            let style = &painted.style;
-            let lines = window
-                .text_system()
-                .shape_text(
-                    text.to_owned().into(),
-                    style.font_size.to_pixels(window.rem_size()),
-                    &[style.to_run(text.len())],
-                    (style.white_space == WhiteSpace::Normal).then_some(bounds.size.width),
-                    style.line_clamp,
-                )
-                .ok()?;
-            let position_for = |mut offset| {
-                let mut origin = painted.layout.bounds().origin;
-                for line in &lines {
-                    if offset <= line.len() {
-                        return line
-                            .position_for_index(offset, line_height)
-                            .map(|position| origin + position);
-                    }
-                    offset -= line.len() + 1;
-                    origin.y += line.size(line_height).height;
-                }
-                None
-            };
-            (position_for(bytes.start), position_for(bytes.end))
+            updated_rows = painted.shape_rows(text, window)?;
+            &updated_rows
         };
-        let start = start.unwrap_or(bounds.origin);
-        let end = end.filter(|end| end.y == start.y).unwrap_or(start);
+        let position = |byte: usize| {
+            let caret = if byte == selection.head.byte { selection.head } else { byte.into() };
+            rows.position(caret)
+        };
+        let start = position(bytes.start).unwrap_or(bounds.origin);
+        let end = position(bytes.end).filter(|end| end.y == start.y).unwrap_or(start);
         Some(Bounds::new(
             start,
             size((end.x - start.x).max(px(1.)), line_height),
@@ -1778,6 +1868,158 @@ mod tests {
             assert_eq!(root.queue_items().len(), 1);
             assert_eq!(root.queue_items()[0].text, "🙂 日本語");
         });
+    }
+
+    #[gpui::test]
+    fn composer_navigation_paints_the_caret_after_ime_commit(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy)]
+        enum Commit { Insert, Replace, Unmark }
+
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        let cases = [Commit::Insert, Commit::Replace, Commit::Unmark].into_iter()
+            .flat_map(|commit| [(commit, false), (commit, true)]);
+        for (commit, trailing_enter) in cases {
+            cx.update(|window, cx| {
+                view.update(cx, |root, cx| {
+                    root.composer.set_draft("甲乙\n丙丁");
+                    cx.notify();
+                });
+                window.draw(cx).clear();
+                let marked = if matches!(commit, Commit::Unmark) { "日本" } else { "に" };
+                input.replace_and_mark_text_in_range(None, marked, None, window, cx);
+                assert!(input.marked_text_range(window, cx).is_some());
+                match commit {
+                    Commit::Insert => input.replace_text_in_range(None, "日本", window, cx),
+                    Commit::Replace => input.replace_text_in_range(Some(5..6), "日本", window, cx),
+                    Commit::Unmark => input.unmark_text(window, cx),
+                }
+                assert!(input.marked_text_range(window, cx).is_none());
+                // The native end notification can follow the result or be the last event.
+                input.replace_text_in_range(None, "", window, cx);
+            });
+            if trailing_enter {
+                cx.simulate_keystrokes("enter");
+            }
+
+            let check_caret = |cx: &mut gpui::VisualTestContext, utf16: usize| {
+                cx.update(|window, cx| window.draw(cx).clear());
+                view.read_with(cx, |root, _| {
+                    assert_eq!(root.composer.draft, "甲乙\n丙丁日本");
+                    let painted = root.text_input.painted.as_ref().unwrap();
+                    let byte = byte_offset(&root.composer.draft, utf16);
+                    let expected = painted.rows.position(byte.into()).unwrap();
+                    let caret = painted.caret_bounds.unwrap();
+                    assert_eq!(caret.origin, expected);
+                    assert_eq!(root.current_input(InputField::Composer).1.range(), byte..byte);
+                    caret.origin
+                })
+            };
+            let committed = check_caret(cx, 7);
+            cx.simulate_keystrokes("left");
+            assert!(check_caret(cx, 6).x < committed.x);
+            cx.simulate_keystrokes("right");
+            assert_eq!(check_caret(cx, 7), committed);
+            cx.simulate_keystrokes("home");
+            let second_line = check_caret(cx, 3);
+            cx.simulate_keystrokes("up");
+            assert!(check_caret(cx, 0).y < second_line.y);
+            cx.simulate_keystrokes("down");
+            assert_eq!(check_caret(cx, 3), second_line);
+            cx.simulate_keystrokes("end");
+            assert_eq!(check_caret(cx, 7), committed);
+
+            let click = view.read_with(cx, |root, _| {
+                let rows = &root.text_input.painted.as_ref().unwrap().rows;
+                rows.position("甲".len().into()).unwrap() + point(px(0.), rows.height / 2.)
+            });
+            cx.simulate_click(click, gpui::Modifiers::default());
+            let clicked = check_caret(cx, 1);
+            assert_eq!(clicked.x, click.x);
+            assert!(clicked.y < committed.y);
+        }
+    }
+
+    #[gpui::test]
+    fn ime_end_restores_the_selection_and_click_uses_the_committed_layout(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("abcd");
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_keystrokes("shift-left shift-left");
+        let bounds = view.read_with(cx, |root, _| root.text_input.painted.as_ref().unwrap().layout.bounds());
+        let mut input = ElementInputHandler::new(bounds, view.clone());
+        cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            input.replace_text_in_range(None, "", window, cx);
+            input.replace_text_in_range(None, "", window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+            let selection = input.selected_text_range(false, window, cx).unwrap();
+            assert_eq!(selection.range, 2..4);
+            assert!(selection.reversed);
+        });
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "abcd"));
+
+        let position = cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(None, "abcdefgh", None, window, cx);
+            window.draw(cx).clear();
+            input.replace_text_in_range(None, "日本語", window, cx);
+            let caret = input.bounds_for_range(3..3, window, cx).unwrap();
+            let position = caret.origin + point(px(0.), caret.size.height / 2.);
+            view.read_with(cx, |root, _| {
+                let painted = root.text_input.painted.as_ref().unwrap();
+                assert_eq!(painted.text.as_ref(), "ababcdefgh");
+                assert_ne!(painted.rows.hit(position, true).byte, "ab日".len());
+            });
+            view.update(cx, |root, cx| assert!(root.on_text_edit_key("up", window, cx)));
+            assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 0..0);
+            position
+        });
+        cx.simulate_click(position, gpui::Modifiers::default());
+        cx.update(|window, cx| {
+            assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 3..3);
+            window.draw(cx).clear();
+        });
+        view.read_with(cx, |root, _| {
+            let painted = root.text_input.painted.as_ref().unwrap();
+            assert_eq!(painted.text.as_ref(), "ab日本語");
+            assert_eq!(painted.caret_bounds.unwrap().origin, painted.rows.position("ab日".len().into()).unwrap());
+        });
+    }
+
+    #[gpui::test]
+    fn composer_arrows_recall_history_only_at_the_outer_rows(cx: &mut TestAppContext) {
+        let draft = "最初\n中間\n最後";
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("送信済み");
+            root.composer.take_sent().unwrap();
+            root.composer.set_draft(draft);
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let check = |cx: &gpui::VisualTestContext, text, byte| {
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.composer.draft, text);
+                assert_eq!(root.current_input(InputField::Composer).1.head.byte, byte);
+            });
+        };
+        cx.simulate_keystrokes("ctrl-home down");
+        check(cx, draft, "最初\n".len());
+        cx.simulate_keystrokes("down");
+        check(cx, draft, "最初\n中間\n".len());
+        cx.simulate_keystrokes("up up shift-up");
+        check(cx, draft, 0);
+        cx.simulate_keystrokes("up");
+        check(cx, "送信済み", "送信済み".len());
+        cx.simulate_keystrokes("down");
+        check(cx, draft, draft.len());
     }
 
     #[gpui::test]
