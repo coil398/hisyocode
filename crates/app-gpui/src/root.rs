@@ -2341,8 +2341,10 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
-                    .when_some(self.sidebar_update(theme, cx), |bar, button| bar.child(button))
             )
+            // 見出しの行を詰めないよう、更新は下の行に出す。
+            .when_some(self.sidebar_update(theme, cx), |sidebar, button| sidebar.child(
+                div().flex().px(crate::theme::SP_2).pt(crate::theme::SP_2).child(button)))
             .child(self.workspace_sidebar_heading(theme, cx));
         let mut list = div()
             .id("sidebar-list")
