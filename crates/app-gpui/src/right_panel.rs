@@ -29,15 +29,21 @@ pub(super) enum PanelTab {
     Browser,
     Artifacts,
     Subagents,
+    Issue,
+    Pull,
+    Actions,
 }
 
 impl PanelTab {
-    const TABS: [(Self, &'static str); 5] = [
+    const TABS: [(Self, &'static str); 8] = [
         (Self::Files, "ファイル"),
         (Self::Diff, "差分"),
         (Self::Browser, "ブラウザ"),
         (Self::Artifacts, "アーティファクト"),
         (Self::Subagents, "サブエージェント"),
+        (Self::Issue, "Issue"),
+        (Self::Pull, "PR"),
+        (Self::Actions, "Actions"),
     ];
 }
 
@@ -103,6 +109,7 @@ impl RootView {
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
+            PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
         };
         div()
             .id("right-panel")
@@ -632,7 +639,7 @@ impl RootView {
     }
 }
 
-fn panel_scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(super) fn panel_scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()

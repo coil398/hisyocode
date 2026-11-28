@@ -28,6 +28,7 @@ pub(crate) enum InputField {
     WorkspaceName,
     FileFilter,
     BrowserAddress,
+    IssueSearch,
     Terminal,
 }
 
@@ -201,6 +202,8 @@ impl RootView {
             Some(InputField::WorkspaceName)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
+        } else if self.focus == Focus::IssueSearch {
+            Some(InputField::IssueSearch)
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
         } else if self.focus == Focus::FileFilter {
@@ -288,6 +291,7 @@ impl RootView {
             InputField::HermesProfile => &self.hermes.profile,
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
+            InputField::IssueSearch => &self.github.search,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
@@ -366,6 +370,7 @@ impl RootView {
             InputField::Find => self.find.set_query(text, self.list.selected_session()),
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
+            InputField::IssueSearch => self.github.search = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {

@@ -7027,7 +7027,7 @@ fn parse_time(v: Option<&Value>) -> Option<u64> {
     v.as_str().and_then(datetime_ms)
 }
 
-fn datetime_ms(s: &str) -> Option<u64> {
+pub(crate) fn datetime_ms(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.len() < 19 {
         return None;

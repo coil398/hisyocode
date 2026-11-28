@@ -227,7 +227,7 @@ impl RootView {
         let tab = self.project_files.preferences.entry(key.clone()).or_default().tab;
         if self.panel_tab().is_some() {
             self.project_files.preferences.get_mut(&key).unwrap().open = false;
-            if matches!(self.focus, Focus::Files | Focus::FileFilter | Focus::BrowserAddress) {
+            if matches!(self.focus, Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch) {
                 self.focus_composer();
             }
         } else {

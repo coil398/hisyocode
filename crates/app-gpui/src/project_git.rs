@@ -150,6 +150,17 @@ impl RootView {
         }
         let project = self.terminal_project()?;
         let repo = self.project_git.branches.as_ref().ok_or("Git リポジトリが無い")?;
+        let root = repo.root.clone();
+        let target = project.clone();
+        self.queue_branch_switch(&project, &root, move || project_git::switch(&target, &name, create))
+    }
+
+    pub(super) fn queue_branch_switch(
+        &mut self,
+        project: &ProjectDirectory,
+        repo_root: &Path,
+        switch: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
@@ -163,14 +174,14 @@ impl RootView {
             };
             busy && ProjectDirectory::new(session.cwd.as_deref().unwrap_or(Path::new("")),
                 self.live.session_location(session)).is_ok_and(|dir| {
-                    dir.cwd.starts_with(&repo.root)
+                    dir.cwd.starts_with(repo_root)
                         && (dir.location == project.location || cfg!(unix))
                 })
         }) {
             return Err("この作業場所でスレッドが実行中".into());
         }
         self.queue_remote(move || {
-            let result = project_git::switch(&project, &name, create);
+            let result = switch();
             Ok(Box::new(move |root| {
                 root.project_git.switching = false;
                 root.project_git.dirty = true;

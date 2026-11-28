@@ -50,6 +50,8 @@ use project_terminal::ProjectTerminals;
 #[path = "right_panel.rs"]
 mod right_panel;
 use right_panel::{PanelTab, RightPanel};
+#[path = "github_panel.rs"]
+mod github_panel;
 
 #[path = "project_files.rs"]
 mod project_files;
@@ -78,6 +80,7 @@ pub enum Focus {
     Files,
     FileFilter,
     BrowserAddress,
+    IssueSearch,
     LoginTerminal,
     Settings,
     Find,
@@ -90,7 +93,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter | Self::BrowserAddress => "files",
+            Self::Files | Self::FileFilter | Self::BrowserAddress | Self::IssueSearch => "files",
             Self::Settings => "settings",
             Self::Find => "find",
         }
@@ -208,6 +211,7 @@ pub struct RootView {
     project_terminals: ProjectTerminals,
     project_files: ProjectFiles,
     right_panel: RightPanel,
+    github: github_panel::GithubPanel,
     slash_skills: Vec<(String, String)>,
     term_base: Option<std::path::PathBuf>,
     new_thread: FreshThread,
@@ -433,6 +437,7 @@ impl RootView {
             project_terminals: ProjectTerminals::default(),
             project_files: ProjectFiles::default(),
             right_panel: RightPanel::default(),
+            github: github_panel::GithubPanel::default(),
             slash_skills: Vec::new(),
             term_base: None,
             new_thread: FreshThread::default(),
@@ -522,6 +527,9 @@ impl RootView {
         }
         if self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
             return self.handle_settings_key(&normalized);
+        }
+        if let Some(result) = self.github_search_key(&normalized) {
+            return result;
         }
         if let Some(result) = self.browser_address_key(&normalized) {
             return result;
@@ -1036,7 +1044,7 @@ impl RootView {
             "focus.prev" => {
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch => Focus::Composer,
                 };
                 Ok(())
             }
@@ -1288,7 +1296,7 @@ impl RootView {
                 _ => {}
             }
         }
-        if (matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress) || self.composer_menu.is_some()
+        if (matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch) || self.composer_menu.is_some()
             || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile))
             || (self.focus == Focus::LoginTerminal && self.terminal_input_focused()))
             && matches!(stroke.as_str(), "ctrl-v" | "cmd-v") {
@@ -3464,6 +3472,9 @@ impl RootView {
         let Some(pending) = self.pending_confirm.take() else {
             return Err("確認するものが無い".into());
         };
+        if pending.command == "github.rerun" {
+            return self.confirm_github_rerun();
+        }
         if pending.command == "thread.rollback" {
             return self.rollback_thread();
         }
@@ -4341,6 +4352,9 @@ impl RootView {
             if let Some(branch) = branch.filter(|branch| !branch.trim().is_empty()) {
                 context = context.child("·").child(thread_header_context(cx, "chip-branch", branch.clone(), branch.clone(), theme));
             }
+        }
+        if remote.is_none() {
+            context = context.children(self.render_github_pr_status(theme, cx));
         }
         let can_interrupt = live_thread.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
         let can_stop = live_thread.is_some_and(|info| !info.status.is_exited());
@@ -5283,6 +5297,7 @@ impl Render for RootView {
         self.sync_project_files(cx);
         self.sync_project_git(cx);
         self.sync_browser_ports(cx);
+        self.sync_github(cx);
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
         crate::theme::hide_hover_tooltips(cx, self.settings.open || self.palette.open
@@ -5581,6 +5596,7 @@ impl RootView {
                                 .child(
                                     div()
                                         .id("confirm-no")
+                                        .debug_selector(|| "confirm-no".into())
                                         .px_3()
                                         .py_1()
                                         .rounded(crate::theme::R_SM)
@@ -5693,6 +5709,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_git_background(cx);
                 root.sync_project_git(cx);
                 root.sync_browser_ports(cx);
+                root.sync_github(cx);
                 root.refresh_schedule_background(cx);
                 root.refresh_pr_watches(ticks, cx);
                 if ticks % 2 == 1 || root.settings.open {

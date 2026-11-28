@@ -895,7 +895,6 @@ fn math_nodes(expr: &hisyocode_core::math::MathExpr, theme: crate::theme::Theme)
     }
 }
 
-#[cfg(test)]
 pub(crate) fn markdown_visible_text(text: &str) -> String {
     use hisyocode_core::markdown::Block;
     let mut out = String::new();
@@ -917,7 +916,12 @@ pub(crate) fn markdown_visible_text(text: &str) -> String {
                 }
             }
             Block::OrderedList(items) => {
-                for (_, item) in items {
+                for (i, (number, item)) in items.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(&number);
+                    out.push(' ');
                     out.push_str(&hisyocode_core::markdown::plain_with_math(&item));
                 }
             }
