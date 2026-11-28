@@ -1,0 +1,60 @@
+// Windows のリリース版はコンソール窓を出さない。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(test)]
+#[path = "../../test_home.rs"]
+mod test_home;
+
+fn main() {
+    if let Some(path) = open_cwd_from_args(std::env::args().skip(1)) {
+        unsafe { std::env::set_var("HISYOCODE_OPEN_CWD", path) };
+    }
+    gpui::Application::new().run(|cx| {
+        hisyocode::root::open(cx);
+        cx.activate(true);
+    });
+}
+
+fn open_cwd_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    while let Some(raw) = args.next() {
+        let arg = raw.as_ref();
+        if arg == "--open" {
+            return args.next().map(|v| v.as_ref().to_string());
+        }
+        if let Some(path) = arg.strip_prefix("--open=") {
+            return Some(path.to_string());
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg.to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_cwd_from_args;
+
+    #[test]
+    fn open_cwd_from_args_reads_path_and_flag() {
+        assert_eq!(
+            open_cwd_from_args(["/tmp/example"]),
+            Some("/tmp/example".into())
+        );
+        assert_eq!(
+            open_cwd_from_args(["--open", "/tmp/docs"]),
+            Some("/tmp/docs".into())
+        );
+        assert_eq!(
+            open_cwd_from_args(["--open=/tmp/docs"]),
+            Some("/tmp/docs".into())
+        );
+        assert_eq!(open_cwd_from_args(["--help"]), None);
+    }
+}

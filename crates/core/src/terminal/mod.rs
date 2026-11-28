@@ -1,0 +1,345 @@
+//! 端末バッファと PTY。UI は snapshot を描く。
+//! エージェント CLI の TTY（permit）とは別物。
+
+mod persist;
+mod project;
+mod render;
+mod shells;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+use std::path::{Path, PathBuf};
+
+use crate::agent::location::HostOs;
+
+pub use persist::{SavedTerminal, load, persist_path, save};
+pub use project::{ProjectDirectory, ProjectTerminal};
+pub use render::{display_lines, TerminalStyle};
+pub use alacritty_terminal::term::cell::Flags as TerminalFlags;
+pub use alacritty_terminal::vte::ansi::{Color as TerminalColor, CursorShape as TerminalCursorShape, NamedColor as TerminalNamedColor};
+pub use shells::{ShellChoice, list_shells, list_shells_on};
+
+/// 5000 行 / 8MiB で切る。
+pub const MAX_LINES: usize = 5_000;
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSnapshot {
+    pub session_id: String,
+    pub cwd: Option<PathBuf>,
+    pub lines: Vec<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TerminalBuffer {
+    lines: Vec<Vec<u8>>,
+    current: Vec<u8>,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl TerminalBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        for part in data.split_inclusive(|byte| *byte == b'\n') {
+            if let Some(line) = part.strip_suffix(b"\n") {
+                self.current.extend_from_slice(line);
+                self.finish_line();
+            } else {
+                self.current.extend_from_slice(part);
+            }
+        }
+        self.trim();
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        self.push_bytes(text.as_bytes());
+    }
+
+    pub fn snapshot(&self, session_id: &str, cwd: Option<PathBuf>) -> TerminalSnapshot {
+        let mut lines: Vec<_> = self.lines.iter()
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect();
+        if !self.current.is_empty() {
+            lines.push(String::from_utf8_lossy(&self.current).into_owned());
+        }
+        TerminalSnapshot {
+            session_id: session_id.to_string(),
+            cwd,
+            lines,
+            truncated: self.truncated,
+        }
+    }
+
+    fn bracketed_paste(&self) -> bool {
+        std::iter::once(&self.current).chain(self.lines.iter().rev())
+            .find_map(|line| {
+                line.windows(8).rev().find_map(|sequence| match sequence {
+                    b"\x1b[?2004h" => Some(true),
+                    b"\x1b[?2004l" => Some(false),
+                    _ => None,
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn finish_line(&mut self) {
+        self.bytes = self.bytes.saturating_add(self.current.len().saturating_add(1));
+        self.lines.push(std::mem::take(&mut self.current));
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        if self.current.len() > MAX_BYTES {
+            self.current.drain(..self.current.len() - MAX_BYTES);
+            self.truncated = true;
+        }
+        while self.lines.len() > MAX_LINES || self.bytes + self.current.len() > MAX_BYTES {
+            let Some(removed) = self.lines.first() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(removed.len().saturating_add(1));
+            self.lines.remove(0);
+            self.truncated = true;
+        }
+    }
+}
+
+/// 入出力の差し込み。テストはメモリ実装を使う。実 TTY は必須にしない。
+pub trait ShellIo {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String>;
+    fn read(&mut self) -> Result<Vec<u8>, String>;
+    fn close(&mut self) -> Result<(), String>;
+    fn exit_code(&mut self) -> Result<Option<i32>, String> { Ok(None) }
+    fn resize(&mut self, _cols: u16, _rows: u16) -> Result<(), String> { Ok(()) }
+}
+
+#[derive(Default)]
+pub struct MemoryShell {
+    pub incoming: Vec<u8>,
+    pub written: Vec<u8>,
+    pub closed: bool,
+}
+
+impl ShellIo for MemoryShell {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.closed {
+            return Err("closed".into());
+        }
+        self.written.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Vec<u8>, String> {
+        if self.closed {
+            return Err("closed".into());
+        }
+        Ok(std::mem::take(&mut self.incoming))
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+pub struct Terminal {
+    pub session_id: String,
+    pub cwd: Option<PathBuf>,
+    pub shell_id: Option<String>,
+    pub buffer: TerminalBuffer,
+    io: Option<Box<dyn ShellIo + Send>>,
+}
+
+impl Terminal {
+    pub fn new(session_id: impl Into<String>, cwd: Option<PathBuf>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            cwd,
+            shell_id: None,
+            buffer: TerminalBuffer::new(),
+            io: None,
+        }
+    }
+
+    pub fn attach(&mut self, io: Box<dyn ShellIo + Send>) {
+        self.io = Some(io);
+    }
+
+    pub fn feed(&mut self, data: &[u8]) {
+        self.buffer.push_bytes(data);
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<(), String> {
+        if let Some(io) = self.io.as_mut() {
+            io.write(data)?;
+        }
+        Ok(())
+    }
+
+    pub fn paste(&mut self, text: &str) -> Result<(), String> {
+        if !self.buffer.bracketed_paste() {
+            return self.write(text.as_bytes());
+        }
+        self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes())
+    }
+
+    pub fn poll(&mut self) -> Result<(), String> {
+        self.poll_changed().map(|_| ())
+    }
+
+    pub fn poll_changed(&mut self) -> Result<bool, String> {
+        if let Some(io) = self.io.as_mut() {
+            let bytes = io.read()?;
+            if !bytes.is_empty() {
+                self.buffer.push_bytes(&bytes);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+
+    pub fn restore_truncated(&mut self, truncated: bool) {
+        if truncated {
+            self.buffer.truncated = true;
+        }
+    }
+
+    /// 選択したシェルを起動する。既存のスクロールバックは残す（再接続復元）。
+    pub fn start(&mut self, choice: &ShellChoice, host: HostOs) -> Result<(), String> {
+        self.close()?;
+        let io = spawn_shell(choice, self.cwd.as_deref(), host)?;
+        self.shell_id = Some(choice.id.clone());
+        self.attach(io);
+        Ok(())
+    }
+
+    pub fn exit_code(&mut self) -> Result<Option<i32>, String> {
+        self.io.as_mut().map_or(Ok(None), |io| io.exit_code())
+    }
+
+    pub fn running(&self) -> bool {
+        self.io.is_some()
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        if let Some(io) = &mut self.io {
+            io.resize(cols, rows)?;
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self) -> TerminalSnapshot {
+        self.buffer.snapshot(&self.session_id, self.cwd.clone())
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        if let Some(mut io) = self.io.take() {
+            io.close()?;
+        }
+        Ok(())
+    }
+}
+
+
+/// 実 PTY / ConPTY を開く。試験では呼ばず、メモリ実装を attach する。
+pub fn spawn_shell(
+    choice: &ShellChoice,
+    cwd: Option<&Path>,
+    host: HostOs,
+) -> Result<Box<dyn ShellIo + Send>, String> {
+    match (host, &choice.location) {
+        #[cfg(unix)]
+        (HostOs::Unix, crate::agent::location::Location::Native) => {
+            Ok(Box::new(unix::UnixPty::spawn(choice, cwd)?))
+        }
+        #[cfg(unix)]
+        (HostOs::Unix, crate::agent::location::Location::Wsl { .. }) => {
+            Err("このホストでは WSL を起動できない".into())
+        }
+        #[cfg(windows)]
+        (HostOs::Windows, _) => Ok(Box::new(windows::WinPty::spawn(choice, cwd)?)),
+        #[cfg(windows)]
+        (HostOs::Unix, _) => Err("このホストではそのシェルを起動できない".into()),
+        #[cfg(not(any(unix, windows)))]
+        _ => Err("このホストでは端末を起動できない".into()),
+        #[cfg(all(unix, not(windows)))]
+        (HostOs::Windows, _) => Err("このホストではそのシェルを起動できない".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_caps_lines_and_keeps_the_tail() {
+        let mut buf = TerminalBuffer::new();
+        for i in 0..(MAX_LINES + 3) {
+            buf.push_str(&format!("L{i}\n"));
+        }
+        let snap = buf.snapshot("s", None);
+        assert!(snap.truncated);
+        assert_eq!(snap.lines.len(), MAX_LINES);
+        assert_eq!(snap.lines[0], format!("L{}", 3));
+        assert_eq!(snap.lines.last().unwrap(), &format!("L{}", MAX_LINES + 2));
+    }
+
+    #[test]
+    fn memory_shell_round_trips_through_the_terminal() {
+        let cwd = PathBuf::from("example");
+        let mut term = Terminal::new("s", Some(cwd.clone()));
+        let mut shell = MemoryShell::default();
+        shell.incoming.extend_from_slice(b"hello\n");
+        term.attach(Box::new(shell));
+        term.poll().unwrap();
+        term.write(b"ls\n").unwrap();
+        let snap = term.snapshot();
+        assert_eq!(snap.lines, vec!["hello"]);
+        assert_eq!(snap.session_id, "s");
+        assert_eq!(snap.cwd.as_ref(), Some(&cwd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pty_resizes_echoes_and_closes() {
+        use crate::agent::location::Location;
+        let sh = "/bin/sh";
+        if !std::path::Path::new(sh).is_file() {
+            return;
+        }
+        let choice = ShellChoice {
+            id: "sh".into(),
+            label: "sh".into(),
+            program: sh.into(),
+            args: vec!["-c".into(), "read -r line; stty size; printf 'hello\n'; exec sleep 30".into()],
+            location: Location::Native,
+        };
+        let mut term = Terminal::new("pty-test", None);
+        if term.start(&choice, HostOs::Unix).is_err() {
+            return;
+        }
+        term.resize(96, 18).unwrap();
+        term.write(b"\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut body = String::new();
+        while std::time::Instant::now() < deadline {
+            let _ = term.poll();
+            body = term.snapshot().lines.join("\n");
+            if body.contains("hello") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = term.close();
+        assert!(body.contains("hello"), "{body}");
+        assert!(body.contains("18 96"), "{body}");
+    }
+}

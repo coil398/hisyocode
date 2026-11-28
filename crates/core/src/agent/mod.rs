@@ -1,0 +1,574 @@
+//! プロバイダプロセスを所有するための境界。
+//!
+//! 使用量とレート制限は、この Supervisor が所有するプロバイダプロセス自身が
+//! 発したイベントだけを記録する。他のツールの認証ファイルや資格情報は読まない。
+
+mod fake;
+pub mod delegate;
+pub mod location;
+pub mod proc;
+pub mod rpc;
+mod prompt;
+mod supervisor;
+pub mod codex;
+pub mod claude;
+pub mod acp;
+pub mod opencode;
+pub mod agy;
+pub mod grok;
+
+pub use codex::CodexAdapter;
+pub use claude::ClaudeAdapter;
+pub use opencode::OpenCodeAdapter;
+pub use agy::AgyAdapter;
+pub use grok::GrokAdapter;
+pub use fake::{FakeAdapter, FakeRule, FakeScript};
+pub use prompt::{mime_of, parse_slash, PromptPart, SlashOp, IMAGE_UNSUPPORTED};
+pub use supervisor::{EventWindow, ProviderInfo, SubscriptionId, Supervisor, ThreadInfo};
+
+use std::sync::mpsc::Sender;
+
+use serde::{Deserialize, Serialize};
+
+use crate::session::{PermissionMode, Timestamp, TokenUsage};
+
+/// アイテム本文と差分テキストの上限。超えた分は `bound` が切る。
+pub const ITEM_TEXT_MAX_BYTES: usize = 16 * 1024;
+/// 承認詳細の上限。
+pub const DETAIL_MAX_BYTES: usize = 4 * 1024;
+/// `bound` が切り捨てた末尾に付ける印。
+pub const BOUND_MARKER: &str = "…[truncated]";
+/// スレッドごとの再生リングの既定件数。
+pub const EVENT_RING: usize = 2000;
+
+/// プロバイダの識別子。`"codex"` `"claude"` `"opencode"` `"agy"` `"grok"` `"fake"`。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderId(pub String);
+
+impl ProviderId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// hisyocode 側のスレッド id。`"h-"` と 16 桁の十六進。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ThreadId(pub String);
+
+impl ThreadId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// アダプタが本当に実装している操作だけを true にする。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub resume: bool,
+    pub fork: bool,
+    pub steer: bool,
+    pub interrupt: bool,
+    pub rollback: bool,
+    pub subagents: bool,
+    pub approvals: bool,
+    pub rate_limits: bool,
+    pub models: bool,
+    #[serde(default)]
+    pub images: bool,
+}
+
+impl Capabilities {
+    pub fn all() -> Self {
+        Self {
+            resume: true,
+            fork: true,
+            steer: true,
+            interrupt: true,
+            rollback: true,
+            subagents: true,
+            approvals: true,
+            rate_limits: true,
+            models: true,
+            images: true,
+        }
+    }
+
+    pub fn none() -> Self {
+        Self {
+            resume: false,
+            fork: false,
+            steer: false,
+            interrupt: false,
+            rollback: false,
+            subagents: false,
+            approvals: false,
+            rate_limits: false,
+            models: false,
+            images: false,
+        }
+    }
+}
+
+/// 実行ファイルの有無。実アダプタはホストの PATH を見て、無ければ Windows 上の WSL を見る。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Availability {
+    Ready { version: String },
+    Missing,
+    Broken { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartParams {
+    pub cwd: std::path::PathBuf,
+    pub model: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub initial_prompt: Option<String>,
+    pub resume_native_id: Option<String>,
+    pub fork_from_native_id: Option<String>,
+    pub effort: Option<String>,
+    /// 子プロセスの場所。JSON から省いたときは `Native`。
+    /// `cwd` はその場所自身のパス形式で表す。WSL なら Linux の絶対パス。
+    #[serde(default)]
+    pub location: location::Location,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Idle,
+    Running,
+    WaitingApproval,
+}
+
+/// ターン単位の上書き。指定が無い項目はセッションの設定を使う。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+}
+
+/// `list` が返す状態。終了は実行状態ではない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionStatus {
+    Idle,
+    Running,
+    WaitingApproval,
+    Exited { code: Option<i32> },
+}
+
+impl SessionStatus {
+    pub fn from_run(status: RunStatus) -> Self {
+        match status {
+            RunStatus::Idle => Self::Idle,
+            RunStatus::Running => Self::Running,
+            RunStatus::WaitingApproval => Self::WaitingApproval,
+        }
+    }
+
+    pub fn is_exited(self) -> bool {
+        matches!(self, Self::Exited { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemPhase {
+    Started,
+    Updated,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ItemKind {
+    UserMessage,
+    AgentMessage,
+    Reasoning,
+    Command,
+    FileChange,
+    ToolCall,
+    Plan,
+    Other { name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaStream {
+    Message,
+    UserMessage,
+    Reasoning,
+    CommandOutput,
+}
+
+/// 項目の終わり方。無い（古い履歴）のは「まだ分からない」であり、成功とは限らない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemOutcome {
+    Failed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+    Failed { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Command { command: String, cwd: String },
+    FileChange { summary: String, paths: Vec<String> },
+    Permissions { summary: String },
+    UserInput {
+        prompt: String,
+        #[serde(default)]
+        questions: Vec<InputQuestion>,
+    },
+    Other { summary: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<InputOption>,
+    #[serde(default)]
+    pub is_secret: bool,
+    #[serde(default)]
+    pub is_other: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOption {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub turn_id: String,
+    pub item_id: Option<String>,
+    pub kind: ApprovalKind,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Accept,
+    AcceptForSession,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateWindow {
+    pub label: String,
+    pub used_percent: f32,
+    pub window_minutes: Option<u32>,
+    pub resets_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitSnapshot {
+    pub windows: Vec<RateWindow>,
+    pub plan: Option<String>,
+}
+
+/// そのプロバイダが一度も `RateLimits` を出していないときの値は `Unknown`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UsageState {
+    Unknown,
+    Known {
+        snapshot: RateLimitSnapshot,
+        at_ms: Timestamp,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    Started {
+        native_session_id: String,
+        model: String,
+    },
+    Status {
+        status: RunStatus,
+    },
+    TurnStarted {
+        turn_id: String,
+    },
+    TurnCompleted {
+        turn_id: String,
+        outcome: TurnOutcome,
+    },
+    TurnReverted {
+        before_turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_session_id: Option<String>,
+    },
+    Item {
+        turn_id: String,
+        item_id: String,
+        phase: ItemPhase,
+        kind: ItemKind,
+        text: String,
+        /// コマンドなどの終了コード。古い履歴には無い。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// 拒否や失敗。古い履歴には無い。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ItemOutcome>,
+    },
+    Delta {
+        turn_id: String,
+        item_id: String,
+        stream: DeltaStream,
+        text: String,
+    },
+    Approval {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        approval_id: String,
+        /// こちらが決めたときだけ。古い履歴や先方からの通知には無い。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<ApprovalDecision>,
+    },
+    Usage {
+        usage: TokenUsage,
+    },
+    ReportedUsage {
+        records: Vec<crate::session::ReportedUsage>,
+    },
+    ContextWindow {
+        #[serde(flatten)]
+        context: crate::session::ContextWindow,
+    },
+    ContextCompacted {
+        context: Option<crate::session::ContextWindow>,
+    },
+    RateLimits {
+        snapshot: RateLimitSnapshot,
+    },
+    Title {
+        title: String,
+    },
+    Warning {
+        message: String,
+    },
+    Error {
+        message: String,
+        fatal: bool,
+    },
+    Exited {
+        code: Option<i32>,
+    },
+}
+
+/// プロバイダ出力をイベントへ入れる前に通す。UTF-8 の文字境界で切り、印を足す。
+pub fn bound(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let keep = max_bytes.saturating_sub(BOUND_MARKER.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + BOUND_MARKER.len());
+    out.push_str(&text[..end]);
+    out.push_str(BOUND_MARKER);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentError {
+    Unsupported { op: String },
+    NotFound { what: String },
+    NotRunning,
+    Io { message: String },
+    Launch { message: String, detail: String },
+    Protocol { message: String },
+    Rejected { message: String },
+}
+
+impl std::fmt::Display for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported { op } if op == "image" => f.write_str(IMAGE_UNSUPPORTED),
+            Self::Unsupported { .. } => f.write_str("この操作には対応していません"),
+            Self::NotFound { what } => write!(f, "not found: {what}"),
+            Self::NotRunning => write!(f, "not running"),
+            Self::Io { message } => write!(f, "io: {message}"),
+            Self::Launch { message, detail } => write!(f, "{message}\n{detail}"),
+            Self::Protocol { message } => write!(f, "protocol: {message}"),
+            Self::Rejected { message } => write!(f, "rejected: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl AgentError {
+    pub(crate) fn for_launch(self, provider: &ProviderId, params: &StartParams) -> Self {
+        use location::Location;
+
+        let detail = self.to_string();
+        let raw = detail.to_lowercase();
+        let place = match &params.location {
+            Location::Native => "この PC".to_owned(),
+            Location::Wsl { distro } => format!("WSL2 {distro}"),
+        };
+        let wsl = matches!(params.location, Location::Wsl { .. });
+        let missing = raw.contains("os error 2)") || raw.contains("os error 3)")
+            || raw.contains("no such file or directory");
+        let cwd = params.cwd.display();
+        let message = if wsl && (raw.contains("wsl/service/") || raw.contains("wsl/launchinstance/")
+            || raw.contains("wsl_e_") || raw.contains("hcs_e_") || raw.contains("wsl.exe timed out")
+            || raw.contains("wsl location needs a windows host") || raw.contains("os error 2)"))
+        {
+            format!("WSL が起動していない（{place}）")
+        } else if raw.contains("os error 267)") || raw.contains("not a directory")
+            || (missing && (raw.contains("chdir") || (!wsl && !params.cwd.is_dir())))
+        {
+            format!("フォルダが見つからない: {cwd}（{place}）")
+        } else if matches!(self, Self::NotFound { .. }) || missing || raw.contains("command not found")
+            || raw.contains("not installed") || (wsl && raw.lines().any(|line| line.trim_end().ends_with(": not found")))
+        {
+            format!("プロバイダーが入っていない: {}（{place}）", provider.0)
+        } else if matches!(self, Self::Io { .. } | Self::NotRunning | Self::Protocol { .. }) {
+            format!("{} を起動できない: {cwd}（{place}）", provider.0)
+        } else {
+            return self;
+        };
+        Self::Launch { message, detail }
+    }
+}
+
+
+/// 一つのプロバイダ実装。`start` は子の寿命を `Live` に渡す。
+///
+/// 子プロセスは `location::build_launch` が返す `LaunchSpec` だけから作る。
+/// `probe` はホストの PATH を見て、無ければ Windows 上の WSL ディストロを見る。
+pub trait Adapter: Send + Sync {
+    fn id(&self) -> ProviderId;
+    fn capabilities(&self) -> Capabilities;
+    fn probe(&self) -> Availability;
+    fn start(
+        &self,
+        params: StartParams,
+        events: Sender<AgentEvent>,
+    ) -> Result<Box<dyn Live>, AgentError>;
+}
+
+/// 起動済みのセッション。`Sync` なのは、呼び出し元とポンプが同じハンドルを共有するため。
+///
+/// 子プロセスを持つ実装は `Drop` でそのプロセスを止める。`stop` 済みなら `Drop` は重ねて止めない。
+pub trait Live: Send + Sync {
+    fn native_session_id(&self) -> Option<String>;
+    fn supports_images(&self) -> bool { false }
+    /// ターンを始める。
+    fn send(&self, text: &str) -> Result<(), AgentError>;
+    /// 本文とローカル画像。未対応の画像は `Unsupported`。
+    fn send_prompt(&self, parts: &[crate::agent::prompt::PromptPart]) -> Result<(), AgentError> {
+        if parts.iter().any(|part| matches!(part, crate::agent::prompt::PromptPart::LocalImage { .. })) {
+            return Err(AgentError::Unsupported { op: "image".into() });
+        }
+        let text = parts
+            .iter()
+            .filter_map(|part| match part {
+                crate::agent::prompt::PromptPart::Text(text) => Some(text.as_str()),
+                crate::agent::prompt::PromptPart::LocalImage { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        self.send(&text)
+    }
+    fn send_prompt_with_options(
+        &self,
+        parts: &[PromptPart],
+        options: &TurnOptions,
+    ) -> Result<(), AgentError> {
+        if *options != TurnOptions::default() {
+            return Err(AgentError::Unsupported { op: "turn options".into() });
+        }
+        self.send_prompt(parts)
+    }
+    fn set_goal(&self, _objective: &str) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "goal".into() })
+    }
+    fn compact(&self) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "compact".into() })
+    }
+    fn revert(&self, _before_turn_id: &str) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "revert".into() })
+    }
+    fn set_name(&self, _name: &str) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "set_name".into() })
+    }
+    fn answer_input(
+        &self,
+        _approval_id: &str,
+        _answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "answer_input".into() })
+    }
+    fn steer(&self, text: &str) -> Result<(), AgentError>;
+    fn interrupt(&self) -> Result<(), AgentError>;
+    fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError>;
+    /// 正常終了を試し、残っていれば止める。繰り返しても結果は同じ。
+    fn stop(&self) -> Result<(), AgentError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadEvent {
+    pub thread_id: ThreadId,
+    pub seq: u64,
+    pub at_ms: Timestamp,
+    pub event: AgentEvent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_keeps_short_text_and_cuts_on_a_char_boundary() {
+        assert_eq!(bound("あ", 3), "あ");
+        let text = "あいうえおあいうえお";
+        assert!(!text.is_char_boundary(4));
+        let out = bound(text, BOUND_MARKER.len() + 4);
+        assert_eq!(out, format!("あ{BOUND_MARKER}"));
+        assert!(out.is_char_boundary(out.len()));
+        assert!(!out.contains('い'));
+    }
+
+    #[test]
+    fn agent_event_title_json_is_stable() {
+        let ev = AgentEvent::Title {
+            title: "Hi".to_string(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"type":"title","title":"Hi"}"#);
+        let back: AgentEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ev);
+    }
+}

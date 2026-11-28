@@ -1,0 +1,35 @@
+{
+  "data": [
+    {
+      "id": "seaglass-alpha-free",
+      "providerID": "opencode",
+      "name": "Seaglass Alpha Free",
+      "variants": [
+        {
+          "id": "minimal"
+        },
+        {
+          "id": "low"
+        },
+        {
+          "id": "medium"
+        },
+        {
+          "id": "high"
+        },
+        {
+          "id": "xhigh"
+        },
+        {
+          "id": "max"
+        }
+      ]
+    },
+    {
+      "id": "hungerg-free",
+      "providerID": "opencode-go",
+      "name": "HungerG Free",
+      "variants": []
+    }
+  ]
+}

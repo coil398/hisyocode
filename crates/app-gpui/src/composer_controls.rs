@@ -1,0 +1,1659 @@
+//! 入力欄のポップオーバーと、最初の送信まで実プロセスを持たない新規スレッド。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use gpui::{ScrollStrategy, UniformListScrollHandle};
+use hisyocode_core::agent::{Availability, StartParams};
+use hisyocode_core::model_catalog::Model;
+use hisyocode_core::model_prefs::FavoriteModel;
+use hisyocode_core::session::PermissionMode;
+
+use super::*;
+
+#[path = "composer_controls_view.rs"]
+mod view;
+#[path = "folder_browser.rs"]
+mod folder_browser;
+
+use folder_browser::FolderBrowser;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerMenu {
+    Model,
+    Approval,
+    Actions,
+    Overflow,
+    Folder,
+    Location,
+}
+
+#[derive(Default)]
+pub(super) struct FreshThread {
+    pub(super) open: bool,
+    pub(super) cwd: String,
+    provider: Option<ProviderId>,
+    location: usize,
+    pub(super) remote: Option<String>,
+    previous_composer: Option<Composer>,
+    pub(super) worktree: Option<bool>,
+    pub(super) worktree_base: Option<String>,
+    pub(super) worktree_branch: Option<String>,
+    pub(super) prepared_worktree: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ProviderTab {
+    id: ProviderId,
+    disabled: Option<&'static str>,
+}
+
+#[derive(Clone)]
+struct ModelRow {
+    provider: ProviderId,
+    model: Model,
+    favorite: bool,
+}
+
+#[derive(Clone)]
+enum PickerRow {
+    Group(String, bool, usize),
+    Model(ModelRow),
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PickerFocus {
+    #[default]
+    Search,
+    Providers,
+    Effort,
+    Permissions,
+}
+
+#[derive(Default)]
+pub(super) struct Picker {
+    tab: Option<ProviderId>,
+    favorites: bool,
+    pub(super) query: String,
+    pub(super) selected_all: bool,
+    highlight: Option<usize>,
+    expanded: BTreeSet<String>,
+    focus: PickerFocus,
+    effort_highlight: usize,
+    permission_highlight: usize,
+    scroll: UniformListScrollHandle,
+    folder: FolderBrowser,
+}
+
+fn provider_disabled(
+    available: bool,
+    enabled: bool,
+    locked: Option<&ProviderId>,
+    id: &ProviderId,
+) -> Option<&'static str> {
+    if locked.is_some_and(|active| active != id) {
+        Some("プロバイダーの変更は新規スレッドで")
+    } else if !enabled {
+        Some("このフォルダでは無効")
+    } else if !available {
+        Some("利用できない")
+    } else {
+        None
+    }
+}
+
+fn model_matches(model: &Model, id: &str) -> bool {
+    model.matches_id(id)
+}
+
+fn model_group(row: &ModelRow) -> Option<&str> {
+    (row.provider.as_str() == "opencode")
+        .then(|| row.model.id.split_once('/').map(|(group, _)| group))
+        .flatten()
+}
+
+// 検索語ごとに、名前・バックエンド・プロバイダー・ID のどれかに当たるかで点を付ける。
+fn search_score(row: &ModelRow, query: &str) -> Option<i32> {
+    let name = row.model.name.to_lowercase();
+    if query == name.split_whitespace().collect::<Vec<_>>().join(" ") {
+        return Some(-1000);
+    }
+    let provider = row.provider.as_str();
+    let backend = model_group(row);
+    let mut fields = vec![name.clone()];
+    fields.extend(backend.map(str::to_lowercase));
+    fields.extend([
+        provider.to_lowercase(),
+        crate::live::provider_label(provider).to_lowercase(),
+        format!("{name} {} {provider}", backend.unwrap_or("")),
+        row.model.id.to_lowercase(),
+    ]);
+    fields.extend(row.model.resolved_id.as_deref().map(str::to_lowercase));
+    let mut total = 1;
+    for word in query.split_whitespace() {
+        let score = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                let rank = if field == word {
+                    0
+                } else if field.starts_with(word) {
+                    2
+                } else if field
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|part| part.starts_with(word))
+                {
+                    4
+                } else if field.contains(word) {
+                    6
+                } else if word.chars().count() >= 3 {
+                    let mut chars = field.chars();
+                    if !word.chars().all(|ch| chars.any(|value| value == ch)) {
+                        return None;
+                    }
+                    100
+                } else {
+                    return None;
+                };
+                Some(index as i32 * 10 + rank)
+            })
+            .min()?;
+        total += score;
+    }
+    Some(if row.favorite { total - 24 } else { total })
+}
+
+fn ranked_models(rows: Vec<ModelRow>, query: &str) -> Vec<ModelRow> {
+    let query = query
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if query.is_empty() {
+        return rows;
+    }
+    let mut matches: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| Some((search_score(&row, &query)?, row)))
+        .collect();
+    matches.sort_by_key(|(score, row)| (*score, !row.favorite));
+    matches.into_iter().map(|(_, row)| row).collect()
+}
+
+fn jump_row(rows: &[PickerRow], number: usize) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| matches!(row, PickerRow::Model(_)))
+        .nth(number.checked_sub(1)?)
+        .map(|(index, _)| index)
+}
+
+fn adjacent_provider(
+    tabs: &[ProviderTab],
+    current: Option<&ProviderId>,
+    forward: bool,
+) -> Option<ProviderId> {
+    let tabs: Vec<_> = std::iter::once(None)
+        .chain(
+            tabs.iter()
+                .filter(|tab| tab.disabled.is_none())
+                .map(|tab| Some(&tab.id)),
+        )
+        .collect();
+    let index = tabs.iter().position(|tab| *tab == current);
+    let len = tabs.len();
+    let next = index.map_or(if forward { 0 } else { len - 1 }, |index| {
+        (index + if forward { 1 } else { len - 1 }) % len
+    });
+    tabs[next].cloned()
+}
+
+impl RootView {
+    fn fresh_remote(&self) -> Option<&RemotePanel> {
+        let id = self.new_thread.remote.as_deref()?;
+        self.remotes.iter().find(|remote| remote.remote.id == id)
+    }
+
+    pub(super) fn composer_remote(&self) -> Option<&RemotePanel> {
+        if self.new_thread.open {
+            self.fresh_remote()
+        } else {
+            self.selected_remote().map(|(remote, _)| remote)
+        }
+    }
+
+    pub(crate) fn composer_model_remote_id(&self) -> Option<&str> {
+        if self.composer_menu != Some(ComposerMenu::Model) {
+            return None;
+        }
+        self.composer_remote()
+            .map(|remote| remote.remote.id.as_str())
+    }
+
+    fn thread_provider_location(&self) -> Option<(ProviderId, Location)> {
+        if let Some((remote, id)) = self.selected_remote() {
+            return remote
+                .panel
+                .thread_info(id.as_str())
+                .map(|thread| (thread.provider.clone(), thread.location.clone()));
+        }
+        if let Some(session) = self.list.selected_session() {
+            if let Some(thread) = self.live.thread_info(&session.id.0) {
+                return Some((thread.provider.clone(), thread.location.clone()));
+            }
+            return Some((
+                ProviderId(session_list::runtime_name(&session.agent).into()),
+                self.live.session_location(session),
+            ));
+        }
+        self.live
+            .selected_thread()
+            .map(|thread| (thread.provider.clone(), thread.location.clone()))
+    }
+
+    pub(super) fn composer_location(&self) -> Location {
+        if self.new_thread.open {
+            let panel = self
+                .fresh_remote()
+                .map_or(&self.live, |remote| &remote.panel);
+            return panel
+                .locations
+                .get(self.new_thread.location)
+                .cloned()
+                .unwrap_or(Location::Native);
+        }
+        self.thread_provider_location()
+            .map_or(Location::Native, |(_, location)| location)
+    }
+
+    fn composer_location_label(&self) -> String {
+        let location = self.composer_location();
+        self.composer_remote().map_or_else(
+            || crate::live::location_label(&location),
+            |remote| remote.location_label(&location),
+        )
+    }
+
+    fn composer_provider_tabs(&self) -> Vec<ProviderTab> {
+        let remote = self.composer_remote();
+        let panel = remote.map_or(&self.live, |remote| &remote.panel);
+        let lock = (!self.new_thread.open)
+            .then(|| self.thread_provider_location())
+            .flatten()
+            .map(|(provider, _)| provider);
+        let project = project_label_path(&self.new_thread.cwd);
+        let mut ids: Vec<_> = hisyocode_core::provider_status::providers()
+            .map(|(name, kind)| {
+                ProviderId(
+                    if kind == hisyocode_core::provider_login::ProviderLogin::Agy {
+                        "agy".to_string()
+                    } else {
+                        name.to_ascii_lowercase()
+                    },
+                )
+            })
+            .collect();
+        for provider in &panel.providers {
+            if !ids.contains(&provider.id) {
+                ids.push(provider.id.clone());
+            }
+        }
+        if let Some(id) = &lock {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        let mut tabs: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let available = remote.is_none_or(RemotePanel::connected)
+                    && panel.providers.iter().any(|provider| {
+                        provider.id == id
+                            && matches!(provider.availability, Availability::Ready { .. })
+                    });
+                let enabled = !self.new_thread.open
+                    || remote.is_some()
+                    || project.is_empty()
+                    || self.providers.is_enabled(&project, id.as_str());
+                let disabled = provider_disabled(available, enabled, lock.as_ref(), &id);
+                ProviderTab { id, disabled }
+            })
+            .collect();
+        if lock.is_some() {
+            tabs.sort_by_key(|tab| tab.disabled.is_some());
+        }
+        tabs
+    }
+
+    pub(super) fn composer_provider(&self) -> Option<ProviderId> {
+        if !self.new_thread.open {
+            return self
+                .thread_provider_location()
+                .map(|(provider, _)| provider);
+        }
+        let tabs = self.composer_provider_tabs();
+        let selected = tabs.iter().find(|tab| {
+            tab.disabled.is_none() && Some(&tab.id) == self.new_thread.provider.as_ref()
+        });
+        if self.new_thread.provider.is_some() && self.composer.model.is_some() {
+            return selected.map(|tab| tab.id.clone());
+        }
+        selected
+            .or_else(|| tabs.iter().find(|tab| tab.disabled.is_none()))
+            .map(|tab| tab.id.clone())
+    }
+
+    pub(crate) fn composer_supports_images(&self) -> bool {
+        let panel = self.composer_remote().map_or(&self.live, |remote| &remote.panel);
+        if !self.new_thread.open {
+            let thread = if let Some((_, id)) = self.selected_remote() {
+                panel.thread_info(id.as_str())
+            } else if let Some(session) = self.list.selected_session() {
+                panel.thread_info(&session.id.0)
+            } else {
+                panel.selected_thread()
+            };
+            if let Some(thread) = thread.filter(|thread| !thread.status.is_exited()) {
+                return thread.supports_images;
+            }
+        }
+        self.composer_provider().is_some_and(|id| {
+            panel.providers.iter().any(|provider| provider.id == id && provider.capabilities.images)
+        })
+    }
+
+    pub(super) fn composer_images(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let images = self.composer.image_paths();
+        if !images.is_empty() && !self.composer_supports_images() {
+            return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
+        }
+        Ok(images)
+    }
+
+    fn composer_catalog(&self) -> &ModelCatalog {
+        self.composer_remote()
+            .map_or(&self.models, |remote| &remote.models)
+    }
+
+    fn live_model_options_supported(&self) -> bool {
+        self.thread_provider_location().is_some_and(|(id, _)| {
+            matches!(
+                id.as_str(),
+                "codex" | "claude" | "opencode" | "agy" | "grok"
+            )
+        })
+    }
+
+    pub(super) fn composer_turn_options(&self) -> TurnOptions {
+        self.displayed_key()
+            .and_then(|key| self.turn_options.get(&key))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn current_model_id(&self) -> Option<String> {
+        if self.new_thread.open {
+            return self.composer.model.clone();
+        }
+        self.composer_turn_options().model.or_else(|| {
+            if let Some((remote, thread)) = self.selected_remote() {
+                return remote
+                    .session(thread)
+                    .and_then(|session| session.model.model.clone());
+            }
+            self.list
+                .selected_session()
+                .and_then(|session| session.model.model.clone())
+        })
+    }
+
+    pub(super) fn current_model(&self) -> Option<&Model> {
+        let provider = self.composer_provider()?;
+        let entry = self
+            .composer_catalog()
+            .get(provider.as_str(), &self.composer_location())?;
+        match self.current_model_id() {
+            Some(id) => entry.models.iter().find(|model| model_matches(model, &id)),
+            None => entry.models.iter().find(|model| model.is_default),
+        }
+    }
+
+    pub(super) fn current_model_label(&self) -> Option<String> {
+        if let Some(id) = self.current_model_id() {
+            return Some(match self.composer_provider() {
+                Some(provider) => self.composer_catalog().display_name(provider.as_str(), &self.composer_location(), &id).to_owned(),
+                None => id,
+            });
+        }
+        self.current_model().map(|model| model.display_name().to_owned())
+    }
+
+    fn effort_levels(&self) -> Vec<String> {
+        self.current_model()
+            .map_or_else(Vec::new, |model| model.efforts.clone())
+    }
+
+    fn current_effort(&self) -> Option<String> {
+        if self.new_thread.open {
+            return self.composer.effort.as_ref().map(reasoning_effort_id);
+        }
+        let options = self.composer_turn_options();
+        let effort = options.effort.or_else(|| {
+            if options.model.is_some() {
+                return None;
+            }
+            let session = match self.selected_remote() {
+                Some((remote, id)) => remote.session(id),
+                None => self.list.selected_session(),
+            };
+            let effort = session
+                .and_then(|session| session.model.effort.as_ref())
+                .map(reasoning_effort_id);
+            if let Some((_, id)) = self.selected_remote() {
+                return self.launched_efforts.get(&id.0).cloned().or(effort);
+            }
+            let id = session.map(|s| ThreadId(s.id.0.clone()))?;
+            self.live
+                .supervisor_handle()
+                .and_then(|supervisor| supervisor.start_meta(&id))
+                .and_then(|(_, params, _)| params.effort)
+                .or(effort)
+        });
+        effort.filter(|effort| self.effort_levels().contains(effort))
+    }
+
+    pub fn current_permission(&self) -> PermissionMode {
+        if self.new_thread.open || self.displayed_key().is_none() {
+            return self.composer.permission.clone();
+        }
+        self.composer_turn_options()
+            .permission_mode
+            .or_else(|| {
+                if self.remote_selected.is_some() {
+                    return None;
+                }
+                let id = ThreadId(self.list.selected_session()?.id.0.clone());
+                self.live
+                    .supervisor_handle()
+                    .and_then(|supervisor| supervisor.start_meta(&id))
+                    .map(|(_, params, _)| params.permission_mode)
+            })
+            .unwrap_or(PermissionMode::Supervised)
+    }
+
+    pub(crate) fn composer_permissions(&self) -> Vec<PermissionMode> {
+        let declared = self
+            .composer_provider()
+            .and_then(|id| hisyocode_core::mode_filter::declared_for(id.as_str()));
+        hisyocode_core::mode_filter::allowed(declared.as_deref())
+    }
+
+    fn can_change_permission(&self) -> bool {
+        self.new_thread.open
+            || self
+                .thread_provider_location()
+                .is_some_and(|(id, _)| matches!(id.as_str(), "codex" | "claude"))
+    }
+
+    pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
+        if self.new_thread.open {
+            self.composer.permission = mode;
+        } else if self.can_change_permission() {
+            if let Some(key) = self.displayed_key() {
+                self.turn_options.entry(key).or_default().permission_mode = Some(mode);
+            }
+        }
+    }
+
+    fn pick_effort(&mut self, effort: String) {
+        if !self.effort_levels().contains(&effort) {
+            return;
+        }
+        if self.new_thread.open {
+            self.composer.effort = Some(parse_reasoning_effort(effort));
+        } else if self.live_model_options_supported() {
+            if let Some(key) = self.displayed_key() {
+                self.turn_options.entry(key).or_default().effort = Some(effort);
+            }
+        }
+    }
+
+    pub(crate) fn cycle_picker_effort(&mut self) -> Result<(), String> {
+        let levels = self.effort_levels();
+        let next = self
+            .current_effort()
+            .and_then(|current| levels.iter().position(|level| *level == current))
+            .map_or(0, |index| (index + 1) % levels.len());
+        if let Some(effort) = levels.get(next) {
+            self.pick_effort(effort.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn scoped_model(&self, provider: &ProviderId, model: &str) -> FavoriteModel {
+        FavoriteModel {
+            remote: self
+                .composer_remote()
+                .map(|remote| remote.remote.id.clone()),
+            location: self.composer_location(),
+            provider: provider.clone(),
+            model: model.into(),
+        }
+    }
+
+    fn visible_models(&self, tab: &ProviderTab, prefs: &ModelPrefs) -> Vec<ModelRow> {
+        if tab.disabled.is_some() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        self.composer_catalog()
+            .get(tab.id.as_str(), &self.composer_location())
+            .into_iter()
+            .flat_map(|entry| &entry.models)
+            .filter(|model| {
+                !prefs.is_scoped_hidden(&self.scoped_model(&tab.id, &model.id), model.resolved_id.as_deref())
+                    && seen.insert(&model.id)
+            })
+            .map(|model| ModelRow {
+                provider: tab.id.clone(),
+                model: model.clone(),
+                favorite: prefs
+                    .favorites
+                    .contains(&self.scoped_model(&tab.id, &model.id)),
+            })
+            .collect()
+    }
+
+    fn picker_rows(&self, tabs: &[ProviderTab], prefs: &ModelPrefs) -> Vec<PickerRow> {
+        if !self.picker.query.trim().is_empty() {
+            let models = tabs
+                .iter()
+                .flat_map(|tab| self.visible_models(tab, prefs))
+                .collect();
+            return ranked_models(models, &self.picker.query)
+                .into_iter()
+                .map(PickerRow::Model)
+                .collect();
+        }
+        if self.picker.favorites {
+            return tabs
+                .iter()
+                .flat_map(|tab| self.visible_models(tab, prefs))
+                .filter(|row| row.favorite)
+                .map(PickerRow::Model)
+                .collect();
+        }
+        let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
+        let Some(tab) = tabs.iter().find(|entry| Some(&entry.id) == tab.as_ref()) else {
+            return Vec::new();
+        };
+        let mut rows = self.visible_models(tab, prefs);
+        rows.sort_by_key(|row| !row.favorite);
+        let mut groups: Vec<(String, Vec<ModelRow>)> = Vec::new();
+        let mut ungrouped = Vec::new();
+        for row in rows {
+            if let Some(group) = model_group(&row).filter(|_| !row.favorite) {
+                if let Some((_, models)) = groups.iter_mut().find(|(name, _)| name == group) {
+                    models.push(row);
+                } else {
+                    groups.push((group.to_string(), vec![row]));
+                }
+            } else {
+                ungrouped.push(PickerRow::Model(row));
+            }
+        }
+        for (name, models) in groups {
+            let expanded = self.picker.expanded.contains(&name);
+            ungrouped.push(PickerRow::Group(name, expanded, models.len()));
+            if expanded {
+                ungrouped.extend(models.into_iter().map(PickerRow::Model));
+            }
+        }
+        ungrouped
+    }
+
+    pub(crate) fn focus_composer(&mut self) {
+        if self.composer_menu == Some(ComposerMenu::Folder) {
+            self.picker.folder = FolderBrowser::default();
+        }
+        self.composer_menu = None;
+        self.focus = Focus::Composer;
+    }
+
+    fn toggle_composer_menu(&mut self, menu: ComposerMenu) {
+        if self.composer_menu == Some(menu) {
+            self.focus_composer();
+            return;
+        }
+        self.focus = Focus::Composer;
+        self.composer_menu = Some(menu);
+        self.picker = Picker::default();
+        if menu == ComposerMenu::Model {
+            self.picker.tab = self.composer_provider();
+            if self.new_thread.open {
+                let prefs = model_prefs::load();
+                self.picker.favorites = !prefs.favorites.is_empty()
+                    && self.composer_provider_tabs().iter().any(|tab| {
+                        self.visible_models(tab, &prefs)
+                            .iter()
+                            .any(|row| row.favorite)
+                    });
+            }
+            if let Some((group, _)) = self
+                .current_model_id()
+                .as_deref()
+                .and_then(|id| id.split_once('/'))
+            {
+                self.picker.expanded.insert(group.to_string());
+            }
+        }
+        self.picker.selected_all = menu == ComposerMenu::Folder;
+        if matches!(menu, ComposerMenu::Approval | ComposerMenu::Overflow) {
+            self.focus_permission_modes();
+        }
+    }
+
+    fn focus_permission_modes(&mut self) {
+        self.picker.focus = PickerFocus::Permissions;
+        let current = self.current_permission();
+        self.picker.permission_highlight = self
+            .composer_permissions()
+            .iter()
+            .position(|mode| *mode == current)
+            .unwrap_or(0);
+    }
+
+    fn browse_provider(&mut self, provider: Option<ProviderId>) {
+        self.picker.favorites = provider.is_none();
+        self.picker.tab = provider;
+        self.picker.query.clear();
+        self.picker.highlight = None;
+        self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn activate_model_row(&mut self, row: PickerRow, close: bool) {
+        match row {
+            PickerRow::Group(name, expanded, _) => {
+                if expanded {
+                    self.picker.expanded.remove(&name);
+                } else {
+                    self.picker.expanded.insert(name);
+                }
+            }
+            PickerRow::Model(row) => {
+                if !self
+                    .composer_provider_tabs()
+                    .iter()
+                    .any(|tab| tab.id == row.provider && tab.disabled.is_none())
+                {
+                    return;
+                }
+                let same = self.composer_provider().as_ref() == Some(&row.provider)
+                    && self
+                        .current_model_id()
+                        .as_deref()
+                        .map_or(row.model.is_default, |id| model_matches(&row.model, id));
+                if self.new_thread.open {
+                    self.new_thread.provider = Some(row.provider.clone());
+                    self.composer.set_model(Some(row.model.id));
+                    if !same {
+                        self.composer.effort = None;
+                    }
+                    let permissions = self.composer_permissions();
+                    if !permissions.contains(&self.composer.permission) {
+                        self.composer.permission = permissions
+                            .first()
+                            .cloned()
+                            .unwrap_or(PermissionMode::Supervised);
+                    }
+                } else if !same {
+                    if !self.live_model_options_supported() {
+                        return;
+                    }
+                    if let Some(key) = self.displayed_key() {
+                        let options = self.turn_options.entry(key).or_default();
+                        options.model = Some(row.model.id);
+                        options.effort = None;
+                    }
+                }
+                if close {
+                    self.focus_composer();
+                }
+            }
+        }
+    }
+
+    fn effort_index(&self) -> usize {
+        self.current_effort()
+            .and_then(|current| {
+                self.effort_levels()
+                    .iter()
+                    .position(|effort| *effort == current)
+            })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn picker_input_field(&self) -> Option<InputField> {
+        match self.composer_menu {
+            Some(ComposerMenu::Model) if self.picker.focus == PickerFocus::Search => Some(InputField::Model),
+            Some(ComposerMenu::Folder) => Some(InputField::Folder),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_picker_query(&mut self, query: String) {
+        if self.composer_menu == Some(ComposerMenu::Folder) {
+            self.picker.folder.edit_query();
+        }
+        self.picker.query = query;
+        self.picker.selected_all = false;
+        self.picker.highlight = None;
+        self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(crate) fn composer_menu_key(&mut self, key: &str) -> bool {
+        let Some(menu) = self.composer_menu else {
+            return false;
+        };
+        if key == "escape" {
+            self.focus_composer();
+            return true;
+        }
+        if matches!(
+            key,
+            "ctrl-enter" | "cmd-enter" | "ctrl-shift-enter" | "cmd-shift-enter"
+        ) {
+            return true;
+        }
+        if menu == ComposerMenu::Folder {
+            return self.folder_browser_key(key);
+        }
+        if menu == ComposerMenu::Model && self.picker.focus == PickerFocus::Search {
+            match key {
+                "ctrl-a" | "cmd-a" => {
+                    self.picker.selected_all = true;
+                    return true;
+                }
+                "backspace" => {
+                    if std::mem::take(&mut self.picker.selected_all) {
+                        self.picker.query.clear();
+                    } else {
+                        self.picker.query.pop();
+                    }
+                    self.picker.highlight = None;
+                    self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if menu == ComposerMenu::Model && matches!(key, "ctrl-shift-a" | "cmd-shift-a") {
+            if self.can_change_permission() {
+                self.focus_permission_modes();
+            }
+            return true;
+        }
+        if self.picker.focus == PickerFocus::Permissions {
+            let modes = self.composer_permissions();
+            match key {
+                "left" | "up" => {
+                    self.picker.permission_highlight =
+                        self.picker.permission_highlight.saturating_sub(1)
+                }
+                "right" | "down" => {
+                    self.picker.permission_highlight =
+                        (self.picker.permission_highlight + 1).min(modes.len().saturating_sub(1))
+                }
+                "enter" | "space" => {
+                    if let Some(mode) = modes.get(self.picker.permission_highlight) {
+                        self.set_composer_permission(mode.clone());
+                    }
+                    if menu != ComposerMenu::Model {
+                        self.focus_composer();
+                    }
+                }
+                "shift-tab" if menu == ComposerMenu::Model => {
+                    self.picker.focus = PickerFocus::Search
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if menu != ComposerMenu::Model {
+            return matches!(
+                key,
+                "enter" | "up" | "down" | "left" | "right" | "backspace"
+            );
+        }
+        let forward = matches!(key, "ctrl-shift-down" | "cmd-shift-down")
+            || (key == "down" && self.picker.focus == PickerFocus::Providers);
+        let backward = matches!(key, "ctrl-shift-up" | "cmd-shift-up")
+            || (key == "up" && self.picker.focus == PickerFocus::Providers);
+        if forward || backward {
+            let next = adjacent_provider(
+                &self.composer_provider_tabs(),
+                self.picker.tab.as_ref(),
+                forward,
+            );
+            self.browse_provider(next);
+            return true;
+        }
+        if let Some(number) = key
+            .strip_prefix("ctrl-")
+            .or_else(|| key.strip_prefix("cmd-"))
+            .and_then(|number| number.parse::<usize>().ok())
+            .filter(|number| (1..=9).contains(number))
+        {
+            let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+            if let Some(index) = jump_row(&rows, number) {
+                self.activate_model_row(rows[index].clone(), true);
+            }
+            return true;
+        }
+        match self.picker.focus {
+            PickerFocus::Permissions => unreachable!("権限のキーは上で処理する"),
+            PickerFocus::Providers => match key {
+                "right" | "tab" | "enter" => self.picker.focus = PickerFocus::Search,
+                _ => return false,
+            },
+            PickerFocus::Effort => {
+                let efforts = self.effort_levels();
+                match key {
+                    "left" | "shift-tab" => self.picker.focus = PickerFocus::Search,
+                    "up" => {
+                        self.picker.effort_highlight =
+                            self.picker.effort_highlight.saturating_sub(1)
+                    }
+                    "down" => {
+                        self.picker.effort_highlight =
+                            (self.picker.effort_highlight + 1).min(efforts.len().saturating_sub(1))
+                    }
+                    "enter" | "space" => {
+                        if let Some(effort) = efforts.get(self.picker.effort_highlight) {
+                            self.pick_effort(effort.clone());
+                        }
+                    }
+                    _ => {
+                        if key.chars().count() != 1 {
+                            return false;
+                        }
+                        if let Some(index) = efforts.iter().position(|level| level.starts_with(key))
+                        {
+                            self.picker.effort_highlight = index;
+                        }
+                    }
+                }
+            }
+            PickerFocus::Search => match key {
+                "left" | "shift-tab" if self.picker.query.is_empty() => {
+                    self.picker.focus = PickerFocus::Providers
+                }
+                "up" | "down" | "enter" | "right" | "tab" => {
+                    let rows =
+                        self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+                    let index = self.picker.highlight.filter(|index| *index < rows.len());
+                    match key {
+                        "up" | "down" if !rows.is_empty() => {
+                            let next = match (index, key) {
+                                (Some(index), "up") => index.saturating_sub(1),
+                                (Some(index), _) => (index + 1).min(rows.len() - 1),
+                                (None, "up") => rows.len() - 1,
+                                (None, _) => 0,
+                            };
+                            self.picker.highlight = Some(next);
+                            self.picker
+                                .scroll
+                                .scroll_to_item(next, ScrollStrategy::Center);
+                        }
+                        "enter" => {
+                            if let Some(row) = index
+                                .or_else(|| self.picker.query.is_empty().then_some(0))
+                                .or_else(|| jump_row(&rows, 1))
+                                .and_then(|index| rows.get(index))
+                            {
+                                self.activate_model_row(row.clone(), true);
+                            }
+                        }
+                        "right" | "tab" => {
+                            if let Some(PickerRow::Model(row)) =
+                                index.and_then(|index| rows.get(index))
+                            {
+                                self.activate_model_row(PickerRow::Model(row.clone()), false);
+                            }
+                            if !self.effort_levels().is_empty() {
+                                self.picker.focus = PickerFocus::Effort;
+                                self.picker.effort_highlight = self.effort_index();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => return false,
+            },
+        }
+        true
+    }
+
+    pub(crate) fn open_new_thread(&mut self) -> Result<(), String> {
+        if self.fresh_starting {
+            return Err("スレッドを開始中".into());
+        }
+        if self.new_thread.open {
+            self.close_overlays();
+            self.focus_composer();
+            return Ok(());
+        }
+        self.close_overlays();
+        self.find.close();
+        let remote = self.selected_remote();
+        let mut remote_id = remote.map(|(remote, _)| remote.remote.id.clone());
+        let target = self.thread_provider_location();
+        let panel = remote.map_or(&self.live, |(remote, _)| &remote.panel);
+        let mut location = target
+            .as_ref()
+            .and_then(|(_, location)| panel.locations.iter().position(|item| item == location))
+            .unwrap_or(panel.selected_location);
+        let provider = target
+            .map(|(provider, _)| provider)
+            .or_else(|| panel.selected_provider_id());
+        let mut cwd = if let Some((remote, id)) = remote {
+            remote
+                .session(id)
+                .and_then(|session| session.cwd.as_ref())
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        } else {
+            self.list
+                .selected_session()
+                .and_then(|session| session.cwd.as_ref())
+                .map_or_else(|| self.live.cwd.clone(), |path| path.display().to_string())
+        };
+        if let Some(last) = &self.fill.prefs.last_folder {
+            let panel = match &last.remote {
+                Some(id) => self.remotes.iter().find(|remote| remote.remote.id == *id && remote.connected())
+                    .map(|remote| &remote.panel),
+                None => Some(&self.live),
+            };
+            if let Some(index) = panel.and_then(|panel| panel.locations.iter().position(|place| place == &last.location)) {
+                location = index;
+                remote_id = last.remote.clone();
+                cwd.clone_from(&last.cwd);
+            }
+        }
+        let old_model = self.current_model_id();
+        let old_effort = self.current_effort();
+        let permission = hisyocode_core::defaults::load(&hisyocode_core::sys::home_dir()).permission_mode();
+        let previous_composer = self.composer.clone();
+        self.composer.set_draft("");
+        self.composer.attachments.clear();
+        self.new_thread = FreshThread {
+            open: true,
+            cwd,
+            provider: provider.clone(),
+            location,
+            remote: remote_id,
+            previous_composer: Some(previous_composer),
+            ..FreshThread::default()
+        };
+        let same_provider = self.composer_provider() == provider;
+        self.composer
+            .set_model(if same_provider { old_model } else { None });
+        self.composer.effort = if same_provider {
+            old_effort.map(parse_reasoning_effort)
+        } else {
+            None
+        };
+        self.composer.permission = if self.composer_permissions().contains(&permission) {
+            permission
+        } else {
+            PermissionMode::Supervised
+        };
+        self.repo_message = None;
+        self.focus_composer();
+        Ok(())
+    }
+
+    pub(crate) fn close_new_thread(&mut self) {
+        if let Some(previous) = self.new_thread.previous_composer.take() {
+            self.composer = previous;
+        }
+        self.new_thread.open = false;
+        self.focus_composer();
+    }
+
+    pub(crate) fn set_fresh_folder(&mut self, folder: String) {
+        let previous = self.composer_provider();
+        if self.new_thread.cwd != folder {
+            self.new_thread.worktree = None;
+            self.new_thread.worktree_base = None;
+            self.new_thread.worktree_branch = None;
+            self.new_thread.prepared_worktree = None;
+        }
+        self.new_thread.cwd = folder;
+        self.remember_fresh_folder();
+        if self.composer_provider() != previous {
+            self.composer.set_model(None);
+            self.composer.effort = None;
+        }
+    }
+
+    fn remember_fresh_folder(&mut self) {
+        if self.new_thread.cwd.trim().is_empty() {
+            return;
+        }
+        let folder = hisyocode_core::ui_prefs::FolderChoice {
+            cwd: self.new_thread.cwd.clone(),
+            location: self.composer_location(),
+            remote: self.new_thread.remote.clone(),
+        };
+        if self.fill.prefs.last_folder.as_ref() != Some(&folder) {
+            self.fill.prefs.last_folder = Some(folder);
+            if self.desktop_services {
+                if let Err(error) = hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs) {
+                    self.last_error = Some(error);
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_fresh_location(&mut self, remote: Option<String>, location: usize) {
+        if self.new_thread.remote != remote || self.new_thread.location != location {
+            let provider = self.composer_provider();
+            self.new_thread.remote = remote;
+            self.new_thread.location = location;
+            self.new_thread.provider = provider;
+            self.new_thread.cwd.clear();
+            self.new_thread.worktree = None;
+            self.new_thread.worktree_base = None;
+            self.new_thread.worktree_branch = None;
+            self.new_thread.prepared_worktree = None;
+            self.composer.set_model(None);
+            self.composer.effort = None;
+        }
+        self.focus_composer();
+    }
+
+    fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
+        let cwd = self.new_thread.cwd.trim();
+        if cwd.is_empty() {
+            return Err("フォルダを指定してください".into());
+        }
+        if self.new_thread.remote.is_some()
+            && !self.fresh_remote().is_some_and(RemotePanel::connected)
+        {
+            return Err("つながらない".into());
+        }
+        let provider = self
+            .composer_provider()
+            .ok_or("選べるプロバイダーがありません")?;
+        let permission = self
+            .composer_permissions()
+            .into_iter()
+            .find(|mode| *mode == self.composer.permission)
+            .unwrap_or(PermissionMode::Supervised);
+        let params = StartParams {
+            cwd: PathBuf::from(cwd),
+            model: self.composer.model.clone(),
+            permission_mode: permission,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: self
+                .current_effort()
+                .filter(|effort| self.effort_levels().contains(effort)),
+            location: self.composer_location(),
+        };
+        Ok((provider, params))
+    }
+
+    pub(crate) fn send_fresh_thread(&mut self, open_new: bool) -> Result<(), String> {
+        self.composer.message()?;
+        if self.fresh_starting {
+            return Err("スレッドを開始中".into());
+        }
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
+        }
+        let (provider, mut params) = self.fresh_start_params()?;
+        let draft = self.composer.draft.clone();
+        let text = self.composer.prompt_text();
+        let attachments = self.composer.attachments.clone();
+        let images = self.composer_images()?;
+        if parse_slash(&draft).is_some() {
+            return Err("この操作は起動中のスレッドで使えます".into());
+        }
+        if let Some(remote) = self.fresh_remote() {
+            let agent = remote.agent();
+            let remote_id = remote.remote.id.clone();
+            self.queue_remote(move || {
+                let thread = agent.start(&provider, params.clone())?;
+                let sent = LivePanel::send_input(&agent, &thread, &text, &images);
+                Ok(Box::new(move |root| {
+                    root.fresh_starting = false;
+                    if let Some(effort) = params.effort {
+                        root.launched_efforts.insert(thread.0.clone(), effort);
+                    }
+                    if root.new_thread.open {
+                        let same_draft = root.composer.draft == draft
+                            && root.composer.attachments == attachments;
+                        root.finish_fresh_thread();
+                        root.select_remote(remote_id, thread);
+                        if sent.is_ok() && same_draft {
+                            root.composer.take_sent()?;
+                            if open_new {
+                                root.open_new_thread()?;
+                            }
+                        }
+                    }
+                    sent
+                }))
+            })?;
+            self.fresh_starting = true;
+            self.remember_fresh_folder();
+            return Ok(());
+        }
+        if self.fresh_worktree() {
+            let project = self.terminal_project()?;
+            let cwd = if let Some(path) = &self.new_thread.prepared_worktree {
+                path.clone()
+            } else {
+                let base = self.new_thread.worktree_base.as_ref().map(|name| format!("refs/heads/{name}"));
+                let (path, _) = hisyocode_core::agent::delegate::prepare_worktree(
+                    &project.location, &project.cwd, &draft,
+                    self.new_thread.worktree_branch.clone(), base.as_deref(),
+                )?;
+                self.new_thread.prepared_worktree = Some(path.clone());
+                path
+            };
+            params.cwd = cwd;
+        }
+        let client = self.live.client();
+        let id = client.start(&provider, params.clone())?;
+        self.remember_fresh_folder();
+        self.live.refresh();
+        self.live.cwd = params.cwd.display().to_string();
+        self.live.model = params.model.clone().unwrap_or_default();
+        self.live.permission = params.permission_mode;
+        self.live.selected_location = self.new_thread.location;
+        if let Some(index) = self
+            .live
+            .providers
+            .iter()
+            .position(|row| row.id == provider)
+        {
+            self.live.select_provider(index);
+        }
+        let meta = hisyocode_core::event_replay::ThreadMeta {
+            thread_id: id.0.clone(),
+            agent: provider.0,
+            cwd: Some(self.live.cwd.clone()),
+            location: Some(params.location),
+            title: None,
+            native_session_id: None,
+            model: params.model,
+            parent: None,
+        };
+        self.provisional_owned.insert(id.0.clone(), meta.clone());
+        let session = self.provisional_session(&meta);
+        let key = ThreadKey::of(&session);
+        self.list.sessions.push(session);
+        self.finish_fresh_thread();
+        self.select_key(&key);
+        LivePanel::send_input(client.as_ref(), &id, &text, &images)?;
+        self.composer.take_sent()?;
+        self.live.refresh();
+        if open_new {
+            self.open_new_thread()?;
+        }
+        Ok(())
+    }
+
+    fn finish_fresh_thread(&mut self) {
+        self.new_thread = FreshThread::default();
+        self.composer.set_model(None);
+        self.composer.effort = None;
+        self.focus_composer();
+    }
+
+    pub(crate) fn open_model_picker(&mut self) {
+        self.toggle_composer_menu(ComposerMenu::Model);
+    }
+
+    pub(crate) fn open_folder_picker(&mut self) {
+        self.toggle_composer_menu(ComposerMenu::Folder);
+        if self.composer_menu == Some(ComposerMenu::Folder) {
+            if self.new_thread.remote.is_some() {
+                self.picker.query = self.new_thread.cwd.clone();
+            } else {
+                self.picker.selected_all = false;
+                self.picker.folder.start(self.new_thread.cwd.clone());
+            }
+        }
+    }
+
+    pub(crate) fn focus_effort_picker(&mut self) {
+        if self.composer_menu != Some(ComposerMenu::Model) {
+            self.toggle_composer_menu(ComposerMenu::Model);
+        }
+        self.picker.focus = PickerFocus::Effort;
+        self.picker.effort_highlight = self.effort_index();
+    }
+}
+
+fn reasoning_effort_id(effort: &hisyocode_core::session::ReasoningEffort) -> String {
+    use hisyocode_core::session::ReasoningEffort::*;
+    match effort {
+        Minimal => "minimal",
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+        XHigh => "xhigh",
+        Other(value) => value,
+    }
+    .to_string()
+}
+
+fn parse_reasoning_effort(effort: String) -> hisyocode_core::session::ReasoningEffort {
+    use hisyocode_core::session::ReasoningEffort::*;
+    match effort.as_str() {
+        "minimal" => Minimal,
+        "low" => Low,
+        "medium" => Medium,
+        "high" => High,
+        "xhigh" => XHigh,
+        _ => Other(effort),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::FakeScript;
+    use hisyocode_core::model_catalog::{ModelList, ModelState};
+
+    fn model(id: &str, name: &str, is_default: bool) -> Model {
+        Model {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+            resolved_id: None,
+            efforts: vec!["low".into(), "high".into()],
+        }
+    }
+
+    #[test]
+    fn reopened_wsl_model_uses_the_catalog_display_name() {
+        use hisyocode_core::session::{AgentKind, SessionId};
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let mut session = hisyocode_core::event_replay::session_from_events("h-model", None, &[]);
+        session.id = SessionId("h-model".into());
+        session.agent = AgentKind::Codex;
+        session.location = Some(location.clone());
+        session.model.model = Some("gpt-6.2-sol".into());
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        catalog(&mut root, "codex", location, vec![Model {
+            id: "sol".into(), resolved_id: Some("gpt-6.2-sol".into()), name: "GPT-6.2-Sol".into(),
+            is_default: false, efforts: Vec::new(),
+        }]);
+        assert_eq!(root.current_model_label().as_deref(), Some("GPT-6.2-Sol"));
+        root.list.sessions[0].model.model = Some("unknown-model".into());
+        assert_eq!(root.current_model_label().as_deref(), Some("unknown-model"));
+    }
+
+    fn catalog(root: &mut RootView, provider: &str, location: Location, models: Vec<Model>) {
+        root.models.entries.push(ModelList {
+            provider: provider.into(),
+            location,
+            models,
+            state: ModelState::Ready,
+            fetched_at_ms: None,
+        });
+    }
+
+    fn fake_live() -> LivePanel {
+        let mut script = FakeScript::new("native");
+        script.provider_id = Some("codex".into());
+        LivePanel::fake(script)
+    }
+
+    #[test]
+    fn picker_search_ranks_exact_names_matches_provider_slug_and_all_tokens() {
+        let rows = vec![
+            ModelRow {
+                provider: ProviderId("opencode".into()),
+                model: model("openai/gpt-6-mini", "GPT 6 Mini", false),
+                favorite: false,
+            },
+            ModelRow {
+                provider: ProviderId("codex".into()),
+                model: model("gpt-6", "GPT 6", true),
+                favorite: false,
+            },
+            ModelRow {
+                provider: ProviderId("opencode".into()),
+                model: model("anthropic/sonnet", "Sonnet", true),
+                favorite: false,
+            },
+        ];
+        let ids = |query| {
+            ranked_models(rows.clone(), query)
+                .into_iter()
+                .map(|row| row.model.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(" GPT 6 "), ["gpt-6", "openai/gpt-6-mini"]);
+        assert_eq!(ids("opencode sonnet"), ["anthropic/sonnet"]);
+        assert_eq!(ids("openai mini"), ["openai/gpt-6-mini"]);
+        assert!(ids("sonnet missing").is_empty());
+    }
+
+    #[test]
+    fn picker_provider_shortcuts_skip_disabled_and_model_keys_skip_group_headings() {
+        let codex = ProviderId("codex".into());
+        let opencode = ProviderId("opencode".into());
+        let devin = ProviderId("devin".into());
+        let tabs = vec![
+            ProviderTab {
+                id: codex.clone(),
+                disabled: None,
+            },
+            ProviderTab {
+                id: devin,
+                disabled: Some("利用できない"),
+            },
+            ProviderTab {
+                id: opencode.clone(),
+                disabled: None,
+            },
+        ];
+        assert_eq!(
+            adjacent_provider(&tabs, Some(&codex), true),
+            Some(opencode.clone())
+        );
+        assert_eq!(adjacent_provider(&tabs, Some(&codex), false), None);
+        assert_eq!(
+            adjacent_provider(&tabs, None, false),
+            Some(opencode.clone())
+        );
+        let rows = vec![
+            PickerRow::Group("openai".into(), true, 1),
+            PickerRow::Model(ModelRow {
+                provider: opencode,
+                model: model("openai/gpt-6", "GPT 6", false),
+                favorite: false,
+            }),
+        ];
+        assert_eq!(jump_row(&rows, 1), Some(1));
+        assert_eq!(jump_row(&rows, 0), None);
+        assert_eq!(jump_row(&rows, 2), None);
+    }
+
+    #[test]
+    fn picker_fresh_can_switch_and_existing_thread_keeps_provider_and_location() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        let codex = ProviderId("codex".into());
+        let opencode = ProviderId("opencode".into());
+        let info = root.live.providers[0].clone();
+        root.live
+            .providers
+            .push(hisyocode_core::agent::ProviderInfo {
+                id: opencode.clone(),
+                ..info
+            });
+        root.open_new_thread().unwrap();
+        assert!(root
+            .composer_provider_tabs()
+            .iter()
+            .any(|tab| tab.id.as_str() == "devin" && tab.disabled.is_some()));
+        catalog(
+            &mut root,
+            "Codex",
+            Location::Native,
+            vec![model("gpt-6", "GPT 6", true)],
+        );
+        catalog(
+            &mut root,
+            "OpenCode",
+            Location::Native,
+            vec![model("openai/gpt-6", "GPT 6", true)],
+        );
+        root.toggle_composer_menu(ComposerMenu::Model);
+        root.handle_key("ctrl-shift-down").unwrap();
+        assert_eq!(root.picker.tab.as_ref(), Some(&opencode));
+        assert_eq!(root.composer_provider().as_ref(), Some(&codex));
+        root.type_text("opencode");
+        root.handle_key("ctrl-1").unwrap();
+        assert_eq!(root.composer_provider().as_ref(), Some(&opencode));
+        assert_eq!(root.focus, Focus::Composer);
+        assert_eq!(root.composer_menu, None);
+        root.close_new_thread();
+
+        root.live.cwd = "/tmp/example".into();
+        root.live.start().unwrap();
+        root.live.select_thread(0);
+        root.toggle_composer_menu(ComposerMenu::Model);
+        root.type_text("opencode");
+        let tabs = root.composer_provider_tabs();
+        assert!(tabs
+            .iter()
+            .any(|tab| tab.id == opencode && tab.disabled.is_some()));
+        assert!(root.picker_rows(&tabs, &ModelPrefs::default()).is_empty());
+        assert_eq!(root.composer_provider().as_ref(), Some(&codex));
+        assert_eq!(root.composer_location(), Location::Native);
+    }
+
+    #[test]
+    fn favorite_models_stay_in_their_environment_and_are_first_in_their_provider() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        catalog(
+            &mut root,
+            "Codex",
+            Location::Native,
+            vec![
+                model("gpt-6", "GPT 6", true),
+                model("gpt-6-fast", "GPT 6 Fast", false),
+                model("gpt-6-other", "GPT 6 Other", false),
+            ],
+        );
+        root.toggle_composer_menu(ComposerMenu::Model);
+        let provider = ProviderId("codex".into());
+        let mut prefs = ModelPrefs::default();
+        prefs
+            .favorites
+            .push(root.scoped_model(&provider, "gpt-6-fast"));
+        prefs.favorites.push(FavoriteModel {
+            remote: Some("other-pc".into()),
+            ..root.scoped_model(&provider, "gpt-6-other")
+        });
+        let tabs = root.composer_provider_tabs();
+        let ids = |rows: Vec<PickerRow>| {
+            rows.into_iter()
+                .filter_map(|row| match row {
+                    PickerRow::Model(row) => Some(row.model.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(root.picker_rows(&tabs, &prefs)),
+            ["gpt-6-fast", "gpt-6", "gpt-6-other"]
+        );
+        root.browse_provider(None);
+        assert_eq!(ids(root.picker_rows(&tabs, &prefs)), ["gpt-6-fast"]);
+    }
+
+    #[test]
+    fn new_thread_restores_the_last_folder_and_distro_after_reload() {
+        let scratch = hisyocode_core::sys::home_dir();
+        let home = scratch.join(format!("folder-choice-{}", std::process::id()));
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live.locations = vec![Location::Native, location.clone()];
+        root.open_new_thread().unwrap();
+        root.set_fresh_location(None, 1);
+        root.set_fresh_folder("/home/user/project".into());
+        hisyocode_core::ui_prefs::save(&home, &root.fill.prefs).unwrap();
+
+        let mut reopened = RootView::with_sessions(Vec::new());
+        reopened.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+        // Location indexes may change between launches.
+        reopened.live.locations = vec![location.clone(), Location::Native];
+        reopened.open_new_thread().unwrap();
+        assert_eq!(reopened.new_thread.cwd, "/home/user/project");
+        assert_eq!(reopened.composer_location(), location);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_fresh_thread_restores_the_selected_chat_and_its_draft() {
+        let session = super::super::tests::session("previous", "前のスレッド", hisyocode_core::session::TurnStatus::Completed);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        let previous = root.selected_key();
+        root.composer.set_draft("前の下書き");
+        root.handle_key("ctrl-n").unwrap();
+        assert!(root.displayed_key().is_none());
+        assert!(root.composer.draft.is_empty());
+        root.type_text("新規の下書き");
+        root.handle_key("escape").unwrap();
+        assert_eq!(root.displayed_key(), previous);
+        assert_eq!(root.composer.draft, "前の下書き");
+    }
+
+    #[test]
+    fn fresh_remote_send_starts_once_then_sends_the_same_draft() {
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let exchange = |response: Value| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                let body =
+                    json!({"result": {"content": [{"text": response.to_string()}]}}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                request["params"].clone()
+            };
+            [
+                exchange(json!({"threadId": "remote-id"})),
+                exchange(json!({"ok": true})),
+            ]
+        });
+        let mut root = RootView::with_sessions(vec![]);
+        let mut remote = RemotePanel::new(Remote {
+            id: "pc".into(),
+            name: "PC".into(),
+            origin,
+            token: "test-token".into(),
+        });
+        remote.state = crate::remote::RemoteState::Connected;
+        remote.panel = fake_live();
+        root.remotes.push(remote);
+        root.open_new_thread().unwrap();
+        root.set_fresh_location(Some("pc".into()), 0);
+        root.set_fresh_folder("/remote/project".into());
+        assert!(root.remote_job.is_none());
+        root.type_text("接続先へ送る");
+        root.dispatch("composer.send").unwrap();
+        assert!(root.fresh_starting);
+        assert!(root.dispatch("composer.send").is_err());
+        let job = root.remote_job.take().unwrap();
+        job().unwrap()(&mut root).unwrap();
+        let [start, send] = server.join().unwrap();
+        assert_eq!(start["name"], "agent_start");
+        assert_eq!(start["arguments"]["cwd"], "/remote/project");
+        assert_eq!(start["arguments"]["provider"], "codex");
+        assert_eq!(send["name"], "agent_sendPrompt");
+        assert_eq!(send["arguments"]["threadId"], "remote-id");
+        assert_eq!(send["arguments"]["parts"][0]["text"], "接続先へ送る");
+        assert_eq!(
+            root.remote_selected,
+            Some(("pc".into(), ThreadId("remote-id".into())))
+        );
+        assert!(!root.new_thread.open);
+        assert!(root.composer.draft.is_empty());
+    }
+
+    #[test]
+    fn fresh_first_send_creates_one_thread_with_the_selected_model_effort_and_prompt() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        catalog(
+            &mut root,
+            "Codex",
+            Location::Native,
+            vec![model("gpt-6", "GPT 6", true)],
+        );
+        root.handle_key("ctrl-n").unwrap();
+        assert_eq!(root.handle_key("enter"), Err("空".into()));
+        let folder = std::env::temp_dir();
+        root.open_folder_picker();
+        root.select_browser_folder(folder.to_str().unwrap().to_owned());
+        assert!(root.live.threads.is_empty());
+        root.toggle_composer_menu(ComposerMenu::Model);
+        root.composer.set_draft("選択中は送らない");
+        root.handle_key("ctrl-enter").unwrap();
+        assert!(root.live.threads.is_empty());
+        root.composer.set_draft("");
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.composer_menu, None);
+        assert_eq!(root.focus, Focus::Composer);
+        root.toggle_composer_menu(ComposerMenu::Model);
+        root.handle_key("right").unwrap();
+        root.handle_key("down").unwrap();
+        root.handle_key("enter").unwrap();
+        root.handle_key("escape").unwrap();
+        assert!(root.new_thread.open);
+        root.type_text("最初の質問");
+        root.handle_key("enter").unwrap();
+
+        let thread = &root.live.threads[0];
+        let (_, params, _) = root
+            .live
+            .supervisor_handle()
+            .unwrap()
+            .start_meta(&thread.thread_id)
+            .unwrap();
+        assert_eq!(root.live.threads.len(), 1);
+        assert_eq!(
+            root.list.selected_session().unwrap().id.0,
+            thread.thread_id.0
+        );
+        assert_eq!(params.cwd, folder);
+        assert_eq!(params.model.as_deref(), Some("gpt-6"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        assert_eq!(thread.prompt_title.as_deref(), Some("最初の質問"));
+        assert!(root.composer.draft.is_empty());
+        assert!(!root.new_thread.open);
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "hisyocode-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hisyocode_core"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2"
+sha2 = "0.10"
+walkdir.workspace = true
+rusqlite.workspace = true
+dirs.workspace = true
+notify.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_IO",
+] }

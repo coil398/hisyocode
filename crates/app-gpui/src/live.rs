@@ -1,0 +1,1212 @@
+//! 所有しているプロバイダプロセスの起動・送信・承認・停止・resume・利用上限。
+//!
+//! メソッド形は server の `agent.*` RPC に合わせる。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{SharedString, div, px};
+use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
+use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
+    Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, AgyAdapter, ClaudeAdapter,
+    CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
+    SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, UsageState,
+};
+use hisyocode_core::session::PermissionMode;
+use hisyocode_core::session::{ContextWindow, TokenUsage};
+
+pub trait AgentClient: Send + Sync {
+    fn supervisor_handle(&self) -> Option<Supervisor> { None }
+    fn providers(&self) -> Result<Vec<ProviderInfo>, String>;
+    fn locations(&self) -> Result<Vec<Location>, String>;
+    fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String>;
+    fn delegate(&self, req: hisyocode_core::agent::delegate::DelegateRequest) -> Result<hisyocode_core::agent::delegate::Delegated, String>;
+    fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), String>;
+    fn send_prompt(&self, thread_id: &ThreadId, parts: &[PromptPart]) -> Result<(), String> {
+        self.send_prompt_with_options(thread_id, parts, &hisyocode_core::agent::TurnOptions::default())
+    }
+    fn send_prompt_with_options(
+        &self, thread_id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
+    ) -> Result<(), String>;
+    fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String>;
+    fn compact(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String>;
+    fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), String>;
+    fn clear(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn answer_input(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        answers: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), String>;
+    fn approve(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), String>;
+    fn stop(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn interrupt(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn list(&self) -> Result<Vec<ThreadInfo>, String>;
+    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String>;
+    fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String>;
+}
+
+/// デスクトップと試験で使う、プロセス内の `Supervisor`。
+pub struct LocalAgent {
+    supervisor: Supervisor,
+}
+
+impl LocalAgent {
+    pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Self {
+        Self {
+            supervisor: Supervisor::new(adapters),
+        }
+    }
+
+    pub fn desktop() -> Self {
+        let this = Self {
+            supervisor: Supervisor::new(vec![
+                Arc::new(CodexAdapter::new()),
+                Arc::new(ClaudeAdapter::new()),
+                Arc::new(OpenCodeAdapter::new()),
+                Arc::new(AgyAdapter::new()),
+                Arc::new(GrokAdapter::new()),
+                Arc::new(hisyocode_core::agent::acp::AcpAdapter::cursor()),
+                Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
+            ]),
+        };
+        hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &this.supervisor);
+        this
+    }
+
+    pub fn empty() -> Self {
+        Self::new(vec![])
+    }
+
+    pub fn fake(script: FakeScript) -> Self {
+        Self::new(vec![Arc::new(FakeAdapter::new(script))])
+    }
+}
+
+impl AgentClient for LocalAgent {
+    fn supervisor_handle(&self) -> Option<Supervisor> { Some(self.supervisor.handle()) }
+    fn providers(&self) -> Result<Vec<ProviderInfo>, String> {
+        Ok(self.supervisor.providers())
+    }
+
+    fn locations(&self) -> Result<Vec<Location>, String> {
+        Ok(list_location_choices(HostOs::current()))
+    }
+
+    fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, String> {
+        self.supervisor.start(provider, params).map_err(|err| err.to_string())
+    }
+
+    fn delegate(&self, req: hisyocode_core::agent::delegate::DelegateRequest) -> Result<hisyocode_core::agent::delegate::Delegated, String> {
+        hisyocode_core::agent::delegate::delegate(&self.supervisor, req)
+    }
+
+    fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Err("empty text".into());
+        }
+        self.supervisor.send(thread_id, text).map_err(|err| err.to_string())
+    }
+
+    fn send_prompt_with_options(
+        &self, thread_id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
+    ) -> Result<(), String> {
+        if parts.is_empty() {
+            return Err("empty text".into());
+        }
+        self.supervisor
+            .send_prompt_with_options(thread_id, parts, options)
+            .map_err(|err| err.to_string())
+    }
+
+    fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String> {
+        self.supervisor
+            .set_goal(thread_id, objective)
+            .map_err(|err| err.to_string())
+    }
+
+    fn compact(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor.compact(thread_id).map_err(|err| err.to_string())
+    }
+
+    fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
+        self.supervisor
+            .revert(thread_id, before_turn_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), String> {
+        self.supervisor
+            .set_name(thread_id, name)
+            .map_err(|err| err.to_string())
+    }
+
+    fn clear(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor.clear(thread_id).map_err(|err| err.to_string())
+    }
+
+    fn answer_input(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        answers: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), String> {
+        self.supervisor
+            .answer_input(thread_id, approval_id, answers)
+            .map_err(|err| err.to_string())
+    }
+
+    fn approve(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), String> {
+        self.supervisor
+            .approve(thread_id, approval_id, decision)
+            .map_err(|err| err.to_string())
+    }
+
+    fn stop(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor.stop(thread_id).map_err(|err| err.to_string())
+    }
+
+    fn interrupt(&self, thread_id: &ThreadId) -> Result<(), String> {
+        self.supervisor
+            .interrupt(thread_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn list(&self) -> Result<Vec<ThreadInfo>, String> {
+        Ok(self.supervisor.list())
+    }
+
+    fn usage(&self) -> Result<Vec<(ProviderId, UsageState)>, String> {
+        Ok(self.supervisor.usage())
+    }
+
+    fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String> {
+        self.supervisor
+            .events_since(thread_id, since)
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// 利用上限の表示。イベントが来るまでは「不明」。
+pub fn usage_label(state: &UsageState) -> String {
+    match state {
+        UsageState::Unknown => "不明".to_string(),
+        UsageState::Known { snapshot, .. } => {
+            let mut parts = Vec::new();
+            if let Some(plan) = snapshot.plan.as_deref().filter(|plan| !plan.is_empty()) {
+                parts.push(plan.to_string());
+            }
+            for window in &snapshot.windows {
+                // 枠の長さ（300m など）はラベルと重なるので出さない。リセットまでの残りを出す。
+                let mut text = format!("{} {}%", window.label, hisyocode_core::usage::remaining_percent(window));
+                if let Some(reset) = window.resets_at_ms {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if reset > now {
+                        text.push_str(&format!("（リセット{}）", crate::fill::until_label(reset, now)));
+                    }
+                }
+                parts.push(text);
+            }
+            if parts.is_empty() {
+                "不明".to_string()
+            } else {
+                parts.join(" ")
+            }
+        }
+    }
+}
+
+pub fn usage_line(provider: &ProviderId, state: &UsageState) -> String {
+    format!("{} {}", provider_label(&provider.0), usage_label(state))
+}
+
+pub fn context_window_max(context: Option<&ContextWindow>, model: Option<&str>) -> Option<u64> {
+    context.and_then(|context| context.max)
+        .or_else(|| model.and_then(hisyocode_core::usage::context_window_max))
+}
+
+pub fn thread_usage_rows(
+    usage: &TokenUsage,
+    context: Option<&ContextWindow>,
+    model: Option<&str>,
+    limits: &UsageState,
+    cost_usd: Option<f64>,
+) -> [String; 3] {
+    let limits = match limits {
+        UsageState::Unknown => "取得できない".to_string(),
+        UsageState::Known { snapshot, .. } if snapshot.windows.is_empty() => "取得できない".to_string(),
+        UsageState::Known { snapshot, .. } => snapshot.windows.iter().map(|window| {
+            let mut line = format!("{} {}%", window.label, hisyocode_core::usage::remaining_percent(window));
+            if let Some(reset) = window.resets_at_ms {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as u64).unwrap_or(0);
+                if reset > now { line.push_str(&format!("（リセット{}）", crate::fill::until_label(reset, now))); }
+            }
+            line
+        }).collect::<Vec<_>>().join(" / "),
+    };
+    let context_max = context_window_max(context, model);
+    let tokens = context.map(|context| {
+        let mut value = match context_max {
+            Some(max) => format!("{} / {}", hisyocode_core::usage::format_context_tokens(Some(context.used)), hisyocode_core::usage::format_context_tokens(Some(max))),
+            None => hisyocode_core::usage::format_context_tokens(Some(context.used)),
+        };
+        if let Some(percent) = hisyocode_core::usage::used_percentage(context.used, context_max) {
+            value.push_str(&format!("（{percent:.0}%）"));
+        }
+        value
+    }).unwrap_or_else(|| "取得できない".to_string());
+    let tokens = if usage.input + usage.output + usage.cached_input + usage.cache_write > 0 {
+        format!("{tokens} · 累計 {} 入力 / {} 出力 / {} cache",
+            hisyocode_core::usage::format_tokens(usage.input),
+            hisyocode_core::usage::format_tokens(usage.output),
+            hisyocode_core::usage::format_tokens(usage.cached_input))
+    } else { tokens };
+    let cost = cost_usd.map(hisyocode_core::usage::format_usd).unwrap_or_else(|| "未計算".to_string());
+    [format!("上限  {limits}"), format!("トークン  {tokens}"), format!("費用  {cost}")]
+}
+
+pub(crate) fn provider_label(id: &str) -> &str {
+    match id {
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "opencode" => "OpenCode",
+        "agy" | "antigravity" => "Antigravity",
+        "grok" => "Grok",
+        "cursor" => "Cursor",
+        "devin" => "Devin",
+        other => other,
+    }
+}
+
+pub fn location_label(location: &Location) -> String {
+    match location {
+        Location::Native => "この PC".to_string(),
+        Location::Wsl { distro } => format!("WSL2 {distro}"),
+    }
+}
+
+pub(crate) struct LivePoll {
+    client: Arc<dyn AgentClient>,
+    threads: Vec<ThreadInfo>,
+    revision: u64,
+}
+
+pub(crate) struct LiveSnapshot {
+    threads: Result<Vec<ThreadInfo>, String>,
+    usage: Result<Vec<(ProviderId, UsageState)>, String>,
+    pending: Vec<(ThreadId, ApprovalRequest)>,
+    revision: u64,
+}
+
+impl LivePoll {
+    pub fn fetch(self) -> LiveSnapshot {
+        let threads = self.client.list();
+        let usage = self.client.usage();
+        let mut pending = Vec::new();
+        for thread in threads.as_ref().unwrap_or(&self.threads) {
+            if thread.pending_approvals_count == 0 {
+                continue;
+            }
+            if let Ok(window) = self.client.events_since(&thread.thread_id, 0) {
+                pending.extend(pending_approvals(&window.events).into_iter()
+                    .map(|request| (thread.thread_id.clone(), request)));
+            }
+        }
+        LiveSnapshot { threads, usage, pending, revision: self.revision }
+    }
+}
+
+pub struct LivePanel {
+    client: Arc<dyn AgentClient>,
+    pub providers: Vec<ProviderInfo>,
+    pub locations: Vec<Location>,
+    pub selected_provider: usize,
+    pub selected_location: usize,
+    pub cwd: String,
+    pub model: String,
+    pub permission: PermissionMode,
+    pub resume_native_id: String,
+    pub draft: String,
+    pub selected_thread: Option<usize>,
+    pub threads: Vec<ThreadInfo>,
+    pub usage: Vec<(ProviderId, UsageState)>,
+    pub pending: Vec<(ThreadId, ApprovalRequest)>,
+    pub last_error: Option<String>,
+    notify_enabled: bool,
+    os_notify: bool,
+    refresh_revision: u64,
+    last_status: BTreeMap<String, SessionStatus>,
+    last_approval: BTreeMap<String, ()>,
+    pub notices: Vec<(hisyocode_core::notify::Kind, String)>,
+}
+
+impl LivePanel {
+    pub fn new(client: Box<dyn AgentClient>) -> Self {
+        let mut panel = Self::without_refresh(client);
+        panel.reload_catalog();
+        panel.refresh();
+        panel
+    }
+
+    pub(crate) fn without_refresh(client: Box<dyn AgentClient>) -> Self {
+        Self {
+            providers: Vec::new(),
+            locations: Vec::new(),
+            selected_provider: 0,
+            selected_location: 0,
+            cwd: String::new(),
+            model: String::new(),
+            permission: PermissionMode::Supervised,
+            resume_native_id: String::new(),
+            draft: String::new(),
+            selected_thread: None,
+            threads: Vec::new(),
+            usage: Vec::new(),
+            pending: Vec::new(),
+            last_error: None,
+            notify_enabled: false,
+            os_notify: false,
+            refresh_revision: 0,
+            last_status: BTreeMap::new(),
+            last_approval: BTreeMap::new(),
+            notices: Vec::new(),
+            client: client.into(),
+        }
+    }
+
+    pub fn empty() -> Self {
+        let mut panel = Self::without_refresh(Box::new(LocalAgent::empty()));
+        panel.locations.push(Location::Native);
+        panel
+    }
+
+    pub fn supervisor_handle(&self) -> Option<Supervisor> {
+        self.client.supervisor_handle()
+    }
+
+    pub fn desktop() -> Self {
+        crate::usage_pricing::start_refresh();
+        let mut panel = Self::without_refresh(Box::new(LocalAgent::desktop()));
+        panel.locations.push(Location::Native);
+        panel
+    }
+
+    pub fn fake(script: FakeScript) -> Self {
+        Self::new(Box::new(LocalAgent::fake(script)))
+    }
+
+    pub fn enable_notify(&mut self, enabled: bool) {
+        self.notify_enabled = enabled;
+    }
+
+    pub fn enable_os_notify(&mut self, enabled: bool) {
+        self.notify_enabled = enabled;
+        self.os_notify = enabled && hisyocode_core::notify::os_enabled();
+    }
+
+    pub fn usage_lines(&self) -> Vec<String> {
+        self.usage
+            .iter()
+            .map(|(provider, state)| usage_line(provider, state))
+            .collect()
+    }
+
+    pub fn location_labels(&self) -> Vec<String> {
+        self.locations.iter().map(location_label).collect()
+    }
+
+    pub fn selected_provider_id(&self) -> Option<ProviderId> {
+        self.providers.get(self.selected_provider).map(|row| row.id.clone())
+    }
+
+    pub fn selected_location(&self) -> Location {
+        self.locations
+            .get(self.selected_location)
+            .cloned()
+            .unwrap_or(Location::Native)
+    }
+
+    pub fn selected_thread(&self) -> Option<&ThreadInfo> {
+        self.threads.get(self.selected_thread?)
+    }
+
+    pub fn select_thread(&mut self, index: usize) {
+        if index < self.threads.len() {
+            self.selected_thread = Some(index);
+        }
+    }
+
+    pub fn select_provider(&mut self, index: usize) {
+        if index < self.providers.len() {
+            self.selected_provider = index;
+        }
+    }
+
+    pub fn select_location(&mut self, index: usize) {
+        if index < self.locations.len() {
+            self.selected_location = index;
+        }
+    }
+
+    pub fn start(&mut self) -> Result<ThreadId, String> {
+        let id = self.launch(None)?;
+        self.refresh();
+        Ok(id)
+    }
+
+    pub fn delegate(&self, req: hisyocode_core::agent::delegate::DelegateRequest) -> Result<hisyocode_core::agent::delegate::Delegated, String> {
+        self.client.delegate(req)
+    }
+
+    pub fn events_since(&self, thread_id: &ThreadId, since: u64) -> Result<EventWindow, String> {
+        self.client.events_since(thread_id, since)
+    }
+
+    pub fn resume(&mut self) -> Result<ThreadId, String> {
+        if self.resume_native_id.is_empty() {
+            let err = "invalid request".to_string();
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+        let id = self.launch(Some(self.resume_native_id.clone()))?;
+        self.refresh();
+        Ok(id)
+    }
+
+    /// 保存済みの会話を同じスレッドで再開する。
+    pub fn resume_session(&mut self, home: &std::path::Path, session: &hisyocode_core::session::Session) -> Result<ThreadId, String> {
+        self.resume_session_with_options(home, session, &hisyocode_core::agent::TurnOptions::default())
+    }
+
+    pub(crate) fn resume_session_with_options(
+        &mut self, home: &std::path::Path, session: &hisyocode_core::session::Session,
+        options: &hisyocode_core::agent::TurnOptions,
+    ) -> Result<ThreadId, String> {
+        let id = ThreadId(session.id.0.clone());
+        if self.thread_info(&id.0).is_some_and(|thread| !thread.status.is_exited()) {
+            return self.fail("すでに起動している");
+        }
+        let (params, seq) = hisyocode_core::event_replay::owned_start_params(
+            home, &id, session, self.permission.clone(), options, true,
+        )?;
+        let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
+        let supervisor = self.client.supervisor_handle().ok_or("スレッドを再開できない")?;
+        let id = supervisor.resume_owned(&provider, params, id, seq).map_err(|err| err.to_string())?;
+        self.refresh();
+        Ok(id)
+    }
+
+    pub(crate) fn restart_session(&mut self, home: &std::path::Path, session: &hisyocode_core::session::Session) -> Result<(), String> {
+        let id = self.find_thread(&session.id.0).unwrap_or_else(|| ThreadId(session.id.0.clone()));
+        let supervisor = self.client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+        if supervisor.start_meta(&id).is_some() {
+            supervisor.clear(&id).map_err(|error| error.to_string())?;
+        } else {
+            if hisyocode_core::event_replay::thread_id_for(home, &id.0).is_none() {
+                return self.fail("このスレッドはアプリから操作できません");
+            }
+            let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
+            let (params, seq) = hisyocode_core::event_replay::owned_start_params(
+                home, &id, session, self.permission.clone(), &Default::default(), false,
+            )?;
+            supervisor.resume_owned(&provider, params, id, seq).map_err(|error| error.to_string())?;
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    pub fn send(&mut self) -> Result<(), String> {
+        let text = self.draft.clone();
+        self.send_parts(&text, &[])
+    }
+
+    pub fn send_parts(&mut self, text: &str, images: &[PathBuf]) -> Result<(), String> {
+        self.send_parts_with_options(text, images, &hisyocode_core::agent::TurnOptions::default())
+    }
+
+    pub(crate) fn send_parts_with_options(
+        &mut self, text: &str, images: &[PathBuf], options: &hisyocode_core::agent::TurnOptions,
+    ) -> Result<(), String> {
+        let Some(thread) = self.selected_thread() else {
+            return self.fail("未選択");
+        };
+        let thread_id = thread.thread_id.clone();
+        let result = Self::send_input_with_options(self.client.as_ref(), &thread_id, text, images, options);
+        match result {
+            Ok(()) => {
+                self.last_error = None;
+                self.draft.clear();
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub(crate) fn send_input(client: &dyn AgentClient, thread_id: &ThreadId, text: &str, images: &[PathBuf]) -> Result<(), String> {
+        Self::send_input_with_options(client, thread_id, text, images, &hisyocode_core::agent::TurnOptions::default())
+    }
+
+    pub(crate) fn send_input_with_options(
+        client: &dyn AgentClient,
+        thread_id: &ThreadId,
+        text: &str,
+        images: &[PathBuf],
+        options: &hisyocode_core::agent::TurnOptions,
+    ) -> Result<(), String> {
+        if let Some(op) = parse_slash(text) {
+            if !images.is_empty() {
+                return Err("スラッシュ操作に画像は付けられない".into());
+            }
+            match op {
+                SlashOp::Compact => client.compact(thread_id),
+                SlashOp::Goal { objective } => client.set_goal(thread_id, &objective),
+                SlashOp::Clear => client.clear(thread_id),
+            }
+        } else {
+            let mut parts = Vec::new();
+            if !text.trim().is_empty() {
+                parts.push(PromptPart::Text(text.to_string()));
+            }
+            for path in images {
+                parts.push(PromptPart::LocalImage { path: path.clone() });
+            }
+            client.send_prompt_with_options(thread_id, &parts, options)
+        }
+    }
+
+    pub fn compact_thread(&mut self, thread_id: &ThreadId) -> Result<(), String> {
+        match self.client.compact(thread_id) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn revert_thread(&mut self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
+        match self.client.revert(thread_id, before_turn_id) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn set_thread_name(&mut self, thread_id: &ThreadId, name: &str) -> Result<(), String> {
+        match self.client.set_name(thread_id, name) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn send_to(&mut self, thread_id: &ThreadId, text: &str) -> Result<(), String> {
+        if text.trim().is_empty() {
+            return self.fail("空");
+        }
+        match self.client.send(thread_id, text) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn find_thread(&self, session_id: &str) -> Option<ThreadId> {
+        self.thread_info(session_id).map(|thread| thread.thread_id.clone())
+    }
+
+    pub(crate) fn session_location(&self, session: &hisyocode_core::session::Session) -> Location {
+        self.thread_info(&session.id.0).map(|thread| thread.location.clone()).unwrap_or_else(|| {
+            session.location.clone().unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn thread_info(&self, session_id: &str) -> Option<&ThreadInfo> {
+        self.threads.iter().rev().find(|thread| {
+            thread.thread_id.0 == session_id
+                || thread.native_session_id.as_deref() == Some(session_id)
+        })
+    }
+
+    pub fn clear(&mut self) -> Result<(), String> {
+        let Some(thread) = self.selected_thread() else {
+            return self.fail("未選択");
+        };
+        let thread_id = thread.thread_id.clone();
+        match self.client.clear(&thread_id) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn answer_input(
+        &mut self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        answers: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), String> {
+        match self.client.answer_input(thread_id, approval_id, answers) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn approve(&mut self, thread_id: &ThreadId, approval_id: &str, decision: ApprovalDecision) -> Result<(), String> {
+        match self.client.approve(thread_id, approval_id, decision) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        let Some(thread) = self.selected_thread() else {
+            return self.fail("未選択");
+        };
+        let thread_id = thread.thread_id.clone();
+        match self.client.stop(&thread_id) {
+            Ok(()) => {
+                self.selected_thread = None;
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub fn interrupt(&mut self) -> Result<(), String> {
+        let Some(thread) = self.selected_thread() else {
+            return self.fail("未選択");
+        };
+        let thread_id = thread.thread_id.clone();
+        match self.client.interrupt(&thread_id) {
+            Ok(()) => {
+                self.last_error = None;
+                self.refresh();
+                Ok(())
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    pub(crate) fn client(&self) -> Arc<dyn AgentClient> {
+        self.client.clone()
+    }
+
+    pub(crate) fn begin_poll(&self) -> LivePoll {
+        LivePoll { client: self.client.clone(), threads: self.threads.clone(), revision: self.refresh_revision }
+    }
+
+    pub fn refresh(&mut self) {
+        self.finish_poll(self.begin_poll().fetch());
+    }
+
+    pub(crate) fn finish_poll(&mut self, snapshot: LiveSnapshot) -> bool {
+        if snapshot.revision != self.refresh_revision {
+            return false;
+        }
+        self.refresh_revision += 1;
+        let selected = self.selected_thread().map(|thread| thread.thread_id.clone());
+        match snapshot.threads {
+            Ok(threads) => self.threads = threads,
+            Err(err) => self.last_error = Some(err),
+        }
+        match snapshot.usage {
+            Ok(usage) => self.usage = usage,
+            Err(err) => self.last_error = Some(err),
+        }
+        self.pending = snapshot.pending;
+        self.selected_thread = selected.and_then(|id| {
+            self.threads.iter().position(|thread| thread.thread_id == id)
+        });
+        self.emit_notices("");
+        true
+    }
+
+    pub(crate) fn emit_notices(&mut self, prefix: &str) {
+        use hisyocode_core::notify::Kind;
+        let first_notice = self.notices.len();
+        let primed = !self.last_status.is_empty() || !self.last_approval.is_empty();
+        let mut current_status = BTreeMap::new();
+        for thread in &self.threads {
+            let previous = self.last_status.get(&thread.thread_id.0).cloned();
+            current_status.insert(thread.thread_id.0.clone(), thread.status.clone());
+            if !self.notify_enabled || !primed {
+                continue;
+            }
+            if previous.as_ref() == Some(&thread.status) {
+                continue;
+            }
+            let kind = match &thread.status {
+                SessionStatus::WaitingApproval => Some(Kind::Approval),
+                SessionStatus::Exited { code: Some(code) } if *code != 0 => Some(Kind::Failed),
+                SessionStatus::Exited { .. } => Some(Kind::Completed),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let body = format!("{prefix}{} · {}", thread.thread_id.0, self.thread_status(thread).text());
+                self.notices.push((kind, body));
+            }
+        }
+        let mut current_approval = BTreeMap::new();
+        for (thread, request) in &self.pending {
+            current_approval.insert(request.id.clone(), ());
+            if self.notify_enabled
+                && primed
+                && !self.last_approval.contains_key(&request.id)
+            {
+                let status = self.threads.iter().find(|info| info.thread_id == *thread)
+                    .map(|info| self.thread_status(info)).unwrap_or_else(|| self.pending_status(thread).unwrap());
+                let body = format!("{prefix}{} · {}", status.text(), approval_line(request));
+                self.notices.push((Kind::Approval, body));
+            }
+        }
+        self.last_status = current_status;
+        self.last_approval = current_approval;
+        if self.os_notify && self.notices.len() > first_notice {
+            let notices = self.notices[first_notice..].to_vec();
+            std::thread::spawn(move || {
+                use hisyocode_core::notify::{self, OsSink};
+                for (kind, body) in notices {
+                    notify::post(true, &mut OsSink, kind, &body);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn element(&self) -> impl IntoElement {
+        let theme = crate::theme::Theme::current();
+        let known_usage: Vec<String> = self
+            .usage
+            .iter()
+            .filter(|(_, state)| !matches!(state, UsageState::Unknown))
+            .map(|(provider, state)| usage_line(provider, state))
+            .collect();
+        if self.threads.is_empty() && known_usage.is_empty() && self.last_error.is_none() {
+            return div().id("live-idle").into_any();
+        }
+        div()
+            .id("live-panel")
+            .flex()
+            .flex_col()
+            .py(crate::theme::SP_2)
+            .gap_2()
+            .when(!self.threads.is_empty(), |el| {
+                el.child(SharedString::from(format!(
+                    "起動中のセッション  場所 {}",
+                    location_label(&self.selected_location())
+                )))
+            })
+            .when(!known_usage.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("usage-limits")
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(gpui::rgb(theme.fg[1]))
+                        .child(SharedString::from("利用上限"))
+                        .children(known_usage.into_iter().map(|line| {
+                            div().w_full().min_w(px(0.)).child(SharedString::from(line))
+                        })),
+                )
+            })
+            .children(
+                {
+                    let mut rows: Vec<_> = self.threads.iter().map(|thread| (self.thread_status(thread), thread)).collect();
+                    rows.sort_by_key(|(status, _)| status.priority());
+                    rows.into_iter().map(|(status, thread)| {
+                        div().flex().items_center().gap_2()
+                            .child(format!("{} · {}", provider_label(&thread.provider.0), location_label(&thread.location)))
+                            .child(crate::session_list::status_badge(status, theme))
+                    })
+                },
+            )
+            .when_some(self.last_error.as_ref(), |parent, error| {
+                parent.child(SharedString::from(error.clone()))
+            })
+            .into_any()
+    }
+
+    fn launch(&mut self, resume_native_id: Option<String>) -> Result<ThreadId, String> {
+        let Some(provider) = self.selected_provider_id() else {
+            return self.fail("未選択");
+        };
+        if self.cwd.is_empty() {
+            return self.fail("invalid request");
+        }
+        let params = StartParams {
+            cwd: PathBuf::from(&self.cwd),
+            model: if self.model.trim().is_empty() {
+                None
+            } else {
+                Some(self.model.trim().to_string())
+            },
+            permission_mode: self.permission.clone(),
+            initial_prompt: None,
+            resume_native_id,
+            fork_from_native_id: None,
+            effort: None,
+            location: self.selected_location(),
+        };
+        match self.client.start(&provider, params) {
+            Ok(id) => {
+                self.last_error = None;
+                Ok(id)
+            }
+            Err(err) => self.fail(&err),
+        }
+    }
+
+    fn reload_catalog(&mut self) {
+        match self.client.providers() {
+            Ok(providers) => self.providers = providers,
+            Err(err) => self.last_error = Some(err),
+        }
+        match self.client.locations() {
+            Ok(locations) => self.locations = locations,
+            Err(err) => self.last_error = Some(err),
+        }
+        if self.selected_provider >= self.providers.len() {
+            self.selected_provider = 0;
+        }
+        if self.selected_location >= self.locations.len() {
+            self.selected_location = 0;
+        }
+    }
+
+    fn pending_status(&self, thread: &ThreadId) -> Option<crate::session_list::RowStatus> {
+        let (approvals, questions) = self.pending.iter().filter(|(id, _)| id == thread)
+            .fold((0, 0), |(approvals, questions), (_, request)| match request.kind {
+                ApprovalKind::UserInput { .. } => (approvals, questions + 1),
+                _ => (approvals + 1, questions),
+            });
+        crate::session_list::RowStatus::pending(approvals, questions)
+    }
+
+    pub(crate) fn thread_status(&self, thread: &ThreadInfo) -> crate::session_list::RowStatus {
+        use crate::session_list::{AttentionReason, RowStatus};
+        let pending = (!thread.status.is_exited() && thread.pending_approvals_count > 0)
+            .then(|| self.pending_status(&thread.thread_id)).flatten();
+        pending.unwrap_or_else(|| match thread.status {
+            SessionStatus::Idle => RowStatus::Completed,
+            SessionStatus::Running => RowStatus::Running,
+            SessionStatus::WaitingApproval => RowStatus::Running,
+            SessionStatus::Exited { code: Some(code) } if code != 0 => RowStatus::Attention(AttentionReason::Failure),
+            SessionStatus::Exited { .. } => RowStatus::Completed,
+        })
+    }
+
+    fn fail<T>(&mut self, error: &str) -> Result<T, String> {
+        self.last_error = Some(error.to_string());
+        Err(error.to_string())
+    }
+}
+
+pub(crate) fn pending_approvals(events: &[hisyocode_core::agent::ThreadEvent]) -> Vec<ApprovalRequest> {
+    let mut open = BTreeMap::new();
+    for item in events {
+        match &item.event {
+            AgentEvent::Approval { request } => {
+                open.insert(&request.id, request);
+            }
+            AgentEvent::ApprovalResolved { approval_id, .. } => {
+                open.remove(approval_id);
+            }
+            AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. } | AgentEvent::Exited { .. } => open.clear(),
+            _ => {}
+        }
+    }
+    open.into_values().cloned().collect()
+}
+
+fn approval_line(request: &ApprovalRequest) -> String {
+    let body = match &request.kind {
+        ApprovalKind::Command { command, .. } => format!("コマンド {command}"),
+        ApprovalKind::FileChange { summary, .. } => format!("ファイル {summary}"),
+        ApprovalKind::Permissions { summary } => format!("権限 {summary}"),
+        ApprovalKind::UserInput { prompt, .. } => format!("入力 {prompt}"),
+        ApprovalKind::Other { summary } => summary.clone(),
+    };
+    format!("{body}  今回のみ / 常に許可 / 拒否")
+}
+
+impl Render for LivePanel {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        self.element()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use hisyocode_core::agent::{FakeRule, RateLimitSnapshot, RateWindow};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    pub(crate) fn script() -> FakeScript {
+        let mut script = FakeScript::new("native-1");
+        script.after_start = vec![
+            AgentEvent::RateLimits {
+                snapshot: RateLimitSnapshot {
+                    windows: vec![RateWindow {
+                        label: "5h".into(),
+                        used_percent: 40.0,
+                        window_minutes: Some(300),
+                        resets_at_ms: None,
+                    }],
+                    plan: Some("plus".into()),
+                },
+            },
+            AgentEvent::Usage { usage: TokenUsage { input: 1200, cached_input: 300, cache_write: 50, output: 200, reasoning: 0 } },
+            AgentEvent::ContextWindow { context: ContextWindow { used: 1500, max: Some(200_000), auto_compact_threshold: None } },
+        ];
+        script.rules.push(FakeRule {
+            text: "hello".into(),
+            events: vec![
+                AgentEvent::Approval {
+                    request: ApprovalRequest {
+                        id: "ap-1".into(),
+                        turn_id: "t1".into(),
+                        item_id: None,
+                        kind: ApprovalKind::Command {
+                            command: "ls".into(),
+                            cwd: "/tmp/example".into(),
+                        },
+                        detail: Some("ls".into()),
+                    },
+                },
+                AgentEvent::ApprovalResolved {
+                    approval_id: "ap-1".into(),
+                    decision: None,
+                },
+            ],
+        });
+        script
+    }
+
+    fn ready_panel() -> LivePanel {
+        let mut panel = LivePanel::fake(script());
+        panel.cwd = "/tmp/example".into();
+        panel
+    }
+
+    fn wait_native(panel: &mut LivePanel) -> ThreadInfo {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            panel.refresh();
+            if let Some(thread) = panel.threads.iter().find(|row| row.native_session_id.is_some()) {
+                return thread.clone();
+            }
+            if Instant::now() >= deadline {
+                panic!("native session id missing: {:?}", panel.threads);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn usage_unknown_is_fumei() {
+        assert_eq!(usage_label(&UsageState::Unknown), "不明");
+        assert_eq!(
+            usage_line(&ProviderId("fake".into()), &UsageState::Unknown),
+            "fake 不明"
+        );
+    }
+
+    #[test]
+    fn fake_thread_usage_shows_limits_tokens_and_cost_rows() {
+        let mut panel = ready_panel();
+        let id = panel.start().expect("start");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rows = loop {
+            panel.refresh();
+            let window = panel.events_since(&id, 0).expect("events");
+            let usage = window.events.iter().find_map(|event| match &event.event {
+                AgentEvent::Usage { usage } => Some(usage.clone()),
+                _ => None,
+            });
+            let context = window.events.iter().find_map(|event| match &event.event {
+                AgentEvent::ContextWindow { context } => Some(context.clone()),
+                _ => None,
+            });
+            if let (Some(usage), Some(context)) = (usage, context) {
+                if matches!(panel.usage.first().map(|(_, state)| state), Some(UsageState::Known { .. })) {
+                    break thread_usage_rows(&usage, Some(&context), Some("claude-sonnet-4-6"), &panel.usage[0].1, None);
+                }
+            }
+            if Instant::now() >= deadline { panic!("usage events missing: {:?}", window.events); }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(rows[0].starts_with("上限  5h 60%"));
+        assert!(rows[1].contains("1.5k / 200k（1%）"));
+        assert!(rows[1].contains("累計 1.2K 入力 / 200 出力 / 300 cache"));
+        assert_eq!(rows[2], "費用  未計算");
+    }
+
+    #[test]
+    fn location_labels_name_native_and_wsl2() {
+        assert_eq!(location_label(&Location::Native), "この PC");
+        assert_eq!(
+            location_label(&Location::Wsl {
+                distro: "Ubuntu".into()
+            }),
+            "WSL2 Ubuntu"
+        );
+        let panel = LivePanel::empty();
+        assert!(panel.location_labels().contains(&"この PC".to_string()));
+        assert_eq!(panel.locations[0], Location::Native);
+    }
+
+    #[test]
+    fn start_send_approve_stop_and_usage() {
+        let mut panel = ready_panel();
+        assert_eq!(panel.usage_lines(), ["fake 不明".to_string()]);
+        let thread_id = panel.start().expect("start");
+        assert!(thread_id.0.starts_with("h-"));
+        let row = wait_native(&mut panel);
+        assert_eq!(row.thread_id, thread_id);
+        assert_eq!(row.native_session_id.as_deref(), Some("native-1"));
+        assert_eq!(row.location, Location::Native);
+        panel.refresh();
+        assert_eq!(panel.usage_lines(), ["fake plus 5h 60%".to_string()]);
+
+        panel.select_thread(0);
+        panel.draft = "hello".into();
+        panel.send().expect("send");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            panel.refresh();
+            if panel.pending.iter().any(|(_, request)| request.id == "ap-1") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("approval missing: {:?}", panel.pending);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let thread_id = panel.pending[0].0.clone();
+        panel.approve(&thread_id, "ap-1", ApprovalDecision::Accept).expect("approve");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            panel.refresh();
+            if panel.pending.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("approval still pending: {:?}", panel.pending);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panel.stop().expect("stop");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            panel.refresh();
+            if panel.threads.iter().any(|row| row.status.is_exited()) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("thread still running: {:?}", panel.threads);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(panel.threads.len(), 1);
+        assert!(panel.threads[0].status.is_exited());
+    }
+
+    #[test]
+    fn resume_uses_native_id() {
+        let mut panel = ready_panel();
+        panel.resume_native_id = "native-1".into();
+        let thread_id = panel.resume().expect("resume");
+        let row = wait_native(&mut panel);
+        assert_eq!(row.thread_id, thread_id);
+        assert_eq!(row.native_session_id.as_deref(), Some("native-1"));
+    }
+
+    #[test]
+    fn resume_without_id_is_invalid() {
+        let mut panel = ready_panel();
+        assert_eq!(panel.resume(), Err("invalid request".into()));
+    }
+
+    #[test]
+    fn empty_send_is_rejected() {
+        let mut panel = ready_panel();
+        panel.start().expect("start");
+        wait_native(&mut panel);
+        panel.select_thread(0);
+        panel.draft.clear();
+        assert_eq!(panel.send(), Err("empty text".into()));
+    }
+
+    #[test]
+    fn slash_and_image_go_through_owned_client() {
+        let mut panel = ready_panel();
+        panel.start().expect("start");
+        wait_native(&mut panel);
+        panel.select_thread(0);
+        panel.draft = "/compact".into();
+        panel.send().expect("compact");
+        assert!(panel.draft.is_empty());
+        panel.draft = "/goal ship the recap".into();
+        panel.send().expect("goal");
+        assert!(panel.draft.is_empty());
+        let before = panel.threads[0].thread_id.clone();
+        panel.draft = "/clear".into();
+        panel.send().expect("clear");
+        assert!(panel.draft.is_empty());
+        assert_eq!(panel.threads.len(), 1);
+        assert_eq!(panel.threads[0].thread_id, before);
+        let image = std::path::PathBuf::from("/tmp/example/shot.png");
+        assert_eq!(
+            panel.send_parts("/compact", &[image.clone()]),
+            Err("スラッシュ操作に画像は付けられない".into())
+        );
+        panel.send_parts("see this", &[image]).expect("image");
+        assert!(panel.draft.is_empty());
+    }
+}

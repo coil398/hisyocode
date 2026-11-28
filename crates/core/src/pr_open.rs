@@ -1,0 +1,577 @@
+//! `gh` があれば PR を作る・レビューする・マージする。スタックは扱わない。トークンは読まない。
+
+use std::path::Path;
+use std::process::Output;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrView {
+    pub number: u64,
+    pub title: String,
+    pub base: String,
+    pub head: String,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckState { Passed, Pending, Failed, Skipped }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check { pub name: String, pub state: CheckState, pub url: Option<String>, pub run_id: Option<u64> }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrStatus {
+    pub number: u64, pub title: String, pub url: String, pub state: String,
+    pub head_sha: String, pub head_ref: String, pub base_ref: String,
+    pub review_decision: Option<String>, pub checks: Vec<Check>,
+}
+
+impl PrStatus {
+    pub fn summary(&self) -> String {
+        let passed = self.checks.iter().filter(|c| c.state == CheckState::Passed).count();
+        let pending = self.checks.iter().filter(|c| c.state == CheckState::Pending).count();
+        let failed: Vec<_> = self.checks.iter().filter(|c| c.state == CheckState::Failed).map(|c| c.name.as_str()).collect();
+        let mut lines = vec![format!("PR #{} {}", self.number, self.title), format!("通った {passed} / 待ち {pending} / 落ちた {}", failed.len())];
+        if !failed.is_empty() { lines.push(format!("落ちた: {}", failed.join(", "))); }
+        if let Some(review) = self.review_decision.as_deref().and_then(review_label) { lines.push(format!("レビュー: {review}")); }
+        lines.join("\n")
+    }
+}
+
+fn review_label(value: &str) -> Option<&'static str> {
+    match value { "APPROVED" => Some("承認"), "CHANGES_REQUESTED" => Some("修正依頼"), "REVIEW_REQUIRED" => Some("レビュー待ち"), _ => None }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewThread { pub id: String, pub path: String, pub line: Option<u64>, pub comments: Vec<(String, String)> }
+
+impl PrView {
+    pub fn confirm_merge_text(&self) -> String {
+        format!(
+            "PR #{}「{}」を {} へマージする。実行してよいか。",
+            self.number, self.title, self.base
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewAction {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+impl ReviewAction {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "approve" | "lgtm" | "承認" => Ok(Self::Approve),
+            "changes" | "request" | "request-changes" | "変更依頼" => Ok(Self::RequestChanges),
+            "comment" | "コメント" | "" => Ok(Self::Comment),
+            _ => Err("レビュー操作が不明".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl MergeMethod {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "merge" | "マージ" => Ok(Self::Merge),
+            "squash" | "スカッシュ" => Ok(Self::Squash),
+            "rebase" | "リベース" => Ok(Self::Rebase),
+            _ => Err("マージ方法が不明".into()),
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Merge => "--merge",
+            Self::Squash => "--squash",
+            Self::Rebase => "--rebase",
+        }
+    }
+}
+
+pub fn create(cwd: &Path, title: &str, body: &str) -> Result<String, String> {
+    let project = crate::terminal::ProjectDirectory::new(cwd, Default::default())?;
+    create_in(&project, title, body)
+}
+
+pub fn create_in(project: &crate::terminal::ProjectDirectory, title: &str, body: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("タイトルが空".into());
+    }
+    finish(run_project(project, &["pr", "create", "--title", title, "--body", body]), "PR を作った", "PR を作れない")
+}
+
+pub fn view(cwd: &Path) -> Result<PrView, String> {
+    if !cwd.is_dir() {
+        return Err("フォルダが無い".into());
+    }
+    let out = run(
+        cwd,
+        &[
+            "pr",
+            "view",
+            "--json",
+            "number,title,baseRefName,headRefName,url",
+        ],
+    )?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "PR が無い".into() } else { err });
+    }
+    parse_view(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_view(raw: &str) -> Result<PrView, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
+    let number = value
+        .get("number")
+        .and_then(|item| item.as_u64())
+        .ok_or_else(|| "PR の情報が読めない".to_string())?;
+    Ok(PrView {
+        number,
+        title: value
+            .get("title")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string(),
+        base: value
+            .get("baseRefName")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string(),
+        head: value
+            .get("headRefName")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string(),
+        url: value
+            .get("url")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, String> {
+    if !cwd.is_dir() {
+        return Err("フォルダが無い".into());
+    }
+    let mut args = vec!["pr", "review"];
+    match action {
+        ReviewAction::Approve => args.push("--approve"),
+        ReviewAction::RequestChanges => args.push("--request-changes"),
+        ReviewAction::Comment => args.push("--comment"),
+    }
+    let body = body.trim();
+    if !body.is_empty() {
+        args.push("--body");
+        args.push(body);
+    } else if matches!(action, ReviewAction::Comment | ReviewAction::RequestChanges) {
+        return Err("コメントが空".into());
+    }
+    finish(run(cwd, &args), "レビューした", "レビューできない")
+}
+
+/// 確認済みのときだけ呼ぶ。`--auto` は付けない。
+pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str) -> Result<String, String> {
+    if !cwd.is_dir() {
+        return Err("フォルダが無い".into());
+    }
+    finish(
+        run(cwd, &["pr", "merge", method.flag(), "--match-head-commit", expected_head]),
+        "マージした",
+        "マージできない",
+    )
+}
+
+pub fn status(cwd: &Path, number: Option<u64>) -> Result<PrStatus, String> {
+    let project = crate::terminal::ProjectDirectory::new(cwd, Default::default())?;
+    status_in(&project, number)
+}
+
+pub fn status_in(project: &crate::terminal::ProjectDirectory, number: Option<u64>) -> Result<PrStatus, String> {
+    let n = number.map(|n| n.to_string());
+    let mut args = vec!["pr", "view"];
+    if let Some(n) = n.as_deref() { args.push(n); }
+    args.extend(["--json", "number,title,url,state,headRefOid,headRefName,baseRefName,reviewDecision,statusCheckRollup"]);
+    let out = run_project(project, &args)?;
+    if !out.status.success() { let err = String::from_utf8_lossy(&out.stderr).trim().to_string(); return Err(if err.is_empty() { "PR が無い".into() } else { err }); }
+    parse_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_status(raw: &str) -> Result<PrStatus, String> {
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
+    let number = value.get("number").and_then(|v| v.as_u64()).ok_or_else(|| "PR の情報が読めない".to_string())?;
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut checks = Vec::new();
+    if let Some(items) = value.get("statusCheckRollup").and_then(|v| v.as_array()) {
+        for item in items {
+            let (name, url, state) = if item.get("__typename").and_then(|v| v.as_str()) == Some("StatusContext") || item.get("context").is_some() {
+                let state = match item.get("state").and_then(|v| v.as_str()).unwrap_or("").to_ascii_uppercase().as_str() { "SUCCESS" => CheckState::Passed, "PENDING" | "EXPECTED" => CheckState::Pending, _ => CheckState::Failed };
+                (item.get("context").and_then(|v| v.as_str()).unwrap_or("check"), item.get("targetUrl").and_then(|v| v.as_str()), state)
+            } else {
+                let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let conclusion = item.get("conclusion").and_then(|v| v.as_str()).unwrap_or("").to_ascii_uppercase();
+                let state = if status != "COMPLETED" { CheckState::Pending } else { match conclusion.as_str() { "SUCCESS" | "NEUTRAL" => CheckState::Passed, "SKIPPED" => CheckState::Skipped, _ => CheckState::Failed } };
+                (item.get("name").and_then(|v| v.as_str()).unwrap_or("check"), item.get("detailsUrl").and_then(|v| v.as_str()), state)
+            };
+            let run_id = url.and_then(parse_run_id);
+            checks.push(Check { name: name.to_string(), state, url: url.map(str::to_string), run_id });
+        }
+    }
+    Ok(PrStatus { number, title: text("title"), url: text("url"), state: text("state"), head_sha: text("headRefOid"), head_ref: text("headRefName"), base_ref: text("baseRefName"), review_decision: value.get("reviewDecision").and_then(|v| v.as_str()).map(str::to_string), checks })
+}
+
+fn parse_run_id(url: &str) -> Option<u64> {
+    url.split_once("/actions/runs/")?.1.split('/').next()?.parse().ok()
+}
+
+pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result<String, String> {
+    let status = status(cwd, number)?;
+    let ids: Vec<_> = status.checks.iter().filter(|c| c.state == CheckState::Failed).filter_map(|c| c.run_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    if ids.is_empty() { return Ok(if status.checks.iter().any(|c| c.state == CheckState::Failed) { "ログを取れるチェックが無い".into() } else { "落ちたチェックは無い".into() }); }
+    let mut sections = Vec::new();
+    for id in ids {
+        let id = id.to_string();
+        let out = run(cwd, &["run", "view", &id, "--log-failed"])?;
+        let body = finish(Ok(out), "ログが空", "ログを取れない")?;
+        let lines: Vec<_> = body.lines().collect();
+        sections.push(format!("--- run {} ---\n{}", id, lines[lines.len().saturating_sub(tail_lines)..].join("\n")));
+    }
+    Ok(sections.join("\n\n"))
+}
+
+pub fn rerun_failed(cwd: &Path, number: Option<u64>) -> Result<String, String> {
+    let status = status(cwd, number)?;
+    let ids: Vec<_> = status.checks.iter().filter(|c| c.state == CheckState::Failed).filter_map(|c| c.run_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    if ids.is_empty() { return Ok("やり直すチェックは無い".into()); }
+    let mut done = Vec::new();
+    for id in ids { let id = id.to_string(); finish(run(cwd, &["run", "rerun", &id, "--failed"]), "", "チェックをやり直せない")?; done.push(id); }
+    Ok(format!("run {} をやり直した", done.join(", ")))
+}
+
+pub fn review_threads(cwd: &Path, number: u64) -> Result<Vec<ReviewThread>, String> {
+    let repo = run(cwd, &["repo", "view", "--json", "owner,name"])?;
+    if !repo.status.success() { return Err(String::from_utf8_lossy(&repo.stderr).trim().to_string()); }
+    let repo: serde_json::Value = serde_json::from_slice(&repo.stdout).map_err(|_| "リポジトリ情報が読めない".to_string())?;
+    let owner = repo.pointer("/owner/login").or_else(|| repo.get("owner")).and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めない".to_string())?;
+    let name = repo.get("name").and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めない".to_string())?;
+    let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{id isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
+    let args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={query}"), "-F".into(), format!("owner={owner}"), "-F".into(), format!("name={name}"), "-F".into(), format!("number={number}")];
+    let out = run_owned(cwd, &args)?;
+    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
+    parse_review_threads(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_review_threads(raw: &str) -> Result<Vec<ReviewThread>, String> {
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "レビューの指摘が読めない".to_string())?;
+    let nodes = value.pointer("/data/repository/pullRequest/reviewThreads/nodes").and_then(|v| v.as_array()).ok_or_else(|| "レビューの指摘が読めない".to_string())?;
+    Ok(nodes.iter().filter(|n| n.get("isResolved").and_then(|v| v.as_bool()) == Some(false)).filter_map(|n| {
+        let id = n.get("id")?.as_str()?.to_string();
+        let comments = n.pointer("/comments/nodes")?.as_array()?.iter().map(|c| (c.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or("").to_string(), c.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string())).collect();
+        Some(ReviewThread { id, path: n.get("path").and_then(|v| v.as_str()).unwrap_or("").into(), line: n.get("line").and_then(|v| v.as_u64()), comments })
+    }).collect())
+}
+
+pub fn reply_thread(cwd: &Path, thread_id: &str, body: &str) -> Result<String, String> {
+    graphql_mutation(cwd, "mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}", thread_id, body)
+}
+
+pub fn resolve_thread(cwd: &Path, thread_id: &str) -> Result<String, String> {
+    graphql_mutation(cwd, "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}", thread_id, "")
+}
+
+fn graphql_mutation(cwd: &Path, query: &str, id: &str, body: &str) -> Result<String, String> {
+    let mut args = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}"), "-F".into(), format!("id={id}")];
+    if !body.is_empty() { args.extend(["-F".into(), format!("body={body}")]); }
+    finish(run_owned(cwd, &args), "完了", "操作できない")
+}
+
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackPr {
+    pub number: u64,
+    pub title: String,
+    pub base: String,
+    pub head: String,
+    pub url: String,
+    pub state: String,
+}
+
+pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
+    if !cwd.is_dir() {
+        return Err("フォルダが無い".into());
+    }
+    let out = run(
+        cwd,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,baseRefName,headRefName,url,state",
+        ],
+    )?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { "PR を列挙できない".into() } else { err });
+    }
+    parse_stack(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_stack(raw: &str) -> Result<Vec<Vec<StackPr>>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
+    let items = value.as_array().ok_or_else(|| "PR の情報が読めない".to_string())?;
+    let mut prs = Vec::new();
+    for item in items {
+        prs.push(StackPr {
+            number: item.get("number").and_then(|v| v.as_u64()).unwrap_or(0),
+            title: item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            base: item.get("baseRefName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            head: item.get("headRefName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            url: item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            state: item.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        });
+    }
+    Ok(stack_chains(prs))
+}
+
+pub fn stack_chains(prs: Vec<StackPr>) -> Vec<Vec<StackPr>> {
+    let mut by_base = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (i, pr) in prs.iter().enumerate() {
+        if !pr.base.is_empty() {
+            by_base.entry(pr.base.clone()).or_default().push(i);
+        }
+    }
+    let mut used = vec![false; prs.len()];
+    let is_root = |pr: &StackPr, prs: &[StackPr]| !prs.iter().any(|other| other.head == pr.base);
+    let mut stacks = Vec::new();
+    let mut roots: Vec<usize> = prs
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| is_root(pr, &prs))
+        .map(|(i, _)| i)
+        .collect();
+    roots.sort_by_key(|i| prs[*i].number);
+    for root in roots {
+        if used[root] {
+            continue;
+        }
+        let mut chain = Vec::new();
+        let mut current = Some(root);
+        while let Some(i) = current {
+            if used[i] {
+                break;
+            }
+            used[i] = true;
+            chain.push(prs[i].clone());
+            let head = prs[i].head.clone();
+            current = by_base
+                .get(&head)
+                .and_then(|ids| ids.iter().copied().find(|j| !used[*j] && prs[*j].base == head));
+        }
+        if !chain.is_empty() {
+            stacks.push(chain);
+        }
+    }
+    for (i, pr) in prs.iter().enumerate() {
+        if !used[i] {
+            stacks.push(vec![pr.clone()]);
+        }
+    }
+    stacks
+}
+
+pub fn format_stack(stacks: &[Vec<StackPr>]) -> String {
+    if stacks.is_empty() {
+        return "開いている PR は無い".into();
+    }
+    let mut lines = Vec::new();
+    for (i, chain) in stacks.iter().enumerate() {
+        if i > 0 {
+            lines.push(String::new());
+        }
+        for (depth, pr) in chain.iter().enumerate() {
+            let indent = "  ".repeat(depth);
+            lines.push(format!(
+                "{indent}#{} {} → {}",
+                pr.number,
+                if pr.title.is_empty() { pr.head.as_str() } else { pr.title.as_str() },
+                pr.base
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn available() -> bool {
+    match crate::sys::cmd(gh_bin()).arg("--version").output() {
+        Ok(out) => out.status.success(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn gh_bin() -> String {
+    std::env::var("HISYOCODE_GH").unwrap_or_else(|_| "gh".into())
+}
+
+fn run_project(project: &crate::terminal::ProjectDirectory, args: &[&str]) -> Result<Output, String> {
+    if !crate::project_files::filesystem_root(project)?.is_dir() {
+        return Err("フォルダが無い".into());
+    }
+    crate::project_git::project_output(project, &gh_bin(), args)
+}
+
+fn run(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+    let mut cmd = crate::sys::cmd(gh_bin());
+    cmd.current_dir(cwd).args(args);
+    match cmd.output() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh が無い".into()),
+        Err(err) => Err(err.to_string()),
+        Ok(out) => Ok(out),
+    }
+}
+
+fn run_owned(cwd: &Path, args: &[String]) -> Result<Output, String> {
+    let mut cmd = crate::sys::cmd(gh_bin());
+    cmd.current_dir(cwd).args(args);
+    match cmd.output() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh が無い".into()),
+        Err(err) => Err(err.to_string()),
+        Ok(out) => Ok(out),
+    }
+}
+
+fn finish(got: Result<Output, String>, ok: &str, fail: &str) -> Result<String, String> {
+    match got {
+        Err(err) => Err(err),
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                Ok(ok.into())
+            } else {
+                Ok(text)
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Err(if err.is_empty() { fail.into() } else { err })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-pr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn empty_title_or_missing_dir_is_refused() {
+        let dir = tmp();
+        assert_eq!(create(&dir, "", "body").unwrap_err(), "タイトルが空");
+        assert_eq!(
+            create(Path::new("/tmp/example-missing-hisyocode-pr"), "t", "").unwrap_err(),
+            "フォルダが無い"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_dir_is_refused_for_review_and_merge() {
+        let missing = Path::new("/tmp/example-missing-hisyocode-pr-review");
+        assert_eq!(
+            review(missing, ReviewAction::Approve, "").unwrap_err(),
+            "フォルダが無い"
+        );
+        assert_eq!(
+            merge(missing, MergeMethod::Merge, "sha").unwrap_err(),
+            "フォルダが無い"
+        );
+        assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作が不明");
+    }
+
+    #[test]
+    fn view_text_names_the_base_branch() {
+        let view = parse_view(
+            r#"{"number":12,"title":"fix typo","baseRefName":"main","headRefName":"feat/x","url":"https://example.invalid/pr/12"}"#,
+        )
+        .unwrap();
+        assert_eq!(view.number, 12);
+        assert_eq!(view.base, "main");
+        let text = view.confirm_merge_text();
+        assert!(text.contains("main"), "{text}");
+        assert!(text.contains("#12"), "{text}");
+        assert!(text.contains("実行してよいか"));
+    }
+
+    #[test]
+    fn comment_review_requires_body() {
+        let dir = tmp();
+        assert_eq!(
+            review(&dir, ReviewAction::Comment, "  ").unwrap_err(),
+            "コメントが空"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_chains_follow_base_to_head() {
+        let raw = r#"[{"number":12,"title":"base change","baseRefName":"main","headRefName":"feat/a","url":"https://example.invalid/12","state":"OPEN"},
+{"number":15,"title":"mid","baseRefName":"feat/a","headRefName":"feat/b","url":"https://example.invalid/15","state":"OPEN"},
+{"number":3,"title":"other","baseRefName":"main","headRefName":"feat/c","url":"https://example.invalid/3","state":"OPEN"}]"#;
+        let stacks = parse_stack(raw).unwrap();
+        assert_eq!(stacks.len(), 2);
+        assert_eq!(stacks[0][0].number, 3);
+        assert_eq!(stacks[1].iter().map(|p| p.number).collect::<Vec<_>>(), vec![12, 15]);
+        let text = format_stack(&stacks);
+        assert!(text.contains("#12 base change → main"));
+        assert!(text.contains("#15 mid → feat/a"));
+        assert!(text.contains("#3 other → main"));
+        assert_eq!(list_stack(Path::new("/tmp/example-missing-hisyocode-pr-stack")).unwrap_err(), "フォルダが無い");
+    }
+
+    #[test]
+    fn parses_status_counts_and_run_ids() {
+        let raw = r#"{"number":12,"title":"CI","url":"u","state":"OPEN","headRefOid":"abc","headRefName":"fix","baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[{"__typename":"CheckRun","name":"cargo (ubuntu)","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/o/r/actions/runs/123/job/1"},{"__typename":"CheckRun","name":"build","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"https://github.com/o/r/actions/runs/456/job/2"},{"__typename":"CheckRun","name":"guard","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/123/job/3"},{"__typename":"StatusContext","context":"deploy","state":"PENDING","targetUrl":"https://example.invalid"}]}"#;
+        let parsed = parse_status(raw).unwrap();
+        assert_eq!(parsed.checks.iter().map(|c| c.state).collect::<Vec<_>>(), vec![CheckState::Passed, CheckState::Pending, CheckState::Failed, CheckState::Pending]);
+        assert_eq!(parsed.checks[0].run_id, Some(123));
+        assert_eq!(parsed.summary(), "PR #12 CI\n通った 1 / 待ち 2 / 落ちた 1\n落ちた: guard\nレビュー: 承認");
+        assert_eq!(parse_run_id("https://github.com/o/r/actions/runs/8/job/4"), Some(8));
+    }
+
+    #[test]
+    fn keeps_only_unresolved_review_threads() {
+        let raw = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"path":"src/a.rs","line":7,"comments":{"nodes":[{"author":{"login":"alice"},"body":"直してください"}]}},{"id":"T2","isResolved":true,"path":"b","line":1,"comments":{"nodes":[]}}]}}}}}"#;
+        let threads = parse_review_threads(raw).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "T1");
+        assert_eq!(threads[0].comments[0], ("alice".into(), "直してください".into()));
+    }
+}

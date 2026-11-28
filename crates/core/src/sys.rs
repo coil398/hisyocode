@@ -1,0 +1,760 @@
+//! OS ごとの差(シェル・ファイルを開く・通知・音声など)をここにまとめる。
+
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// 子プロセス生成は必ずこれを通す。
+/// Windows の GUI サブシステム exe からコンソール系子プロセスをそのまま spawn すると
+/// 毎回コンソールウィンドウが開いてしまうため CREATE_NO_WINDOW を必ず付ける。
+pub fn cmd(prog: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(prog);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+/// ユーザーホーム。環境変数があればそれを使う（テストの一時 HOME を含む）。
+/// 未設定なら dirs に倒す。Windows の `dirs` 6 は Known Folder だけを見ます。
+pub fn home_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        let home = env_home().expect("tests require a temporary HOME");
+        assert!(crate::test_home::isolated(&home), "HOME escaped the test sandbox");
+        home
+    }
+    #[cfg(not(test))]
+    env_home().unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
+}
+
+fn env_home() -> Option<std::path::PathBuf> {
+    let from_home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    if let Some(value) = from_home {
+        return Some(std::path::PathBuf::from(value));
+    }
+    #[cfg(windows)]
+    {
+        let from_profile = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty());
+        if let Some(value) = from_profile {
+            return Some(std::path::PathBuf::from(value));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.is_file()
+        && p.metadata()
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn executable(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// PATH 上に実行可能なコマンドがあるか。
+pub fn has_bin(bin: &str) -> bool {
+    if bin.contains('/') || bin.contains('\\') {
+        return executable(Path::new(bin));
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|d| executable(&d.join(bin)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn login_shell() -> Command {
+    let mut c = cmd("/bin/zsh");
+    c.arg("-lc");
+    c
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn login_shell() -> Command {
+    if has_bin("bash") {
+        let mut c = cmd("bash");
+        c.arg("-lc");
+        c
+    } else {
+        let mut c = cmd("sh");
+        c.arg("-c");
+        c
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn login_shell() -> Command {
+    let mut c = cmd("cmd");
+    c.arg("/c");
+    c
+}
+
+/// シェル経由でコマンドを実行し、stdout(両端 trim)を返す。
+/// 失敗時は stderr(空なら stdout)を Err で返す。
+pub fn shell(cmd: &str, cwd: Option<&Path>) -> Result<String, String> {
+    let mut c = login_shell();
+    c.arg(cmd);
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    let out = c.output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        return Err(if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(stdout)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn opener(arg: &OsStr) -> Command {
+    let mut c = cmd("open");
+    c.arg(arg);
+    c
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn opener(arg: &OsStr) -> Command {
+    if has_bin("xdg-open") {
+        let mut c = cmd("xdg-open");
+        c.arg(arg);
+        c
+    } else {
+        let mut c = cmd("gio");
+        c.arg("open").arg(arg);
+        c
+    }
+}
+
+#[cfg(unix)]
+fn open_impl(arg: &OsStr) -> Result<(), String> {
+    opener(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_impl(arg: &OsStr) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NO_CONSOLE, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let target: Vec<u16> = arg.encode_wide().chain(Some(0)).collect();
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NO_CONSOLE,
+        lpFile: target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // 既定のブラウザ・ビューアへの引き渡しは Win32 に任せる。
+    unsafe {
+        let com = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let result = if ShellExecuteExW(&mut request) != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        };
+        if com >= 0 {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// ファイルやフォルダを OS 標準のアプリで開く。
+pub fn open_path(path: &Path) -> Result<(), String> {
+    open_impl(path.as_os_str())
+}
+
+/// URL を既定のブラウザで開く。
+pub fn open_url(url: &str) -> Result<(), String> {
+    open_impl(OsStr::new(url))
+}
+
+/// ファイルマネージャで対象を表示する。
+pub fn reveal(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        cmd("open")
+            .args(["-R", &path.to_string_lossy()])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        open_path(path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
+    let script = format!(
+        "try\nPOSIX path of (choose folder with prompt \"{}\")\non error\n\"\"\nend try",
+        prompt.replace('"', "\\\"")
+    );
+    let out = cmd("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s.trim_end_matches('/').to_string()))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
+    if has_bin("zenity") {
+        let out = cmd("zenity")
+            .args(["--file-selection", "--directory", "--title", prompt])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+    if has_bin("kdialog") {
+        let home = home_dir().to_string_lossy().into_owned();
+        let out = cmd("kdialog")
+            .args(["--getexistingdirectory", &home, "--title", prompt])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok(if s.is_empty() { None } else { Some(s) });
+    }
+    Err("フォルダ選択はこの環境では使えない".into())
+}
+
+#[cfg(target_os = "windows")]
+pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{}'; if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}",
+        prompt.replace('\'', "''")
+    );
+    let out = cmd("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if s.is_empty() { None } else { Some(s) })
+}
+
+#[cfg(target_os = "macos")]
+fn window_bounds() -> Result<String, String> {
+    let script = r#"
+tell application "System Events"
+  set names to {"hisyocode"}
+  repeat with n in names
+    if exists process n then
+      tell process n
+        if (count of windows) > 0 then
+          set pos to position of window 1
+          set sz to size of window 1
+          return ((item 1 of pos) as text) & "," & ((item 2 of pos) as text) & "," & ((item 1 of sz) as text) & "," & ((item 2 of sz) as text)
+        end if
+      end tell
+    end if
+  end repeat
+end tell
+return ""
+"#;
+    let out = cmd("osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("窓がない".into());
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() || !s.contains(',') {
+        return Err("窓がない".into());
+    }
+    Ok(s)
+}
+
+/// 前面のウィンドウ(取れなければ画面全体)の PNG を返す。
+#[cfg(target_os = "macos")]
+pub fn screenshot() -> Result<Vec<u8>, String> {
+    let path = std::env::temp_dir().join(format!("hisyocode-shot-{}.png", std::process::id()));
+    let mut cmd = cmd("screencapture");
+    cmd.args(["-x", "-t", "png"]);
+    if let Ok(b) = window_bounds() {
+        if !b.is_empty() {
+            cmd.arg("-R").arg(b);
+        }
+    }
+    cmd.arg(&path);
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_file(&path);
+        return Err(if err.trim().is_empty() {
+            "画面が撮れない".into()
+        } else {
+            err.trim().into()
+        });
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    if bytes.is_empty() {
+        return Err("画面が空".into());
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn screenshot() -> Result<Vec<u8>, String> {
+    let path = std::env::temp_dir().join(format!("hisyocode-shot-{}.png", std::process::id()));
+    let p = path.to_string_lossy().to_string();
+    let tries: [(&str, Vec<String>); 5] = [
+        ("gnome-screenshot", vec!["-f".into(), p.clone()]),
+        ("spectacle", vec!["-b".into(), "-n".into(), "-o".into(), p.clone()]),
+        ("scrot", vec![p.clone()]),
+        ("import", vec!["-window".into(), "root".into(), p.clone()]),
+        ("grim", vec![p.clone()]),
+    ];
+    for (bin, args) in tries {
+        if !has_bin(bin) {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+        let ok = cmd(bin)
+            .args(&args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            if let Ok(b) = std::fs::read(&path) {
+                let _ = std::fs::remove_file(&path);
+                if !b.is_empty() {
+                    return Ok(b);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    Err("画面が撮れない".into())
+}
+
+#[cfg(target_os = "windows")]
+pub fn screenshot() -> Result<Vec<u8>, String> {
+    Err("画面が撮れない".into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn banner(kind: &str, subtitle: &str, body: &str) {
+    let sound = match kind {
+        "permit" => "Glass",
+        "error" => "Basso",
+        "whip" => "Purr",
+        "update" => "Submarine",
+        "done" => "Tink",
+        _ => "Pop",
+    };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        r#"display notification "{}" with title "{}" subtitle "{}" sound name "{}""#,
+        esc(body),
+        esc("HISYOCODE"),
+        esc(subtitle),
+        sound
+    );
+    let _ = cmd("osascript").args(["-e", &script]).status();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn banner(_kind: &str, subtitle: &str, body: &str) {
+    if has_bin("notify-send") {
+        let _ = cmd("notify-send").args([subtitle, body]).status();
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn banner(_kind: &str, subtitle: &str, body: &str) {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "''");
+    let ps = format!(
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'{}','{}','Info'); Start-Sleep -Seconds 4; $n.Dispose()",
+        esc(subtitle),
+        esc(body)
+    );
+    let _ = cmd("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(target_os = "macos")]
+fn pick_voice() -> String {
+    let out = cmd("say").args(["-v", "?"]).output().ok();
+    let list = out
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    for name in ["Kyoko (Enhanced)", "Kyoko", "Otoya", "Siri"] {
+        if list
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some(name) || l.contains(name))
+        {
+            return name.into();
+        }
+    }
+    String::new()
+}
+
+/// テキストを読み上げる。読み上げ手段がないOSでは Err を返す。
+#[cfg(target_os = "macos")]
+pub fn speak(text: &str) -> Result<(), String> {
+    let voice = pick_voice();
+    let mut cmd = cmd("say");
+    if !voice.is_empty() {
+        cmd.args(["-v", &voice]);
+    }
+    cmd.args(["-r", "185", text]);
+    let st = cmd.status().map_err(|e| e.to_string())?;
+    if !st.success() {
+        return Err("読めない".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn speak(text: &str) -> Result<(), String> {
+    if has_bin("spd-say") {
+        let st = cmd("spd-say")
+            .args(["-l", "ja", text])
+            .status()
+            .map_err(|e| e.to_string())?;
+        return if st.success() {
+            Ok(())
+        } else {
+            Err("読めない".into())
+        };
+    }
+    for bin in ["espeak-ng", "espeak"] {
+        if has_bin(bin) {
+            let st = cmd(bin)
+                .args(["-v", "ja", text])
+                .status()
+                .map_err(|e| e.to_string())?;
+            return if st.success() {
+                Ok(())
+            } else {
+                Err("読めない".into())
+            };
+        }
+    }
+    Err("読み上げコマンドがない".into())
+}
+
+#[cfg(target_os = "windows")]
+pub fn speak(_text: &str) -> Result<(), String> {
+    Err("読み上げコマンドがない".into())
+}
+
+#[cfg(target_os = "macos")]
+pub fn listen_ips() -> Vec<String> {
+    let mut out = Vec::new();
+    let raw = cmd("ifconfig")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    for line in raw.lines() {
+        let t = line.trim();
+        if !t.starts_with("inet ") {
+            continue;
+        }
+        let ip = t.split_whitespace().nth(1).unwrap_or("");
+        if ip.is_empty() || ip.starts_with("127.") || ip.contains(':') {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x == ip) {
+            out.push(ip.into());
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub fn listen_ips() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, ip: &str| {
+        if !ip.is_empty()
+            && !ip.starts_with("127.")
+            && !ip.contains(':')
+            && !out.iter().any(|x| x == ip)
+        {
+            out.push(ip.to_string());
+        }
+    };
+    if let Ok(o) = cmd("hostname").arg("-I").output() {
+        for ip in String::from_utf8_lossy(&o.stdout).split_whitespace() {
+            push(&mut out, ip);
+        }
+    }
+    if out.is_empty() {
+        if let Ok(o) = cmd("ip")
+            .args(["-o", "-4", "addr", "show", "scope", "global"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let mut it = line.split_whitespace();
+                while let Some(tok) = it.next() {
+                    if tok == "inet" {
+                        if let Some(addr) = it.next() {
+                            push(&mut out, addr.split('/').next().unwrap_or(""));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn listen_ips() -> Vec<String> {
+    Vec::new()
+}
+
+/// マシンのホスト名。取れなければ "hisyocode"。
+pub fn host_name() -> String {
+    let s = cmd("hostname")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    if s.is_empty() {
+        "hisyocode".into()
+    } else {
+        s.trim_end_matches(".local").into()
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn computer_name() -> String {
+    for args in [
+        ["--get", "ComputerName"].as_slice(),
+        ["--get", "LocalHostName"].as_slice(),
+    ] {
+        if let Ok(out) = cmd("scutil").args(args.iter()).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    host_name()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn computer_name() -> String {
+    host_name()
+}
+
+/// OS のキーチェーン相当からパスワードを読む。ないOSでは None。
+#[cfg(target_os = "macos")]
+pub fn keychain_password(service: &str) -> Option<String> {
+    let out = cmd("security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn keychain_password(service: &str) -> Option<String> {
+    if !has_bin("secret-tool") {
+        return None;
+    }
+    let out = cmd("secret-tool")
+        .args(["lookup", "service", service])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn keychain_password(_service: &str) -> Option<String> {
+    None
+}
+
+/// pid が生きているか。送信プロセスの追跡スレッドがアプリ再起動で
+/// 死んだとき、結果を "fired" のまま放置しないために使う。
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return true;
+        }
+        return cmd("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    // 非 Unix は pid を見ず true だった。死んだ送信は fired のまま残る。
+    #[cfg(windows)]
+    {
+        return cmd("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!(",\"{pid}\"")))
+            .unwrap_or(false);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn crate_processes_use_the_shared_constructor() {
+    // Inline test modules and tests follow the same indentation as their closing brace.
+    fn production_only(source: &str) -> String {
+        let mut skip = None;
+        let mut test_attribute = false;
+        let mut result = String::new();
+        for line in source.lines() {
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            if let Some(block) = skip {
+                if indent == block && trimmed.starts_with('}') {
+                    skip = None;
+                }
+                continue;
+            }
+            if trimmed == "#[test]" || trimmed == "#[cfg(test)]"
+                || (trimmed.starts_with("#[cfg(all(") && trimmed.contains("test"))
+            {
+                test_attribute = true;
+                continue;
+            }
+            if test_attribute {
+                if trimmed.starts_with("#[") || trimmed.starts_with("//") || trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.ends_with('{') {
+                    skip = Some(indent);
+                }
+                test_attribute = false;
+                continue;
+            }
+            result.extend(line.chars().filter(|ch| !ch.is_whitespace()));
+        }
+        result
+    }
+
+    fn scan(dir: &Path, constructor: &Path, violations: &mut Vec<String>) {
+        let needle = ["Command", "::", "new("].concat();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, constructor, violations);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                let compact = production_only(&source);
+                let ordinary = compact.matches(&needle).count();
+                let allowed = usize::from(path == constructor && compact.contains(&format!("letmutc={needle}prog);")));
+                if ordinary != allowed {
+                    violations.push(format!("{}: use sys::cmd", path.display()));
+                }
+                let lower = compact.to_ascii_lowercase();
+                for launcher in [
+                    "wt.exe",
+                    "x-terminal-emulator",
+                    "gnome-terminal",
+                    "Start-Process",
+                    "launch_terminal",
+                    r#""xfce4-terminal""#,
+                    r#""konsole""#,
+                    r#""alacritty""#,
+                    r#""xterm""#,
+                    r#"tellapplication\"terminal\""#,
+                ] {
+                    if lower.contains(&launcher.to_ascii_lowercase()) {
+                        violations.push(format!("{}: {launcher}", path.display()));
+                    }
+                }
+                // The program and its arguments may be set in separate statements.
+                if lower.contains(r#""start""#)
+                    && (lower.contains(r#""cmd""#) || lower.contains(r#""cmd.exe""#)
+                        || lower.contains(r#""/c","start""#))
+                {
+                    violations.push(format!("{}: cmd /c start", path.display()));
+                }
+            }
+        }
+    }
+
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let constructor = core.join("src/sys.rs");
+    let mut violations = Vec::new();
+    for entry in std::fs::read_dir(core.parent().unwrap()).unwrap() {
+        let src = entry.unwrap().path().join("src");
+        if src.is_dir() {
+            scan(&src, &constructor, &mut violations);
+        }
+    }
+    assert!(violations.is_empty(), "unsupported process launch: {}", violations.join(", "));
+}

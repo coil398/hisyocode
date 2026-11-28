@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""stdio JSONL mock of Codex app-server for hisyocode-core tests. No network."""
+import json
+import os
+import sys
+
+log = os.environ["MOCK_LOG"]
+
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    return json.loads(line)
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def record(obj):
+    with open(log, "a") as handle:
+        handle.write(json.dumps(obj, separators=(",", ":")) + "\n")
+
+
+msg = read()
+assert msg["method"] == "initialize"
+send({
+    "id": msg["id"],
+    "result": {
+        "userAgent": "mock",
+        "codexHome": "/tmp",
+        "platformFamily": "unix",
+        "platformOs": "linux",
+    },
+})
+msg = read()
+assert msg["method"] == "initialized"
+
+thread_id = "thread-1"
+pending = None
+while True:
+    msg = read()
+    if msg is None:
+        raise SystemExit("closed early")
+    method = msg.get("method")
+    if method == "thread/start":
+        send({
+            "id": msg["id"],
+            "result": {
+                "thread": {"id": thread_id, "sessionId": thread_id, "turns": []},
+                "model": "gpt-test",
+                "modelProvider": "openai",
+                "cwd": "/tmp",
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+                "sandbox": {"type": "readOnly"},
+            },
+        })
+    elif method == "account/rateLimits/read":
+        send({
+            "id": msg["id"],
+            "error": {
+                "code": -32600,
+                "message": "codex account authentication required to read rate limits",
+            },
+        })
+    elif method == "turn/start":
+        pending = msg
+        break
+    else:
+        raise SystemExit("unexpected " + str(method))
+
+send({
+    "id": pending["id"],
+    "result": {"turn": {"id": "turn-1", "items": [], "status": "inProgress"}},
+})
+send({
+    "method": "turn/started",
+    "params": {
+        "threadId": thread_id,
+        "turn": {"id": "turn-1", "items": [], "status": "inProgress"},
+    },
+})
+send({
+    "method": "item/started",
+    "params": {
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "startedAtMs": 1,
+        "item": {"type": "agentMessage", "id": "m1", "text": "hi"},
+    },
+})
+send({
+    "method": "item/agentMessage/delta",
+    "params": {
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "itemId": "m1",
+        "delta": "hi",
+    },
+})
+send({
+    "id": 99,
+    "method": "item/commandExecution/requestApproval",
+    "params": {
+        "itemId": "c1",
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "startedAtMs": 2,
+        "command": "ls",
+        "cwd": "/tmp",
+    },
+})
+ans = read()
+record(ans)
+send({
+    "method": "item/completed",
+    "params": {
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "completedAtMs": 3,
+        "item": {
+            "type": "commandExecution",
+            "id": "c1",
+            "command": "ls",
+            "status": "completed",
+        },
+    },
+})
+send({
+    "id": "req-s",
+    "method": "item/fileChange/requestApproval",
+    "params": {
+        "itemId": "f1",
+        "threadId": thread_id,
+        "turnId": "turn-1",
+        "startedAtMs": 4,
+        "reason": "edit",
+    },
+})
+ans = read()
+record(ans)
+send({
+    "method": "turn/completed",
+    "params": {
+        "threadId": thread_id,
+        "turn": {"id": "turn-1", "items": [], "status": "completed"},
+    },
+})
+send({"id": 100, "method": "attestation/generate", "params": {}})
+ans = read()
+record(ans)
+while True:
+    msg = read()
+    if msg is None:
+        break

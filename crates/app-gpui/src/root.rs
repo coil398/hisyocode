@@ -1,0 +1,6562 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use gpui::prelude::*;
+use gpui::{ExternalPaths, 
+    App, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, Keystroke, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+};
+use hisyocode_core::queue::{QueueStore, ThreadState};
+use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
+use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SlashOp, ThreadId, TurnOptions};
+use hisyocode_core::agent::location::Location;
+use hisyocode_core::links::{self, Remote};
+use hisyocode_core::model_catalog::{self, ModelCatalog};
+use hisyocode_core::model_prefs::{self, ModelPrefs};
+use hisyocode_core::terminal::{ShellChoice, Terminal};
+use hisyocode_core::threads::{self, ThreadKey};
+
+use crate::composer::Composer;
+use crate::find::FindBar;
+use crate::keys;
+use crate::live::{AgentClient, LivePanel};
+use crate::palette::Palette;
+use crate::remote::{RemoteAgent, RemotePanel};
+use crate::session_list::{self, RowStatus, SessionList};
+use crate::settings::Settings;
+use crate::sidebar::{DropTarget, Sidebar};
+use crate::theme::Theme;
+
+#[path = "root_refresh.rs"]
+pub(crate) mod refresh;
+use refresh::RefreshState;
+
+#[path = "composer_controls.rs"]
+mod composer_controls;
+use composer_controls::{ComposerMenu, FreshThread, Picker};
+
+#[path = "provider_updates.rs"]
+pub(crate) mod provider_updates;
+
+#[path = "project_terminal.rs"]
+mod project_terminal;
+use project_terminal::ProjectTerminals;
+
+#[path = "project_files.rs"]
+mod project_files;
+use project_files::ProjectFiles;
+
+#[path = "thread_actions.rs"]
+mod thread_actions;
+
+#[path = "project_git.rs"]
+mod project_git;
+
+#[path = "file_preview.rs"]
+mod file_preview;
+use file_preview::PreviewLines;
+
+#[path = "text_input.rs"]
+mod text_input;
+pub(crate) use text_input::{InputField, TextInput, input_field};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Composer,
+    Palette,
+    Terminal,
+    Files,
+    FileFilter,
+    LoginTerminal,
+    Settings,
+    Find,
+}
+
+impl Focus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Composer => "composer",
+            Self::Palette => "palette",
+            Self::Terminal | Self::LoginTerminal => "terminal",
+            Self::Files | Self::FileFilter => "files",
+            Self::Settings => "settings",
+            Self::Find => "find",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListMode {
+    #[default]
+    Status,
+    Project,
+}
+
+impl ListMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Status => Self::Project,
+            Self::Project => Self::Status,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Status => "状態で並べる",
+            Self::Project => "プロジェクトで並べる",
+        }
+    }
+}
+
+type RemoteCompletion = Box<dyn FnOnce(&mut RootView) -> Result<(), String> + Send>;
+type RemoteJob = Box<dyn FnOnce() -> Result<RemoteCompletion, String> + Send>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConfirm {
+    pub command: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStatusView {
+    pub branch: Option<String>,
+    pub worktree: Option<std::path::PathBuf>,
+    pub changes: Vec<hisyocode_core::checkpoint::WorkingChange>,
+    pub ahead_behind: Option<(u64, u64)>,
+}
+
+/// 詳細の追従スクロールの状態。画面の外へ出た最新の発言を見失わないための判定だけを持つ。
+#[derive(Default)]
+struct DetailFollow {
+    last_key: std::cell::RefCell<Option<String>>,
+    keep_offset: std::cell::Cell<bool>,
+}
+
+impl DetailFollow {
+    /// 描画前の位置が下端なら、次のレイアウトでも下端へ送る。
+    fn step(&self, key: Option<String>, offset: f32, max: f32) -> bool {
+        let changed = *self.last_key.borrow() != key;
+        if changed {
+            *self.last_key.borrow_mut() = key;
+        }
+        let keep_offset = self.keep_offset.replace(false);
+        changed || (!keep_offset && offset + max <= 1.0)
+    }
+
+    fn keep_offset(&self) {
+        self.keep_offset.set(true);
+    }
+}
+
+pub struct RootView {
+    /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
+    detail_scroll: gpui::ScrollHandle,
+    sidebar_scroll: gpui::ScrollHandle,
+    reveal_sidebar_selection: std::cell::Cell<bool>,
+    open_sections: BTreeMap<String, bool>,
+    detail_follow: DetailFollow,
+    pub title: SharedString,
+    pub version: SharedString,
+    pub list: SessionList,
+    pub live: LivePanel,
+    pub(crate) remotes: Vec<RemotePanel>,
+    remote_selected: Option<(String, ThreadId)>,
+    remote_job: Option<RemoteJob>,
+    remote_busy: bool,
+    pub composer: Composer,
+    composer_menu: Option<ComposerMenu>,
+    picker: Picker,
+    folder_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    turn_options: BTreeMap<ThreadKey, TurnOptions>,
+    launched_efforts: BTreeMap<String, String>,
+    fresh_starting: bool,
+    pub(crate) models: ModelCatalog,
+    thread_actions_open: bool,
+    thread_submenu: Option<thread_actions::ThreadSubmenu>,
+    thread_context: Option<(ThreadKey, gpui::Point<gpui::Pixels>)>,
+    pub palette: Palette,
+    palette_scroll: gpui::ScrollHandle,
+    palette_shortcuts: BTreeMap<String, String>,
+    pub sidebar: Sidebar,
+    open_children: BTreeMap<ThreadKey, bool>,
+    pub focus: Focus,
+    pub marked: Vec<ThreadKey>,
+    pub last_error: Option<String>,
+    login_terminals: BTreeMap<String, Terminal>,
+    active_login_terminal: Option<String>,
+    project_terminals: ProjectTerminals,
+    project_files: ProjectFiles,
+    slash_skills: Vec<(String, String)>,
+    term_base: Option<std::path::PathBuf>,
+    new_thread: FreshThread,
+    pub settings: Settings,
+    pub fanout_models: String,
+    pub export_dest: Option<std::path::PathBuf>,
+    pub last_export: Option<std::path::PathBuf>,
+    pub(crate) last_thread_export: Option<std::path::PathBuf>,
+    desktop_services: bool,
+    /// 作ったばかりの起動中スレッド。一覧に載った時点で選んで、会話を詳細に出す。
+    provisional_owned: BTreeMap<String, hisyocode_core::event_replay::ThreadMeta>,
+    refresh: RefreshState,
+    focus_handle: Option<FocusHandle>,
+    pub(crate) text_input: TextInput,
+    pub find: FindBar,
+    pub list_mode: ListMode,
+    expand_all_tools: bool,
+    pub queue: QueueStore,
+    pub queue_selected: Option<String>,
+    pub queue_editing: Option<String>,
+    pub last_copied: Option<String>,
+    queue_writer: Option<refresh::QueueWriter>,
+    pub providers: hisyocode_core::project_providers::ProjectProviders,
+    providers_dir: Option<std::path::PathBuf>,
+    pub git_status: Option<GitStatusView>,
+    project_git: project_git::ProjectGit,
+    git_status_cwd: Option<std::path::PathBuf>,
+    git_status_at: u64,
+    pending_open: Option<std::path::PathBuf>,
+    pending_open_frames: u8,
+    pub file_view: Option<hisyocode_core::file_view::TextFile>,
+    file_lines: PreviewLines,
+    pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
+    pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
+    pub last_pr: Option<String>,
+    pr_watches: Vec<hisyocode_core::pr_watch::PrWatch>,
+    pr_watch_next_tick: BTreeMap<(std::path::PathBuf, u64), u64>,
+    last_review_threads: Vec<hisyocode_core::pr_open::ReviewThread>,
+    last_review_threads_cwd: Option<std::path::PathBuf>,
+    pub repo_message: Option<String>,
+    last_issues: Option<(std::path::PathBuf, String)>,
+    pub last_probes: Option<String>,
+    pub last_schedule: Option<String>,
+    pub last_prune: Option<u32>,
+    pub last_service: Option<hisyocode_core::resident::Status>,
+    pub suggestions: Vec<String>,
+    pub expanded_tools: BTreeSet<(u32, usize)>,
+    expanded_tool_groups: BTreeSet<(u32, usize)>,
+    tool_expansion_thread: Option<ThreadKey>,
+    pub pending_confirm: Option<PendingConfirm>,
+    pub auto_compacted: BTreeSet<String>,
+    pub last_rollback: Option<String>,
+    pub last_compact: Option<String>,
+    pub fill: crate::fill::FillState,
+}
+
+impl RootView {
+    pub(crate) fn refresh_provider_status(&mut self, cx: &mut Context<Self>) {
+        if self.settings.provider_status_loading > 0 || self.settings.provider_updates.values().any(provider_updates::UpdateRow::pending) { return; }
+        self.settings.provider_checked = Some(std::time::Instant::now());
+        self.settings.provider_status.clear();
+        model_catalog::request_refresh(true);
+        for remote in self.remotes.iter_mut().filter(|remote| remote.connected()) {
+            remote.refresh_models();
+        }
+        self.extend_provider_status(cx);
+    }
+
+    fn extend_provider_status(&mut self, cx: &mut Context<Self>) {
+        use hisyocode_core::{agent::location::Location, provider_status};
+        let locations = if self.live.locations.is_empty() { vec![Location::Native] } else { self.live.locations.clone() };
+        for location in locations {
+            for (name, kind) in provider_status::providers() {
+                if self.settings.provider_status.iter().any(|(existing, place, _)| *existing == name && *place == location) {
+                    continue;
+                }
+                self.settings.provider_status_loading += 1;
+                let index = self.settings.provider_status.len();
+                self.settings.provider_status.push((name, location.clone(), None));
+                let location = location.clone();
+                let result = cx.background_executor().spawn(async move {
+                    provider_status::probe(kind, &location)
+                });
+                cx.spawn(async move |this, cx| {
+                    let status = result.await;
+                    let key = provider_updates::terminal_key(name, &status.location);
+                    let place = status.location.clone();
+                    let installed = status.version.clone();
+                    let _ = this.update(cx, |root, cx| {
+                        root.settings.provider_status[index].2 = Some(status);
+                        cx.notify();
+                    });
+                    let latest = match installed {
+                        Some(installed) => cx.background_executor().spawn(async move {
+                            provider_updates::latest_version(kind, &place, &installed)
+                        }).await,
+                        None => None,
+                    };
+                    let _ = this.update(cx, |root, cx| {
+                        root.settings.provider_updates.entry(key).or_default().latest = latest;
+                        root.settings.provider_status_loading -= 1;
+                        root.settings.provider_status_loaded = root.settings.provider_status_loading == 0;
+                        cx.notify();
+                    });
+                }).detach();
+            }
+        }
+    }
+
+    pub(crate) fn login_provider_at(&mut self, name: &str, location: hisyocode_core::agent::location::Location, cx: &mut Context<Self>) -> Result<(), String> {
+        let kind = hisyocode_core::provider_login::from_name(name).ok_or("プロバイダーが分からない")?;
+        let probe_location = location.clone();
+        self.start_provider_login(name, location)?;
+        cx.spawn(async move |this, cx| {
+            for _ in 0..40 {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let probe_location = probe_location.clone();
+                let status = cx.background_executor().spawn(async move {
+                    hisyocode_core::provider_status::probe(kind, &probe_location)
+                }).await;
+                let authenticated = status.auth == hisyocode_core::provider_status::AuthState::Authenticated;
+                let _ = this.update(cx, |root, cx| {
+                    if let Some((_, _, current)) = root.settings.provider_status.iter_mut().find(|(name, location, _)| *name == status.provider && *location == status.location) {
+                        *current = Some(status);
+                    }
+                    cx.notify();
+                });
+                if authenticated {
+                    model_catalog::request_refresh(true);
+                    break;
+                }
+            }
+        }).detach();
+        Ok(())
+    }
+
+    pub(crate) fn start_provider_login(&mut self, name: &str, location: hisyocode_core::agent::location::Location) -> Result<(), String> {
+        let kind = hisyocode_core::provider_login::from_name(name).ok_or("プロバイダーが分からない")?;
+        let cmd = hisyocode_core::provider_login::login_cmd(kind);
+        let cwd = self.active_cwd().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let (program, args, cwd) = match &location {
+            hisyocode_core::agent::location::Location::Native => {
+                if !hisyocode_core::provider_login::available(&cmd) { return Err(format!("{} が無い", cmd.official_name)); }
+                (cmd.program.clone(), cmd.args.clone(), Some(cwd))
+            }
+            hisyocode_core::agent::location::Location::Wsl { distro } => {
+                let cwd_text = self.active_cwd().map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| "~".into());
+                let spec = hisyocode_core::provider_login::wsl_launch(distro, &cwd_text, &cmd)?;
+                (spec.program, spec.args, spec.cwd)
+            }
+        };
+        let loc = match &location { hisyocode_core::agent::location::Location::Native => "native".to_string(), hisyocode_core::agent::location::Location::Wsl { distro } => distro.clone() };
+        let key = format!("login:{}:{loc}", name.to_ascii_lowercase());
+        self.open_login_terminal(key, cmd.label, program, args, cwd)
+    }
+
+    fn open_login_terminal(
+        &mut self,
+        key: String,
+        label: &str,
+        program: String,
+        args: Vec<String>,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        let choice = ShellChoice { id: key.clone(), label: label.into(), program, args, location: Location::Native };
+        let mut terminal = Terminal::new(key.clone(), cwd);
+        terminal.start(&choice, hisyocode_core::agent::location::HostOs::current())?;
+        self.login_terminals.insert(key.clone(), terminal);
+        self.active_login_terminal = Some(key);
+        self.focus = Focus::LoginTerminal;
+        Ok(())
+    }
+
+    pub fn new() -> Self {
+        Self::with_sessions(Vec::new())
+    }
+
+    pub fn with_sessions(sessions: Vec<Session>) -> Self {
+        Self {
+            title: hisyocode_core::app_name().into(),
+            version: hisyocode_core::version().into(),
+            list: SessionList::new(sessions),
+            live: LivePanel::empty(),
+            remotes: Vec::new(),
+            remote_selected: None,
+            remote_job: None,
+            remote_busy: false,
+            composer: Composer::new(),
+            composer_menu: None,
+            picker: Picker::default(),
+            folder_anchor: Default::default(),
+            turn_options: BTreeMap::new(),
+            launched_efforts: BTreeMap::new(),
+            fresh_starting: false,
+            models: ModelCatalog::default(),
+            thread_actions_open: false,
+            thread_submenu: None,
+            thread_context: None,
+            palette: Palette::new(),
+            palette_scroll: gpui::ScrollHandle::new(),
+            palette_shortcuts: BTreeMap::new(),
+            sidebar: Sidebar::empty(),
+            open_children: BTreeMap::new(),
+            focus: Focus::Composer,
+            marked: Vec::new(),
+            last_error: None,
+            login_terminals: BTreeMap::new(),
+            active_login_terminal: None,
+            project_terminals: ProjectTerminals::default(),
+            project_files: ProjectFiles::default(),
+            slash_skills: Vec::new(),
+            term_base: None,
+            new_thread: FreshThread::default(),
+            settings: Settings::new(),
+            fanout_models: String::new(),
+            export_dest: None,
+            last_export: None,
+            last_thread_export: None,
+            desktop_services: false,
+            provisional_owned: BTreeMap::new(),
+            detail_scroll: gpui::ScrollHandle::new(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
+            reveal_sidebar_selection: std::cell::Cell::new(false),
+            open_sections: BTreeMap::new(),
+            detail_follow: DetailFollow::default(),
+            refresh: RefreshState::default(),
+            focus_handle: None,
+            text_input: TextInput::default(),
+            find: FindBar::default(),
+            list_mode: ListMode::Status,
+            expand_all_tools: false,
+            queue: QueueStore::default(),
+            queue_selected: None,
+            queue_editing: None,
+            last_copied: None,
+            queue_writer: None,
+            providers: hisyocode_core::project_providers::ProjectProviders::default(),
+            providers_dir: None,
+            git_status: None,
+            project_git: project_git::ProjectGit::default(),
+            git_status_cwd: None,
+            git_status_at: 0,
+            pending_open: None,
+            pending_open_frames: 0,
+            file_view: None,
+            file_lines: PreviewLines::default(),
+            last_action: None,
+            running_actions: BTreeMap::new(),
+            last_pr: None,
+            pr_watches: Vec::new(),
+            pr_watch_next_tick: BTreeMap::new(),
+            last_review_threads: Vec::new(),
+            last_review_threads_cwd: None,
+            repo_message: None,
+            last_issues: None,
+            last_probes: None,
+            last_schedule: None,
+            last_prune: None,
+            last_service: None,
+            suggestions: Vec::new(),
+            expanded_tools: BTreeSet::new(),
+            expanded_tool_groups: BTreeSet::new(),
+            tool_expansion_thread: None,
+            pending_confirm: None,
+            auto_compacted: BTreeSet::new(),
+            last_rollback: None,
+            last_compact: None,
+            fill: crate::fill::FillState::load(),
+        }
+    }
+
+    pub fn is_fresh_thread(&self) -> bool {
+        self.new_thread.open
+    }
+
+    pub fn selected_key(&self) -> Option<ThreadKey> {
+        self.list.selected_session().map(ThreadKey::of)
+    }
+
+    pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
+        let normalized = keys::normalize(keystroke);
+        if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
+            return self.dispatch("settings.close");
+        }
+        if self.terminal_input_focused() {
+            if let Some(command) = keys::lookup_for(keystroke, self.focus.name())
+                .filter(|command| {
+                    matches!(command.as_str(), "terminal.toggle" | "files.toggle")
+                        || (command == "palette.open"
+                            && (self.focus == Focus::LoginTerminal || normalized == "cmd-k"))
+                })
+            {
+                return self.dispatch(&command);
+            }
+            return self.write_terminal_key(&normalized);
+        }
+        if self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
+            return self.handle_settings_key(&normalized);
+        }
+        if let Some(result) = self.project_files_key(&normalized) {
+            return result;
+        }
+        if normalized == "escape" && (self.thread_actions_open || self.thread_context.is_some()
+            || self.project_git.picker)
+        {
+            self.thread_actions_open = false;
+            self.thread_context = None;
+            self.project_git.picker = false;
+            return Ok(());
+        }
+        if !self.palette.open && !self.settings.open && self.pending_confirm.is_none()
+            && self.composer_menu_key(&normalized)
+        {
+            return Ok(());
+        }
+        if self.new_thread.open && !self.palette.open && self.pending_confirm.is_none() && normalized == "escape" {
+            self.close_new_thread();
+            return Ok(());
+        }
+        if self.find.open && (self.focus == Focus::Find || !self.palette.open) {
+            let session = self.list.selected_session().cloned();
+            if normalized == "backspace" {
+                self.find.backspace(session.as_ref());
+                return Ok(());
+            }
+            if normalized == "enter" {
+                self.find.next();
+                return Ok(());
+            }
+            if normalized == "shift-enter" {
+                self.find.prev();
+                return Ok(());
+            }
+        }
+        if self.pending_confirm.is_some() {
+            if normalized == "enter" {
+                return self.dispatch("confirm");
+            }
+            if normalized == "escape" {
+                return self.dispatch("palette.close");
+            }
+        }
+        if self.palette.open {
+            match normalized.as_str() {
+                "up" => self.palette.move_up(),
+                "down" => self.palette.move_down(),
+                "enter" => return self.dispatch("confirm"),
+                "backspace" => self.palette.backspace(&self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store)),
+                _ => {
+                    return keys::lookup_for(keystroke, self.focus.name())
+                        .ok_or_else(|| "unbound".to_string())
+                        .and_then(|command| self.dispatch(&command));
+                }
+            }
+            self.palette_scroll.scroll_to_item(self.palette.selected);
+            return Ok(());
+        }
+        if let Some(command) = keys::lookup_for(keystroke, self.focus.name()) {
+            return self.dispatch(&command);
+        }
+        if matches!(self.focus, Focus::Files | Focus::FileFilter) {
+            return Err("unbound".into());
+        }
+        if normalized == "backspace" {
+            self.composer.backspace();
+            return Ok(());
+        }
+        if normalized == "enter" {
+            return self.dispatch("composer.send");
+        }
+        Err("unbound".into())
+    }
+
+    fn handle_settings_key(&mut self, key: &str) -> Result<(), String> {
+        match key {
+            "up" | "down" => {
+                let delta = if key == "up" { -1 } else { 1 };
+                if self.settings.query.trim().is_empty() {
+                    self.settings.move_page(delta);
+                    self.remember_settings_page();
+                } else {
+                    crate::settings::move_search(self, delta);
+                }
+            }
+            "enter" if self.settings.search_focused => crate::settings::submit_search(self),
+            "backspace" if self.settings.focused_filter.is_some() => {
+                let mut query = self.settings.filter_text().to_owned();
+                query.pop();
+                self.settings.set_filter_text(query);
+            }
+            "backspace" if self.settings.search_focused => {
+                let mut query = self.settings.query.clone();
+                query.pop();
+                self.settings.set_query(query);
+            }
+            _ if self.settings.scroll_key(key) => {}
+            _ => return keys::lookup_for(key, self.focus.name())
+                .filter(|command| matches!(command.as_str(), "palette.open" | "settings.open"))
+                .ok_or_else(|| "unbound".to_string())
+                .and_then(|command| self.dispatch(&command)),
+        }
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, command: &str) -> Result<(), String> {
+        self.thread_context = None;
+        self.thread_submenu = None;
+        if command != "detail.actions" {
+            self.thread_actions_open = false;
+        }
+        if !command.starts_with("palette.") {
+            // 前の操作の結果やエラーを次の操作まで残さない。
+            self.fill.status = None;
+            self.fill.announcement = None;
+            self.last_error = None;
+            self.live.last_error = None;
+        }
+        let result = self.dispatch_inner(command);
+        if command == "provider.login" && result.is_ok() {
+            self.settings.provider_status_loaded = false;
+        }
+        match &result {
+            Ok(()) => {
+                self.last_error = None;
+                if self.remote_selected.is_none() && matches!(command, "composer.send" | "composer.sendAndNew") {
+                    self.fill.announce(hisyocode_core::announce::sent());
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(error.clone());
+                if !command.starts_with("palette.") {
+                    self.fill.announce(hisyocode_core::announce::error(error));
+                }
+            }
+        }
+        if !command.starts_with("palette.") && result.is_ok() {
+            self.sync_announce();
+        }
+        result
+    }
+
+    fn dispatch_inner(&mut self, command: &str) -> Result<(), String> {
+        match command {
+            "palette.open" | "palette.searchThreads" => {
+                self.clear_diff_comment_target();
+                self.project_git.picker = false;
+                let shortcut_focus = if self.palette.open { Focus::Composer } else { self.focus };
+                if !self.settings.open {
+                    if !self.palette.open {
+                        self.settings.return_focus = self.focus;
+                    }
+                    self.composer_menu = None;
+                    self.fill.cards_for = None;
+                    self.pending_confirm = None;
+                }
+                self.palette.open(&self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store));
+                if command == "palette.searchThreads" {
+                    self.palette.threads_only = true;
+                    self.palette.items.retain(|item| item.thread_key.is_some());
+                }
+                self.last_error = None;
+                self.palette_shortcuts = keys::shortcut_labels(shortcut_focus.name());
+                self.palette_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.focus = Focus::Palette;
+                Ok(())
+            }
+            "palette.close" => {
+                self.clear_diff_comment_target();
+                if std::mem::take(&mut self.project_git.picker) {
+                    return Ok(());
+                }
+                if self.pending_confirm.take().is_some() {
+                    self.focus = Focus::Composer;
+                    return Ok(());
+                }
+                if self.palette.open {
+                    self.palette.close();
+                    self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+                    self.settings.focus_nav = self.settings.open;
+                } else if self.settings.open {
+                    self.close_settings();
+                } else if self.new_thread.open {
+                    return self.dispatch_inner("thread.newClose");
+                } else if self.find.open {
+                    self.find.close();
+                    self.focus = Focus::Composer;
+                } else if self.fill.cards_for.is_some() {
+                    self.fill.cards_for = None;
+                } else {
+                    self.sidebar.dismiss_toast();
+                }
+                Ok(())
+            }
+            "settings.open" => {
+                if self.settings.open {
+                    self.palette.close();
+                    self.close_settings();
+                } else {
+                    self.open_settings();
+                }
+                Ok(())
+            }
+            "settings.close" => {
+                self.close_settings();
+                Ok(())
+            }
+            "settings.start" => {
+                if !self.settings.open {
+                    self.open_settings();
+                    self.settings.select_page(crate::settings::Page::Connection);
+                    self.remember_settings_page();
+                }
+                let supervisor = self.live.supervisor_handle().ok_or_else(|| "接続サーバーを起動できない".to_string())?;
+                self.settings.start(supervisor)
+            }
+            "settings.stop" => self.settings.stop(),
+            "settings.link" => self.settings.issue_link_url(),
+            "settings.toggleLan" => {
+                self.settings.toggle_lan();
+                Ok(())
+            }
+            "confirm" => {
+                if self.pending_confirm.is_some() {
+                    self.confirm_pending()
+                } else if self.palette.open {
+                    self.submit_palette()
+                } else {
+                    self.send_composer()
+                }
+            }
+            "composer.send" => self.send_composer(),
+            "composer.recallPrevious" => {
+                self.composer.recall_previous();
+                Ok(())
+            }
+            "composer.recallNext" => {
+                self.composer.recall_next();
+                Ok(())
+            }
+            "composer.cyclePermission" => self.cycle_allowed_permission(),
+            "composer.cycleEffort" => self.cycle_picker_effort(),
+            "composer.modelPicker" if self.focus != Focus::Terminal => {
+                self.open_model_picker();
+                Ok(())
+            }
+            "composer.effortPicker" if self.focus != Focus::Terminal => {
+                self.focus_effort_picker();
+                Ok(())
+            }
+            "composer.stash" => self.composer.stash_prompt(),
+            "composer.restoreStash" => self.composer.restore_stash(),
+            "composer.cite" => self.cite_current(),
+            "composer.cycleSendMode" => {
+                self.composer.cycle_send_mode();
+                Ok(())
+            }
+            "composer.sendAndNew" => self.send_and_new(),
+            "find.open" => {
+                self.palette.close();
+                self.settings.open = false;
+                self.close_new_thread();
+                let session = self.list.selected_session().cloned();
+                self.find.open(session.as_ref());
+                self.focus = Focus::Find;
+                Ok(())
+            }
+            "find.next" => {
+                self.find.next();
+                Ok(())
+            }
+            "find.prev" => {
+                self.find.prev();
+                Ok(())
+            }
+            "list.toggleGroup" => {
+                self.list_mode = self.list_mode.toggle();
+                Ok(())
+            }
+            "detail.cycleTools" => {
+                self.reset_tool_expansion_for_thread();
+                self.expand_all_tools = !self.expand_all_tools;
+                self.expanded_tools.clear();
+                self.expanded_tool_groups.clear();
+                self.detail_follow.keep_offset();
+                Ok(())
+            }
+            "detail.actions" => {
+                self.composer_menu = None;
+                self.thread_actions_open = !self.thread_actions_open && self.displayed_key().is_some();
+                Ok(())
+            }
+            "thread.copyRef" => self.copy_thread_ref(),
+            "queue.hold" => self.queue_hold(true),
+            "queue.resume" => self.queue_hold(false),
+            "queue.sendNow" => self.queue_send_now(),
+            "queue.remove" => self.queue_remove(),
+            "queue.moveUp" => self.queue_move(-1),
+            "queue.moveDown" => self.queue_move(1),
+            "queue.edit" => self.queue_edit(),
+            "queue.applyEdit" => self.queue_apply_edit(),
+            "settings.toggleTheme" => {
+                self.settings.toggle_light();
+                Ok(())
+            }
+            "features.toggleAutoWorktree" => self.toggle_feature("worktree"),
+            "features.toggleAutoTitle" => self.toggle_feature("title"),
+            "features.toggleAutoPrLink" => self.toggle_feature("pr"),
+            "features.toggleSuggest" => self.toggle_feature("suggest"),
+            "features.toggleAutoSettle" => self.toggle_feature("settle"),
+            "features.toggleAutoCompact" => self.toggle_feature("compact"),
+            "features.setCompactThreshold" => self.set_compact_threshold(),
+            "features.decreaseCompactThreshold" => {
+                self.save_compact_threshold(self.refresh.frame.features.auto_compact_threshold.saturating_sub(1))
+            }
+            "features.increaseCompactThreshold" => {
+                self.save_compact_threshold(self.refresh.frame.features.auto_compact_threshold.saturating_add(1))
+            }
+            "thread.rollback" => self.rollback_thread(),
+            "thread.export" => self.export_thread(),
+            "thread.fork" => self.fork_thread(),
+            "thread.compact" => self.compact_thread(),
+            "pr.review" => self.review_pull_request(),
+            "pr.merge" => self.request_merge_pull_request(),
+            "pr.merge.confirm" => self.confirm_pending(),
+            "pr.stack" => self.list_pr_stack(),
+            "pr.status" => self.show_pr_status(),
+            "pr.logs" => self.show_pr_logs(),
+            "pr.rerun" => self.rerun_pr_checks(),
+            "pr.watch" => self.watch_pr(),
+            "pr.unwatch" => self.unwatch_pr(),
+            "pr.threads" => self.list_review_threads(),
+            "pr.reply" => self.reply_review_thread(),
+            "pr.resolve" => self.resolve_review_thread(),
+            "thread.retitle" => self.retitle_thread(),
+            "thread.rename" => self.rename_thread(),
+            "titles.setInstructions" => self.set_title_instructions(),
+            "git.login" => self.login_git_host(),
+            "folder.open" => self.open_folder_from_palette(),
+            "files.toggle" => self.toggle_project_files(),
+            "file.open" => self.open_file_from_palette(),
+            "file.close" => {
+                self.close_file_view();
+                Ok(())
+            }
+            "models.setPrice" => self.set_model_price(),
+            "models.clearPrice" => self.clear_model_price(),
+            "models.hide" => self.hide_model(),
+            "models.show" => self.show_model(),
+            "repo.clone" => self.clone_repo(),
+            "repo.init" => self.init_repo(),
+            "repo.publish" => self.publish_repo(),
+            "project.addRepo" => self.add_project_repo(),
+            "project.removeRepo" => self.remove_project_repo(),
+            "project.addExclude" => self.add_project_exclude(),
+            "diff.toggle" => self.toggle_diff(),
+            "git.createBranch" => self.create_branch(),
+            "diff.comment" => self.add_diff_comment(),
+            "diff.deleteComment" => self.delete_diff_comment(),
+            "action.add" => self.add_project_action(),
+            "action.run" => self.run_project_action(),
+            "action.stop" => self.stop_project_action(),
+            "action.remove" => self.remove_project_action(),
+            "pr.create" => self.create_pull_request(),
+            "settings.resetProject" => self.reset_project_settings(),
+            "thread.mention" => self.mention_selected(),
+            "thread.addToChat" => self.add_to_chat(),
+            "thread.pinUp" => self.move_selected_pin(-1),
+            "thread.pinDown" => self.move_selected_pin(1),
+            "thread.neverSettle" => self.set_selected_never_settle(true),
+            "thread.followSettle" => self.set_selected_never_settle(false),
+            "thread.snoozeFor" => self.snooze_selected_for(),
+            "prompt.use" => self.use_suggestion(),
+            "issue.list" => self.list_issues(),
+            "issue.create" => self.create_issue(),
+            "providers.probe" => self.probe_providers(),
+            "action.start" => self.start_project_action(),
+            "action.setWhen" => self.set_action_when(),
+            "schedule.add" => self.add_schedule(),
+            "schedule.remove" => self.remove_schedule(),
+            "project.setName" => self.set_project_name(),
+            "project.setIcon" => self.set_project_icon(),
+            "project.pin" => self.set_project_pin(true),
+            "project.unpin" => self.set_project_pin(false),
+            "project.archive" => self.set_project_archived(true),
+            "project.unarchive" => self.set_project_archived(false),
+            "keys.bind" => self.bind_key(),
+            "keys.unassign" => self.unassign_key(),
+            "keys.reset" => self.reset_keys(),
+            "keys.list" => self.list_keys(),
+            "storage.prune" => self.prune_storage(),
+            "sidebar.toggle" => {
+                self.sidebar.collapsed = !self.sidebar.collapsed;
+                Ok(())
+            }
+            "service.install" => self.install_service(),
+            "service.remove" => self.remove_service(),
+            "service.status" => self.refresh_service(),
+            "thread.pin" => self.with_selected_key(|root, key| root.sidebar.pin(&root.list.sessions, &key)),
+            "thread.unpin" => self.with_selected_key(|root, key| root.sidebar.unpin(&root.list.sessions, &key)),
+            "thread.settle" => self.settle_selected(),
+            "thread.unsettle" => self.with_selected_key(|root, key| root.sidebar.unsettle(&root.list.sessions, &key)),
+            "thread.snooze" => self.with_selected_key(|root, key| root.sidebar.snooze(&root.list.sessions, &key)),
+            "thread.wake" => self.with_selected_key(|root, key| root.sidebar.wake(&root.list.sessions, &key)),
+            "thread.archive" => self.with_selected_key(|root, key| root.sidebar.archive(&root.list.sessions, &key)),
+            "thread.unarchive" => self.with_selected_key(|root, key| root.sidebar.unarchive(&root.list.sessions, &key)),
+            "thread.delete" => self.with_selected_key(|root, key| root.sidebar.delete(&root.list.sessions, &key)),
+            "thread.new" => {
+                self.repo_message = None;
+                self.open_new_thread()
+            },
+            "thread.newClose" => {
+                self.close_new_thread();
+                Ok(())
+            }
+            "thread.interrupt" => self.control_thread(false),
+            "thread.stop" => self.control_thread(true),
+            "thread.restart" => self.restart_thread(),
+            "thread.fanout" => self.fanout(),
+            "thread.delegate" => self.delegate_thread(),
+            "composer.editFrom" => self.edit_from_here(),
+            "composer.commitMessage" => self.commit_message_draft(),
+            "approval.answer" => self.answer_user_input(),
+            "diagnostics.export" => self.export_diagnostics(),
+            "thread.undo" => self.sidebar.undo(),
+            "thread.settleRange" => {
+                let keys = self.action_keys();
+                self.settle_keys(&keys)
+            }
+            "toast.dismiss" => {
+                self.sidebar.dismiss_toast();
+                Ok(())
+            }
+            "approval.allow" | "approval.once" => self.decide_current_approval("allow"),
+            "approval.always" => self.decide_current_approval("always"),
+            "approval.deny" => self.decide_current_approval("deny"),
+            "terminal.toggle" => self.toggle_project_terminal(),
+            "terminal.add" => self.add_project_terminal(),
+            "cursor.up" => {
+                if self.palette.open {
+                    self.palette.move_up();
+                } else {
+                    self.move_selection(-1);
+                }
+                Ok(())
+            }
+            "cursor.down" => {
+                if self.palette.open {
+                    self.palette.move_down();
+                } else {
+                    self.move_selection(1);
+                }
+                Ok(())
+            }
+            "cursor.extendUp" => {
+                self.extend_selection(-1);
+                Ok(())
+            }
+            "cursor.extendDown" => {
+                self.extend_selection(1);
+                Ok(())
+            }
+            "focus.next" => {
+                if let Some((command, _)) = self
+                    .composer
+                    .slash_completions(&self.slash_skills)
+                    .first()
+                    .cloned()
+                {
+                    self.composer.apply_slash(&command);
+                    return Ok(());
+                }
+                if let Some((command, _)) = self
+                    .composer
+                    .dollar_completions(&self.slash_skills)
+                    .first()
+                    .cloned()
+                {
+                    self.composer.apply_dollar(&command);
+                    return Ok(());
+                }
+                return self.cycle_focus();
+            }
+            "focus.prev" => {
+                self.focus = match self.focus {
+                    Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find => Focus::List,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter => Focus::Composer,
+                };
+                Ok(())
+            }
+            "thread.select" => self.submit_palette(),
+            other => {
+                if let Some(result) = self.dispatch_fill(other) {
+                    return result;
+                }
+                Err(format!("コマンドが見つかりません（{other}）"))
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if !self.palette.open && self.focus != Focus::Palette {
+            self.settings.return_focus = self.focus;
+        }
+        self.palette.close();
+        self.composer_menu = None;
+        self.pending_confirm = None;
+        self.settings.refresh_ips();
+        self.settings.open = true;
+        self.settings.focus_nav = true;
+        self.focus = Focus::Settings;
+    }
+
+    pub(crate) fn remember_settings_page(&mut self) {
+        let id = self.settings.page().id();
+        if self.desktop_services && self.fill.prefs.settings_page != id {
+            self.fill.prefs.settings_page = id.to_owned();
+            self.last_error = hisyocode_core::ui_prefs::save(
+                &hisyocode_core::sys::home_dir(), &self.fill.prefs,
+            ).err();
+        }
+    }
+
+    fn close_settings(&mut self) {
+        if self.settings.open {
+            self.settings.open = false;
+            self.settings.select_page(self.settings.page());
+            self.settings.focus_nav = true;
+            self.focus = self.settings.return_focus;
+        } else {
+            self.focus = Focus::Composer;
+        }
+    }
+
+    pub(crate) fn activate_command(&mut self, command: &'static str) -> Result<(), String> {
+        if crate::palette::argument_prompt(command).is_some() {
+            self.edit_settings_key(command);
+            Ok(())
+        } else {
+            self.dispatch(command)
+        }
+    }
+
+    pub(crate) fn command_with_value(&mut self, command: &str, value: &str) -> Result<(), String> {
+        self.palette.query = value.to_owned();
+        let result = self.dispatch(command);
+        self.palette.query.clear();
+        result
+    }
+
+    pub(crate) fn edit_settings_key(&mut self, command: &'static str) {
+        let _ = self.dispatch("palette.open");
+        self.palette.argument = crate::palette::argument_prompt(command);
+        self.palette.set_query("", &self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store));
+    }
+
+    pub(crate) fn set_default_permission(&mut self, mode: hisyocode_core::session::PermissionMode) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        let mut defaults = hisyocode_core::defaults::load(&home);
+        defaults.set_permission_mode(mode);
+        hisyocode_core::defaults::save(&home, &defaults)
+    }
+
+    pub(crate) fn close_overlays(&mut self) {
+        self.composer_menu = None;
+        self.thread_actions_open = false;
+        self.thread_context = None;
+        self.project_git.picker = false;
+        self.clear_diff_comment_target();
+        // Esc で詳細カードを閉じる。計画カードは本文の代わりなので残す。
+        self.fill.cards_for = None;
+        self.palette.close();
+        self.settings.open = false;
+        self.close_file_view();
+        self.pending_confirm = None;
+    }
+
+    fn has_open_approval(&self) -> bool {
+        if self.new_thread.open {
+            return false;
+        }
+        if self.remote_selected.is_some() {
+            return self.remote_approvals().next().is_some();
+        }
+        self.local_approvals().next().is_some()
+    }
+
+    fn local_approval_thread(&self) -> Option<ThreadId> {
+        self.list.selected_session().and_then(|session| self.live.find_thread(&session.id.0))
+    }
+
+    fn local_approvals(&self) -> impl Iterator<Item = &(ThreadId, ApprovalRequest)> {
+        let thread = self.local_approval_thread();
+        self.live.pending.iter().filter(move |(owner, _)| Some(owner) == thread.as_ref())
+    }
+
+    fn decide_current_approval(&mut self, action: &str) -> Result<(), String> {
+        let decision = match action {
+            "allow" | "once" => ApprovalDecision::Accept,
+            "always" => ApprovalDecision::AcceptForSession,
+            _ => ApprovalDecision::Decline,
+        };
+        if let Some((remote, thread)) = self.selected_remote() {
+            let approval = self.remote_approvals().next().ok_or("承認待ちがない")?;
+            if matches!(&approval.kind, ApprovalKind::UserInput { .. }) && action != "deny" {
+                return self.answer_user_input();
+            }
+            let approval_id = approval.id.clone();
+            let agent = remote.agent();
+            let thread = thread.clone();
+            return self.queue_remote(move || {
+                agent.approve(&thread, &approval_id, decision)?;
+                Ok(Box::new(|_| Ok(())))
+            });
+        }
+        // 一覧の読み直しは間引かれている。承認の要求が来た直後に押されても取りこぼさないよう、
+        // 起動中スレッドの状態を今読み直してから判断する。
+        self.live.refresh();
+        let pending = self.local_approvals().next().cloned();
+        if let Some((thread_id, request)) = pending {
+            if matches!(&request.kind, hisyocode_core::agent::ApprovalKind::UserInput { .. })
+                && action != "deny"
+            {
+                return self.answer_user_input();
+            }
+            return self.live.approve(&thread_id, &request.id, decision);
+        }
+        if self.list.selected.is_none() {
+            return Err("未選択".into());
+        }
+        Err("承認待ちではない".into())
+    }
+
+    fn provisional_session(&self, meta: &hisyocode_core::event_replay::ThreadMeta) -> Session {
+        let id = ThreadId(meta.thread_id.clone());
+        let info = self.live.threads.iter().find(|thread| thread.thread_id == id);
+        let events = self.live.events_since(&id, 0).ok();
+        let mut session = hisyocode_core::event_replay::session_from_events(
+            &id.0, Some(meta), events.as_ref().map_or(&[], |window| window.events.as_slice()),
+        );
+        session.id.0 = id.0;
+        if let Some(info) = info {
+            session.started_at = Some(info.started_at_ms);
+            session.title = session.title.or_else(|| info.prompt_title.clone());
+        }
+        session
+    }
+
+    fn refresh_provisional_owned(&mut self) -> bool {
+        let mut changed = false;
+        for meta in self.provisional_owned.values() {
+            let session = self.provisional_session(meta);
+            if let Some(index) = self.list.index_of(&ThreadKey::of(&session)) {
+                if self.list.sessions[index] != session {
+                    self.list.sessions[index] = session;
+                    changed = true;
+                }
+            } else {
+                self.list.sessions.push(session);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn reconcile_owned_list(&mut self) {
+        self.provisional_owned.retain(|id, _| {
+            !self.list.sessions.iter().any(|session| session.id.0 == *id)
+        });
+        self.refresh_provisional_owned();
+    }
+
+    pub fn select_key(&mut self, key: &ThreadKey) {
+        if self.new_thread.open {
+            self.close_new_thread();
+        }
+        if let Some((remote_id, thread_id)) = self.remotes.iter().find_map(|remote| {
+            let thread = remote.panel.threads.iter().find(|thread| remote.key(&thread.thread_id) == *key)?;
+            Some((remote.remote.id.clone(), thread.thread_id.clone()))
+        }) {
+            self.select_remote(remote_id, thread_id);
+            return;
+        }
+        if let Some(index) = self.list.index_of(key) {
+            self.reveal_sidebar_selection.set(true);
+            self.remote_selected = None;
+            self.list.select(index);
+            let mut parent = self.list.sessions[index].parent.as_ref();
+            while let Some(id) = parent {
+                let Some(session) = self.list.sessions.iter().find(|session| &session.id == id) else { break };
+                if self.open_children.insert(ThreadKey::of(session), true) == Some(true) {
+                    break;
+                }
+                parent = session.parent.as_ref();
+            }
+            self.live.selected_thread = self.live.threads.iter()
+                .position(|thread| thread.thread_id.0 == self.list.sessions[index].id.0);
+        }
+        if self.focus == Focus::Terminal && !self.project_terminal_open() {
+            self.focus_composer();
+        }
+        self.find.refresh(self.list.selected_session());
+    }
+
+    fn on_window_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let stroke = keystroke_label(&event.keystroke);
+        if self.focus == Focus::Terminal && self.terminal_input_focused() {
+            match stroke.as_str() {
+                "ctrl-shift-c" | "cmd-c" => {
+                    if let Some(text) = self.project_terminal_selection() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                    return true;
+                }
+                "ctrl-shift-v" | "cmd-v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.paste_project_terminal(&text);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if (self.focus == Focus::FileFilter || self.composer_menu.is_some()
+            || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter))
+            || (self.focus == Focus::LoginTerminal && self.terminal_input_focused()))
+            && matches!(stroke.as_str(), "ctrl-v" | "cmd-v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.type_text(&text);
+            }
+            return true;
+        }
+        if self.pending_confirm.is_none() && self.input_target() == Some(InputField::Composer)
+            && matches!(stroke.as_str(), "ctrl-v" | "cmd-v")
+        {
+            #[cfg(windows)]
+            let item = crate::windows_clipboard::read_image().or_else(|| cx.read_from_clipboard());
+            #[cfg(not(windows))]
+            let item = cx.read_from_clipboard();
+            if let Some(item) = item {
+                let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+                let images_supported = self.composer_supports_images();
+                if !images_supported {
+                    if let Some(text) = item.text() {
+                        self.type_text(&text);
+                        return true;
+                    }
+                }
+                match self.composer.attach_clipboard(&home, &item, images_supported) {
+                    Ok(false) => {
+                        if let Some(text) = item.text() {
+                            self.type_text(&text);
+                        }
+                    }
+                    Ok(true) => self.last_error = None,
+                    Err(error) => self.last_error = Some(error),
+                }
+            }
+            return true;
+        }
+        if self.composer_menu.is_some() && self.composer_menu_key(&stroke) {
+            return true;
+        }
+        if self.terminal_input_focused() {
+            return self.handle_key(&stroke).is_ok()
+                || event.keystroke.key_char.as_deref().is_some_and(|text| text.chars().any(char::is_control));
+        }
+        if self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
+            return self.handle_key(&stroke).is_ok();
+        }
+        if let Some(result) = self.project_files_key(&stroke) {
+            self.last_error = result.err();
+            return true;
+        }
+        if let Some(command) = keys::lookup_for(&stroke, self.focus.name()) {
+            if command.starts_with("approval.") {
+                if self.remote_selected.is_none() {
+                    self.live.refresh();
+                }
+                if !self.has_open_approval() {
+                    return true;
+                }
+            }
+            if self.handle_key(&stroke).is_ok() && command == "thread.copyRef" {
+                self.write_thread_ref_to_clipboard(cx);
+            }
+            return true;
+        }
+        self.handle_key(&stroke).is_ok()
+            || event.keystroke.key_char.as_deref().is_some_and(|text| text.chars().any(char::is_control))
+    }
+
+    fn restart_thread(&mut self) -> Result<(), String> {
+        if let Some((remote, thread)) = self.selected_remote() {
+            let agent = remote.agent();
+            let thread = thread.clone();
+            return self.queue_remote(move || {
+                agent.clear(&thread)?;
+                Ok(Box::new(|_| Ok(())))
+            });
+        }
+        if let Some(session) = self.list.selected_session().cloned() {
+            let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+            return self.live.restart_session(&home, &session);
+        }
+        self.select_local_control_target()?;
+        self.live.clear()
+    }
+
+    fn select_local_control_target(&mut self) -> Result<(), String> {
+        if let Some(session) = self.list.selected_session() {
+            let id = self.live.find_thread(&session.id.0).ok_or("このスレッドはアプリから操作できません")?;
+            self.live.selected_thread = self.live.threads.iter().position(|thread| thread.thread_id == id);
+        }
+        self.live.selected_thread().map(|_| ()).ok_or_else(|| "未選択".into())
+    }
+
+    fn edit_from_here(&mut self) -> Result<(), String> {
+        let turn = self.list.selected_session().and_then(|session| session.turns.iter().map(|turn| turn.index).max())
+            .ok_or("未選択")?;
+        self.edit_from_turn(turn)
+    }
+
+    pub(crate) fn edit_from_turn(&mut self, turn: u32) -> Result<(), String> {
+        let caps = self
+            .live
+            .providers
+            .get(self.live.selected_provider)
+            .map(|row| row.capabilities)
+            .unwrap_or_else(Capabilities::none);
+        let provider = self
+            .live
+            .providers
+            .get(self.live.selected_provider)
+            .map(|row| row.id.0.clone())
+            .unwrap_or_else(|| "unknown".into());
+        let index = self.list.selected.ok_or_else(|| "未選択".to_string())?;
+        let session = self
+            .list
+            .sessions
+            .get_mut(index)
+            .ok_or_else(|| "未選択".to_string())?;
+        let got = hisyocode_core::edit::from_turn(session, turn, caps, &provider)?;
+        self.composer.set_draft(got.text);
+        self.focus = Focus::Composer;
+        match (got.conversation, got.files) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(err), Ok(_)) | (Ok(()), Err(err)) => Err(err),
+            (Err(left), Err(right)) => Err(format!("{left}; {right}")),
+        }
+    }
+
+    fn commit_message_draft(&mut self) -> Result<(), String> {
+        let mut source = self.composer.draft.clone();
+        if source.trim().is_empty() {
+            let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
+            let turn = session.turns.iter().map(|item| item.index).max().unwrap_or(0);
+            let (_, text) = hisyocode_core::edit::user_text(session, turn)?;
+            source = text;
+        }
+        let text = hisyocode_core::generate::commit_message(&source).ok_or_else(|| "空".to_string())?;
+        self.composer.set_draft(text);
+        self.focus = Focus::Composer;
+        Ok(())
+    }
+
+    fn fanout(&mut self) -> Result<(), String> {
+        let prompt = self.composer.draft.clone();
+        let mut models: Vec<String> = self
+            .fanout_models
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        if models.is_empty() {
+            let fallback = self
+                .composer
+                .model
+                .clone()
+                .filter(|item| !item.trim().is_empty())
+                .or_else(|| {
+                    let model = self.live.model.trim();
+                    if model.is_empty() {
+                        None
+                    } else {
+                        Some(model.to_string())
+                    }
+                });
+            if let Some(model) = fallback {
+                models.push(model);
+            }
+        }
+        let prefs = hisyocode_core::model_prefs::load();
+        models = prefs.visible(models.iter().map(|item| item.as_str()));
+        if models.is_empty() {
+            return Err("表示できるモデルが無い".into());
+        }
+        let cwd = if !self.live.cwd.trim().is_empty() {
+            std::path::PathBuf::from(&self.live.cwd)
+        } else if let Some(session) = self.list.selected_session() {
+            session
+                .cwd
+                .clone()
+                .ok_or_else(|| "フォルダがない".to_string())?
+        } else {
+            return Err("フォルダがない".into());
+        };
+        let features = hisyocode_core::extra::get();
+        let base = hisyocode_core::sys::home_dir().join(".hisyocode");
+        let plans = hisyocode_core::multimodel::plan(hisyocode_core::multimodel::FanoutReq {
+            models: &models,
+            prompt: &prompt,
+            cwd: &cwd,
+            hisyocode_base: &base,
+            use_worktree: features.auto_worktree,
+        })?;
+        for plan in plans {
+            self.live.cwd = plan.cwd.to_string_lossy().to_string();
+            self.live.model = plan.model;
+            let id = self.live.start()?;
+            if let Some(index) = self
+                .live
+                .threads
+                .iter()
+                .position(|thread| thread.thread_id == id)
+            {
+                self.live.select_thread(index);
+            }
+            self.live.draft = prompt.clone();
+            self.live.send()?;
+        }
+        Ok(())
+    }
+
+    fn delegate_thread(&mut self) -> Result<(), String> {
+        let selected = self.list.selected_session().cloned().ok_or_else(|| "任せる元のスレッドを選ぶ".to_string())?;
+        let draft = self.composer.draft.as_str();
+        let provider_end = draft.find(char::is_whitespace).unwrap_or(draft.len());
+        let provider = &draft[..provider_end];
+        if provider.is_empty() { return Err("任せる内容がない".into()); }
+        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin" => ProviderId(provider.into()), _ => return Err("エージェント名を確認".into()) };
+        let mut model = None;
+        let mut branch = None;
+        let mut use_worktree = false;
+        let mut cursor = provider_end;
+        let task_start = loop {
+            while cursor < draft.len() && draft[cursor..].chars().next().is_some_and(char::is_whitespace) { cursor += draft[cursor..].chars().next().unwrap().len_utf8(); }
+            if cursor == draft.len() { break None; }
+            let end = draft[cursor..].find(char::is_whitespace).map(|offset| cursor + offset).unwrap_or(draft.len());
+            let word = &draft[cursor..end];
+            if let Some(value) = word.strip_prefix("model=") { model = Some(value.to_string()); cursor = end; }
+            else if word == "wt" || word.starts_with("wt=") { use_worktree = true; branch = word.strip_prefix("wt=").map(str::to_string); cursor = end; }
+            else { break Some(cursor); }
+        };
+        let task = task_start.map(|start| draft[start..].to_string()).unwrap_or_else(|| draft.to_string());
+        let cwd = selected.cwd.clone().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::PathBuf::from(&self.live.cwd));
+        if cwd.as_os_str().is_empty() { return Err("フォルダがない".into()); }
+        let location = self.live.session_location(&selected);
+        let parent = match self.live.thread_info(&selected.id.0).filter(|thread| !thread.status.is_exited()) {
+            Some(thread) => thread.thread_id.clone(),
+            None => self.resume_owned_session(&selected)?,
+        };
+        let delegated = self.live.delegate(hisyocode_core::agent::delegate::DelegateRequest { parent, provider: provider_id, task, model, location, cwd, worktree: use_worktree.then_some(hisyocode_core::agent::delegate::WorktreeChoice { branch }) })?;
+        self.live.refresh();
+        self.fill.note(format!("子スレッドを始めた: {}（{}）", delegated.child.0, delegated.branch.unwrap_or_else(|| delegated.cwd.display().to_string())));
+        Ok(())
+    }
+
+    fn answer_user_input(&mut self) -> Result<(), String> {
+        let text = self.composer.draft.clone();
+        if text.trim().is_empty() {
+            return Err("空".into());
+        }
+        if let Some((remote, thread)) = self.selected_remote() {
+            let thread = thread.clone();
+            let request = self.remote_approvals().find(|request| matches!(request.kind, ApprovalKind::UserInput { .. })).cloned().ok_or("入力待ちが無い")?;
+            let question_id = match request.kind {
+                ApprovalKind::UserInput { ref questions, .. } => questions.first().map(|question| question.id.clone()).unwrap_or_default(),
+                _ => String::new(),
+            };
+            if question_id.is_empty() { return Err("質問が無い".into()); }
+            let mut answers = std::collections::BTreeMap::new();
+            answers.insert(question_id, vec![text.clone()]);
+            let approval_id = request.id;
+            let agent = remote.agent();
+            return self.queue_remote(move || {
+                agent.answer_input(&thread, &approval_id, &answers)?;
+                Ok(Box::new(move |root| {
+                    if root.composer.draft == text { root.composer.set_draft(""); }
+                    Ok(())
+                }))
+            });
+        }
+        self.live.refresh();
+        let target = self.local_approvals().find_map(|(owner, request)| {
+            if let hisyocode_core::agent::ApprovalKind::UserInput { questions, .. } = &request.kind {
+                let id = questions
+                    .first()
+                    .map(|question| question.id.clone())
+                    .unwrap_or_default();
+                Some((owner.clone(), request.id.clone(), id))
+            } else {
+                None
+            }
+        });
+        let Some((owner, approval_id, question_id)) = target else {
+            return Err("入力待ちが無い".into());
+        };
+        if question_id.is_empty() {
+            return Err("質問が無い".into());
+        }
+        let mut answers = std::collections::BTreeMap::new();
+        answers.insert(question_id, vec![text]);
+        let result = self.live.answer_input(&owner, &approval_id, &answers);
+        if result.is_ok() {
+            self.composer.set_draft("");
+        }
+        result
+    }
+
+    fn export_diagnostics(&mut self) -> Result<(), String> {
+        let dest = match &self.export_dest {
+            Some(path) => path.clone(),
+            None => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                hisyocode_core::sys::home_dir()
+                    .join(".hisyocode")
+                    .join("exports")
+                    .join(stamp.to_string())
+            }
+        };
+        hisyocode_core::dlog::export(&dest)?;
+        self.last_export = Some(dest);
+        Ok(())
+    }
+
+    fn send_composer(&mut self) -> Result<(), String> {
+        if self.new_thread.open {
+            return self.send_fresh_thread(false);
+        }
+        if self.remote_selected.is_some() {
+            return self.send_remote(false);
+        }
+        self.send_composer_inner()
+    }
+
+    fn send_and_new(&mut self) -> Result<(), String> {
+        if self.new_thread.open {
+            return self.send_fresh_thread(true);
+        }
+        if self.remote_selected.is_some() {
+            return self.send_remote(true);
+        }
+        self.send_composer_inner()?;
+        self.open_new_thread()
+    }
+
+    fn send_composer_inner(&mut self) -> Result<(), String> {
+        self.composer.message()?;
+        let images = self.composer_images()?;
+        let draft = self.composer.draft.clone();
+        let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
+        if self.composer.send_mode == "queue" && self.is_selected_busy() {
+            return self.enqueue_draft(&text, images);
+        }
+        self.send_local_prompt(&text, &images)?;
+        self.composer.take_sent()?;
+        Ok(())
+    }
+
+    fn send_local_prompt(&mut self, text: &str, images: &[std::path::PathBuf]) -> Result<(), String> {
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
+        }
+        let options = self.composer_turn_options();
+        let (thread, options_applied_on_resume) = self.prepare_local_send(text, &options)?;
+        self.live.selected_thread = self.live.threads.iter().position(|info| info.thread_id == thread);
+        let options = if options_applied_on_resume { TurnOptions::default() } else { options };
+        self.live.send_parts_with_options(text, images, &options)?;
+        self.live.refresh();
+        Ok(())
+    }
+
+    fn prepare_local_send(&mut self, text: &str, options: &TurnOptions) -> Result<(ThreadId, bool), String> {
+        let session = self.list.selected_session().cloned();
+        let Some(session) = session else {
+            return self.live.selected_thread()
+                .filter(|thread| !thread.status.is_exited())
+                .map(|thread| (thread.thread_id.clone(), false)).ok_or_else(|| "未選択".into());
+        };
+        if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(&session))) {
+            return Err("このスレッドは削除されています".into());
+        }
+        if let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| !thread.status.is_exited()) {
+            return Ok((thread.thread_id.clone(), false));
+        }
+        if parse_slash(text).is_some() {
+            return Err("この操作は起動中のプロバイダーにだけ送れる".into());
+        }
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.live.resume_session_with_options(&home, &session, options).map(|id| (id, true))
+    }
+
+    pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        self.live.resume_session(&home, session)
+    }
+
+    fn is_selected_busy(&self) -> bool {
+        let current = self.list.selected_session().map_or_else(
+            || self.live.selected_thread(),
+            |session| self.live.thread_info(&session.id.0),
+        );
+        if let Some(thread) = current {
+            return matches!(
+                thread.status,
+                hisyocode_core::agent::SessionStatus::Running
+                    | hisyocode_core::agent::SessionStatus::WaitingApproval
+            );
+        }
+        let Some(session) = self.list.selected_session() else {
+            return false;
+        };
+        if !session.pending_approvals.is_empty() {
+            return true;
+        }
+        matches!(
+            session_list::last_turn_status(session),
+            TurnStatus::Running | TurnStatus::WaitingApproval
+        )
+    }
+
+    fn enqueue_draft(&mut self, text: &str, images: Vec<std::path::PathBuf>) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        let now = self.sidebar.now_ms;
+        let item = self
+            .queue
+            .enqueue_prompt(key, text, images, now)
+            .map_err(|err| err.to_string())?;
+        self.composer.take_sent()?;
+        self.queue_selected = Some(item.id.clone());
+        self.persist_queue();
+        Ok(())
+    }
+
+    fn persist_queue(&self) {
+        if let Some(writer) = &self.queue_writer {
+            writer.save(self.queue.clone(), None);
+        }
+    }
+
+    fn queue_items(&self) -> Vec<hisyocode_core::queue::QueueItem> {
+        let Some(key) = self.selected_key() else {
+            return Vec::new();
+        };
+        self.queue.list(&key)
+    }
+
+    fn selected_queue_id(&self) -> Result<String, String> {
+        if let Some(id) = &self.queue_selected {
+            if self.queue_items().iter().any(|item| item.id == *id) {
+                return Ok(id.clone());
+            }
+        }
+        self.queue_items()
+            .first()
+            .map(|item| item.id.clone())
+            .ok_or_else(|| "キューが空".to_string())
+    }
+
+    fn queue_hold(&mut self, held: bool) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        if held {
+            self.queue.hold(&key);
+        } else {
+            self.queue.resume(&key);
+        }
+        self.persist_queue();
+        if !held {
+            self.flush_queue();
+        }
+        Ok(())
+    }
+
+    fn queue_remove(&mut self) -> Result<(), String> {
+        let id = self.selected_queue_id()?;
+        let _ = self.queue.remove(&id).map_err(|err| err.to_string())?;
+        if self.queue_editing.as_deref() == Some(id.as_str()) {
+            self.queue_editing = None;
+        }
+        self.queue_selected = None;
+        self.persist_queue();
+        Ok(())
+    }
+
+    fn queue_move(&mut self, delta: i32) -> Result<(), String> {
+        let id = self.selected_queue_id()?;
+        if delta < 0 {
+            self.queue.move_up(&id).map_err(|err| err.to_string())?;
+        } else {
+            self.queue.move_down(&id).map_err(|err| err.to_string())?;
+        }
+        self.persist_queue();
+        Ok(())
+    }
+
+    fn queue_edit(&mut self) -> Result<(), String> {
+        let id = self.selected_queue_id()?;
+        let item = self
+            .queue_items()
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| "キューが空".to_string())?;
+        self.composer.set_draft(item.text);
+        self.queue_editing = Some(id);
+        self.focus = Focus::Composer;
+        Ok(())
+    }
+
+    fn queue_apply_edit(&mut self) -> Result<(), String> {
+        let id = self
+            .queue_editing
+            .clone()
+            .ok_or_else(|| "編集中の項目が無い".to_string())?;
+        let text = self.composer.draft.clone();
+        self.queue
+            .edit(&id, &text)
+            .map_err(|err| err.to_string())?;
+        self.composer.set_draft("");
+        self.queue_editing = None;
+        self.queue_selected = Some(id);
+        self.persist_queue();
+        Ok(())
+    }
+
+    fn queue_send_now(&mut self) -> Result<(), String> {
+        let id = self.selected_queue_id()?;
+        self.queue.send_now(&id).map_err(|err| err.to_string())?;
+        self.queue_selected = Some(id.clone());
+        self.persist_queue();
+        if self.is_selected_busy() {
+            return Ok(());
+        }
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        let item = self
+            .queue
+            .take_next(&key, ThreadState::Idle)
+            .ok_or_else(|| "キューが空".to_string())?;
+        self.send_queued_prompt(item)
+    }
+
+    fn flush_queue(&mut self) {
+        if self.new_thread.open || self.is_selected_busy() {
+            return;
+        }
+        let Some(key) = self.selected_key() else {
+            return;
+        };
+        if self.queue.list(&key).is_empty() {
+            return;
+        }
+        // held queues do not yield
+        if self.queue.next_to_send(&key, ThreadState::Idle).is_none() {
+            return;
+        }
+        let Some(item) = self.queue.take_next(&key, ThreadState::Idle) else {
+            return;
+        };
+        if let Err(error) = self.send_queued_prompt(item) {
+            self.last_error = Some(error);
+        }
+    }
+
+    fn send_queued_prompt(&mut self, item: hisyocode_core::queue::QueueItem) -> Result<(), String> {
+        let result = self.send_local_prompt(&item.text, &item.images);
+        if result.is_err() {
+            self.queue.requeue_front(item);
+        }
+        self.persist_queue();
+        result
+    }
+
+    fn cite_current(&mut self) -> Result<(), String> {
+        if let Some(hit) = self.find.current() {
+            if let Some(session) = self.list.selected_session() {
+                if let Some(turn) = session.turns.iter().find(|turn| turn.index == hit.turn) {
+                    if let Some(item) = turn.items.get(hit.item) {
+                        if let Some(text) = session_list::item_text(item) {
+                            self.composer.cite(&text);
+                            self.focus = Focus::Composer;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
+        let text = session
+            .turns
+            .iter()
+            .rev()
+            .flat_map(|turn| turn.items.iter().rev())
+            .find_map(|item| match item {
+                hisyocode_core::session::TurnItem::UserMessage { text }
+                | hisyocode_core::session::TurnItem::AssistantMessage { text } => Some(text.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| "引用する発言が無い".to_string())?;
+        self.composer.cite(&text);
+        self.focus = Focus::Composer;
+        Ok(())
+    }
+
+    fn copy_thread_ref(&mut self) -> Result<(), String> {
+        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
+        let key = ThreadKey::of(session);
+        let mention = hisyocode_core::thread_ref::format_mention(&key.0);
+        self.last_copied = Some(key.0.clone());
+        self.fill.clipboard = Some(mention);
+        self.fill.note("スレッド参照をコピー");
+        Ok(())
+    }
+
+    fn queue_is_held(&self) -> bool {
+        let Some(key) = self.selected_key() else {
+            return false;
+        };
+        self.queue
+            .threads
+            .get(&key)
+            .map(|queue| queue.held)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn confirm_palette_click(&mut self, cx: &mut Context<Self>) {
+        let copy_ref = self.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
+        if self.dispatch("confirm").is_ok() {
+            if copy_ref {
+                self.write_thread_ref_to_clipboard(cx);
+            }
+            if self.settings.open && !self.palette.open {
+                self.refresh_frame(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn write_thread_ref_to_clipboard(&self, cx: &mut Context<Self>) {
+        if let Some(mention) = self.fill.clipboard.clone() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(mention));
+        }
+    }
+
+    fn submit_palette(&mut self) -> Result<(), String> {
+        let Some(item) = self.palette.selected_item().cloned() else {
+            return Ok(());
+        };
+        if let Some(key) = item.thread_key {
+            self.close_settings();
+            self.select_key(&key);
+            self.palette.close();
+            self.focus = Focus::List;
+            return Ok(());
+        }
+        let Some(command) = item.command else { return Ok(()); };
+        if command == "palette.searchThreads" {
+            return self.dispatch_inner(&command);
+        }
+        if let Some((id, _)) = self.palette.argument {
+            if self.palette.query.trim().is_empty() {
+                return Ok(());
+            }
+            let value = self.palette_query();
+            match id {
+                "remote.link" => self.link_remote(&value)?,
+                "remote.unlink" => self.unlink_remote_named(&value)?,
+                _ => self.dispatch(id)?,
+            }
+            self.palette.close();
+            self.clear_diff_comment_target();
+            if matches!(id, "provider.login" | "repo.clone" | "repo.init") {
+                self.close_settings();
+            } else if self.focus == Focus::Palette {
+                self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+                self.settings.focus_nav = self.settings.open;
+            }
+            return Ok(());
+        } else if let Some(prompt) = crate::palette::argument_prompt(&command) {
+            self.palette.argument = Some(prompt);
+            self.palette.set_query("", &self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store));
+            self.palette_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            return Ok(());
+        }
+        self.palette.close();
+        if command == "settings.open" {
+            return self.dispatch_inner(&command);
+        }
+        self.close_settings();
+        if let Some(value) = command.strip_prefix("remote.link:") {
+            return self.link_remote(value);
+        }
+        if let Some(name) = command.strip_prefix("remote.unlink:") {
+            return self.unlink_remote_named(name);
+        }
+        if command == "thread.select" {
+            return Ok(());
+        }
+        self.dispatch_inner(&command)
+    }
+
+    fn link_remote(&mut self, value: &str) -> Result<(), String> {
+        let (origin, code) = links::parse_link_url(value)?;
+        self.queue_remote(move || {
+            let local_name: String = hisyocode_core::sys::computer_name().chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take(64).collect();
+            let local_name = if local_name.is_empty() { "この PC" } else { &local_name };
+            let token = RemoteAgent::pair(&origin, &code, local_name)?;
+            let (name, _) = RemoteAgent::new(&origin, &token).host_and_locations()?;
+            links::add_remote(Remote { id: origin.clone(), name, origin, token })?;
+            let remotes = links::remotes()?;
+            Ok(Box::new(move |root| {
+                root.set_remotes(remotes);
+                Ok(())
+            }))
+        })
+    }
+
+    fn unlink_remote_named(&mut self, name: &str) -> Result<(), String> {
+        let id = self.remotes.iter().find(|remote| remote.remote.name == name)
+            .ok_or("つないだ PC が見つからない")?.remote.id.clone();
+        self.unlink_remote(id)
+    }
+
+    pub(crate) fn unlink_remote(&mut self, id: String) -> Result<(), String> {
+        self.queue_remote(move || {
+            links::remove_remote(&id)?;
+            let remotes = links::remotes()?;
+            Ok(Box::new(move |root| {
+                root.set_remotes(remotes);
+                Ok(())
+            }))
+        })
+    }
+
+    fn set_remotes(&mut self, remotes: Vec<Remote>) {
+        let mut previous = std::mem::take(&mut self.remotes);
+        self.remotes = remotes.into_iter().map(|remote| {
+            match previous.iter().position(|panel| panel.remote == remote) {
+                Some(index) => previous.swap_remove(index),
+                None => RemotePanel::new(remote),
+            }
+        }).collect();
+        if self.selected_remote().is_none() {
+            self.remote_selected = None;
+        }
+    }
+
+    fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        if self.new_thread.open {
+            self.close_new_thread();
+        }
+        self.open_sections.insert(format!("@{remote_id}"), true);
+        self.reveal_sidebar_selection.set(true);
+        self.remote_selected = Some((remote_id, thread));
+        self.list.selected = None;
+        self.live.selected_thread = None;
+        self.marked.clear();
+        self.find.close();
+        self.reset_tool_expansion_for_thread();
+    }
+
+    fn selected_remote(&self) -> Option<(&RemotePanel, &ThreadId)> {
+        let (remote_id, thread) = self.remote_selected.as_ref()?;
+        let remote = self.remotes.iter().find(|remote| remote.remote.id == *remote_id)?;
+        Some((remote, thread))
+    }
+
+    fn displayed_key(&self) -> Option<ThreadKey> {
+        if self.new_thread.open {
+            return None;
+        }
+        self.selected_remote().map(|(remote, thread)| remote.key(thread)).or_else(|| self.selected_key())
+    }
+
+    fn remote_approvals(&self) -> impl Iterator<Item = &ApprovalRequest> {
+        self.selected_remote().into_iter().flat_map(|(remote, selected)| {
+            remote.panel.pending.iter().filter_map(move |(thread, request)| (thread == selected).then_some(request))
+        })
+    }
+
+    fn send_remote(&mut self, open_new: bool) -> Result<(), String> {
+        let (remote, thread) = self.selected_remote().ok_or("未選択")?;
+        let agent = remote.agent();
+        let thread = thread.clone();
+        let draft = self.composer.draft.clone();
+        let attachments = self.composer.attachments.clone();
+        let images = self.composer_images()?;
+        let text = self.composer.prompt_text();
+        self.composer.message()?;
+        let slash = parse_slash(&draft);
+        let compact = matches!(&slash, Some(SlashOp::Compact));
+        let options = self.composer_turn_options();
+        self.queue_remote(move || {
+            let input = if slash.is_some() { &draft } else { &text };
+            LivePanel::send_input_with_options(&agent, &thread, input, &images, &options)?;
+            Ok(Box::new(move |root| {
+                if root.composer.draft == draft && root.composer.attachments == attachments {
+                    root.composer.take_sent()?;
+                }
+                if compact { root.last_compact = Some("整理した".into()); }
+                root.fill.announce(hisyocode_core::announce::sent());
+                if open_new {
+                    root.open_new_thread()?;
+                }
+                Ok(())
+            }))
+        })
+    }
+
+    fn control_thread(&mut self, stop: bool) -> Result<(), String> {
+        let Some((remote, thread)) = self.selected_remote() else {
+            self.select_local_control_target()?;
+            return if stop { self.live.stop() } else { self.live.interrupt() };
+        };
+        let agent = remote.agent();
+        let thread = thread.clone();
+        self.queue_remote(move || {
+            if stop {
+                agent.stop(&thread)?;
+            } else {
+                agent.interrupt(&thread)?;
+            }
+            Ok(Box::new(|_| Ok(())))
+        })
+    }
+
+    fn queue_remote(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
+        if self.remote_busy {
+            return Err("他の PC と通信中".into());
+        }
+        self.remote_busy = true;
+        self.remote_job = Some(Box::new(job));
+        Ok(())
+    }
+
+    fn drive_remotes(&mut self, started: std::time::Instant, cx: &mut Context<Self>) {
+        if let Some(job) = self.remote_job.take() {
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move { job() }).await;
+                let _ = this.update(cx, |root, cx| {
+                    root.remote_busy = false;
+                    root.fresh_starting = false;
+                    root.last_error = result.and_then(|finish| finish(root)).err();
+                    if let Some(error) = root.last_error.as_ref() {
+                        root.fill.announce(hisyocode_core::announce::error(error));
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+        let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
+        let model_remote = self.composer_model_remote_id().map(str::to_string);
+        for panel in &mut self.remotes {
+            let models_needed = model_remote.as_deref() == Some(panel.remote.id.as_str());
+            if let Some(poll) = panel.begin_poll(now, models_needed) {
+                let remote = panel.remote.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx.background_executor().spawn(async move { poll.fetch() }).await;
+                    let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
+                    let _ = this.update(cx, |root, cx| {
+                        let notify = root.refresh.frame.features.notify;
+                        if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote == remote) {
+                            panel.finish_poll(result, now, notify);
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
+        }
+    }
+
+    fn with_selected_key(
+        &mut self,
+        op: impl FnOnce(&mut Self, ThreadKey) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        op(self, key)
+    }
+
+    fn visible_sidebar_keys(&self) -> Vec<ThreadKey> {
+        let (sections, parents, children) = self.sidebar_layout();
+        sections.iter().flat_map(|(name, _, keys)| {
+            self.section_rows(name, keys, &parents, &children).into_iter().map(|(_, key, _, _, _)| key)
+        }).collect()
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let keys = self.visible_sidebar_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let current = self.displayed_key().and_then(|key| keys.iter().position(|row| row == &key));
+        let next = current.map_or(if delta < 0 { keys.len() - 1 } else { 0 }, |index| {
+            index.saturating_add_signed(delta as isize).min(keys.len() - 1)
+        });
+        self.select_key(&keys[next]);
+        self.marked.clear();
+        self.focus = Focus::List;
+    }
+
+    fn extend_selection(&mut self, delta: i32) {
+        let mut marked = self.marked.clone();
+        if marked.is_empty() {
+            marked.extend(self.selected_key());
+        }
+        self.move_selection(delta);
+        if let Some(key) = self.selected_key() {
+            if !marked.contains(&key) {
+                marked.push(key);
+            }
+            self.marked = marked;
+        }
+    }
+
+    fn action_keys(&self) -> Vec<ThreadKey> {
+        let Some(selected) = self.selected_key() else {
+            return self.marked.clone();
+        };
+        if self.marked.iter().any(|key| *key == selected) {
+            self.marked.clone()
+        } else {
+            vec![selected]
+        }
+    }
+
+    pub fn drop_keys(&mut self, keys: &[ThreadKey], target: DropTarget) -> Result<(), String> {
+        self.sidebar.drop_keys(&self.list.sessions, keys, target)
+    }
+
+    fn drop_before(&mut self, keys: &[ThreadKey], section: &str, before: &ThreadKey) -> Result<(), String> {
+        let placements = self.sidebar.sections(&self.list.sessions);
+        let (section, order) = match section {
+            "pinned" => ("pinned", placements.pinned),
+            "active" | "working" => ("active", placements.active),
+            "settled" if !placements.settled.contains(before) => ("active", placements.active),
+            _ => return self.drop_keys(keys, DropTarget::Section(section.into())),
+        };
+        let mut remaining = order.iter().filter(|key| !keys.contains(key));
+        let index = remaining.position(|key| key == before).map_or_else(
+            || order.iter().filter(|key| !keys.contains(key)).count(), |index| index,
+        );
+        self.drop_keys(keys, DropTarget::Index { section: section.into(), index })
+    }
+}
+
+#[derive(Clone)]
+struct DragThreads {
+    keys: Vec<ThreadKey>,
+    label: SharedString,
+}
+
+impl Render for DragThreads {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(crate::theme::SP_3)
+            .py(crate::theme::SP_1_5)
+            .rounded(crate::theme::R_MD)
+            .bg(rgb(Theme::current().card))
+            .border_1()
+            .border_color(rgb(Theme::current().line))
+            .text_color(rgb(Theme::current().fg[0]))
+            .text_size(crate::theme::TEXT_SM)
+            .child(self.label.clone())
+    }
+}
+
+
+fn action_summary(out: &hisyocode_core::project_actions::ActionOutput) -> String {
+    let first = out
+        .stdout
+        .lines()
+        .chain(out.stderr.lines())
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let state = if out.status == 0 { "成功" } else { "失敗" };
+    if first.is_empty() {
+        format!("アクション {}: {state}（終了 {}）", out.id, out.status)
+    } else {
+        format!("アクション {}: {state}（終了 {}） {first}", out.id, out.status)
+    }
+}
+
+fn keystroke_label(keystroke: &Keystroke) -> String {
+    let mut parts = Vec::new();
+    if keystroke.modifiers.control {
+        parts.push("ctrl");
+    }
+    if keystroke.modifiers.alt {
+        parts.push("alt");
+    }
+    if keystroke.modifiers.shift {
+        parts.push("shift");
+    }
+    if keystroke.modifiers.platform {
+        parts.push("cmd");
+    }
+    parts.push(keystroke.key.as_str());
+    keys::normalize(&parts.join("-"))
+}
+
+fn list_loading_dot(theme: Theme) -> gpui::Div {
+    div().size(px(4.)).rounded_full().bg(rgb(theme.fg[2]))
+}
+
+fn list_loading_indicator(theme: Theme) -> impl IntoElement {
+    div()
+        .id("list-loading")
+        .debug_selector(|| "list-loading".into())
+        .flex().items_center().flex_shrink_0().gap_1().whitespace_nowrap()
+        .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
+        .child(list_loading_dot(theme))
+        .child("読み込み中")
+}
+
+impl RootView {
+    pub(crate) fn ensure_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_handle
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn render_list(
+        &self,
+        section_list: Vec<(String, String, Vec<ThreadKey>)>,
+        parents: &BTreeMap<ThreadKey, ThreadKey>,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let marked = self.marked.clone();
+        if self.sidebar.collapsed {
+            return self.render_rail(&section_list, parents, children, cx).into_any_element();
+        }
+        let sidebar = div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .w(px(if self.sidebar.collapsed { 48. } else { self.fill.sidebar.width as f32 }))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(theme.bg[0]))
+            .border_r_1()
+            .border_color(rgb(theme.line))
+            .text_color(rgb(theme.fg[0]))
+            .can_drop(|value, _, _| value.downcast_ref::<ExternalPaths>().is_some())
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let _ = this.open_dropped_paths(paths.paths());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(crate::theme::TOPBAR_H)
+                    .flex_shrink_0()
+                    .px(crate::theme::SP_3)
+                    .border_b_1()
+                    .border_color(rgb(theme.line))
+                    .when(self.fill.sidebar.width >= 240, |bar| {
+                        bar.child(div().flex().items_center().flex_shrink_0().gap_1()
+                            .child(gpui::img(crate::theme::logo()).size(px(16.)))
+                            .child(div().text_size(crate::theme::TEXT_XS).font_weight(gpui::FontWeight::MEDIUM)
+                                .child(hisyocode_core::app_name())))
+                    })
+                    .child(
+                        div()
+                            .id("new-thread")
+                            .w(crate::theme::SP_8)
+                            .h(crate::theme::CONTROL_H)
+                            .rounded(crate::theme::R_SM)
+                            .bg(rgb(theme.bg[2]))
+                            .hover(|style| style.bg(Theme::mix(theme.fg[0], theme.bg[2], 10)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(SharedString::from("+"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("thread.new");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("search")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .h(crate::theme::CONTROL_H)
+                            .px(crate::theme::SP_2)
+                            .rounded(crate::theme::R_MD)
+                            .bg(rgb(theme.bg[2]))
+                            .text_size(crate::theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[1]))
+                            .hover(|style| style.text_color(rgb(theme.fg[0])))
+                            .child(SharedString::from("検索"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("palette.open");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("settings")
+                            .h(crate::theme::CONTROL_H)
+                            .px(crate::theme::SP_2_5)
+                            .rounded(crate::theme::R_SM)
+                            .text_size(crate::theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[1]))
+                            .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+                            .flex()
+                            .items_center()
+                            .child(SharedString::from("設定"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("settings.open");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        toolbar_button("list-group-toggle", "≡", self.list_mode.label(), theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("list.toggleGroup");
+                                cx.notify();
+                            })),
+                    )
+            );
+        let mut list = div()
+            .id("sidebar-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px(crate::theme::SP_2)
+            .pb(crate::theme::SP_3)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll);
+        let reveal = self.reveal_sidebar_selection.replace(false);
+        let mut item_index = 0;
+        let mut list_loading = self.initial_list_pending();
+        if self.list.sessions.is_empty() && self.remotes.is_empty() && !list_loading {
+            list = list.child(
+                div()
+                    .id("empty-list")
+                    .px(crate::theme::SP_4)
+                    .py(crate::theme::SP_6)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_color(rgb(theme.fg[1]))
+                    .child(SharedString::from("スレッドはまだありません。"))
+                    .child(SharedString::from(format!(
+                        "＋ か {} で新規スレッドを開きます。",
+                        crate::keys::plus("N")
+                    )))
+                    .child(SharedString::from(format!(
+                        "{} で検索。{} で設定。",
+                        crate::keys::plus("K"),
+                        crate::keys::plus(",")
+                    ))),
+            );
+        } else {
+            let selected_key = self.displayed_key();
+            for (name, label, keys) in section_list {
+                let remote = self.remotes.iter().find(|remote| remote.section() == name);
+                let is_remote = remote.is_some();
+                let collapsible = is_remote;
+                let open_section = self.section_open(&name);
+                let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
+                if count == 0 && !is_remote {
+                    continue;
+                }
+                let header_section = name.clone();
+                let toggle_section = name.clone();
+                if name != "working" || self.fill.prefs.show_working {
+                    item_index += 1;
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("section-{name}")))
+                            .debug_selector(|| format!("section-{name}"))
+                            .flex().justify_between().gap_1()
+                            .px(crate::theme::SP_2)
+                            .pt(crate::theme::SP_3)
+                            .pb(crate::theme::SP_1)
+                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(theme.fg[1]))
+                            .items_center()
+                            .when(collapsible, |header| header.child(div().flex_shrink_0().child(if open_section { "▾" } else { "▸" })))
+                            .child(crate::theme::single_line(remote.map_or(label, |remote| remote.remote.name.clone())).flex_1())
+                            .when(std::mem::take(&mut list_loading), |header| {
+                                header.child(list_loading_indicator(theme))
+                            })
+                            .when_some(remote, |header, remote| header.child(div().flex_shrink_0().whitespace_nowrap()
+                                .child(remote.connection_label())))
+                            .child(
+                                div().flex_shrink_0().px_2().rounded_full()
+                                    .when(name == "active" && count > 0, |badge| {
+                                        badge.bg(Theme::tint(theme.warn)).text_color(rgb(theme.warn))
+                                    })
+                                    .child(count.to_string()),
+                            )
+                            .when(collapsible, |header| header.cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.open_sections.insert(toggle_section.clone(), !this.section_open(&toggle_section));
+                                    cx.notify();
+                                })))
+                            .when(!collapsible, |header| {
+                                header.on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
+                                    let _ = this.drop_keys(&drag.keys, DropTarget::Section(header_section.clone()));
+                                }))
+                            }),
+                    );
+                }
+                if is_remote && count == 0 && open_section {
+                    item_index += 1;
+                    list = list.child(div().px_4().py_1().text_size(crate::theme::TEXT_MICRO)
+                        .text_color(rgb(theme.fg[2])).child("スレッドなし"));
+                }
+                let rows = self.section_rows(&name, &keys, parents, children);
+                for (_, key, depth, kid_count, open) in &rows {
+                    let session = self.sidebar_session(key);
+                    let selected = selected_key.as_ref() == Some(key);
+                    if selected && reveal {
+                        self.sidebar_scroll.scroll_to_item(item_index);
+                    }
+                    item_index += 1;
+                    let status = self.tree_row_status(key, children);
+                    let drag_keys = if marked.contains(key) {
+                        marked.clone()
+                    } else {
+                        vec![key.clone()]
+                    };
+                    let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
+                        key.0.rsplit(':').next().unwrap_or(&key.0)
+                    }).to_owned();
+                    let drag = DragThreads {
+                        keys: drag_keys,
+                        label: SharedString::from(title.clone()),
+                    };
+                    let row_section = name.to_string();
+                    let row_key = key.clone();
+                    let menu_key = key.clone();
+                    let drop_key = key.clone();
+                    let mut row = div()
+                        .id(SharedString::from(format!("thread-{}", key.0)))
+                        .debug_selector(|| format!("thread-{}", key.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_h(crate::theme::ROW_MIN_H)
+                        .px(crate::theme::SP_3)
+                        .pl(crate::theme::SP_3 + px(16. * (*depth).min(3) as f32))
+                        .py(crate::theme::SP_2)
+                        .rounded(crate::theme::R_SM)
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgb(theme.bg[0]))
+                        .when(selected, |row| row.bg(rgb(theme.bg[2]))
+                            .border_color(rgb(if self.focus == Focus::List { theme.ring } else { theme.bg[2] })))
+                        .when(!selected, |row| {
+                            row.hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 50)))
+                        })
+                        .text_color(rgb(theme.fg[0]))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_key(&row_key);
+                            this.focus = Focus::List;
+                            cx.notify();
+                        }))
+                        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.show_thread_context(menu_key.clone(), event.position);
+                            cx.notify();
+                        }))
+                        .when(!collapsible && *depth == 0, |row| {
+                            row.on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
+                                .on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
+                                    let _ = this.drop_before(&drag.keys, &row_section, &drop_key);
+                                }))
+                        });
+                    let meta = session.map(|session| {
+                        let agent = session_list::agent_label(&session.agent);
+                        if *depth > 0 {
+                            return agent;
+                        }
+                        let repo = session_list::repo_label(session);
+                        if repo == "—" { agent } else { format!("{repo} · {agent}") }
+                    }).unwrap_or_default();
+                    if let Some(session) = session {
+                        if let Some(id) = session.model.model.as_deref() {
+                            let provider = session_list::runtime_name(&session.agent);
+                            let model = if let Some(remote) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
+                                .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote))
+                            {
+                                remote.models.display_name(provider, &session.location.clone().unwrap_or_default(), id)
+                            } else {
+                                self.models.display_name(provider, &self.live.session_location(session), id)
+                            };
+                            row = row.tooltip(crate::theme::tooltip(session_list::model_text(session, model)));
+                        }
+                    }
+                    let mut toggle = None;
+                    if *kid_count > 0 {
+                        let toggle_key = key.clone();
+                        let next = !*open;
+                        toggle = Some(
+                            div()
+                                .id(SharedString::from(format!("children-{}", key.0)))
+                                .tooltip(crate::theme::tooltip(if *open { "子スレッドを閉じる" } else { "子スレッドを開く" }))
+                                .flex().items_center().flex_shrink_0().gap_1().px_1()
+                                .h(px(24.)).rounded(crate::theme::R_SM)
+                                .cursor_pointer().text_color(rgb(theme.fg[1]))
+                                .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+                                .child(div().text_size(crate::theme::TEXT_BASE).child(if *open { "⌄" } else { "›" }))
+                                .child(div().px_1().rounded_full().bg(rgb(theme.bg[2]))
+                                    .text_size(crate::theme::TEXT_MICRO).child(kid_count.to_string()))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_children.insert(toggle_key.clone(), next);
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        );
+                    }
+                    row = row.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(crate::theme::single_line(title).font_weight(gpui::FontWeight::MEDIUM))
+                            .child(
+                                div().flex().items_center().gap_1()
+                                    .child(crate::theme::single_line(meta).flex_1()
+                                        .text_size(crate::theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.fg[1])))
+                                    .child(session_list::status_badge(status, theme)
+                                        .w(session_list::STATUS_SLOT).justify_end()),
+                            ),
+                    );
+                    if let Some(toggle) = toggle {
+                        row = row.child(toggle);
+                    }
+                    list = list.child(row);
+                }
+            }
+        }
+        if list_loading {
+            list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
+                .child(list_loading_indicator(theme)));
+        }
+        sidebar.child(list)
+            .child(div().flex().items_center().justify_end().gap_1().p_2().border_t_1().border_color(rgb(theme.line))
+                .child(command_button_with_tooltip(cx, "sidebar.narrow", "−", "サイドバーを狭める", theme))
+                .child(command_button_with_tooltip(cx, "sidebar.widen", "＋", "サイドバーを広げる", theme))
+                .child(command_button_with_tooltip(cx, "sidebar.toggle", "‹", "サイドバーを折りたたむ", theme)))
+            .into_any_element()
+    }
+
+    /// 畳んだサイドバー。文字を詰め込まず、頭文字の小さな札と状態の帯だけを並べる。
+    fn render_rail(
+        &self,
+        section_list: &[(String, String, Vec<ThreadKey>)],
+        parents: &BTreeMap<ThreadKey, ThreadKey>,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let selected_key = self.displayed_key();
+        let mut rail = div()
+            .id("sidebar")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .w(crate::theme::SP_12)
+            .h_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
+            .py(crate::theme::SP_2)
+            .bg(rgb(theme.bg[0]))
+            .border_r_1()
+            .border_color(rgb(theme.line))
+            .text_color(rgb(theme.fg[0]))
+            .child(command_button_with_tooltip(cx, "sidebar.toggle", "›", "サイドバーを開く", theme))
+            .child(
+                div()
+                    .id("new-thread")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(crate::theme::SP_8)
+                    .h(crate::theme::CONTROL_H)
+                    .mb(crate::theme::SP_2)
+                    .rounded(crate::theme::R_SM)
+                    .bg(rgb(theme.bg[2]))
+                    .child(SharedString::from("+"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let _ = this.dispatch("thread.new");
+                        cx.notify();
+                    })),
+            )
+            .when(self.initial_list_pending(), |rail| {
+                rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
+                    .tooltip(crate::theme::tooltip("読み込み中")))
+            });
+        let reveal = self.reveal_sidebar_selection.replace(false);
+        let mut item_index = 1 + usize::from(self.initial_list_pending());
+        for (name, _, keys) in section_list {
+            for (_, key, _, _, _) in self.section_rows(name, keys, parents, children) {
+                let key = &key;
+                let selected = selected_key.as_ref() == Some(key);
+                if selected && reveal {
+                    self.sidebar_scroll.scroll_to_item(item_index);
+                }
+                item_index += 1;
+                let initial = self.sidebar_session(key).map(|session| self.presented_title(session)).unwrap_or_else(|| {
+                    key.0.rsplit(':').next().unwrap_or(&key.0)
+                }).chars().take(1).collect::<String>();
+                let tone = self.tree_row_status(key, children).tone();
+                let row_key = key.clone();
+                let menu_key = key.clone();
+                let mut tile = div()
+                    .id(SharedString::from(format!("rail-{}", key.0)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(crate::theme::SP_8)
+                    .h(crate::theme::SP_8)
+                    .rounded(crate::theme::R_MD)
+                    .bg(rgb(if selected { theme.bg[2] } else { theme.card }))
+                    .text_size(crate::theme::TEXT_XS)
+                    .child(SharedString::from(initial))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.show_thread_context(menu_key.clone(), event.position);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_key(&row_key);
+                        cx.notify();
+                    }));
+                tile = tile.relative().child(
+                    crate::theme::dot(theme.status_bar(tone)).absolute().top(px(3.)).right(px(3.)),
+                );
+                rail = rail.child(tile);
+            }
+        }
+        rail
+    }
+
+
+    pub fn current_project(&self) -> String {
+        if self.new_thread.open {
+            return project_label_path(&self.new_thread.cwd);
+        }
+        if let Some((remote, thread)) = self.selected_remote() {
+            return remote.session(thread).map(threads::project_label).unwrap_or_default();
+        }
+        if let Some(session) = self.list.selected_session() {
+            return threads::project_label(session);
+        }
+        String::new()
+    }
+
+    pub fn provider_ids(&self) -> Vec<String> {
+        let ids: Vec<String> = self
+            .live
+            .providers
+            .iter()
+            .map(|row| row.id.0.clone())
+            .collect();
+        if ids.is_empty() {
+            vec![
+                "codex".into(),
+                "claude".into(),
+                "opencode".into(),
+                "agy".into(),
+                "grok".into(),
+            ]
+        } else {
+            ids
+        }
+    }
+
+    pub fn toggle_provider(&mut self, id: &str) {
+        let project = self.current_project();
+        if project.is_empty() || project == "その他" && self.list.selected_session().is_none() {
+            return;
+        }
+        let on = !self.providers.is_enabled(&project, id);
+        self.providers.set(&project, id, on);
+        if let Some(dir) = &self.providers_dir {
+            let _ = self.providers.save(dir);
+        }
+    }
+
+    fn toggle_feature(&mut self, which: &str) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        hisyocode_core::settings_layers::toggle(&home, self.active_cwd().as_deref(), which)?;
+        Ok(())
+    }
+
+    pub(crate) fn settings_cwd(&self) -> Option<&std::path::Path> {
+        if self.new_thread.open {
+            let cwd = self.new_thread.cwd.trim();
+            return (!cwd.is_empty()).then(|| std::path::Path::new(cwd));
+        }
+        if let Some((remote, thread)) = self.selected_remote() {
+            return remote.session(thread)?.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty());
+        }
+        self.list.selected_session()?.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty())
+    }
+
+    pub(crate) fn settings_project_path(&self) -> Option<std::path::PathBuf> {
+        let path = self.settings_cwd()?;
+        if self.composer_remote().is_some() {
+            return None;
+        }
+        if cfg!(windows) {
+            if let Location::Wsl { distro } = self.composer_location() {
+                let raw = path.to_string_lossy();
+                if raw.starts_with('/') && !raw.starts_with("//") {
+                    return hisyocode_core::agent::location::windows_view(&raw, &distro)
+                        .ok().map(Into::into);
+                }
+            }
+        }
+        Some(path.to_path_buf())
+    }
+
+    pub fn active_cwd(&self) -> Option<std::path::PathBuf> {
+        let raw = if self.new_thread.open {
+            Some(self.new_thread.cwd.trim().to_string())
+        } else if !self.live.cwd.trim().is_empty() {
+            Some(self.live.cwd.trim().to_string())
+        } else {
+            self.list
+                .selected_session()
+                .and_then(|session| session.cwd.as_ref().map(|path| path.display().to_string()))
+        };
+        raw.filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
+    }
+
+    pub fn feature_chip_labels(&self) -> Vec<String> {
+        let resolved = hisyocode_core::settings_layers::resolve(self.active_cwd().as_deref());
+        vec![
+            resolved.auto_worktree.label("自動 worktree"),
+            resolved.auto_title.label("自動タイトル"),
+            resolved.auto_pr_link.label("自動 PR リンク"),
+            resolved.suggest_prompts.label("次の提案"),
+            resolved.auto_settle.label("自動完了"),
+            resolved.auto_compact.label("自動 compact"),
+        ]
+    }
+
+    pub fn usage_banner(&self) -> Option<&'static str> {
+        self.list
+            .selected_session()
+            .and_then(|session| usage_limited(session).then_some("要対応 · 利用上限"))
+    }
+
+    pub(crate) fn frame_data(&self) -> &refresh::FrameData {
+        &self.refresh.frame
+    }
+
+    pub fn resolved_features(&self) -> hisyocode_core::extra::Features {
+        if self.desktop_services {
+            return self.refresh.frame.features.clone();
+        }
+        let mut features = hisyocode_core::extra::get();
+        hisyocode_core::settings_layers::resolve(self.active_cwd().as_deref()).apply_to(&mut features);
+        features
+    }
+
+    pub(crate) fn palette_query(&self) -> String {
+        self.palette.query.trim().to_string()
+    }
+
+    pub(crate) fn require_cwd(&self) -> Result<std::path::PathBuf, String> {
+        self.active_cwd()
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| "フォルダが無い".to_string())
+    }
+
+    fn open_file_from_palette(&mut self) -> Result<(), String> {
+        let raw = self.palette_query();
+        if raw.is_empty() {
+            return Err("パスが空".into());
+        }
+        self.load_file_view(std::path::Path::new(&raw))?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_model_price(&mut self) -> Result<(), String> {
+        let query = self.palette_query();
+        let mut parts = query.split_whitespace();
+        let model = parts.next().unwrap_or("");
+        let input = parts.next().unwrap_or("");
+        let output = parts.next().unwrap_or("");
+        let cache_read = parts.next();
+        let cache_write = parts.next();
+        hisyocode_core::model_prefs::set_price(
+            &hisyocode_core::sys::home_dir(), model, input, output, cache_read, cache_write,
+        )?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn clear_model_price(&mut self) -> Result<(), String> {
+        hisyocode_core::model_prefs::clear_price(&hisyocode_core::sys::home_dir(), &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    pub(crate) fn set_model_visibility(&mut self, model: &str, visible: bool) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        let prefs = if visible {
+            model_prefs::show(&home, model)?
+        } else {
+            model_prefs::hide(&home, model)?
+        };
+        if self.composer.model.as_deref().is_some_and(|current| prefs.is_hidden(current)) {
+            self.composer.set_model(None);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_group_model_visibility(
+        &mut self, targets: &[model_prefs::FavoriteModel], visible: bool,
+    ) -> Result<(), String> {
+        let prefs = model_prefs::set_group_visibility(&hisyocode_core::sys::home_dir(), targets, visible)?;
+        if let Some((model, provider)) = self.current_model().zip(self.composer_provider()) {
+            if prefs.is_scoped_hidden(&self.scoped_model(&provider, &model.id), model.resolved_id.as_deref()) {
+                self.composer.set_model(None);
+            }
+        }
+        Ok(())
+    }
+
+    fn hide_model(&mut self) -> Result<(), String> {
+        self.set_model_visibility(&self.palette_query(), false)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn show_model(&mut self) -> Result<(), String> {
+        self.set_model_visibility(&self.palette_query(), true)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn clone_repo(&mut self) -> Result<(), String> {
+        let query = self.palette_query();
+        let (url, dest) = match query.split_once(char::is_whitespace) {
+            Some((url, dest)) => (url.to_string(), dest.trim().to_string()),
+            None => (query, String::new()),
+        };
+        if url.is_empty() {
+            return Err("URL が空".into());
+        }
+        let dest = if dest.is_empty() {
+            let name = url
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .rsplit('/')
+                .next()
+                .unwrap_or("repo");
+            let base = hisyocode_core::plugins::load_config(&hisyocode_core::sys::home_dir())
+                .clone_path
+                .filter(|value| !value.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| self.active_cwd())
+                .ok_or_else(|| "行き先が空".to_string())?;
+            base.join(name)
+        } else {
+            std::path::PathBuf::from(dest)
+        };
+        let path = hisyocode_core::git_ops::clone(&url, &dest)?;
+        self.open_folder_path(&path)?;
+        self.report_repo(format!("clone した: {}（このフォルダで始められる）", path.display()));
+        self.palette.close();
+        Ok(())
+    }
+
+    /// clone / 新規作成 / push の結果。新規スレッドのシートの中と、結果の行の両方に出す。
+    fn report_repo(&mut self, text: String) {
+        self.fill.note(text.clone());
+        self.repo_message = Some(text);
+    }
+
+    fn init_repo(&mut self) -> Result<(), String> {
+        let raw = self.palette_query();
+        let path = if raw.is_empty() {
+            self.require_cwd()?
+        } else {
+            std::path::PathBuf::from(raw)
+        };
+        let path = hisyocode_core::git_ops::init(&path)?;
+        self.open_folder_path(&path)?;
+        self.report_repo(format!("リポジトリを作った: {}（このフォルダで始められる）", path.display()));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn publish_repo(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let url = self.palette_query();
+        let out = hisyocode_core::git_ops::publish(&cwd, &url)?;
+        self.report_repo(if out.is_empty() { "公開した".into() } else { out });
+        self.palette.close();
+        Ok(())
+    }
+
+    fn add_project_repo(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        hisyocode_core::project_repos::add_root(&cwd, &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn remove_project_repo(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        hisyocode_core::project_repos::remove_root(&cwd, &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn add_project_exclude(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        hisyocode_core::project_repos::add_exclude(&cwd, &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn project_repo_lines(&self) -> Vec<String> {
+        let Some(cwd) = self.active_cwd() else {
+            return Vec::new();
+        };
+        repo_lines(&cwd)
+    }
+
+    fn diff_comment_cwd(&self) -> Result<std::path::PathBuf, String> {
+        let project = self.terminal_project()?;
+        hisyocode_core::project_files::filesystem_root(&project)
+    }
+
+    fn add_diff_comment(&mut self) -> Result<(), String> {
+        let raw = self.palette_query();
+        if let Some(result) = self.save_hunk_comment(&raw) {
+            result?;
+            self.palette.close();
+            return Ok(());
+        }
+        let cwd = self.diff_comment_cwd()?;
+        let (spec, body) = match raw.split_once(char::is_whitespace) {
+            Some((spec, body)) => (spec, body.trim()),
+            None => return Err("本文が空".into()),
+        };
+        let (file, line) = spec.rsplit_once(':').ok_or_else(|| "行が不正".to_string())?;
+        let line: u32 = line.parse().map_err(|_| "行が不正".to_string())?;
+        hisyocode_core::diff_comments::add(&hisyocode_core::sys::home_dir(), &cwd, file, line, body)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn delete_diff_comment(&mut self) -> Result<(), String> {
+        let cwd = self.diff_comment_cwd()?;
+        hisyocode_core::diff_comments::remove(&hisyocode_core::sys::home_dir(), &cwd, &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn diff_comment_lines(&self) -> Vec<String> {
+        let Ok(cwd) = self.diff_comment_cwd() else {
+            return Vec::new();
+        };
+        hisyocode_core::diff_comments::list(&hisyocode_core::sys::home_dir(), &cwd)
+            .into_iter()
+            .map(|item| format!("{} {}:{} {}", item.id, item.file, item.line, item.body))
+            .collect()
+    }
+
+    fn add_project_action(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let query = self.palette_query();
+        let mut parts = query.split_whitespace();
+        let label = parts.next().unwrap_or("");
+        let program = parts.next().unwrap_or("");
+        let args: Vec<String> = parts.map(|part| part.to_string()).collect();
+        hisyocode_core::project_actions::add(&cwd, label, program, args)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn run_project_action(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let id = self.palette_query();
+        let out = hisyocode_core::project_actions::run(&cwd, &id)?;
+        self.fill.note(action_summary(&out));
+        self.last_action = Some(out);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn stop_project_action(&mut self) -> Result<(), String> {
+        let id = self.palette_query();
+        let key = (self.settings_project_path(), id.clone());
+        let child = self.running_actions.remove(&key).or_else(|| self.running_actions.remove(&(None, id)));
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.palette.close();
+            return Ok(());
+        }
+        Err("アクションが無い".into())
+    }
+
+    fn remove_project_action(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        hisyocode_core::project_actions::remove(&cwd, &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn create_pull_request(&mut self) -> Result<(), String> {
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
+        }
+        let project = self.terminal_project()?;
+        let title = self.palette_query();
+        let text = hisyocode_core::pr_open::create_in(&project, &title, &self.composer.draft)?;
+        self.fill.note(text.clone());
+        self.last_pr = Some(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn list_pr_stack(&mut self) -> Result<(), String> {
+        if !hisyocode_core::pr_open::available() {
+            return Err("gh が無い".into());
+        }
+        let cwd = self.require_cwd()?;
+        let stacks = hisyocode_core::pr_open::list_stack(&cwd)?;
+        self.last_pr = Some(hisyocode_core::pr_open::format_stack(&stacks));
+        if let Some(text) = self.last_pr.clone() {
+            self.fill.note(text);
+        }
+        self.palette.close();
+        Ok(())
+    }
+
+    fn show_pr_status(&mut self) -> Result<(), String> {
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
+        }
+        let project = self.terminal_project()?;
+        let text = hisyocode_core::pr_open::status_in(&project, None)?.summary();
+        self.fill.note(text.clone());
+        self.last_pr = Some(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn show_pr_logs(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let text = hisyocode_core::pr_open::failed_logs(&cwd, None, 80)?;
+        self.last_pr = Some(text.clone());
+        self.fill.note(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn rerun_pr_checks(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let text = hisyocode_core::pr_open::rerun_failed(&cwd, None)?;
+        self.last_pr = Some(text.clone());
+        self.fill.note(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn watch_pr(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let status = hisyocode_core::pr_open::status(&cwd, None)?;
+        if self.pr_watches.iter().any(|w| w.cwd == cwd && w.number == status.number) { return Err("この PR は見張り中".into()); }
+        self.pr_watches.push(hisyocode_core::pr_watch::PrWatch::new(cwd, status.number));
+        self.last_pr = Some(format!("PR #{} を見張る", status.number));
+        self.fill.note(self.last_pr.clone().unwrap_or_default());
+        self.palette.close();
+        Ok(())
+    }
+
+    fn unwatch_pr(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let status = hisyocode_core::pr_open::status(&cwd, None)?;
+        let before = self.pr_watches.len();
+        self.pr_watches.retain(|w| !(w.cwd == cwd && w.number == status.number));
+        self.pr_watch_next_tick.remove(&(cwd, status.number));
+        if before == self.pr_watches.len() { return Err("見張り中の PR が無い".into()); }
+        self.fill.note(format!("PR #{} の見張りをやめた", status.number));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn list_review_threads(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let status = hisyocode_core::pr_open::status(&cwd, None)?;
+        self.last_review_threads = hisyocode_core::pr_open::review_threads(&cwd, status.number)?;
+        self.last_review_threads_cwd = Some(cwd);
+        let text = if self.last_review_threads.is_empty() { "未解決の指摘は無い".into() } else {
+            self.last_review_threads.iter().enumerate().map(|(i, thread)| format!("{}. {}:{}\n{}", i + 1, thread.path, thread.line.map(|n| n.to_string()).unwrap_or_else(|| "行不明".into()), thread.comments.last().map(|(author, body)| format!("@{author}: {body}")).unwrap_or_default())).collect::<Vec<_>>().join("\n\n")
+        };
+        self.last_pr = Some(text.clone());
+        self.fill.note(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn review_thread_input(&self) -> Result<(usize, String), String> {
+        let raw = self.palette_query();
+        let (index, body) = raw.split_once(char::is_whitespace).ok_or_else(|| "指摘番号を入れて".to_string())?;
+        let index = index.parse::<usize>().map_err(|_| "指摘番号が不明".to_string())?;
+        if index == 0 || index > self.last_review_threads.len() { return Err("指摘番号が不明".into()); }
+        Ok((index - 1, body.trim().to_string()))
+    }
+
+    fn reply_review_thread(&mut self) -> Result<(), String> {
+        let (index, body) = self.review_thread_input()?;
+        if body.is_empty() { return Err("返信が空".into()); }
+        let cwd = self.review_threads_cwd()?;
+        let text = hisyocode_core::pr_open::reply_thread(&cwd, &self.last_review_threads[index].id, &body)?;
+        self.fill.note(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn resolve_review_thread(&mut self) -> Result<(), String> {
+        let index = self.palette_query().parse::<usize>().map_err(|_| "指摘番号が不明".to_string())?;
+        if index == 0 || index > self.last_review_threads.len() { return Err("指摘番号が不明".into()); }
+        let cwd = self.review_threads_cwd()?;
+        let text = hisyocode_core::pr_open::resolve_thread(&cwd, &self.last_review_threads[index - 1].id)?;
+        self.fill.note(text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn review_threads_cwd(&self) -> Result<std::path::PathBuf, String> {
+        self.last_review_threads_cwd.as_ref().filter(|path| path.is_dir()).cloned().ok_or_else(|| "先にレビューの指摘を見る".into())
+    }
+
+    fn retitle_thread(&mut self) -> Result<(), String> {
+        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
+        let thread_id = self
+            .live
+            .find_thread(&session.id.0)
+            .ok_or_else(|| "起動中のセッションへ依頼できない".to_string())?;
+        let instructions = hisyocode_core::titles::load_instructions(&hisyocode_core::sys::home_dir());
+        let prompt = hisyocode_core::titles::request_prompt(session, &instructions);
+        self.live.send_to(&thread_id, &prompt)?;
+        self.last_copied = Some("タイトルの再生成を依頼した".into());
+        self.fill.note("タイトルの再生成を依頼した");
+        self.palette.close();
+        Ok(())
+    }
+
+    fn rename_thread(&mut self) -> Result<(), String> {
+        let title = self.palette_query();
+        if title.trim().is_empty() {
+            return Err("タイトルが空".into());
+        }
+        if let Some((remote, thread)) = self.selected_remote() {
+            let agent = remote.agent();
+            let thread = thread.clone();
+            return self.queue_remote(move || {
+                agent.set_name(&thread, &title)?;
+                Ok(Box::new(|root| { root.palette.close(); Ok(()) }))
+            });
+        }
+        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?.clone();
+        let key = hisyocode_core::threads::ThreadKey::of(&session);
+        let now = self.sidebar.now_ms.max(1);
+        let _ = self.sidebar.store.set_title(key, &title, now);
+        self.sidebar.persist_now();
+        if let Some(thread_id) = self.live.find_thread(&session.id.0) {
+            if let Err(err) = self.live.set_thread_name(&thread_id, &title) {
+                // Codex 以外は公式の改名が無いので、ローカルの題だけ残す
+                if !err.contains("Unsupported") && !err.contains("set_name") && !err.contains("unsupported") {
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(session) = self.list.selected_session_mut() {
+            session.title = Some(title);
+        }
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_title_instructions(&mut self) -> Result<(), String> {
+        hisyocode_core::titles::save_instructions(&hisyocode_core::sys::home_dir(), &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn login_git_host(&mut self) -> Result<(), String> {
+        let host = if let Some(named) = hisyocode_core::githost::host_from_name(&self.palette_query()) {
+            named
+        } else if let Some(cwd) = self.active_cwd() {
+            let remotes = hisyocode_core::githost::remotes(&cwd)?;
+            remotes
+                .iter()
+                .find(|item| item.name == "origin")
+                .or_else(|| remotes.first())
+                .map(|item| item.host.clone())
+                .ok_or_else(|| "リモートが無い".to_string())?
+        } else {
+            return Err("フォルダが無い".into());
+        };
+        let cmd = hisyocode_core::githost::login_cmd(&host)?;
+        if !hisyocode_core::githost::login_available(&cmd) {
+            let name = match host {
+                hisyocode_core::githost::GitHost::GitHub => "gh",
+                hisyocode_core::githost::GitHost::GitLab => "glab",
+                _ => cmd.program.rsplit('/').next().unwrap_or(cmd.program.as_str()),
+            };
+            return Err(format!("{name} が無い"));
+        }
+        let cwd = self.active_cwd();
+        let key = format!("git-login:{}", hisyocode_core::githost::host_label(&host));
+        self.open_login_terminal(key, &cmd.label, cmd.program, cmd.args, cwd)?;
+        if self.settings.open && self.settings.page() != crate::settings::Page::Providers {
+            self.close_settings();
+            self.focus = Focus::LoginTerminal;
+        }
+        self.fill.note(format!("{} を起動した", cmd.label));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn review_pull_request(&mut self) -> Result<(), String> {
+        if !hisyocode_core::pr_open::available() {
+            return Err("gh が無い".into());
+        }
+        let cwd = self.require_cwd()?;
+        let action = hisyocode_core::pr_open::ReviewAction::parse(&self.palette_query())?;
+        let body = self.composer.draft.clone();
+        let text = hisyocode_core::pr_open::review(&cwd, action, &body)?;
+        self.last_pr = Some(text);
+        if let Some(text) = self.last_pr.clone() {
+            self.fill.note(text);
+        }
+        self.palette.close();
+        Ok(())
+    }
+
+    fn request_merge_pull_request(&mut self) -> Result<(), String> {
+        if !hisyocode_core::pr_open::available() {
+            return Err("gh が無い".into());
+        }
+        let cwd = self.require_cwd()?;
+        let view = hisyocode_core::pr_open::status(&cwd, None)?;
+        self.pending_confirm = Some(PendingConfirm {
+            command: format!("merge:{}:{}", self.palette_query(), view.head_sha),
+            title: "PR をマージする".into(),
+            detail: format!("PR #{}「{}」を {} へマージする。\nHEAD {}\n実行してよいか。", view.number, view.title, view.base_ref, &view.head_sha[..view.head_sha.len().min(7)]),
+        });
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn confirm_pending(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_confirm.take() else {
+            return Err("確認するものが無い".into());
+        };
+        if pending.command == "thread.rollback" {
+            return self.rollback_thread();
+        }
+        if pending.command.starts_with("merge:") {
+            let value = pending.command.trim_start_matches("merge:");
+            let (method, expected_head) = value.split_once(':').ok_or_else(|| "マージ対象が不明".to_string())?;
+            let cwd = self.require_cwd()?;
+            let method = hisyocode_core::pr_open::MergeMethod::parse(method)?;
+            let text = hisyocode_core::pr_open::merge(&cwd, method, expected_head)?;
+            self.last_pr = Some(text);
+            if let Some(text) = self.last_pr.clone() {
+                self.fill.note(text);
+            }
+            return Ok(());
+        }
+        Err("確認するものが無い".into())
+    }
+
+    fn reset_tool_expansion_for_thread(&mut self) {
+        let thread = self.displayed_key();
+        if thread != self.tool_expansion_thread {
+            self.tool_expansion_thread = thread;
+            self.thread_actions_open = false;
+            self.expanded_tools.clear();
+            self.expanded_tool_groups.clear();
+        }
+    }
+
+    pub fn toggle_tool(&mut self, turn: u32, item_index: usize) {
+        self.reset_tool_expansion_for_thread();
+        let key = (turn, item_index);
+        if !self.expanded_tools.remove(&key) {
+            self.expanded_tools.insert(key);
+        }
+        self.detail_follow.keep_offset();
+    }
+
+    pub(crate) fn toggle_tool_group(&mut self, key: (u32, usize)) {
+        self.reset_tool_expansion_for_thread();
+        if !self.expanded_tool_groups.remove(&key) {
+            self.expanded_tool_groups.insert(key);
+        }
+        self.detail_follow.keep_offset();
+    }
+
+    fn event_thread_id(session: &Session) -> String {
+        session.id.0.clone()
+    }
+
+    fn rollback_thread(&mut self) -> Result<(), String> {
+        if let Some((remote, thread)) = self.selected_remote() {
+            let before = remote.latest_turn_id(thread).ok_or("巻き戻すターンが無い")?;
+            let agent = remote.agent();
+            let thread = thread.clone();
+            return self.queue_remote(move || {
+                agent.revert(&thread, &before)?;
+                Ok(Box::new(|root| { root.palette.close(); Ok(()) }))
+            });
+        }
+        let index = self.list.selected.ok_or_else(|| "未選択".to_string())?;
+        let provider = crate::session_list::runtime_name(&self.list.sessions[index].agent).to_string();
+        let caps = self
+            .live
+            .providers
+            .iter()
+            .find(|row| row.id.0 == provider)
+            .map(|row| row.capabilities)
+            .unwrap_or_else(Capabilities::none);
+        hisyocode_core::rollback::conversation(caps, &provider)?;
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let session_id = Self::event_thread_id(&self.list.sessions[index]);
+        let turn_ids = hisyocode_core::event_replay::turn_ids(&home, &session_id);
+        let before = turn_ids
+            .last()
+            .cloned()
+            .ok_or_else(|| "巻き戻すターンが無い".to_string())?;
+        let thread_id = match self.live.thread_info(&session_id) {
+            Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
+            _ => self.live.resume_session(&home, &self.list.sessions[index])?,
+        };
+        self.live.revert_thread(&thread_id, &before)?;
+        let detail = session_list::load_thread(&home, &session_id, self.live.supervisor_handle().as_ref())
+            .ok_or("巻き戻し後の履歴を読み込めません")?;
+        self.list.sessions[index] = detail.clone();
+        self.list.set_detail(detail);
+        self.last_rollback = Some("最後のターンを巻き戻しました".into());
+        if let Some(text) = self.last_rollback.clone() {
+            self.fill.note(text);
+        }
+        self.palette.close();
+        Ok(())
+    }
+
+    fn compact_thread(&mut self) -> Result<(), String> {
+        if let Some((remote, thread)) = self.selected_remote() {
+            let agent = remote.agent();
+            let thread = thread.clone();
+            return self.queue_remote(move || {
+                agent.compact(&thread)?;
+                Ok(Box::new(|root| { root.last_compact = Some("整理した".into()); root.palette.close(); Ok(()) }))
+            });
+        }
+        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
+        let session_id = session.id.0.clone();
+        let Some(thread_id) = self.live.find_thread(&session_id) else {
+            return Err("起動中のセッションだけで整理できる".into());
+        };
+        self.live.compact_thread(&thread_id)?;
+        self.last_compact = Some("整理した".into());
+        if let Some(text) = self.last_compact.clone() {
+            self.fill.note(text);
+        }
+        self.palette.close();
+        Ok(())
+    }
+
+    fn auto_compact_targets(&mut self, features: hisyocode_core::extra::Features) -> Vec<(String, ThreadId)> {
+        if !features.auto_compact {
+            self.auto_compacted.clear();
+            return Vec::new();
+        }
+        let threshold = features.auto_compact_threshold;
+        let mut targets = Vec::new();
+        for session in &self.list.sessions {
+            let already = self.auto_compacted.contains(&session.id.0);
+            let (used, max) = match &session.context {
+                Some(ctx) => (ctx.used, ctx.max),
+                None => continue,
+            };
+            if hisyocode_core::extra::should_auto_compact(true, threshold, used, max, already) {
+                if let Some(thread_id) = self.live.find_thread(&session.id.0) {
+                    targets.push((session.id.0.clone(), thread_id));
+                }
+            } else if !already {
+                continue;
+            } else if !hisyocode_core::extra::should_auto_compact(true, threshold, used, max, false) {
+                self.auto_compacted.remove(&session.id.0);
+            }
+        }
+        targets
+    }
+
+    pub fn maybe_auto_compact(&mut self) {
+        for (session_id, thread_id) in self.auto_compact_targets(self.resolved_features()) {
+            if self.live.compact_thread(&thread_id).is_ok() {
+                self.did_auto_compact(session_id);
+            }
+        }
+    }
+
+    fn did_auto_compact(&mut self, session_id: String) {
+        self.auto_compacted.insert(session_id);
+        let text = "自動で整理した".to_string();
+        self.last_compact = Some(text.clone());
+        self.fill.note(text);
+    }
+
+    fn set_compact_threshold(&mut self) -> Result<(), String> {
+        let raw = self.palette_query();
+        let value: u8 = raw.parse().map_err(|_| "使用率を数字で入力".to_string())?;
+        self.save_compact_threshold(value)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn save_compact_threshold(&mut self, value: u8) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        let mut features = hisyocode_core::extra::get_in(&home);
+        let threshold = hisyocode_core::extra::clamp_compact_threshold(value);
+        features.auto_compact_threshold = threshold;
+        hisyocode_core::extra::save_in(&home, features)?;
+        self.refresh.frame.features.auto_compact_threshold = threshold;
+        Ok(())
+    }
+
+    fn reset_project_settings(&mut self) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        hisyocode_core::settings_layers::reset_layer(
+            &home,
+            self.active_cwd().as_deref(),
+            hisyocode_core::settings_layers::Layer::Project,
+        )
+    }
+
+    fn settle_selected(&mut self) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        self.settle_keys(&[key])
+    }
+
+    fn settle_keys(&mut self, keys: &[ThreadKey]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Err("未選択".into());
+        }
+        if keys.len() == 1 {
+            self.sidebar.settle(&self.list.sessions, &keys[0])?;
+        } else {
+            self.sidebar.settle_range(&self.list.sessions, keys)?;
+        }
+        let projects: std::collections::BTreeSet<_> = keys.iter().filter_map(|key| {
+            self.sidebar_session(key)?.cwd.clone()
+        }).collect();
+        for cwd in projects {
+            let list = hisyocode_core::project_actions::load(&cwd);
+            for action in hisyocode_core::project_actions::for_when(&list, "settle") {
+                if let Ok(out) = hisyocode_core::project_actions::run(&cwd, &action.id) {
+                    self.fill.note(format!("完了時の{}", action_summary(&out)));
+                    self.last_action = Some(out);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mention_selected(&mut self) -> Result<(), String> {
+        let session = self
+            .list
+            .selected_session()
+            .ok_or_else(|| "未選択".to_string())?;
+        let key = ThreadKey::of(session);
+        self.insert_chip(&format!("@{}", key.0));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn add_to_chat(&mut self) -> Result<(), String> {
+        let query = self.palette_query();
+        let key = if !query.is_empty() {
+            query
+        } else {
+            let current = self
+                .list
+                .selected_session()
+                .ok_or_else(|| "未選択".to_string())?;
+            let cwd = current.cwd.clone();
+            let other = self.list.sessions.iter().find(|session| {
+                session.id != current.id && session.cwd == cwd
+            });
+            let session = other.ok_or_else(|| "関連スレッドが無い".to_string())?;
+            ThreadKey::of(session).0
+        };
+        self.insert_chip(&format!("@{key}"));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn move_selected_pin(&mut self, delta: i32) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        self.sidebar.move_pin(&self.list.sessions, &key, delta)
+    }
+
+    fn set_selected_never_settle(&mut self, never: bool) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        self.sidebar
+            .set_never_settle(&self.list.sessions, &key, never)
+    }
+
+    fn snooze_selected_for(&mut self) -> Result<(), String> {
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        let hours: u32 = self
+            .palette_query()
+            .parse()
+            .map_err(|_| "時間が不正".to_string())?;
+        self.sidebar
+            .snooze_for(&self.list.sessions, &key, hours)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn last_assistant_text(&self) -> Option<String> {
+        let session = self.list.selected_session()?;
+        for turn in session.turns.iter().rev() {
+            for item in turn.items.iter().rev() {
+                if let TurnItem::AssistantMessage { text } = item {
+                    if !text.trim().is_empty() {
+                        return Some(text.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn refresh_suggestions(&mut self) {
+        let enabled = self.resolved_features().suggest_prompts;
+        self.update_suggestions(enabled);
+    }
+
+    fn update_suggestions(&mut self, enabled: bool) {
+        if !enabled {
+            self.suggestions.clear();
+            return;
+        }
+        self.suggestions = self
+            .last_assistant_text()
+            .map(|text| hisyocode_core::prompt_suggest::from_text(&text))
+            .unwrap_or_default();
+    }
+
+    fn use_suggestion(&mut self) -> Result<(), String> {
+        self.refresh_suggestions();
+        let index = match self.palette_query().parse::<usize>() {
+            Ok(value) if value > 0 => value - 1,
+            _ => 0,
+        };
+        let text = self
+            .suggestions
+            .get(index)
+            .cloned()
+            .ok_or_else(|| "提案が無い".to_string())?;
+        self.insert_chip(&text);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn list_issues(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let text = hisyocode_core::issues::list(&cwd)?;
+        self.fill.note(text.clone());
+        self.last_issues = Some((cwd, text));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn create_issue(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let title = self.palette_query();
+        let body = self.composer.draft.clone();
+        let text = hisyocode_core::issues::create(&cwd, &title, &body)?;
+        self.fill.note(text.clone());
+        self.last_issues = Some((cwd, text));
+        self.palette.close();
+        Ok(())
+    }
+
+    pub(crate) fn project_issues(&self) -> Option<&str> {
+        let (cwd, text) = self.last_issues.as_ref()?;
+        (text != "完了" && self.settings_project_path().as_deref() == Some(cwd.as_path())).then_some(text)
+    }
+
+    fn probe_providers(&mut self) -> Result<(), String> {
+        let probes = hisyocode_core::provider_probe::probe_all();
+        let summary = hisyocode_core::provider_probe::summary(&probes);
+        self.fill.note(format!("プロバイダーの版: {summary}"));
+        self.last_probes = Some(summary);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn start_project_action(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let (id, child) = hisyocode_core::project_actions::spawn(&cwd, &self.palette_query())?;
+        self.running_actions.insert((Some(cwd), id), child);
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn running_server_ids(&self) -> Vec<String> {
+        let Some(cwd) = self.settings_project_path() else { return Vec::new(); };
+        self.running_actions.keys().filter_map(|(project, id)| {
+            (project.as_deref() == Some(cwd.as_path())).then(|| id.clone())
+        }).collect()
+    }
+
+    fn set_action_when(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let query = self.palette_query();
+        let mut parts = query.split_whitespace();
+        let id = parts.next().unwrap_or("");
+        let when = parts.next();
+        hisyocode_core::project_actions::set_when(&cwd, id, when)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn add_schedule(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let query = self.palette_query();
+        let mut parts = query.split_whitespace();
+        let action_id = parts.next().unwrap_or("");
+        let mins: u32 = parts
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| "間隔が不正".to_string())?;
+        let job = hisyocode_core::schedule::add(&cwd, action_id, mins, self.sidebar.now_ms)?;
+        let line = format!("予定を足した: {} を {} 分ごと", job.action_id, job.every_mins);
+        self.fill.note(line.clone());
+        self.last_schedule = Some(format!("{} {} {}分後", job.id, job.action_id, job.every_mins));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn remove_schedule(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        hisyocode_core::schedule::remove(&cwd, &self.palette_query())?;
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn poll_schedule(&mut self) {
+        if let Some((out, label)) = self.active_cwd().as_deref()
+            .and_then(|cwd| refresh::run_schedule(cwd, self.sidebar.now_ms))
+        {
+            self.last_action = Some(out);
+            self.last_schedule = Some(label);
+        }
+    }
+
+    fn set_project_name(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let meta = hisyocode_core::project_meta::set_name(
+            &hisyocode_core::sys::home_dir(),
+            &cwd,
+            &self.palette_query(),
+        )?;
+        self.refresh.update_project(meta);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_project_icon(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let meta = hisyocode_core::project_meta::set_icon(
+            &hisyocode_core::sys::home_dir(),
+            &cwd,
+            &self.palette_query(),
+        )?;
+        self.refresh.update_project(meta);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_project_pin(&mut self, pin: bool) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let meta = hisyocode_core::project_meta::set_pin(&hisyocode_core::sys::home_dir(), &cwd, pin)?;
+        self.refresh.update_project(meta);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn set_project_archived(&mut self, archived: bool) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        let meta = hisyocode_core::project_meta::set_archived(&hisyocode_core::sys::home_dir(), &cwd, archived)?;
+        self.refresh.update_project(meta);
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn sidebar_sections(&self) -> Vec<(String, String, Vec<ThreadKey>)> {
+        self.sidebar_layout().0
+    }
+
+    fn sidebar_layout(&self) -> (
+        Vec<(String, String, Vec<ThreadKey>)>,
+        BTreeMap<ThreadKey, ThreadKey>,
+        BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    ) {
+        let placements = self.sidebar.sections(&self.list.sessions);
+        let groups = |rows: [(&str, Vec<ThreadKey>); 5]| -> Vec<_> {
+            rows.into_iter().map(|(id, keys)| (id.to_owned(), Sidebar::section_label(id).to_owned(), keys)).collect()
+        };
+        let mut sections = if self.list_mode == ListMode::Project {
+            self.project_sections()
+        } else {
+            groups([
+                ("pinned", placements.pinned),
+                ("active", placements.active),
+                ("working", placements.working),
+                ("settled", placements.settled),
+                ("snoozed", placements.snoozed),
+            ])
+        };
+        let (parents, children) = self.sidebar_tree(&sections);
+        if self.list_mode == ListMode::Status {
+            let mut by_state: [Vec<ThreadKey>; 3] = Default::default();
+            for (_, _, keys) in &mut sections[1..4] {
+                for key in keys.drain(..) {
+                    let priority = self.tree_row_status(&key, &children).priority();
+                    by_state[usize::from(priority)].push(key);
+                }
+            }
+            for ((_, _, keys), state_keys) in sections[1..4].iter_mut().zip(by_state) {
+                *keys = state_keys;
+            }
+        }
+        for (name, _, keys) in &mut sections {
+            if self.list_mode == ListMode::Project || name == "pinned" || name == "snoozed" {
+                keys.sort_by_key(|key| self.tree_row_status(key, &children).priority());
+            }
+        }
+        let remote_at = sections.iter().position(|(name, _, _)| name == "settled").unwrap_or(sections.len());
+        sections.splice(remote_at..remote_at, self.remotes.iter().map(|remote| {
+            let state = remote.connection_label();
+            let mut threads: Vec<_> = remote.panel.threads.iter().collect();
+            threads.sort_by_key(|thread| remote.thread_status(&thread.thread_id).priority());
+            let keys = threads.into_iter().map(|thread| remote.key(&thread.thread_id)).collect();
+            (remote.section(), format!("{} · {state}", remote.remote.name), keys)
+        }));
+        (sections, parents, children)
+    }
+
+    fn sidebar_tree(&self, sections: &[(String, String, Vec<ThreadKey>)]) -> (
+        BTreeMap<ThreadKey, ThreadKey>, BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    ) {
+        let visible: BTreeSet<_> = sections.iter().flat_map(|(_, _, keys)| keys.iter().cloned()).collect();
+        session_list::thread_tree(&self.list.sessions, &visible)
+    }
+
+    fn section_open(&self, name: &str) -> bool {
+        self.open_sections.get(name).copied().unwrap_or(true)
+    }
+
+    fn section_rows(
+        &self,
+        name: &str,
+        keys: &[ThreadKey],
+        parents: &BTreeMap<ThreadKey, ThreadKey>,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    ) -> Vec<(usize, ThreadKey, usize, usize, bool)> {
+        let mut rows = Vec::new();
+        if self.section_open(name) {
+            for (index, key) in keys.iter().enumerate().filter(|(_, key)| !parents.contains_key(*key)) {
+                if self.sidebar.collapsed {
+                    rows.push((index, key.clone(), 0, 0, false));
+                } else {
+                    self.sidebar_rows(key.clone(), index, 0, children, &mut rows);
+                }
+            }
+        }
+        rows
+    }
+
+    fn sidebar_rows(
+        &self,
+        key: ThreadKey,
+        index: usize,
+        depth: usize,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        rows: &mut Vec<(usize, ThreadKey, usize, usize, bool)>,
+    ) {
+        let mut kids = children.get(&key).cloned().unwrap_or_default();
+        kids.sort_by_key(|child| self.tree_row_status(child, children).priority());
+        let open = self.open_children.get(&key).copied().unwrap_or_else(|| {
+            kids.iter().any(|child| self.tree_needs_attention(child, children))
+        });
+        rows.push((index, key, depth, kids.len(), open));
+        if open {
+            for child in kids {
+                self.sidebar_rows(child, index, depth + 1, children, rows);
+            }
+        }
+    }
+
+    fn tree_needs_attention(
+        &self,
+        key: &ThreadKey,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    ) -> bool {
+        matches!(self.tree_row_status(key, children), RowStatus::Attention(_))
+    }
+
+    fn tree_row_status(&self, key: &ThreadKey, children: &BTreeMap<ThreadKey, Vec<ThreadKey>>) -> RowStatus {
+        if let Some((remote_id, thread_id)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
+            if let Some(remote) = self.remotes.iter().find(|remote| remote.remote.id == remote_id) {
+                return remote.thread_status(&ThreadId(thread_id.to_owned()));
+            }
+        }
+        session_list::rollup_status(key, children, &|key| {
+            self.sidebar_session(key).map_or(RowStatus::Completed, |session| {
+                self.local_row_status(session)
+            })
+        })
+    }
+
+    pub(crate) fn local_row_status(&self, session: &Session) -> RowStatus {
+        let stored = session_list::row_status(session);
+        let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| !thread.status.is_exited()) else {
+            return stored;
+        };
+        if thread.status == hisyocode_core::agent::SessionStatus::Idle
+            && matches!(session_list::last_turn_status(session), TurnStatus::Failed(_))
+        {
+            stored
+        } else {
+            self.live.thread_status(thread)
+        }
+    }
+
+    fn presented_title<'a>(&'a self, session: &'a Session) -> &'a str {
+        if let Some(title) = session.title.as_deref().filter(|title| !title.trim().is_empty()) {
+            return title;
+        }
+        self.live.thread_info(&session.id.0).and_then(|info| info.prompt_title.as_deref())
+            .unwrap_or_else(|| session_list::display_title(session))
+    }
+
+    fn sidebar_session(&self, key: &ThreadKey) -> Option<&Session> {
+        if key.0.starts_with('@') {
+            let (remote_id, thread_id) = key.0[1..].rsplit_once(':')?;
+            let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)?;
+            return remote.session(&ThreadId(thread_id.to_string()));
+        }
+        self.list.sessions.iter().find(|session| ThreadKey::of(session) == *key)
+    }
+
+    /// プロジェクトごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
+    pub fn project_sections(&self) -> Vec<(String, String, Vec<ThreadKey>)> {
+        let store = &self.refresh.frame.projects;
+        let mut rows: Vec<(bool, String, String, Vec<ThreadKey>)> = Vec::new();
+        for (name, keys) in threads::project_groups(&self.list.sessions, &self.sidebar.store) {
+            let cwd = keys.first().and_then(|key| {
+                self.list
+                    .sessions
+                    .iter()
+                    .find(|s| ThreadKey::of(s) == *key)
+                    .and_then(|s| s.cwd.clone())
+            });
+            let meta = cwd
+                .as_deref()
+                .and_then(|cwd| hisyocode_core::project_meta::get(store, cwd));
+            if meta.is_some_and(|m| m.archived) {
+                continue;
+            }
+            let pinned = meta.is_some_and(|m| m.pin);
+            let label = hisyocode_core::project_meta::label(meta, &name);
+            rows.push((pinned, format!("project-{name}"), label, keys));
+        }
+        rows.sort_by_key(|row| !row.0);
+        rows.into_iter().map(|(_, id, label, keys)| (id, label, keys)).collect()
+    }
+
+    pub fn project_label(&self) -> String {
+        let fallback = self.current_project();
+        let Some(cwd) = self.active_cwd() else {
+            return fallback;
+        };
+        let store = hisyocode_core::project_meta::load(&hisyocode_core::sys::home_dir());
+        hisyocode_core::project_meta::label(hisyocode_core::project_meta::get(&store, &cwd), &fallback)
+    }
+
+    fn bind_key(&mut self) -> Result<(), String> {
+        let query = self.palette_query();
+        let mut parts = query.split_whitespace();
+        let keys = parts.next().unwrap_or("");
+        let command = parts.next().unwrap_or("");
+        crate::keys::bind(&hisyocode_core::sys::home_dir(), keys, command)?;
+        self.fill.note(format!("キーを割り当てた: {keys} → {command}"));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn unassign_key(&mut self) -> Result<(), String> {
+        let keys = self.palette_query();
+        crate::keys::unassign(&hisyocode_core::sys::home_dir(), &keys)?;
+        self.fill.note(format!("割り当てを外した: {keys}"));
+        self.palette.close();
+        Ok(())
+    }
+
+    /// 割り当ての一覧を出す。
+    fn list_keys(&mut self) -> Result<(), String> {
+        let lines = crate::keys::display_lines(&hisyocode_core::sys::home_dir(), usize::MAX);
+        self.fill.note(format!("キー割り当て\n{}", lines.join("\n")));
+        self.palette.close();
+        Ok(())
+    }
+
+    fn reset_keys(&mut self) -> Result<(), String> {
+        crate::keys::reset(&hisyocode_core::sys::home_dir())?;
+        self.fill.note("キー割り当てを既定に戻した");
+        self.palette.close();
+        Ok(())
+    }
+
+
+    fn service_spec(&self) -> Result<hisyocode_core::resident::Spec, String> {
+        let program = crate::settings::find_server_bin()
+            .ok_or_else(|| "hisyocode-server が見つからない".to_string())?;
+        Ok(hisyocode_core::resident::Spec::new(
+            program,
+            hisyocode_core::resident::DEFAULT_BIND.to_string(),
+            crate::settings::default_pairing_file(),
+        ))
+    }
+
+    fn install_service(&mut self) -> Result<(), String> {
+        let spec = self.service_spec()?;
+        let status = hisyocode_core::resident::install(&hisyocode_core::sys::home_dir(), &spec)?;
+        self.fill.note(status.message.clone());
+        self.last_service = Some(status);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn remove_service(&mut self) -> Result<(), String> {
+        let status = hisyocode_core::resident::remove(&hisyocode_core::sys::home_dir())?;
+        self.fill.note(format!("常駐: {}", status.message));
+        self.last_service = Some(status);
+        self.palette.close();
+        Ok(())
+    }
+
+    fn refresh_service(&mut self) -> Result<(), String> {
+        let status = hisyocode_core::resident::status(&hisyocode_core::sys::home_dir());
+        self.fill.note(format!("常駐: {}", status.message));
+        self.last_service = Some(status);
+        self.palette.close();
+        Ok(())
+    }
+
+    pub fn service_label(&self) -> String {
+        self.last_service.as_ref().map_or_else(
+            || hisyocode_core::resident::status(&hisyocode_core::sys::home_dir()).label(),
+            |status| status.message.clone(),
+        )
+    }
+
+    fn prune_storage(&mut self) -> Result<(), String> {
+        let dropped = hisyocode_core::events::prune(
+            &hisyocode_core::sys::home_dir(),
+            self.sidebar.now_ms.max(1),
+            hisyocode_core::events::Retention::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        self.fill.note(format!("古い記録を消した: {dropped} 件"));
+        self.last_prune = Some(dropped);
+        self.palette.close();
+        Ok(())
+    }
+
+
+    fn open_folder_from_palette(&mut self) -> Result<(), String> {
+        let raw = self.palette.query.trim().to_string();
+        if raw.is_empty() {
+            return self.open_new_thread();
+        }
+        self.open_folder_path(std::path::Path::new(&raw))
+    }
+
+    pub fn open_folder_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let folder = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        if !folder.exists() {
+            return Err("フォルダが無い".into());
+        }
+        self.open_fresh_local_folder(folder.display().to_string())
+    }
+
+    fn open_fresh_local_folder(&mut self, cwd: String) -> Result<(), String> {
+        self.open_new_thread()?;
+        self.set_fresh_location(None, self.live.selected_location);
+        self.set_fresh_folder(cwd);
+        Ok(())
+    }
+
+    pub fn open_dropped_paths(&mut self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+        let Some(first) = paths.first() else {
+            return Err("パスが無い".into());
+        };
+        self.open_folder_path(first)
+    }
+
+    pub(crate) fn refresh_git_status(&mut self) {
+        let Some(session) = self.list.selected_session() else {
+            self.git_status = None;
+            self.git_status_cwd = None;
+            return;
+        };
+        let Some(cwd) = session.cwd.clone() else {
+            self.git_status = None;
+            self.git_status_cwd = None;
+            return;
+        };
+        let now = self.sidebar.now_ms;
+        if self.git_status_cwd.as_ref() == Some(&cwd) && now.saturating_sub(self.git_status_at) < 3_000 {
+            return;
+        }
+        self.git_status = Some(refresh::git_status(&cwd));
+        self.git_status_cwd = Some(cwd);
+        self.git_status_at = now;
+    }
+
+    fn insert_chip(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.composer.insert_text(text);
+        self.focus = Focus::Composer;
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        {
+            let key = self.displayed_key().map(|key| key.0);
+            let offset: f32 = self.detail_scroll.offset().y.into();
+            let max: f32 = self.detail_scroll.max_offset().height.into();
+            if self.detail_follow.step(key, offset, max) {
+                self.detail_scroll.scroll_to_bottom();
+            }
+        }
+        let mut detail = div()
+            .id("detail")
+            .debug_selector(|| "detail".into())
+            .tab_group()
+            .flex().flex_col().flex_1().items_center()
+            .w_full().min_w_0().min_h_0().overflow_x_hidden().overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
+            .px(crate::theme::SP_4);
+        detail.style().restrict_scroll_to_axis = Some(true);
+        detail.child(
+                div().flex().flex_col().flex_shrink_0().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                    .min_h_full().pt_3().pb_4().child(self.render_transcript(cx)),
+            )
+    }
+
+    fn render_thread_header(
+        &self,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let remote = self.selected_remote();
+        let session = match remote {
+            Some((remote, thread)) => remote.session(thread),
+            None => self.list.selected_session(),
+        };
+        let Some(title) = session.map(|session| self.presented_title(session)).or_else(|| remote.map(|(_, thread)| thread.0.as_str())) else {
+            return div().into_any_element();
+        };
+        let status = remote.map_or_else(
+            || self.tree_row_status(&ThreadKey::of(session.expect("selected thread")), children),
+            |(remote, thread)| remote.thread_status(thread),
+        );
+        let live_thread = match remote {
+            Some((remote, thread)) if remote.connected() => remote.panel.threads.iter().find(|info| &info.thread_id == thread),
+            Some(_) => None,
+            None => session.and_then(|session| self.live.thread_info(&session.id.0)),
+        };
+        let location = if let Some((remote, _)) = remote {
+            Some(live_thread.map_or_else(|| remote.remote.name.clone(), |info| {
+                remote.location_label(&info.location)
+            }))
+        } else {
+            live_thread.map(|info| crate::live::location_label(&info.location))
+                .or_else(|| session.and_then(|session| session.location.as_ref()).map(crate::live::location_label))
+        };
+        let mut context = div().flex().items_center().min_w_0().gap_1()
+            .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1]));
+        if let Some(session) = session {
+            context = context.child(div().flex_shrink_0().child(session_list::agent_label(&session.agent)));
+            if let Some(location) = location.filter(|location| !location.trim().is_empty()) {
+                context = context.child("·").child(crate::theme::single_line(location));
+            }
+            if let Some(cwd) = &session.cwd {
+                let path = cwd.to_string_lossy().into_owned();
+                let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(cwd));
+                if !folder.is_empty() {
+                    context = context.child("·").child(thread_header_context(cx, "chip-cwd", folder, path, theme));
+                }
+            }
+            let branch = match &self.project_git.branches {
+                Some(branches) => branches.current.as_ref(),
+                None => self.git_status.as_ref()
+                    .filter(|_| remote.is_none() && session.cwd == self.git_status_cwd)
+                    .and_then(|git| git.branch.as_ref())
+                    .or_else(|| session.git.as_ref().and_then(|git| git.branch.as_ref())),
+            };
+            if let Some(branch) = branch.filter(|branch| !branch.trim().is_empty()) {
+                context = context.child("·").child(thread_header_context(cx, "chip-branch", branch.clone(), branch.clone(), theme));
+            }
+        }
+        let can_interrupt = live_thread.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
+        let can_stop = live_thread.is_some_and(|info| !info.status.is_exited());
+        div()
+            .id("detail-header")
+            .flex().items_center().justify_center().flex_shrink_0()
+            .w_full().min_w_0().px(crate::theme::SP_4).py(crate::theme::SP_2)
+            .min_h(px(56.)).border_b_1().border_color(rgb(theme.line))
+            .child(
+                div().flex().items_center().gap_2().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                    .child(div().flex().flex_col().flex_1().min_w_0()
+                        .child(crate::theme::single_line(title.to_owned()).font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(context)
+                        .when_some(session, |col, session| col.child(self.render_header_usage(session, remote, theme))))
+                    .child(session_list::status_badge(status, theme))
+                    .when(remote.is_none(), |header| header.child(
+                        command_button(cx, "find.open", "検索", theme)))
+                    .child(self.render_terminal_toggle(cx))
+                    .child(self.render_files_toggle(cx))
+                    .child(self.render_diff_toggle(cx))
+                    .when(can_interrupt, |header| header
+                        .child(button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt")))
+                    .when(can_stop, |header| header
+                        .child(button(cx, "thread-stop", "停止", theme.bg[2], theme.fg[0], "thread.stop")))
+                    .child(div().relative().flex_shrink_0()
+                        .child(toolbar_button("thread-actions", "…", "スレッドの操作", theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("detail.actions");
+                                cx.notify();
+                            })))
+                        .when(self.thread_actions_open, |actions| {
+                            actions.child(gpui::deferred(self.render_thread_actions(theme, cx)).with_priority(1))
+                        })),
+            )
+            .into_any_element()
+    }
+
+    fn render_header_usage(
+        &self,
+        session: &Session,
+        remote: Option<(&RemotePanel, &ThreadId)>,
+        theme: Theme,
+    ) -> impl IntoElement {
+        use hisyocode_core::usage::{auto_compact_tick, format_context_tokens, format_usd, used_percentage};
+        let provider = session_list::agent_label(&session.agent);
+        let limits = remote.map_or(&self.live.usage, |(remote, _)| &remote.panel.usage).iter()
+            .find(|(id, _)| crate::live::provider_label(&id.0).eq_ignore_ascii_case(&provider))
+            .map(|(_, limits)| limits);
+        let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
+        let price = match remote {
+            Some(_) => self.refresh.remote_price.as_ref().filter(|(priced, _)| *priced == key).and_then(|(_, price)| *price),
+            None => self.refresh.price_for(&key),
+        };
+        let model = session.model.model.as_deref().filter(|model| !model.trim().is_empty());
+        let max = crate::live::context_window_max(session.context.as_ref(), model).filter(|max| *max > 0);
+        let mut details = [
+            session_list::usage_text(session),
+            session.context.as_ref().map_or_else(String::new, |context| match max {
+                Some(max) => format!("使用 {} / 上限 {max}", context.used),
+                None => format!("使用 {}", context.used),
+            }),
+        ].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>();
+        let mut alerts = Vec::new();
+        if let Some(hisyocode_core::agent::UsageState::Known { snapshot, .. }) = limits {
+            if let Some(plan) = snapshot.plan.as_deref().filter(|plan| !plan.is_empty()) {
+                details.push(format!("{provider} {plan}"));
+            }
+            for limit in &snapshot.windows {
+                let reset = limit.resets_at_ms.filter(|reset| *reset > self.sidebar.now_ms)
+                    .map(|reset| format!("（リセット{}）", crate::fill::until_label(reset, self.sidebar.now_ms)))
+                    .unwrap_or_default();
+                if limit.used_percent >= 80.0 {
+                    alerts.push(format!("{} {:.0}% 使用{reset}", limit.label, limit.used_percent));
+                }
+                details.push(format!("{} 残り {}%{reset}", limit.label, hisyocode_core::usage::remaining_percent(limit)));
+            }
+        }
+        let mut row = div().id("header-usage").flex().items_center().gap_1().min_w_0()
+            .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1]));
+        let model_name = self.current_model_label();
+        let mut has_text = model_name.is_some();
+        if let Some(model) = model_name {
+            row = row.child(crate::theme::single_line(model));
+        }
+        if let Some(context) = &session.context {
+            let used = format_context_tokens(Some(context.used));
+            let context_label = max.map_or(used.clone(), |max| format!("{used} / {}", format_context_tokens(Some(max))));
+            row = row.when(has_text, |row| row.child("·")).child(div().flex_shrink_0().child(context_label));
+            has_text = true;
+            if let Some(percent) = used_percentage(context.used, max) {
+                let threshold = context.auto_compact_threshold.or_else(|| self.refresh.compact_threshold_for(&key));
+                let tick = (session.agent == AgentKind::Claude).then(|| auto_compact_tick(threshold, max)).flatten();
+                let fill = if percent >= 90.0 { theme.danger } else if percent >= 80.0 { theme.warn } else { theme.accent };
+                row = row.child(div().id("context-usage-bar").relative().flex_shrink_0().w(px(36.)).h(px(4.))
+                    .rounded_full().bg(rgb(theme.line))
+                    .child(div().h_full().w(gpui::relative((percent / 100.0) as f32)).rounded_full().bg(rgb(fill)))
+                    .when_some(tick, |bar, tick| bar.child(div().absolute().left(gpui::relative(tick))
+                        .top(px(0.)).bottom(px(0.)).w(px(1.)).bg(rgb(theme.fg[0])))));
+            }
+        }
+        if let Some(price) = price {
+            row = row.when(has_text, |row| row.child("·")).child(div().flex_shrink_0().child(format_usd(price)));
+            has_text = true;
+        }
+        if !alerts.is_empty() {
+            row = row.when(has_text, |row| row.child("·")).child(crate::theme::single_line(alerts.join(" · "))
+                .text_color(rgb(theme.warn)));
+            has_text = true;
+        }
+        if !has_text && !details.is_empty() {
+            row = row.child("使用量");
+        }
+        row.when(!details.is_empty(), |row| row.tooltip(crate::theme::tooltip(details.join("\n"))))
+    }
+
+    fn render_transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
+        if let Some((remote, thread)) = self.selected_remote() {
+            let session = remote.session(thread);
+            return body.when_some(session, |body, session| {
+                body.child(crate::session_list::session_detail(
+                    session, &[], self.expand_all_tools, None, None,
+                    &self.expanded_tools, &self.expanded_tool_groups, cx,
+                ))
+            });
+        }
+        if self.find.open {
+            body = body.child(
+                div()
+                    .id("find-bar")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mb_2()
+                    .w_full()
+                    .min_w(px(0.))
+                    .mt(crate::theme::SP_3)
+                    .h(crate::theme::CONTROL_H)
+                    .px(crate::theme::SP_2_5)
+                    .rounded(crate::theme::R_MD)
+                    .bg(rgb(theme.bg[2]))
+                    .text_size(crate::theme::TEXT_XS)
+                    .child(
+                        div()
+                            .id("find-query")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(input_field(&self.text_input, InputField::Find, &self.find.query, "検索…", cx))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.ensure_focus(cx).focus(window);
+                                this.focus = Focus::Find;
+                                cx.notify();
+                            })),
+                    )
+                    .child(SharedString::from(self.find.status()))
+                    .child(
+                        div()
+                            .id("find-prev")
+                            .px_2()
+                            .child(SharedString::from("前へ"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("find.prev");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("find-next")
+                            .px_2()
+                            .child(SharedString::from("次へ"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("find.next");
+                                cx.notify();
+                            })),
+                    ),
+            );
+            if let Some(hit) = self.find.current() {
+                let snippet = hit.snippet.replace('\n', " ");
+                body = body.child(
+                    div()
+                        .id("find-snippet")
+                        .mb_2()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_color(rgb(theme.fg[1]))
+                        .child(crate::session_list::prose_line(
+                            &snippet,
+                            theme,
+                            Some(self.find.query.as_str()),
+                        )),
+                );
+            }
+        }
+        if let Some(session) = self.list.selected_session() {
+            if !self.provisional_owned.contains_key(&session.id.0) && self.detail_loading(&ThreadKey::of(session)) {
+                return body.child(div().id("detail-loading").debug_selector(|| "detail-loading".into()).py_4().child("読み込み中"));
+            }
+            let find_hit = if self.find.open {
+                self.find.current().map(|hit| (hit.turn, hit.item))
+            } else {
+                None
+            };
+            let find_query = if self.find.open && !self.find.query.trim().is_empty() {
+                Some(self.find.query.as_str())
+            } else {
+                None
+            };
+            if let Some(git) = self.git_status.as_ref().filter(|_| session.cwd == self.git_status_cwd) {
+                let mut lines = Vec::new();
+                if let Some((behind, ahead)) = git.ahead_behind {
+                    if behind > 0 || ahead > 0 {
+                        lines.push(format!("遅れ {behind} / 先行 {ahead}"));
+                    }
+                }
+                if git.changes.is_empty() {
+                    if git.branch.is_some() {
+                        lines.push("未コミットの変更なし".into());
+                    }
+                } else {
+                    lines.push(format!("未コミット {} 件", git.changes.len()));
+                    for change in git.changes.iter().take(6) {
+                        lines.push(format!("{} {}", change.status, display_path_with_style(std::path::Path::new(&change.path), session.cwd.as_deref().is_some_and(is_linux_path))));
+                    }
+                    if git.changes.len() > 6 {
+                        lines.push(format!("ほか {} 件", git.changes.len() - 6));
+                    }
+                }
+                if !lines.is_empty() {
+                    body = body.child(
+                        div()
+                            .id("git-status")
+                            .mb(crate::theme::SP_3)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .min_w(px(0.))
+                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(theme.fg[1]))
+                            .children(lines.into_iter().map(|line| {
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .whitespace_normal()
+                                    .child(SharedString::from(line))
+                            })),
+                    );
+                }
+            }
+            if !self.diff_comment_lines().is_empty() {
+                let comments = self.diff_comment_lines();
+                body = body.child(
+                    div()
+                        .id("diff-comments")
+                        .mb_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .min_w(px(0.))
+                        .text_color(rgb(theme.fg[1]))
+                        .children(comments.into_iter().map(|line| {
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .whitespace_normal()
+                                .child(SharedString::from(line))
+                        })),
+                );
+            }
+            body = body
+                .child(crate::session_list::session_detail(
+                    session,
+                    &self.list.sessions,
+                    self.expand_all_tools,
+                    find_hit,
+                    find_query,
+                    &self.expanded_tools,
+                    &self.expanded_tool_groups,
+                    cx,
+                ));
+        } else if self.active_login_terminal.is_none() {
+            body = body.child(
+                div().id("empty-guide").flex().flex_col().flex_1().justify_center().items_center()
+                    .gap(crate::theme::SP_3).py(crate::theme::SP_8)
+                    .child(gpui::img(crate::theme::logo()).size(px(48.)))
+                    .child(div().text_size(crate::theme::TEXT_LG).font_weight(gpui::FontWeight::MEDIUM)
+                        .child("スレッドを選ぶか、新しく始める"))
+                    .child(div().flex().items_center().gap_2()
+                        .child(button(cx, "empty-new-thread", "＋ 新規", theme.accent, theme.on_accent, "thread.new"))
+                        .child(div().text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
+                            .child(crate::keys::plus("N")))),
+            );
+        }
+        body.when(self.active_login_terminal_ref().is_some(), |body| {
+            body.child(self.render_login_terminal(cx))
+        })
+    }
+
+    fn close_provider_terminal(&mut self) {
+        if let Some(key) = self.active_login_terminal.take() {
+            if !key.starts_with("update:") {
+                if let Some(mut terminal) = self.login_terminals.remove(&key) {
+                    let _ = terminal.close();
+                }
+            }
+        }
+        self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+        self.settings.focus_nav = self.settings.open;
+    }
+
+    pub(crate) fn render_login_terminal(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::current();
+        if let Some(key) = self.active_login_terminal.as_ref() {
+            if let Some(terminal) = self.login_terminals.get(key) {
+                let snap = terminal.snapshot();
+                let title = self.settings.provider_status.iter().find_map(|(name, place, _)| {
+                    (provider_updates::terminal_key(name, place) == *key)
+                        .then(|| format!("{name} · {} · 更新", crate::live::location_label(place)))
+                }).unwrap_or_else(|| "端末".into());
+                return div().id("login-terminal-pane").mt_4().px(crate::theme::SP_3).py(crate::theme::SP_2).rounded(crate::theme::R_SM).bg(rgb(theme.log)).text_color(rgb(theme.fg[0])).font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS).w_full().min_w(px(0.))
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.focus = Focus::LoginTerminal;
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+                    .child(div().flex().justify_between().child(SharedString::from(title))
+                        .child(div().id("login-terminal-close").child(SharedString::from("閉じる")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.close_provider_terminal(); cx.notify(); }))))
+                    .children(hisyocode_core::terminal::display_lines(&snap.lines)
+                        .map(|(line, _)| div().w_full().min_w(px(0.)).whitespace_normal().child(SharedString::from(line))))
+                    .when(self.focus == Focus::LoginTerminal, |pane| pane.child(
+                        input_field(&self.text_input, InputField::Terminal, "", "", cx))).into_any_element();
+            }
+        }
+        div().into_any_element()
+    }
+
+    fn render_approval_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let (request, count) = if self.remote_selected.is_some() {
+            (self.remote_approvals().next(), self.remote_approvals().count())
+        } else {
+            (self.local_approvals().next().map(|(_, request)| request), self.local_approvals().count())
+        };
+        let full_command = request.and_then(|request| match &request.kind {
+            ApprovalKind::Command { command, .. } => Some(command.as_str()),
+            _ => None,
+        });
+        let live = request.map(|request| {
+            let kind = match &request.kind {
+                hisyocode_core::agent::ApprovalKind::Command { command, .. } => {
+                    format!("コマンド  {}", approval_command_label(command))
+                },
+                hisyocode_core::agent::ApprovalKind::FileChange { summary, .. } => format!("ファイル  {summary}"),
+                hisyocode_core::agent::ApprovalKind::Permissions { summary } => format!("権限  {summary}"),
+                hisyocode_core::agent::ApprovalKind::UserInput { prompt, .. } => format!("入力  {prompt}"),
+                hisyocode_core::agent::ApprovalKind::Other { summary } => summary.clone(),
+            };
+            (kind, matches!(request.kind, ApprovalKind::UserInput { .. }), count)
+        });
+        let Some((body, is_input, total)) = live else {
+            return div().id("approval-dock-empty").into_any();
+        };
+        let rest = total.saturating_sub(1);
+        let mut dock = div()
+            .id("approval-dock")
+            .debug_selector(|| "approval-dock".into())
+            .mb_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full().min_w_0().flex_shrink_0()
+            .px(crate::theme::SP_3)
+            .py(crate::theme::SP_3)
+            .rounded(crate::theme::R_MD)
+            .bg(rgb(theme.card))
+            .border_1()
+            .border_color(rgb(theme.line_strong))
+            .child(
+                div()
+                    .text_color(rgb(theme.fg[1]))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(if is_input { "入力の質問".to_owned() } else if rest > 0 {
+                        format!("承認 · あと {rest} 件")
+                    } else { "承認".to_owned() }),
+            )
+            .child(
+                div().id("approval-body").min_w_0().w_full().max_h(px(88.))
+                    .overflow_y_scroll().px_3().py_2().rounded(crate::theme::R_SM)
+                    .bg(rgb(theme.log))
+                    .when_some(full_command, |body, command| body.tooltip(crate::theme::tooltip(command.to_owned())))
+                    .child(session_list::stacked_text(&body, theme, None)),
+            );
+        let actions = div().flex().flex_wrap().flex_shrink_0().justify_end().gap_1();
+        dock = dock.child(if is_input {
+            actions
+                .child(button(cx, "approval-skip", "スキップ", 0, theme.danger, "approval.deny"))
+                .child(button(cx, "approval-send", "送信", theme.accent, theme.on_accent, "approval.answer"))
+        } else {
+            actions
+                .child(button(cx, "approval-deny", &keys::approval_deny_label(), 0, theme.danger, "approval.deny"))
+                .child(button(cx, "approval-always", &keys::approval_always_label(), 0, theme.fg[0], "approval.always"))
+                .child(button(cx, "approval-allow", &keys::approval_allow_label(), theme.accent, theme.on_accent, "approval.allow"))
+        });
+        dock.into_any()
+    }
+
+    fn one_line(text: &str, max: usize) -> String {
+        let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let chars: Vec<char> = flat.chars().collect();
+        if chars.len() <= max {
+            return flat;
+        }
+        let mut out: String = chars[..max].iter().collect();
+        out.push('…');
+        out
+    }
+
+    fn render_queue(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let items = self.queue_items();
+        if items.is_empty() && !self.queue_is_held() {
+            return div().id("queue-empty").into_any();
+        }
+        let held = self.queue_is_held();
+        let selected = self.queue_selected.clone();
+        let mut panel = div()
+            .id("queue-panel")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px(crate::theme::SP_4)
+            .py(crate::theme::SP_2)
+            .w_full()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(SharedString::from(if held { "キュー（保留）" } else { "キュー" }))
+                    .child(
+                        div()
+                            .id("queue-hold")
+                            .px_2()
+                            .rounded(crate::theme::R_SM)
+                            .bg(rgb(theme.bg[2]))
+                            .child(SharedString::from(if held { "再開" } else { "保留" }))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let cmd = if this.queue_is_held() { "queue.resume" } else { "queue.hold" };
+                                let _ = this.dispatch(cmd);
+                                cx.notify();
+                            })),
+                    )
+                    .child(queue_chip(cx, "queue-up", "上へ", "queue.moveUp"))
+                    .child(queue_chip(cx, "queue-down", "下へ", "queue.moveDown"))
+                    .child(queue_chip(cx, "queue-edit", "編集", "queue.edit"))
+                    .when(self.queue_editing.is_some(), |row| {
+                        row.child(queue_chip(cx, "queue-apply", "反映", "queue.applyEdit"))
+                    })
+                    .child(queue_chip(cx, "queue-send-now", "今すぐ送る", "queue.sendNow"))
+                    .child(queue_chip(cx, "queue-remove", "削除", "queue.remove")),
+            );
+        for item in items {
+            let id = item.id.clone();
+            let is_sel = selected.as_deref() == Some(id.as_str());
+            let preview = if item.images.is_empty() {
+                Self::one_line(&item.text, 80)
+            } else {
+                format!("{} · 画像 {} 枚", Self::one_line(&item.text, 64), item.images.len())
+                    .trim_start_matches(" · ").to_owned()
+            };
+            panel = panel.child(
+                div()
+                    .id(SharedString::from(format!("queue-{id}")))
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .w_full()
+                    .min_w(px(0.))
+                    .px_2()
+                    .py_1()
+                    .rounded(crate::theme::R_SM)
+                    .bg(rgb(if is_sel { theme.bg[2] } else { theme.bg[1] }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(SharedString::from(preview)),
+                    )
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.queue_selected = Some(id.clone());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        panel.into_any()
+    }
+
+    fn render_context_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let Some(session) = self.list.selected_session() else {
+            return div().id("context-chips-empty").into_any();
+        };
+        let mut chips: Vec<(String, String, String)> = Vec::new();
+        let key = ThreadKey::of(session);
+        if let Some(pr) = self.sidebar.store.threads.get(&key).and_then(|meta| meta.pr.as_ref()) {
+            let label = format!("PR #{}", pr.number);
+            let value = if pr.url.is_empty() { label.clone() } else { pr.url.clone() };
+            chips.push(("chip-pr".into(), label, value));
+        }
+        if let Some(file) = self.file_view.as_ref() {
+            let name = file
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.path.display().to_string());
+            chips.push(("chip-file".into(), format!("ファイル {name}"), file.path.display().to_string()));
+        }
+        if session.cwd == self.refresh.frame.comment_cwd {
+            for (index, comment) in self.refresh.frame.comments.iter()
+                .take(3)
+                .enumerate()
+            {
+                chips.push((
+                    format!("chip-comment-{index}"),
+                    format!("コメント {}:{}", comment.file, comment.line),
+                    comment.body.clone(),
+                ));
+            }
+        }
+        div()
+            .id("context-chips")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .px(crate::theme::SP_4)
+            .pb(crate::theme::SP_1)
+            .w_full()
+            .min_w(px(0.))
+            .children(chips.into_iter().map(|(id, label, value)| {
+                div()
+                    .id(SharedString::from(id))
+                    .px_2()
+                    .rounded(crate::theme::R_SM)
+                    .bg(rgb(theme.bg[2]))
+                    .text_color(rgb(theme.fg[1]))
+                    .child(SharedString::from(label))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.insert_chip(&value);
+                        cx.notify();
+                    }))
+            }))
+            .into_any()
+    }
+
+    /// 直前の操作の結果と、選択中スレッドのカードを、出す順に返す（id と本文）。
+    pub fn fill_panel_items(&self) -> Vec<(&'static str, String)> {
+        let selected = self.list.selected_session().map(|s| s.id.0.clone());
+        let cards_here = self.fill.cards_for.is_some() && self.fill.cards_for == selected;
+        let status = self.fill.status.clone();
+        let mut items = Vec::new();
+        if let Some(text) = status {
+            items.push(("fill-status", text));
+        }
+        // 計画は本文に出さないので、選択中スレッドにあればカードに出す。
+        if let Some(session) = self.list.selected_session() {
+            let steps = crate::fill::selected_plan_steps(session);
+            if !steps.is_empty() {
+                items.push(("plan-card", hisyocode_core::plan_card::format(&steps)));
+            }
+        }
+        if let Some(text) = self.fill.detail_cards.clone().filter(|_| cards_here) {
+            items.push(("detail-cards", text));
+        }
+        items
+    }
+
+    /// 直前の操作の結果と、選択中スレッドのカード。送信欄の行とは分けて縦に積む。
+    fn render_fill_panel(&self) -> impl IntoElement {
+        let theme = Theme::current();
+        let items = self.fill_panel_items();
+        if items.is_empty() {
+            return div().id("fill-panel-empty").into_any();
+        }
+        div()
+            .id("fill-panel")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px(crate::theme::SP_4)
+            .pb(crate::theme::SP_1)
+            .w_full()
+            .min_w(px(0.))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .text_sm()
+            .children(items.into_iter().map(|(id, text)| {
+                let card = id == "plan-card" || id == "detail-cards";
+                let row = div().id(id).min_w_0().child(session_list::stacked_text(&text, theme, None));
+                if card {
+                    row.p_2()
+                        .rounded(crate::theme::R_SM)
+                        .bg(rgb(theme.bg[2]))
+                        .text_color(rgb(theme.fg[1]))
+                } else {
+                    row.text_color(rgb(theme.fg[1]))
+                }
+            }))
+            .into_any()
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.suggestions.is_empty() {
+            return div().id("suggest-empty").into_any();
+        }
+        let theme = Theme::current();
+        div()
+            .id("prompt-suggestions")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .px(crate::theme::SP_4)
+            .pb(crate::theme::SP_1)
+            .children(self.suggestions.clone().into_iter().enumerate().map(|(index, text)| {
+                let command_index = index + 1;
+                div()
+                    .id(SharedString::from(format!("suggest-{index}")))
+                    .px_2()
+                    .rounded(crate::theme::R_SM)
+                    .bg(rgb(theme.bg[2]))
+                    .text_color(rgb(theme.fg[1]))
+                    .child(SharedString::from(text))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.palette.query = command_index.to_string();
+                        let _ = this.dispatch("prompt.use");
+                        cx.notify();
+                    }))
+            }))
+            .into_any()
+    }
+
+    fn render_slash(&self) -> impl IntoElement {
+
+        let mut items = self.composer.slash_completions(&self.slash_skills);
+        items.extend(self.composer.dollar_completions(&self.slash_skills));
+        if items.is_empty() {
+            return div().id("slash-empty").into_any();
+        }
+        let theme = Theme::current();
+        div()
+            .flex()
+            .flex_col()
+            .max_w(crate::theme::WIDE_W)
+            .children(items.into_iter().take(6).map(|(command, description)| {
+                div()
+                    .flex()
+                    .justify_between()
+                    .h(crate::theme::CONTROL_H)
+                    .items_center()
+                    .px(crate::theme::SP_3)
+                    .bg(rgb(theme.card))
+                    .hover(|style| style.bg(rgb(theme.bg[2])))
+                    .child(SharedString::from(command))
+                    .child(
+                        div()
+                            .text_color(rgb(theme.fg[2]))
+                            .child(SharedString::from(description)),
+                    )
+            }))
+            .into_any()
+    }
+
+
+}
+
+fn queue_chip(
+    cx: &mut Context<RootView>,
+    id: &'static str,
+    label: &'static str,
+    command: &'static str,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .rounded(crate::theme::R_SM)
+        .bg(rgb(Theme::current().bg[2]))
+        .child(SharedString::from(label))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let _ = this.dispatch(command);
+            cx.notify();
+        }))
+}
+
+pub(crate) fn toolbar_button(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    tooltip: &str,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div().id(id).tooltip(crate::theme::tooltip(tooltip.to_owned()))
+        .flex().items_center().justify_center().flex_shrink_0()
+        .min_w(px(28.)).h(px(28.)).px_2().rounded(crate::theme::R_SM)
+        .bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
+        .cursor_pointer()
+        .hover(|style| style.bg(Theme::mix(theme.fg[0], theme.bg[2], 10)).text_color(rgb(theme.fg[0])))
+        .child(crate::theme::single_line(label.to_owned()))
+}
+
+fn thread_header_context(
+    cx: &mut Context<RootView>,
+    id: &'static str,
+    label: String,
+    value: String,
+    theme: Theme,
+) -> impl IntoElement {
+    div().id(id).min_w_0().max_w(gpui::relative(0.46)).cursor_pointer()
+        .tooltip(crate::theme::tooltip(if id == "chip-cwd" { display_path(std::path::Path::new(&value)) } else { value.clone() }))
+        .hover(|style| style.text_color(rgb(theme.fg[0])))
+        .child(crate::theme::single_line(label))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.insert_chip(&value);
+            cx.notify();
+        }))
+}
+
+pub(crate) fn command_button(
+    cx: &mut Context<RootView>, command: &'static str, label: &str, theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    command_button_with_tooltip(cx, command, label, label, theme)
+}
+
+fn command_button_with_tooltip(
+    cx: &mut Context<RootView>, command: &'static str, label: &str, tooltip: &str, theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    toolbar_button(command, label, tooltip, theme)
+        .debug_selector(move || command.to_owned())
+        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+            root.composer_menu = None;
+            root.last_error = root.activate_command(command).err();
+            if root.settings.open && !root.palette.open {
+                root.refresh_frame(cx);
+            }
+            root.ensure_focus(cx).focus(window);
+            cx.notify();
+        }))
+}
+
+fn button(
+    cx: &mut Context<RootView>,
+    id: &'static str,
+    label: &str,
+    fill: u32,
+    text: u32,
+    command: &'static str,
+) -> impl IntoElement {
+    let mut el = div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .h(crate::theme::CONTROL_H)
+        .px(crate::theme::SP_3)
+        .rounded(crate::theme::R_SM)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .cursor_pointer()
+        .hover(move |style| style.bg(Theme::mix(Theme::current().fg[0],
+            if fill == 0 { Theme::current().bg[2] } else { fill }, 10)))
+        .text_size(crate::theme::TEXT_XS)
+        .text_color(rgb(text))
+        .child(SharedString::from(label.to_string()))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let _ = this.dispatch(command);
+            cx.notify();
+        }));
+    if fill != 0 {
+        el = el.bg(rgb(fill));
+    }
+    el
+}
+
+
+pub fn window_title(session_title: Option<&str>) -> String {
+    match session_title.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(title) => format!("{} — {title}", hisyocode_core::app_name()),
+        None => hisyocode_core::app_name().to_string(),
+    }
+}
+
+pub fn usage_summary(sessions: &[Session]) -> String {
+    use hisyocode_core::usage::format_tokens;
+    let mut input = 0u64;
+    let mut cached = 0u64;
+    let mut output = 0u64;
+    for session in sessions {
+        input += session.usage.input;
+        cached += session.usage.cached_input;
+        output += session.usage.output;
+    }
+    format!(
+        "入力 {}・キャッシュ読込 {}・出力 {}（{} スレッド）",
+        format_tokens(input), format_tokens(cached), format_tokens(output), sessions.len()
+    )
+}
+
+pub fn usage_limited(session: &Session) -> bool {
+    session.turns.iter().rev().any(|turn| {
+        matches!(turn.status, TurnStatus::Failed(ErrorClass::UsageLimit))
+            || turn.items.iter().any(|item| {
+                matches!(item, TurnItem::Error { class: ErrorClass::UsageLimit, .. })
+            })
+    })
+}
+
+pub(crate) fn repo_lines(cwd: &std::path::Path) -> Vec<String> {
+    hisyocode_core::project_repos::list(cwd)
+        .into_iter()
+        .map(|entry| {
+            let mut line = display_path(&entry.path);
+            if entry.excluded {
+                line.push_str("（除外）");
+            }
+            if !entry.submodules.is_empty() {
+                line.push_str(&format!(" サブモジュール {}", entry.submodules.join(", ")));
+            }
+            line
+        })
+        .collect()
+}
+
+fn is_linux_path(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    (text.starts_with('/') && !text.starts_with("//"))
+        || hisyocode_core::agent::location::unc_linux(&text).is_some()
+}
+
+fn display_path(path: &std::path::Path) -> String {
+    display_path_with_style(path, is_linux_path(path))
+}
+
+fn display_path_with_style(path: &std::path::Path, linux: bool) -> String {
+    let text = path.to_string_lossy();
+    if linux {
+        hisyocode_core::agent::location::unc_linux(&text).map_or_else(|| text.replace('\\', "/"), |(_, path)| path)
+    } else {
+        text.into_owned()
+    }
+}
+
+fn approval_command_label(command: &str) -> String {
+    let trimmed = command.trim();
+    let shell_and_args = if let Some(quoted) = trimmed.strip_prefix('"') {
+        quoted.split_once('"').filter(|(_, rest)| rest.starts_with(char::is_whitespace))
+    } else {
+        trimmed.split_once(char::is_whitespace)
+    };
+    let Some((shell, rest)) = shell_and_args else { return command.to_owned(); };
+    let shell = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
+    if !matches!(shell.trim_end_matches(".exe"), "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh") {
+        return command.to_owned();
+    }
+    let Some((flag, arg)) = rest.trim_start().split_once(char::is_whitespace) else {
+        return command.to_owned();
+    };
+    if !matches!(flag, "-c" | "-lc") {
+        return command.to_owned();
+    }
+    let arg = arg.trim();
+    if let Some(inner) = arg.strip_prefix('\'').and_then(|arg| arg.strip_suffix('\'')) {
+        // Single-quoted shell arguments may escape a quote by closing and reopening the quote.
+        let inner = inner.replace("'\\''", "\u{0}");
+        if !inner.contains('\'') {
+            return inner.replace('\0', "'");
+        }
+    }
+    if let Some(inner) = arg.strip_prefix('"').and_then(|arg| arg.strip_suffix('"')) {
+        let mut text = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return command.to_owned(),
+                '\\' if chars.peek().is_some_and(|ch| matches!(ch, '"' | '\\' | '$' | '`')) => {
+                    text.extend(chars.next());
+                }
+                _ => text.push(ch),
+            }
+        }
+        return text;
+    }
+    // 引用符なしの 1 語（`zsh -lc pwd`）はそのまま中身。
+    if !arg.is_empty() && !arg.contains(char::is_whitespace) && !arg.contains(['\'', '"']) {
+        return arg.to_owned();
+    }
+    command.to_owned()
+}
+
+fn project_label_path(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_default()
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.log_first_list_paint(window);
+        if self.settings.open && self.settings.page() == crate::settings::Page::Providers
+            && self.settings.provider_status_loading == 0
+            && (!self.settings.provider_status_loaded
+                || self.settings.provider_checked.is_some_and(|checked| checked.elapsed() >= provider_updates::CHECK_INTERVAL)) {
+            self.refresh_provider_status(cx);
+        }
+        self.sidebar.sync_clock();
+        self.refresh_detail(cx);
+        Theme::set_light(self.settings.light);
+        self.open_pending_folder(cx);
+        self.sync_project_files(cx);
+        self.sync_project_git(cx);
+        self.sync_folder_browser(cx);
+        self.reset_tool_expansion_for_thread();
+        crate::theme::hide_hover_tooltips(cx, self.settings.open || self.palette.open
+            || self.pending_confirm.is_some()
+            || self.thread_actions_open);
+        let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
+            .or_else(|| self.list.selected_session());
+        let title = window_title(if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) });
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
+        let theme = Theme::current();
+        let focus = self.ensure_focus(cx).tab_stop(self.settings.open);
+        if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
+            || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some())
+        {
+            focus.focus(window);
+        }
+        self.sync_text_input(window);
+        let viewport_height = window.viewport_size().height;
+        let sidebar_width = if self.sidebar.collapsed { 48. } else { self.fill.sidebar.width as f32 };
+        let chat_width = f32::from(window.viewport_size().width) - sidebar_width;
+        let diff_width = self.diff_panel_width(chat_width);
+        let files_width = if diff_width > 0. { 0. } else { self.file_panel_width(chat_width) };
+        let conversation_width = chat_width - files_width - diff_width;
+        let composer_width = (conversation_width - 32.).min(f32::from(crate::theme::CHAT_W));
+        self.resize_project_terminal(window, conversation_width);
+        let (sections, parents, children) = self.sidebar_layout();
+        div()
+            .id("hisyocode-root")
+            .track_focus(&focus)
+            .key_context("hisyocode")
+            .flex()
+            .flex_row()
+            .size_full()
+            .min_w(crate::theme::WIDE_W)
+            .bg(rgb(theme.bg[1]))
+            .text_color(rgb(theme.fg[0]))
+            .text_size(crate::theme::TEXT_SM)
+            .when_some(crate::theme::font_sans(), |root, font| root.font_family(font))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                if this.drag_terminal(event, window) || this.drag_project_files(event, window) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.finish_terminal_drag();
+                this.finish_project_files_drag();
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.is_composing() {
+                    // XKB can return a composed character through the platform's key-to-text path.
+                    if event.keystroke.key_char.as_deref().is_none_or(|text| text.chars().any(char::is_control)) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                let modifiers = event.keystroke.modifiers;
+                let focused = window.focused(cx);
+                let tool_focused = focused.as_ref().is_some_and(|current| Some(current) != this.focus_handle.as_ref());
+                if this.settings.open && !this.palette.open && this.pending_confirm.is_none()
+                    && !this.terminal_input_focused()
+                {
+                    let key = keystroke_label(&event.keystroke);
+                    if matches!(key.as_str(), "tab" | "shift-tab") {
+                        this.settings.search_focused = false;
+                        this.settings.focused_filter = None;
+                        if modifiers.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if tool_focused && this.settings.scroll_key(&key) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+                if event.keystroke.key == "escape" && tool_focused && !this.thread_actions_open
+                    && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
+                {
+                    this.ensure_focus(cx).focus(window);
+                    return;
+                }
+                if event.keystroke.key == "tab"
+                    && !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function
+                    && this.focus == Focus::List && !this.settings.open && !this.palette.open && !this.new_thread.open
+                {
+                    if modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    if window.focused(cx) != focused {
+                        return;
+                    }
+                }
+                let submit = event.keystroke.key == "enter" && this.palette.open;
+                let copy_ref = submit && this.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
+                if this.on_window_key(event, cx) {
+                    cx.stop_propagation();
+                }
+                if submit && !this.palette.open && this.last_error.is_none() {
+                    if copy_ref {
+                        this.write_thread_ref_to_clipboard(cx);
+                    }
+                    if this.settings.open {
+                        this.refresh_frame(cx);
+                    }
+                }
+                cx.notify();
+            }))
+            .when(self.settings.open, |view| view.child(crate::settings::element(self, cx)))
+            .when(!self.settings.open, |view| view
+                .child(self.render_list(sections, &parents, &children, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .bg(rgb(theme.bg[1]))
+                        .when(self.new_thread.open, |chat| chat.child(
+                            self.render_fresh_chat(composer_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
+                        .when(!self.new_thread.open, |chat| chat
+                        .child(self.render_thread_header(&children, cx))
+                        .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
+                        .when(self.file_view.is_none(), |chat| chat.child(self.render_detail(cx)))
+                        .child(self.render_project_terminal(window, cx))
+                        .child(
+                            div().flex().justify_center().w_full().min_w_0().flex_shrink_0().px(crate::theme::SP_4)
+                                .child(div().flex().flex_col().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                                    .child(div().id("composer-context").flex().flex_col()
+                                        .max_h(viewport_height * 0.18)
+                                        .overflow_y_scroll()
+                                        .child(self.render_slash())
+                                        .child(self.render_suggestions(cx))
+                                        .child(self.render_queue(cx))
+                                        .child(self.render_context_chips(cx))
+                                        .child(self.render_fill_panel()))
+                                    .child(self.render_approval_dock(cx))
+                                    .child(self.composer.element(
+                                        &self.text_input,
+                                        self.render_composer_bar(composer_width, window, cx),
+                                        self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
+                                        self.composer_supports_images(),
+                                        cx,
+                                    ))
+                                    .child(self.render_branch_bar(cx))),
+                        ))
+                        .when_some(self.sidebar.visible_toast().map(|toast| toast.message.clone()), |parent, message| {
+                            parent.child(
+                                div()
+                                    .id("undo-toast")
+                                    .px_4()
+                                    .py_2()
+                                    .bg(rgb(theme.bg[2]))
+                                    .flex().items_center().justify_between()
+                                    .child(SharedString::from(message))
+                                    .child(command_button(cx, "thread.undo", "取り消す", theme)),
+                            )
+                        })
+                        .when_some(self.last_error.as_ref(), |parent, error| {
+                            let (message, detail) = error.split_once('\n').unwrap_or((error, error));
+                            parent.child(
+                                div().id("conversation-error")
+                                    .px(crate::theme::SP_4)
+                                    .text_color(rgb(theme.danger))
+                                    .child(SharedString::from(message.to_owned()))
+                                    .tooltip(crate::theme::tooltip(detail.to_owned())),
+                            )
+                        }),
+                )
+                .when(files_width > 0., |root| root.child(self.render_project_files(files_width, cx)))
+                .when(diff_width > 0., |root| root.child(self.render_diff_panel(diff_width, cx)))
+                .when(self.project_git.picker, |root| root.child(
+                    div().id("branch-picker-backdrop").absolute().inset_0().occlude()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.project_git.picker = false;
+                            cx.notify();
+                        })),
+                ))
+                .when(self.thread_actions_open, |root| root.child(
+                    div().id("thread-actions-backdrop").absolute().inset_0().occlude()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.thread_actions_open = false;
+                            cx.notify();
+                        })),
+                ))
+                .when(self.composer_menu.is_some(), |root| root.child(
+                    div().id("composer-popup-backdrop").absolute().inset_0().occlude()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.focus_composer();
+                            cx.notify();
+                        })),
+                ))
+            )
+            .child(self.render_thread_context(window, cx))
+            .child(self.render_confirm(cx))
+            .when(self.palette.open, |parent| {
+                parent.child(
+                    div()
+                        .id("palette-layer")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_start()
+                        .justify_center()
+                        .pt(crate::theme::PALETTE_TOP)
+                        .child(div().id("palette-backdrop").absolute().inset_0().occlude()
+                            .bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("palette.close");
+                                cx.notify();
+                            })))
+                        .child(div().id("palette-hit").occlude().max_w_full()
+                            .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
+                                (viewport_height - crate::theme::PALETTE_TOP - px(64.)).clamp(px(120.), px(680.)),
+                                self.last_error.as_deref(), cx))),
+                )
+            })
+    }
+}
+
+
+impl RootView {
+    fn render_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        if let Some(pending) = &self.pending_confirm {
+            div()
+                .id("confirm-dialog")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba((theme.bg[1] << 8) | 0xB3))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let _ = this.dispatch("palette.close");
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("confirm-dialog-body")
+                        .w(crate::theme::SHEET_W)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p(crate::theme::SP_5)
+                        .rounded(crate::theme::R_LG)
+                        .bg(rgb(theme.card))
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .text_color(rgb(theme.fg[0]))
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(SharedString::from(pending.title.clone())),
+                        )
+                        .child(SharedString::from(pending.detail.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .mt_2()
+                                .child(
+                                    div()
+                                        .id("confirm-yes")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(crate::theme::R_SM)
+                                        .bg(rgb(theme.fg[0]))
+                                        .text_color(rgb(theme.bg[1]))
+                                        .child(SharedString::from("実行する"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            let _ = this.dispatch("confirm");
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-no")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(crate::theme::R_SM)
+                                        .bg(rgb(theme.bg[2]))
+                                        .child(SharedString::from("やめる"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            let _ = this.dispatch("palette.close");
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+        } else {
+            div().id("confirm-dialog-empty")
+        }
+    }
+
+
+}
+
+pub fn open(cx: &mut App) {
+    let started = std::time::Instant::now();
+    let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(720.0), px(480.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(hisyocode_core::app_name().into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |window, cx| {
+            cx.set_global(Theme::current());
+            cx.new(|cx| {
+                let mut root = RootView::with_sessions(Vec::new());
+                root.focus_handle = Some(cx.focus_handle());
+                if let Some(handle) = root.focus_handle.as_ref() {
+                    handle.focus(window);
+                }
+                match links::remotes() {
+                    Ok(remotes) => root.set_remotes(remotes),
+                    Err(error) => root.last_error = Some(error),
+                }
+                root.sidebar = Sidebar::load_from_home();
+                let home = hisyocode_core::sys::home_dir();
+                root.project_terminals = ProjectTerminals::load(&home);
+                root.project_files = ProjectFiles::load(&home);
+                root.term_base = Some(home.clone());
+                root.queue = QueueStore::load(&home).unwrap_or_default();
+                root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
+                root.start_queue_writer(home.clone());
+                root.providers = hisyocode_core::project_providers::ProjectProviders::load(&home);
+                root.providers_dir = Some(home);
+                root.settings.restore_page(&root.fill.prefs.settings_page);
+                Theme::set_light(root.settings.light);
+                cx.set_global(Theme::current());
+                if let Some(raw) = std::env::var_os("HISYOCODE_OPEN_CWD") {
+                    root.pending_open = Some(std::path::PathBuf::from(raw));
+                    std::env::remove_var("HISYOCODE_OPEN_CWD");
+                }
+                root.sidebar.start_background_saves();
+                root.start_owned_list(hisyocode_core::sys::home_dir(), started);
+                root.start_desktop_services(cx);
+                model_catalog::request_refresh(false);
+                root.models = model_catalog::snapshot(None).unwrap_or_default();
+                start_refresh_tick(window, cx);
+                start_terminal_tick(window, cx);
+                root
+            })
+        },
+    )
+    .unwrap();
+}
+
+/// バックグラウンドの更新結果を受け取る。
+fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
+    let started = cx.background_executor().now();
+    cx.spawn_in(window, async move |this, cx| {
+        let mut ticks: u64 = 0;
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(REFRESH_TICK_MS))
+                .await;
+            ticks = ticks.wrapping_add(1);
+            if this.update(cx, |root, cx| {
+                if !root.desktop_services {
+                    return;
+                }
+                if let Some(models) = model_catalog::snapshot(Some(root.models.revision)) {
+                    root.models = models;
+                    cx.notify();
+                }
+                root.sidebar.sync_clock();
+                root.poll_owned_list(cx);
+                root.refresh_detail(cx);
+                root.refresh_live(cx);
+                root.drive_remotes(started, cx);
+                root.refresh_remote_price(cx);
+                root.poll_terminals_background(cx);
+                root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
+                root.refresh_git_background(cx);
+                root.sync_project_git(cx);
+                root.refresh_schedule_background(cx);
+                root.refresh_pr_watches(ticks, cx);
+                if ticks % 2 == 1 || root.settings.open {
+                    root.refresh_frame(cx);
+                }
+            }).is_err() {
+                break;
+            }
+        }
+    }).detach();
+}
+
+fn start_terminal_tick(window: &mut Window, cx: &mut Context<RootView>) {
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+            if this.update(cx, |root, cx| {
+                if root.poll_project_terminals() | root.poll_project_files() | root.poll_project_git() {
+                    cx.notify();
+                }
+            }).is_err() {
+                break;
+            }
+        }
+    }).detach();
+}
+
+const REFRESH_TICK_MS: u64 = 500;
+
+#[cfg(test)]
+pub(super) use tests::session as test_session;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn detail_follows_new_messages_only_while_at_the_bottom() {
+        let follow = DetailFollow::default();
+        let key = Some("a".to_string());
+        // 開いた直後は下端へ。
+        assert!(follow.step(key.clone(), 0.0, 0.0));
+        // 次のレイアウトに入る前に、今の下端にいるかを判定する。
+        assert!(follow.step(key.clone(), -300.0, 300.0));
+        assert!(follow.step(key.clone(), -600.0, 600.0));
+        // 利用者が上へ戻ったりツールを開いたりしたら動かさない。
+        assert!(!follow.step(key.clone(), -590.0, 600.0));
+        assert!(!follow.step(key.clone(), -100.0, 900.0));
+        follow.keep_offset();
+        assert!(!follow.step(key.clone(), -900.0, 900.0));
+        // 下端へ戻れば再び追従する。
+        assert!(follow.step(key.clone(), -900.0, 900.0));
+        // 別の会話を選んだら、上にいても下端から始める。
+        assert!(!follow.step(key.clone(), -100.0, 900.0));
+        assert!(follow.step(Some("b".to_string()), -100.0, 900.0));
+    }
+
+    #[gpui::test]
+    fn conversation_tool_group_and_row_open_by_click_and_enter(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("disclosure", "ツール", TurnStatus::Completed);
+            row.turns[0].items.extend([
+                TurnItem::OtherTool { name: "Read".into() },
+                TurnItem::Command {
+                    command: "echo hello\necho again".into(),
+                    exit_code: Some(0),
+                    output: Some("hello\nagain\n".into()),
+                    end: hisyocode_core::session::CommandEnd::Finished,
+                },
+            ]);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.focus = Focus::List;
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("tool-group").is_some());
+        assert!(cx.debug_bounds("tool-row").is_none());
+        cx.simulate_keystrokes("tab enter");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(view.read_with(cx, |root, _| root.expanded_tool_groups.len()), 1);
+        let row = cx.debug_bounds("tool-row").unwrap();
+        assert!(cx.debug_bounds("transcript-code").is_none());
+
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("transcript-code").is_some());
+        assert_eq!(view.read_with(cx, |root, _| root.expanded_tools.len()), 1);
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(view.read_with(cx, |root, _| root.expanded_tools.is_empty()));
+    }
+
+    #[gpui::test]
+    fn markdown_code_scrolls_horizontally_inside_the_conversation(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("wide-code", "コード", TurnStatus::Completed);
+            row.turns[0].items.push(TurnItem::AssistantMessage {
+                text: format!("```sh\n{}\n```", "long-command-arguments ".repeat(25)),
+            });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let viewport = cx.debug_bounds("transcript-code").unwrap();
+        let content = cx.debug_bounds("transcript-code-text").unwrap();
+        let before = view.read_with(cx, |root, _| root.detail_scroll.offset());
+        assert!(content.size.width > viewport.size.width);
+
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: viewport.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(-90.), px(0.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("transcript-code-text").unwrap().left() < content.left());
+        assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
+    }
+
+    #[gpui::test]
+    fn detail_scroll_tracks_the_layout_after_new_messages(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("follow", "会話", TurnStatus::Running);
+            row.turns[0].items.push(TurnItem::AssistantMessage { text: "確認する文章。\n".repeat(120) });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let offsets = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            (root.detail_scroll.offset().y, root.detail_scroll.max_offset().height)
+        });
+        let append = |cx: &mut gpui::VisualTestContext| view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().turns[0].items.push(
+                TurnItem::AssistantMessage { text: "新しい文章。\n".repeat(20) },
+            );
+            cx.notify();
+        });
+        draw(cx);
+        let (offset, max) = offsets(cx);
+        assert!(max > px(0.));
+        assert_eq!(offset, -max);
+
+        append(cx);
+        draw(cx);
+        let (new_offset, new_max) = offsets(cx);
+        assert!(new_max > max);
+        assert_eq!(new_offset, -new_max);
+
+        view.update(cx, |root, cx| {
+            let mut offset = root.detail_scroll.offset();
+            offset.y += px(130.);
+            root.detail_scroll.set_offset(offset);
+            cx.notify();
+        });
+        draw(cx);
+        let (scrolled, _) = offsets(cx);
+        assert!(scrolled > new_offset);
+        append(cx);
+        draw(cx);
+        assert_eq!(offsets(cx).0, scrolled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_login_runs_in_the_owned_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("HISYOCODE_LOGIN_SPY_LOG").is_none() {
+            // PATH と HOME を変えるので、このテストだけを別プロセスで動かす。
+            let dir = std::env::temp_dir().join(format!("hisyocode-login-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let log = dir.join("external-launches");
+            std::fs::write(&log, "").unwrap();
+            let script = dir.join("claude");
+            let write_script = |path: &std::path::Path, body| {
+                std::fs::write(path, body).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            write_script(&script, "#!/bin/sh\n[ \"$*\" = 'auth login' ] || exit 2\nprintf 'login-output\\n'\n");
+            for name in ["wt.exe", "powershell.exe", "cmd.exe"] {
+                write_script(&dir.join(name), "#!/bin/sh\nprintf '%s\\n' \"$0\" >> \"$HISYOCODE_LOGIN_SPY_LOG\"\nexit 1\n");
+            }
+            let path = std::env::join_paths(std::iter::once(dir.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+            let output = hisyocode_core::sys::cmd(std::env::current_exe().unwrap())
+                .args(["--exact", concat!(module_path!(), "::provider_login_runs_in_the_owned_terminal")
+                    .trim_start_matches(concat!(env!("CARGO_CRATE_NAME"), "::"))])
+                .env("PATH", path)
+                .env("HISYOCODE_CLAUDE", &script)
+                .env("HISYOCODE_LOGIN_SPY_LOG", &log)
+                .output().unwrap();
+            let attempts = std::fs::read_to_string(&log).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            assert!(attempts.is_empty(), "外部端末を呼んだ: {attempts}");
+            return;
+        }
+        let mut root = RootView::new();
+        root.start_provider_login("claude", hisyocode_core::agent::location::Location::Native).unwrap();
+        let key = "login:claude:native";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let terminal = root.login_terminals.get_mut(key).unwrap();
+            let _ = terminal.poll();
+            if terminal.snapshot().lines.iter().any(|line| line.contains("login-output")) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(root.login_terminals.get(key).unwrap().snapshot().lines.iter().any(|line| line.contains("login-output")));
+        assert_eq!(root.active_login_terminal.as_deref(), Some(key));
+    }
+
+    use super::*;
+    use hisyocode_core::session::{
+        AgentKind, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnItem, TurnStatus,
+    };
+    use hisyocode_core::threads::ThreadKey;
+
+    pub(crate) fn session(id: &str, title: &str, status: TurnStatus) -> Session {
+        let mut session = Session {
+            id: SessionId(id.to_string()),
+            agent: AgentKind::Codex,
+            title: Some(title.to_string()),
+            cwd: None,
+            location: None,
+            git: None,
+            parent: None,
+            model: ModelSelection {
+                model: None,
+                effort: None,
+                service_tier: None,
+            },
+            turns: Vec::new(),
+            pending_approvals: Vec::new(),
+            usage: TokenUsage {
+                input: 0,
+                cached_input: 0,
+                cache_write: 0,
+                output: 0,
+                reasoning: 0,
+            },
+            context: None,
+            context_updated_at: None,
+            started_at: None,
+            updated_at: Some(10),
+        };
+        session.turns.push(Turn {
+            index: 0,
+            status,
+            started_at: None,
+            completed_at: None,
+            items: Vec::new(),
+            usage: None,
+            reported_usage: Vec::new(),
+            checkpoint: None,
+        });
+        session
+    }
+
+    #[test]
+    fn sidebar_children_collapse_per_parent_and_open_for_attention() {
+        let parent = session("parent", "親", TurnStatus::Completed);
+        let other = session("other", "別の親", TurnStatus::Running);
+        let mut first = session("agent-one", "自分の名前", TurnStatus::Completed);
+        first.agent = AgentKind::Claude;
+        first.parent = Some(parent.id.clone());
+        let mut second = session("agent-two", "調査", TurnStatus::Running);
+        second.agent = AgentKind::Claude;
+        second.parent = Some(parent.id.clone());
+        let mut approval = session("approval", "承認", TurnStatus::WaitingApproval);
+        approval.parent = Some(other.id.clone());
+        let parent_key = ThreadKey::of(&parent);
+        let other_key = ThreadKey::of(&other);
+        let mut root = RootView::with_sessions(vec![parent, other, first, second, approval]);
+        for mode in [ListMode::Status, ListMode::Project] {
+            root.list_mode = mode;
+            let sections = root.sidebar_sections();
+            let (parents, children) = root.sidebar_tree(&sections);
+            assert_eq!(parents.len(), 3);
+            let top: Vec<_> = sections.iter().flat_map(|(_, _, keys)| keys)
+                .filter(|key| !parents.contains_key(*key)).collect();
+            assert_eq!(top, vec![&other_key, &parent_key]);
+            assert_eq!(root.tree_row_status(&other_key, &children).text(), "要対応 · 承認 1");
+            if mode == ListMode::Status {
+                let attention = &sections.iter().find(|(_, label, _)| label == "要対応").unwrap().2;
+                assert_eq!(attention.iter().filter(|key| !parents.contains_key(*key)).collect::<Vec<_>>(), vec![&other_key]);
+                assert!(sections.iter().find(|(_, label, _)| label == "実行中").unwrap().2.contains(&parent_key));
+            }
+            let mut rows = Vec::new();
+            root.sidebar_rows(parent_key.clone(), 0, 0, &children, &mut rows);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].3, 2);
+            assert_eq!(root.tree_row_status(&parent_key, &children), RowStatus::Running);
+            root.sidebar_rows(other_key.clone(), 0, 0, &children, &mut rows);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[2].2, 1);
+
+            rows.clear();
+            root.open_children.insert(parent_key.clone(), true);
+            root.open_children.insert(other_key.clone(), false);
+            root.sidebar_rows(parent_key.clone(), 0, 0, &children, &mut rows);
+            root.sidebar_rows(other_key.clone(), 0, 0, &children, &mut rows);
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[1].2, 1);
+            assert_eq!(session_list::display_title(root.sidebar_session(&rows[2].1).unwrap()), "自分の名前");
+            assert!(!rows[3].4);
+            root.open_children.clear();
+        }
+    }
+
+    fn start_waiting_child() -> (LivePanel, ThreadId) {
+        let mut live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-child"));
+        live.cwd = "/tmp/example".into();
+        let child = live.start().unwrap();
+        live.pending.push((child.clone(), ApprovalRequest {
+            id: "child-call".into(),
+            turn_id: "turn".into(),
+            item_id: None,
+            kind: ApprovalKind::Command {
+                command: format!("ls {}", "/長いパス\n".repeat(50)),
+                cwd: "/tmp/example".into(),
+            },
+            detail: None,
+        }));
+        (live, child)
+    }
+
+    #[test]
+    fn approval_is_only_shown_for_the_requesting_child() {
+        let (live, id) = start_waiting_child();
+        let parent = session("h-parent", "親", TurnStatus::Completed);
+        let mut child = session(&id.0, "子", TurnStatus::WaitingApproval);
+        child.parent = Some(parent.id.clone());
+        let mut root = RootView::with_sessions(vec![parent, child]);
+        root.live = live;
+        root.list.select(0);
+        assert!(!root.has_open_approval());
+        root.list.select(1);
+        assert!(root.has_open_approval());
+        assert_eq!(root.local_approvals().next().unwrap().0, id);
+    }
+
+    #[gpui::test]
+    fn sidebar_status_fits_its_slot_at_minimum_width(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("narrow", "長いタイトル".repeat(80).as_str(), TurnStatus::WaitingApproval);
+            row.cwd = Some("/work/long-project-name-for-the-sidebar".into());
+            row.pending_approvals = (0..120).map(|index| hisyocode_core::session::ApprovalRequest {
+                kind: hisyocode_core::session::ApprovalKind::Command,
+                detail: "長い承認の理由".repeat(40),
+                requested_at: None,
+                call_id: index.to_string(),
+            }).collect();
+            let mut root = RootView::with_sessions(vec![row]);
+            root.fill.sidebar.width = 180;
+            root
+        });
+        cx.simulate_resize(size(px(720.), px(480.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let row = cx.debug_bounds("thread-codex/narrow").unwrap();
+        let slot = cx.debug_bounds("status-badge").unwrap();
+        let label = cx.debug_bounds("status-label").unwrap();
+        assert_eq!(slot.size.width, session_list::STATUS_SLOT);
+        assert!(slot.right() < row.right());
+        assert!(label.right() <= slot.right() && label.left() >= slot.left());
+        assert!(label.size.width <= slot.size.width - px(6.) - crate::theme::SP_1_5);
+    }
+
+    #[gpui::test]
+    fn approval_buttons_are_between_transcript_and_composer(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let (live, id) = start_waiting_child();
+            let mut row = session(&id.0, "承認", TurnStatus::WaitingApproval);
+            row.turns[0].items.push(TurnItem::AssistantMessage { text: "確認する文章。\n".repeat(120) });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        for (width, height) in [(960., 720.), (1600., 1000.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.update(|window, cx| window.draw(cx).clear());
+            let transcript = cx.debug_bounds("detail").unwrap();
+            let dock = cx.debug_bounds("approval-dock").unwrap();
+            let composer = cx.debug_bounds("composer").unwrap();
+            assert!(transcript.bottom() <= dock.top());
+            assert!(dock.bottom() <= composer.top());
+            assert_eq!(dock.left(), composer.left());
+            assert_eq!(dock.size.width, composer.size.width);
+            for id in ["approval-allow", "approval-always", "approval-deny"] {
+                let button = cx.debug_bounds(id).unwrap();
+                assert!(button.top() >= dock.top() && button.bottom() <= dock.bottom(), "{id}");
+                assert!(button.left() >= dock.left() && button.right() <= dock.right(), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn owned_delegated_children_keep_their_app_parent_after_reload() {
+        use hisyocode_core::agent::{AgentEvent, ThreadEvent};
+        use hisyocode_core::event_replay::{self, ThreadMeta};
+
+        let home = temp_home("owned-children");
+        for (id, parent, native) in [
+            ("h-parent", None, "parent-native"),
+            ("h-child", Some("h-parent"), "child-native"),
+        ] {
+            event_replay::persist(&home, &ThreadEvent {
+                thread_id: ThreadId(id.into()),
+                seq: 1,
+                at_ms: 1,
+                event: AgentEvent::Started { native_session_id: native.into(), model: "demo".into() },
+            }, None).unwrap();
+            event_replay::save_meta(&home, &ThreadMeta {
+                thread_id: id.into(), parent: parent.map(str::to_owned), agent: "codex".into(),
+                native_session_id: Some(native.into()), cwd: None, location: None, title: None, model: None,
+            }).unwrap();
+        }
+        let mut root = RootView::with_sessions(session_list::load_owned(&home, None).sessions);
+        let parent = ThreadKey("codex/h-parent".into());
+        let child = ThreadKey("codex/h-child".into());
+        let (_, parents, children) = root.sidebar_layout();
+        assert_eq!(parents[&child], parent);
+        assert_eq!(children[&parent], [child.clone()]);
+        assert_eq!(root.visible_sidebar_keys(), [parent.clone()]);
+        root.select_key(&child);
+        assert_eq!(root.visible_sidebar_keys(), [parent, child]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    pub(super) fn temp_home(name: &str) -> std::path::PathBuf {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("hisyocode-{name}-{}-{suffix}", std::process::id()))
+    }
+
+    #[test]
+    fn palette_and_sidebar_and_keys() {
+        let mut root = RootView::with_sessions(vec![
+            session("s", "fix typo", TurnStatus::Completed),
+            session("r", "running", TurnStatus::Running),
+        ]);
+        root.sidebar.now_ms = 1_000;
+        root.handle_key("ctrl-k").unwrap();
+        assert!(root.palette.open);
+        root.type_text("ピン");
+        assert_eq!(root.palette.items[0].id, "thread.pin");
+        // no selection yet
+        assert_eq!(root.dispatch("confirm"), Err("未選択".into()));
+        root.list.select(0);
+        root.handle_key("ctrl-k").unwrap();
+        root.type_text("ピン");
+        root.handle_key("enter").unwrap();
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key.clone()]);
+        assert!(!root.palette.open);
+
+        root.handle_key("ctrl-shift-s").unwrap();
+        assert_eq!(root.sidebar.sections(&root.list.sessions).settled, vec![key.clone()]);
+        root.handle_key("ctrl-z").unwrap();
+        assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key.clone()]);
+
+        root.handle_key("down").unwrap();
+        assert_eq!(root.list.selected, Some(1));
+        root.handle_key("tab").unwrap();
+        assert_eq!(root.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn approval_allow_reads_the_latest_supervisor_request() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = crate::live::LivePanel::fake(crate::live::tests::script());
+        root.dispatch("thread.new").unwrap();
+        root.new_thread.cwd = "/tmp/example".into();
+        root.composer.set_draft("hello");
+        root.dispatch("composer.send").unwrap();
+        root.live.select_thread(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while root.live.threads.first().and_then(|row| row.native_session_id.clone()).is_none() {
+            root.live.refresh();
+            assert!(std::time::Instant::now() < deadline, "thread never started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // 要求が来るまで待つ（ここだけ読み直す）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while root.live.pending.is_empty() {
+            root.live.refresh();
+            assert!(std::time::Instant::now() < deadline, "approval never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // 読み直し前の状態に戻す（承認の要求は来ているが、画面側の写しはまだ空）。
+        root.live.pending.clear();
+        assert!(!root.has_open_approval());
+        root.dispatch("approval.allow").expect("allow from supervisor");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            root.live.refresh();
+            if root.live.pending.is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "still pending: {:?}", root.live.pending);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn approval_command_requires_selection() {
+        let mut root = RootView::with_sessions(vec![session("s", "one", TurnStatus::WaitingApproval)]);
+        assert_eq!(root.dispatch("approval.allow"), Err("未選択".into()));
+        root.list.select(0);
+        assert_eq!(root.dispatch("approval.allow"), Err("承認待ちではない".into()));
+    }
+
+    #[test]
+    fn approval_displays_inner_shell_command_and_preserves_other_commands() {
+        for (full, display) in [
+            ("/usr/bin/zsh -lc 'touch flow-test.txt'", "touch flow-test.txt"),
+            ("/usr/bin/zsh -lc pwd", "pwd"),
+            ("bash -c \"printf '%s' hello\"", "printf '%s' hello"),
+            ("sh -c 'printf '\\''%s'\\'' value'", "printf '%s' value"),
+            ("sh -c 'one' trailing", "sh -c 'one' trailing"),
+            ("node -c 'file.js'", "node -c 'file.js'"),
+            (r#""C:\Program Files\Git\bin\bash.exe" -c 'printf ok'"#, "printf ok"),
+        ] {
+            assert_eq!(approval_command_label(full), display);
+        }
+    }
+
+    #[gpui::test]
+    fn project_settings_only_show_content_for_the_selected_folder(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{Page, PanelData};
+        let home = hisyocode_core::sys::home_dir();
+        let project = home.join("project-settings-qa");
+        std::fs::create_dir_all(&project).unwrap();
+        hisyocode_core::project_actions::add(&project, "確認", "echo", vec![]).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.dispatch("settings.open").unwrap();
+            root.settings.select_page(Page::Project);
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-project-empty").is_some());
+        view.update(cx, |root, cx| {
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(project.display().to_string());
+            root.settings.open = true;
+            root.refresh.frame.settings = PanelData::load(&home, Some(&project));
+            root.last_issues = Some((project.clone(), "完了".into()));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(view.read_with(cx, |root, _| root.settings_cwd().map(std::path::Path::to_path_buf)),
+            Some(project.clone()));
+        assert!(cx.debug_bounds("settings-row-project-actions").is_some());
+        assert!(cx.debug_bounds("settings-row-repository").is_some());
+        assert!(cx.debug_bounds("settings-row-issues").is_some());
+        assert!(cx.debug_bounds("settings-row-version").is_none());
+        view.update(cx, |root, cx| {
+            root.set_fresh_folder(home.display().to_string());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.settings.select_page(Page::About);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        for row in ["settings-row-version", "settings-row-log-path", "settings-row-diagnostics.export"] {
+            assert!(cx.debug_bounds(row).is_some());
+        }
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[gpui::test]
+    fn new_header_and_settings_buttons_open_their_own_inputs(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("g2", "検索対象", TurnStatus::Completed)]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let search = cx.debug_bounds("find.open").unwrap();
+        cx.simulate_click(search.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert!(root.find.open);
+            assert_eq!(root.focus, Focus::Find);
+            assert!(!root.palette.open);
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("settings.open").unwrap();
+            root.settings.select_page(crate::settings::Page::Connection);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let link = cx.debug_bounds("remote.link").unwrap();
+        cx.simulate_click(link.center(), gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert_eq!(root.palette.argument.map(|(id, _)| id), Some("remote.link"));
+            root.type_text("invalid-address");
+            assert!(root.dispatch("confirm").is_err());
+            assert!(root.palette.open);
+            assert_eq!(root.palette.query, "invalid-address");
+        });
+    }
+
+    #[gpui::test]
+    fn fresh_heading_and_composer_are_centered_together(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.open_new_thread().unwrap();
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let chat = cx.debug_bounds("fresh-chat").unwrap();
+        let heading = cx.debug_bounds("fresh-heading").unwrap();
+        let composer = cx.debug_bounds("composer").unwrap();
+        let between = (heading.top() + composer.bottom()) / 2.;
+        assert!((f32::from(between - chat.center().y)).abs() < 36.);
+    }
+
+    #[test]
+    fn ctrl_n_opens_new_thread_instead_of_denying() {
+        let mut root = RootView::with_sessions(vec![session("s", "one", TurnStatus::Completed)]);
+        root.handle_key("ctrl-n").unwrap();
+        assert!(root.new_thread.open);
+        root.handle_key("escape").unwrap();
+        assert!(!root.new_thread.open);
+    }
+
+    #[test]
+    fn palette_and_settings_preserve_the_fresh_draft() {
+        let mut root = RootView::with_sessions(vec![session("s", "one", TurnStatus::Completed)]);
+        root.dispatch("thread.new").unwrap();
+        assert!(root.new_thread.open);
+        assert!(!root.palette.open);
+        root.dispatch("palette.open").unwrap();
+        assert!(root.palette.open);
+        assert!(root.new_thread.open);
+        assert!(!root.settings.open);
+        root.dispatch("thread.new").unwrap();
+        assert!(root.new_thread.open);
+        assert!(!root.palette.open);
+        root.dispatch("settings.open").unwrap();
+        assert!(root.settings.open);
+        assert!(root.new_thread.open);
+        assert!(!root.palette.open);
+        root.handle_key("escape").unwrap();
+        assert!(!root.settings.open);
+        root.handle_key("ctrl-,").unwrap();
+        assert!(root.settings.open);
+        root.dispatch("palette.open").unwrap();
+        root.palette.set_query("設定", &root.list.sessions, root.sidebar.now_ms, None);
+        root.dispatch("confirm").unwrap();
+        assert!(!root.settings.open);
+        assert!(!root.palette.open);
+    }
+
+    #[test]
+    fn palette_asks_for_the_link_url_before_connecting() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.dispatch("palette.open").unwrap();
+        root.type_text("remote.link");
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.palette.argument.map(|(id, _)| id), Some("remote.link"));
+        assert!(root.palette.query.is_empty());
+        root.handle_key("enter").unwrap();
+        assert!(root.palette.open);
+        assert!(!root.remote_busy);
+        root.handle_key("escape").unwrap();
+        assert!(!root.palette.open);
+        assert!(root.palette.argument.is_none());
+    }
+
+    #[gpui::test]
+    fn settings_navigation_and_search_preserve_the_previous_view(cx: &mut gpui::TestAppContext) {
+        use crate::settings::Page;
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.settings.provider_status_loaded = true;
+            root.focus = Focus::List;
+            root.dispatch("settings.open").unwrap();
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-panel").is_some());
+        assert!(cx.debug_bounds("settings-row-theme").is_some());
+        assert!(cx.debug_bounds("settings-row-history").is_none());
+        view.update(cx, |root, cx| {
+            root.handle_key("down").unwrap();
+            root.handle_key("down").unwrap();
+            assert_eq!(root.settings.page(), Page::Permissions);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-permission-Bypass").is_some());
+        let nav_focus = view.read_with(cx, |root, _| root.focus_handle.clone().unwrap());
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, _| assert!(!nav_focus.is_focused(window)));
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|window, _| assert!(nav_focus.is_focused(window)));
+        let search = cx.debug_bounds("settings-search").unwrap();
+        cx.simulate_click(search.center(), gpui::Modifiers::default());
+        view.update(cx, |root, cx| {
+            root.type_text("ログの場所");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-result-log-path").is_some());
+        view.update(cx, |root, cx| {
+            root.handle_key("enter").unwrap();
+            assert_eq!(root.settings.page(), Page::About);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-row-log-path").is_some());
+        let close = cx.debug_bounds("settings-close").unwrap();
+        cx.simulate_click(close.center(), gpui::Modifiers::default());
+        view.update(cx, |root, cx| {
+            assert!(!root.settings.open);
+            assert_eq!(root.focus, Focus::List);
+            root.dispatch("settings.open").unwrap();
+            assert_eq!(root.settings.page(), Page::About);
+            root.handle_key("escape").unwrap();
+            assert_eq!(root.focus, Focus::List);
+            cx.notify();
+        });
+    }
+
+    #[test]
+    fn dropping_on_a_completed_row_preserves_its_placement() {
+        let done = session("done", "作業を終えた", TurnStatus::Completed);
+        let other = session("another", "次の指示を待っている", TurnStatus::Completed);
+        let done_key = ThreadKey::of(&done);
+        let other_key = ThreadKey::of(&other);
+        let mut root = RootView::with_sessions(vec![done, other]);
+        root.drop_before(std::slice::from_ref(&other_key), "settled", &done_key).unwrap();
+        let placements = root.sidebar.sections(&root.list.sessions);
+        assert!(placements.settled.is_empty());
+        assert_eq!(placements.active, vec![other_key, done_key]);
+    }
+
+    #[test]
+    fn settle_range_and_toast_and_drop() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "one", TurnStatus::Completed),
+            session("b", "two", TurnStatus::Completed),
+        ]);
+        root.sidebar.now_ms = 1_000;
+        root.list.select(0);
+        root.handle_key("shift-down").unwrap();
+        assert_eq!(root.marked.len(), 2);
+        root.dispatch("thread.settleRange").unwrap();
+        assert_eq!(root.sidebar.sections(&root.list.sessions).settled.len(), 2);
+        let toast = root.sidebar.visible_toast().expect("toast");
+        assert!(toast.message.contains("完了"));
+        root.sidebar.now_ms = 6_000;
+        assert!(root.sidebar.visible_toast().is_none());
+        root.dispatch("thread.undo").unwrap();
+        assert!(root.sidebar.sections(&root.list.sessions).settled.is_empty());
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.drop_keys(&[key.clone()], DropTarget::Section("pinned".into())).unwrap();
+        assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key]);
+    }
+
+    #[test]
+    fn delete_hides_and_undo_restores() {
+        let mut root = RootView::with_sessions(vec![session("s", "keep-title", TurnStatus::Completed)]);
+        root.list.select(0);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.dispatch("thread.delete").unwrap();
+        let sections = root.sidebar.sections(&root.list.sessions);
+        assert!(sections.active.is_empty());
+        assert!(sections.pinned.is_empty());
+        assert!(sections.working.is_empty());
+        root.composer.draft = "hello".into();
+        assert_eq!(root.dispatch("composer.send"), Err("このスレッドは削除されています".into()));
+        root.dispatch("thread.undo").unwrap();
+        assert_eq!(root.sidebar.sections(&root.list.sessions).active, vec![key]);
+    }
+
+    fn session_with_user(id: &str, text: &str) -> Session {
+        let mut session = session(id, "title", TurnStatus::Completed);
+        session.turns[0].items.push(TurnItem::UserMessage {
+            text: text.to_string(),
+        });
+        session
+    }
+
+    #[test]
+    fn edit_from_here_fills_draft_and_reports_refused_rollback() {
+        let mut root = RootView::with_sessions(vec![session_with_user("s", "fix typo")]);
+        assert_eq!(root.dispatch("composer.editFrom"), Err("未選択".into()));
+        root.list.select(0);
+        let err = root.dispatch("composer.editFrom").unwrap_err();
+        assert!(err.contains("巻き戻し"));
+        assert_eq!(root.composer.draft, "fix typo");
+        assert_eq!(root.focus, Focus::Composer);
+        assert_eq!(root.list.sessions[0].turns.len(), 1);
+        root.composer.draft.clear();
+        root.dispatch("composer.commitMessage").unwrap();
+        assert_eq!(root.composer.draft, "fix typo");
+    }
+
+    #[test]
+    fn restart_fanout_and_export() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = crate::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-1"));
+        root.live.cwd = "/tmp/example".into();
+        assert_eq!(root.dispatch("thread.restart"), Err("未選択".into()));
+        root.dispatch("thread.new").unwrap();
+        root.new_thread.cwd = "/tmp/example".into();
+        root.composer.set_draft("最初の質問");
+        root.dispatch("composer.send").unwrap();
+        let first = root.live.threads[0].thread_id.clone();
+        root.live.select_thread(0);
+        root.dispatch("thread.restart").unwrap();
+        assert_eq!(root.live.threads.len(), 1);
+        assert_eq!(root.live.threads[0].thread_id, first);
+
+        root.composer.draft = "fix typo".into();
+        root.fanout_models = "opus,sonnet".into();
+        root.dispatch("thread.fanout").unwrap();
+        assert_eq!(root.live.threads.len(), 3);
+
+        let dest = std::env::temp_dir().join(format!(
+            "hisyocode-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dest).unwrap();
+        root.export_dest = Some(dest.clone());
+        root.dispatch("diagnostics.export").unwrap();
+        assert_eq!(root.last_export.as_deref(), Some(dest.as_path()));
+        assert!(dest.exists());
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn find_stash_cite_queue_group_and_ref() {
+        let mut docs = session_with_user("docs-1", "README のセットアップ手順を更新");
+        docs.cwd = Some(std::path::PathBuf::from("/tmp/example/docs"));
+        docs.updated_at = Some(20);
+        docs.turns[0].items.push(TurnItem::AssistantMessage {
+            text: "ミドルウェアを追加".into(),
+        });
+        let mut api = session("api-1", "レート制限", TurnStatus::Running);
+        api.cwd = Some(std::path::PathBuf::from("/tmp/example/api-server"));
+        let mut root = RootView::with_sessions(vec![docs, api]);
+        root.list.select(0);
+
+        root.dispatch("list.toggleGroup").unwrap();
+        assert_eq!(root.list_mode, ListMode::Project);
+        let groups = threads::project_groups(&root.list.sessions, &root.sidebar.store);
+        assert_eq!(groups[0].0, "docs");
+
+        root.handle_key("ctrl-f").unwrap();
+        assert!(root.find.open);
+        assert_eq!(root.focus, Focus::Find);
+        root.type_text("ミドルウェア");
+        assert_eq!(root.find.hits.len(), 1);
+        assert_eq!(root.find.status(), "1 / 1");
+        root.handle_key("escape").unwrap();
+        assert!(!root.find.open);
+
+        root.composer.set_draft("下書き");
+        root.handle_key("ctrl-s").unwrap();
+        assert_eq!(root.composer.draft, "");
+        assert!(root.composer.has_prompt_stash());
+        root.handle_key("ctrl-s").unwrap();
+        assert_eq!(root.composer.draft, "下書き");
+
+        root.composer.draft.clear();
+        root.dispatch("composer.cite").unwrap();
+        assert!(root.composer.draft.contains("> ミドルウェアを追加"), "{}", root.composer.draft);
+
+        root.dispatch("thread.copyRef").unwrap();
+        assert_eq!(root.last_copied.as_deref(), Some("codex/docs-1"));
+
+        root.dispatch("detail.cycleTools").unwrap();
+        assert!(root.expand_all_tools);
+        root.dispatch("detail.cycleTools").unwrap();
+        assert!(!root.expand_all_tools);
+
+        root.list.select(1);
+        root.composer.set_draft("続けて確認して");
+        root.dispatch("composer.sendAndNew").unwrap();
+        let key = ThreadKey::of(&root.list.sessions[1]);
+        assert_eq!(root.queue.list(&key).len(), 1);
+        assert!(root.new_thread.open);
+        assert!(root.composer.draft.is_empty());
+
+        root.close_new_thread();
+        root.composer.set_draft("あとで見る");
+        root.dispatch("composer.send").unwrap();
+        let items = root.queue.list(&key);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "続けて確認して");
+        assert_eq!(items[1].text, "あとで見る");
+
+        root.queue_selected = Some(items[1].id.clone());
+        root.dispatch("queue.sendNow").unwrap();
+        let items = root.queue.list(&key);
+        assert_eq!(items[0].text, "あとで見る");
+        assert_eq!(items[1].text, "続けて確認して");
+
+        root.queue_selected = Some(items[0].id.clone());
+        root.dispatch("queue.moveDown").unwrap();
+        let items = root.queue.list(&key);
+        assert_eq!(items[0].text, "続けて確認して");
+        assert_eq!(items[1].text, "あとで見る");
+
+        root.queue_selected = Some(items[1].id.clone());
+        root.dispatch("queue.hold").unwrap();
+        assert!(root.queue_is_held());
+        root.dispatch("queue.edit").unwrap();
+        assert_eq!(root.composer.draft, "あとで見る");
+        assert_eq!(root.queue_editing.as_deref(), Some(items[1].id.as_str()));
+        assert_eq!(root.queue.list(&key).len(), 2);
+        root.composer.set_draft("あとで見る（改）");
+        root.dispatch("queue.applyEdit").unwrap();
+        assert!(root.queue_editing.is_none());
+        assert!(root.composer.draft.is_empty());
+        let items = root.queue.list(&key);
+        assert_eq!(items[1].text, "あとで見る（改）");
+    }
+
+    #[test]
+    fn window_title_keeps_app_name_prefix() {
+        assert_eq!(window_title(None), "hisyocode");
+        assert_eq!(window_title(Some("README")), "hisyocode — README");
+        assert_eq!(window_title(Some("  ")), "hisyocode");
+        assert!(window_title(Some("x")).starts_with("hisyocode"));
+    }
+
+    #[test]
+    fn created_owned_thread_keeps_its_key_when_history_loads() {
+        use hisyocode_core::agent::{FakeScript, location::Location};
+        let mut root = RootView::with_sessions(vec![session("old", "old", TurnStatus::Completed)]);
+        let mut script = FakeScript::new("native-9");
+        script.provider_id = Some("codex".into());
+        root.live = crate::live::LivePanel::fake(script);
+        root.dispatch("thread.new").unwrap();
+        root.new_thread.cwd = "/home/work".into();
+        root.composer.set_draft("最初の質問");
+        root.dispatch("composer.send").unwrap();
+        let id = root.live.threads[0].thread_id.clone();
+        let first_key = root.selected_key().unwrap();
+        assert_eq!(root.list.selected_session().unwrap().id.0, id.0);
+        assert!(root.visible_sidebar_keys().contains(&first_key));
+        assert_eq!(root.local_approval_thread(), Some(id.clone()));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while root.live.threads[0].native_session_id.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+            root.live.refresh();
+        }
+        root.live.threads[0].location = Location::Wsl { distro: "Ubuntu".into() };
+        root.refresh_provisional_owned();
+        assert_eq!(root.list.selected_session().unwrap().title.as_deref(), Some("最初の質問"));
+
+        root.list = SessionList::new(vec![
+            session("old", "old", TurnStatus::Completed),
+            session(&id.0, "最初の質問", TurnStatus::Running),
+        ]);
+        root.reconcile_owned_list();
+        root.select_key(&first_key);
+        assert_eq!(root.list.selected_session().unwrap().id.0, id.0);
+        assert_eq!(root.list.sessions.len(), 2);
+        assert!(root.provisional_owned.is_empty());
+    }
+
+    #[test]
+    fn keyboard_follows_sorted_visible_rows_and_open_children() {
+        let parent = session("parent", "親", TurnStatus::Running);
+        let mut child = session("nested", "子", TurnStatus::Completed);
+        child.parent = Some(parent.id.clone());
+        let done = session("done", "完了", TurnStatus::Completed);
+        let pending = session("pending", "承認", TurnStatus::WaitingApproval);
+        let (parent_key, child_key, done_key, pending_key) = (
+            ThreadKey::of(&parent), ThreadKey::of(&child), ThreadKey::of(&done), ThreadKey::of(&pending),
+        );
+        let mut root = RootView::with_sessions(vec![done, child, parent, pending]);
+        root.select_key(&pending_key);
+        root.handle_key("down").unwrap();
+        assert_eq!(root.selected_key(), Some(parent_key.clone()));
+        root.handle_key("down").unwrap();
+        assert_eq!(root.selected_key(), Some(done_key));
+        root.open_children.insert(parent_key.clone(), true);
+        root.handle_key("up").unwrap();
+        assert_eq!(root.selected_key(), Some(child_key));
+        root.handle_key("up").unwrap();
+        assert_eq!(root.selected_key(), Some(parent_key));
+        assert!(root.reveal_sidebar_selection.get());
+    }
+
+    #[gpui::test]
+    fn arrow_navigation_scrolls_selected_sidebar_row_into_view(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let sessions = (0..40).map(|index| {
+                session(&format!("row-{index:02}"), &format!("Row {index}"), TurnStatus::Completed)
+            }).collect();
+            RootView::with_sessions(sessions)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            for _ in 0..30 {
+                root.handle_key("down").unwrap();
+            }
+            assert_eq!(root.selected_key(), Some(ThreadKey("codex/row-29".into())));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, _| assert!(root.sidebar_scroll.offset().y < px(0.)));
+        let row = cx.debug_bounds("thread-codex/row-29").unwrap();
+        let viewport = view.update(cx, |root, _| root.sidebar_scroll.bounds());
+        assert!(row.top() >= viewport.top() && row.bottom() <= viewport.bottom());
+    }
+
+    #[test]
+    fn linked_pc_section_is_present_when_empty_and_has_its_own_location_labels() {
+        use hisyocode_core::agent::location::Location;
+        let mut root = RootView::with_sessions(vec![
+            session("working", "作業中", TurnStatus::Running),
+            session("done", "作業完了", TurnStatus::Completed),
+        ]);
+        root.set_remotes(vec![Remote {
+            id: "demo".into(), name: "DESKTOP-DEMO".into(), origin: "http://127.0.0.1:1".into(),
+            token: String::new(),
+        }]);
+        let sections = root.sidebar_sections();
+        let index = sections.iter().position(|(name, _, _)| name == "@demo").unwrap();
+        assert_eq!(sections[index - 1].0, "working");
+        assert_eq!(sections[index + 1].0, "settled");
+        assert_eq!(sections[index].1, "DESKTOP-DEMO · 切断 · 再接続中");
+        assert!(sections[index].2.is_empty());
+        assert!(root.section_open("@demo"));
+        assert_eq!(root.remotes[0].location_label(&Location::Native), "DESKTOP-DEMO");
+        assert_eq!(root.remotes[0].location_label(&Location::Wsl { distro: "Ubuntu".into() }), "DESKTOP-DEMO · WSL Ubuntu");
+    }
+
+    #[test]
+    fn wsl_paths_keep_linux_separators_even_when_components_are_rejoined() {
+        use std::path::Path;
+        assert_eq!(display_path(Path::new(r"\\wsl.localhost\Ubuntu\home\me")), "/home/me");
+        assert_eq!(display_path(Path::new("/home/me")), "/home/me");
+        assert_eq!(display_path_with_style(Path::new(r"github.com\coil398"), true), "github.com/coil398");
+        assert_eq!(display_path(Path::new(r"C:\Users\me")), r"C:\Users\me");
+    }
+
+    #[test]
+    fn usage_summary_and_limit_and_folder_open() {
+        let mut limited = session_with_user("lim-1", "help");
+        limited.turns[0].status = TurnStatus::Failed(ErrorClass::UsageLimit);
+        limited.turns[0].items.push(TurnItem::Error {
+            class: ErrorClass::UsageLimit,
+            message: "limit".into(),
+        });
+        limited.usage.input = 10;
+        limited.usage.output = 2;
+        assert!(usage_limited(&limited));
+        let summary = usage_summary(std::slice::from_ref(&limited));
+        assert!(summary.contains("入力 10"), "{summary}");
+        assert!(summary.contains("出力 2"), "{summary}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-open-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut root = RootView::with_sessions(vec![limited]);
+        root.open_folder_path(&dir).unwrap();
+        assert!(root.new_thread.open);
+        assert_eq!(root.new_thread.cwd, dir.display().to_string());
+        assert_eq!(root.open_folder_path(std::path::Path::new("/no-such-hisyocode-dir")).unwrap_err(), "フォルダが無い");
+        root.toggle_provider("claude");
+        let project = root.current_project();
+        assert!(!root.providers.is_enabled(&project, "claude"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

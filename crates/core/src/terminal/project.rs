@@ -1,0 +1,412 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::{
+    viewport_to_point, Config, Osc52, RenderableContent, TermMode, MIN_COLUMNS, MIN_SCREEN_LINES,
+};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use alacritty_terminal::Term;
+
+use crate::agent::location::{location_cwd, unc_linux, HostOs, Location};
+
+use super::{list_shells_on, render::palette, ShellChoice, ShellIo, MAX_LINES};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectDirectory {
+    pub cwd: PathBuf,
+    pub location: Location,
+}
+
+impl ProjectDirectory {
+    pub fn new(cwd: &Path, location: Location) -> Result<Self, String> {
+        let raw = cwd.to_string_lossy();
+        if raw.is_empty() {
+            return Err("フォルダを選ぶ".into());
+        }
+        let location = match location {
+            Location::Native => {
+                unc_linux(&raw).map_or(Location::Native, |(distro, _)| Location::Wsl { distro })
+            }
+            location => location,
+        };
+        let cwd = match &location {
+            Location::Native => cwd.components().collect(),
+            Location::Wsl { .. } => location_cwd(&raw, &location, HostOs::Windows)
+                .map(PathBuf::from)
+                .map_err(|err| err.to_string())?,
+        };
+        Ok(Self { cwd, location })
+    }
+
+    pub fn key(&self) -> String {
+        match &self.location {
+            Location::Native => format!("native:{}", self.cwd.display()),
+            Location::Wsl { distro } => {
+                format!("wsl:{}:{}", distro.to_ascii_lowercase(), self.cwd.display())
+            }
+        }
+    }
+
+    pub fn shell(&self) -> Result<ShellChoice, String> {
+        let host = HostOs::current();
+        if let Location::Wsl { distro } = &self.location {
+            if host == HostOs::Windows {
+                return list_shells_on(host, std::slice::from_ref(distro))
+                    .into_iter()
+                    .find(|choice| choice.location == self.location)
+                    .ok_or_else(|| "WSL のシェルが無い".into());
+            }
+            let local = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
+            if !local.eq_ignore_ascii_case(distro) {
+                return Err(format!("この PC から WSL の {distro} を開けない"));
+            }
+        }
+        let choices = list_shells_on(host, &[]);
+        let choice = match host {
+            HostOs::Unix => choices.into_iter().next(),
+            HostOs::Windows => choices
+                .into_iter()
+                .rev()
+                .find(|choice| matches!(choice.id.as_str(), "pwsh" | "powershell")),
+        };
+        choice.ok_or_else(|| "シェルが無い".into())
+    }
+}
+
+struct TerminalEvents(Sender<Event>);
+
+impl EventListener for TerminalEvents {
+    fn send_event(&self, event: Event) {
+        if matches!(event, Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_)) {
+            let _ = self.0.send(event);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GridSize(WindowSize);
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+
+    fn screen_lines(&self) -> usize {
+        usize::from(self.0.num_lines)
+    }
+
+    fn columns(&self) -> usize {
+        usize::from(self.0.num_cols)
+    }
+}
+
+/// An interactive terminal tab backed by the application's PTY transport.
+pub struct ProjectTerminal {
+    term: Term<TerminalEvents>,
+    parser: Processor,
+    events: Receiver<Event>,
+    size: GridSize,
+    foreground: u32,
+    background: u32,
+    io: Option<Box<dyn ShellIo + Send>>,
+}
+
+impl ProjectTerminal {
+    pub fn new(io: Box<dyn ShellIo + Send>) -> Self {
+        let (sender, events) = mpsc::channel();
+        let size = GridSize(WindowSize {
+            num_cols: 80,
+            num_lines: 24,
+            cell_width: 0,
+            cell_height: 0,
+        });
+        let term = Term::new(
+            Config {
+                scrolling_history: MAX_LINES,
+                osc52: Osc52::Disabled,
+                ..Config::default()
+            },
+            &size,
+            TerminalEvents(sender),
+        );
+        Self {
+            term,
+            parser: Processor::new(),
+            events,
+            size,
+            foreground: 0xd4d4d4,
+            background: 0x151515,
+            io: Some(io),
+        }
+    }
+
+    pub fn content(&self) -> RenderableContent<'_> {
+        self.term.renderable_content()
+    }
+
+    pub fn set_default_colors(&mut self, foreground: u32, background: u32) {
+        self.foreground = foreground;
+        self.background = background;
+    }
+
+    pub fn color(&self, color: Color) -> u32 {
+        match color {
+            Color::Spec(rgb) => u32::from_be_bytes([0, rgb.r, rgb.g, rgb.b]),
+            Color::Indexed(index) => self.indexed_color(usize::from(index)),
+            Color::Named(name) => self.indexed_color(name as usize),
+        }
+    }
+
+    fn indexed_color(&self, index: usize) -> u32 {
+        if let Some(rgb) = self.term.colors()[index] {
+            return self.color(Color::Spec(rgb));
+        }
+        match index {
+            0..=255 => palette(index as u16),
+            index if index == NamedColor::Background as usize => self.background,
+            _ => self.foreground,
+        }
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> Result<(), String> {
+        let cols = cols.max(MIN_COLUMNS as u16);
+        let rows = rows.max(MIN_SCREEN_LINES as u16);
+        let size = GridSize(WindowSize {
+            num_cols: cols,
+            num_lines: rows,
+            cell_width,
+            cell_height,
+        });
+        if (cols, rows) != (self.size.0.num_cols, self.size.0.num_lines) {
+            if let Some(io) = &mut self.io {
+                io.resize(cols, rows)?;
+            }
+            self.term.resize(size);
+        }
+        self.size = size;
+        Ok(())
+    }
+
+    pub fn poll_changed(&mut self) -> Result<bool, String> {
+        let Some(io) = &mut self.io else {
+            return Ok(false);
+        };
+        let bytes = io.read()?;
+        let mut changed = !bytes.is_empty();
+        self.parser.advance(&mut self.term, &bytes);
+        if self.parser.sync_timeout().sync_timeout().is_some_and(|until| until <= Instant::now()) {
+            self.parser.stop_sync(&mut self.term);
+            changed = true;
+        }
+        while let Ok(event) = self.events.try_recv() {
+            let reply = match event {
+                Event::PtyWrite(reply) => reply,
+                Event::ColorRequest(index, format) => {
+                    let [_, r, g, b] = self.indexed_color(index).to_be_bytes();
+                    format(Rgb { r, g, b })
+                }
+                Event::TextAreaSizeRequest(format) => format(self.size.0),
+                _ => continue,
+            };
+            if let Some(io) = &mut self.io {
+                io.write(reply.as_bytes())?;
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(io) = &mut self.io {
+            io.write(bytes)?;
+            self.term.scroll_display(Scroll::Bottom);
+            self.term.selection = None;
+        }
+        Ok(())
+    }
+
+    pub fn paste(&mut self, text: &str) -> Result<(), String> {
+        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            let text = text.replace(['\x1b', '\x03'], "");
+            self.write(format!("\x1b[200~{text}\x1b[201~").as_bytes())
+        } else {
+            self.write(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes())
+        }
+    }
+
+    pub fn scroll(&mut self, lines: i32) {
+        self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn select(&mut self, row: usize, col: usize, right_half: bool, extend: bool) {
+        let viewport = Point::new(
+            row.min(self.size.screen_lines() - 1),
+            Column(col.min(self.size.columns() - 1)),
+        );
+        let point = viewport_to_point(self.term.grid().display_offset(), viewport);
+        let side = if right_half { Side::Right } else { Side::Left };
+        if extend {
+            if let Some(selection) = &mut self.term.selection {
+                selection.update(point, side);
+            }
+        } else {
+            self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.term.bounds_to_string(
+            Point::new(self.term.topmost_line(), Column(0)),
+            Point::new(self.term.bottommost_line(), self.term.last_column()),
+        )
+    }
+
+    pub fn selection(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    pub fn finish_with_error(&mut self, error: &str) {
+        let _ = self.close();
+        self.parser.advance(&mut self.term, format!("\r\n{error}\r\n").as_bytes());
+    }
+
+    pub fn close(&mut self) -> Result<(), String> {
+        self.io.take().map_or(Ok(()), |mut io| io.close())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_updates_cells_attributes_and_cursor_across_reads() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        terminal.parser.advance(&mut terminal.term, b"\x1b[2;3H\x1b[1;31;");
+        terminal.parser.advance(&mut terminal.term, b"48;2;10;20;30mX\x1b[0m");
+        let mut content = terminal.content();
+        let cell = content.display_iter
+            .find(|cell| cell.point == Point::new(1.into(), Column(2)))
+            .unwrap();
+        assert_eq!(cell.c, 'X');
+        assert_eq!(cell.fg, Color::Named(NamedColor::Red));
+        assert_eq!(cell.bg, Color::Spec(Rgb { r: 10, g: 20, b: 30 }));
+        assert!(cell.flags.contains(super::super::TerminalFlags::BOLD));
+        assert_eq!(content.cursor.point, Point::new(1.into(), Column(3)));
+    }
+
+    #[test]
+    fn alternate_screen_and_scroll_region_preserve_the_main_grid() {
+        let input = b"one\r\ntwo\r\nthree\x1b[?1049h\x1b[1;1Hkeep\x1b[2;3r\x1b[2;1Hfirst\r\nlast\r\nnew";
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell {
+            incoming: input.to_vec(),
+            ..Default::default()
+        }));
+        terminal.resize(12, 4, 7, 18).unwrap();
+        assert!(terminal.poll_changed().unwrap());
+        assert!(terminal.content().mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(terminal.text().trim_end(), "keep\nlast\nnew");
+        terminal.parser.advance(&mut terminal.term, b"\x1b[?1049l");
+        assert!(!terminal.content().mode.contains(TermMode::ALT_SCREEN));
+        assert_eq!(terminal.text().trim_end(), "one\ntwo\nthree");
+        assert_eq!(terminal.content().cursor.point, Point::new(2.into(), Column(5)));
+    }
+
+    #[test]
+    fn wide_cells_combining_marks_and_selection_keep_their_columns() {
+        use super::super::TerminalFlags;
+
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell::default()));
+        terminal.parser.advance(&mut terminal.term, "日本語e\u{301}!".as_bytes());
+        let content = terminal.content();
+        let cells: Vec<_> = content.display_iter.take(8).collect();
+        assert_eq!(cells[0].c, '日');
+        assert!(cells[0].flags.contains(TerminalFlags::WIDE_CHAR));
+        assert!(cells[1].flags.contains(TerminalFlags::WIDE_CHAR_SPACER));
+        assert_eq!(cells[2].c, '本');
+        assert_eq!(cells[4].c, '語');
+        assert_eq!(cells[6].zerowidth(), Some(['\u{301}'].as_slice()));
+        assert_eq!(cells[7].c, '!');
+        assert_eq!(content.cursor.point.column, Column(8));
+
+        terminal.select(0, 0, false, false);
+        terminal.select(0, 5, true, true);
+        assert_eq!(terminal.selection().as_deref(), Some("日本語"));
+    }
+
+    #[test]
+    fn resize_reaches_pty_and_grid_and_queries_use_current_size() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Calls {
+            resize: Vec<(u16, u16)>,
+            written: Vec<u8>,
+        }
+        struct Spy {
+            input: Vec<u8>,
+            calls: Arc<Mutex<Calls>>,
+        }
+        impl ShellIo for Spy {
+            fn read(&mut self) -> Result<Vec<u8>, String> {
+                Ok(std::mem::take(&mut self.input))
+            }
+            fn write(&mut self, data: &[u8]) -> Result<(), String> {
+                self.calls.lock().unwrap().written.extend_from_slice(data);
+                Ok(())
+            }
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+                self.calls.lock().unwrap().resize.push((cols, rows));
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let mut terminal = ProjectTerminal::new(Box::new(Spy {
+            input: b"\x1b[18t\x1b[6n\x1b[?2004h".to_vec(),
+            calls: calls.clone(),
+        }));
+        terminal.resize(96, 18, 7, 18).unwrap();
+        assert!(terminal.poll_changed().unwrap());
+        assert_eq!(terminal.content().display_iter.count(), 96 * 18);
+        terminal.paste("日本語\n次の行").unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.resize, [(96, 18)]);
+        assert_eq!(calls.written, "\x1b[8;18;96t\x1b[1;1R\x1b[200~日本語\n次の行\x1b[201~".as_bytes());
+    }
+
+    #[test]
+    fn project_key_uses_directory_and_wsl_distro() {
+        let native = ProjectDirectory::new(Path::new("/home/me/app/."), Location::Native).unwrap();
+        assert_eq!(native.cwd, Path::new("/home/me/app"));
+        assert!(native.key().starts_with("native:"));
+
+        let ubuntu = Location::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let wsl = ProjectDirectory::new(Path::new("/home/me/app"), ubuntu).unwrap();
+        let unc = ProjectDirectory::new(
+            Path::new(r"\\wsl.localhost\ubuntu\home\me\app\"),
+            Location::Native,
+        )
+        .unwrap();
+        assert_eq!(wsl.cwd, Path::new("/home/me/app"));
+        assert_eq!(wsl.key(), unc.key());
+        assert_ne!(wsl.key(), native.key());
+        let debian =
+            ProjectDirectory::new(Path::new(r"\\wsl$\Debian\home\me\app"), Location::Native)
+                .unwrap();
+        assert_ne!(wsl.key(), debian.key());
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "hisyocode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hisyocode"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+gpui.workspace = true
+hisyocode-core.workspace = true
+hisyocode-server = { path = "../server" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+gpui = { workspace = true, features = ["test-support"] }
+
+# macOS では Metal シェーダーを実行時に組む。ビルドに Xcode 本体（metal コンパイラ）を要らなくする。
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true, features = ["runtime_shaders"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+] }

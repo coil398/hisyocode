@@ -1,0 +1,71 @@
+# hisyocode
+
+Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧する Tauri 2 アプリ。秘書が常駐する。
+
+このファイルは実装するエージェント向けの約束。セットアップと起動は `AI.md`。秘書ホームは `src-tauri/secretary-agent/AGENTS.md`。
+
+## やるとき
+
+1. ユーザーの日本語をそのまま意図にする。短く直す。メニュー名を発明しない
+2. 機能を足す・変える・消すなら **同じターンで説明書を直す**。後回しにしない
+3. **同じターンでバージョンを上げる**。普通は `npm run ver patch`。まとまった機能だけ `npm run ver minor`。CHANGELOG の `-` を中身に書き換える。ファイル4つを手でずらさない
+4. デモデータは出さない。本物のセッションを読む
+5. 関係ないリファクタをしない
+
+## 説明書（必須）
+
+人が読む: `src-tauri/secretary-agent/skills/guide/docs/使い方.md`  
+秘書が読む: `src-tauri/secretary-agent/skills/guide/SKILL.md`（短い。1200字以内を目安）
+
+| コードの変化 | 説明書 |
+|---|---|
+| 画面・操作・つなぎ方が増えた | 使い方.md に追記 |
+| 名前・手順・場所が変わった | 該当箇所を書き換え |
+| 機能を消した | その節を消す |
+| 要点（エージェント・秘書・OAuth・他PC）が変わった | SKILL.md の箇条書きも直す |
+| 内部だけの直し | 触らない |
+
+口調は既存の短い日本語。未実装を書かない。毎日の自動化が差を見るので、実装した本人が先に直しておく。
+
+## スタック
+
+- フロント: React / Vite / Tailwind。`src/components/hisyocode/`
+- ネイティブ: Tauri 2。`src-tauri/src/`
+- 秘書ランタイム: Pi。ホーム `~/.hisyocode/home`。種は `src-tauri/secretary-agent/`
+- 設定: `~/.hisyocode/` と sqlite。ウィジェットは `widgets.json`
+
+バージョンは semver。`package.json` `Cargo.toml` `tauri.conf.json` `src/lib/hisyocode/version.ts` を揃える。**出す前に必ず上げる**。`npm run ver patch|minor`。0.x は 1.0 まで自由。追加も直しも基本 PATCH。大きい機能だけ MINOR。勝手に 1.0 にしない。`check:rust` が揃っているか見る。
+
+## 日本語
+
+話し言葉。体言止め多め。「済み」「許可待ち」みたいな翻訳調にしない。エラーも短く。
+
+## エージェント
+
+スキャンは `src-tauri/src/scan.rs`。名前にシステムプロンプト（`skills_instructions` 等）を出さない。サブの終了はユーザーがフラグを付ける。トークンはホバーで内訳と概算。
+
+クラウドは OAuth。Google / Notion / Slack も OAuth。クライアントIDが要るものは案内を番号付きで。
+
+## ウィジェット
+
+右レール。DnD で並べ替え。新しいカードは `CATALOG` と rust の `ALL` の両方。設定はカード内の歯車を優先。
+
+リンクはアプリ内ミニブラウザ。⌘/Ctrl クリックだけ外。
+
+## 秘書
+
+スキルは `SKILL.md` が本文。`docs/` は人向け。ON のものだけ会話に載る。使い方スキルは `hisyocode-guide`。`hisyocode help` が説明書を出す。
+
+内部調査は `hisyocode inspect`。バグは調べて `hisyocode bug`（画面付き Issue。送り先は `feedback.rs` の `DEFAULT_REPO`）。エージェント操作は `hisyocode fleet|send|permit|whip`。
+
+## ネットワーク
+
+他PCは bridge。名前と IP を出す。送る・止める・許可も届く。
+
+## 検証
+
+出す前に `npx tsc --noEmit` と `npm run check:rust`。rust の cargo は glib 等が無い環境では `SKIP_CARGO=1`。Linux のローカル sysroot を使うなら `source scripts/linux-sysroot-env.sh` で glib 判定と cargo が通る。実機は `npx tauri dev`（macOS / Linux）。OS ごとの差は `src-tauri/src/sys.rs` に寄せる。古い dev が残っていても 8480 は起動スクリプトが空ける。
+
+ヘッドレス実機は `xvfb-run` だけでは足りない。**`env -u WAYLAND_DISPLAY` も不十分**: GTK は `$XDG_RUNTIME_DIR`(`WSLg` なら `/mnt/wslg/runtime-dir`) 配下の `wayland-0` ソケットを変数なしで自動発見して実画面に繋ぐ。DBus も同じく `/run/user/UID/bus` を自動発見する。確実に隔離するには `GDK_BACKEND=x11 XDG_RUNTIME_DIR=/tmp/空dir DBUS_SESSION_BUS_ADDRESS=/dev/null DISPLAY=:99 XAUTHORITY=<xvfbのクッキー> HISYOCODE_NO_BANNER=1` を全部指定する。Xvfb を自分で立てるなら `Xvfb :99 -screen 0 1600x1000x24` を認証なしで起動すれば XAUTHORITY は要らない。マウスとキーは隔離した Xvfb の窓へ外から送る。`halt`/`permit` は実端末にキーを書くので QA では実行しない。窓が載ったかは `DISPLAY=:99 xwininfo -root -children` で確認できる。
+
+コミットは短く日本語。`main` に push。`coil398/hisyocode`。

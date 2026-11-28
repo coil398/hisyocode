@@ -1,0 +1,948 @@
+use super::*;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+
+use hisyocode_core::{diff_comments, extra, project_meta, settings_layers};
+
+#[derive(Default)]
+pub(super) struct RefreshState {
+    owned_watcher: Option<OwnedWatcher>,
+    first_list_paint: Option<std::time::Instant>,
+    pub revision: u64,
+    home: Option<PathBuf>,
+    detail_busy: bool,
+    detail_available: bool,
+    detail: Option<(ThreadKey, u64)>,
+    prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
+    remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
+    remote_price_busy: bool,
+    pub remote_price: Option<(ThreadKey, Option<f64>)>,
+    pub price: Option<f64>,
+    pub compact_threshold: Option<u64>,
+    thresholds: Arc<Mutex<Thresholds>>,
+    frame_busy: bool,
+    pub frame: FrameData,
+    project_revision: u64,
+    live_busy: bool,
+    schedule_busy: bool,
+    git_busy: bool,
+    pr_busy: BTreeSet<(PathBuf, u64)>,
+    terminals_saving: bool,
+    queue_sending: bool,
+}
+
+type Thresholds = BTreeMap<(Option<PathBuf>, String), Option<u64>>;
+
+struct OwnedWatcher {
+    _watcher: hisyocode_core::watch::OwnedEventWatcher,
+    results: mpsc::Receiver<SessionList>,
+}
+
+impl OwnedWatcher {
+    fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
+        let (finished, results) = mpsc::channel();
+        let watcher = hisyocode_core::watch::start_owned(home.clone(), move || {
+            let started = std::time::Instant::now();
+            let list = session_list::load_owned(&home, supervisor.as_ref());
+            hisyocode_core::dlog::kv("app.owned.load", &[
+                ("n", &list.sessions.len().to_string()),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            finished.send(list).is_ok()
+        })?;
+        hisyocode_core::dlog::kv("app.owned.watch", &[("root", &watcher.root().to_string_lossy())]);
+        Ok(Self { _watcher: watcher, results })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FrameData {
+    pub features: extra::Features,
+    pub resolved: Option<settings_layers::Resolved>,
+    pub projects: project_meta::Store,
+    pub comment_cwd: Option<PathBuf>,
+    pub comments: Vec<diff_comments::DiffComment>,
+    pub settings: crate::settings::PanelData,
+}
+
+impl RootView {
+    pub(super) fn initial_list_pending(&self) -> bool {
+        self.refresh.revision == 0 && self.refresh.owned_watcher.is_some()
+    }
+
+    pub(super) fn start_owned_list(&mut self, home: PathBuf, started: std::time::Instant) {
+        self.refresh.home = Some(home.clone());
+        self.desktop_services = true;
+        match OwnedWatcher::start(home.clone(), self.live.client().supervisor_handle()) {
+            Ok(watcher) => {
+                self.refresh.first_list_paint = Some(started);
+                self.refresh.owned_watcher = Some(watcher);
+            }
+            Err(error) => {
+                hisyocode_core::dlog::err("app.owned.watch", &error.to_string());
+                self.last_error = Some("一覧の変更を見張れない".into());
+                self.list = session_list::load_owned(&home, self.live.client().supervisor_handle().as_ref());
+                self.refresh.revision += 1;
+                self.refresh.first_list_paint = Some(started);
+            }
+        }
+    }
+
+    pub(super) fn log_first_list_paint(&mut self, window: &mut Window) {
+        if self.refresh.revision > 0 {
+            if let Some(started) = self.refresh.first_list_paint.take() {
+                let rows = self.list.sessions.len().to_string();
+                window.on_next_frame(move |_, _| {
+                    hisyocode_core::dlog::kv("app.owned.first-list-paint", &[
+                        ("n", &rows),
+                        ("ms", &started.elapsed().as_millis().to_string()),
+                    ]);
+                });
+            }
+        }
+    }
+
+    pub(super) fn poll_owned_list(&mut self, cx: &mut Context<Self>) {
+        let Some(watcher) = self.refresh.owned_watcher.as_mut() else {
+            return;
+        };
+        let next = match watcher.results.try_recv() {
+            Ok(list) => watcher.results.try_iter().last().unwrap_or(list),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.refresh.owned_watcher = None;
+                self.last_error = Some("一覧を読み直せない".into());
+                cx.notify();
+                return;
+            }
+        };
+        let first = self.refresh.revision == 0;
+        let selected = self.selected_key();
+        let mut old = std::mem::replace(&mut self.list, next);
+        self.refresh.revision += 1;
+        self.reconcile_owned_list();
+        if let Some(key) = selected {
+            if let Some(index) = self.list.index_of(&key) {
+                self.list.select(index);
+                if let Some(detail) = old.take_detail().filter(|detail| ThreadKey::of(detail) == key) {
+                    self.list.set_detail(detail);
+                }
+            }
+        }
+        self.find.refresh(self.list.selected_session());
+        if first && self.term_base.is_some() {
+            self.start_meta_hooks(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn detail_loading(&self, key: &ThreadKey) -> bool {
+        self.desktop_services
+            && (self
+                .refresh
+                .detail
+                .as_ref()
+                .is_none_or(|(loaded, _)| loaded != key)
+                || (self.refresh.detail_available && !self.list.has_detail())
+                || (self.refresh.revision == 0 && !self.refresh.detail_available))
+    }
+
+    pub(super) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
+        if !self.desktop_services || self.refresh.detail_busy {
+            return;
+        }
+        if self.list.selected_session().is_some_and(|session| self.provisional_owned.contains_key(&session.id.0)) {
+            return;
+        }
+        let Some(request) = self.list.detail_request() else {
+            return;
+        };
+        let revision = self.refresh.revision;
+        if self
+            .refresh
+            .detail
+            .as_ref()
+            .is_some_and(|(key, rev)| *key == request.key && *rev == revision)
+            && (!self.refresh.detail_available || self.list.has_detail())
+        {
+            return;
+        }
+        self.refresh.detail_busy = true;
+        let home = self
+            .refresh
+            .home
+            .clone()
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        let supervisor = self.live.client().supervisor_handle();
+        let prices = self.refresh.prices.clone();
+        let thresholds = self.refresh.thresholds.clone();
+        cx.spawn(async move |this, cx| {
+            let key = request.key.clone();
+            let (detail, price, threshold) = cx
+                .background_executor()
+                .spawn(async move {
+                    let detail = request.load(&home, supervisor.as_ref());
+                    let price = detail.as_ref().and_then(|session| {
+                        let prefs = hisyocode_core::model_prefs::load_from(&home);
+                        prices.lock().unwrap().get(session, prefs)
+                    });
+                    let threshold = detail.as_ref().and_then(|session| {
+                        if session.agent != AgentKind::Claude {
+                            return None;
+                        }
+                        let context = session.context.as_ref()?;
+                        context.auto_compact_threshold.or_else(|| {
+                            let model = session.model.model.as_deref();
+                            let max = crate::live::context_window_max(Some(context), model);
+                            let key = (session.cwd.clone(), model.unwrap_or_default().to_owned());
+                            let window =
+                                (*thresholds.lock().unwrap().entry(key).or_insert_with_key(
+                                    |(cwd, model)| {
+                                        hisyocode_core::usage::claude_auto_compact_window(
+                                            cwd.as_deref(),
+                                            model,
+                                        )
+                                    },
+                                ))?;
+                            hisyocode_core::usage::claude_threshold(window, max)
+                        })
+                    });
+                    (detail, price, threshold)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.detail_busy = false;
+                if root.selected_key().as_ref() == Some(&key) {
+                    root.refresh.detail_available = detail.is_some();
+                    if let Some(detail) = detail {
+                        root.list.set_detail(detail);
+                    }
+                    root.refresh.detail = Some((key, revision));
+                    root.refresh.price = price;
+                    root.refresh.compact_threshold = threshold;
+                    root.find.refresh(root.list.selected_session());
+                    root.refresh_suggestions();
+                    if revision > 0 {
+                        root.flush_queue_background(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_remote_price(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.remote_price_busy {
+            return;
+        }
+        let Some((remote, thread)) = self.selected_remote() else {
+            return;
+        };
+        let Some(session) = remote.session_ref(thread) else {
+            return;
+        };
+        let key = remote.key(thread);
+        let prices = self.refresh.remote_prices.clone();
+        self.refresh.remote_price_busy = true;
+        cx.spawn(async move |this, cx| {
+            let price = cx
+                .background_executor()
+                .spawn(async move {
+                    prices
+                        .lock()
+                        .unwrap()
+                        .get(&session, hisyocode_core::model_prefs::load())
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.remote_price_busy = false;
+                if root.displayed_key().as_ref() == Some(&key) {
+                    if root.refresh.remote_price.as_ref() != Some(&(key.clone(), price)) {
+                        root.refresh.remote_price = Some((key, price));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_frame(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.frame_busy {
+            return;
+        }
+        self.refresh.frame_busy = true;
+        let home = self
+            .refresh
+            .home
+            .clone()
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        let cwd = self.active_cwd();
+        let comment_cwd = self
+            .list
+            .selected_session()
+            .and_then(|session| session.cwd.clone());
+        let settings_open = self.settings.open;
+        let settings_cwd = settings_open.then(|| self.settings_project_path()).flatten();
+        let project_revision = self.refresh.project_revision;
+        cx.spawn(async move |this, cx| {
+            let mut frame = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
+                    let mut features = extra::get_in(&home);
+                    resolved.apply_to(&mut features);
+                    let projects = project_meta::load(&home);
+                    let comments = comment_cwd
+                        .as_deref()
+                        .map(|cwd| diff_comments::list(&home, cwd))
+                        .unwrap_or_default();
+                    let settings = if settings_open {
+                        crate::settings::PanelData::load(&home, settings_cwd.as_deref())
+                    } else {
+                        Default::default()
+                    };
+                    FrameData {
+                        features,
+                        resolved: Some(resolved),
+                        projects,
+                        comment_cwd,
+                        comments,
+                        settings,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.frame_busy = false;
+                if root.refresh.project_revision != project_revision {
+                    frame.projects = std::mem::take(&mut root.refresh.frame.projects);
+                }
+                root.refresh.frame = frame;
+                let features = &root.refresh.frame.features;
+                root.sidebar.auto_settle_enabled = features.auto_settle;
+                root.live
+                    .enable_os_notify(features.notify && root.term_base.is_some());
+                root.refresh_suggestions();
+                root.auto_compact_background(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_live(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.live_busy {
+            return;
+        }
+        self.refresh.live_busy = true;
+        let poll = self.live.begin_poll();
+        cx.spawn(async move |this, cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move { poll.fetch() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.live_busy = false;
+                let before = root.live.pending.clone();
+                let usage = root.live.usage.clone();
+                let threads = root.live.threads.clone();
+                if !root.live.finish_poll(snapshot) {
+                    return;
+                }
+                let provisional = root.refresh_provisional_owned();
+                if root.sync_announce() || root.live.pending != before || root.live.usage != usage || root.live.threads != threads || provisional {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_schedule_background(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.schedule_busy {
+            return;
+        }
+        let Some(cwd) = self.active_cwd() else {
+            return;
+        };
+        self.refresh.schedule_busy = true;
+        let now = self.sidebar.now_ms;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { run_schedule(&cwd, now) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.schedule_busy = false;
+                if let Some((action, label)) = result {
+                    root.last_action = Some(action);
+                    root.last_schedule = Some(label);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_pr_watches(&mut self, ticks: u64, cx: &mut Context<Self>) {
+        for watch in &self.pr_watches {
+            let key = (watch.cwd.clone(), watch.number);
+            if ticks < self.pr_watch_next_tick.get(&key).copied().unwrap_or(0)
+                || !self.refresh.pr_busy.insert(key.clone())
+            {
+                continue;
+            }
+            self.pr_watch_next_tick
+                .insert(key.clone(), ticks.wrapping_add(120));
+            cx.spawn(async move |this, cx| {
+                let (cwd, number) = key;
+                let poll_cwd = cwd.clone();
+                let status = cx
+                    .background_executor()
+                    .spawn(async move { hisyocode_core::pr_open::status(&poll_cwd, Some(number)) })
+                    .await;
+                let notice = this.update(cx, |root, cx| {
+                    root.refresh.pr_busy.remove(&(cwd.clone(), number));
+                    let status = status.ok()?;
+                    let index = root
+                        .pr_watches
+                        .iter()
+                        .position(|watch| watch.cwd == cwd && watch.number == number)?;
+                    if matches!(status.state.as_str(), "MERGED" | "CLOSED") {
+                        root.pr_watches.remove(index);
+                        root.pr_watch_next_tick.remove(&(cwd, number));
+                        return None;
+                    }
+                    let event = root.pr_watches[index].step(&status)?;
+                    use hisyocode_core::notify::Kind;
+                    use hisyocode_core::pr_watch::WatchEvent;
+                    let (kind, text) = match event {
+                        WatchEvent::ChecksDone { passed, failed } if failed.is_empty() => (
+                            Kind::Completed,
+                            format!("PR #{number}: チェック完了（通過 {passed}）"),
+                        ),
+                        WatchEvent::ChecksDone { failed, .. } => (
+                            Kind::Failed,
+                            format!("PR #{number}: チェック失敗 {}", failed.join(", ")),
+                        ),
+                        WatchEvent::ReviewChanged(value) => (
+                            Kind::Other,
+                            format!(
+                                "PR #{number}: レビュー {}",
+                                if value.is_empty() { "更新" } else { &value },
+                            ),
+                        ),
+                    };
+                    root.fill.note(text.clone());
+                    cx.notify();
+                    (root.refresh.frame.features.notify && hisyocode_core::notify::os_enabled()).then_some((kind, text))
+                });
+                if let Ok(Some((kind, text))) = notice {
+                    cx.background_executor()
+                        .spawn(async move {
+                            use hisyocode_core::notify::{self, OsSink};
+                            notify::post(true, &mut OsSink, kind, &text);
+                        })
+                        .detach();
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn refresh_git_background(&mut self, cx: &mut Context<Self>) {
+        let cwd = self
+            .list
+            .selected_session()
+            .and_then(|session| session.cwd.clone());
+        if cwd != self.git_status_cwd {
+            self.git_status = None;
+        }
+        let Some(cwd) = cwd else {
+            return;
+        };
+        if self.refresh.git_busy
+            || (self.git_status_cwd.as_ref() == Some(&cwd)
+                && self.git_status.is_some()
+                && self.sidebar.now_ms.saturating_sub(self.git_status_at) < 3_000)
+        {
+            return;
+        }
+        self.refresh.git_busy = true;
+        cx.spawn(async move |this, cx| {
+            let (cwd, status) = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = git_status(&cwd);
+                    (cwd, status)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.git_busy = false;
+                if root
+                    .list
+                    .selected_session()
+                    .and_then(|session| session.cwd.as_ref())
+                    == Some(&cwd)
+                {
+                    root.git_status_cwd = Some(cwd);
+                    root.git_status = Some(status);
+                    root.git_status_at = root.sidebar.now_ms;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_terminals_background(&mut self, cx: &mut Context<Self>) {
+        for terminal in self.login_terminals.values_mut() {
+            let _ = terminal.poll(); // PTY の読み取りはノンブロッキング。
+        }
+        if self.refresh.terminals_saving || self.login_terminals.is_empty() {
+            return;
+        }
+        let Some(home) = self.term_base.clone() else {
+            return;
+        };
+        let saved: Vec<_> = self
+            .login_terminals
+            .values()
+            .map(|terminal| terminal.saved())
+            .collect();
+        self.refresh.terminals_saving = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    for entry in saved {
+                        let _ = hisyocode_core::terminal::save(&home, &entry);
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.terminals_saving = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+pub(super) fn git_status(cwd: &Path) -> GitStatusView {
+    let ctx = hisyocode_core::checkpoint::git_context(cwd);
+    GitStatusView {
+        branch: ctx.as_ref().and_then(|ctx| ctx.branch.clone()),
+        worktree: ctx.and_then(|ctx| ctx.worktree),
+        changes: hisyocode_core::checkpoint::working_changes(cwd),
+        ahead_behind: hisyocode_core::checkpoint::ahead_behind(cwd),
+    }
+}
+
+pub(super) fn run_schedule(
+    cwd: &Path,
+    now: u64,
+) -> Option<(hisyocode_core::project_actions::ActionOutput, String)> {
+    use hisyocode_core::{project_actions, schedule};
+    let jobs = schedule::load(cwd);
+    let mut result = None;
+    for due in schedule::due(&jobs, now) {
+        let current = schedule::load(cwd);
+        let Some(job) = current.jobs.iter().find(|job| job.id == due.id) else {
+            continue;
+        };
+        if let Ok(out) = project_actions::run(cwd, &job.action_id) {
+            result = Some((out, format!("実行 {}", job.id)));
+        }
+        let _ = schedule::advance(cwd, &job.id, now);
+    }
+    result
+}
+
+impl RefreshState {
+    pub(super) fn update_project(&mut self, meta: project_meta::ProjectMeta) {
+        let projects = &mut self.frame.projects.projects;
+        if let Some(row) = projects.iter_mut().find(|row| row.path == meta.path) {
+            *row = meta;
+        } else {
+            projects.push(meta);
+        }
+        self.project_revision += 1;
+    }
+
+    pub fn price_for(&self, key: &ThreadKey) -> Option<f64> {
+        self.detail
+            .as_ref()
+            .filter(|(loaded, _)| loaded == key)
+            .and(self.price)
+    }
+
+    pub fn compact_threshold_for(&self, key: &ThreadKey) -> Option<u64> {
+        self.detail
+            .as_ref()
+            .filter(|(loaded, _)| loaded == key)
+            .and(self.compact_threshold)
+    }
+}
+
+pub(super) struct QueueWriter {
+    sender: Option<mpsc::Sender<(QueueStore, Option<mpsc::Sender<()>>)>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl QueueWriter {
+    pub fn save(&self, queue: QueueStore, done: Option<mpsc::Sender<()>>) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send((queue, done));
+        }
+    }
+}
+
+impl Drop for QueueWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl RootView {
+    pub(super) fn start_queue_writer(&mut self, home: PathBuf) {
+        let (sender, snapshots) = mpsc::channel::<(QueueStore, Option<mpsc::Sender<()>>)>();
+        let worker = std::thread::spawn(move || {
+            while let Ok((queue, done)) = snapshots.recv() {
+                if let Err(error) = queue.save(&home) {
+                    hisyocode_core::dlog::err("queue.save", error);
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
+        });
+        self.queue_writer = Some(QueueWriter {
+            sender: Some(sender),
+            worker: Some(worker),
+        });
+    }
+
+    pub(super) fn start_desktop_services(&mut self, cx: &mut Context<Self>) {
+        self.live = LivePanel::desktop();
+        let client = self.live.client();
+        let home = self
+            .term_base
+            .clone()
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        cx.spawn(async move |this, cx| {
+            let (providers, locations, skills) = cx
+                .background_executor()
+                .spawn(async move {
+                    let providers = client.providers();
+                    let locations = client.locations();
+                    let skills = if extra::get_in(&home).skills {
+                        hisyocode_core::skills::list()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|skill| skill.enabled)
+                            .map(|skill| (skill.id, skill.description))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (providers, locations, skills)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                match providers {
+                    Ok(providers) => root.live.providers = providers,
+                    Err(error) => root.live.last_error = Some(error),
+                }
+                match locations {
+                    Ok(locations) => {
+                        root.live.locations = locations;
+                        if root.settings.open && root.settings.page() == crate::settings::Page::Providers {
+                            root.extend_provider_status(cx);
+                        }
+                    }
+                    Err(error) => root.live.last_error = Some(error),
+                }
+                root.slash_skills = skills;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_meta_hooks(&mut self, cx: &mut Context<Self>) {
+        let Some(home) = self.term_base.clone() else {
+            return;
+        };
+        let before = self.sidebar.store.clone();
+        let now = self.sidebar.now_ms;
+        let sessions = self.list.sessions.clone();
+        let cwd = self.active_cwd();
+        cx.spawn(async move |this, cx| {
+            let (before, after, auto_settle) = cx
+                .background_executor()
+                .spawn(async move {
+                    let features = settings_layers::resolve_in(&home, cwd.as_deref());
+                    let mut after = before.clone();
+                    for session in &sessions {
+                        let _ = hisyocode_core::titles::apply_auto(
+                            session,
+                            &mut after,
+                            features.auto_title.value,
+                            now,
+                        );
+                    }
+                    hisyocode_core::prlink::refresh(
+                        &sessions,
+                        &mut after,
+                        features.auto_pr_link.value,
+                        now,
+                        &hisyocode_core::prlink::SystemGh,
+                    );
+                    let _ = hisyocode_core::events::prune(
+                        &home,
+                        now,
+                        hisyocode_core::events::Retention::default(),
+                    );
+                    (before, after, features.auto_settle.value)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                let mut changed = false;
+                for (key, meta) in after.threads {
+                    let old = before.threads.get(&key);
+                    if root.sidebar.store.threads.get(&key) != old || old == Some(&meta) {
+                        continue;
+                    }
+                    root.sidebar.store.threads.insert(key, meta);
+                    changed = true;
+                }
+                if changed {
+                    root.sidebar.persist_now();
+                }
+                root.sidebar.auto_settle_enabled = auto_settle;
+                root.sidebar.auto_settle(&root.list.sessions);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_pending_folder(&mut self, cx: &mut Context<Self>) {
+        if self.pending_open.is_none() {
+            return;
+        }
+        if self.pending_open_frames < 16 {
+            self.pending_open_frames += 1;
+            return;
+        }
+        let Some(path) = self.pending_open.take() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let folder = cx
+                .background_executor()
+                .spawn(async move {
+                    let folder = if path.is_file() {
+                        path.parent().unwrap_or(&path)
+                    } else {
+                        &path
+                    };
+                    folder.exists().then(|| folder.display().to_string())
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(cwd) = folder {
+                    if root.open_fresh_local_folder(cwd).is_ok() {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn auto_compact_background(&mut self, cx: &mut Context<Self>) {
+        if !self.refresh.frame.features.auto_compact {
+            self.auto_compacted.clear();
+            return;
+        }
+        let targets = self.auto_compact_targets(self.refresh.frame.features.clone());
+        if targets.is_empty() {
+            return;
+        }
+        self.auto_compacted
+            .extend(targets.iter().map(|(id, _)| id.clone()));
+        let client = self.live.client();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    targets
+                        .into_iter()
+                        .map(|(id, thread)| (id, client.compact(&thread)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                for (id, result) in results {
+                    if result.is_ok() {
+                        root.did_auto_compact(id);
+                    } else {
+                        root.auto_compacted.remove(&id);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
+        if self.new_thread.open || self.refresh.queue_sending || self.is_selected_busy() || self.remote_selected.is_some() {
+            return;
+        }
+        let Some(key) = self.selected_key() else {
+            return;
+        };
+        let Some(next) = self.queue.next_to_send(&key, ThreadState::Idle) else {
+            return;
+        };
+        let options = self.composer_turn_options();
+        let (thread, options_applied_on_resume) = match self.prepare_local_send(&next.text, &options) {
+            Ok(target) => target,
+            Err(error) => {
+                self.queue.hold(&key);
+                self.persist_queue();
+                self.fill.announce(hisyocode_core::announce::error(&error));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(item) = self.queue.take_next(&key, ThreadState::Idle) else {
+            return;
+        };
+        self.composer.set_draft(item.text.clone());
+        let saved = self.queue_writer.as_ref().map(|writer| {
+            let (done, saved) = mpsc::channel();
+            writer.save(self.queue.clone(), Some(done));
+            saved
+        });
+        let client = self.live.client();
+        let text = self.composer.draft.clone();
+        let images = self.composer.image_paths();
+        self.refresh.queue_sending = true;
+        let draft = self.composer.draft.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(saved) = saved {
+                        let _ = saved.recv();
+                    }
+                    let options = if options_applied_on_resume { TurnOptions::default() } else { options };
+                    LivePanel::send_input_with_options(client.as_ref(), &thread, &text, &images, &options)
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.queue_sending = false;
+                match result {
+                    Ok(()) if !root.new_thread.open && root.composer.draft == draft => {
+                        let _ = root.composer.take_sent();
+                    }
+                    Ok(()) => {}
+                    Err(error) => {
+                        root.queue.requeue_front(item);
+                        root.persist_queue();
+                        root.last_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod owned_watch_tests {
+    use super::*;
+    use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent};
+    use hisyocode_core::event_replay::{self, MetaHint};
+    use std::io::Write;
+    use std::time::Duration;
+
+    #[test]
+    fn app_watcher_loads_owned_history_and_ignores_provider_roots() {
+        let home = super::super::tests::temp_home("owned-watch");
+        let claude = home.join(".claude/projects/proj/external-claude.jsonl");
+        let codex = home.join(".codex/sessions/2026/11/28/rollout-2026-11-28T12-00-00-external.jsonl");
+        let child = home.join(".claude/projects/proj/native-owned/subagents/agent-provider-child.jsonl");
+        for (path, row) in [
+            (&claude, r#"{"type":"user","sessionId":"external-claude","cwd":"/external/claude","message":{"role":"user","content":"external Claude"}}"#),
+            (&codex, r#"{"timestamp":"2026-11-28T12:00:00Z","type":"session_meta","payload":{"id":"external-codex","cwd":"/external/codex"}}"#),
+            (&child, r#"{"type":"user","sessionId":"native-owned","agentId":"provider-child","cwd":"/owned","message":{"role":"user","content":"provider child"}}"#),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{row}\n")).unwrap();
+        }
+
+        let mut rollout = std::fs::OpenOptions::new().append(true).open(&codex).unwrap();
+        writeln!(rollout, "{}", r#"{"timestamp":"2026-11-28T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"external Codex"}]}}"#).unwrap();
+
+        let event = |seq, event| ThreadEvent {
+            thread_id: ThreadId("h-owned".into()),
+            seq,
+            at_ms: seq,
+            event,
+        };
+        event_replay::persist(&home, &event(1, AgentEvent::Started {
+            native_session_id: "native-owned".into(),
+            model: "demo".into(),
+        }), Some(&MetaHint {
+            agent: "claude".into(),
+            cwd: Some("/owned".into()),
+            ..Default::default()
+        })).unwrap();
+
+        event_replay::persist(&home, &event(2, AgentEvent::Item {
+            turn_id: "turn-1".into(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage, text: "owned prompt".into(), exit_code: None, outcome: None,
+        }), None).unwrap();
+
+        let mut list = session_list::load_owned(&home, None);
+        assert_eq!(list.sessions.len(), 1);
+        list.select(0);
+        let detail = list.detail_request().unwrap().load(&home, None).unwrap();
+        assert_eq!(detail.id.0, "h-owned");
+        assert_eq!(detail.title.as_deref(), Some("owned prompt"));
+        assert_eq!(detail.cwd.as_deref(), Some(Path::new("/owned")));
+
+        let watcher = OwnedWatcher::start(home.clone(), None).unwrap();
+        assert_eq!(watcher._watcher.root(), hisyocode_core::events::events_dir(&home));
+        let initial = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(initial.sessions.len(), 1);
+        assert_eq!(initial.sessions[0].id.0, "h-owned");
+        let mut root = RootView::with_sessions(initial.sessions);
+        root.dispatch("palette.open").unwrap();
+        root.type_text("external");
+        assert!(root.palette.items.iter().all(|item| item.thread_key.is_none()));
+
+        for path in [claude, codex, child] {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file, "{{}}").unwrap();
+        }
+        assert!(matches!(watcher.results.recv_timeout(Duration::from_millis(650)),
+            Err(mpsc::RecvTimeoutError::Timeout)));
+
+        event_replay::persist(&home, &event(3, AgentEvent::Title { title: "app updated".into() }), None).unwrap();
+        let updated = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(updated.sessions.len(), 1);
+        assert_eq!(updated.sessions[0].title.as_deref(), Some("app updated"));
+        drop(watcher);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}

@@ -1,0 +1,92 @@
+//! 箱で足す UI の小さな既定。Features の構造体リテラルは増やさない。
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderChoice {
+    pub cwd: String,
+    pub location: crate::agent::location::Location,
+    pub remote: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPrefs {
+    /// 実行中の見出しを出す。
+    #[serde(default = "show_working_by_default")]
+    pub show_working: bool,
+    /// Steer を既定にする。cap が無いときは使わない。
+    #[serde(default)]
+    pub prefer_steer: bool,
+    /// 最後に開いた設定のカテゴリ。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub settings_page: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_folder: Option<FolderChoice>,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            show_working: show_working_by_default(),
+            prefer_steer: false,
+            settings_page: String::new(),
+            last_folder: None,
+        }
+    }
+}
+
+fn show_working_by_default() -> bool { true }
+
+fn path(home: &Path) -> PathBuf {
+    home.join(".hisyocode").join("ui-prefs.json")
+}
+
+pub fn load(home: &Path) -> UiPrefs {
+    let Ok(raw) = fs::read_to_string(path(home)) else {
+        return UiPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
+    let dest = path(home);
+    if let Some(dir) = dest.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(
+        dest,
+        serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hisyocode-uiprefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn running_heading_defaults_on_and_round_trips() {
+        let home = tmp();
+        assert!(load(&home).show_working);
+        let mut prefs = UiPrefs::default();
+        prefs.show_working = false;
+        save(&home, &prefs).unwrap();
+        assert!(!load(&home).show_working);
+        let _ = fs::remove_dir_all(&home);
+    }
+}

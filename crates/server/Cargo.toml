@@ -1,0 +1,21 @@
+[package]
+name = "hisyocode-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hisyocode-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+tungstenite = "0.26"
+x25519-dalek = { version = "2", features = ["getrandom", "zeroize", "static_secrets", "reusable_secrets"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+zeroize = "1"
+
+[dev-dependencies]
+hisyocode-relay = { path = "../relay" }

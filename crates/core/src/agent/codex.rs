@@ -1,0 +1,2170 @@
+//! Codex app-server アダプタ。
+//!
+//! 通信は stdio の改行区切り JSON-RPC（`jsonrpc` フィールドなし、`WireStyle::Lite`）。
+//! メソッド名と形はインストール済み CLI（codex-cli 0.160.1）の
+//! `codex app-server generate-json-schema` に合わせる。子プロセスは
+//! `location::build_launch` 経由でのみ起動する（WSL 対応）。
+//!
+//! 認証は起動した `codex` 自身に任せる。他ツールの認証ファイルは読まない。
+//! 利用上限は `account/rateLimits/read` の成功応答と
+//! `account/rateLimits/updated` 通知だけから取る。失敗したら何も出さず、
+//! Supervisor 側は `UsageState::Unknown` のままになる。
+//!
+//! ## PermissionMode の対応
+//!
+//! | hisyocode            | approvalPolicy | sandbox              | approvalsReviewer |
+//! |------------------|----------------|----------------------|-------------------|
+//! | Supervised       | untrusted      | read-only            | user              |
+//! | AutoEdits        | on-request     | workspace-write      | user              |
+//! | Auto             | never          | workspace-write      | user              |
+//! | FullAccess       | never          | danger-full-access   | user              |
+//!
+//! Supervised と AutoEdits は承認を hisyocode へ届ける。Auto と FullAccess は
+//! スキーマの `never` のため承認要求は来ない。
+//!
+//! ## 未検証（サインイン済みアカウントが要る）
+//!
+//! 実ターンの完了、承認の往復、`account/rateLimits/updated` の実値。
+//! 箱では未認証の initialize と thread/start、および rateLimits/read の
+//! 認証エラーまでを確認した（フィクスチャを同梱）。
+
+use std::collections::HashMap;
+use std::env;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::location::{build_launch, CommandSpec, HostOs, Location};
+use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
+use super::{
+    prompt::PromptPart,
+    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemOutcome, ItemPhase,
+    ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
+    TurnOutcome,
+};
+use crate::session::{PermissionMode, TokenUsage};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(15);
+const THREAD_TIMEOUT: Duration = Duration::from_secs(15);
+const TURN_TIMEOUT: Duration = Duration::from_secs(15);
+const RATE_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+const CLIENT_NAME: &str = "hisyocode";
+
+/// `item/permissions/requestApproval` に deny 相当の列挙が無いので、
+/// Decline / Cancel は空の権限プロファイルを返す（追加権限を与えない）。
+/// `item/tool/requestUserInput` の実回答は `answer_input`（公式 answers マップ）。拒否・取消は空の answers。
+pub struct CodexAdapter;
+
+impl Default for CodexAdapter {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl CodexAdapter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Adapter for CodexAdapter {
+    fn id(&self) -> ProviderId {
+        ProviderId("codex".into())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: true,
+            fork: true,
+            steer: true,
+            interrupt: true,
+            rollback: true,
+            subagents: false,
+            approvals: true,
+            rate_limits: true,
+            models: true,
+            images: true,
+        }
+    }
+
+    fn probe(&self) -> Availability {
+        match find_in_path("codex") {
+            Some(path) => match version_of(&path) {
+                Ok(version) => Availability::Ready { version },
+                Err(reason) => Availability::Broken { reason },
+            },
+            None => match super::location::find_program_in_wsl("codex") {
+                Some(found) => Availability::Ready {
+                    version: found.availability_version(),
+                },
+                None => Availability::Missing,
+            },
+        }
+    }
+
+    fn start(
+        &self,
+        params: StartParams,
+        events: Sender<AgentEvent>,
+    ) -> Result<Box<dyn Live>, AgentError> {
+        start_live(params, events)
+    }
+}
+
+struct LiveState {
+    native_id: Option<String>,
+    current_turn: Option<String>,
+    pending: HashMap<String, PendingApproval>,
+    decisions: HashMap<String, ApprovalDecision>,
+    unknown: AtomicU64,
+    stopped: bool,
+}
+
+struct PendingApproval {
+    id: Value,
+    method: String,
+    params: Value,
+}
+
+struct CodexLive {
+    rpc: Arc<RpcClient>,
+    state: Arc<Mutex<LiveState>>,
+    effort: Option<String>,
+    location: Location,
+}
+
+impl Live for CodexLive {
+    fn native_session_id(&self) -> Option<String> {
+        lock(&self.state).native_id.clone()
+    }
+
+    fn supports_images(&self) -> bool { true }
+
+    fn send(&self, text: &str) -> Result<(), AgentError> {
+        self.start_turn(text)
+    }
+
+    fn send_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
+        self.start_turn_parts(parts, &super::TurnOptions::default())
+    }
+
+    fn send_prompt_with_options(&self, parts: &[PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
+        self.start_turn_parts(parts, options)
+    }
+
+    fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
+        let objective = objective.trim();
+        if objective.is_empty() {
+            return Err(AgentError::Rejected {
+                message: "目標が空".into(),
+            });
+        }
+        let thread_id = self.thread_id()?;
+        self.rpc
+            .request(
+                "thread/goal/set",
+                serde_json::json!({ "threadId": thread_id, "objective": objective }),
+                TURN_TIMEOUT,
+            )
+            .map_err(map_rpc)?;
+        Ok(())
+    }
+
+    fn compact(&self) -> Result<(), AgentError> {
+        let thread_id = self.thread_id()?;
+        self.rpc
+            .request(
+                "thread/compact/start",
+                serde_json::json!({ "threadId": thread_id }),
+                TURN_TIMEOUT,
+            )
+            .map_err(map_rpc)?;
+        Ok(())
+    }
+
+    fn revert(&self, before_turn_id: &str) -> Result<(), AgentError> {
+        let (method, params) = thread_revert_params(&self.thread_id()?, before_turn_id)?;
+        self.rpc
+            .request(method, params, TURN_TIMEOUT)
+            .map_err(map_rpc)?;
+        Ok(())
+    }
+
+    fn set_name(&self, name: &str) -> Result<(), AgentError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AgentError::Rejected {
+                message: "タイトルが空".into(),
+            });
+        }
+        let thread_id = self.thread_id()?;
+        self.rpc
+            .request(
+                "thread/name/set",
+                serde_json::json!({ "threadId": thread_id, "name": name }),
+                TURN_TIMEOUT,
+            )
+            .map_err(map_rpc)?;
+        Ok(())
+    }
+
+    fn steer(&self, text: &str) -> Result<(), AgentError> {
+        let (thread_id, turn_id) = self.ids_for_turn()?;
+        let params = turn_steer_params(&thread_id, &turn_id, text);
+        self.rpc
+            .request("turn/steer", params, TURN_TIMEOUT)
+            .map_err(map_rpc)?;
+        Ok(())
+    }
+
+    fn interrupt(&self) -> Result<(), AgentError> {
+        let (thread_id, turn_id) = self.ids_for_turn()?;
+        let params = turn_interrupt_params(&thread_id, &turn_id);
+        self.rpc
+            .request("turn/interrupt", params, TURN_TIMEOUT)
+            .map_err(map_rpc)?;
+        Ok(())
+    }
+
+    fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError> {
+        let pending = {
+            let mut state = lock(&self.state);
+            let pending = state
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: approval_id.to_string(),
+                })?;
+            state.decisions.insert(approval_id.to_string(), decision);
+            pending
+        };
+        let result = decision_payload(&pending.method, decision, &pending.params);
+        self.rpc.respond(&pending.id, result).map_err(map_rpc)
+    }
+
+    fn answer_input(
+        &self,
+        approval_id: &str,
+        answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), AgentError> {
+        let pending = {
+            let mut state = lock(&self.state);
+            state
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: approval_id.to_string(),
+                })?
+        };
+        if pending.method != "item/tool/requestUserInput" {
+            let mut state = lock(&self.state);
+            state.pending.insert(approval_id.to_string(), pending);
+            return Err(AgentError::Rejected {
+                message: "not a user input request".into(),
+            });
+        }
+        self.rpc
+            .respond(&pending.id, user_input_response(answers))
+            .map_err(map_rpc)
+    }
+
+    fn stop(&self) -> Result<(), AgentError> {
+        {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Ok(());
+            }
+            state.stopped = true;
+        }
+        self.rpc.stop(STOP_GRACE)
+    }
+}
+
+impl Drop for CodexLive {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+impl CodexLive {
+    fn ids_for_turn(&self) -> Result<(String, String), AgentError> {
+        let state = lock(&self.state);
+        if state.stopped {
+            return Err(AgentError::NotRunning);
+        }
+        let thread_id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
+        let turn_id = state.current_turn.clone().ok_or(AgentError::NotRunning)?;
+        Ok((thread_id, turn_id))
+    }
+
+    fn start_turn(&self, text: &str) -> Result<(), AgentError> {
+        self.send_prompt(&[PromptPart::Text(text.to_string())])
+    }
+
+    fn start_turn_parts(&self, parts: &[PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
+        let thread_id = self.thread_id()?;
+        let effort = options.effort.as_deref().or_else(|| {
+            if options.model.is_none() { self.effort.as_deref() } else { None }
+        });
+        let mut params = turn_start_params_from_parts(&thread_id, parts, effort, &self.location)?;
+        if let Some(model) = &options.model {
+            params["model"] = json!(model);
+        }
+        if let Some(mode) = &options.permission_mode {
+            let (approval, sandbox) = permission_policy(mode);
+            let sandbox = match sandbox {
+                "read-only" => "readOnly",
+                "workspace-write" => "workspaceWrite",
+                _ => "dangerFullAccess",
+            };
+            params["approvalPolicy"] = json!(approval);
+            params["sandboxPolicy"] = json!({"type": sandbox});
+        }
+        let result = self
+            .rpc
+            .request("turn/start", params, TURN_TIMEOUT)
+            .map_err(map_rpc)?;
+        if let Some(id) = result
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+        {
+            lock(&self.state).current_turn = Some(id.to_string());
+        }
+        Ok(())
+    }
+
+    fn thread_id(&self) -> Result<String, AgentError> {
+        let state = lock(&self.state);
+        if state.stopped {
+            return Err(AgentError::NotRunning);
+        }
+        state.native_id.clone().ok_or(AgentError::NotRunning)
+    }
+}
+fn start_live(
+    params: StartParams,
+    events: Sender<AgentEvent>,
+) -> Result<Box<dyn Live>, AgentError> {
+    if params.resume_native_id.is_some() && params.fork_from_native_id.is_some() {
+        return Err(AgentError::Protocol {
+            message: "resume and fork cannot both be set".into(),
+        });
+    }
+    let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, HostOs::current())
+        .map_err(|err| AgentError::Io {
+            message: err.to_string(),
+        })?;
+    let env = match &params.location {
+        Location::Wsl { distro } => super::location::wsl_login_path(distro)
+            .map(|path| vec![("PATH".to_string(), path)])
+            .unwrap_or_default(),
+        Location::Native => Vec::new(),
+    };
+    let launch = build_launch(
+        &params.location,
+        &CommandSpec {
+            program: "codex".into(),
+            args: vec!["app-server".into()],
+            cwd: Some(cwd.clone()),
+            env,
+        },
+        HostOs::current(),
+    )
+    .map_err(|err| AgentError::Io {
+        message: err.to_string(),
+    })?;
+    let rpc = Arc::new(RpcClient::spawn(&launch, WireStyle::Lite)?);
+    let incoming = match rpc.take_incoming() {
+        Some(rx) => rx,
+        None => {
+            let _ = rpc.stop(Duration::ZERO);
+            return Err(AgentError::Io {
+                message: "incoming receiver missing".into(),
+            });
+        }
+    };
+
+    if let Err(err) = handshake(&rpc) {
+        return Err(rpc.failed_start(err));
+    }
+
+    let native_id = match handshake_thread(&rpc, &params, &cwd) {
+        Ok(v) => v,
+        Err(err) => return Err(rpc.failed_start(err)),
+    };
+
+    let _ = events.send(AgentEvent::Started {
+        native_session_id: native_id.id.clone(),
+        model: native_id.model.clone(),
+    });
+
+    let state = Arc::new(Mutex::new(LiveState {
+        native_id: Some(native_id.id),
+        current_turn: None,
+        pending: HashMap::new(),
+        decisions: HashMap::new(),
+        unknown: AtomicU64::new(0),
+        stopped: false,
+    }));
+
+    let pump_rpc = Arc::clone(&rpc);
+    let pump_state = Arc::clone(&state);
+    let pump_events = events.clone();
+    let _ = thread::Builder::new()
+        .name("codex-pump".into())
+        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events));
+
+    let rate_rpc = Arc::clone(&rpc);
+    let rate_events = events.clone();
+    let _ = thread::Builder::new()
+        .name("codex-rate".into())
+        .spawn(move || read_rate_limits(rate_rpc, rate_events));
+
+    let live = CodexLive { rpc, state, effort: params.effort.clone(), location: params.location.clone() };
+    if let Some(prompt) = params.initial_prompt.as_deref() {
+        if let Err(err) = live.start_turn(prompt) {
+            let _ = live.stop();
+            return Err(err);
+        }
+    }
+    Ok(Box::new(live))
+}
+
+struct OpenedThread {
+    id: String,
+    model: String,
+}
+
+pub(crate) fn handshake(rpc: &RpcClient) -> Result<(), AgentError> {
+    rpc.request("initialize", initialize_params(), INIT_TIMEOUT)
+        .map_err(map_rpc)?;
+    rpc.notify("initialized", json!({})).map_err(map_rpc)?;
+    Ok(())
+}
+
+fn handshake_thread(
+    rpc: &RpcClient,
+    params: &StartParams,
+    cwd: &str,
+) -> Result<OpenedThread, AgentError> {
+    let (method, body) = thread_open_params(params, cwd);
+    let result = rpc.request(method, body, THREAD_TIMEOUT).map_err(map_rpc)?;
+    parse_thread_open(&result)
+}
+
+fn parse_thread_open(result: &Value) -> Result<OpenedThread, AgentError> {
+    let thread = result.get("thread").unwrap_or(result);
+    let id = thread
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AgentError::Protocol {
+            message: "thread/start response missing thread.id".into(),
+        })?;
+    let model = result
+        .get("model")
+        .and_then(Value::as_str)
+        .or_else(|| thread.get("model").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    Ok(OpenedThread {
+        id: id.to_string(),
+        model,
+    })
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "clientInfo": {
+            "name": CLIENT_NAME,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "capabilities": {}
+    })
+}
+
+fn thread_revert_params(thread_id: &str, before_turn_id: &str) -> Result<(&'static str, Value), AgentError> {
+    let before_turn_id = before_turn_id.trim();
+    if before_turn_id.is_empty() {
+        return Err(AgentError::Rejected { message: "ターンが空".into() });
+    }
+    Ok(("thread/revert", json!({ "threadId": thread_id, "beforeTurnId": before_turn_id })))
+}
+
+fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) {
+    let (policy, sandbox) = permission_policy(&params.permission_mode);
+    let mut body = json!({
+        "cwd": cwd,
+        "approvalPolicy": policy,
+        "approvalsReviewer": "user",
+        "sandbox": sandbox,
+    });
+    if let Some(model) = &params.model {
+        body["model"] = json!(model);
+    }
+    if let Some(id) = &params.resume_native_id {
+        body["threadId"] = json!(id);
+        return ("thread/resume", body);
+    }
+    if let Some(id) = &params.fork_from_native_id {
+        body["threadId"] = json!(id);
+        return ("thread/fork", body);
+    }
+    ("thread/start", body)
+}
+
+/// Supervised は承認を必ず hisyocode へ届ける。
+pub fn permission_policy(mode: &PermissionMode) -> (&'static str, &'static str) {
+    match mode {
+        PermissionMode::Supervised => ("untrusted", "read-only"),
+        PermissionMode::AutoEdits => ("on-request", "workspace-write"),
+        PermissionMode::Auto => ("never", "workspace-write"),
+        PermissionMode::FullAccess => ("never", "danger-full-access"),
+    }
+}
+
+fn text_input(text: &str) -> Value {
+    json!([{ "type": "text", "text": text }])
+}
+
+#[cfg(test)]
+fn turn_start_params(thread_id: &str, text: &str, effort: Option<&str>) -> Value {
+    turn_start_params_from_parts(thread_id, &[PromptPart::Text(text.to_string())], effort, &Location::Native)
+        .expect("text input")
+}
+
+fn turn_start_params_from_parts(
+    thread_id: &str,
+    parts: &[PromptPart],
+    effort: Option<&str>,
+    location: &Location,
+) -> Result<Value, AgentError> {
+    if parts.is_empty() {
+        return Err(AgentError::Rejected {
+            message: "空".into(),
+        });
+    }
+    let input: Vec<Value> = parts
+        .iter()
+        .map(|part| match part {
+            PromptPart::Text(text) => Ok(json!({ "type": "text", "text": text })),
+            PromptPart::LocalImage { path } if matches!(location, Location::Wsl { .. }) => {
+                let (mime, data) = super::prompt::encode_image(path)?;
+                Ok(json!({ "type": "image", "url": format!("data:{mime};base64,{data}") }))
+            }
+            PromptPart::LocalImage { path } => {
+                let path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .join(path)
+                };
+                Ok(json!({
+                    "type": "localImage",
+                    "path": path.to_string_lossy(),
+                }))
+            }
+        })
+        .collect::<Result<Vec<_>, AgentError>>()?;
+    let mut body = json!({
+        "threadId": thread_id,
+        "input": input,
+    });
+    if let Some(effort) = effort {
+        body["effort"] = json!(effort);
+    }
+    Ok(body)
+}
+
+fn turn_steer_params(thread_id: &str, expected_turn_id: &str, text: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "expectedTurnId": expected_turn_id,
+        "input": text_input(text),
+    })
+}
+
+fn turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
+    json!({
+        "threadId": thread_id,
+        "turnId": turn_id,
+    })
+}
+
+fn read_rate_limits(rpc: Arc<RpcClient>, events: Sender<AgentEvent>) {
+    match rpc.request("account/rateLimits/read", json!({}), RATE_TIMEOUT) {
+        Ok(value) => {
+            if let Some(snapshot) = rate_limits_from_value(&value) {
+                let _ = events.send(AgentEvent::RateLimits { snapshot });
+            }
+        }
+        Err(_) => {}
+    }
+}
+fn pump(
+    incoming: Receiver<Incoming>,
+    rpc: Arc<RpcClient>,
+    state: Arc<Mutex<LiveState>>,
+    events: Sender<AgentEvent>,
+) {
+    for msg in incoming {
+        match msg {
+            Incoming::Notification { method, params } => {
+                match map_notification(&method, params.as_ref().unwrap_or(&Value::Null)) {
+                    Mapped::Event(event) => {
+                        let event = attach_decision(&state, event);
+                        apply_state(&state, &event);
+                        let _ = events.send(event);
+                    }
+                    Mapped::Events(mapped) => {
+                        for event in mapped {
+                            let event = attach_decision(&state, event);
+                            apply_state(&state, &event);
+                            let _ = events.send(event);
+                        }
+                    }
+                    Mapped::Ignore => {
+                        lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Incoming::Request { id, method, params } => {
+                let params = params.unwrap_or(Value::Null);
+                if is_approval_method(&method) {
+                    let approval_id = render_id(&id);
+                    let request = approval_request(&approval_id, &method, &params);
+                    lock(&state).pending.insert(
+                        approval_id,
+                        PendingApproval { id, method, params },
+                    );
+                    let _ = events.send(AgentEvent::Approval { request });
+                } else {
+                    let _ = rpc.respond_error(&id, -32601, "unsupported");
+                    lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Incoming::Closed { code, stderr_tail } => {
+                let unexpected = !lock(&state).stopped;
+                if unexpected {
+                    let message = if stderr_tail.is_empty() {
+                        "codex exited".into()
+                    } else {
+                        bound(&stderr_tail, ITEM_TEXT_MAX_BYTES)
+                    };
+                    let _ = events.send(AgentEvent::Error {
+                        message,
+                        fatal: true,
+                    });
+                }
+                let _ = events.send(AgentEvent::Exited { code });
+                break;
+            }
+        }
+    }
+}
+
+fn attach_decision(state: &Arc<Mutex<LiveState>>, event: AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::ApprovalResolved { approval_id, decision } if decision.is_none() => {
+            let stored = lock(state).decisions.remove(&approval_id);
+            AgentEvent::ApprovalResolved { approval_id, decision: stored }
+        }
+        other => other,
+    }
+}
+
+fn apply_state(state: &Arc<Mutex<LiveState>>, event: &AgentEvent) {
+    let mut state = lock(state);
+    match event {
+        AgentEvent::TurnStarted { turn_id } => {
+            state.current_turn = Some(turn_id.clone());
+        }
+        AgentEvent::TurnCompleted { .. } => {
+            state.current_turn = None;
+        }
+        AgentEvent::ApprovalResolved { approval_id, .. } => {
+            state.pending.remove(approval_id);
+        }
+        _ => {}
+    }
+}
+
+enum Mapped {
+    Event(AgentEvent),
+    Events(Vec<AgentEvent>),
+    Ignore,
+}
+
+fn map_notification(method: &str, params: &Value) -> Mapped {
+    match method {
+        "turn/started" => {
+            let turn_id = turn_id_of(params).unwrap_or_default();
+            if turn_id.is_empty() {
+                Mapped::Ignore
+            } else {
+                Mapped::Event(AgentEvent::TurnStarted { turn_id })
+            }
+        }
+        "turn/completed" => map_turn_completed(params),
+        "item/started" => map_item(params, ItemPhase::Started),
+        "item/completed" => map_item(params, ItemPhase::Completed),
+        "item/agentMessage/delta" => map_delta(params, DeltaStream::Message),
+        "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+            map_delta(params, DeltaStream::Reasoning)
+        }
+        "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            map_delta(params, DeltaStream::CommandOutput)
+        }
+        "thread/name/updated" => {
+            let title = params
+                .get("threadName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Mapped::Event(AgentEvent::Title {
+                title: bound(title, ITEM_TEXT_MAX_BYTES),
+            })
+        }
+        "thread/tokenUsage/updated" => {
+            let Some(usage) = token_usage_from(params) else { return Mapped::Ignore };
+            let mut events = vec![AgentEvent::Usage { usage }];
+            if let Some(max) = params.pointer("/tokenUsage/modelContextWindow").and_then(Value::as_u64)
+                .or_else(|| params.get("modelContextWindow").and_then(Value::as_u64)) {
+                let used = params.pointer("/tokenUsage/last/totalTokens").and_then(Value::as_u64)
+                    .or_else(|| params.pointer("/tokenUsage/total/totalTokens").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                events.push(AgentEvent::ContextWindow {
+                    context: crate::session::ContextWindow {
+                        used, max: Some(max), auto_compact_threshold: None,
+                    },
+                });
+            }
+            Mapped::Events(events)
+        }
+        "account/rateLimits/updated" => {
+            if let Some(snapshot) = rate_limits_from_value(params) {
+                Mapped::Event(AgentEvent::RateLimits { snapshot })
+            } else {
+                Mapped::Ignore
+            }
+        }
+        "thread/status/changed" => map_thread_status(params),
+        "error" => {
+            let message = params
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| params.get("message").and_then(Value::as_str))
+                .unwrap_or("error");
+            let will_retry = params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Mapped::Event(AgentEvent::Error {
+                message: bound(message, ITEM_TEXT_MAX_BYTES),
+                fatal: !will_retry,
+            })
+        }
+        "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or(method);
+            Mapped::Event(AgentEvent::Warning {
+                message: bound(message, ITEM_TEXT_MAX_BYTES),
+            })
+        }
+        "serverRequest/resolved" => {
+            if let Some(id) = params.get("requestId") {
+                Mapped::Event(AgentEvent::ApprovalResolved {
+                    approval_id: render_id(id),
+                    decision: None,
+                })
+            } else {
+                Mapped::Ignore
+            }
+        }
+        _ => Mapped::Ignore,
+    }
+}
+
+fn map_turn_completed(params: &Value) -> Mapped {
+    let turn = params.get("turn").unwrap_or(params);
+    let turn_id = turn
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if turn_id.is_empty() {
+        return Mapped::Ignore;
+    }
+    let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
+    let failed_message = || {
+        turn.pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("failed")
+    };
+    let outcome = match status {
+        "completed" => TurnOutcome::Completed,
+        "interrupted" => TurnOutcome::Interrupted,
+        "failed" => TurnOutcome::Failed {
+            message: bound(failed_message(), ITEM_TEXT_MAX_BYTES),
+        },
+        _ if turn.get("error").is_some() => TurnOutcome::Failed {
+            message: bound(failed_message(), ITEM_TEXT_MAX_BYTES),
+        },
+        _ => return Mapped::Ignore,
+    };
+    Mapped::Event(AgentEvent::TurnCompleted { turn_id, outcome })
+}
+
+fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
+    let item = params.get("item").unwrap_or(params);
+    let item_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let typ = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if item_id.is_empty() || typ.is_empty() {
+        return Mapped::Ignore;
+    }
+    let turn_id = params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (kind, text) = item_kind_text(typ, item);
+    let (exit_code, outcome) = item_result(typ, item);
+    let event = AgentEvent::Item {
+        turn_id,
+        item_id,
+        phase,
+        kind,
+        text: bound(&text, ITEM_TEXT_MAX_BYTES),
+        exit_code,
+        outcome,
+    };
+    if typ == "contextCompaction" && phase == ItemPhase::Completed {
+        Mapped::Events(vec![event, AgentEvent::ContextCompacted { context: None }])
+    } else {
+        Mapped::Event(event)
+    }
+}
+
+fn item_result(typ: &str, item: &Value) -> (Option<i32>, Option<ItemOutcome>) {
+    if !typ.eq_ignore_ascii_case("commandExecution") {
+        return (None, None);
+    }
+    let exit_code = item
+        .get("exitCode")
+        .or_else(|| item.get("exit_code"))
+        .and_then(Value::as_i64)
+        .and_then(|n| i32::try_from(n).ok());
+    let status = item
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let outcome = match status.as_str() {
+        "declined" | "rejected" | "denied" | "cancelled" | "canceled" => Some(ItemOutcome::Rejected),
+        "failed" | "error" => Some(ItemOutcome::Failed),
+        _ if exit_code.filter(|code| *code != 0).is_some() => Some(ItemOutcome::Failed),
+        _ => None,
+    };
+    (exit_code, outcome)
+}
+
+fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
+    match typ {
+        "userMessage" => (ItemKind::UserMessage, join_user_content(item.get("content"))),
+        "agentMessage" => (
+            ItemKind::AgentMessage,
+            item.get("text").and_then(Value::as_str).unwrap_or("").into(),
+        ),
+        "reasoning" => (
+            ItemKind::Reasoning,
+            join_strings(item.get("summary"))
+                .or_else(|| join_strings(item.get("content")))
+                .unwrap_or_default(),
+        ),
+        "commandExecution" => (
+            ItemKind::Command,
+            item.get("command").and_then(Value::as_str).unwrap_or("").into(),
+        ),
+        "fileChange" => (ItemKind::FileChange, file_change_text(item)),
+        "mcpToolCall" | "dynamicToolCall" => {
+            let name = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .unwrap_or(typ);
+            (ItemKind::ToolCall, name.to_string())
+        }
+        "plan" => (
+            ItemKind::Plan,
+            item.get("text").and_then(Value::as_str).unwrap_or("").into(),
+        ),
+        other => (ItemKind::Other { name: other.into() }, other.into()),
+    }
+}
+
+fn join_user_content(content: Option<&Value>) -> String {
+    let Some(Value::Array(items)) = content else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in items {
+        if let Some(text) = item.get("text").and_then(Value::as_str) {
+            parts.push(text);
+        }
+    }
+    parts.join("\n")
+}
+
+fn join_strings(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::Array(items)) => {
+            let parts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn file_change_text(item: &Value) -> String {
+    let Some(Value::Array(changes)) = item.get("changes") else {
+        return String::new();
+    };
+    let paths: Vec<&str> = changes
+        .iter()
+        .filter_map(|c| c.get("path").and_then(Value::as_str))
+        .collect();
+    paths.join("\n")
+}
+
+fn map_delta(params: &Value, stream: DeltaStream) -> Mapped {
+    let item_id = params
+        .get("itemId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let text = params.get("delta").and_then(Value::as_str).unwrap_or("");
+    if item_id.is_empty() {
+        return Mapped::Ignore;
+    }
+    Mapped::Event(AgentEvent::Delta {
+        turn_id: params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        item_id,
+        stream,
+        text: bound(text, ITEM_TEXT_MAX_BYTES),
+    })
+}
+
+fn map_thread_status(params: &Value) -> Mapped {
+    let typ = params
+        .pointer("/status/type")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("status").and_then(Value::as_str));
+    match typ {
+        Some("idle") | Some("systemError") => Mapped::Event(AgentEvent::Status {
+            status: RunStatus::Idle,
+        }),
+        Some("active") => Mapped::Event(AgentEvent::Status {
+            status: RunStatus::Running,
+        }),
+        _ => Mapped::Ignore,
+    }
+}
+
+fn token_usage_from(params: &Value) -> Option<TokenUsage> {
+    let usage = params.get("tokenUsage")?;
+    let last = usage.get("last").unwrap_or(usage);
+    Some(TokenUsage {
+        input: num(last, "inputTokens"),
+        cached_input: num(last, "cachedInputTokens"),
+        cache_write: num(last, "cacheWriteInputTokens"),
+        output: num(last, "outputTokens"),
+        reasoning: num(last, "reasoningOutputTokens"),
+    })
+}
+
+fn num(value: &Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get(key)
+                .and_then(Value::as_i64)
+                .map(|n| n.max(0) as u64)
+        })
+        .unwrap_or(0)
+}
+
+fn rate_limits_from_value(value: &Value) -> Option<RateLimitSnapshot> {
+    let snap = value.get("rateLimits").unwrap_or(value);
+    if snap.get("limitId").and_then(Value::as_str).is_some_and(|id| id != "codex") {
+        return None;
+    }
+    let plan = snap
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut windows = Vec::new();
+    let primary_minutes = if matches!(plan.as_deref(), Some("free" | "go")) { 43_200 } else { 300 };
+    push_window(&mut windows, snap.get("primary"), primary_minutes);
+    push_window(&mut windows, snap.get("secondary"), 10_080);
+    if let Some(individual) = snap.get("individualLimit") {
+        if let Some(remaining) = individual.get("remainingPercent").and_then(Value::as_f64) {
+            let reset = individual.get("resetsAt").and_then(Value::as_i64).filter(|n| *n >= 0)
+                .map(|n| (n as u64).saturating_mul(1000));
+            windows.push(RateWindow {
+                label: "Monthly credit limit".into(),
+                used_percent: (100.0 - remaining.clamp(0.0, 100.0)) as f32,
+                window_minutes: None,
+                resets_at_ms: reset,
+            });
+        }
+    }
+    if windows.is_empty()
+        && plan.is_none()
+        && snap.get("primary").is_none()
+        && snap.get("secondary").is_none()
+    {
+        return None;
+    }
+    Some(RateLimitSnapshot { windows, plan })
+}
+
+fn push_window(out: &mut Vec<RateWindow>, value: Option<&Value>, fallback_minutes: u32) {
+    let Some(value) = value else {
+        return;
+    };
+    if value.is_null() {
+        return;
+    }
+    let used = value
+        .get("usedPercent")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            value
+                .get("usedPercent")
+                .and_then(Value::as_i64)
+                .map(|n| n as f64)
+        })
+        .unwrap_or(0.0) as f32;
+    let window_minutes = value
+        .get("windowDurationMins")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get("windowDurationMins")
+                .and_then(Value::as_i64)
+                .map(|n| n.max(0) as u64)
+        })
+        .and_then(|n| u32::try_from(n).ok()).unwrap_or(fallback_minutes);
+    let label = match crate::usage::kind_for_duration(Some(window_minutes)) {
+        "session" => "Session",
+        "weekly" => "Weekly",
+        _ => "Monthly",
+    };
+    let resets_at_ms = value
+        .get("resetsAt")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .map(|n| (n as u64).saturating_mul(1000));
+    out.push(RateWindow {
+        label: label.into(),
+        used_percent: used,
+        window_minutes: Some(window_minutes),
+        resets_at_ms,
+    });
+}
+fn is_approval_method(method: &str) -> bool {
+    matches!(
+        method,
+        "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+            | "item/tool/requestUserInput"
+            | "execCommandApproval"
+            | "applyPatchApproval"
+    )
+}
+
+fn approval_request(id: &str, method: &str, params: &Value) -> ApprovalRequest {
+    let turn_id = params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("conversationId").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let item_id = params
+        .get("itemId")
+        .and_then(Value::as_str)
+        .or_else(|| params.get("callId").and_then(Value::as_str))
+        .map(str::to_string);
+    let reason = params.get("reason").and_then(Value::as_str);
+    let (kind, detail) = match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let command = params
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let cwd = params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (
+                ApprovalKind::Command { command, cwd },
+                reason.map(|s| bound(s, DETAIL_MAX_BYTES)),
+            )
+        }
+        "item/fileChange/requestApproval" => {
+            let mut paths = Vec::new();
+            if let Some(root) = params.get("grantRoot").and_then(Value::as_str) {
+                if !root.is_empty() {
+                    paths.push(root.to_string());
+                }
+            }
+            let summary = reason.unwrap_or("file change").to_string();
+            (
+                ApprovalKind::FileChange {
+                    summary: bound(&summary, ITEM_TEXT_MAX_BYTES),
+                    paths,
+                },
+                reason.map(|s| bound(s, DETAIL_MAX_BYTES)),
+            )
+        }
+        "applyPatchApproval" => {
+            let paths = file_change_paths(params.get("fileChanges"));
+            let summary = reason.unwrap_or("file change").to_string();
+            (
+                ApprovalKind::FileChange {
+                    summary: bound(&summary, ITEM_TEXT_MAX_BYTES),
+                    paths,
+                },
+                reason.map(|s| bound(s, DETAIL_MAX_BYTES)),
+            )
+        }
+        "item/permissions/requestApproval" => {
+            let summary = reason.unwrap_or("permissions").to_string();
+            (
+                ApprovalKind::Permissions {
+                    summary: bound(&summary, ITEM_TEXT_MAX_BYTES),
+                },
+                reason.map(|s| bound(s, DETAIL_MAX_BYTES)),
+            )
+        }
+        "item/tool/requestUserInput" => {
+            let prompt = user_input_prompt(params);
+            (
+                ApprovalKind::UserInput {
+                    prompt: bound(&prompt, ITEM_TEXT_MAX_BYTES),
+                    questions: parse_user_input_questions(params),
+                },
+                None,
+            )
+        }
+        other => (
+            ApprovalKind::Other {
+                summary: bound(other, ITEM_TEXT_MAX_BYTES),
+            },
+            None,
+        ),
+    };
+    ApprovalRequest {
+        id: id.to_string(),
+        turn_id,
+        item_id,
+        kind,
+        detail,
+    }
+}
+
+fn file_change_paths(changes: Option<&Value>) -> Vec<String> {
+    match changes {
+        Some(Value::Object(map)) => map.keys().cloned().collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn user_input_prompt(params: &Value) -> String {
+    let Some(Value::Array(questions)) = params.get("questions") else {
+        return "user input".into();
+    };
+    questions
+        .iter()
+        .filter_map(|q| q.get("question").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+
+fn parse_user_input_questions(params: &Value) -> Vec<crate::agent::InputQuestion> {
+    let Some(Value::Array(questions)) = params.get("questions") else {
+        return Vec::new();
+    };
+    questions
+        .iter()
+        .filter_map(|question| {
+            let id = question.get("id").and_then(Value::as_str)?.to_string();
+            let header = question
+                .get("header")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let text = question
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let options = question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|opt| {
+                    Some(crate::agent::InputOption {
+                        label: opt.get("label").and_then(Value::as_str)?.to_string(),
+                        description: opt
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect();
+            Some(crate::agent::InputQuestion {
+                id: bound(&id, DETAIL_MAX_BYTES),
+                header: bound(&header, DETAIL_MAX_BYTES),
+                question: bound(&text, ITEM_TEXT_MAX_BYTES),
+                options,
+                is_secret: question
+                    .get("isSecret")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                is_other: question
+                    .get("isOther")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// 公式 `ToolRequestUserInputResponse`: `{ "answers": { "<id>": { "answers": ["…"] } } }`.
+fn user_input_response(answers: &std::collections::BTreeMap<String, Vec<String>>) -> Value {
+    let mut map = serde_json::Map::new();
+    for (id, values) in answers {
+        map.insert(id.clone(), json!({ "answers": values }));
+    }
+    json!({ "answers": map })
+}
+
+fn decision_payload(method: &str, decision: ApprovalDecision, params: &Value) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "decision": modern_decision(decision) })
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            json!({ "decision": legacy_decision(decision) })
+        }
+        "item/permissions/requestApproval" => permissions_payload(decision, params),
+        "item/tool/requestUserInput" => user_input_response(&Default::default()),
+        _ => json!({ "decision": modern_decision(decision) }),
+    }
+}
+
+fn modern_decision(decision: ApprovalDecision) -> Value {
+    match decision {
+        ApprovalDecision::Accept => json!("accept"),
+        ApprovalDecision::AcceptForSession => json!("acceptForSession"),
+        ApprovalDecision::Decline => json!("decline"),
+        ApprovalDecision::Cancel => json!("cancel"),
+    }
+}
+
+fn legacy_decision(decision: ApprovalDecision) -> Value {
+    match decision {
+        ApprovalDecision::Accept => json!("approved"),
+        ApprovalDecision::AcceptForSession => json!("approved_for_session"),
+        ApprovalDecision::Decline => json!({ "denied": { "rejection": "declined" } }),
+        ApprovalDecision::Cancel => json!("abort"),
+    }
+}
+
+fn permissions_payload(decision: ApprovalDecision, params: &Value) -> Value {
+    let requested = params.get("permissions").cloned().unwrap_or_else(|| json!({}));
+    let scope = match decision {
+        ApprovalDecision::AcceptForSession => "session",
+        ApprovalDecision::Accept | ApprovalDecision::Decline | ApprovalDecision::Cancel => "turn",
+    };
+    let permissions = match decision {
+        ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => requested,
+        ApprovalDecision::Decline | ApprovalDecision::Cancel => json!({}),
+    };
+    json!({ "permissions": permissions, "scope": scope })
+}
+
+fn render_id(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn turn_id_of(params: &Value) -> Option<String> {
+    params
+        .get("turn")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| params.get("turnId").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn map_rpc(err: RpcError) -> AgentError {
+    match err {
+        RpcError::Closed | RpcError::Timeout => AgentError::NotRunning,
+        RpcError::Remote { message, .. } => AgentError::Rejected { message },
+        RpcError::Protocol { message } => AgentError::Protocol { message },
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    let names = if cfg!(windows) {
+        vec![format!("{name}.exe"), name.to_string()]
+    } else {
+        vec![name.to_string()]
+    };
+    for dir in env::split_paths(&path) {
+        for exe in &names {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn version_of(path: &PathBuf) -> Result<String, String> {
+    let output = crate::sys::cmd(path)
+        .arg("--version")
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "codex --version exited {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_version(&text).ok_or_else(|| "empty version".into())
+}
+
+fn parse_version(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("codex-cli ") {
+            return Some(rest.split_whitespace().next().unwrap_or(rest).to_string());
+        }
+    }
+    let line = stdout.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicU64;
+    #[cfg(unix)]
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::thread;
+
+    fn ev(method: &str, params: Value) -> AgentEvent {
+        match map_notification(method, &params) {
+            Mapped::Event(event) => event,
+            Mapped::Events(mut events) => events.remove(0),
+            Mapped::Ignore => panic!("ignored {method} {params}"),
+        }
+    }
+
+    fn ignored(method: &str, params: Value) -> bool {
+        matches!(map_notification(method, &params), Mapped::Ignore)
+    }
+
+    fn sample_start(cwd: &str) -> StartParams {
+        StartParams {
+            cwd: PathBuf::from(cwd),
+            model: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: Default::default(),
+        }
+    }
+
+    #[test]
+    fn permission_mode_maps_to_schema_enums() {
+        assert_eq!(
+            permission_policy(&PermissionMode::Supervised),
+            ("untrusted", "read-only")
+        );
+        assert_eq!(
+            permission_policy(&PermissionMode::AutoEdits),
+            ("on-request", "workspace-write")
+        );
+        assert_eq!(
+            permission_policy(&PermissionMode::Auto),
+            ("never", "workspace-write")
+        );
+        assert_eq!(
+            permission_policy(&PermissionMode::FullAccess),
+            ("never", "danger-full-access")
+        );
+    }
+
+    #[test]
+    fn token_usage_updated_maps_context_window_from_provider_event() {
+        let mapped = map_notification("thread/tokenUsage/updated", &json!({
+            "tokenUsage": {
+                "last": { "inputTokens": 1200, "cachedInputTokens": 300, "totalTokens": 1500 },
+                "modelContextWindow": 258400
+            }
+        }));
+        let Mapped::Events(events) = mapped else { panic!("expected usage and context events") };
+        assert!(matches!(events[0], AgentEvent::Usage { .. }));
+        assert!(matches!(events[1], AgentEvent::ContextWindow { context: crate::session::ContextWindow { used: 1500, max: Some(258400), .. } }));
+    }
+
+    #[test]
+    fn codex_fork_and_revert_address_the_native_thread_and_turn() {
+        let params = StartParams { fork_from_native_id: Some("source".into()), ..sample_start("/tmp/example") };
+        let (method, body) = thread_open_params(&params, "/tmp/example");
+        assert_eq!(method, "thread/fork");
+        assert_eq!(body["threadId"], "source");
+        let (method, body) = thread_revert_params("fork", "turn-2").unwrap();
+        assert_eq!(method, "thread/revert");
+        assert_eq!(body, json!({"threadId":"fork","beforeTurnId":"turn-2"}));
+    }
+
+    #[test]
+    fn codex_message_deltas_and_completion_share_one_transcript_item() {
+        let mut events = Vec::new();
+        for (method, payload) in [
+            ("turn/started", json!({"turn":{"id":"turn"}})),
+            ("item/agentMessage/delta", json!({"turnId":"turn","itemId":"answer","delta":"part "})),
+            ("item/agentMessage/delta", json!({"turnId":"turn","itemId":"answer","delta":"one"})),
+            ("item/completed", json!({"turnId":"turn","item":{"id":"answer","type":"agentMessage","text":"final"}})),
+        ] {
+            let Mapped::Event(event) = map_notification(method, &payload) else { panic!("{method}") };
+            events.push(super::super::ThreadEvent {
+                thread_id: super::super::ThreadId("h-codex".into()), seq: events.len() as u64 + 1, at_ms: 0, event,
+            });
+        }
+        let view = |events| crate::event_replay::session_from_events("h-codex", None, events);
+        assert!(matches!(&view(&events[..3]).turns[0].items[..],
+            [crate::session::TurnItem::AssistantMessage { text }] if text == "part one"));
+        assert!(matches!(&view(&events).turns[0].items[..],
+            [crate::session::TurnItem::AssistantMessage { text }] if text == "final"));
+    }
+
+    #[test]
+    fn initialize_and_thread_start_shapes_match_fixture_client() {
+        let params = initialize_params();
+        assert_eq!(params["clientInfo"]["name"], "hisyocode");
+        assert_eq!(params["clientInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(params["capabilities"], json!({}));
+
+        let start = sample_start("/tmp/example");
+        let (method, body) = thread_open_params(&start, "/tmp/example");
+        assert_eq!(method, "thread/start");
+        assert_eq!(
+            body,
+            json!({
+                "cwd": "/tmp/example",
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
+            })
+        );
+
+        let resume = StartParams {
+            resume_native_id: Some("abc".into()),
+            ..start.clone()
+        };
+        let (method, body) = thread_open_params(&resume, "/tmp/example");
+        assert_eq!(method, "thread/resume");
+        assert_eq!(body["threadId"], "abc");
+
+        let fork = StartParams {
+            fork_from_native_id: Some("abc".into()),
+            ..start
+        };
+        let (method, _) = thread_open_params(&fork, "/tmp/example");
+        assert_eq!(method, "thread/fork");
+    }
+
+    #[test]
+    fn fixture_replay_parses_server_lines_without_events() {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex/initialize-thread-start.jsonl"
+        ));
+        let mut opened = None;
+        for line in text.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert!(row.get("dir").is_some());
+            let msg = &row["msg"];
+            if row["dir"] == "s" {
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    assert!(ignored(
+                        method,
+                        msg.get("params").cloned().unwrap_or(Value::Null)
+                    ));
+                }
+                if msg.get("id") == Some(&json!(2)) {
+                    opened = Some(parse_thread_open(msg.get("result").unwrap()).unwrap());
+                }
+                if msg.get("id") == Some(&json!(3)) {
+                    assert!(msg.get("error").is_some());
+                }
+            }
+        }
+        let opened = opened.expect("thread/start result");
+        assert_eq!(opened.id, "01a21321-0f2e-7ed2-bf53-c069764de3b5");
+        assert_eq!(opened.model, "gpt-6.1-sol");
+    }
+
+    #[test]
+    fn turn_request_shapes() {
+        assert_eq!(
+            turn_start_params("t1", "hello", Some("high")),
+            json!({
+                "threadId": "t1",
+                "input": [{"type": "text", "text": "hello"}],
+                "effort": "high",
+            })
+        );
+        assert_eq!(
+            turn_steer_params("t1", "u1", "steer"),
+            json!({
+                "threadId": "t1",
+                "expectedTurnId": "u1",
+                "input": [{"type": "text", "text": "steer"}],
+            })
+        );
+        assert_eq!(
+            turn_interrupt_params("t1", "u1"),
+            json!({
+                "threadId": "t1",
+                "turnId": "u1",
+            })
+        );
+    }
+
+
+    #[test]
+    fn turn_start_includes_official_local_image() {
+        use std::path::PathBuf;
+        let parts = [
+            PromptPart::Text("see".into()),
+            PromptPart::LocalImage {
+                path: PathBuf::from("/tmp/example/shot.png"),
+            },
+        ];
+        let body = turn_start_params_from_parts("t1", &parts, None, &Location::Native).unwrap();
+        assert_eq!(body["input"][0]["type"], "text");
+        assert_eq!(body["input"][0]["text"], "see");
+        assert_eq!(body["input"][1]["type"], "localImage");
+        assert!(
+            body["input"][1]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("shot.png")
+        );
+    }
+
+    #[test]
+    fn wsl_turn_start_embeds_the_image_without_a_host_path() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-codex-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"image").unwrap();
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let body = turn_start_params_from_parts("t1", &[PromptPart::LocalImage { path }], None, &location).unwrap();
+        assert_eq!(body["input"], json!([{"type": "image", "url": "data:image/png;base64,aW1hZ2U="}]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn maps_turn_and_item_notifications() {
+        let started = ev(
+            "turn/started",
+            json!({"threadId": "t", "turn": {"id": "u1", "items": [], "status": "inProgress"}}),
+        );
+        assert_eq!(
+            started,
+            AgentEvent::TurnStarted {
+                turn_id: "u1".into()
+            }
+        );
+
+        let done = ev(
+            "turn/completed",
+            json!({"threadId": "t", "turn": {"id": "u1", "items": [], "status": "interrupted"}}),
+        );
+        assert_eq!(
+            done,
+            AgentEvent::TurnCompleted {
+                turn_id: "u1".into(),
+                outcome: TurnOutcome::Interrupted,
+            }
+        );
+
+        let failed = ev(
+            "turn/completed",
+            json!({"threadId": "t", "turn": {"id": "u2", "items": [], "status": "failed", "error": {"message": "boom"}}}),
+        );
+        match failed {
+            AgentEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed { message },
+                ..
+            } => assert_eq!(message, "boom"),
+            other => panic!("{other:?}"),
+        }
+
+        let item = ev(
+            "item/started",
+            json!({
+                "threadId": "t",
+                "turnId": "u1",
+                "startedAtMs": 1,
+                "item": {"type": "agentMessage", "id": "i1", "text": "hi"}
+            }),
+        );
+        assert_eq!(
+            item,
+            AgentEvent::Item {
+                turn_id: "u1".into(),
+                item_id: "i1".into(),
+                phase: ItemPhase::Started,
+                kind: ItemKind::AgentMessage,
+                text: "hi".into(),
+                    exit_code: None,
+                    outcome: None,
+                }
+        );
+
+        let cmd = ev(
+            "item/completed",
+            json!({
+                "threadId": "t",
+                "turnId": "u1",
+                "completedAtMs": 2,
+                "item": {"type": "commandExecution", "id": "i2", "command": "ls", "status": "completed", "cwd": "/tmp"}
+            }),
+        );
+        match cmd {
+            AgentEvent::Item { kind: ItemKind::Command, text, .. } => assert_eq!(text, "ls"),
+            other => panic!("{other:?}"),
+        }
+
+        let files = ev(
+            "item/started",
+            json!({
+                "threadId": "t",
+                "turnId": "u1",
+                "startedAtMs": 1,
+                "item": {"type": "fileChange", "id": "i3", "status": "inProgress", "changes": [{"path": "a.rs", "diff": "", "kind": "update"}]}
+            }),
+        );
+        match files {
+            AgentEvent::Item { kind: ItemKind::FileChange, text, .. } => assert_eq!(text, "a.rs"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn maps_deltas_usage_rate_limits_title_and_status() {
+        assert_eq!(
+            ev(
+                "item/agentMessage/delta",
+                json!({"threadId": "t", "turnId": "u", "itemId": "i", "delta": "he"})
+            ),
+            AgentEvent::Delta {
+                turn_id: "u".into(),
+                item_id: "i".into(),
+                stream: DeltaStream::Message,
+                text: "he".into(),
+            }
+        );
+        assert_eq!(
+            ev(
+                "item/reasoning/summaryTextDelta",
+                json!({"threadId": "t", "turnId": "u", "itemId": "i", "summaryIndex": 0, "delta": "th"})
+            ),
+            AgentEvent::Delta {
+                turn_id: "u".into(),
+                item_id: "i".into(),
+                stream: DeltaStream::Reasoning,
+                text: "th".into(),
+            }
+        );
+
+        let usage = ev(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": "t",
+                "turnId": "u",
+                "tokenUsage": {
+                    "last": {
+                        "inputTokens": 10,
+                        "cachedInputTokens": 2,
+                        "cacheWriteInputTokens": 1,
+                        "outputTokens": 5,
+                        "reasoningOutputTokens": 3,
+                        "totalTokens": 21
+                    },
+                    "total": {
+                        "inputTokens": 10,
+                        "cachedInputTokens": 2,
+                        "outputTokens": 5,
+                        "reasoningOutputTokens": 3,
+                        "totalTokens": 21
+                    }
+                }
+            }),
+        );
+        match usage {
+            AgentEvent::Usage { usage } => {
+                assert_eq!(usage.input, 10);
+                assert_eq!(usage.cached_input, 2);
+                assert_eq!(usage.cache_write, 1);
+                assert_eq!(usage.output, 5);
+                assert_eq!(usage.reasoning, 3);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let limits = ev(
+            "account/rateLimits/updated",
+            json!({
+                "rateLimits": {
+                    "planType": "plus",
+                    "primary": {"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 1000},
+                    "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": null}
+                }
+            }),
+        );
+        match limits {
+            AgentEvent::RateLimits { snapshot } => {
+                assert_eq!(snapshot.plan.as_deref(), Some("plus"));
+                assert_eq!(snapshot.windows[0].label, "Session");
+                assert_eq!(snapshot.windows[0].used_percent, 40.0);
+                assert_eq!(snapshot.windows[0].window_minutes, Some(300));
+                assert_eq!(snapshot.windows[0].resets_at_ms, Some(1_000_000));
+                assert_eq!(snapshot.windows[1].label, "Weekly");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        assert_eq!(
+            ev("thread/name/updated", json!({"threadId": "t", "threadName": "Hi"})),
+            AgentEvent::Title { title: "Hi".into() }
+        );
+        assert_eq!(
+            ev(
+                "thread/status/changed",
+                json!({"threadId": "t", "status": {"type": "idle"}})
+            ),
+            AgentEvent::Status {
+                status: RunStatus::Idle
+            }
+        );
+        assert!(ignored(
+            "remoteControl/status/changed",
+            json!({"status": "disabled"})
+        ));
+        assert!(ignored("unknown/method", json!({})));
+    }
+
+    #[test]
+    fn approval_payloads_match_schema() {
+        let cmd = "item/commandExecution/requestApproval";
+        assert_eq!(
+            decision_payload(cmd, ApprovalDecision::Accept, &json!({})),
+            json!({"decision": "accept"})
+        );
+        assert_eq!(
+            decision_payload(cmd, ApprovalDecision::AcceptForSession, &json!({})),
+            json!({"decision": "acceptForSession"})
+        );
+        assert_eq!(
+            decision_payload(cmd, ApprovalDecision::Decline, &json!({})),
+            json!({"decision": "decline"})
+        );
+        assert_eq!(
+            decision_payload(cmd, ApprovalDecision::Cancel, &json!({})),
+            json!({"decision": "cancel"})
+        );
+        assert_eq!(
+            decision_payload("execCommandApproval", ApprovalDecision::Accept, &json!({})),
+            json!({"decision": "approved"})
+        );
+        assert_eq!(
+            decision_payload(
+                "execCommandApproval",
+                ApprovalDecision::AcceptForSession,
+                &json!({})
+            ),
+            json!({"decision": "approved_for_session"})
+        );
+        assert_eq!(
+            decision_payload("execCommandApproval", ApprovalDecision::Decline, &json!({})),
+            json!({"decision": {"denied": {"rejection": "declined"}}})
+        );
+        assert_eq!(
+            decision_payload("applyPatchApproval", ApprovalDecision::Cancel, &json!({})),
+            json!({"decision": "abort"})
+        );
+
+        let perms = json!({"permissions": {"network": {"enabled": true}}});
+        assert_eq!(
+            decision_payload(
+                "item/permissions/requestApproval",
+                ApprovalDecision::Accept,
+                &perms
+            ),
+            json!({"permissions": {"network": {"enabled": true}}, "scope": "turn"})
+        );
+        assert_eq!(
+            decision_payload(
+                "item/permissions/requestApproval",
+                ApprovalDecision::AcceptForSession,
+                &perms
+            ),
+            json!({"permissions": {"network": {"enabled": true}}, "scope": "session"})
+        );
+        assert_eq!(
+            decision_payload(
+                "item/permissions/requestApproval",
+                ApprovalDecision::Decline,
+                &perms
+            ),
+            json!({"permissions": {}, "scope": "turn"})
+        );
+        assert_eq!(
+            decision_payload(
+                "item/tool/requestUserInput",
+                ApprovalDecision::Decline,
+                &json!({})
+            ),
+            json!({"answers": {}})
+        );
+        let mut answers = std::collections::BTreeMap::new();
+        answers.insert("q1".into(), vec!["ship it".into()]);
+        assert_eq!(
+            user_input_response(&answers),
+            json!({"answers": {"q1": {"answers": ["ship it"]}}})
+        );
+        let params = json!({
+            "questions": [{
+                "id": "q1",
+                "header": "Pick",
+                "question": "Ship the recap?",
+                "options": [{"label": "yes", "description": "do it"}],
+                "isSecret": false
+            }]
+        });
+        let qs = parse_user_input_questions(&params);
+        assert_eq!(qs[0].id, "q1");
+        assert_eq!(qs[0].question, "Ship the recap?");
+        assert_eq!(qs[0].options[0].label, "yes");
+    }
+
+    #[test]
+    fn render_id_keeps_number_and_string() {
+        assert_eq!(render_id(&json!(7)), "7");
+        assert_eq!(render_id(&json!("req-1")), "req-1");
+    }
+
+    #[test]
+    fn parse_version_reads_codex_cli_prefix() {
+        assert_eq!(parse_version("codex-cli 0.160.1\n"), Some("0.160.1".into()));
+        assert_eq!(parse_version("other\n"), Some("other".into()));
+        assert_eq!(parse_version("   \n"), None);
+    }
+
+    #[test]
+    fn long_item_text_is_bounded() {
+        let long = "あ".repeat(ITEM_TEXT_MAX_BYTES);
+        let event = ev(
+            "item/started",
+            json!({
+                "turnId": "u",
+                "startedAtMs": 1,
+                "item": {"type": "agentMessage", "id": "i", "text": long}
+            }),
+        );
+        match event {
+            AgentEvent::Item { text, .. } => {
+                assert!(text.len() <= ITEM_TEXT_MAX_BYTES);
+                assert!(text.ends_with(super::super::BOUND_MARKER));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn launch_spec_uses_codex_app_server() {
+        let spec = build_launch(
+            &Default::default(),
+            &CommandSpec {
+                program: "codex".into(),
+                args: vec!["app-server".into()],
+                cwd: Some("/tmp/example".into()),
+                env: Vec::new(),
+            },
+            HostOs::Unix,
+        )
+        .unwrap();
+        assert_eq!(spec.program, "codex");
+        assert_eq!(spec.args, vec!["app-server"]);
+        assert_eq!(
+            spec.cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/example"))
+        );
+    }
+    #[cfg(unix)]
+    fn launch_mock() -> super::super::location::LaunchSpec {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex/mock-app-server.py"
+        );
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), script.to_string()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn recv_until(
+        rx: &std::sync::mpsc::Receiver<AgentEvent>,
+        timeout: Duration,
+        pred: impl Fn(&AgentEvent) -> bool,
+    ) -> AgentEvent {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = rx.recv_timeout(left).expect("event");
+            if pred(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_app_server_full_flow_and_approval_wire() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-codex-mock-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let log = dir.join("approvals.jsonl");
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), log.to_string_lossy().into()));
+        let (tx, rx) = mpsc::channel();
+        let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::Lite).unwrap());
+        let incoming = rpc.take_incoming().unwrap();
+        let start = sample_start("/tmp");
+        handshake(&rpc).unwrap();
+        let opened = handshake_thread(&rpc, &start, "/tmp").unwrap();
+        assert_eq!(opened.id, "thread-1");
+        let _ = tx.send(AgentEvent::Started {
+            native_session_id: opened.id.clone(),
+            model: opened.model.clone(),
+        });
+        let state = Arc::new(Mutex::new(LiveState {
+            native_id: Some(opened.id),
+            current_turn: None,
+            pending: HashMap::new(),
+            decisions: HashMap::new(),
+            unknown: AtomicU64::new(0),
+            stopped: false,
+        }));
+        let pump_rpc = Arc::clone(&rpc);
+        let pump_state = Arc::clone(&state);
+        let pump_tx = tx.clone();
+        thread::spawn(move || pump(incoming, pump_rpc, pump_state, pump_tx));
+        let live = CodexLive { rpc, state, effort: None, location: Location::Native };
+        live.send("hello").unwrap();
+        let approval = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Approval { request } if request.id == "99")
+        });
+        match approval {
+            AgentEvent::Approval { request } => {
+                assert_eq!(request.id, "99");
+                match request.kind {
+                    ApprovalKind::Command { command, cwd } => {
+                        assert_eq!(command, "ls");
+                        assert_eq!(cwd, "/tmp");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        live.respond("99", ApprovalDecision::Accept).unwrap();
+        let approval = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Approval { request } if request.id == "req-s")
+        });
+        match &approval {
+            AgentEvent::Approval { request } => assert_eq!(request.id, "req-s"),
+            other => panic!("{other:?}"),
+        }
+        live.respond("req-s", ApprovalDecision::Decline).unwrap();
+        let completed = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        });
+        match completed {
+            AgentEvent::TurnCompleted { turn_id, .. } => assert_eq!(turn_id, "turn-1"),
+            other => panic!("{other:?}"),
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let lines = loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            let lines: Vec<Value> = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            if lines.len() >= 3 || std::time::Instant::now() >= deadline {
+                break lines;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(lines[0], json!({"id": 99, "result": {"decision": "accept"}}));
+        assert_eq!(
+            lines[1],
+            json!({"id": "req-s", "result": {"decision": "decline"}})
+        );
+        assert_eq!(lines[2]["id"], 100);
+        assert_eq!(lines[2]["error"]["code"], -32601);
+        assert_eq!(lines[2]["error"]["message"], "unsupported");
+        live.stop().unwrap();
+        live.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_codex_unauthenticated_initialize_and_thread_start() {
+        if find_in_path("codex").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("hisyocode-codex-real-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = env::var_os("HOME");
+        env::set_var("HOME", &dir);
+        let (tx, rx) = mpsc::channel();
+        let result = CodexAdapter::new().start(
+            StartParams {
+                cwd: dir.clone(),
+                model: None,
+                permission_mode: PermissionMode::Supervised,
+                initial_prompt: None,
+                resume_native_id: None,
+                fork_from_native_id: None,
+                effort: None,
+                location: Default::default(),
+            },
+            tx,
+        );
+        if let Some(old) = old {
+            env::set_var("HOME", old);
+        } else {
+            env::remove_var("HOME");
+        }
+        let live = result.expect("start");
+        #[cfg(unix)]
+        {
+            let started = recv_until(&rx, Duration::from_secs(20), |e| {
+                matches!(e, AgentEvent::Started { .. })
+            });
+            match started {
+                AgentEvent::Started {
+                    native_session_id,
+                    model,
+                } => {
+                    assert!(!native_session_id.is_empty());
+                    assert!(!model.is_empty());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let started = rx.recv_timeout(Duration::from_secs(20)).expect("started");
+            match started {
+                AgentEvent::Started {
+                    native_session_id,
+                    model,
+                } => {
+                    assert!(!native_session_id.is_empty());
+                    assert!(!model.is_empty());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        live.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

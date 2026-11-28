@@ -1,0 +1,2333 @@
+//! Claude Code の stream-json アダプタ。
+//!
+//! 通信は stdio の NDJSON。承認は `control_request` / `control_response` で、
+//! JSON-RPC ではない。子プロセスは `location::build_launch` 経由でのみ起動する。
+//!
+//! 認証は起動した `claude` 自身に任せる。他ツールの認証ファイルは読まない。
+//! 利用上限はプロセス自身が出す `rate_limit_event`（`rate_limit_info`）だけから取る。
+//! 一度も来なければ Supervisor 側は `UsageState::Unknown` のまま。
+//!
+//! このプロトコルは安定した公開 API ではない。形は Claude Code 2.1.280 の
+//! `--help`、未認証の実起動、および Agent SDK の PermissionResult に合わせた。
+//!
+//! ## PermissionMode の対応
+//!
+//! | hisyocode      | CLI フラグ                | 備考 |
+//! |------------|---------------------------|------|
+//! | Supervised | （省略）                  | 起動後の init は `permissionMode: "default"`。`--help` の選択肢に `default` は無い |
+//! | AutoEdits  | `--permission-mode acceptEdits` | |
+//! | Auto       | `--permission-mode auto`  | |
+//! | FullAccess | `--permission-mode bypassPermissions` | |
+//!
+//! 承認の受け口は `--permission-prompt-tool stdio`。
+//!
+//! ## steer
+//!
+//! `steer` は未対応（`Unsupported`）。init の capabilities に
+//! `msg_lifecycle_v1` があり、実行中のユーザ入力はキューと読むのが自然だが、
+//! ターン中の入力が steer になることは箱でも文書でも確認していない。
+//!
+//! ## 未検証（サインイン済みアカウントが要る）
+//!
+//! 実ターンの完了、実の `can_use_tool`、実の `rate_limit_event`、interrupt の
+//! 実応答。箱では未認証の init / 合成 assistant / 認証失敗の result、および
+//! 無効な `--resume` が init 無しの error result になることまでを確認した。
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::location::{build_launch, CommandSpec, HostOs, Location};
+use super::proc::{ChildProc, ProcLine};
+use super::{
+    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemPhase,
+    ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
+    TurnOutcome,
+};
+use crate::session::{ContextWindow, PermissionMode, ReportedUsage, TokenUsage};
+use crate::usage::{
+    claude_post_compact_tokens, claude_reported_usage, claude_threshold, context_window_max,
+    merge_reported_usage, ClaudeCompactSettings,
+};
+
+const STOP_GRACE: Duration = Duration::from_secs(2);
+static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
+
+pub struct ClaudeAdapter;
+
+impl Default for ClaudeAdapter {
+    fn default() -> Self {
+        Self
+    }
+}
+
+impl ClaudeAdapter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Adapter for ClaudeAdapter {
+    fn id(&self) -> ProviderId {
+        ProviderId("claude".into())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: true,
+            fork: true,
+            steer: false,
+            interrupt: true,
+            rollback: true,
+            subagents: false,
+            approvals: true,
+            rate_limits: true,
+            models: true,
+            images: true,
+        }
+    }
+
+    fn probe(&self) -> Availability {
+        match find_in_path("claude") {
+            Some(path) => match version_of(&path) {
+                Ok(version) => Availability::Ready { version },
+                Err(reason) => Availability::Broken { reason },
+            },
+            None => match super::location::find_program_in_wsl("claude") {
+                Some(found) => Availability::Ready {
+                    version: found.availability_version(),
+                },
+                None => Availability::Missing,
+            },
+        }
+    }
+
+    fn start(
+        &self,
+        params: StartParams,
+        events: Sender<AgentEvent>,
+    ) -> Result<Box<dyn Live>, AgentError> {
+        start_claude(params, events, None, None)
+    }
+}
+
+struct LiveState {
+    native_id: Option<String>,
+    pending: HashMap<String, PendingApproval>,
+    control_replies: HashMap<String, Sender<Result<(), AgentError>>>,
+    unknown: AtomicU64,
+    stopped: bool,
+    next_control: AtomicU64,
+    started: bool,
+    fatal_seen: bool,
+    interrupt_requested: bool,
+    slash_commands: Vec<String>,
+    model_ledger: Option<HashMap<String, (u64, u64)>>,
+    context: ClaudeContext,
+    reported_usage: Vec<ReportedUsage>,
+    turn: Option<(String, String)>,
+    queued_turns: VecDeque<(String, String)>,
+    stream_messages: HashMap<Option<String>, String>,
+}
+
+impl LiveState {
+    fn publish_turn(&self, events: &Sender<AgentEvent>) {
+        if let Some((id, text)) = &self.turn {
+            let _ = events.send(AgentEvent::TurnStarted { turn_id: id.clone() });
+            let _ = events.send(AgentEvent::Item {
+                turn_id: id.clone(),
+                item_id: format!("{id}-user"),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage,
+                text: bound(text, ITEM_TEXT_MAX_BYTES),
+                exit_code: None,
+                outcome: None,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClaudeContext {
+    settings: ClaudeCompactSettings,
+    model: String,
+    reported_max: Option<u64>,
+    used: Option<u64>,
+    message_id: Option<String>,
+    stream_usage: Option<Value>,
+}
+
+impl ClaudeContext {
+    fn publish(&mut self, used: u64, events: &Sender<AgentEvent>) {
+        self.used = Some(used);
+        let max = self.reported_max.or_else(|| context_window_max(&self.model));
+        let threshold = self.settings.window(&self.model).and_then(|window| claude_threshold(window, max));
+        let _ = events.send(AgentEvent::ContextWindow {
+            context: ContextWindow { used, max, auto_compact_threshold: Some(threshold.unwrap_or(0)) },
+        });
+    }
+
+    fn observe(&mut self, message: &Value, streaming: bool, events: &Sender<AgentEvent>) {
+        let id = message.get("id").and_then(Value::as_str);
+        if !streaming && id.is_some() && id == self.message_id.as_deref() {
+            match &self.stream_usage {
+                Some(usage) if claude_message_context(usage).is_none() => {}
+                _ => return,
+            }
+        }
+        self.message_id = id.map(str::to_owned);
+        self.stream_usage = message.get("usage").cloned();
+        if let Some(used) = self.stream_usage.as_ref().and_then(claude_message_context) {
+            self.publish(used, events);
+        }
+    }
+}
+
+struct PendingApproval {
+    request_id: String,
+    input: Value,
+    suggestions: Option<Value>,
+    _tool_use_id: Option<String>,
+}
+
+struct ClaudeLive {
+    proc: Arc<ChildProc>,
+    state: Arc<Mutex<LiveState>>,
+    prompt_gate: Mutex<()>,
+    events: Sender<AgentEvent>,
+}
+
+impl ClaudeLive {
+    fn submit(&self, message: Value, text: &str) -> Result<(), AgentError> {
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return Err(AgentError::NotRunning);
+        }
+        write_json(&self.proc, &message)?;
+        let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
+        let turn = (format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()), text.into());
+        if state.turn.is_some() {
+            state.queued_turns.push_back(turn);
+            return Ok(());
+        }
+        state.turn = Some(turn);
+        if state.started {
+            state.publish_turn(&self.events);
+        }
+        let _ = self.events.send(AgentEvent::Status { status: RunStatus::Running });
+        Ok(())
+    }
+
+    fn apply_control(&self, request: Value) -> Result<(), AgentError> {
+        let id = next_control_id(&self.state);
+        let (reply, result) = mpsc::channel();
+        lock(&self.state).control_replies.insert(id.clone(), reply);
+        let command = json!({"type": "control_request", "request_id": id, "request": request});
+        let result = write_json(&self.proc, &command).and_then(|()| {
+            result.recv_timeout(Duration::from_secs(3)).map_err(|error| AgentError::Io {
+                message: format!("Claude の設定変更に応答がありません ({error})"),
+            })?
+        });
+        lock(&self.state).control_replies.remove(&id);
+        result
+    }
+
+    fn has_slash(&self, name: &str) -> bool {
+        lock(&self.state)
+            .slash_commands
+            .iter()
+            .any(|item| item == name)
+    }
+}
+
+impl Live for ClaudeLive {
+    fn native_session_id(&self) -> Option<String> {
+        lock(&self.state).native_id.clone()
+    }
+
+    fn supports_images(&self) -> bool { true }
+
+    fn send(&self, text: &str) -> Result<(), AgentError> {
+        let _guard = lock(&self.prompt_gate);
+        self.submit(user_message(text), text)
+    }
+
+    fn send_prompt(&self, parts: &[super::PromptPart]) -> Result<(), AgentError> {
+        self.send_prompt_with_options(parts, &super::TurnOptions::default())
+    }
+
+    fn send_prompt_with_options(&self, parts: &[super::PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
+        let (message, text) = user_prompt(parts)?;
+        let _guard = lock(&self.prompt_gate);
+        if let Some(mode) = &options.permission_mode {
+            self.apply_control(json!({"subtype": "set_permission_mode", "mode": permission_flag(mode).unwrap_or("default")}))?;
+        }
+        if let Some(model) = &options.model {
+            self.apply_control(json!({"subtype": "set_model", "model": model}))?;
+        }
+        if let Some(effort) = &options.effort {
+            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}))?;
+        }
+        self.submit(message, &text)
+    }
+
+    fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
+        if !self.has_slash("goal") {
+            return Err(AgentError::Unsupported { op: "goal".into() });
+        }
+        let objective = objective.trim();
+        if objective.is_empty() {
+            return Err(AgentError::Rejected {
+                message: "目標が空".into(),
+            });
+        }
+        self.send(&format!("/goal {objective}"))
+    }
+
+    fn compact(&self) -> Result<(), AgentError> {
+        if !self.has_slash("compact") {
+            return Err(AgentError::Unsupported { op: "compact".into() });
+        }
+        self.send("/compact")
+    }
+
+    fn steer(&self, _text: &str) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported {
+            op: "steer".into(),
+        })
+    }
+
+    fn interrupt(&self) -> Result<(), AgentError> {
+        let id = next_control_id(&self.state);
+        let mut state = lock(&self.state);
+        if state.stopped {
+            return Err(AgentError::NotRunning);
+        }
+        write_json(&self.proc, &interrupt_request(&id))?;
+        state.queued_turns.clear();
+        state.interrupt_requested = true;
+        Ok(())
+    }
+
+    fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError> {
+        let pending = {
+            let mut state = lock(&self.state);
+            state
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: approval_id.to_string(),
+                })?
+        };
+        write_json(&self.proc, &control_response(&pending, decision))
+    }
+
+    fn stop(&self) -> Result<(), AgentError> {
+        {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Ok(());
+            }
+            state.stopped = true;
+        }
+        self.proc.stop(STOP_GRACE)
+    }
+}
+
+impl Drop for ClaudeLive {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+pub(super) fn start_claude(
+    params: StartParams,
+    events: Sender<AgentEvent>,
+    branch_title: Option<&str>,
+    resume_at: Option<&str>,
+) -> Result<Box<dyn Live>, AgentError> {
+    let spec = launch_spec(&params, resume_at)?;
+    let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
+    start_live(spec, params, events, title)
+}
+
+pub(crate) struct NativeTurn {
+    pub prompt: String,
+    previous_assistant: Option<String>,
+}
+
+pub(crate) fn native_turns(
+    home: &std::path::Path,
+    location: &Location,
+    cwd: &std::path::Path,
+    native_id: &str,
+) -> Result<Vec<NativeTurn>, String> {
+    use std::io::{BufRead, BufReader};
+
+    if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("Claude の会話番号を確認できません".into());
+    }
+    let projects = match location {
+        Location::Native => {
+            let config = if home == crate::sys::home_dir() {
+                env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
+            } else {
+                None
+            };
+            config.unwrap_or_else(|| home.join(".claude")).join("projects")
+        }
+        Location::Wsl { distro } => {
+            let linux_home = super::location::wsl_home(distro).map_err(|err| err.to_string())?;
+            let unc = super::location::wsl_unc(&linux_home, distro).map_err(|err| err.to_string())?;
+            PathBuf::from(unc).join(".claude/projects")
+        }
+    };
+    let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
+        .map_err(|err| err.to_string())?;
+    let project: String = normalized.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let filename = format!("{native_id}.jsonl");
+    let expected = projects.join(project).join(&filename);
+    let file = std::fs::File::open(expected).or_else(|error| {
+        let found = std::fs::read_dir(&projects)?.filter_map(Result::ok)
+            .map(|entry| entry.path().join(&filename))
+            .find(|path| path.is_file());
+        std::fs::File::open(found.ok_or(error)?)
+    }).map_err(|err| format!("Claude の会話を読めません ({err})"))?;
+    let mut turns = Vec::new();
+    let mut assistant = None;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|err| err.to_string())?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
+        if record["isSidechain"] == true || record["isMeta"] == true {
+            continue;
+        }
+        match record["type"].as_str() {
+            Some("assistant") if !turns.is_empty() && record["message"]["model"] != "<synthetic>" => {
+                assistant = record["uuid"].as_str().map(str::to_owned);
+            }
+            Some("user") => {
+                let content = &record["message"]["content"];
+                let prompt = content.as_str().map(str::to_owned).unwrap_or_else(|| {
+                    content.as_array().into_iter().flatten()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n")
+                });
+                if record.get("toolUseResult").is_some() || record["isCompactSummary"] == true
+                    || prompt.trim().is_empty() || prompt.trim_start().starts_with("<local-command")
+                    || prompt.trim_start().starts_with("<command-name>")
+                {
+                    continue;
+                }
+                turns.push(NativeTurn { prompt, previous_assistant: assistant.take() });
+            }
+            _ => {}
+        }
+    }
+    Ok(turns)
+}
+
+pub(super) fn rewind_claude(
+    mut params: StartParams,
+    native_id: &str,
+    title: &str,
+    events: Sender<AgentEvent>,
+) -> Result<Box<dyn Live>, AgentError> {
+    let reject = |message: String| AgentError::Rejected { message };
+    let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id)
+        .map_err(reject)?;
+    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがありません".into()))?;
+    let resume_at = if turns.len() > 1 {
+        Some(last.previous_assistant.as_deref()
+            .ok_or_else(|| reject("Claude の巻き戻し位置が見つかりません".into()))?)
+    } else {
+        None
+    };
+    params.initial_prompt = None;
+    params.resume_native_id = None;
+    params.fork_from_native_id = resume_at.map(|_| native_id.to_owned());
+    start_claude(params, events, Some(title), resume_at)
+}
+
+fn materialize_branch(
+    proc: &ChildProc,
+    incoming: &Receiver<ProcLine>,
+    title: &str,
+) -> Result<Value, AgentError> {
+    // Claude writes the fork on the first input. /rename is local and invokes no model.
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    write_json(proc, &user_message(&format!("/rename {title}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut init = None;
+    while let Ok(record) = incoming.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        match record {
+            ProcLine::Line(line) => {
+                let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+                match value["type"].as_str() {
+                    Some("system") if value["subtype"] == "init" => init = Some(value),
+                    Some("result") if value["is_error"] == true => {
+                        return Err(AgentError::Rejected { message: result_message(&value) });
+                    }
+                    Some("result") => {
+                        return init.ok_or_else(|| AgentError::Protocol {
+                            message: "Claude が分岐先の会話番号を返しませんでした".into(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            ProcLine::Closed { .. } => break,
+            ProcLine::Oversize { .. } => {}
+        }
+    }
+    let detail = proc.stderr_tail();
+    Err(AgentError::Io {
+        message: if detail.is_empty() { "Claude の会話を保存できませんでした".into() } else { detail },
+    })
+}
+
+fn start_live(
+    spec: super::location::LaunchSpec,
+    params: StartParams,
+    events: Sender<AgentEvent>,
+    branch_title: Option<&str>,
+) -> Result<Box<dyn Live>, AgentError> {
+    let context = ClaudeContext {
+        settings: ClaudeCompactSettings::load(Some(&params.cwd)),
+        model: params.model.clone().unwrap_or_default(),
+        ..ClaudeContext::default()
+    };
+    let proc = Arc::new(ChildProc::spawn(&spec)?);
+    let incoming = match proc.take_lines() {
+        Some(rx) => rx,
+        None => {
+            let _ = proc.stop(Duration::ZERO);
+            return Err(AgentError::Io {
+                message: "stdout receiver missing".into(),
+            });
+        }
+    };
+    let state = Arc::new(Mutex::new(LiveState {
+        native_id: None,
+        pending: HashMap::new(),
+        control_replies: HashMap::new(),
+        unknown: AtomicU64::new(0),
+        stopped: false,
+        next_control: AtomicU64::new(1),
+        started: false,
+        fatal_seen: false,
+        interrupt_requested: false,
+        slash_commands: Vec::new(),
+        model_ledger: None,
+        context,
+        reported_usage: Vec::new(),
+        turn: None,
+        queued_turns: VecDeque::new(),
+        stream_messages: HashMap::new(),
+    }));
+    if let Some(title) = branch_title {
+        match materialize_branch(&proc, &incoming, title) {
+            Ok(init) => handle_system(&init, &state, &events),
+            Err(error) => {
+                let _ = proc.stop(STOP_GRACE);
+                return Err(error);
+            }
+        }
+    }
+    let pump_proc = Arc::clone(&proc);
+    let pump_state = Arc::clone(&state);
+    let pump_events = events.clone();
+    let _ = thread::Builder::new()
+        .name("claude-pump".into())
+        .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
+
+    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), events };
+    if let Some(prompt) = params.initial_prompt.as_deref() {
+        if let Err(err) = live.send(prompt) {
+            let _ = live.stop();
+            return Err(err);
+        }
+    }
+    Ok(Box::new(live))
+}
+fn launch_spec(params: &StartParams, resume_at: Option<&str>) -> Result<super::location::LaunchSpec, AgentError> {
+    if let (Some(resume), Some(fork)) = (&params.resume_native_id, &params.fork_from_native_id) {
+        if resume != fork {
+            return Err(AgentError::Protocol {
+                message: "resume and fork ids differ".into(),
+            });
+        }
+    }
+    launch_with_args(params, branch_args(params, resume_at))
+}
+
+fn launch_with_args(params: &StartParams, args: Vec<String>) -> Result<super::location::LaunchSpec, AgentError> {
+    let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, HostOs::current())
+        .map_err(|err| AgentError::Io {
+            message: err.to_string(),
+        })?;
+    let env = match &params.location {
+        Location::Wsl { distro } => super::location::wsl_login_path(distro)
+            .map(|path| vec![("PATH".to_string(), path)])
+            .unwrap_or_default(),
+        Location::Native => Vec::new(),
+    };
+    build_launch(
+        &params.location,
+        &CommandSpec {
+            program: "claude".into(),
+            args,
+            cwd: Some(cwd),
+            env,
+        },
+        HostOs::current(),
+    )
+    .map_err(|err| AgentError::Io {
+        message: err.to_string(),
+    })
+}
+
+/// Supervised はフラグを付けない（`--help` に `default` が無い）。
+pub fn cli_args(params: &StartParams) -> Vec<String> {
+    let mut args = vec![
+        "-p".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+        "--permission-prompt-tool".into(),
+        "stdio".into(),
+    ];
+    if let Some(mode) = permission_flag(&params.permission_mode) {
+        args.push("--permission-mode".into());
+        args.push(mode.into());
+    }
+    if let Some(model) = &params.model {
+        args.push("--model".into());
+        args.push(model.clone());
+    }
+    if let Some(effort) = &params.effort {
+        args.push("--effort".into());
+        args.push(effort.clone());
+    }
+    if let Some(id) = params
+        .resume_native_id
+        .as_ref()
+        .or(params.fork_from_native_id.as_ref())
+    {
+        args.push("--resume".into());
+        args.push(id.clone());
+        if params.fork_from_native_id.is_some() {
+            args.push("--fork-session".into());
+        }
+    }
+    args
+}
+
+fn branch_args(params: &StartParams, resume_at: Option<&str>) -> Vec<String> {
+    let mut args = cli_args(params);
+    if let Some(uuid) = resume_at {
+        args.extend(["--resume-session-at".into(), uuid.into()]);
+    }
+    args
+}
+
+pub fn permission_flag(mode: &PermissionMode) -> Option<&'static str> {
+    match mode {
+        PermissionMode::Supervised => None,
+        PermissionMode::AutoEdits => Some("acceptEdits"),
+        PermissionMode::Auto => Some("auto"),
+        PermissionMode::FullAccess => Some("bypassPermissions"),
+    }
+}
+
+fn user_message(text: &str) -> Value {
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": text}]
+        }
+    })
+}
+
+fn user_prompt(parts: &[super::PromptPart]) -> Result<(Value, String), AgentError> {
+    let mut content = Vec::new();
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            super::PromptPart::Text(value) => {
+                text.push_str(value);
+                content.push(json!({"type": "text", "text": value}));
+            }
+            super::PromptPart::LocalImage { path } => {
+                let (media_type, data) = super::prompt::encode_image(path)?;
+                if !matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+                    return Err(AgentError::Rejected { message: "画像は PNG・JPEG・GIF・WebP を使ってください".into() });
+                }
+                content.push(json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": data}
+                }));
+            }
+        }
+    }
+    if content.is_empty() {
+        return Err(AgentError::Rejected { message: "空".into() });
+    }
+    let mut message = user_message(&text);
+    message["message"]["content"] = Value::Array(content);
+    Ok((message, text))
+}
+
+fn interrupt_request(request_id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {"subtype": "interrupt", "cancel_queued": true}
+    })
+}
+
+fn write_json(proc: &ChildProc, value: &Value) -> Result<(), AgentError> {
+    let line = serde_json::to_string(value).map_err(|err| AgentError::Protocol {
+        message: err.to_string(),
+    })?;
+    proc.write_line(&line)
+}
+
+fn next_control_id(state: &Arc<Mutex<LiveState>>) -> String {
+    let n = lock(state).next_control.fetch_add(1, Ordering::Relaxed);
+    format!("hisyocode-{n}")
+}
+
+fn pump(
+    incoming: Receiver<ProcLine>,
+    proc: Arc<ChildProc>,
+    state: Arc<Mutex<LiveState>>,
+    events: Sender<AgentEvent>,
+) {
+    for item in incoming {
+        match item {
+            ProcLine::Line(line) => match serde_json::from_str::<Value>(&line) {
+                Ok(value) => handle_line(&value, &proc, &state, &events),
+                Err(_) => {
+                    lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            ProcLine::Oversize { .. } => {
+                lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+            }
+            ProcLine::Closed { code } => {
+                let (unexpected, fatal_seen) = {
+                    let mut st = lock(&state);
+                    st.control_replies.clear();
+                    (!st.stopped, st.fatal_seen)
+                };
+                if unexpected && !fatal_seen {
+                    let tail = proc.stderr_tail();
+                    let message = if tail.is_empty() {
+                        "claude exited".into()
+                    } else {
+                        bound(&tail, ITEM_TEXT_MAX_BYTES)
+                    };
+                    let _ = events.send(AgentEvent::Error {
+                        message,
+                        fatal: true,
+                    });
+                }
+                let _ = events.send(AgentEvent::Exited { code });
+                break;
+            }
+        }
+    }
+}
+
+fn handle_line(
+    value: &Value,
+    proc: &Arc<ChildProc>,
+    state: &Arc<Mutex<LiveState>>,
+    events: &Sender<AgentEvent>,
+) {
+    let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match typ {
+        "system" => handle_system(value, state, events),
+        "assistant" => handle_assistant(value, state, events),
+        "user" => emit_mapped(map_user_tool_result(value, state), state, events),
+        "stream_event" => handle_stream(value, state, events),
+        "result" => handle_result(value, state, events),
+        "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "control_request" => handle_control_request(value, proc, state, events),
+        "control_cancel_request" => {
+            if let Some(id) = control_cancel_id(value) {
+                lock(state).pending.remove(&id);
+                let _ = events.send(AgentEvent::ApprovalResolved { approval_id: id,
+                    decision: None,
+                });
+            } else {
+                lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        "control_response" => {
+            if let Some(id) = value.pointer("/response/request_id").and_then(Value::as_str) {
+                if let Some(reply) = lock(state).control_replies.remove(id) {
+                    let response = &value["response"];
+                    let result = if response["subtype"] == "success" {
+                        Ok(())
+                    } else {
+                        Err(AgentError::Rejected { message: bound(
+                            response["error"].as_str().unwrap_or("Claude の設定を変更できません"),
+                            DETAIL_MAX_BYTES,
+                        ) })
+                    };
+                    let _ = reply.send(result);
+                }
+            }
+        }
+        "keep_alive" => {}
+        _ => {
+            lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn emit_mapped(mapped: Mapped, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    match mapped {
+        Mapped::Event(event) => {
+            let _ = events.send(event);
+        }
+        Mapped::Ignore => {
+            lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+        }
+        Mapped::None => {}
+    }
+}
+
+#[derive(Debug)]
+enum Mapped {
+    Event(AgentEvent),
+    Ignore,
+    None,
+}
+
+fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+    match subtype {
+        "init" => {
+            let session_id = value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            {
+                let mut st = lock(state);
+                let first = !st.started;
+                st.native_id = Some(session_id.clone());
+                st.started = true;
+                st.context.model = model.clone();
+                st.slash_commands = value
+                    .get("slash_commands")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect();
+                if first {
+                    let _ = events.send(AgentEvent::Started {
+                        native_session_id: session_id,
+                        model,
+                    });
+                    st.publish_turn(events);
+                }
+            }
+        }
+        "status" => {
+            let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+            if status == "requesting" {
+                let _ = events.send(AgentEvent::Status {
+                    status: RunStatus::Running,
+                });
+            }
+        }
+        "compact_boundary" => {
+            let context = &mut lock(state).context;
+            context.stream_usage = None;
+            if let Some(used) = claude_post_compact_tokens(value) {
+                context.publish(used, events);
+            } else {
+                context.used = None;
+                let _ = events.send(AgentEvent::ContextCompacted { context: None });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let (started, interrupt_requested) = {
+        let mut state = lock(state);
+        let requested = state.interrupt_requested;
+        state.interrupt_requested = false;
+        (state.started, requested)
+    };
+    let is_error = value.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+    let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+    let message = result_message(value);
+    if !started && is_error {
+        lock(state).fatal_seen = true;
+        let _ = events.send(AgentEvent::Error {
+            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+            fatal: true,
+        });
+        return;
+    }
+    let records = std::mem::take(&mut lock(state).reported_usage);
+    if !records.is_empty() {
+        let _ = events.send(AgentEvent::ReportedUsage { records });
+    }
+    if let Some(mut usage) = usage_from_result(value) {
+        if let Some(delta) = update_model_ledger(value.get("modelUsage"), state) {
+            let main_input = usage.input.saturating_add(usage.cached_input).saturating_add(usage.cache_write);
+            if delta.0 >= main_input && delta.1 >= usage.output {
+                usage.input = delta.0.saturating_sub(usage.cached_input).saturating_sub(usage.cache_write);
+                usage.output = delta.1;
+            }
+        }
+        let _ = events.send(AgentEvent::Usage { usage });
+    }
+    if let Some(max) = claude_reported_context_max(value) {
+        let context = &mut lock(state).context;
+        if context.reported_max != Some(max) {
+            context.reported_max = Some(max);
+            if let Some(used) = context.used {
+                context.publish(used, events);
+            }
+        }
+    }
+    let outcome = if is_interrupted(subtype, value) || (interrupt_requested && is_error) {
+        TurnOutcome::Interrupted
+    } else if is_error {
+        TurnOutcome::Failed {
+            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+        }
+    } else {
+        TurnOutcome::Completed
+    };
+    let mut state = lock(state);
+    if !state.started {
+        state.publish_turn(events);
+    }
+    state.stream_messages.clear();
+    let turn_id = state.turn.take().map(|(id, _)| id)
+        .unwrap_or_else(|| value["uuid"].as_str().or(value["session_id"].as_str()).unwrap_or("turn").into());
+    let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
+    state.turn = state.queued_turns.pop_front();
+    let status = if state.turn.is_some() {
+        state.publish_turn(events);
+        RunStatus::Running
+    } else {
+        RunStatus::Idle
+    };
+    let _ = events.send(AgentEvent::Status { status });
+}
+
+fn is_interrupted(subtype: &str, value: &Value) -> bool {
+    subtype == "interrupted"
+        || value.get("terminal_reason").and_then(Value::as_str) == Some("interrupted")
+        || value.get("terminal_reason").and_then(Value::as_str) == Some("aborted_streaming")
+        || value.get("result").and_then(Value::as_str) == Some("interrupted")
+}
+
+fn result_message(value: &Value) -> String {
+    if let Some(text) = value.get("result").and_then(Value::as_str) {
+        if !text.is_empty() {
+            return text.to_string();
+        }
+    }
+    if let Some(Value::Array(errors)) = value.get("errors") {
+        let parts: Vec<&str> = errors.iter().filter_map(Value::as_str).collect();
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    value
+        .get("subtype")
+        .and_then(Value::as_str)
+        .unwrap_or("error")
+        .to_string()
+}
+
+fn usage_from_result(value: &Value) -> Option<TokenUsage> {
+    value.get("usage").map(claude_token_usage)
+}
+
+pub(crate) fn claude_token_usage(usage: &Value) -> TokenUsage {
+    TokenUsage {
+        input: num(usage, "input_tokens"),
+        cached_input: num(usage, "cache_read_input_tokens"),
+        cache_write: num(usage, "cache_creation_input_tokens"),
+        output: num(usage, "output_tokens"),
+        reasoning: usage
+            .get("output_tokens_details")
+            .map(|d| num(d, "thinking_tokens"))
+            .unwrap_or(0),
+    }
+}
+
+fn claude_reported_context_max(result: &Value) -> Option<u64> {
+    let entries = result.get("modelUsage")?.as_object()?;
+    entries.values().filter_map(|entry| {
+        let entry = entry.as_object()?;
+        let max = entry.get("contextWindow")?.as_u64()?;
+        (max > 0).then_some(max)
+    }).max()
+}
+
+fn claude_message_context(usage: &Value) -> Option<u64> {
+    let sample = usage.get("iterations").and_then(Value::as_array).and_then(|iterations| {
+        iterations.iter().rfind(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+    }).unwrap_or(usage);
+    let input = num(sample, "input_tokens")
+        .saturating_add(num(sample, "cache_read_input_tokens"))
+        .saturating_add(num(sample, "cache_creation_input_tokens"));
+    (input > 0).then(|| input.saturating_add(num(sample, "output_tokens")))
+}
+
+fn update_model_ledger(model_usage: Option<&Value>, state: &Arc<Mutex<LiveState>>) -> Option<(u64, u64)> {
+    let current = model_usage?.as_object()?.iter().map(|(model, entry)| {
+        let entry = entry.as_object()?;
+        let input = entry.get("inputTokens")?.as_u64()?
+            .saturating_add(entry.get("cacheReadInputTokens").and_then(Value::as_u64).unwrap_or(0))
+            .saturating_add(entry.get("cacheCreationInputTokens").and_then(Value::as_u64).unwrap_or(0));
+        let output = entry.get("outputTokens")?.as_u64()?;
+        Some((model.clone(), (input, output)))
+    }).collect::<Option<HashMap<_, _>>>()?;
+    let mut state = lock(state);
+    let delta = state.model_ledger.as_ref().and_then(|previous| {
+        if previous.iter().any(|(model, before)| current.get(model).is_none_or(|after| after.0 < before.0 || after.1 < before.1)) {
+            return None;
+        }
+        Some(current.iter().fold((0_u64, 0_u64), |mut total, (model, after)| {
+            let before = previous.get(model).copied().unwrap_or((0, 0));
+            total.0 = total.0.saturating_add(after.0 - before.0);
+            total.1 = total.1.saturating_add(after.1 - before.1);
+            total
+        }))
+    });
+    state.model_ledger = Some(current);
+    delta
+}
+
+fn num(value: &Value, key: &str) -> u64 {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get(key)
+                .and_then(Value::as_i64)
+                .map(|n| n.max(0) as u64)
+        })
+        .unwrap_or(0)
+}
+fn turn_id_of(value: &Value, state: &Arc<Mutex<LiveState>>) -> String {
+    let state = lock(state);
+    state.turn.as_ref().map(|(id, _)| id.clone())
+        .or_else(|| value["session_id"].as_str().map(str::to_owned))
+        .or_else(|| state.native_id.clone())
+        .unwrap_or_default()
+}
+
+fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let message = match value.get("message") {
+        Some(m) => m,
+        None => {
+            lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    let turn_id = turn_id_of(value, state);
+    if value.get("parent_tool_use_id").is_none_or(Value::is_null)
+        && value.get("isReplay").and_then(Value::as_bool) != Some(true)
+        && message.get("model").and_then(Value::as_str) != Some("<synthetic>")
+    {
+        let mut state = lock(state);
+        state.context.observe(message, false, events);
+        if let Some(usage) = message.get("usage").filter(|usage| usage.is_object()) {
+            if let Some(record) = claude_reported_usage(value, &claude_token_usage(usage)) {
+                merge_reported_usage(&mut state.reported_usage, record);
+            }
+        }
+    }
+    let message_id = message
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("uuid").and_then(Value::as_str))
+        .unwrap_or("assistant")
+        .to_string();
+    let Some(Value::Array(blocks)) = message.get("content") else {
+        return;
+    };
+    let mut texts = Vec::new();
+    let mut thoughts = Vec::new();
+    let mut items = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    texts.push(t.to_string());
+                }
+            }
+            "thinking" => {
+                if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                    thoughts.push(t.to_string());
+                }
+            }
+            "tool_use" => {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&message_id)
+                    .to_string();
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let input = block.get("input").cloned().unwrap_or(Value::Null);
+                let (kind, text) = tool_item(name, &input);
+                items.push((id, kind, text));
+            }
+            _ => {}
+        }
+    }
+    if !thoughts.is_empty() {
+        let _ = events.send(AgentEvent::Item {
+            turn_id: turn_id.clone(),
+            item_id: format!("{message_id}-thinking"),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::Reasoning,
+            text: bound(&thoughts.join("\n"), ITEM_TEXT_MAX_BYTES),
+            exit_code: None,
+            outcome: None,
+        });
+    }
+    if !texts.is_empty() {
+        let _ = events.send(AgentEvent::Item {
+            turn_id: turn_id.clone(),
+            item_id: message_id,
+            phase: ItemPhase::Completed,
+            kind: ItemKind::AgentMessage,
+            text: bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES),
+                    exit_code: None,
+                    outcome: None,
+                });
+    }
+    for (item_id, kind, text) in items {
+        let _ = events.send(AgentEvent::Item {
+            turn_id: turn_id.clone(),
+            item_id,
+            phase: ItemPhase::Completed,
+            kind,
+            text: bound(&text, ITEM_TEXT_MAX_BYTES),
+                    exit_code: None,
+                    outcome: None,
+                });
+    }
+}
+
+fn tool_item(name: &str, input: &Value) -> (ItemKind, String) {
+    if name.eq_ignore_ascii_case("Bash") || name.eq_ignore_ascii_case("BashTool") {
+        let cmd = input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or(name);
+        return (ItemKind::Command, cmd.to_string());
+    }
+    if matches!(
+        name,
+        "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "StrReplace"
+    ) {
+        let path = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or(name);
+        return (ItemKind::FileChange, path.to_string());
+    }
+    let text = match serde_json::to_string(input) {
+        Ok(s) if s != "null" => format!("{name} {s}"),
+        _ => name.to_string(),
+    };
+    (ItemKind::ToolCall, text)
+}
+
+fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped {
+    let message = match value.get("message") {
+        Some(m) => m,
+        None => return Mapped::None,
+    };
+    let Some(Value::Array(blocks)) = message.get("content") else {
+        return Mapped::None;
+    };
+    let mut texts = Vec::new();
+    let mut item_id = value
+        .get("uuid")
+        .and_then(Value::as_str)
+        .unwrap_or("tool-result")
+        .to_string();
+    let mut any = false;
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            continue;
+        }
+        any = true;
+        if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
+            item_id = id.to_string();
+        }
+        if let Some(t) = block.get("content").and_then(Value::as_str) {
+            texts.push(t.to_string());
+        } else if let Some(Value::Array(parts)) = block.get("content") {
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    texts.push(t.to_string());
+                }
+            }
+        }
+    }
+    if !any {
+        return Mapped::None;
+    }
+    Mapped::Event(AgentEvent::Item {
+        turn_id: turn_id_of(value, state),
+        item_id,
+        phase: ItemPhase::Completed,
+        kind: ItemKind::Other {
+            name: "tool_result".into(),
+        },
+        text: bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES),
+        exit_code: None,
+        outcome: None,
+    })
+}
+
+fn handle_stream(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let parent = value["parent_tool_use_id"].as_str().map(str::to_owned);
+    if let Some(id) = value.pointer("/event/message/id").and_then(Value::as_str) {
+        lock(state).stream_messages.insert(parent.clone(), id.into());
+    }
+    if parent.is_none() {
+        let mut state = lock(state);
+        let context = &mut state.context;
+        match value.pointer("/event/type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if let Some(message) = value.pointer("/event/message") {
+                    context.observe(message, true, events);
+                }
+            }
+            Some("message_delta") => {
+                if let (Some(usage), Some(delta)) = (
+                    context.stream_usage.as_mut().and_then(Value::as_object_mut),
+                    value.pointer("/event/usage").and_then(Value::as_object),
+                ) {
+                    usage.extend(delta.iter().filter(|(_, value)| !value.is_null())
+                        .map(|(key, value)| (key.clone(), value.clone())));
+                    if let Some(used) = context.stream_usage.as_ref().and_then(claude_message_context) {
+                        context.publish(used, events);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    emit_mapped(map_stream_event(value, state), state, events);
+}
+
+fn map_stream_event(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped {
+    let event = match value.get("event") {
+        Some(e) => e,
+        None => return Mapped::Ignore,
+    };
+    if event.get("type").and_then(Value::as_str) != Some("content_block_delta") {
+        return Mapped::None;
+    }
+    let delta = match event.get("delta") {
+        Some(d) => d,
+        None => return Mapped::None,
+    };
+    let (stream, key, suffix) = match delta["type"].as_str() {
+        Some("text_delta") => (DeltaStream::Message, "text", ""),
+        Some("thinking_delta") => (DeltaStream::Reasoning, "thinking", "-thinking"),
+        _ => return Mapped::None,
+    };
+    let Some(text) = delta[key].as_str().filter(|text| !text.is_empty()) else {
+        return Mapped::None;
+    };
+    let parent = value["parent_tool_use_id"].as_str().map(str::to_owned);
+    let item_id = {
+        let state = lock(state);
+        match state.stream_messages.get(&parent) {
+            Some(message_id) => format!("{message_id}{suffix}"),
+            None if stream == DeltaStream::Message => "legacy-claude-text".into(),
+            None => "legacy-claude-thought".into(),
+        }
+    };
+    Mapped::Event(AgentEvent::Delta {
+        turn_id: turn_id_of(value, state),
+        item_id,
+        stream,
+        text: bound(text, ITEM_TEXT_MAX_BYTES),
+    })
+}
+
+/// `rate_limit_info` の形は Claude Code 2.1.280 のバイナリ内 zod 定義に合わせた。
+/// サインイン済みの実イベントは未検証。
+fn map_rate_limits(value: &Value) -> Mapped {
+    let info = value
+        .get("rate_limit_info")
+        .or_else(|| value.get("rateLimitInfo"))
+        .cloned()
+        .or_else(|| {
+            if value.get("status").is_some() && value.get("unifiedWindows").is_some() {
+                Some(value.clone())
+            } else {
+                None
+            }
+        });
+    let Some(info) = info else {
+        return Mapped::Ignore;
+    };
+    let mut windows = Vec::new();
+    if let Some(unified) = info.get("unifiedWindows") {
+        if let Some(w) = window_from(unified.get("five_hour"), "5h", 300) {
+            windows.push(w);
+        }
+        if let Some(w) = window_from(unified.get("seven_day"), "7d", 10080) {
+            windows.push(w);
+        }
+        if let Some(w) = window_from(
+            unified.get("seven_day_overage_included"),
+            "7d-overage",
+            10080,
+        ) {
+            windows.push(w);
+        }
+    }
+    if windows.is_empty() {
+        let typ = info.get("rateLimitType").and_then(Value::as_str);
+        if let Some(w) = window_from(Some(&info), typ_label(typ), typ_minutes(typ)) {
+            windows.push(w);
+        }
+    }
+    if windows.is_empty() {
+        return Mapped::Ignore;
+    }
+    Mapped::Event(AgentEvent::RateLimits {
+        snapshot: RateLimitSnapshot {
+            windows,
+            plan: None,
+        },
+    })
+}
+
+fn typ_label(typ: Option<&str>) -> &str {
+    match typ {
+        Some("five_hour") => "5h",
+        Some("seven_day") => "7d",
+        Some(other) => other,
+        None => "window",
+    }
+}
+
+fn typ_minutes(typ: Option<&str>) -> u32 {
+    match typ {
+        Some("five_hour") => 300,
+        Some("seven_day") => 10080,
+        _ => 0,
+    }
+}
+
+fn window_from(value: Option<&Value>, label: &str, window_minutes: u32) -> Option<RateWindow> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let used = value.get("utilization").and_then(Value::as_f64).map(|u| {
+        let pct = u * 100.0;
+        if pct.is_finite() {
+            pct.clamp(0.0, 1000.0) as f32
+        } else {
+            0.0
+        }
+    })?;
+    let resets_at_ms = value.get("resetsAt").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|n| n as i64))
+            .or_else(|| v.as_u64().map(|n| n as i64))
+            .filter(|n| *n >= 0)
+            .map(|sec| (sec as u64).saturating_mul(1000))
+    });
+    Some(RateWindow {
+        label: label.to_string(),
+        used_percent: used,
+        window_minutes: if window_minutes == 0 {
+            None
+        } else {
+            Some(window_minutes)
+        },
+        resets_at_ms,
+    })
+}
+
+fn handle_control_request(
+    value: &Value,
+    proc: &Arc<ChildProc>,
+    state: &Arc<Mutex<LiveState>>,
+    events: &Sender<AgentEvent>,
+) {
+    let request_id = match value.get("request_id").and_then(Value::as_str) {
+        Some(id) => id.to_string(),
+        None => {
+            lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    let request = value.get("request").cloned().unwrap_or(Value::Null);
+    let subtype = request.get("subtype").and_then(Value::as_str).unwrap_or("");
+    if subtype != "can_use_tool" {
+        // initialize / hook_callback などはセッションが止まらないよう自動応答する。
+        let reply = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {}
+            }
+        });
+        let _ = write_json(proc, &reply);
+        return;
+    }
+    let tool = request
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let tool_use_id = request
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let input = request.get("input").cloned().unwrap_or(Value::Null);
+    let suggestions = request.get("permission_suggestions").cloned();
+    let approval_id = request_id.clone();
+    let turn_id = request
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| lock(state).native_id.clone().unwrap_or_default());
+    {
+        let mut st = lock(state);
+        st.pending.insert(
+            approval_id.clone(),
+            PendingApproval {
+                request_id,
+                input: input.clone(),
+                suggestions,
+                _tool_use_id: tool_use_id.clone(),
+            },
+        );
+    }
+    let kind = approval_kind(tool, &input);
+    let detail = summarize_input(&input);
+    let _ = events.send(AgentEvent::Approval {
+        request: ApprovalRequest {
+            id: approval_id,
+            turn_id,
+            item_id: tool_use_id,
+            kind,
+            detail: if detail.is_empty() {
+                None
+            } else {
+                Some(bound(&detail, DETAIL_MAX_BYTES))
+            },
+        },
+    });
+}
+
+fn approval_kind(tool: &str, input: &Value) -> ApprovalKind {
+    if tool.eq_ignore_ascii_case("Bash") || tool.eq_ignore_ascii_case("BashTool") {
+        return ApprovalKind::Command {
+            command: input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            cwd: input
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        };
+    }
+    if matches!(
+        tool,
+        "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "StrReplace"
+    ) {
+        let path = input
+            .get("file_path")
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str);
+        let mut paths = Vec::new();
+        if let Some(p) = path {
+            paths.push(p.to_string());
+        }
+        return ApprovalKind::FileChange {
+            summary: tool.to_string(),
+            paths,
+        };
+    }
+    ApprovalKind::Other {
+        summary: tool.to_string(),
+    }
+}
+
+fn control_cancel_id(value: &Value) -> Option<String> {
+    value
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("request")
+                .and_then(|r| r.get("request_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+fn control_response(pending: &PendingApproval, decision: ApprovalDecision) -> Value {
+    let (behavior, extra) = match decision {
+        ApprovalDecision::Accept => ("allow", json!({ "updatedInput": pending.input.clone() })),
+        ApprovalDecision::AcceptForSession => {
+            let mut extra = json!({ "updatedInput": pending.input.clone() });
+            if let Some(sug) = &pending.suggestions {
+                extra["updatedPermissions"] = sug.clone();
+            }
+            ("allow", extra)
+        }
+        ApprovalDecision::Decline => ("deny", json!({ "message": "denied by user" })),
+        ApprovalDecision::Cancel => (
+            "deny",
+            json!({ "message": "canceled by user", "interrupt": true }),
+        ),
+    };
+    let mut response = json!({ "behavior": behavior });
+    if let Value::Object(map) = extra {
+        for (k, v) in map {
+            response[k] = v;
+        }
+    }
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": pending.request_id,
+            "response": response
+        }
+    })
+}
+
+fn summarize_input(input: &Value) -> String {
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        return cmd.to_string();
+    }
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+    {
+        return path.to_string();
+    }
+    serde_json::to_string(input).unwrap_or_else(|_| "{}".into())
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+        None
+    })
+}
+
+fn version_of(path: &std::path::Path) -> Result<String, String> {
+    let out = crate::sys::cmd(path)
+        .arg("--version")
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !out.status.success() {
+        return Err(format!("claude --version exited {}", out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return Err("empty --version output".into());
+    }
+    Ok(line.to_string())
+}
+
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn start_live_for_test(
+    spec: super::location::LaunchSpec,
+    params: StartParams,
+    events: Sender<AgentEvent>,
+) -> Result<Box<dyn Live>, AgentError> {
+    start_live(spec, params, events, None)
+}
+
+#[cfg(test)]
+pub fn response_for(
+    request_id: &str,
+    input: Value,
+    suggestions: Option<Value>,
+    decision: ApprovalDecision,
+) -> Value {
+    control_response(
+        &PendingApproval {
+            request_id: request_id.into(),
+            input,
+            suggestions,
+            _tool_use_id: None,
+        },
+        decision,
+    )
+}
+
+#[cfg(test)]
+fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state = Arc::new(Mutex::new(LiveState {
+        native_id: None,
+        pending: HashMap::new(),
+        control_replies: HashMap::new(),
+        unknown: AtomicU64::new(0),
+        stopped: false,
+        next_control: AtomicU64::new(1),
+        started: false,
+        fatal_seen: false,
+        interrupt_requested: false,
+        slash_commands: Vec::new(),
+        model_ledger: None,
+        context: ClaudeContext::default(),
+        reported_usage: Vec::new(),
+        turn: None,
+        queued_turns: VecDeque::new(),
+        stream_messages: HashMap::new(),
+    }));
+    for line in lines.lines().filter(|l| !l.is_empty()) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) => replay_line(&value, &state, &tx),
+            Err(_) => {
+                lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    drop(tx);
+    (rx.iter().collect(), state)
+}
+
+#[cfg(test)]
+fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match typ {
+        "system" => handle_system(value, state, events),
+        "assistant" => handle_assistant(value, state, events),
+        "user" => emit_mapped(map_user_tool_result(value, state), state, events),
+        "stream_event" => handle_stream(value, state, events),
+        "result" => handle_result(value, state, events),
+        "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "control_cancel_request" => {
+            if let Some(id) = control_cancel_id(value) {
+                lock(state).pending.remove(&id);
+                let _ = events.send(AgentEvent::ApprovalResolved { approval_id: id,
+                    decision: None,
+                });
+            }
+        }
+        "control_request" | "control_response" | "keep_alive" => {}
+        _ => {
+            lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::location::{build_launch, CommandSpec, HostOs};
+    use crate::session::PermissionMode;
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn sample_start(cwd: &str) -> StartParams {
+        StartParams {
+            cwd: PathBuf::from(cwd),
+            model: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: Default::default(),
+        }
+    }
+
+    #[test]
+    fn permission_mode_omits_flag_for_supervised() {
+        assert_eq!(permission_flag(&PermissionMode::Supervised), None);
+        assert_eq!(
+            permission_flag(&PermissionMode::AutoEdits),
+            Some("acceptEdits")
+        );
+        assert_eq!(permission_flag(&PermissionMode::Auto), Some("auto"));
+        assert_eq!(
+            permission_flag(&PermissionMode::FullAccess),
+            Some("bypassPermissions")
+        );
+    }
+
+    #[test]
+    fn claude_stream_replaces_partial_text_in_the_same_transcript_item() {
+        let (mapped, _) = replay(r#"
+{"type":"system","subtype":"init","session_id":"session"}
+{"type":"stream_event","uuid":"start","session_id":"session","event":{"type":"message_start","message":{"id":"msg-1"}}}
+{"type":"stream_event","uuid":"chunk-a","session_id":"session","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}}
+{"type":"stream_event","uuid":"chunk-b","session_id":"session","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}}
+{"type":"assistant","uuid":"complete","session_id":"session","message":{"id":"msg-1","content":[{"type":"text","text":"Hello!"}]}}
+{"type":"result","uuid":"turn-result","session_id":"session","subtype":"success"}
+"#);
+        let events: Vec<_> = mapped.into_iter().enumerate().map(|(index, event)| super::super::ThreadEvent {
+            thread_id: super::super::ThreadId("h-stream".into()), seq: index as u64 + 1, at_ms: 0, event,
+        }).collect();
+        let meta = serde_json::from_value(json!({"threadId":"h-stream","agent":"claude"})).unwrap();
+        let preview = crate::event_replay::session_from_events("h-stream", Some(&meta), &events[..3]);
+        assert!(matches!(&preview.turns[0].items[..],
+            [crate::session::TurnItem::AssistantMessage { text }] if text == "Hello"));
+        let final_session = crate::event_replay::session_from_events("h-stream", Some(&meta), &events);
+        assert_eq!(final_session.turns.len(), 1);
+        assert_eq!(final_session.turns[0].status, crate::session::TurnStatus::Completed);
+        assert!(matches!(&final_session.turns[0].items[..],
+            [crate::session::TurnItem::AssistantMessage { text }] if text == "Hello!"));
+    }
+
+    #[test]
+    fn repeated_claude_init_does_not_start_the_active_turn_again() {
+        let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
+        lock(&state).turn = Some(("existing-turn".into(), "question".into()));
+        let (tx, rx) = mpsc::channel();
+        handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn claude_rewind_command_resumes_and_forks_at_the_previous_assistant() {
+        let mut params = sample_start("/tmp/example");
+        params.fork_from_native_id = Some("source-session".into());
+        let spec = launch_spec(&params, Some("previous-assistant")).unwrap();
+        assert!(spec.args.windows(2).any(|args| args == ["--resume", "source-session"]));
+        assert!(spec.args.iter().any(|arg| arg == "--fork-session"));
+        assert!(spec.args.windows(2).any(|args| args == ["--resume-session-at", "previous-assistant"]));
+        assert!(!spec.args.iter().any(|arg| arg == "--rewind-files"));
+    }
+
+    #[test]
+    fn cli_args_cover_mode_model_resume_and_fork() {
+        let base = cli_args(&sample_start("/tmp/example"));
+        assert!(base.starts_with(&[
+            "-p".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--include-partial-messages".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+        ]));
+        assert!(!base.contains(&"--permission-mode".into()));
+        assert!(!base.contains(&"--resume".into()));
+
+        let mut auto = sample_start("/tmp/example");
+        auto.permission_mode = PermissionMode::AutoEdits;
+        auto.model = Some("claude-test".into());
+        auto.effort = Some("high".into());
+        let args = cli_args(&auto);
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "claude-test"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+
+        let mut resume = sample_start("/tmp/example");
+        resume.resume_native_id = Some("sess-1".into());
+        let args = cli_args(&resume);
+        assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
+        assert!(!args.contains(&"--fork-session".into()));
+
+        let mut fork = sample_start("/tmp/example");
+        fork.fork_from_native_id = Some("sess-1".into());
+        let args = cli_args(&fork);
+        assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
+        assert!(args.contains(&"--fork-session".into()));
+    }
+
+    #[test]
+    fn launch_spec_invokes_claude_on_native() {
+        let spec = launch_spec(&sample_start("/tmp/example"), None).unwrap();
+        assert_eq!(spec.program, "claude");
+        assert_eq!(spec.args[0], "-p");
+        assert_eq!(
+            spec.cwd.as_deref(),
+            Some(std::path::Path::new("/tmp/example"))
+        );
+        let wsl = build_launch(
+            &crate::agent::location::Location::Wsl {
+                distro: "Ubuntu".into(),
+            },
+            &CommandSpec {
+                program: "claude".into(),
+                args: cli_args(&sample_start("/tmp/example")),
+                cwd: Some("/tmp/example".into()),
+                env: Vec::new(),
+            },
+            HostOs::Windows,
+        )
+        .unwrap();
+        assert_eq!(wsl.program, "wsl.exe");
+        assert!(wsl.args.windows(2).any(|w| w == ["-d", "Ubuntu"]));
+    }
+
+    #[test]
+    fn fixture_replay_unauth_init_is_error_even_if_subtype_success() {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/claude/unauth-init-result.jsonl"
+        ));
+        let (events, state) = replay(text);
+        match &events[0] {
+            AgentEvent::Started {
+                native_session_id,
+                model,
+            } => {
+                assert_eq!(native_session_id, "5eb12930-1a45-4a7b-b53c-4049ad3c60f0");
+                assert!(model.contains("claude-opus"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Status {
+                status: RunStatus::Running
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Item {
+                kind: ItemKind::AgentMessage,
+                text,
+                ..
+            } if text.contains("Not logged in")
+        )));
+        match events.get(events.len().saturating_sub(2)) {
+            Some(AgentEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed { message },
+                ..
+            }) => {
+                assert!(message.contains("Not logged in"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })));
+        assert_eq!(
+            lock(&state).native_id.as_deref(),
+            Some("5eb12930-1a45-4a7b-b53c-4049ad3c60f0")
+        );
+        assert!(!lock(&state).fatal_seen);
+    }
+
+    #[test]
+    fn fixture_failed_resume_is_fatal_without_started() {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/claude/failed-resume.jsonl"
+        ));
+        let (events, state) = replay(text);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::Error { message, fatal } => {
+                assert!(*fatal);
+                assert!(message.contains("--resume"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(lock(&state).fatal_seen);
+        assert!(lock(&state).native_id.is_none());
+    }
+
+    #[test]
+    fn image_prompt_uses_base64_content_and_logs_only_the_text() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-claude-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"image").unwrap();
+        let (message, text) = user_prompt(&[
+            super::super::PromptPart::Text("色は？".into()),
+            super::super::PromptPart::LocalImage { path },
+        ]).unwrap();
+        assert_eq!(text, "色は？");
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(message["message"]["content"], json!([
+            {"type": "text", "text": "色は？"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "aW1hZ2U="
+            }}
+        ]));
+    }
+
+    #[test]
+    fn interrupted_error_result_completes_turn_then_sets_idle() {
+        let (_, state) = replay("");
+        {
+            let mut state = lock(&state);
+            state.started = true;
+            state.interrupt_requested = true;
+        }
+        let (tx, rx) = mpsc::channel();
+        let result = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "terminal_reason": "aborted_streaming",
+            "stop_reason": null,
+            "session_id": "s1"
+        });
+        handle_result(&result, &state, &tx);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            AgentEvent::TurnCompleted {
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            AgentEvent::Status {
+                status: RunStatus::Idle
+            }
+        ));
+        assert!(!lock(&state).interrupt_requested);
+    }
+
+    #[test]
+    fn rate_limit_info_maps_unified_windows() {
+        let event = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "resetsAt": 1_700_000_000,
+                "rateLimitType": "five_hour",
+                "utilization": 0.8,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.4, "resetsAt": 1_700_000_000},
+                    "seven_day": {"utilization": 0.1, "resetsAt": 1_700_086_400},
+                    "seven_day_overage_included": null
+                }
+            }
+        });
+        match map_rate_limits(&event) {
+            Mapped::Event(AgentEvent::RateLimits { snapshot }) => {
+                assert_eq!(snapshot.windows.len(), 2);
+                assert_eq!(snapshot.windows[0].label, "5h");
+                assert!((snapshot.windows[0].used_percent - 40.0).abs() < 0.01);
+                assert_eq!(snapshot.windows[0].window_minutes, Some(300));
+                assert_eq!(snapshot.windows[0].resets_at_ms, Some(1_700_000_000_000));
+                assert_eq!(snapshot.windows[1].label, "7d");
+                assert_eq!(snapshot.windows[1].window_minutes, Some(10080));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn claude_result_model_usage_provides_context_window() {
+        let result = json!({
+            "type": "result",
+            "subtype": "success",
+            "usage": {
+                "input_tokens": 1200,
+                "cache_read_input_tokens": 300,
+                "cache_creation_input_tokens": 50
+            },
+            "modelUsage": {
+                "claude-sonnet-4-6": {
+                    "inputTokens": 1200,
+                    "cacheReadInputTokens": 300,
+                    "cacheCreationInputTokens": 50,
+                    "contextWindow": 200000
+                }
+            }
+        });
+        assert_eq!(claude_reported_context_max(&result), Some(200_000));
+    }
+
+    #[test]
+    fn claude_compaction_switches_context_before_the_next_request() {
+        let (events, _) = replay(r#"
+{"type":"system","subtype":"init","session_id":"session","model":"claude-sonnet-4-6"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"before","usage":{"input_tokens":120000}}}}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":120000,"post_tokens":12000}}
+{"type":"stream_event","event":{"type":"message_delta","usage":{"input_tokens":120001}}}
+{"type":"assistant","message":{"id":"before","model":"claude-sonnet-4-6","usage":{"input_tokens":120000}}}
+{"type":"result","usage":{"input_tokens":132000}}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"after","usage":{"input_tokens":13000}}}}
+{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":10}}}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":13010}}
+{"type":"result","usage":{"input_tokens":13010}}
+"#);
+        let contexts: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::ContextWindow { context } => Some(Some(context.used)),
+            AgentEvent::ContextCompacted { context: None } => Some(None),
+            _ => None,
+        }).collect();
+        assert_eq!(contexts, [Some(120_000), Some(12_000), Some(13_000), Some(13_010), None]);
+    }
+
+    #[test]
+    fn claude_cost_uses_assistant_records_and_ignores_the_result_total() {
+        let (events, _) = replay(r#"
+{"type":"assistant","requestId":"req","costUSD":0.25,"message":{"id":"msg","model":"claude-sonnet-4-6","usage":{"input_tokens":50,"output_tokens":1}}}
+{"type":"assistant","requestId":"req","costUSD":0.50,"message":{"id":"msg","model":"claude-sonnet-4-6","usage":{"input_tokens":40,"output_tokens":2}}}
+{"type":"result","total_cost_usd":200,"modelUsage":{"claude-sonnet-4-6":{"costUSD":200}},"usage":{"input_tokens":50,"output_tokens":2}}
+{"type":"result","total_cost_usd":400,"usage":{"input_tokens":10,"output_tokens":2}}
+"#);
+        let recorded: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::ReportedUsage { records } => Some(records),
+            _ => None,
+        }).collect();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].len(), 1);
+        assert_eq!(recorded[0][0].cost_usd.as_f64(), Some(0.50));
+        assert_eq!(recorded[0][0].usage.input, 50);
+        assert_eq!(recorded[0][0].usage.output, 2);
+    }
+
+    #[test]
+    fn claude_result_uses_growth_in_cumulative_model_usage() {
+        let (_, state) = replay("");
+        lock(&state).started = true;
+        let (tx, rx) = mpsc::channel();
+        for result in [
+            json!({"type":"result","subtype":"success","usage":{"input_tokens":5,"output_tokens":2},"modelUsage":{"claude-sonnet-4-6":{"inputTokens":5,"outputTokens":2}}}),
+            json!({"type":"result","subtype":"success","usage":{"input_tokens":4,"output_tokens":1},"modelUsage":{"claude-sonnet-4-6":{"inputTokens":13,"outputTokens":5}}}),
+        ] {
+            handle_result(&result, &state, &tx);
+        }
+        let usages: Vec<_> = rx.try_iter().filter_map(|event| match event {
+            AgentEvent::Usage { usage } => Some(usage),
+            _ => None,
+        }).collect();
+        assert_eq!(usages[0].input, 5);
+        assert_eq!(usages[1].input, 8);
+        assert_eq!(usages[1].output, 3);
+    }
+
+    #[test]
+    fn approval_responses_echo_request_id_and_decision() {
+        let input = json!({"command": "ls"});
+        let suggestions = Some(json!([{"type": "addRules", "rules": [{"toolName": "Bash"}]}]));
+        assert_eq!(
+            response_for("req-1", input.clone(), None, ApprovalDecision::Accept),
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "req-1",
+                    "response": {
+                        "behavior": "allow",
+                        "updatedInput": {"command": "ls"}
+                    }
+                }
+            })
+        );
+        let for_session = response_for(
+            "req-1",
+            input.clone(),
+            suggestions,
+            ApprovalDecision::AcceptForSession,
+        );
+        assert_eq!(for_session["response"]["request_id"], "req-1");
+        assert_eq!(for_session["response"]["response"]["behavior"], "allow");
+        assert!(for_session["response"]["response"]["updatedPermissions"].is_array());
+
+        let decline = response_for("req-1", input.clone(), None, ApprovalDecision::Decline);
+        assert_eq!(decline["response"]["response"]["behavior"], "deny");
+        assert!(decline["response"]["response"].get("interrupt").is_none());
+
+        let cancel = response_for("req-1", input, None, ApprovalDecision::Cancel);
+        assert_eq!(cancel["response"]["response"]["behavior"], "deny");
+        assert_eq!(cancel["response"]["response"]["interrupt"], true);
+    }
+
+    #[test]
+    fn steer_is_unsupported() {
+        assert!(!ClaudeAdapter::new().capabilities().steer);
+    }
+
+    #[test]
+    fn long_assistant_text_is_bounded() {
+        let long = "あ".repeat(ITEM_TEXT_MAX_BYTES);
+        let line = json!({
+            "type": "assistant",
+            "session_id": "s",
+            "message": {
+                "id": "m1",
+                "role": "assistant",
+                "content": [{"type": "text", "text": long}]
+            }
+        });
+        let (events, _) = replay(&line.to_string());
+        match &events[0] {
+            AgentEvent::Item { text, .. } => {
+                assert!(text.len() <= ITEM_TEXT_MAX_BYTES);
+                assert!(text.ends_with(crate::agent::BOUND_MARKER));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn launch_mock() -> super::super::location::LaunchSpec {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/claude/mock-claude.py"
+        );
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), script.to_string()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn recv_until(
+        rx: &mpsc::Receiver<AgentEvent>,
+        timeout: Duration,
+        pred: impl Fn(&AgentEvent) -> bool,
+    ) -> AgentEvent {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = rx.recv_timeout(left).expect("event");
+            if pred(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_stream_json_full_flow_and_approval_wire() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-claude-mock-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let log = dir.join("control.jsonl");
+        let mut spec = launch_mock();
+        spec.env.push(("MOCK_LOG".into(), log.to_string_lossy().into()));
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.initial_prompt = Some("hello".into());
+        let live = start_live_for_test(spec, params, tx).unwrap();
+        let started = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Started { .. })
+        });
+        match started {
+            AgentEvent::Started {
+                native_session_id,
+                model,
+            } => {
+                assert_eq!(native_session_id, "sess-1");
+                assert_eq!(model, "claude-test");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(live.native_session_id().as_deref(), Some("sess-1"));
+
+        let approval = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Approval { request } if request.id == "req-1")
+        });
+        match approval {
+            AgentEvent::Approval { request } => match request.kind {
+                ApprovalKind::Command { command, .. } => assert_eq!(command, "ls"),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        live.respond("req-1", ApprovalDecision::AcceptForSession)
+            .unwrap();
+
+        let approval = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Approval { request } if request.id == "req-2")
+        });
+        match approval {
+            AgentEvent::Approval { request } => match request.kind {
+                ApprovalKind::FileChange { summary, paths } => {
+                    assert_eq!(summary, "Edit");
+                    assert_eq!(paths, vec!["a.rs"]);
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        live.respond("req-2", ApprovalDecision::Decline).unwrap();
+
+        let completed = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        });
+        match completed {
+            AgentEvent::TurnCompleted { .. } => {}
+            other => panic!("{other:?}"),
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let lines = loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            let parsed: Vec<Value> = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            if parsed.len() >= 2 || std::time::Instant::now() >= deadline {
+                break parsed;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(lines[0]["type"], "control_response");
+        assert_eq!(lines[0]["response"]["request_id"], "req-1");
+        assert_eq!(lines[0]["response"]["response"]["behavior"], "allow");
+        assert!(lines[0]["response"]["response"]["updatedPermissions"].is_array());
+        assert_eq!(lines[1]["response"]["request_id"], "req-2");
+        assert_eq!(lines[1]["response"]["response"]["behavior"], "deny");
+
+        live.send_prompt_with_options(
+            &[crate::agent::PromptPart::Text("next message".into())],
+            &crate::agent::TurnOptions {
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                permission_mode: Some(PermissionMode::AutoEdits),
+            },
+        ).unwrap();
+        live.interrupt().unwrap();
+        let _ = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Failed { .. } | TurnOutcome::Interrupted,
+                    ..
+                }
+            )
+        });
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
+        assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
+        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}));
+        assert_eq!(wire[5], user_message("next message"));
+        live.stop().unwrap();
+        live.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_claude_unauthenticated_init_and_error_result() {
+        if find_in_path("claude").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("hisyocode-claude-real-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start(dir.to_str().unwrap());
+        params.initial_prompt = Some("ping".into());
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        // 実 CLI は空の HOME で起動する。他ツールの認証ファイルは読まない。
+        let prev_home = env::var_os("HOME");
+        env::set_var("HOME", &home);
+        let result = ClaudeAdapter::new().start(params, tx);
+        if let Some(prev) = prev_home {
+            env::set_var("HOME", prev);
+        } else {
+            env::remove_var("HOME");
+        }
+        let live = result.unwrap();
+        #[cfg(unix)]
+        let event = recv_until(&rx, Duration::from_secs(20), |e| {
+            matches!(
+                e,
+                AgentEvent::Started { .. }
+                    | AgentEvent::TurnCompleted { .. }
+                    | AgentEvent::Error { fatal: true, .. }
+            )
+        });
+        #[cfg(not(unix))]
+        let event = rx.recv_timeout(Duration::from_secs(20)).expect("event");
+        match event {
+            AgentEvent::Started {
+                native_session_id,
+                model,
+            } => {
+                assert!(!native_session_id.is_empty());
+                assert!(!model.is_empty());
+            }
+            AgentEvent::TurnCompleted {
+                outcome: TurnOutcome::Failed { message },
+                ..
+            } => {
+                assert!(!message.is_empty());
+            }
+            AgentEvent::Error { fatal, .. } => assert!(fatal),
+            other => panic!("{other:?}"),
+        }
+        live.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

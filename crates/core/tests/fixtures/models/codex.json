@@ -1,0 +1,59 @@
+{
+  "data": [
+    {
+      "id": "gpt-6.2-sol",
+      "model": "gpt-6.2-sol",
+      "displayName": "GPT-6.2-Sol",
+      "isDefault": true,
+      "supportedReasoningEfforts": [
+        {
+          "reasoningEffort": "low"
+        },
+        {
+          "reasoningEffort": "medium"
+        },
+        {
+          "reasoningEffort": "high"
+        },
+        {
+          "reasoningEffort": "xhigh"
+        },
+        {
+          "reasoningEffort": "max"
+        },
+        {
+          "reasoningEffort": "ultra"
+        }
+      ],
+      "defaultReasoningEffort": "low"
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "model": "gpt-6.2-astra",
+      "displayName": "GPT-6.2-Astra",
+      "isDefault": false,
+      "supportedReasoningEfforts": [
+        {
+          "reasoningEffort": "low"
+        },
+        {
+          "reasoningEffort": "medium"
+        },
+        {
+          "reasoningEffort": "high"
+        },
+        {
+          "reasoningEffort": "xhigh"
+        },
+        {
+          "reasoningEffort": "max"
+        },
+        {
+          "reasoningEffort": "ultra"
+        }
+      ],
+      "defaultReasoningEffort": "low"
+    }
+  ],
+  "nextCursor": null
+}

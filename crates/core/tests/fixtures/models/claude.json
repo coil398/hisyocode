@@ -1,0 +1,63 @@
+{
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "model-catalog",
+    "response": {
+      "models": [
+        {
+          "value": "default",
+          "displayName": "Default (recommended)",
+          "resolvedModel": "claude-opus-5-5",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supportsEffort": true
+        },
+        {
+          "value": "opus",
+          "displayName": "Opus",
+          "resolvedModel": "claude-opus-5-5",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supportsEffort": true
+        },
+        {
+          "value": "claude-fable-5-2[1m]",
+          "displayName": "Fable",
+          "resolvedModel": "claude-fable-5-2",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supportsEffort": true
+        },
+        {
+          "value": "sonnet",
+          "displayName": "Sonnet",
+          "resolvedModel": "claude-sonnet-5-5",
+          "supportedEffortLevels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "supportsEffort": true
+        }
+      ]
+    }
+  }
+}

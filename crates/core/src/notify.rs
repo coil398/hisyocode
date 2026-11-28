@@ -1,0 +1,108 @@
+//! OS ローカル通知。外部サービスや APNs は使わない。
+//! `features.notify` がオフなら送らない。試験は sink を差し込む。
+
+use crate::session::TurnStatus;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Completed,
+    Failed,
+    Approval,
+    Other,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Completed => "done",
+            Kind::Failed => "error",
+            Kind::Approval => "permit",
+            Kind::Other => "info",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Kind::Completed => "完了",
+            Kind::Failed | Kind::Approval => "要対応",
+            Kind::Other => "通知",
+        }
+    }
+}
+
+pub trait Sink {
+    fn post(&mut self, kind: Kind, body: &str);
+}
+
+pub fn os_enabled() -> bool {
+    std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
+/// 実 OS。テストでは使わない。
+pub struct OsSink;
+
+impl Sink for OsSink {
+    fn post(&mut self, kind: Kind, body: &str) {
+        crate::sys::banner(kind.as_str(), kind.subtitle(), body);
+    }
+}
+
+#[derive(Default)]
+pub struct MemSink {
+    pub posts: Vec<(Kind, String)>,
+}
+
+impl Sink for MemSink {
+    fn post(&mut self, kind: Kind, body: &str) {
+        self.posts.push((kind, body.to_string()));
+    }
+}
+
+/// `enabled` が false なら送らない。
+pub fn post(enabled: bool, sink: &mut dyn Sink, kind: Kind, body: &str) {
+    if !enabled {
+        return;
+    }
+    if body.trim().is_empty() {
+        return;
+    }
+    sink.post(kind, body);
+}
+
+pub fn kind_from_status(status: &TurnStatus) -> Option<Kind> {
+    match status {
+        TurnStatus::Completed => Some(Kind::Completed),
+        TurnStatus::Failed(_) => Some(Kind::Failed),
+        TurnStatus::WaitingApproval => Some(Kind::Approval),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_is_skipped_when_disabled_or_empty() {
+        let mut sink = MemSink::default();
+        post(false, &mut sink, Kind::Completed, "done");
+        post(true, &mut sink, Kind::Completed, "  ");
+        assert!(sink.posts.is_empty());
+        post(true, &mut sink, Kind::Approval, "ls");
+        assert_eq!(sink.posts, vec![(Kind::Approval, "ls".into())]);
+    }
+
+    #[test]
+    fn kind_from_status_maps_completion_failure_and_approval() {
+        assert_eq!(kind_from_status(&TurnStatus::Completed), Some(Kind::Completed));
+        assert_eq!(
+            kind_from_status(&TurnStatus::Failed(crate::session::ErrorClass::Unknown)),
+            Some(Kind::Failed)
+        );
+        assert_eq!(
+            kind_from_status(&TurnStatus::WaitingApproval),
+            Some(Kind::Approval)
+        );
+        assert_eq!(kind_from_status(&TurnStatus::Running), None);
+    }
+}

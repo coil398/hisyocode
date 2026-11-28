@@ -1,0 +1,497 @@
+//! スレッドごとの追記専用イベント履歴。
+//!
+//! 置き場は `<base>/.hisyocode/events/<thread-id>.jsonl`。`thread-id` に `/` が
+//! 含まれるときはサブディレクトリにする。ツール出力は `ITEM_TEXT_MAX_BYTES`、
+//! 承認詳細は `DETAIL_MAX_BYTES` で切る。既定の保持は 90 日。
+//!
+//! 仮置き: 追加の秘密の赤枠はしない。他ツールの認証ファイルは読まない。
+//! イベント本文に利用者が貼った秘密が残る可能性はある。壊れた行は飛ばす
+//! （ファイルは上書きしない）。
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::agent::{
+    bound, AgentEvent, ApprovalKind, ApprovalRequest, EventWindow, ThreadEvent,
+    DETAIL_MAX_BYTES, EVENT_RING, ITEM_TEXT_MAX_BYTES,
+};
+use crate::session::Timestamp;
+
+const IO: &str = "events file";
+const INVALID: &str = "invalid thread id";
+const DAY_MS: u64 = 86_400_000;
+
+/// 既定の保持日数。
+pub const DEFAULT_RETENTION_DAYS: u32 = 90;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    pub days: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            days: DEFAULT_RETENTION_DAYS,
+        }
+    }
+}
+
+/// 1 行を追記する。本文は上限で切ってから書く。
+pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
+    let capped = cap_thread_event(event);
+    let path = log_path(base, &capped.thread_id.0)?;
+    if let Some(dir) = path.parent() {
+        ensure_dir(dir)?;
+    }
+    let line = serde_json::to_string(&capped).map_err(|_| IO)?;
+    let mut file = open_append(&path)?;
+    writeln!(file, "{line}").map_err(|_| IO)?;
+    file.sync_all().map_err(|_| IO)?;
+    let _ = crate::event_replay::cap_file(base, &capped.thread_id.0);
+    Ok(())
+}
+
+/// ファイルにある全件。掃除や巻き戻し用。再生窓は掛けない。
+pub fn load(base: &Path, thread_id: &str) -> Result<Vec<ThreadEvent>, &'static str> {
+    let path = log_path(base, thread_id)?;
+    read_log(&path)
+}
+
+/// `seq` より新しいイベント。窓を超えた分は切り、`truncated` を立てる。
+pub fn since(base: &Path, thread_id: &str, seq: u64) -> Result<EventWindow, &'static str> {
+    Ok(window(load(base, thread_id)?, seq))
+}
+
+/// `seq` より新しいイベントを有界の再生窓に収める。
+pub fn window(records: Vec<ThreadEvent>, seq: u64) -> EventWindow {
+    let newer: Vec<ThreadEvent> = records.into_iter().filter(|event| event.seq > seq).collect();
+    let oldest_needed = seq.saturating_add(1);
+    let mut truncated = newer
+        .first()
+        .map(|event| event.seq > oldest_needed)
+        .unwrap_or(false);
+    let events = if newer.len() > EVENT_RING {
+        truncated = true;
+        newer[newer.len() - EVENT_RING..].to_vec()
+    } else {
+        newer
+    };
+    EventWindow { events, truncated }
+}
+
+/// `now` から見て保持期間より古い行を落とす。消した行数を返す。
+pub fn prune(base: &Path, now: Timestamp, retention: Retention) -> Result<u32, &'static str> {
+    let root = events_dir(base);
+    if !root.exists() {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(u64::from(retention.days).saturating_mul(DAY_MS));
+    let mut dropped = 0u32;
+    for path in list_logs(&root)? {
+        dropped += prune_file(&path, cutoff)?;
+    }
+    Ok(dropped)
+}
+
+pub fn events_dir(base: &Path) -> PathBuf {
+    base.join(".hisyocode").join("events")
+}
+
+pub fn log_path(base: &Path, thread_id: &str) -> Result<PathBuf, &'static str> {
+    Ok(base.join(".hisyocode").join(relative_log(thread_id)?))
+}
+
+fn relative_log(thread_id: &str) -> Result<PathBuf, &'static str> {
+    let mut path = PathBuf::from("events");
+    let mut added = 0usize;
+    for part in thread_id.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\0') {
+            return Err(INVALID);
+        }
+        path.push(part);
+        added += 1;
+    }
+    if added == 0 {
+        return Err(INVALID);
+    }
+    path.set_extension("jsonl");
+    Ok(path)
+}
+
+fn cap_thread_event(event: &ThreadEvent) -> ThreadEvent {
+    ThreadEvent {
+        thread_id: event.thread_id.clone(),
+        seq: event.seq,
+        at_ms: event.at_ms,
+        event: cap_event(&event.event),
+    }
+}
+
+fn cap_event(event: &AgentEvent) -> AgentEvent {
+    match event.clone() {
+        AgentEvent::Item {
+            turn_id,
+            item_id,
+            phase,
+            kind,
+            text,
+            exit_code,
+            outcome,
+        } => AgentEvent::Item {
+            turn_id,
+            item_id,
+            phase,
+            kind,
+            text: bound(&text, ITEM_TEXT_MAX_BYTES),
+            exit_code,
+            outcome,
+        },
+        AgentEvent::Delta {
+            turn_id,
+            item_id,
+            stream,
+            text,
+        } => AgentEvent::Delta {
+            turn_id,
+            item_id,
+            stream,
+            text: bound(&text, ITEM_TEXT_MAX_BYTES),
+        },
+        AgentEvent::Title { title } => AgentEvent::Title {
+            title: bound(&title, ITEM_TEXT_MAX_BYTES),
+        },
+        AgentEvent::Warning { message } => AgentEvent::Warning {
+            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+        },
+        AgentEvent::Error { message, fatal } => AgentEvent::Error {
+            message: bound(&message, ITEM_TEXT_MAX_BYTES),
+            fatal,
+        },
+        AgentEvent::Approval { request } => AgentEvent::Approval {
+            request: cap_approval(request),
+        },
+        other => other,
+    }
+}
+
+fn cap_approval(mut request: ApprovalRequest) -> ApprovalRequest {
+    if let Some(detail) = request.detail {
+        request.detail = Some(bound(&detail, DETAIL_MAX_BYTES));
+    }
+    request.kind = match request.kind {
+        ApprovalKind::Command { command, cwd } => ApprovalKind::Command {
+            command: bound(&command, DETAIL_MAX_BYTES),
+            cwd: bound(&cwd, DETAIL_MAX_BYTES),
+        },
+        ApprovalKind::FileChange { summary, paths } => ApprovalKind::FileChange {
+            summary: bound(&summary, DETAIL_MAX_BYTES),
+            paths: paths
+                .into_iter()
+                .map(|path| bound(&path, DETAIL_MAX_BYTES))
+                .collect(),
+        },
+        ApprovalKind::Permissions { summary } => ApprovalKind::Permissions {
+            summary: bound(&summary, DETAIL_MAX_BYTES),
+        },
+        ApprovalKind::UserInput { prompt, questions } => ApprovalKind::UserInput {
+            prompt: bound(&prompt, DETAIL_MAX_BYTES),
+            questions: questions
+                .into_iter()
+                .map(|q| crate::agent::InputQuestion {
+                    id: bound(&q.id, DETAIL_MAX_BYTES),
+                    header: bound(&q.header, DETAIL_MAX_BYTES),
+                    question: bound(&q.question, ITEM_TEXT_MAX_BYTES),
+                    options: q
+                        .options
+                        .into_iter()
+                        .map(|opt| crate::agent::InputOption {
+                            label: bound(&opt.label, DETAIL_MAX_BYTES),
+                            description: bound(&opt.description, DETAIL_MAX_BYTES),
+                        })
+                        .collect(),
+                    is_secret: q.is_secret,
+                    is_other: q.is_other,
+                })
+                .collect(),
+        },
+        ApprovalKind::Other { summary } => ApprovalKind::Other {
+            summary: bound(&summary, DETAIL_MAX_BYTES),
+        },
+    };
+    request
+}
+
+fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(IO),
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|_| IO)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<ThreadEvent>(&line) {
+            out.push(event);
+        }
+    }
+    out.sort_by_key(|event| event.seq);
+    Ok(out)
+}
+
+fn prune_file(path: &Path, cutoff: Timestamp) -> Result<u32, &'static str> {
+    let records = read_log(path)?;
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let keep: Vec<_> = records
+        .iter()
+        .filter(|event| event.at_ms >= cutoff)
+        .cloned()
+        .collect();
+    let dropped = u32::try_from(records.len().saturating_sub(keep.len())).unwrap_or(u32::MAX);
+    if dropped == 0 {
+        return Ok(0);
+    }
+    if keep.is_empty() {
+        fs::remove_file(path).map_err(|_| IO)?;
+        return Ok(dropped);
+    }
+    let mut bytes = Vec::new();
+    for event in &keep {
+        let line = serde_json::to_string(event).map_err(|_| IO)?;
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+    }
+    let dir = path.parent().ok_or(IO)?;
+    save_atomic(dir, path, &bytes)?;
+    Ok(dropped)
+}
+
+fn list_logs(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(IO),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|_| IO)?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
+    if dir.exists() && !dir.is_dir() {
+        return Err(IO);
+    }
+    fs::create_dir_all(dir).map_err(|_| IO)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
+    }
+    Ok(())
+}
+
+fn open_append(path: &Path) -> Result<File, &'static str> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|_| IO)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+    }
+    Ok(file)
+}
+
+fn open_private(path: &Path) -> Result<File, &'static str> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|_| IO)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
+    fs::rename(tmp, dest).map_err(|_| IO)
+}
+
+#[cfg(not(unix))]
+fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|_| IO)?;
+    }
+    fs::rename(tmp, dest).map_err(|_| IO)
+}
+
+fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let tmp = dir.join(tmp_name());
+    let result = (|| {
+        let mut file = open_private(&tmp)?;
+        file.write_all(bytes).map_err(|_| IO)?;
+        file.sync_all().map_err(|_| IO)?;
+        drop(file);
+        publish(&tmp, dest)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn tmp_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".events.{}.{n}.tmp", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{bound, ItemKind, ItemPhase, ThreadId, BOUND_MARKER};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "hisyocode-events-{name}-{n}-{nanos}-{}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ev(thread: &str, seq: u64, at: Timestamp, text: &str) -> ThreadEvent {
+        ThreadEvent {
+            thread_id: ThreadId(thread.to_string()),
+            seq,
+            at_ms: at,
+            event: AgentEvent::Item {
+                turn_id: "t".into(),
+                item_id: "i".into(),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::ToolCall,
+                text: text.to_string(),
+                    exit_code: None,
+                    outcome: None,
+                },
+        }
+    }
+
+    #[test]
+    fn append_round_trip_and_caps_tool_output() {
+        let tmp = Tmp::new("cap");
+        let long = "a".repeat(ITEM_TEXT_MAX_BYTES + 32);
+        append(tmp.0.as_path(), &ev("codex/s1", 1, 10, &long)).unwrap();
+        let window = since(tmp.0.as_path(), "codex/s1", 0).unwrap();
+        assert_eq!(window.events.len(), 1);
+        assert!(!window.truncated);
+        let AgentEvent::Item { text, .. } = &window.events[0].event else {
+            panic!("item");
+        };
+        assert_eq!(*text, bound(&long, ITEM_TEXT_MAX_BYTES));
+        assert!(text.ends_with(BOUND_MARKER));
+        assert!(text.len() <= ITEM_TEXT_MAX_BYTES);
+        let path = log_path(tmp.0.as_path(), "codex/s1").unwrap();
+        assert!(path.ends_with("events/codex/s1.jsonl"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn since_marks_truncation_when_the_window_is_exceeded() {
+        let tmp = Tmp::new("window");
+        let total = EVENT_RING + 3;
+        for seq in 1..=total as u64 {
+            append(tmp.0.as_path(), &ev("h-1", seq, seq, "ok")).unwrap();
+        }
+        let window = since(tmp.0.as_path(), "h-1", 0).unwrap();
+        assert!(window.truncated);
+        assert_eq!(window.events.len(), EVENT_RING);
+        assert_eq!(window.events[0].seq, (total as u64) - EVENT_RING as u64 + 1);
+        let tail = since(tmp.0.as_path(), "h-1", total as u64 - 2).unwrap();
+        assert!(!tail.truncated);
+        assert_eq!(tail.events.len(), 2);
+    }
+
+    #[test]
+    fn prune_drops_rows_older_than_retention() {
+        let tmp = Tmp::new("prune");
+        let now = 100 * DAY_MS;
+        append(tmp.0.as_path(), &ev("s", 1, now - 91 * DAY_MS, "old")).unwrap();
+        append(tmp.0.as_path(), &ev("s", 2, now - 10 * DAY_MS, "new")).unwrap();
+        let dropped = prune(tmp.0.as_path(), now, Retention::default()).unwrap();
+        assert_eq!(dropped, 1);
+        let window = since(tmp.0.as_path(), "s", 0).unwrap();
+        assert_eq!(window.events.len(), 1);
+        assert_eq!(window.events[0].seq, 2);
+    }
+
+    #[test]
+    fn rejects_escaping_thread_ids_and_skips_corrupt_lines() {
+        assert_eq!(log_path(Path::new("/tmp"), "../x"), Err(INVALID));
+        assert_eq!(log_path(Path::new("/tmp"), "a/../b"), Err(INVALID));
+        let tmp = Tmp::new("corrupt");
+        append(tmp.0.as_path(), &ev("ok", 1, 1, "one")).unwrap();
+        let path = log_path(tmp.0.as_path(), "ok").unwrap();
+        let mut raw = fs::read_to_string(&path).unwrap();
+        raw.push_str("{not json}\n");
+        fs::write(&path, raw).unwrap();
+        append(tmp.0.as_path(), &ev("ok", 2, 2, "two")).unwrap();
+        let window = since(tmp.0.as_path(), "ok", 0).unwrap();
+        assert_eq!(
+            window.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+}

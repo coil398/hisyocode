@@ -1,0 +1,467 @@
+//! キーボード割当。コマンド ID と既定のキー。`~/.hisyocode/keybindings.json` で上書きできる。
+
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub keys: &'static str,
+    pub command: &'static str,
+}
+
+/// 既定。macOS 用に cmd も同じコマンドへ載せる。
+pub fn default_bindings() -> &'static [Binding] {
+    &[
+        Binding { keys: "ctrl-`", command: "terminal.toggle" },
+        Binding { keys: "cmd-`", command: "terminal.toggle" },
+        Binding { keys: "ctrl-k", command: "palette.open" },
+        Binding { keys: "cmd-k", command: "palette.open" },
+        Binding { keys: "escape", command: "palette.close" },
+        Binding { keys: "ctrl-enter", command: "composer.send" },
+        Binding { keys: "cmd-enter", command: "composer.send" },
+        Binding { keys: "up", command: "cursor.up" },
+        Binding { keys: "down", command: "cursor.down" },
+        Binding { keys: "ctrl-p", command: "thread.pin" },
+        Binding { keys: "cmd-p", command: "thread.pin" },
+        Binding { keys: "ctrl-shift-s", command: "thread.settle" },
+        Binding { keys: "cmd-shift-s", command: "thread.settle" },
+        Binding { keys: "ctrl-alt-s", command: "thread.settleRange" },
+        Binding { keys: "cmd-alt-s", command: "thread.settleRange" },
+        Binding { keys: "shift-up", command: "cursor.extendUp" },
+        Binding { keys: "shift-down", command: "cursor.extendDown" },
+        Binding { keys: "ctrl-shift-z", command: "thread.snooze" },
+        Binding { keys: "cmd-shift-z", command: "thread.snooze" },
+        Binding { keys: "ctrl-shift-a", command: "thread.archive" },
+        Binding { keys: "cmd-shift-a", command: "thread.archive" },
+        Binding { keys: "ctrl-f", command: "find.open" },
+        Binding { keys: "cmd-f", command: "find.open" },
+        Binding { keys: "ctrl-s", command: "composer.stash" },
+        Binding { keys: "cmd-s", command: "composer.stash" },
+        Binding { keys: "ctrl-shift-enter", command: "composer.sendAndNew" },
+        Binding { keys: "cmd-shift-enter", command: "composer.sendAndNew" },
+        Binding { keys: "ctrl-z", command: "thread.undo" },
+        Binding { keys: "cmd-z", command: "thread.undo" },
+        Binding { keys: "ctrl-y", command: "approval.allow" },
+        Binding { keys: "cmd-y", command: "approval.allow" },
+        Binding { keys: "ctrl-shift-y", command: "approval.always" },
+        Binding { keys: "cmd-shift-y", command: "approval.always" },
+        Binding { keys: "ctrl-shift-m", command: "composer.modelPicker" },
+        Binding { keys: "cmd-shift-m", command: "composer.modelPicker" },
+        Binding { keys: "ctrl-shift-e", command: "files.toggle" },
+        Binding { keys: "cmd-shift-e", command: "files.toggle" },
+        Binding { keys: "ctrl-n", command: "thread.new" },
+        Binding { keys: "cmd-n", command: "thread.new" },
+        Binding { keys: "ctrl-,", command: "settings.open" },
+        Binding { keys: "cmd-,", command: "settings.open" },
+        Binding { keys: "ctrl-comma", command: "settings.open" },
+        Binding { keys: "cmd-comma", command: "settings.open" },
+        Binding { keys: "ctrl-backspace", command: "approval.deny" },
+        Binding { keys: "cmd-backspace", command: "approval.deny" },
+        Binding { keys: "ctrl-up", command: "composer.recallPrevious" },
+        Binding { keys: "ctrl-down", command: "composer.recallNext" },
+        Binding { keys: "tab", command: "focus.next" },
+        Binding { keys: "shift-tab", command: "focus.prev" },
+    ]
+}
+
+pub fn lookup_default(keys: &str) -> Option<&'static str> {
+    let normalized = normalize(keys);
+    default_bindings()
+        .iter()
+        .find(|binding| binding.keys == normalized)
+        .map(|binding| binding.command)
+}
+
+pub fn lookup(keys: &str) -> Option<String> {
+    lookup_in(&hisyocode_core::sys::home_dir(), keys)
+}
+
+pub fn lookup_for(keys: &str, focus: &str) -> Option<String> {
+    lookup_in_for(&hisyocode_core::sys::home_dir(), keys, focus)
+}
+
+
+pub fn normalize(keys: &str) -> String {
+    let mut parts: Vec<String> = keys
+        .split(['+', '-', ' '])
+        .filter(|part| !part.is_empty())
+        .map(|part| alias(&part.to_ascii_lowercase()))
+        .collect();
+    if parts.len() > 1 {
+        let key = parts.pop().unwrap();
+        parts.sort();
+        parts.push(key);
+    }
+    parts.join("-")
+}
+
+fn alias(part: &str) -> String {
+    match part {
+        "control" | "ctl" => "ctrl",
+        "command" | "super" | "meta" => "cmd",
+        "opt" | "option" => "alt",
+        "esc" => "escape",
+        "grave" | "backtick" => "`",
+        "return" => "enter",
+        other => other,
+    }
+    .to_string()
+}
+
+
+/// この OS の主修飾キーの表示。macOS は ⌘、それ以外は Ctrl。
+pub fn primary_mod() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    }
+}
+
+/// 主修飾 + キー。例: macOS は `⌘Y`、ほかは `Ctrl+Y`。
+pub fn plus(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// 主修飾 + Shift + キー。例: macOS は `⇧⌘Y`、ほかは `Ctrl+Shift+Y`。
+pub fn plus_shift(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⇧⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
+/// 主修飾 + Backspace。macOS は `⌘⌫`、ほかは `Ctrl+Backspace`。
+pub fn plus_backspace() -> String {
+    if cfg!(target_os = "macos") {
+        "⌘⌫".into()
+    } else {
+        "Ctrl+Backspace".into()
+    }
+}
+
+pub fn approval_allow_label() -> String {
+    format!("今回のみ  {}", plus("Y"))
+}
+
+pub fn approval_always_label() -> String {
+    format!("このセッションで許可  {}", plus_shift("Y"))
+}
+
+pub fn approval_deny_label() -> String {
+    format!("拒否  {}", plus_backspace())
+}
+
+pub use hisyocode_core::keybindings::{UserBinding, UserKeys};
+
+pub fn path(home: &Path) -> std::path::PathBuf {
+    hisyocode_core::keybindings::path(home)
+}
+
+pub fn load(home: &Path) -> UserKeys {
+    hisyocode_core::keybindings::load(home)
+}
+
+pub fn save(home: &Path, keys: &UserKeys) -> Result<(), String> {
+    hisyocode_core::keybindings::save(home, keys)
+}
+
+pub fn lookup_in(home: &Path, keys: &str) -> Option<String> {
+    lookup_in_for(home, keys, "")
+}
+
+pub fn lookup_in_for(home: &Path, keys: &str, focus: &str) -> Option<String> {
+    assigned_command(&load(home), keys, focus).map(str::to_owned)
+}
+
+fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) -> Option<&'a str> {
+    let normalized = normalize(keys);
+    if let Some(binding) = user.bindings.iter().find(|binding| normalize(&binding.keys) == normalized) {
+        if !focus.is_empty() && !hisyocode_core::keybindings::when_matches(binding.when.as_deref(), focus) {
+            return lookup_default(keys);
+        }
+        return (!binding.command.trim().is_empty()).then_some(binding.command.as_str());
+    }
+    if user.unassign.iter().any(|item| normalize(item) == normalized) {
+        return None;
+    }
+    lookup_default(keys)
+}
+
+fn display_key(keys: &str) -> String {
+    let normalized = normalize(keys);
+    let parts: Vec<String> = normalized.split('-').map(|part| {
+        match part {
+            "cmd" => "⌘".into(),
+            "ctrl" => "Ctrl".into(),
+            "shift" if cfg!(target_os = "macos") => "⇧".into(),
+            "shift" => "Shift".into(),
+            "alt" if cfg!(target_os = "macos") => "⌥".into(),
+            "alt" => "Alt".into(),
+            "enter" => "Enter".into(),
+            "backspace" => "Backspace".into(),
+            "escape" => "Esc".into(),
+            "comma" => ",".into(),
+            "up" => "↑".into(),
+            "down" => "↓".into(),
+            "tab" => "Tab".into(),
+            key => key.to_ascii_uppercase(),
+        }
+    }).collect();
+    if cfg!(target_os = "macos") && parts.iter().any(|part| part == "⌘" || part == "⌥" || part == "⇧") {
+        parts.join("")
+    } else {
+        parts.join("+")
+    }
+}
+
+pub(crate) fn shortcut_labels(focus: &str) -> std::collections::BTreeMap<String, String> {
+    let user = load(&hisyocode_core::sys::home_dir());
+    let mut labels = std::collections::BTreeMap::new();
+    for keys in user.bindings.iter().map(|binding| binding.keys.as_str())
+        .chain(defaults_for_this_os().into_iter().map(|binding| binding.keys))
+    {
+        if let Some(command) = assigned_command(&user, keys, focus) {
+            labels.entry(command.to_owned()).or_insert_with(|| display_key(keys));
+        }
+    }
+    labels
+}
+
+pub fn unassign(home: &Path, keys: &str) -> Result<UserKeys, String> {
+    let keys = normalize(keys);
+    if keys.is_empty() {
+        return Err("キーが空".into());
+    }
+    let mut user = load(home);
+    user.bindings.retain(|binding| normalize(&binding.keys) != keys);
+    if !user.unassign.iter().any(|item| normalize(item) == keys) {
+        user.unassign.push(keys);
+    }
+    save(home, &user)?;
+    Ok(user)
+}
+
+pub fn bind(home: &Path, keys: &str, command: &str) -> Result<UserKeys, String> {
+    let keys = normalize(keys);
+    let command = command.trim();
+    if keys.is_empty() {
+        return Err("キーが空".into());
+    }
+    if command.is_empty() {
+        return Err("コマンドが空".into());
+    }
+    let mut user = load(home);
+    user.unassign.retain(|item| normalize(item) != keys);
+    if let Some(binding) = user
+        .bindings
+        .iter_mut()
+        .find(|binding| normalize(&binding.keys) == keys)
+    {
+        binding.command = command.to_string();
+    } else {
+        user.bindings.push(UserBinding {
+            keys,
+            command: command.to_string(),
+            when: None,
+        });
+    }
+    save(home, &user)?;
+    Ok(user)
+}
+
+/// この OS の主修飾に合う既定だけ（macOS は cmd、それ以外は ctrl。修飾なしは共通）。
+fn defaults_for_this_os() -> Vec<&'static Binding> {
+    let other = if cfg!(target_os = "macos") { "ctrl-" } else { "cmd-" };
+    default_bindings()
+        .iter()
+        .filter(|binding| !binding.keys.starts_with(other))
+        .collect()
+}
+
+/// 割り当ての一覧。変更（割り当て・外した）を先に、続けて既定を最大 `default_limit` 件。
+/// 残りは「ほか N 件」。
+pub fn summary_lines(home: &Path, default_limit: usize) -> Vec<String> {
+    describe_bindings(home, default_limit, false).into_iter().map(|(_, line)| line).collect()
+}
+
+pub(crate) fn display_lines(home: &Path, default_limit: usize) -> Vec<String> {
+    describe_bindings(home, default_limit, true).into_iter().map(|(_, line)| line).collect()
+}
+
+pub(crate) fn display_groups(home: &Path) -> std::collections::BTreeMap<&'static str, Vec<String>> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (category, line) in describe_bindings(home, usize::MAX, true) {
+        if !category.is_empty() {
+            groups.entry(category).or_default().push(line);
+        }
+    }
+    groups
+}
+
+fn binding_category(command: &str) -> &'static str {
+    match command.split('.').next().unwrap_or_default() {
+        "thread" => "スレッド",
+        "composer" => "入力欄",
+        "approval" => "承認",
+        "terminal" => "端末",
+        "files" => "ファイル",
+        "palette" => "パレット",
+        "cursor" | "focus" => "移動",
+        "find" => "検索",
+        "settings" => "設定",
+        _ => "その他",
+    }
+}
+
+fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&'static str, String)> {
+    let command_label = |id: &str| -> String {
+        if display {
+            match id {
+                "palette.open" => return "コマンドパレット".into(),
+                "palette.close" => return "閉じる".into(),
+                "cursor.up" => return "上のスレッドへ".into(),
+                "cursor.down" => return "下のスレッドへ".into(),
+                _ => {}
+            }
+            if let Some((_, label)) = crate::palette::commands().iter().find(|(key, _)| key == &id) {
+                return (*label).into();
+            }
+        }
+        id.to_owned()
+    };
+    let key_label = |key: &str| if display { display_key(key) } else { key.to_owned() };
+    let user = load(home);
+    let mut lines = Vec::new();
+    for binding in &user.bindings {
+        let when = binding
+            .when
+            .as_deref()
+            .filter(|w| !w.trim().is_empty())
+            .map(|w| format!("（{w} のとき）"))
+            .unwrap_or_default();
+        lines.push((binding_category(&binding.command), format!("変更 {} → {}{when}", key_label(&binding.keys), command_label(&binding.command))));
+    }
+    for keys in &user.unassign {
+        lines.push(("割り当てを外したキー", format!("外した {}", key_label(keys))));
+    }
+    if lines.is_empty() {
+        lines.push(("", "変更は無い（既定のまま）".into()));
+    }
+    let defaults: Vec<_> = defaults_for_this_os()
+        .into_iter()
+        .filter(|binding| {
+            let keys = normalize(binding.keys);
+            !user.bindings.iter().any(|b| normalize(&b.keys) == keys)
+                && !user.unassign.iter().any(|u| normalize(u) == keys)
+        })
+        .map(|binding| (binding_category(binding.command), format!("{} → {}", key_label(binding.keys), command_label(binding.command))))
+        .collect();
+    let shown = defaults.len().min(default_limit);
+    lines.extend(defaults.iter().take(shown).cloned());
+    if defaults.len() > shown {
+        lines.push(("", format!("ほか {} 件", defaults.len() - shown)));
+    }
+    lines
+}
+
+pub fn reset(home: &Path) -> Result<(), String> {
+    hisyocode_core::keybindings::reset(home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn summary_lists_changes_before_defaults_and_caps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-keys-summary-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let plain = summary_lines(&dir, 3);
+        assert_eq!(plain[0], "変更は無い（既定のまま）");
+        assert!(plain.last().unwrap().starts_with("ほか "), "{plain:?}");
+        bind(&dir, "ctrl-k", "settings.open").unwrap();
+        unassign(&dir, "ctrl-n").unwrap();
+        let lines = summary_lines(&dir, 3);
+        assert_eq!(lines[0], "変更 ctrl-k → settings.open");
+        assert_eq!(lines[1], "外した ctrl-n");
+        // 変更したキーは既定の側から外れる。
+        assert!(!lines.iter().skip(2).any(|l| l.starts_with("ctrl-k →") || l.starts_with("ctrl-n →")), "{lines:?}");
+        let all = summary_lines(&dir, 1000);
+        assert!(!all.iter().any(|l| l.starts_with("ほか")));
+        assert!(all.len() > 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looks_up_palette_and_send() {
+        assert_eq!(lookup_default("ctrl-k"), Some("palette.open"));
+        assert_eq!(lookup_default("Ctrl+K"), Some("palette.open"));
+        assert_eq!(lookup_default("cmd-k"), Some("palette.open"));
+        assert_eq!(lookup_default("ctrl-enter"), Some("composer.send"));
+        assert_eq!(lookup_default("escape"), Some("palette.close"));
+        assert_eq!(lookup_default("nope"), None);
+        assert_eq!(lookup_default("ctrl-n"), Some("thread.new"));
+        assert_eq!(lookup_default("cmd-n"), Some("thread.new"));
+        assert_eq!(lookup_default("ctrl-f"), Some("find.open"));
+        assert_eq!(lookup_default("cmd-s"), Some("composer.stash"));
+        assert_eq!(lookup_default("ctrl-shift-enter"), Some("composer.sendAndNew"));
+        assert_eq!(lookup_default("ctrl-,"), Some("settings.open"));
+        assert_eq!(lookup_default("cmd-comma"), Some("settings.open"));
+        assert_eq!(lookup_default("ctrl-backspace"), Some("approval.deny"));
+    }
+
+    #[test]
+    fn shortcut_labels_follow_os() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(plus("Y"), "⌘Y");
+            assert_eq!(plus_shift("Y"), "⇧⌘Y");
+            assert_eq!(plus_backspace(), "⌘⌫");
+            assert_eq!(plus("N"), "⌘N");
+            assert_eq!(plus(","), "⌘,");
+            assert_eq!(approval_allow_label(), "今回のみ  ⌘Y");
+            assert_eq!(approval_always_label(), "このセッションで許可  ⇧⌘Y");
+            assert_eq!(approval_deny_label(), "拒否  ⌘⌫");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(plus("Y"), "Ctrl+Y");
+            assert_eq!(plus_shift("Y"), "Ctrl+Shift+Y");
+            assert_eq!(plus_backspace(), "Ctrl+Backspace");
+            assert_eq!(plus("N"), "Ctrl+N");
+            assert_eq!(plus(","), "Ctrl+,");
+            assert_eq!(approval_allow_label(), "今回のみ  Ctrl+Y");
+            assert_eq!(approval_always_label(), "このセッションで許可  Ctrl+Shift+Y");
+            assert_eq!(approval_deny_label(), "拒否  Ctrl+Backspace");
+        }
+    }
+
+    #[test]
+    fn user_file_overrides_and_resets() {
+        let home = std::env::temp_dir().join(format!(
+            "hisyocode-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("palette.open"));
+        unassign(&home, "ctrl-k").unwrap();
+        assert_eq!(lookup_in(&home, "ctrl-k"), None);
+        bind(&home, "ctrl-k", "settings.open").unwrap();
+        assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("settings.open"));
+        reset(&home).unwrap();
+        assert_eq!(lookup_in(&home, "ctrl-k").as_deref(), Some("palette.open"));
+        let _ = fs::remove_dir_all(&home);
+    }
+}

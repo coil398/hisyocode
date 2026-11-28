@@ -1,0 +1,1972 @@
+//! 会話本文は自前イベント履歴から復元する。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::location::{self, Location};
+use crate::agent::{
+    AgentEvent, ApprovalDecision, ApprovalKind as AgentApprovalKind, DeltaStream, ItemKind,
+    ItemOutcome, ItemPhase, ThreadEvent,
+    TurnOutcome,
+};
+use crate::events::{self, events_dir, log_path};
+use crate::session::{CommandEnd, 
+    AgentKind, ApprovalKind, ApprovalRequest, ModelSelection, Session, SessionId,
+    Timestamp, TokenUsage, Turn, TurnItem, TurnStatus,
+};
+
+/// 1 ファイルの上限。超えたら古い行から落とす。
+pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMeta {
+    pub thread_id: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+pub fn meta_path(base: &Path, thread_id: &str) -> Result<PathBuf, &'static str> {
+    let log = log_path(base, thread_id)?;
+    Ok(log.with_extension("meta.json"))
+}
+
+pub fn save_meta(base: &Path, meta: &ThreadMeta) -> Result<(), String> {
+    let path = meta_path(base, &meta.thread_id).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(
+        path,
+        serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn load_meta(base: &Path, thread_id: &str) -> Option<ThreadMeta> {
+    let path = meta_path(base, thread_id).ok()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub files: u32,
+    pub bytes: u64,
+}
+
+pub fn usage(base: &Path) -> Usage {
+    let root = events_dir(base);
+    let mut out = Usage::default();
+    let Ok(entries) = list_event_files(&root) else {
+        return out;
+    };
+    for path in entries {
+        out.files += 1;
+        out.bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    }
+    out
+}
+
+pub fn list_thread_ids(base: &Path) -> Vec<String> {
+    let root = events_dir(base);
+    let Ok(files) = list_event_files(&root) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for path in files {
+        if let Some(id) = thread_id_from_path(&root, &path) {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    ids
+}
+
+fn list_event_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    walk(root, &mut out)?;
+    Ok(out)
+}
+
+fn thread_id_from_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts: Vec<String> = rel
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    if let Some(last) = parts.last_mut() {
+        if let Some(stem) = last.strip_suffix(".jsonl") {
+            *last = stem.to_string();
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// 追記のあと、ファイルが上限を超えていれば古い行から落とす。
+pub fn cap_file(base: &Path, thread_id: &str) -> Result<u32, String> {
+    let path = log_path(base, thread_id).map_err(|e| e.to_string())?;
+    let Ok(meta) = fs::metadata(&path) else {
+        return Ok(0);
+    };
+    if meta.len() <= MAX_FILE_BYTES {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
+    let mut start = 0usize;
+    let mut bytes = raw.len() as u64;
+    while start + 1 < lines.len() && bytes > MAX_FILE_BYTES {
+        bytes = bytes.saturating_sub(lines[start].len() as u64 + 1);
+        start += 1;
+    }
+    let dropped = start as u32;
+    if dropped == 0 {
+        return Ok(0);
+    }
+    let keep = lines[start..].join("\n") + "\n";
+    fs::write(&path, keep).map_err(|e| e.to_string())?;
+    Ok(dropped)
+}
+
+pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), String> {
+    events::append(base, event).map_err(|e| e.to_string())?;
+    let _ = cap_file(base, &event.thread_id.0);
+    Ok(())
+}
+
+pub fn replay(base: &Path, thread_id: &str) -> Result<Session, String> {
+    replay_with_supervisor(base, thread_id, None)
+}
+
+pub fn replay_with_supervisor(
+    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
+) -> Result<Session, String> {
+    let events = events::load(base, thread_id).map_err(|e| e.to_string())?;
+    let meta = load_meta(base, thread_id);
+    let mut session = session_from_events(thread_id, meta.as_ref(), &events);
+    if session.agent == AgentKind::Claude && session.id.0 != thread_id
+        && (session.title.is_none() || session.turns.iter().any(|turn| {
+            !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. }))
+        }))
+    {
+        if let Some(cwd) = session.cwd.as_ref() {
+            if let Ok(native) = crate::agent::claude::native_turns(
+                base, &session.location.clone().unwrap_or_default(), cwd, &session.id.0,
+            ) {
+                if session.title.is_none() {
+                    session.title = native.first().and_then(|turn| crate::titles::from_prompt(&turn.prompt));
+                }
+                if native.len() == session.turns.len() {
+                    for (turn, native) in session.turns.iter_mut().zip(native) {
+                        if !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. })) {
+                            turn.items.insert(0, TurnItem::UserMessage { text: native.prompt });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if needs_legacy_codex_location(&session, thread_id) {
+        let roots = crate::scan::roots(base).into_iter().filter_map(|root| {
+            if root.runtime != "codex" { return None; }
+            let (distro, _) = location::unc_linux(&root.path.to_string_lossy())?;
+            Some((Location::Wsl { distro }, root.path))
+        });
+        restore_legacy_codex_location(&mut session, roots);
+    }
+    let pending = supervisor.and_then(|supervisor| supervisor.pending_ids(&crate::agent::ThreadId(thread_id.into())));
+    if let Some(pending) = pending {
+        session.pending_approvals.retain(|request| pending.contains(&request.call_id));
+        if session.pending_approvals.is_empty() {
+            if let Some(turn) = session.turns.last_mut().filter(|turn| turn.status == TurnStatus::WaitingApproval) {
+                turn.status = TurnStatus::Running;
+            }
+        }
+    } else {
+        session.pending_approvals.clear();
+        close_open_turns(&mut session.turns, None);
+    }
+    Ok(session)
+}
+
+#[cfg(any(windows, test))]
+fn needs_legacy_codex_location(session: &Session, thread_id: &str) -> bool {
+    session.location.is_none() && session.agent == AgentKind::Codex && session.id.0 != thread_id
+        && session.cwd.as_ref().is_some_and(|cwd| cwd.to_string_lossy().starts_with('/'))
+}
+
+#[cfg(any(windows, test))]
+fn restore_legacy_codex_location(session: &mut Session, roots: impl IntoIterator<Item = (Location, PathBuf)>) {
+    // 旧ログの Linux パスだけではディストロを区別できない。Codex の会話 ID で照合する。
+    let suffix = format!("-{}.jsonl", session.id.0);
+    let mut matched = None;
+    for (location, root) in roots {
+        if walkdir::WalkDir::new(root).max_depth(4).into_iter().filter_map(Result::ok).any(|entry| {
+            entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(&suffix)
+        }) {
+            if matched.as_ref().is_some_and(|previous| previous != &location) {
+                return;
+            }
+            matched = Some(location);
+        }
+    }
+    session.location = matched;
+}
+
+fn close_open_turns(turns: &mut [Turn], at: Option<Timestamp>) {
+    for turn in turns {
+        if matches!(turn.status, TurnStatus::Running | TurnStatus::WaitingApproval) {
+            turn.status = TurnStatus::Interrupted;
+            turn.completed_at = at;
+        }
+    }
+}
+
+pub fn persist_supervised(base: PathBuf, supervisor: &crate::agent::Supervisor) {
+    supervisor.subscribe_to_history(base);
+}
+
+/// ログから復元した実行中の表示を失効させ、次の更新までの時間を返す。
+pub fn refresh_running(session: &mut Session, now: u64) -> Option<Duration> {
+    let turn = session.turns.last_mut().filter(|turn| turn.status == TurnStatus::Running)?;
+    if let Some(at) = session.updated_at {
+        let remaining = (crate::scan::RUNNING_MS as u64).saturating_sub(now.saturating_sub(at));
+        if remaining > 0 {
+            return Some(Duration::from_millis(remaining));
+        }
+    }
+    turn.status = TurnStatus::Interrupted;
+    None
+}
+
+/// 一覧の id（プロバイダー側の会話番号が分かればそれ）から、hisyocode 側のスレッド id を引く。
+/// 履歴は hisyocode 側の id（h-…）の名前で保存されるため、会話番号のままでは見つからない。
+/// その id の履歴がそのままあればそれ、無ければメタか先頭の Started に会話番号が一致するもの。
+pub fn thread_id_for(base: &Path, session_id: &str) -> Option<String> {
+    if session_id.is_empty() {
+        return None;
+    }
+    if log_path(base, session_id).map(|path| path.is_file()).unwrap_or(false) {
+        return Some(session_id.to_string());
+    }
+    for id in list_thread_ids(base) {
+        let by_meta = load_meta(base, &id).and_then(|meta| meta.native_session_id);
+        if by_meta.as_deref() == Some(session_id) {
+            return Some(id);
+        }
+        if by_meta.is_none() && started_native(base, &id).as_deref() == Some(session_id) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn started_native(base: &Path, thread_id: &str) -> Option<String> {
+    use std::io::BufRead;
+    let file = fs::File::open(log_path(base, thread_id).ok()?).ok()?;
+    for line in std::io::BufReader::new(file).lines().take(16) {
+        let Ok(event) = serde_json::from_str::<ThreadEvent>(&line.ok()?) else {
+            continue;
+        };
+        if let AgentEvent::Started { native_session_id, .. } = event.event {
+            return Some(native_session_id).filter(|id| !id.is_empty());
+        }
+    }
+    None
+}
+
+/// 一覧の id（スレッド id でも会話番号でもよい）で、履歴から会話を組み直す。
+pub fn replay_any(base: &Path, session_id: &str) -> Option<Session> {
+    let thread_id = thread_id_for(base, session_id)?;
+    replay(base, &thread_id).ok()
+}
+
+pub fn list_sessions(base: &Path) -> Vec<Session> {
+    list_supervised_sessions(base, None)
+}
+
+pub fn list_supervised_sessions(base: &Path, supervisor: Option<&crate::agent::Supervisor>) -> Vec<Session> {
+    owned_sessions(base, supervisor).into_iter().map(|(_, session)| session).collect()
+}
+
+fn owned_sessions(base: &Path, supervisor: Option<&crate::agent::Supervisor>) -> Vec<(String, Session)> {
+    let ids = list_thread_ids(base);
+    let parent_ids: BTreeMap<String, String> = ids.iter().filter_map(|id| {
+        let meta = load_meta(base, id)?;
+        Some((id.clone(), meta.native_session_id.unwrap_or(id.clone())))
+    }).collect();
+    let mut sessions: Vec<_> = ids
+        .into_iter()
+        .filter_map(|id| replay_with_supervisor(base, &id, supervisor).ok().map(|session| (id, session)))
+        .collect();
+    for (_, session) in &mut sessions {
+        if let Some(parent) = session.parent.as_mut() {
+            if let Some(native) = parent_ids.get(&parent.0) { parent.0 = native.clone(); }
+        }
+    }
+    sessions
+}
+
+pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &[ThreadEvent]) -> Session {
+    let agent = meta.map(|m| agent_kind(&m.agent)).unwrap_or(AgentKind::Other("unknown".into()));
+    let is_claude = agent == AgentKind::Claude;
+    let mut title = meta.and_then(|m| m.title.clone());
+    let mut model = meta.and_then(|m| m.model.clone());
+    let mut native = meta.and_then(|m| m.native_session_id.clone());
+    let mut started_at = events.first().map(|e| e.at_ms);
+    let mut updated_at = events.last().map(|e| e.at_ms);
+    let mut context = None;
+    let mut context_updated_at = None;
+    let mut pending: BTreeMap<String, ApprovalRequest> = BTreeMap::new();
+    let mut approval_items: BTreeMap<String, String> = BTreeMap::new(); // approval_id -> item_id
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut turn_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut items: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // item_id -> (turn_pos, item_pos)
+    let mut last_started = None;
+    let mut revert_index = BTreeMap::new();
+    let mut legacy_claude_turn = None;
+
+    for (index, ev) in events.iter().enumerate() {
+        updated_at = Some(ev.at_ms);
+        match &ev.event {
+            AgentEvent::Started {
+                native_session_id,
+                model: ev_model,
+            } => {
+                // 再開したプロセスに、以前の承認やターン内 ID を引き継がない。
+                pending.clear();
+                approval_items.clear();
+                close_open_turns(&mut turns, None);
+                turn_index.clear();
+                items.clear();
+                last_started = None;
+                legacy_claude_turn = None;
+                if started_at.is_none() {
+                    started_at = Some(ev.at_ms);
+                }
+                if !native_session_id.is_empty() {
+                    native = Some(native_session_id.clone());
+                }
+                if !ev_model.is_empty() {
+                    model = Some(ev_model.clone());
+                }
+            }
+            AgentEvent::Title { title: next } => {
+                if !next.trim().is_empty() {
+                    title = Some(next.clone());
+                }
+            }
+            AgentEvent::TurnStarted { turn_id } => {
+                last_started = Some(turn_id.as_str());
+                let index = turns.len() as u32;
+                turn_index.insert(turn_id.clone(), turns.len());
+                revert_index.insert(turn_id.as_str(), turns.len());
+                turns.push(Turn {
+                    index,
+                    status: TurnStatus::Running,
+                    started_at: Some(ev.at_ms),
+                    completed_at: None,
+                    items: Vec::new(),
+                    usage: None,
+                    reported_usage: Vec::new(),
+                    checkpoint: None,
+                });
+            }
+            AgentEvent::TurnCompleted { turn_id, outcome } => {
+                let pos = if let Some(pos) = legacy_claude_turn.take() {
+                    // Old Claude logs use the session ID for output and the result UUID for completion.
+                    if let Some(native) = native.as_deref() {
+                        turn_index.remove(native);
+                    }
+                    items.clear();
+                    pos
+                } else { *turn_index.entry(turn_id.clone()).or_insert_with(|| {
+                    let index = turns.len() as u32;
+                    turns.push(Turn {
+                        index,
+                        status: TurnStatus::Running,
+                        started_at: Some(ev.at_ms),
+                        completed_at: None,
+                        items: Vec::new(),
+                        usage: None,
+                        reported_usage: Vec::new(),
+                        checkpoint: None,
+                    });
+                    turns.len() - 1
+                }) };
+                revert_index.insert(turn_id.as_str(), pos);
+                if is_claude {
+                    last_started = None;
+                }
+                let turn = &mut turns[pos];
+                turn.completed_at = Some(ev.at_ms);
+                turn.status = match outcome {
+                    TurnOutcome::Completed => TurnStatus::Completed,
+                    TurnOutcome::Interrupted => TurnStatus::Interrupted,
+                    TurnOutcome::Failed { message } => {
+                        let class = crate::scan::classify_error(message);
+                        if !turn.items.iter().any(|item| matches!(item, TurnItem::Error { .. })) {
+                            turn.items.push(TurnItem::Error {
+                                class: class.clone(),
+                                message: message.clone(),
+                            });
+                        }
+                        TurnStatus::Failed(class)
+                    }
+                };
+            }
+            AgentEvent::TurnReverted { before_turn_id, native_session_id } => {
+                if let Some(id) = native_session_id {
+                    native = Some(id.clone());
+                }
+                if let Some(&pos) = revert_index.get(before_turn_id.as_str()) {
+                    turns.truncate(pos);
+                    revert_index.retain(|_, index| *index < pos);
+                    turn_index.retain(|_, index| *index < pos);
+                    items.retain(|_, (index, _)| *index < pos);
+                    pending.clear();
+                    approval_items.clear();
+                    legacy_claude_turn = None;
+                    last_started = None;
+                    context = None;
+                    context_updated_at = None;
+                }
+            }
+            AgentEvent::Item {
+                turn_id,
+                item_id,
+                phase,
+                kind,
+                text,
+                exit_code,
+                outcome,
+            } => {
+                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started);
+                let pos = ensure_turn(&mut turns, &mut turn_index, turn_id, ev.at_ms);
+                if is_claude && last_started.is_none() {
+                    legacy_claude_turn = Some(pos);
+                }
+                if title.is_none() && matches!(kind, ItemKind::UserMessage) {
+                    title = crate::titles::from_prompt(text);
+                }
+                if is_claude {
+                    let pending = match kind {
+                        ItemKind::AgentMessage => Some("legacy-claude-text"),
+                        ItemKind::Reasoning => Some("legacy-claude-thought"),
+                        _ => None,
+                    };
+                    if let Some(slot) = pending.and_then(|id| items.remove(id)).filter(|(turn, _)| *turn == pos) {
+                        items.insert(item_id.clone(), slot);
+                    }
+                }
+                upsert_item(
+                    &mut turns[pos],
+                    &mut items,
+                    item_id,
+                    pos,
+                    kind,
+                    text,
+                    *phase,
+                    *exit_code,
+                    *outcome,
+                );
+            }
+            AgentEvent::Delta {
+                turn_id,
+                item_id,
+                stream,
+                text,
+            } => {
+                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started);
+                let pos = ensure_turn(&mut turns, &mut turn_index, turn_id, ev.at_ms);
+                if is_claude && last_started.is_none() {
+                    legacy_claude_turn = Some(pos);
+                }
+                let item_id = if is_claude && item_id.len() == 36
+                    && item_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                {
+                    match stream {
+                        DeltaStream::Message => "legacy-claude-text",
+                        DeltaStream::UserMessage => item_id,
+                        DeltaStream::Reasoning => "legacy-claude-thought",
+                        // Old Claude JSON-input chunks repeated the tool arguments as output.
+                        DeltaStream::CommandOutput => continue,
+                    }
+                } else { item_id };
+                apply_delta(&mut turns[pos], &mut items, item_id, pos, *stream, text);
+            }
+            AgentEvent::Approval { request } => {
+                pending.insert(request.id.clone(), map_approval(request, ev.at_ms));
+                if let Some(item_id) = request.item_id.as_ref().filter(|id| !id.is_empty()) {
+                    approval_items.insert(request.id.clone(), item_id.clone());
+                }
+                if let Some(pos) = turns.len().checked_sub(1) {
+                    turns[pos].items.push(TurnItem::OtherTool {
+                        name: format!("承認 {}", approval_label(request)),
+                    });
+                    if !matches!(turns[pos].status, TurnStatus::Completed | TurnStatus::Failed(_)) {
+                        turns[pos].status = TurnStatus::WaitingApproval;
+                    }
+                }
+            }
+            AgentEvent::ApprovalResolved { approval_id, decision } => {
+                pending.remove(approval_id);
+                if matches!(decision, Some(ApprovalDecision::Decline)) {
+                    if let Some(item_id) = approval_items.get(approval_id) {
+                        if let Some((turn_pos, item_pos)) = items.get(item_id).copied() {
+                            mark_command_rejected(&mut turns[turn_pos].items[item_pos]);
+                        }
+                    }
+                }
+                if let Some(pos) = turns.len().checked_sub(1) {
+                    turns[pos].items.push(TurnItem::OtherTool {
+                        name: format!("承認済み {approval_id}"),
+                    });
+                    if matches!(turns[pos].status, TurnStatus::WaitingApproval) {
+                        turns[pos].status = TurnStatus::Running;
+                    }
+                }
+            }
+            AgentEvent::Usage { usage: next } => {
+                let usage = TokenUsage {
+                    input: next.input,
+                    cached_input: next.cached_input,
+                    cache_write: next.cache_write,
+                    output: next.output,
+                    reasoning: next.reasoning,
+                };
+                if let Some(turn) = turns.last_mut() {
+                    turn.usage = Some(usage.clone());
+                }
+            }
+            AgentEvent::ReportedUsage { records } => {
+                let pos = ensure_turn(&mut turns, &mut turn_index, "", ev.at_ms);
+                turns[pos].reported_usage = records.clone();
+            }
+            AgentEvent::ContextWindow { context: next } => {
+                context_updated_at = Some(ev.at_ms);
+                context = Some(next.clone());
+            }
+            AgentEvent::ContextCompacted { context: compacted } => {
+                if context_updated_at.is_none_or(|at| at < ev.at_ms) {
+                    context_updated_at = Some(ev.at_ms);
+                    context = compacted.clone();
+                }
+            }
+            AgentEvent::Error { message, fatal } => {
+                let process_exited = *fatal && events.get(index + 1)
+                    .is_some_and(|next| matches!(next.event, AgentEvent::Exited { .. }));
+                if let Some(turn) = turns.last_mut() {
+                    let class = crate::scan::classify_error(message);
+                    turn.items.push(TurnItem::Error {
+                        class: class.clone(),
+                        message: message.clone(),
+                    });
+                    if !process_exited {
+                        turn.status = TurnStatus::Failed(class);
+                    }
+                }
+            }
+            AgentEvent::Exited { .. } => {
+                pending.clear();
+                close_open_turns(&mut turns, Some(ev.at_ms));
+            }
+            _ => {}
+        }
+    }
+
+    let usage = turns.iter().filter_map(|turn| turn.usage.as_ref()).fold(
+        TokenUsage { input: 0, cached_input: 0, cache_write: 0, output: 0, reasoning: 0 },
+        |mut total, next| {
+            total.input += next.input;
+            total.cached_input += next.cached_input;
+            total.cache_write += next.cache_write;
+            total.output += next.output;
+            total.reasoning += next.reasoning;
+            total
+        },
+    );
+
+    let cwd = meta.and_then(|m| m.cwd.as_ref().map(PathBuf::from));
+    let location = meta.and_then(|meta| meta.location.clone()).or_else(|| {
+        let (distro, _) = location::unc_linux(meta?.cwd.as_deref()?)?;
+        Some(Location::Wsl { distro })
+    });
+    let id = SessionId(native.unwrap_or_else(|| thread_id.to_string()));
+    Session {
+        id,
+        agent,
+        title,
+        cwd,
+        location,
+        git: None,
+        parent: meta.and_then(|m| m.parent.clone()).map(crate::session::SessionId),
+        model: ModelSelection {
+            model,
+            effort: None,
+            service_tier: None,
+        },
+        turns,
+        pending_approvals: pending.into_values().collect(),
+        usage,
+        context,
+        context_updated_at,
+        started_at,
+        updated_at,
+    }
+}
+
+fn ensure_turn(
+    turns: &mut Vec<Turn>,
+    turn_index: &mut BTreeMap<String, usize>,
+    turn_id: &str,
+    at: Timestamp,
+) -> usize {
+    if let Some(pos) = turn_index.get(turn_id).copied() {
+        return pos;
+    }
+    if turn_id.is_empty() {
+        if let Some(pos) = turns.len().checked_sub(1) {
+            return pos;
+        }
+    }
+    let pos = turns.len();
+    if !turn_id.is_empty() {
+        turn_index.insert(turn_id.to_string(), pos);
+    }
+    turns.push(Turn {
+        index: pos as u32,
+        status: TurnStatus::Running,
+        started_at: Some(at),
+        completed_at: None,
+        items: Vec::new(),
+        usage: None,
+        reported_usage: Vec::new(),
+        checkpoint: None,
+    });
+    pos
+}
+
+fn upsert_item(
+    turn: &mut Turn,
+    items: &mut BTreeMap<String, (usize, usize)>,
+    item_id: &str,
+    turn_pos: usize,
+    kind: &ItemKind,
+    text: &str,
+    phase: ItemPhase,
+    exit_code: Option<i32>,
+    outcome: Option<ItemOutcome>,
+) {
+    if let Some((pos, item_pos)) = items.get(item_id).copied() {
+        if pos == turn_pos && item_pos < turn.items.len() {
+            update_item(&mut turn.items[item_pos], kind, text, phase, exit_code, outcome);
+            return;
+        }
+    }
+    let item = new_item(kind, text, phase, exit_code, outcome);
+    let item_pos = turn.items.len();
+    turn.items.push(item);
+    if !item_id.is_empty() {
+        items.insert(item_id.to_string(), (turn_pos, item_pos));
+    }
+}
+
+fn command_end(phase: ItemPhase, exit_code: Option<i32>, outcome: Option<ItemOutcome>) -> CommandEnd {
+    match outcome {
+        Some(ItemOutcome::Rejected) => CommandEnd::Rejected,
+        Some(ItemOutcome::Failed) => CommandEnd::Failed,
+        _ if matches!(phase, ItemPhase::Completed) => {
+            if exit_code.filter(|code| *code != 0).is_some() {
+                CommandEnd::Failed
+            } else {
+                CommandEnd::Finished
+            }
+        }
+        _ => CommandEnd::Unspecified,
+    }
+}
+
+fn mark_command_rejected(item: &mut TurnItem) {
+    if let TurnItem::Command { end, .. } = item {
+        *end = CommandEnd::Rejected;
+    }
+}
+
+fn new_item(
+    kind: &ItemKind,
+    text: &str,
+    phase: ItemPhase,
+    exit_code: Option<i32>,
+    outcome: Option<ItemOutcome>,
+) -> TurnItem {
+    match kind {
+        ItemKind::UserMessage => TurnItem::UserMessage { text: text.to_string() },
+        ItemKind::AgentMessage => TurnItem::AssistantMessage { text: text.to_string() },
+        ItemKind::Reasoning => TurnItem::Reasoning { text: text.to_string() },
+        ItemKind::Command => TurnItem::Command {
+            command: text.to_string(),
+            exit_code,
+            output: None,
+            end: command_end(phase, exit_code, outcome),
+        },
+        ItemKind::FileChange => TurnItem::FileChange {
+            path: PathBuf::from(text.lines().next().unwrap_or(text)),
+            additions: None,
+            deletions: None,
+        },
+        ItemKind::ToolCall => TurnItem::OtherTool { name: text.to_string() },
+        ItemKind::Plan => TurnItem::Plan { steps: Vec::new() },
+        ItemKind::Other { name } => TurnItem::OtherTool { name: name.clone() },
+    }
+}
+
+fn update_item(
+    item: &mut TurnItem,
+    kind: &ItemKind,
+    text: &str,
+    phase: ItemPhase,
+    next_exit: Option<i32>,
+    outcome: Option<ItemOutcome>,
+) {
+    match item {
+        TurnItem::UserMessage { text: dest }
+        | TurnItem::AssistantMessage { text: dest }
+        | TurnItem::Reasoning { text: dest } => {
+            if !text.is_empty() {
+                *dest = text.to_string();
+            }
+        }
+        TurnItem::Command { command, exit_code, end, .. } => {
+            if matches!(kind, ItemKind::Command) && !text.is_empty() {
+                *command = text.to_string();
+            }
+            if next_exit.is_some() {
+                *exit_code = next_exit;
+            }
+            let next = command_end(phase, next_exit.or(*exit_code), outcome);
+            // 先に拒否と分かっていれば、後からの完了で上書きしない。
+            if !matches!(*end, CommandEnd::Rejected) {
+                *end = next;
+            }
+        }
+        TurnItem::FileChange { path, .. } => {
+            if !text.is_empty() {
+                *path = PathBuf::from(text.lines().next().unwrap_or(text));
+            }
+        }
+        TurnItem::OtherTool { name } => {
+            if !text.is_empty() {
+                *name = text.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_delta(
+    turn: &mut Turn,
+    items: &mut BTreeMap<String, (usize, usize)>,
+    item_id: &str,
+    turn_pos: usize,
+    stream: DeltaStream,
+    text: &str,
+) {
+    if let Some((pos, item_pos)) = items.get(item_id).copied() {
+        if pos == turn_pos && item_pos < turn.items.len() {
+            append_delta(&mut turn.items[item_pos], stream, text);
+            return;
+        }
+    }
+    let mut item = match stream {
+        DeltaStream::Message => TurnItem::AssistantMessage { text: String::new() },
+        DeltaStream::UserMessage => TurnItem::UserMessage { text: String::new() },
+        DeltaStream::Reasoning => TurnItem::Reasoning { text: String::new() },
+        DeltaStream::CommandOutput => TurnItem::Command {
+            command: String::new(),
+            exit_code: None,
+            output: Some(String::new()),
+            end: crate::session::CommandEnd::Unspecified,
+        },
+    };
+    append_delta(&mut item, stream, text);
+    let item_pos = turn.items.len();
+    turn.items.push(item);
+    if !item_id.is_empty() {
+        items.insert(item_id.to_string(), (turn_pos, item_pos));
+    }
+}
+
+fn append_delta(item: &mut TurnItem, stream: DeltaStream, text: &str) {
+    match (item, stream) {
+        (TurnItem::UserMessage { text: dest }, DeltaStream::UserMessage)
+        | (TurnItem::AssistantMessage { text: dest }, DeltaStream::Message)
+        | (TurnItem::Reasoning { text: dest }, DeltaStream::Reasoning) => dest.push_str(text),
+        (TurnItem::Command { output, .. }, DeltaStream::CommandOutput) => {
+            let dest = output.get_or_insert_with(String::new);
+            dest.push_str(text);
+        }
+        _ => {}
+    }
+}
+
+fn map_approval(request: &crate::agent::ApprovalRequest, at: Timestamp) -> ApprovalRequest {
+    let (kind, detail) = match &request.kind {
+        AgentApprovalKind::Command { command, cwd } => (
+            ApprovalKind::Command,
+            format!("{command} ({cwd})"),
+        ),
+        AgentApprovalKind::FileChange { summary, .. } => (ApprovalKind::FilePatch, summary.clone()),
+        AgentApprovalKind::Permissions { summary } => (ApprovalKind::Permissions, summary.clone()),
+        AgentApprovalKind::UserInput { prompt, .. } => (ApprovalKind::UserInput, prompt.clone()),
+        AgentApprovalKind::Other { summary } => (ApprovalKind::Permissions, summary.clone()),
+    };
+    ApprovalRequest {
+        kind,
+        detail,
+        requested_at: Some(at),
+        call_id: request.id.clone(),
+    }
+}
+
+fn approval_label(request: &crate::agent::ApprovalRequest) -> String {
+    request
+        .detail
+        .clone()
+        .unwrap_or_else(|| request.id.clone())
+}
+
+fn agent_kind(runtime: &str) -> AgentKind {
+    match runtime.to_ascii_lowercase().as_str() {
+        "codex" => AgentKind::Codex,
+        "claude" => AgentKind::Claude,
+        "cursor" => AgentKind::Cursor,
+        "grok" => AgentKind::Grok,
+        "opencode" => AgentKind::OpenCode,
+        "devin" => AgentKind::Devin,
+        other => AgentKind::Other(other.to_string()),
+    }
+}
+
+
+pub fn fork_history(base: &Path, session: &Session) -> Result<Vec<ThreadEvent>, String> {
+    let records = events::load(base, &session.id.0).map_err(|err| err.to_string())?;
+    if !records.is_empty() {
+        return Ok(records);
+    }
+    let mut records = Vec::new();
+    for turn in &session.turns {
+        let turn_id = format!("inherited-{}", turn.index);
+        let at = turn.started_at.or(session.started_at).unwrap_or_default();
+        let mut push = |event| records.push(ThreadEvent {
+            thread_id: crate::agent::ThreadId(session.id.0.clone()),
+            seq: records.len() as u64 + 1,
+            at_ms: at,
+            event,
+        });
+        push(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+        for (index, item) in turn.items.iter().enumerate() {
+            let (kind, text) = match item {
+                TurnItem::UserMessage { text } => (ItemKind::UserMessage, text),
+                TurnItem::AssistantMessage { text } => (ItemKind::AgentMessage, text),
+                TurnItem::Reasoning { text } => (ItemKind::Reasoning, text),
+                _ => continue,
+            };
+            push(AgentEvent::Item {
+                turn_id: turn_id.clone(), item_id: format!("{turn_id}-{index}"),
+                phase: ItemPhase::Completed, kind, text: text.clone(), exit_code: None, outcome: None,
+            });
+        }
+        let outcome = match &turn.status {
+            TurnStatus::Completed => TurnOutcome::Completed,
+            _ => TurnOutcome::Interrupted,
+        };
+        push(AgentEvent::TurnCompleted { turn_id, outcome });
+    }
+    Ok(records)
+}
+
+pub fn turn_ids(base: &Path, thread_id: &str) -> Vec<String> {
+    let Ok(records) = events::load(base, thread_id) else {
+        return Vec::new();
+    };
+    let claude = load_meta(base, thread_id).is_some_and(|meta| meta.agent == "claude");
+    visible_turn_ids(&records, claude)
+}
+
+pub fn visible_turn_ids(records: &[ThreadEvent], claude: bool) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut explicit = false;
+    for record in records {
+        match &record.event {
+            AgentEvent::Started { .. } => explicit = false,
+            AgentEvent::TurnStarted { turn_id } => {
+                ids.push(turn_id.clone());
+                explicit = true;
+            }
+            AgentEvent::TurnCompleted { turn_id, .. } => {
+                if claude && !explicit {
+                    ids.push(turn_id.clone());
+                }
+                explicit = false;
+            }
+            AgentEvent::TurnReverted { before_turn_id, .. } => {
+                if let Some(pos) = ids.iter().rposition(|id| id == before_turn_id) {
+                    ids.truncate(pos);
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+pub fn truncate_before(base: &Path, thread_id: &str, before_turn_id: &str) -> Result<u32, String> {
+    let records = events::load(base, thread_id).map_err(|e| e.to_string())?;
+    let cut = records.iter().position(|event| {
+        matches!(&event.event, AgentEvent::TurnStarted { turn_id } if turn_id == before_turn_id)
+    });
+    let Some(cut) = cut else {
+        return Err("指定のターンが無い".into());
+    };
+    let path = log_path(base, thread_id).map_err(|e| e.to_string())?;
+    let keep = &records[..cut];
+    let mut raw = String::new();
+    for event in keep {
+        raw.push_str(&serde_json::to_string(event).map_err(|e| e.to_string())?);
+        raw.push('\n');
+    }
+    fs::write(&path, raw).map_err(|e| e.to_string())?;
+    Ok((records.len() - keep.len()) as u32)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MetaHint {
+    pub agent: String,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub native_session_id: Option<String>,
+    pub location: Option<Location>,
+    pub parent: Option<String>,
+    pub title: Option<String>,
+}
+
+pub fn persist(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Result<(), String> {
+    let meta = touch_meta(base, event, hint);
+    append(base, event)?;
+    meta
+}
+
+pub fn touch_meta(base: &Path, event: &ThreadEvent, hint: Option<&MetaHint>) -> Result<(), String> {
+    let previous = load_meta(base, &event.thread_id.0);
+    let mut meta = previous.clone().unwrap_or_else(|| ThreadMeta {
+        thread_id: event.thread_id.0.clone(),
+        agent: hint
+            .map(|item| item.agent.clone())
+            .filter(|item| !item.is_empty())
+            .unwrap_or_else(|| "unknown".into()),
+        cwd: hint.and_then(|item| item.cwd.clone()),
+        title: hint.and_then(|item| item.title.clone()),
+        native_session_id: hint.and_then(|item| item.native_session_id.clone()),
+        model: hint.and_then(|item| item.model.clone()),
+        location: None,
+        parent: None,
+    });
+    if let Some(hint) = hint {
+        if !hint.agent.is_empty() {
+            meta.agent = hint.agent.clone();
+        }
+        if hint.cwd.is_some() {
+            meta.cwd = hint.cwd.clone();
+        }
+        if meta.model.is_none() {
+            meta.model.clone_from(&hint.model);
+        }
+        if meta.title.is_none() {
+            meta.title.clone_from(&hint.title);
+        }
+        if hint.location.is_some() {
+            meta.location.clone_from(&hint.location);
+        }
+        if hint.parent.is_some() {
+            meta.parent.clone_from(&hint.parent);
+        }
+        if hint.native_session_id.is_some() {
+            meta.native_session_id = hint.native_session_id.clone();
+        }
+    }
+    match &event.event {
+        AgentEvent::Started {
+            native_session_id,
+            model,
+        } => {
+            if !native_session_id.is_empty() {
+                meta.native_session_id = Some(native_session_id.clone());
+            }
+            if !model.is_empty() {
+                meta.model = Some(model.clone());
+            }
+        }
+        AgentEvent::Title { title } if !title.trim().is_empty() => {
+            meta.title = Some(title.clone());
+        }
+        AgentEvent::TurnReverted { native_session_id: Some(id), .. } => {
+            meta.native_session_id = Some(id.clone());
+        }
+        _ => {}
+    }
+    if previous.as_ref() == Some(&meta) {
+        return Ok(());
+    }
+    save_meta(base, &meta)
+}
+
+/// スキャン結果に、自前履歴があるスレッドを足す／上書きする。
+pub fn merge_sessions(scanned: Vec<Session>, owned: Vec<Session>) -> Vec<Session> {
+    let mut out = scanned;
+    for session in owned {
+        let matched = out.iter().position(|item| item.id == session.id).or_else(|| {
+            out.iter().position(|item| {
+                item.parent.is_none() && session.parent.is_none() && item.cwd == session.cwd
+                    && item.agent == session.agent
+                    && item.title == session.title
+                    && item.title.is_some()
+            })
+        });
+        if let Some(index) = matched {
+            let existing = &mut out[index];
+            let same_id = existing.id == session.id;
+            let owned_status = session.turns.last().map(|turn| turn.status.clone());
+            if session.parent.is_some() {
+                existing.parent = session.parent;
+            }
+            if session.context_updated_at.is_some() && session.context_updated_at >= existing.context_updated_at {
+                existing.context_updated_at = session.context_updated_at;
+                existing.context = session.context;
+            }
+            if same_id && session.location.is_some() {
+                existing.location = session.location;
+                existing.cwd = session.cwd.clone();
+            }
+            if same_id && session.title.is_some() {
+                existing.title.clone_from(&session.title);
+            }
+            if existing.turns.len() < session.turns.len()
+                || existing.turns.iter().all(|turn| turn.items.is_empty())
+            {
+                existing.turns = session.turns;
+                if existing.title.is_none() {
+                    existing.title = session.title;
+                }
+                if existing.cwd.is_none() {
+                    existing.cwd = session.cwd;
+                }
+                existing.usage = session.usage;
+                existing.updated_at = session.updated_at.or(existing.updated_at);
+            }
+            if same_id {
+                existing.pending_approvals = session.pending_approvals;
+                if let (Some(status), Some(last)) = (owned_status, existing.turns.last_mut()) {
+                    if matches!(last.status, TurnStatus::Running | TurnStatus::WaitingApproval)
+                        || matches!(status, TurnStatus::Running | TurnStatus::WaitingApproval)
+                    {
+                        last.status = status;
+                    }
+                }
+            }
+        } else {
+            out.push(session);
+        }
+    }
+    out
+}
+
+/// 保存した会話と同じ場所で起動する。会話の再開と、新しい会話への再起動で共用する。
+pub fn owned_start_params(
+    base: &Path, thread: &crate::agent::ThreadId, session: &Session,
+    permission: crate::session::PermissionMode, options: &crate::agent::TurnOptions,
+    resume: bool,
+) -> Result<(crate::agent::StartParams, u64), String> {
+    let history = events::load(base, &thread.0).map_err(|_| "会話の履歴を読めない")?;
+    let meta = load_meta(base, &thread.0);
+    if history.is_empty() && meta.is_none() {
+        return Err("会話の履歴を読めない".into());
+    }
+    let saved = session_from_events(&thread.0, meta.as_ref(), &history);
+    let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダが無い")?;
+    let location = saved.location.or_else(|| session.location.clone()).unwrap_or_default();
+    let resume_native_id = if resume {
+        if saved.id.0 == thread.0 {
+            return Err("会話番号が無い".into());
+        }
+        Some(saved.id.0)
+    } else {
+        None
+    };
+    let params = crate::agent::StartParams {
+        cwd,
+        model: options.model.clone().or(saved.model.model).or_else(|| session.model.model.clone()),
+        permission_mode: options.permission_mode.clone().unwrap_or(permission),
+        initial_prompt: None,
+        resume_native_id,
+        fork_from_native_id: None,
+        effort: options.effort.clone(),
+        location,
+    };
+    Ok((params, history.iter().map(|event| event.seq).max().unwrap_or(0)))
+}
+
+pub fn trim_after_turn(session: &mut Session, before_index: u32) {
+    session.turns.retain(|turn| turn.index < before_index);
+}
+
+// ACP の出力通知にはターン番号の代わりにセッション番号が載る。
+fn output_turn_id<'a>(id: &'a str, native: Option<&str>, last_started: Option<&'a str>) -> &'a str {
+    if native == Some(id) {
+        last_started.unwrap_or(id)
+    } else {
+        id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn acp_output_uses_the_started_turn_and_unfinished_turns_expire() {
+        let native = "ses_open";
+        let turn_id = "turn-1";
+        let mut events = vec![
+            ev(1, AgentEvent::Started { native_session_id: native.into(), model: "m".into() }),
+            ev(2, AgentEvent::TurnStarted { turn_id: turn_id.into() }),
+            ev(3, AgentEvent::Delta {
+                turn_id: native.into(), item_id: "message".into(),
+                stream: DeltaStream::Message, text: "結果".into(),
+            }),
+        ];
+        let mut open = session_from_events("h-1", None, &events);
+        let last = events[2].at_ms;
+        let deadline = last + crate::scan::RUNNING_MS as u64;
+        assert_eq!(refresh_running(&mut open, deadline - 1), Some(Duration::from_millis(1)));
+        assert_eq!(open.turns[0].status, TurnStatus::Running);
+        assert_eq!(refresh_running(&mut open, deadline), None);
+        assert_eq!(open.turns[0].status, TurnStatus::Interrupted);
+
+        events.push(ev(4, AgentEvent::TurnCompleted {
+            turn_id: turn_id.into(), outcome: TurnOutcome::Completed,
+        }));
+        events.push(ev(5, AgentEvent::Exited { code: Some(0) }));
+        let completed = session_from_events("h-1", None, &events);
+        assert_eq!(completed.turns.len(), 1);
+        assert_eq!(completed.turns[0].status, TurnStatus::Completed);
+        assert!(matches!(&completed.turns[0].items[..], [TurnItem::AssistantMessage { text }] if text == "結果"));
+    }
+
+    #[test]
+    fn process_exit_retains_partial_assistant_text_as_interrupted() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t1".into() }),
+            ev(2, AgentEvent::Delta {
+                turn_id: "t1".into(), item_id: "answer".into(),
+                stream: DeltaStream::Message, text: "`".into(),
+            }),
+            ev(3, AgentEvent::Error { message: "process exited".into(), fatal: true }),
+            ev(4, AgentEvent::Exited { code: Some(1) }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert_eq!(session.turns[0].status, TurnStatus::Interrupted);
+        assert!(matches!(&session.turns[0].items[0], TurnItem::AssistantMessage { text } if text == "`"));
+        let without_exit = session_from_events("h-1", None, &events[..3]);
+        assert!(matches!(without_exit.turns[0].status, TurnStatus::Failed(_)));
+    }
+
+    #[test]
+    fn resumed_process_does_not_reopen_an_abandoned_approval() {
+        let started = || AgentEvent::Started { native_session_id: "native".into(), model: "m".into() };
+        let turn = || AgentEvent::TurnStarted { turn_id: "turn-1".into() };
+        let session = session_from_events("h-1", None, &[
+            ev(1, started()),
+            ev(2, turn()),
+            ev(3, AgentEvent::Approval { request: crate::agent::ApprovalRequest {
+                id: "pending".into(),
+                turn_id: "turn-1".into(),
+                item_id: None,
+                kind: AgentApprovalKind::Other { summary: "tool".into() },
+                detail: None,
+            }}),
+            ev(4, started()),
+            ev(5, turn()),
+            ev(6, AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed }),
+        ]);
+        assert!(session.pending_approvals.is_empty());
+        assert_eq!(session.turns[0].status, TurnStatus::Interrupted);
+        assert_eq!(session.turns[1].status, TurnStatus::Completed);
+    }
+
+    #[test]
+    fn dead_owned_thread_releases_approval_even_without_exit() {
+        let base = tmp();
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "turn".into() }),
+            ev(2, AgentEvent::Approval {
+                request: crate::agent::ApprovalRequest {
+                    id: "call".into(),
+                    turn_id: "turn".into(),
+                    item_id: None,
+                    kind: AgentApprovalKind::Other { summary: "確認".into() },
+                    detail: None,
+                },
+            }),
+        ];
+        let id = &events[0].thread_id.0;
+        append(&base, &events[0]).unwrap();
+        assert_eq!(replay(&base, id).unwrap().turns[0].status, TurnStatus::Interrupted);
+        append(&base, &events[1]).unwrap();
+        let live = session_from_events(id, None, &events);
+        assert_eq!(live.turns[0].status, TurnStatus::WaitingApproval);
+        assert_eq!(live.pending_approvals.len(), 1);
+
+        let dead = replay(&base, id).unwrap();
+        assert!(dead.pending_approvals.is_empty());
+        assert_eq!(dead.turns[0].status, TurnStatus::Interrupted);
+        let mut scanned = live;
+        scanned.turns.push(scanned.turns[0].clone());
+        let merged = merge_sessions(vec![scanned], vec![dead]).pop().unwrap();
+        assert!(merged.pending_approvals.is_empty());
+        assert_eq!(merged.turns.last().unwrap().status, TurnStatus::Interrupted);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copied_windows_claude_log_recovers_title_and_merges_legacy_deltas_then_reverts() {
+        let home = tmp();
+        let raw = include_str!("../tests/fixtures/claude/windows-owned-stream.jsonl");
+        let first: ThreadEvent = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        let AgentEvent::Started { native_session_id, .. } = &first.event else { panic!() };
+        let id = &first.thread_id.0;
+        fs::create_dir_all(events_dir(&home)).unwrap();
+        fs::write(log_path(&home, id).unwrap(), raw).unwrap();
+        save_meta(&home, &ThreadMeta {
+            thread_id: id.clone(), agent: "claude".into(), cwd: Some("/tmp/hs-flow".into()),
+            location: Some(Location::Native), title: None, native_session_id: Some(native_session_id.clone()),
+            model: None, parent: None,
+        }).unwrap();
+        let native = home.join(".claude/projects/-tmp-hs-flow");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join(format!("{native_session_id}.jsonl")),
+            include_str!("../tests/fixtures/claude/windows-owned-user.jsonl")).unwrap();
+
+        let session = replay(&home, id).unwrap();
+        assert_eq!(session.title.as_deref(), Some("このフォルダで echo claude-ok > claude.txt を実行して。ほかには何もしないで。"));
+        assert_eq!(session.turns.len(), 1);
+        assert_eq!(session.turns[0].status, TurnStatus::Completed);
+        let assistant: Vec<_> = session.turns[0].items.iter().filter_map(|item| match item {
+            TurnItem::AssistantMessage { text } => Some(text.as_str()), _ => None,
+        }).collect();
+        assert_eq!(assistant, ["`/tmp/hs-flow` で `echo claude-ok > claude.txt` を実行しました。コマンドはエラーなく終了しています。ほかの操作はしていません。"]);
+        let ids = turn_ids(&home, id);
+        assert_eq!(ids.len(), 1);
+        let new_id = "fbd1b362-8467-4cd7-8afb-93bd6d56555f";
+        persist(&home, &ThreadEvent {
+            thread_id: first.thread_id.clone(), seq: 35, at_ms: first.at_ms,
+            event: AgentEvent::TurnReverted { before_turn_id: ids[0].clone(), native_session_id: Some(new_id.into()) },
+        }, None).unwrap();
+        let rewound = replay(&home, id).unwrap();
+        assert!(rewound.turns.is_empty());
+        assert_eq!(rewound.id.0, new_id);
+        assert!(turn_ids(&home, id).is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn saved_location_builds_a_wsl_resume_without_spawning() {
+        use crate::agent::location::{build_launch, CommandSpec, HostOs};
+        use crate::session::PermissionMode;
+
+        let base = tmp();
+        let id = ThreadId("h-1".into());
+        let place = Location::Wsl { distro: "Ubuntu".into() };
+        persist(&base, &ev(1, AgentEvent::Started {
+            native_session_id: "native".into(), model: "gpt-6.2-sol".into(),
+        }), Some(&MetaHint {
+            agent: "codex".into(), cwd: Some("/tmp/hs-flow".into()),
+            location: Some(place.clone()), ..Default::default()
+        })).unwrap();
+        let session = replay(&base, &id.0).unwrap();
+        assert_eq!(session.location, Some(place.clone()));
+        let (params, seq) = owned_start_params(
+            &base, &id, &session, PermissionMode::Supervised, &Default::default(), true,
+        ).unwrap();
+        assert_eq!(seq, 1);
+        assert_eq!(params.resume_native_id.as_deref(), Some("native"));
+        assert_wsl_launch(&params);
+        let (restart, _) = owned_start_params(
+            &base, &id, &session, PermissionMode::Supervised, &Default::default(), false,
+        ).unwrap();
+        assert_eq!(restart.resume_native_id, None);
+        assert_wsl_launch(&restart);
+
+        fn assert_wsl_launch(params: &crate::agent::StartParams) {
+            let spec = build_launch(&params.location, &CommandSpec {
+                program: "codex".into(), args: vec!["app-server".into()],
+                cwd: Some(params.cwd.to_str().unwrap().into()), env: Vec::new(),
+            }, HostOs::Windows).unwrap();
+            assert_eq!(spec.program, "wsl.exe");
+            assert_eq!(&spec.args[..4], ["-d", "Ubuntu", "--cd", "/tmp/hs-flow"]);
+            assert!(spec.cwd.is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_codex_location_uses_native_session_id() {
+        let base = tmp();
+        let id = "h-1";
+        let events = [ev(1, AgentEvent::Started {
+            native_session_id: "native-id".into(), model: "gpt-6.2-sol".into(),
+        })];
+        let meta = ThreadMeta {
+            thread_id: id.into(), agent: "codex".into(), cwd: Some("/tmp/hs-flow".into()),
+            location: None, title: None, native_session_id: None, model: None, parent: None,
+        };
+        let mut restored = session_from_events(id, Some(&meta), &events);
+        assert!(needs_legacy_codex_location(&restored, id));
+        let ubuntu = base.join("ubuntu");
+        let debian = base.join("debian");
+        for (root, name) in [(&ubuntu, "native-id"), (&debian, "other-id")] {
+            let path = root.join("2026/11/28");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join(format!("rollout-2026-11-28T18-07-53-{name}.jsonl")), "").unwrap();
+        }
+        restore_legacy_codex_location(&mut restored, [
+            (Location::Wsl { distro: "Debian".into() }, debian),
+            (Location::Wsl { distro: "Ubuntu".into() }, ubuntu),
+        ]);
+        assert_eq!(restored.location, Some(Location::Wsl { distro: "Ubuntu".into() }));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated copy of the Windows event log and its Codex session path"]
+    fn replay_reported_windows_thread() {
+        use crate::agent::location::{build_launch, CommandSpec, HostOs};
+        let base = PathBuf::from(std::env::var_os("HISYOCODE_REPLAY_FIXTURE_HOME").unwrap());
+        let codex_sessions = PathBuf::from(std::env::var_os("HISYOCODE_REPLAY_CODEX_SESSIONS").unwrap());
+        let id = ThreadId("h-2169385800000001".into());
+        let mut session = replay(&base, &id.0).unwrap();
+        assert!(needs_legacy_codex_location(&session, &id.0));
+        restore_legacy_codex_location(&mut session, [(Location::Wsl { distro: "Ubuntu".into() }, codex_sessions)]);
+        assert_eq!(session.turns.last().unwrap().status, TurnStatus::Interrupted);
+        assert!(session.pending_approvals.is_empty());
+        let (params, seq) = owned_start_params(
+            &base, &id, &session, crate::session::PermissionMode::Supervised, &Default::default(), true,
+        ).unwrap();
+        assert_eq!(seq, 22);
+        assert!(params.resume_native_id.is_some());
+        let spec = build_launch(&params.location, &CommandSpec {
+            program: "codex".into(), args: vec!["app-server".into()],
+            cwd: Some(params.cwd.to_str().unwrap().into()), env: Vec::new(),
+        }, HostOs::Windows).unwrap();
+        assert_eq!(spec.program, "wsl.exe");
+        assert_eq!(&spec.args[..4], ["-d", "Ubuntu", "--cd", "/tmp/hs-flow"]);
+        assert!(spec.cwd.is_none());
+        println!("status=Interrupted (完了) pending=0 seq={seq} program={} argv={:?}", spec.program, &spec.args[..4]);
+    }
+
+    #[test]
+    fn thread_id_is_found_from_the_provider_session_id() {
+        let base = tmp();
+        let started = |thread: &str, native: &str| ThreadEvent {
+            thread_id: ThreadId(thread.into()),
+            seq: 1,
+            at_ms: 1000,
+            event: AgentEvent::Started {
+                native_session_id: native.into(),
+                model: "m".into(),
+            },
+        };
+        // メタ無し: 先頭の Started で引ける。
+        append(&base, &started("h-a", "native-a")).unwrap();
+        // メタ有り: メタで引ける。
+        append(&base, &started("h-b", "native-b")).unwrap();
+        save_meta(
+            &base,
+            &ThreadMeta {
+                thread_id: "h-b".into(),
+                agent: "codex".into(),
+                cwd: None,
+                location: None,
+                title: Some("題".into()),
+                native_session_id: Some("native-b".into()),
+                model: None,
+                parent: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(thread_id_for(&base, "native-a").as_deref(), Some("h-a"));
+        assert_eq!(thread_id_for(&base, "native-b").as_deref(), Some("h-b"));
+        // hisyocode 側の id はそのまま。
+        assert_eq!(thread_id_for(&base, "h-a").as_deref(), Some("h-a"));
+        assert_eq!(thread_id_for(&base, "nothing"), None);
+        assert_eq!(thread_id_for(&base, ""), None);
+        let session = replay_any(&base, "native-b").expect("replayed");
+        assert_eq!(session.id.0, "native-b");
+        assert_eq!(session.title.as_deref(), Some("題"));
+        assert!(replay_any(&base, "nothing").is_none());
+    }
+
+    use super::*;
+    use crate::agent::{ApprovalDecision, ItemKind, ItemOutcome, ItemPhase, ThreadId};
+    use std::path::{Path, PathBuf};
+
+    fn tmp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ev(seq: u64, event: AgentEvent) -> ThreadEvent {
+        ThreadEvent {
+            thread_id: ThreadId("h-1".into()),
+            seq,
+            at_ms: 1000 + seq,
+            event,
+        }
+    }
+
+    #[test]
+    fn replays_context_and_sums_completed_turn_usage() {
+        let events = vec![
+            ev(1, AgentEvent::TurnStarted { turn_id: "one".into() }),
+            ev(2, AgentEvent::Usage { usage: TokenUsage { input: 100, cached_input: 10, cache_write: 2, output: 5, reasoning: 1 } }),
+            ev(3, AgentEvent::TurnCompleted { turn_id: "one".into(), outcome: crate::agent::TurnOutcome::Completed }),
+            ev(4, AgentEvent::TurnStarted { turn_id: "two".into() }),
+            ev(5, AgentEvent::Usage { usage: TokenUsage { input: 200, cached_input: 20, cache_write: 4, output: 10, reasoning: 2 } }),
+            ev(6, AgentEvent::ContextWindow { context: crate::session::ContextWindow { used: 800, max: Some(1000), auto_compact_threshold: None } }),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        assert_eq!(session.usage.input, 300);
+        assert_eq!(session.usage.cached_input, 30);
+        assert_eq!(session.usage.output, 15);
+        assert_eq!(session.context, Some(crate::session::ContextWindow { used: 800, max: Some(1000), auto_compact_threshold: None }));
+    }
+
+    #[test]
+    fn compaction_replaces_stale_usage_and_keeps_a_same_time_provider_snapshot() {
+        let report = |seq, used| {
+            ev(seq, AgentEvent::ContextWindow {
+                context: crate::session::ContextWindow {
+                    used, max: Some(1000), auto_compact_threshold: None,
+                },
+            })
+        };
+        let usage = report(1, 800);
+        let same_time = ev(1, AgentEvent::ContextCompacted { context: None });
+        let cleared = ev(2, AgentEvent::ContextCompacted { context: None });
+        let fresh = report(3, 200);
+        let scanned = session_from_events("h-1", None, &[usage.clone(), same_time]);
+        assert_eq!(scanned.context.as_ref().map(|context| context.used), Some(800));
+        let owned = session_from_events("h-1", None, &[usage.clone(), cleared.clone()]);
+        assert!(merge_sessions(vec![scanned], vec![owned])[0].context.is_none());
+        let updated = session_from_events("h-1", None, &[usage, cleared, fresh]);
+        assert_eq!(updated.context.unwrap().used, 200);
+    }
+
+    #[test]
+    fn rebuilds_messages_tools_approvals_and_survives_restart() {
+        let base = tmp();
+        let meta = ThreadMeta {
+            thread_id: "h-1".into(),
+            agent: "codex".into(),
+            cwd: Some("/tmp/proj".into()),
+            location: None,
+            title: Some("作業".into()),
+            native_session_id: Some("h-1".into()),
+            model: Some("demo".into()),
+            parent: None,
+        };
+        save_meta(&base, &meta).unwrap();
+        append(
+            &base,
+            &ev(
+                1,
+                AgentEvent::Started {
+                    native_session_id: "h-1".into(),
+                    model: "demo".into(),
+                },
+            ),
+        )
+        .unwrap();
+        append(&base, &ev(2, AgentEvent::TurnStarted { turn_id: "t1".into() })).unwrap();
+        append(
+            &base,
+            &ev(
+                3,
+                AgentEvent::Item {
+                    turn_id: "t1".into(),
+                    item_id: "u1".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage,
+                    text: "直して".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+        )
+        .unwrap();
+        append(
+            &base,
+            &ev(
+                4,
+                AgentEvent::Item {
+                    turn_id: "t1".into(),
+                    item_id: "c1".into(),
+                    phase: ItemPhase::Started,
+                    kind: ItemKind::Command,
+                    text: "ls".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+        )
+        .unwrap();
+        append(
+            &base,
+            &ev(
+                5,
+                AgentEvent::Delta {
+                    turn_id: "t1".into(),
+                    item_id: "c1".into(),
+                    stream: DeltaStream::CommandOutput,
+                    text: "a.rs\n".into(),
+                },
+            ),
+        )
+        .unwrap();
+        append(
+            &base,
+            &ev(
+                6,
+                AgentEvent::Approval {
+                    request: crate::agent::ApprovalRequest {
+                        id: "ap-1".into(),
+                        turn_id: "t1".into(),
+                        item_id: None,
+                        kind: AgentApprovalKind::Command {
+                            command: "ls".into(),
+                            cwd: "/tmp/proj".into(),
+                        },
+                        detail: Some("ls".into()),
+                    },
+                },
+            ),
+        )
+        .unwrap();
+        append(
+            &base,
+            &ev(
+                7,
+                AgentEvent::ApprovalResolved {
+                    approval_id: "ap-1".into(),
+                    decision: None,
+                },
+            ),
+        )
+        .unwrap();
+        append(
+            &base,
+            &ev(
+                8,
+                AgentEvent::Item {
+                    turn_id: "t1".into(),
+                    item_id: "a1".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::AgentMessage,
+                    text: "終わった".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+        )
+        .unwrap();
+        append(
+            &base,
+            &ev(
+                9,
+                AgentEvent::TurnCompleted {
+                    turn_id: "t1".into(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+        )
+        .unwrap();
+
+        let session = replay(&base, "h-1").unwrap();
+        assert_eq!(session.agent, AgentKind::Codex);
+        assert_eq!(session.title.as_deref(), Some("作業"));
+        assert_eq!(session.cwd.as_deref(), Some(Path::new("/tmp/proj")));
+        assert_eq!(session.turns.len(), 1);
+        assert!(session.pending_approvals.is_empty());
+        let items = &session.turns[0].items;
+        assert!(matches!(&items[0], TurnItem::UserMessage { text } if text == "直して"));
+        match &items[1] {
+            TurnItem::Command { command, output, exit_code, .. } => {
+                assert_eq!(command, "ls");
+                assert_eq!(output.as_deref(), Some("a.rs\n"));
+                assert_eq!(*exit_code, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(items.iter().any(|item| matches!(item, TurnItem::OtherTool { name } if name.contains("承認"))));
+        assert!(matches!(items.last(), Some(TurnItem::AssistantMessage { text }) if text == "終わった"));
+        assert_eq!(list_sessions(&base).len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_sessions_resolves_delegate_parent_thread_to_native_session() {
+        let base = tmp();
+        let parent = ThreadMeta { thread_id: "h-parent".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("parent-native".into()), model: None, parent: None };
+        let child = ThreadMeta { thread_id: "h-child".into(), agent: "codex".into(), cwd: None, location: None, title: None, native_session_id: Some("child-native".into()), model: None, parent: Some("h-parent".into()) };
+        save_meta(&base, &parent).unwrap(); save_meta(&base, &child).unwrap();
+        append_item(&base, "h-parent", 1, AgentEvent::Started { native_session_id: "parent-native".into(), model: "m".into() });
+        append_item(&base, "h-child", 1, AgentEvent::Started { native_session_id: "child-native".into(), model: "m".into() });
+        let sessions = list_sessions(&base);
+        let child_session = sessions.iter().find(|session| session.id.0 == "child-native").unwrap();
+        assert_eq!(child_session.parent.as_ref().map(|id| id.0.as_str()), Some("parent-native"));
+    }
+
+    fn command_of(session: &Session) -> &TurnItem {
+        session
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .find(|item| matches!(item, TurnItem::Command { .. }))
+            .expect("command")
+    }
+
+    fn append_item(base: &Path, thread: &str, seq: u64, event: AgentEvent) {
+        append(
+            base,
+            &ThreadEvent {
+                thread_id: ThreadId(thread.into()),
+                seq,
+                at_ms: 1000 + seq,
+                event,
+            },
+        )
+        .unwrap();
+    }
+
+    fn started(base: &Path, thread: &str) {
+        append_item(
+            base,
+            thread,
+            1,
+            AgentEvent::Started {
+                native_session_id: thread.into(),
+                model: "m".into(),
+            },
+        );
+        append_item(base, thread, 2, AgentEvent::TurnStarted { turn_id: "t1".into() });
+    }
+
+    fn command_item(
+        phase: ItemPhase,
+        exit_code: Option<i32>,
+        outcome: Option<ItemOutcome>,
+    ) -> AgentEvent {
+        AgentEvent::Item {
+            turn_id: "t1".into(),
+            item_id: "c1".into(),
+            phase,
+            kind: ItemKind::Command,
+            text: "ls".into(),
+            exit_code,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn old_completed_command_is_unknown_not_exit_zero() {
+        let base = tmp();
+        // 古い履歴と同じ形（終了コードも outcome も無い）をそのまま読む。
+        let raw = r#"{"threadId":"h-old","seq":1,"atMs":1001,"event":{"type":"started","native_session_id":"h-old","model":"m"}}
+{"threadId":"h-old","seq":2,"atMs":1002,"event":{"type":"turn_started","turn_id":"t1"}}
+{"threadId":"h-old","seq":3,"atMs":1003,"event":{"type":"item","turn_id":"t1","item_id":"c1","phase":"completed","kind":{"type":"command"},"text":"ls"}}
+"#;
+        let path = log_path(&base, "h-old").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, raw).unwrap();
+        let session = replay(&base, "h-old").unwrap();
+        match command_of(&session) {
+            TurnItem::Command { command, exit_code, end, .. } => {
+                assert_eq!(command, "ls");
+                assert_eq!(*exit_code, None);
+                assert_eq!(*end, CommandEnd::Finished);
+                let view = crate::tool_view::command_view(command, *exit_code, &None, *end, false);
+                assert!(!view.live);
+                assert!(view.summary.contains("結果不明"), "{}", view.summary);
+                assert!(!view.summary.contains("exit 0"), "{}", view.summary);
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_command_events_keep_exit_code_rejection_and_failure() {
+        let base = tmp();
+        started(&base, "h-ok");
+        append_item(&base, "h-ok", 3, command_item(ItemPhase::Completed, Some(0), None));
+        match command_of(&replay(&base, "h-ok").unwrap()) {
+            TurnItem::Command { exit_code, end, .. } => {
+                assert_eq!(*exit_code, Some(0));
+                assert_eq!(*end, CommandEnd::Finished);
+                let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
+                assert!(view.summary.contains("exit 0"));
+                assert!(!view.summary.contains("結果不明"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        started(&base, "h-fail");
+        append_item(
+            &base,
+            "h-fail",
+            3,
+            command_item(ItemPhase::Completed, Some(1), Some(ItemOutcome::Failed)),
+        );
+        match command_of(&replay(&base, "h-fail").unwrap()) {
+            TurnItem::Command { exit_code, end, .. } => {
+                assert_eq!(*exit_code, Some(1));
+                assert_eq!(*end, CommandEnd::Failed);
+                let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
+                assert!(view.summary.contains("失敗"));
+                assert!(view.summary.contains("exit 1"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        started(&base, "h-deny");
+        append_item(&base, "h-deny", 3, command_item(ItemPhase::Started, None, None));
+        append_item(
+            &base,
+            "h-deny",
+            4,
+            AgentEvent::Approval {
+                request: crate::agent::ApprovalRequest {
+                    id: "ap-1".into(),
+                    turn_id: "t1".into(),
+                    item_id: Some("c1".into()),
+                    kind: AgentApprovalKind::Command {
+                        command: "ls".into(),
+                        cwd: "/tmp/x".into(),
+                    },
+                    detail: None,
+                },
+            },
+        );
+        append_item(
+            &base,
+            "h-deny",
+            5,
+            AgentEvent::ApprovalResolved {
+                approval_id: "ap-1".into(),
+                decision: Some(ApprovalDecision::Decline),
+            },
+        );
+        append_item(&base, "h-deny", 6, command_item(ItemPhase::Completed, None, None));
+        match command_of(&replay(&base, "h-deny").unwrap()) {
+            TurnItem::Command { exit_code, end, .. } => {
+                assert_eq!(*exit_code, None);
+                assert_eq!(*end, CommandEnd::Rejected);
+                let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
+                assert!(view.summary.contains("拒否"));
+                assert!(!view.summary.contains("exit 0"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_item_event_omits_absent_fields_and_old_json_still_reads() {
+        let event = command_item(ItemPhase::Started, None, None);
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json.get("exit_code").is_none(), "{json}");
+        assert!(json.get("outcome").is_none(), "{json}");
+        let with = command_item(ItemPhase::Completed, Some(1), Some(ItemOutcome::Failed));
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json.get("exit_code").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(json.get("outcome").and_then(|v| v.as_str()), Some("failed"));
+        let old: AgentEvent = serde_json::from_str(
+            r#"{"type":"item","turn_id":"t","item_id":"c","phase":"completed","kind":{"type":"command"},"text":"ls"}"#,
+        )
+        .unwrap();
+        let AgentEvent::Item { exit_code, outcome, text, .. } = old else {
+            panic!("not item");
+        };
+        assert_eq!(text, "ls");
+        assert_eq!(exit_code, None);
+        assert_eq!(outcome, None);
+    }
+
+    #[test]
+    fn cap_file_drops_old_lines() {
+        let base = tmp();
+        // small override not available; write many medium events and call cap after shrinking? 
+        // write a huge line via events append then cap_file — MAX is 8MiB, too large for a unit test to fill.
+        // Instead write a raw oversized file and cap_file should trim.
+        let path = log_path(&base, "h-cap").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = format!("{}\n", "x".repeat(100));
+        let count = (MAX_FILE_BYTES as usize / line.len()) + 20;
+        let mut raw = String::new();
+        for _ in 0..count {
+            raw.push_str(&line);
+        }
+        fs::write(&path, &raw).unwrap();
+        let dropped = cap_file(&base, "h-cap").unwrap();
+        assert!(dropped > 0);
+        let left = fs::metadata(&path).unwrap().len();
+        assert!(left <= MAX_FILE_BYTES, "{left}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_prefers_owned_turns() {
+        let scanned = vec![Session {
+            id: SessionId("h-1".into()),
+            agent: AgentKind::Codex,
+            title: Some("作業".into()),
+            cwd: None,
+            location: None,
+            git: None,
+            parent: None,
+            model: ModelSelection {
+                model: None,
+                effort: None,
+                service_tier: None,
+            },
+            turns: Vec::new(),
+            pending_approvals: Vec::new(),
+            usage: TokenUsage {
+                input: 0,
+                cached_input: 0,
+                cache_write: 0,
+                output: 0,
+                reasoning: 0,
+            },
+            context: None,
+            context_updated_at: None,
+            started_at: None,
+            updated_at: None,
+        }];
+        let mut owned = scanned[0].clone();
+        owned.turns.push(Turn {
+            index: 0,
+            status: TurnStatus::Completed,
+            started_at: None,
+            completed_at: None,
+            items: vec![TurnItem::UserMessage { text: "hi".into() }],
+            usage: None,
+            reported_usage: Vec::new(),
+            checkpoint: None,
+        });
+        let merged = merge_sessions(scanned, vec![owned]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].turns[0].items.len(), 1);
+    }
+
+    #[test]
+    fn truncate_before_drops_later_turns() {
+        let base = tmp();
+        append(&base, &ev(1, AgentEvent::TurnStarted { turn_id: "t1".into() })).unwrap();
+        append(
+            &base,
+            &ev(
+                2,
+                AgentEvent::Item {
+                    turn_id: "t1".into(),
+                    item_id: "u1".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage,
+                    text: "one".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+        )
+        .unwrap();
+        append(&base, &ev(3, AgentEvent::TurnStarted { turn_id: "t2".into() })).unwrap();
+        append(
+            &base,
+            &ev(
+                4,
+                AgentEvent::Item {
+                    turn_id: "t2".into(),
+                    item_id: "u2".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage,
+                    text: "two".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(turn_ids(&base, "h-1"), vec!["t1".to_string(), "t2".to_string()]);
+        let dropped = truncate_before(&base, "h-1", "t2").unwrap();
+        assert_eq!(dropped, 2);
+        let session = replay(&base, "h-1").unwrap();
+        assert_eq!(session.turns.len(), 1);
+        assert!(matches!(
+            &session.turns[0].items[0],
+            TurnItem::UserMessage { text } if text == "one"
+        ));
+        let _ = fs::remove_dir_all(&base);
+    }
+}

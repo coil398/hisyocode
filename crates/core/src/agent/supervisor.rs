@@ -1,0 +1,1589 @@
+//! ライブセッションの所有者。
+//!
+//! `inner` はセッション表、再生リング、購読者の読み書きのあいだだけ持つ。
+//! アダプタのメソッドと購読者の呼び出しは、そのロックを外してから行う。
+//! ポンプは購読者一覧をロックの中で複製し、外してから呼ぶ。
+//! 購読者は `shutdown` と `forget` を呼んではいけない。どちらもポンプの終了を待つ。
+
+use std::collections::BTreeSet;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::location::{self, HostOs, Location};
+use super::{
+    Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities, Live, ProviderId, SessionStatus,
+    StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
+};
+use crate::session::Timestamp;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SubscriptionId(u64);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventWindow {
+    pub events: Vec<ThreadEvent>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadInfo {
+    pub thread_id: ThreadId,
+    pub provider: ProviderId,
+    pub native_session_id: Option<String>,
+    pub status: SessionStatus,
+    pub pending_approvals_count: usize,
+    pub started_at_ms: Timestamp,
+    pub location: Location,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_title: Option<String>,
+}
+
+/// `Supervisor` に登録したプロバイダの案内。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInfo {
+    pub id: ProviderId,
+    pub capabilities: Capabilities,
+    pub availability: Availability,
+}
+
+#[derive(Clone)]
+struct Registered {
+    id: ProviderId,
+    caps: Capabilities,
+    adapter: Arc<dyn Adapter>,
+}
+
+struct SessionRec {
+    thread_id: ThreadId,
+    provider: ProviderId,
+    parent: Option<ThreadId>,
+    live: Arc<dyn Live>,
+    params: StartParams,
+    native_session_id: Option<String>,
+    status: SessionStatus,
+    pending: BTreeSet<String>,
+    prompt_title: Option<String>,
+    started_at_ms: Timestamp,
+    location: Location,
+    seq: u64,
+    cleared_after: u64,
+    ring: std::collections::VecDeque<ThreadEvent>,
+    pump: Option<JoinHandle<()>>,
+}
+
+struct Inner {
+    closed: bool,
+    next_thread: u64,
+    next_sub: u64,
+    sessions: Vec<SessionRec>,
+    subscribers: Vec<(SubscriptionId, Arc<dyn Fn(&ThreadEvent) + Send + Sync>)>,
+    usage: Vec<(ProviderId, UsageState)>,
+}
+
+pub struct Supervisor {
+    registered: Vec<Registered>,
+    inner: Arc<Mutex<Inner>>,
+    owner: bool,
+}
+
+impl Supervisor {
+    pub fn new(adapters: Vec<Arc<dyn Adapter>>) -> Self {
+        let registered: Vec<Registered> = adapters
+            .into_iter()
+            .map(|adapter| {
+                let id = adapter.id();
+                let caps = adapter.capabilities();
+                Registered { id, caps, adapter }
+            })
+            .collect();
+        let usage = registered
+            .iter()
+            .map(|reg| (reg.id.clone(), UsageState::Unknown))
+            .collect();
+        Self {
+            registered,
+            inner: Arc::new(Mutex::new(Inner {
+                closed: false,
+                next_thread: 0,
+                next_sub: 0,
+                sessions: Vec::new(),
+                subscribers: Vec::new(),
+                usage,
+            })),
+            owner: true,
+        }
+    }
+
+    /// 破棄してもエージェントを停止しないハンドルを返す。
+    pub fn handle(&self) -> Supervisor {
+        Supervisor {
+            registered: self.registered.clone(),
+            inner: Arc::clone(&self.inner),
+            owner: false,
+        }
+    }
+
+    pub fn start(&self, provider: &ProviderId, params: StartParams) -> Result<ThreadId, AgentError> {
+        self.start_on(provider, params, HostOs::current())
+    }
+
+    pub fn resume_owned(
+        &self,
+        provider: &ProviderId,
+        params: StartParams,
+        thread: ThreadId,
+        seq: u64,
+    ) -> Result<ThreadId, AgentError> {
+        self.start_inner(provider, params, HostOs::current(), Some((thread, seq)), None, None)
+    }
+
+    /// `host` はテストが Unix と Windows の両方を渡す。本番の `start` は `HostOs::current`。
+    fn start_on(&self, provider: &ProviderId, params: StartParams, host: HostOs) -> Result<ThreadId, AgentError> {
+        self.start_inner(provider, params, host, None, None, None)
+    }
+
+    pub(super) fn start_delegated(
+        &self, provider: &ProviderId, params: StartParams, parent: ThreadId,
+    ) -> Result<ThreadId, AgentError> {
+        self.start_inner(provider, params, HostOs::current(), None, Some(parent), None)
+    }
+
+    pub fn fork_owned(
+        &self,
+        provider: &ProviderId,
+        params: StartParams,
+        parent: ThreadId,
+        title: String,
+        history: Vec<ThreadEvent>,
+    ) -> Result<ThreadId, AgentError> {
+        self.start_inner(provider, params, HostOs::current(), None, Some(parent), Some((title, history)))
+    }
+
+    fn start_inner(
+        &self,
+        provider: &ProviderId,
+        params: StartParams,
+        host: HostOs,
+        mut restored: Option<(ThreadId, u64)>,
+        parent: Option<ThreadId>,
+        fork: Option<(String, Vec<ThreadEvent>)>,
+    ) -> Result<ThreadId, AgentError> {
+        let reg = self.registered.iter().find(|reg| &reg.id == provider).ok_or_else(|| {
+            AgentError::NotFound { what: provider.0.clone() }.for_launch(provider, &params)
+        })?;
+        if params.resume_native_id.is_some() && !reg.caps.resume {
+            return Err(AgentError::Unsupported {
+                op: "resume".to_string(),
+            });
+        }
+        if params.fork_from_native_id.is_some() && !reg.caps.fork {
+            return Err(AgentError::Unsupported {
+                op: "fork".to_string(),
+            });
+        }
+        if self.lock().closed {
+            return Err(AgentError::Rejected {
+                message: "shutdown".to_string(),
+            });
+        }
+        location::validate_location(&params.location, host).map_err(|err| AgentError::Rejected {
+            message: err.to_string(),
+        }.for_launch(provider, &params))?;
+        if let Some((thread, seq)) = &mut restored {
+            let retired = {
+                let mut guard = self.lock();
+                if let Some(index) = guard.sessions.iter().position(|session| &session.thread_id == thread) {
+                    if !guard.sessions[index].status.is_exited() {
+                        return Err(AgentError::Rejected { message: "すでに起動している".into() });
+                    }
+                    Some(guard.sessions.remove(index))
+                } else {
+                    None
+                }
+            };
+            if let Some(retired) = retired {
+                *seq = (*seq).max(retired.seq);
+                drop(retired.live);
+                if let Some(pump) = retired.pump {
+                    let _ = pump.join();
+                }
+            }
+        }
+        let location = params.location.clone();
+        let stored = params.clone();
+        let prompt_title = fork.as_ref().map(|(title, _)| title.clone())
+            .or_else(|| stored.initial_prompt.as_deref().and_then(crate::titles::from_prompt));
+        let (tx, rx) = mpsc::channel();
+        let started = match &fork {
+            Some((title, _)) if provider.0 == "claude" && stored.fork_from_native_id.is_some() => {
+                super::claude::start_claude(params, tx, Some(title), None)
+            }
+            _ => reg.adapter.start(params, tx),
+        };
+        let live: Arc<dyn Live> = Arc::from(started.map_err(|error| error.for_launch(&reg.id, &stored))?);
+        let native_session_id = stored.resume_native_id.clone();
+        let id = {
+            let mut guard = self.lock();
+            let rejection = if guard.closed {
+                Some("shutdown")
+            } else if restored.as_ref().is_some_and(|(thread, _)| find(&guard.sessions, thread).is_some()) {
+                Some("すでに起動している")
+            } else {
+                None
+            };
+            if let Some(message) = rejection {
+                drop(guard);
+                let _ = live.stop();
+                return Err(AgentError::Rejected {
+                    message: message.into(),
+                });
+            }
+            let (id, seq) = restored.unwrap_or_else(|| {
+                guard.next_thread = guard.next_thread.wrapping_add(1);
+                (ThreadId(format!("h-{:08x}{:08x}", now_ms() as u32, guard.next_thread as u32)), 0)
+            });
+            guard.sessions.push(SessionRec {
+                thread_id: id.clone(),
+                provider: provider.clone(),
+                parent,
+                live,
+                params: stored,
+                native_session_id,
+                status: SessionStatus::Idle,
+                pending: BTreeSet::new(),
+                prompt_title,
+                started_at_ms: now_ms(),
+                location,
+                seq,
+                cleared_after: 0,
+                ring: std::collections::VecDeque::new(),
+                pump: None,
+            });
+            id
+        };
+        if let Some((title, history)) = fork {
+            for record in history {
+                // The inherited Started records delimit processes during replay. The
+                // provider's new Started record follows the snapshot.
+                if !matches!(record.event, AgentEvent::RateLimits { .. }) {
+                    deliver_at(&self.inner, &id, provider, record.event, record.at_ms);
+                }
+            }
+            deliver(&self.inner, &id, provider, AgentEvent::Title { title });
+            for event in rx.try_iter() {
+                deliver(&self.inner, &id, provider, event);
+            }
+        }
+        let mut guard = self.lock();
+        if let Some(session) = guard.sessions.iter_mut().find(|session| session.thread_id == id) {
+            session.status = SessionStatus::Idle;
+            session.pending.clear();
+            let inner = Arc::clone(&self.inner);
+            let pump_id = id.clone();
+            let provider = provider.clone();
+            session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
+        }
+        Ok(id)
+    }
+
+    pub fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
+        self.running(thread_id)?.send(text)?;
+        self.record_prompt_title(thread_id, text);
+        Ok(())
+    }
+
+    pub fn send_prompt(
+        &self,
+        thread_id: &ThreadId,
+        parts: &[crate::agent::prompt::PromptPart],
+    ) -> Result<(), AgentError> {
+        self.send_prompt_with_options(thread_id, parts, &super::TurnOptions::default())
+    }
+
+    pub fn send_prompt_with_options(
+        &self,
+        thread_id: &ThreadId,
+        parts: &[super::PromptPart],
+        options: &super::TurnOptions,
+    ) -> Result<(), AgentError> {
+        self.running(thread_id)?.send_prompt_with_options(parts, options)?;
+        if let Some(text) = parts.iter().find_map(|part| match part {
+            super::prompt::PromptPart::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        }) {
+            self.record_prompt_title(thread_id, text);
+        }
+        Ok(())
+    }
+
+    fn record_prompt_title(&self, thread_id: &ThreadId, text: &str) {
+        let Some(title) = crate::titles::from_prompt(text) else { return };
+        let provider = {
+            let mut guard = self.lock();
+            let Some(session) = guard.sessions.iter_mut().find(|session| {
+                &session.thread_id == thread_id
+                    && session.prompt_title.is_none()
+                    && session.params.resume_native_id.is_none()
+                    && session.params.fork_from_native_id.is_none()
+            }) else { return };
+            session.prompt_title = Some(title.clone());
+            session.provider.clone()
+        };
+        deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title });
+    }
+
+    pub fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), AgentError> {
+        self.running(thread_id)?.set_goal(objective)
+    }
+
+    pub fn compact(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        self.running(thread_id)?.compact()
+    }
+
+    pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
+        let (provider, params, native_id, title, old_live) = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            if !matches!(session.status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
+                return Err(AgentError::Rejected { message: "応答が終わってから巻き戻してください".into() });
+            }
+            (session.provider.clone(), session.params.clone(), session.native_session_id.clone(),
+                session.prompt_title.clone(), Arc::clone(&session.live))
+        };
+        let started = std::time::Instant::now();
+        if provider.0 == "claude" {
+            let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話番号が無い".into() })?;
+            let (tx, rx) = mpsc::channel();
+            let title = title.or_else(|| crate::event_replay::replay(&crate::sys::home_dir(), &thread_id.0).ok()?.title);
+            let live = super::claude::rewind_claude(params, &native_id, title.as_deref().unwrap_or("無題"), tx)?;
+            let native_session_id = live.native_session_id();
+            old_live.stop()?;
+            let old_pump = self.lock().sessions.iter_mut()
+                .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
+            if let Some(pump) = old_pump {
+                let _ = pump.join();
+            }
+            {
+                let mut guard = self.lock();
+                let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id)
+                    .ok_or_else(|| AgentError::NotFound { what: thread_id.0.clone() })?;
+                session.live = Arc::from(live);
+                session.status = SessionStatus::Idle;
+                session.pending.clear();
+            }
+            if let Some(title) = title {
+                deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title });
+            }
+            deliver(&self.inner, thread_id, &provider, AgentEvent::TurnReverted {
+                before_turn_id: before_turn_id.into(), native_session_id,
+            });
+            let mut guard = self.lock();
+            if let Some(session) = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+                let inner = Arc::clone(&self.inner);
+                let id = thread_id.clone();
+                let provider = provider.clone();
+                session.pump = Some(std::thread::spawn(move || pump(inner, id, provider, rx)));
+            }
+        } else {
+            old_live.revert(before_turn_id)?;
+            deliver(&self.inner, thread_id, &provider, AgentEvent::TurnReverted {
+                before_turn_id: before_turn_id.into(), native_session_id: None,
+            });
+        }
+        crate::dlog::kv("agent.revert", &[
+            ("thread", &thread_id.0), ("provider", &provider.0),
+            ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        Ok(())
+    }
+
+    pub fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), AgentError> {
+        self.running(thread_id)?.set_name(name)?;
+        if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+            session.prompt_title = (!name.trim().is_empty()).then(|| name.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn start_meta(&self, thread_id: &ThreadId) -> Option<(ProviderId, StartParams, Option<String>)> {
+        let guard = self.lock();
+        guard.sessions.iter().find(|session| &session.thread_id == thread_id).map(|session| {
+            (
+                session.provider.clone(),
+                session.params.clone(),
+                session.native_session_id.clone(),
+            )
+        })
+    }
+
+    pub fn answer_input(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), AgentError> {
+        self.running(thread_id)?.answer_input(approval_id, answers)
+    }
+
+    /// 同じスレッドで新しいプロバイダセッションを始める。ログファイルは消さない。
+    pub fn clear(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        let (provider, params, old_live, old_pump) = {
+            let mut guard = self.lock();
+            if guard.closed {
+                return Err(AgentError::Rejected {
+                    message: "shutdown".to_string(),
+                });
+            }
+            let session = guard
+                .sessions
+                .iter_mut()
+                .find(|session| &session.thread_id == thread_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: thread_id.0.clone(),
+                })?;
+            let provider = session.provider.clone();
+            let mut params = session.params.clone();
+            params.initial_prompt = None;
+            params.resume_native_id = None;
+            params.fork_from_native_id = None;
+            let old_live = Arc::clone(&session.live);
+            let old_pump = session.pump.take();
+            (provider, params, old_live, old_pump)
+        };
+        let _ = old_live.stop();
+        if let Some(handle) = old_pump {
+            let _ = handle.join();
+        }
+        let reg = self
+            .registered
+            .iter()
+            .find(|reg| reg.id == provider)
+            .ok_or_else(|| AgentError::NotFound {
+                what: provider.0.clone(),
+            })?;
+        let (tx, rx) = mpsc::channel();
+        let location = params.location.clone();
+        let stored = params.clone();
+        let live: Arc<dyn Live> = Arc::from(reg.adapter.start(params, tx)
+            .map_err(|error| error.for_launch(&reg.id, &stored))?);
+        {
+            let mut guard = self.lock();
+            if guard.closed {
+                drop(guard);
+                let _ = live.stop();
+                return Err(AgentError::Rejected {
+                    message: "shutdown".to_string(),
+                });
+            }
+            let Some(session) = guard
+                .sessions
+                .iter_mut()
+                .find(|session| &session.thread_id == thread_id)
+            else {
+                drop(guard);
+                let _ = live.stop();
+                return Err(AgentError::NotFound {
+                    what: thread_id.0.clone(),
+                });
+            };
+            session.live = live;
+            session.params = stored;
+            session.native_session_id = None;
+            session.status = SessionStatus::Idle;
+            session.pending.clear();
+            session.started_at_ms = now_ms();
+            session.location = location;
+            session.cleared_after = session.seq;
+            session.ring.clear();
+            let inner = Arc::clone(&self.inner);
+            let pump_id = thread_id.clone();
+            let provider = provider.clone();
+            session.pump = Some(std::thread::spawn(move || pump(inner, pump_id, provider, rx)));
+        }
+        Ok(())
+    }
+
+    pub fn steer(&self, thread_id: &ThreadId, text: &str) -> Result<(), AgentError> {
+        let (provider, live) = self.running_with_provider(thread_id)?;
+        if !self.caps(&provider)?.steer {
+            return Err(AgentError::Unsupported {
+                op: "steer".to_string(),
+            });
+        }
+        live.steer(text)
+    }
+
+    pub fn interrupt(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        let (provider, live) = self.running_with_provider(thread_id)?;
+        if !self.caps(&provider)?.interrupt {
+            return Err(AgentError::Unsupported {
+                op: "interrupt".to_string(),
+            });
+        }
+        live.interrupt()
+    }
+
+    pub fn approve(
+        &self,
+        thread_id: &ThreadId,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AgentError> {
+        let (provider, live) = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            if session.status.is_exited() {
+                return Err(AgentError::NotRunning);
+            }
+            if !session.pending.contains(approval_id) {
+                return Err(AgentError::NotFound {
+                    what: approval_id.to_string(),
+                });
+            }
+            (session.provider.clone(), Arc::clone(&session.live))
+        };
+        if !self.caps(&provider)?.approvals {
+            return Err(AgentError::Unsupported {
+                op: "approve".to_string(),
+            });
+        }
+        live.respond(approval_id, decision)
+    }
+
+    pub fn stop(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        let live = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            Arc::clone(&session.live)
+        };
+        live.stop()
+    }
+
+    pub fn forget(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
+        let (live, handle) = {
+            let mut guard = self.lock();
+            let idx = guard
+                .sessions
+                .iter()
+                .position(|session| &session.thread_id == thread_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: thread_id.0.clone(),
+                })?;
+            let session = guard.sessions.remove(idx);
+            (session.live, session.pump)
+        };
+        let _ = live.stop();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        Ok(())
+    }
+
+    pub fn providers(&self) -> Vec<ProviderInfo> {
+        self.registered
+            .iter()
+            .map(|reg| ProviderInfo {
+                id: reg.id.clone(),
+                capabilities: reg.caps,
+                availability: reg.adapter.probe(),
+            })
+            .collect()
+    }
+
+    pub fn list(&self) -> Vec<ThreadInfo> {
+        self.lock()
+            .sessions
+            .iter()
+            .map(|session| ThreadInfo {
+                thread_id: session.thread_id.clone(),
+                provider: session.provider.clone(),
+                native_session_id: session.native_session_id.clone(),
+                status: session.status,
+                pending_approvals_count: session.pending.len(),
+                started_at_ms: session.started_at_ms,
+                location: session.location.clone(),
+                supports_images: session.live.supports_images(),
+                prompt_title: session.prompt_title.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {
+        let guard = self.lock();
+        find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
+            .map(|session| session.pending.clone())
+    }
+
+    pub(crate) fn subscribe_to_history(&self, base: std::path::PathBuf) {
+        let inner = Arc::downgrade(&self.inner);
+        self.subscribe(Arc::new(move |event| {
+            let id = &event.thread_id;
+            let hint = inner.upgrade().and_then(|inner| {
+                let guard = lock_of(&inner);
+                let session = find(&guard.sessions, id)?;
+                Some(crate::event_replay::MetaHint {
+                    agent: session.provider.0.clone(),
+                    cwd: Some(session.params.cwd.to_string_lossy().into_owned()),
+                    model: session.params.model.clone(),
+                    native_session_id: session.native_session_id.clone(),
+                    location: Some(session.params.location.clone()),
+                    parent: session.parent.as_ref().map(|parent| parent.0.clone()),
+                    title: session.prompt_title.clone(),
+                })
+            });
+            if let Err(error) = crate::event_replay::persist(&base, event, hint.as_ref()) {
+                crate::dlog::err("events.persist", &format!("thread={} {error}", id.0));
+            }
+        }));
+    }
+
+    pub fn events_since(&self, thread_id: &ThreadId, seq: u64) -> Result<EventWindow, AgentError> {
+        let guard = self.lock();
+        let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+            what: thread_id.0.clone(),
+        })?;
+        let start = seq.max(session.cleared_after);
+        let truncated = session
+            .ring
+            .front()
+            .is_some_and(|event| event.seq > start.saturating_add(1));
+        let events = session
+            .ring
+            .iter()
+            .filter(|event| event.seq > start)
+            .cloned()
+            .collect();
+        Ok(EventWindow { events, truncated })
+    }
+
+    pub fn subscribe(&self, callback: Arc<dyn Fn(&ThreadEvent) + Send + Sync>) -> SubscriptionId {
+        let mut guard = self.lock();
+        guard.next_sub = guard.next_sub.wrapping_add(1);
+        let id = SubscriptionId(guard.next_sub);
+        guard.subscribers.push((id, callback));
+        id
+    }
+
+    pub fn unsubscribe(&self, id: SubscriptionId) {
+        self.lock().subscribers.retain(|(existing, _)| *existing != id);
+    }
+
+    pub fn usage(&self) -> Vec<(ProviderId, UsageState)> {
+        self.lock().usage.clone()
+    }
+
+    pub fn shutdown(&self) {
+        let (lives, handles) = {
+            let mut guard = self.lock();
+            guard.closed = true;
+            let lives: Vec<_> = guard
+                .sessions
+                .iter()
+                .map(|session| Arc::clone(&session.live))
+                .collect();
+            let handles: Vec<_> = guard.sessions.iter_mut().filter_map(|session| session.pump.take()).collect();
+            (lives, handles)
+        };
+        for live in &lives {
+            let _ = live.stop();
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    fn running(&self, thread_id: &ThreadId) -> Result<Arc<dyn Live>, AgentError> {
+        Ok(self.running_with_provider(thread_id)?.1)
+    }
+
+    fn running_with_provider(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(ProviderId, Arc<dyn Live>), AgentError> {
+        let guard = self.lock();
+        let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+            what: thread_id.0.clone(),
+        })?;
+        if session.status.is_exited() {
+            return Err(AgentError::NotRunning);
+        }
+        Ok((session.provider.clone(), Arc::clone(&session.live)))
+    }
+
+    fn caps(&self, provider: &ProviderId) -> Result<Capabilities, AgentError> {
+        self.registered
+            .iter()
+            .find(|reg| &reg.id == provider)
+            .map(|reg| reg.caps)
+            .ok_or_else(|| AgentError::NotFound {
+                what: provider.0.clone(),
+            })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if self.owner {
+            self.shutdown();
+        }
+    }
+}
+
+fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a SessionRec> {
+    sessions.iter().find(|session| &session.thread_id == thread_id)
+}
+
+pub(super) fn now_ms() -> Timestamp {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn pump(inner: Arc<Mutex<Inner>>, thread_id: ThreadId, provider: ProviderId, rx: Receiver<AgentEvent>) {
+    loop {
+        match rx.recv() {
+            Ok(event) => {
+                let exited = matches!(event, AgentEvent::Exited { .. });
+                deliver(&inner, &thread_id, &provider, event);
+                if exited {
+                    break;
+                }
+            }
+            Err(_) => {
+                let exited = lock_of(&inner)
+                    .sessions
+                    .iter()
+                    .find(|session| &session.thread_id == &thread_id)
+                    .map(|session| session.status.is_exited())
+                    .unwrap_or(true);
+                if !exited {
+                    deliver(
+                        &inner,
+                        &thread_id,
+                        &provider,
+                        AgentEvent::Exited { code: None },
+                    );
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn deliver(inner: &Mutex<Inner>, thread_id: &ThreadId, provider: &ProviderId, event: AgentEvent) {
+    deliver_at(inner, thread_id, provider, event, now_ms());
+}
+
+fn deliver_at(inner: &Mutex<Inner>, thread_id: &ThreadId, provider: &ProviderId, event: AgentEvent, at_ms: Timestamp) {
+    let Some((stamped, subscribers)) = accept(inner, thread_id, provider, event, at_ms) else {
+        return;
+    };
+    for callback in subscribers {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| callback(&stamped)));
+    }
+}
+
+fn accept(
+    inner: &Mutex<Inner>,
+    thread_id: &ThreadId,
+    provider: &ProviderId,
+    event: AgentEvent,
+    at_ms: Timestamp,
+) -> Option<(ThreadEvent, Vec<Arc<dyn Fn(&ThreadEvent) + Send + Sync>>)> {
+    let mut guard = lock_of(inner);
+    let rate = match &event {
+        AgentEvent::RateLimits { snapshot } => Some(snapshot.clone()),
+        _ => None,
+    };
+    let stamped = {
+        let session = guard
+            .sessions
+            .iter_mut()
+            .find(|session| &session.thread_id == thread_id)?;
+        session.seq += 1;
+        let stamped = ThreadEvent {
+            thread_id: thread_id.clone(),
+            seq: session.seq,
+            at_ms,
+            event: event.clone(),
+        };
+        apply(session, &event);
+        if session.ring.len() >= EVENT_RING {
+            session.ring.pop_front();
+        }
+        session.ring.push_back(stamped.clone());
+        stamped
+    };
+    if let Some(snapshot) = rate {
+        if let Some((_, state)) = guard.usage.iter_mut().find(|(id, _)| id == provider) {
+            *state = UsageState::Known {
+                snapshot,
+                at_ms: stamped.at_ms,
+            };
+        }
+    }
+    let subscribers = guard
+        .subscribers
+        .iter()
+        .map(|(_, callback)| Arc::clone(callback))
+        .collect();
+    Some((stamped, subscribers))
+}
+
+fn apply(session: &mut SessionRec, event: &AgentEvent) {
+    match event {
+        AgentEvent::Started {
+            native_session_id, ..
+        } => {
+            session.native_session_id = Some(native_session_id.clone());
+        }
+        AgentEvent::Title { title } if !title.trim().is_empty() => {
+            session.prompt_title = Some(title.clone());
+        }
+        AgentEvent::TurnReverted { native_session_id: Some(id), .. } => {
+            session.native_session_id = Some(id.clone());
+        }
+        AgentEvent::Status { status } if !session.status.is_exited() => {
+            session.status = SessionStatus::from_run(*status);
+        }
+        AgentEvent::Approval { request } => {
+            session.pending.insert(request.id.clone());
+        }
+        AgentEvent::ApprovalResolved { approval_id, .. } => {
+            session.pending.remove(approval_id);
+        }
+        AgentEvent::TurnCompleted { .. } => {
+            session.pending.clear();
+        }
+        AgentEvent::Exited { code } => {
+            session.status = SessionStatus::Exited { code: *code };
+            session.pending.clear();
+        }
+        _ => {}
+    }
+}
+
+fn lock_of(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::fake::{FakeAdapter, FakeOp, FakeRule, FakeScript};
+    use crate::agent::{
+        AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, Availability, Capabilities,
+        DeltaStream, ItemKind, ItemPhase, Live, RateLimitSnapshot, RateWindow, RunStatus,
+        TurnOutcome, EVENT_RING,
+    };
+    use crate::agent::location::{HostOs, Location};
+    use crate::session::PermissionMode;
+    use std::path::PathBuf;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn provider() -> ProviderId {
+        ProviderId("fake".to_string())
+    }
+
+    fn params() -> StartParams {
+        StartParams {
+            cwd: PathBuf::from("."),
+            model: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: Location::Native,
+        }
+    }
+
+    fn approval(id: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.to_string(),
+            turn_id: "t1".to_string(),
+            item_id: Some("i1".to_string()),
+            kind: ApprovalKind::Command {
+                command: "ls".to_string(),
+                cwd: ".".to_string(),
+            },
+            detail: None,
+        }
+    }
+
+    fn tap(sup: &Supervisor) -> Receiver<ThreadEvent> {
+        let (tx, rx) = mpsc::channel();
+        sup.subscribe(Arc::new(move |event| {
+            let _ = tx.send(event.clone());
+        }));
+        rx
+    }
+
+    fn wait_until(rx: &Receiver<ThreadEvent>, mut pred: impl FnMut(&ThreadEvent) -> bool) -> Vec<ThreadEvent> {
+        let deadline = Instant::now() + WAIT;
+        let mut out = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                panic!("timed out after {} events", out.len());
+            }
+            match rx.recv_timeout(left) {
+                Ok(event) => {
+                    let done = pred(&event);
+                    out.push(event);
+                    if done {
+                        return out;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => panic!("timed out after {} events", out.len()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("subscriber disconnected after {} events", out.len())
+                }
+            }
+        }
+    }
+
+    fn boot(script: FakeScript) -> (Arc<FakeAdapter>, Supervisor) {
+        let fake = Arc::new(FakeAdapter::new(script));
+        let sup = Supervisor::new(vec![fake.clone()]);
+        (fake, sup)
+    }
+
+    #[test]
+    fn start_send_events_are_gap_free() {
+        let mut script = FakeScript::new("native-1");
+        script.rules.push(FakeRule {
+            text: "hi".to_string(),
+            events: vec![
+                AgentEvent::TurnStarted {
+                    turn_id: "t1".to_string(),
+                },
+                AgentEvent::Status {
+                    status: RunStatus::Running,
+                },
+                AgentEvent::Item {
+                    turn_id: "t1".to_string(),
+                    item_id: "i1".to_string(),
+                    phase: ItemPhase::Started,
+                    kind: ItemKind::AgentMessage,
+                    text: "hello".to_string(),
+                    exit_code: None,
+                    outcome: None,
+                },
+                AgentEvent::Delta {
+                    turn_id: "t1".to_string(),
+                    item_id: "i1".to_string(),
+                    stream: DeltaStream::Message,
+                    text: "hello".to_string(),
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: "t1".to_string(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ],
+        });
+        let (_fake, sup) = boot(script);
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        assert_eq!(id.as_str().len(), 18);
+        assert!(id.as_str().starts_with("h-"));
+        assert!(id.as_str()[2..].chars().all(|ch| ch.is_ascii_hexdigit()));
+        sup.send(&id, "hi").unwrap();
+        let events = wait_until(&rx, |event| {
+            matches!(
+                event.event,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        });
+        let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, (1..=events.len() as u64).collect::<Vec<_>>());
+        assert!(events.iter().all(|event| event.thread_id == id && event.at_ms > 0));
+        assert!(matches!(
+            &events[0].event,
+            AgentEvent::Started {
+                native_session_id,
+                model,
+            } if native_session_id == "native-1" && model == "fake-model"
+        ));
+        let info = sup.list();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].native_session_id.as_deref(), Some("native-1"));
+        assert_eq!(info[0].provider, provider());
+        assert_eq!(info[0].status, SessionStatus::Running);
+        let window = sup.events_since(&id, 1).unwrap();
+        assert!(!window.truncated);
+        assert_eq!(window.events[0].seq, 2);
+    }
+
+    #[test]
+    fn approval_flow_rejects_unknown_id_without_calling_adapter() {
+        let mut script = FakeScript::new("native-a");
+        script.rules.push(FakeRule {
+            text: "run".to_string(),
+            events: vec![
+                AgentEvent::TurnStarted {
+                    turn_id: "t1".to_string(),
+                },
+                AgentEvent::Approval {
+                    request: approval("ap1"),
+                },
+                AgentEvent::ApprovalResolved {
+                    approval_id: "ap1".to_string(),
+                    decision: None,
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: "t1".to_string(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ],
+        });
+        let (fake, sup) = boot(script);
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
+        sup.send(&id, "run").unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Approval { .. }));
+        assert_eq!(sup.list()[0].pending_approvals_count, 1);
+        assert!(!sup
+            .events_since(&id, 0)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| matches!(event.event, AgentEvent::TurnCompleted { .. })));
+        let before = fake.calls();
+        let err = sup
+            .approve(&id, "nope", ApprovalDecision::Accept)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AgentError::NotFound {
+                what: "nope".to_string()
+            }
+        );
+        assert_eq!(fake.calls(), before);
+        sup.approve(&id, "ap1", ApprovalDecision::Accept).unwrap();
+        let _ = wait_until(&rx, |event| {
+            matches!(event.event, AgentEvent::TurnCompleted { .. })
+        });
+        assert_eq!(sup.list()[0].pending_approvals_count, 0);
+        assert!(fake.calls().iter().any(|op| matches!(
+            op,
+            FakeOp::Respond {
+                approval_id,
+                decision: ApprovalDecision::Accept,
+            } if approval_id == "ap1"
+        )));
+    }
+
+    #[test]
+    fn decline_then_turn_completes() {
+        let mut script = FakeScript::new("native-d");
+        script.rules.push(FakeRule {
+            text: "run".to_string(),
+            events: vec![
+                AgentEvent::Approval {
+                    request: approval("ap1"),
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: "t1".to_string(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ],
+        });
+        let (fake, sup) = boot(script);
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        sup.send(&id, "run").unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Approval { .. }));
+        sup.approve(&id, "ap1", ApprovalDecision::Decline).unwrap();
+        let done = wait_until(&rx, |event| matches!(event.event, AgentEvent::TurnCompleted { .. }));
+        assert!(matches!(
+            done.last().map(|event| &event.event),
+            Some(AgentEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+                ..
+            })
+        ));
+        assert!(fake.calls().iter().any(|op| matches!(
+            op,
+            FakeOp::Respond {
+                decision: ApprovalDecision::Decline,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn interrupt_completes_with_interrupted() {
+        let mut script = FakeScript::new("native-i");
+        script.rules.push(FakeRule {
+            text: "run".to_string(),
+            events: vec![
+                AgentEvent::TurnStarted {
+                    turn_id: "t1".to_string(),
+                },
+                AgentEvent::Approval {
+                    request: approval("ap1"),
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: "t1".to_string(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ],
+        });
+        let (fake, sup) = boot(script);
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        sup.send(&id, "run").unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Approval { .. }));
+        sup.interrupt(&id).unwrap();
+        let done = wait_until(&rx, |event| matches!(event.event, AgentEvent::TurnCompleted { .. }));
+        assert!(matches!(
+            done.last().map(|event| &event.event),
+            Some(AgentEvent::TurnCompleted {
+                turn_id,
+                outcome: TurnOutcome::Interrupted,
+            }) if turn_id == "t1"
+        ));
+        assert_eq!(sup.list()[0].pending_approvals_count, 0);
+        assert!(fake.calls().iter().any(|op| matches!(op, FakeOp::Interrupt)));
+        assert!(!sup.events_since(&id, 0).unwrap().events.iter().any(|event| {
+            matches!(
+                event.event,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn steer_unsupported_does_not_call_adapter() {
+        let mut script = FakeScript::new("native-s");
+        script.capabilities.steer = false;
+        script.capabilities.interrupt = false;
+        let (fake, sup) = boot(script);
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
+        let before = fake.calls();
+        let steer = sup.steer(&id, "later").unwrap_err();
+        let interrupt = sup.interrupt(&id).unwrap_err();
+        assert_eq!(
+            steer,
+            AgentError::Unsupported {
+                op: "steer".to_string()
+            }
+        );
+        assert_eq!(
+            interrupt,
+            AgentError::Unsupported {
+                op: "interrupt".to_string()
+            }
+        );
+        assert_eq!(fake.calls(), before);
+    }
+
+    #[test]
+    fn resume_unsupported_does_not_start() {
+        let mut script = FakeScript::new("native-r");
+        script.capabilities.resume = false;
+        let (fake, sup) = boot(script);
+        let mut params = params();
+        params.resume_native_id = Some("old".to_string());
+        let err = sup.start(&provider(), params).unwrap_err();
+        assert_eq!(
+            err,
+            AgentError::Unsupported {
+                op: "resume".to_string()
+            }
+        );
+        assert!(fake.calls().is_empty());
+        assert!(sup.list().is_empty());
+    }
+
+    #[test]
+    fn stop_is_idempotent_and_send_after_exit_is_not_running() {
+        let (fake, sup) = boot(FakeScript::new("native-x"));
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
+        sup.stop(&id).unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::Exited { .. }));
+        assert!(matches!(
+            sup.list()[0].status,
+            SessionStatus::Exited { code: Some(0) }
+        ));
+        let before = fake.calls();
+        let err = sup.send(&id, "again").unwrap_err();
+        assert_eq!(err, AgentError::NotRunning);
+        assert_eq!(fake.calls(), before);
+        sup.stop(&id).unwrap();
+        let exited = sup
+            .events_since(&id, 0)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| matches!(event.event, AgentEvent::Exited { .. }))
+            .count();
+        assert_eq!(exited, 1);
+        sup.forget(&id).unwrap();
+        assert!(sup.list().is_empty());
+        assert!(matches!(
+            sup.events_since(&id, 0).unwrap_err(),
+            AgentError::NotFound { .. }
+        ));
+    }
+
+    #[test]
+    fn dropping_handle_does_not_stop_running_agent() {
+        let (_fake, sup) = boot(FakeScript::new("native-h"));
+        let id = sup.start(&provider(), params()).unwrap();
+        drop(sup.handle());
+        assert!(!sup.list().iter().find(|thread| thread.thread_id == id).unwrap().status.is_exited());
+    }
+
+    #[test]
+    fn ring_reports_truncation_and_events_since_keeps_the_tail() {
+        let mut script = FakeScript::new("native-ring");
+        let warnings = (0..EVENT_RING + 1)
+            .map(|index| AgentEvent::Warning {
+                message: index.to_string(),
+            })
+            .collect();
+        script.rules.push(FakeRule {
+            text: "bulk".to_string(),
+            events: warnings,
+        });
+        let (_fake, sup) = boot(script);
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        sup.send(&id, "bulk").unwrap();
+        let _ = wait_until(&rx, |event| {
+            matches!(&event.event, AgentEvent::Warning { message } if message == &EVENT_RING.to_string())
+        });
+        let from_zero = sup.events_since(&id, 0).unwrap();
+        assert!(from_zero.truncated);
+        assert_eq!(from_zero.events.len(), EVENT_RING);
+        let oldest = from_zero.events[0].seq;
+        assert!(oldest > 1);
+        let caught_up = sup.events_since(&id, oldest - 1).unwrap();
+        assert!(!caught_up.truncated);
+        assert_eq!(caught_up.events.len(), EVENT_RING);
+        let tail = sup.events_since(&id, oldest).unwrap();
+        assert!(!tail.truncated);
+        assert_eq!(tail.events.len(), EVENT_RING - 1);
+        let seqs: Vec<u64> = from_zero.events.iter().map(|event| event.seq).collect();
+        assert_eq!(
+            seqs,
+            (oldest..oldest + EVENT_RING as u64).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn usage_stays_unknown_until_the_provider_emits_rate_limits() {
+        let mut script = FakeScript::new("native-u");
+        script.after_start.push(AgentEvent::RateLimits {
+            snapshot: RateLimitSnapshot {
+                windows: vec![RateWindow {
+                    label: "primary".to_string(),
+                    used_percent: 40.0,
+                    window_minutes: Some(60),
+                    resets_at_ms: None,
+                }],
+                plan: Some("test".to_string()),
+            },
+        });
+        let fake = Arc::new(FakeAdapter::new(script));
+        let silent = Arc::new(Silent {
+            id: "other".to_string(),
+        });
+        let sup = Supervisor::new(vec![fake, silent]);
+        let before = sup.usage();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|(_, state)| matches!(state, UsageState::Unknown)));
+        let rx = tap(&sup);
+        let _id = sup.start(&provider(), params()).unwrap();
+        let _ = wait_until(&rx, |event| matches!(event.event, AgentEvent::RateLimits { .. }));
+        let after = sup.usage();
+        assert!(matches!(after[0].1, UsageState::Known { at_ms, ref snapshot } if at_ms > 0
+            && snapshot.plan.as_deref() == Some("test")
+            && snapshot.windows[0].used_percent == 40.0));
+        assert!(matches!(after[1].1, UsageState::Unknown));
+        assert_eq!(after[1].0, ProviderId("other".to_string()));
+    }
+
+    #[test]
+    fn subscriber_panic_is_isolated_and_unsubscribe_stops_delivery() {
+        let mut script = FakeScript::new("native-p");
+        script.rules.push(FakeRule {
+            text: "go".to_string(),
+            events: vec![AgentEvent::Warning {
+                message: "next".to_string(),
+            }],
+        });
+        let (_fake, sup) = boot(script);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        sup.subscribe(Arc::new(|_| panic!("subscriber failed")));
+        let recorder = sup.subscribe(Arc::new(move |event| {
+            seen_cb
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(event.seq);
+        }));
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        let _ = wait_until(&rx, |event| event.seq == 1);
+        assert_eq!(*seen.lock().unwrap(), vec![1]);
+        sup.unsubscribe(recorder);
+        sup.send(&id, "go").unwrap();
+        let _ = wait_until(&rx, |event| {
+            matches!(&event.event, AgentEvent::Warning { message } if message == "next")
+        });
+        assert_eq!(*seen.lock().unwrap(), vec![1]);
+        assert!(sup.events_since(&id, 1).unwrap().events.iter().any(|event| {
+            matches!(&event.event, AgentEvent::Warning { message } if message == "next")
+        }));
+    }
+
+    struct Silent {
+        id: String,
+    }
+
+    impl Adapter for Silent {
+        fn id(&self) -> ProviderId {
+            ProviderId(self.id.clone())
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::none()
+        }
+        fn probe(&self) -> Availability {
+            Availability::Missing
+        }
+        fn start(
+            &self,
+            _params: StartParams,
+            _events: mpsc::Sender<AgentEvent>,
+        ) -> Result<Box<dyn Live>, AgentError> {
+            Ok(Box::new(SilentLive))
+        }
+    }
+
+    struct SilentLive;
+
+    impl Live for SilentLive {
+        fn native_session_id(&self) -> Option<String> {
+            None
+        }
+        fn send(&self, _: &str) -> Result<(), AgentError> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> Result<(), AgentError> {
+            Err(AgentError::Unsupported {
+                op: "steer".to_string(),
+            })
+        }
+        fn interrupt(&self) -> Result<(), AgentError> {
+            Err(AgentError::Unsupported {
+                op: "interrupt".to_string(),
+            })
+        }
+        fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), AgentError> {
+            Err(AgentError::Unsupported {
+                op: "approve".to_string(),
+            })
+        }
+        fn stop(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn launch_errors_keep_raw_details_and_location() {
+        let provider = ProviderId("codex".into());
+        let mut params = params();
+        params.cwd = "/tmp/hs-flow".into();
+        let cases = [
+            (Location::Native, "ディレクトリ名が無効です。(os error 267)", "フォルダが見つからない: /tmp/hs-flow（この PC）"),
+            (Location::Wsl { distro: "Ubuntu".into() }, "Wsl/Service/StartInstance/HCS_E_SERVICE_NOT_AVAILABLE", "WSL が起動していない（WSL2 Ubuntu）"),
+            (Location::Wsl { distro: "Ubuntu".into() }, "bash: line 1: exec: codex: not found", "プロバイダーが入っていない: codex（WSL2 Ubuntu）"),
+        ];
+        for (location, raw, expected) in cases {
+            params.location = location;
+            let error = AgentError::Io { message: raw.into() }.for_launch(&provider, &params);
+            assert_eq!(error.to_string(), format!("{expected}\nio: {raw}"));
+        }
+    }
+
+    #[test]
+    fn fork_snapshot_restores_history_title_native_id_and_location() {
+        use crate::event_replay;
+        let home = std::env::temp_dir().join("owned-fork-snapshot");
+        let (fake, sup) = boot(FakeScript::new("fork-native"));
+        let provider = fake.id();
+        event_replay::persist_supervised(home.clone(), &sup);
+        let source = ThreadId("h-source".into());
+        let history = [
+            AgentEvent::Started { native_session_id: "source-native".into(), model: "source-model".into() },
+            AgentEvent::Title { title: "出発点".into() },
+            AgentEvent::TurnStarted { turn_id: "turn-1".into() },
+            AgentEvent::Item {
+                turn_id: "turn-1".into(), item_id: "answer".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "前の返事".into(), exit_code: None, outcome: None,
+            },
+            AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::Exited { code: Some(0) },
+        ].into_iter().enumerate().map(|(index, event)| ThreadEvent {
+            thread_id: source.clone(), seq: index as u64 + 1, at_ms: 100 + index as u64, event,
+        }).collect();
+        let params = StartParams { fork_from_native_id: Some("source-native".into()), ..params() };
+        let thread = sup.fork_owned(&provider, params, source.clone(), "出発点（分岐）".into(), history).unwrap();
+        let reopened = event_replay::replay(&home, &thread.0).unwrap();
+        assert_eq!(reopened.id.0, "fork-native");
+        assert_eq!(reopened.title.as_deref(), Some("出発点（分岐）"));
+        assert_eq!(reopened.location, Some(Location::Native));
+        assert_eq!(reopened.parent.unwrap().0, source.0);
+        assert_eq!(reopened.turns.len(), 1);
+        assert_eq!(reopened.turns[0].started_at, Some(102));
+        assert!(matches!(&reopened.turns[0].items[..],
+            [crate::session::TurnItem::AssistantMessage { text }] if text == "前の返事"));
+        assert_eq!(sup.list()[0].status, SessionStatus::Idle);
+        sup.revert(&thread, "turn-1").unwrap();
+        assert!(event_replay::replay(&home, &thread.0).unwrap().turns.is_empty());
+        sup.shutdown();
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn owned_history_uses_live_approval_ids_and_persists_start_location() {
+        use crate::event_replay;
+        use crate::agent::{ApprovalKind, ApprovalRequest};
+        let home = std::env::temp_dir().join("owned-supervisor");
+        let mut script = FakeScript::new("owned-native");
+        script.after_start = vec![
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            AgentEvent::Approval { request: ApprovalRequest {
+                id: "approval".into(), turn_id: "turn".into(), item_id: None,
+                kind: ApprovalKind::Other { summary: "確認".into() }, detail: None,
+            }},
+        ];
+        let (_, sup) = boot(script);
+        event_replay::persist_supervised(home.clone(), &sup);
+        let rx = tap(&sup);
+        let mut start = params();
+        start.cwd = "/tmp/hs-flow".into();
+        start.location = Location::Wsl { distro: "Ubuntu".into() };
+        let thread = sup.start_on(&provider(), start.clone(), HostOs::Windows).unwrap();
+        wait_until(&rx, |event| matches!(event.event, AgentEvent::Approval { .. }));
+        let saved = event_replay::replay_with_supervisor(&home, &thread.0, Some(&sup)).unwrap();
+        assert_eq!(saved.pending_approvals[0].call_id, "approval");
+        assert_eq!(saved.location, Some(start.location));
+        assert_eq!(saved.cwd, Some(start.cwd));
+        let reopened = event_replay::replay(&home, &thread.0).unwrap();
+        assert!(reopened.pending_approvals.is_empty());
+        assert_eq!(reopened.turns.last().unwrap().status, crate::session::TurnStatus::Interrupted);
+    }
+
+    #[test]
+    fn start_keeps_location_and_rejects_wsl_off_windows() {
+        let (fake, sup) = boot(FakeScript::new("native-1"));
+        let id = sup.start(&provider(), params()).unwrap();
+        assert_eq!(sup.list()[0].thread_id, id);
+        assert_eq!(sup.list()[0].location, Location::Native);
+        assert!(fake.calls().iter().any(|op| matches!(op, FakeOp::Start(Location::Native))));
+        sup.shutdown();
+
+        let (fake, sup) = boot(FakeScript::new("native-2"));
+        let mut unix = params();
+        unix.location = Location::Wsl {
+            distro: "Ubuntu".to_string(),
+        };
+        let err = sup.start_on(&provider(), unix, HostOs::Unix).unwrap_err();
+        assert!(matches!(err, AgentError::Launch { .. }));
+        assert!(fake.calls().is_empty());
+
+        let (fake, sup) = boot(FakeScript::new("native-3"));
+        let mut injected = params();
+        injected.location = Location::Wsl {
+            distro: "-d".to_string(),
+        };
+        let err = sup.start_on(&provider(), injected, HostOs::Windows).unwrap_err();
+        assert!(matches!(err, AgentError::Rejected { .. }));
+        assert!(fake.calls().is_empty());
+
+        let (fake, sup) = boot(FakeScript::new("native-4"));
+        let mut windows = params();
+        windows.location = Location::Wsl {
+            distro: "Ubuntu".to_string(),
+        };
+        let id = sup.start_on(&provider(), windows, HostOs::Windows).unwrap();
+        assert_eq!(
+            sup.list()[0].location,
+            Location::Wsl {
+                distro: "Ubuntu".to_string()
+            }
+        );
+        assert_eq!(sup.list()[0].thread_id, id);
+        assert!(fake.calls().iter().any(|op| matches!(
+            op,
+            FakeOp::Start(Location::Wsl { distro }) if distro == "Ubuntu"
+        )));
+        sup.shutdown();
+    }
+
+    #[test]
+    fn clear_restarts_same_thread_and_keeps_id() {
+        let (fake, sup) = boot(FakeScript::new("native-1"));
+        let rx = tap(&sup);
+        let id = sup.start(&provider(), params()).unwrap();
+        let before = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
+        assert_eq!(sup.list().len(), 1);
+        sup.clear(&id).unwrap();
+        let after = wait_until(&rx, |event| matches!(event.event, AgentEvent::Started { .. }));
+        let listed = sup.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].thread_id, id);
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|op| matches!(op, FakeOp::Start(_)))
+                .count(),
+            2
+        );
+        assert!(fake.calls().iter().any(|op| matches!(op, FakeOp::Stop)));
+        let window = sup.events_since(&id, 0).unwrap();
+        assert!(!window.truncated);
+        let restarted = after.last().unwrap().seq;
+        assert_eq!(window.events.first().unwrap().seq, restarted);
+        assert!(restarted > before.last().unwrap().seq);
+        sup.shutdown();
+    }
+}

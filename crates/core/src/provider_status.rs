@@ -1,0 +1,358 @@
+//! プロバイダーの状態は公式 CLI の出力だけで判定する。
+
+use crate::agent::location::{self, HostOs, Location};
+use crate::provider_login::{self, ProviderLogin};
+use serde::{Deserialize, Serialize};
+use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    Authenticated,
+    Unauthenticated,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub provider: String,
+    pub location: Location,
+    pub installed: Option<bool>,
+    pub version: Option<String>,
+    pub auth: AuthState,
+    pub message: String,
+}
+
+#[derive(Clone, Copy)]
+struct ProviderProbe {
+    kind: ProviderLogin,
+    name: &'static str,
+    binary: &'static str,
+    auth_args: Option<&'static [&'static str]>,
+}
+
+const PROVIDERS: &[ProviderProbe] = &[
+    ProviderProbe {
+        kind: ProviderLogin::Codex,
+        name: "Codex",
+        binary: "codex",
+        auth_args: Some(&["login", "status"]),
+    },
+    ProviderProbe {
+        kind: ProviderLogin::Claude,
+        name: "Claude",
+        binary: "claude",
+        auth_args: Some(&["auth", "status"]),
+    },
+    ProviderProbe {
+        kind: ProviderLogin::OpenCode,
+        name: "OpenCode",
+        binary: "opencode",
+        auth_args: Some(&["auth", "list"]),
+    },
+    ProviderProbe {
+        kind: ProviderLogin::Agy,
+        name: "Antigravity",
+        binary: "agy",
+        auth_args: None,
+    },
+    ProviderProbe {
+        kind: ProviderLogin::Grok,
+        name: "Grok",
+        binary: "grok",
+        auth_args: None,
+    },
+    ProviderProbe {
+        kind: ProviderLogin::Cursor,
+        name: "Cursor",
+        binary: "cursor-agent",
+        auth_args: Some(&["status", "--format", "json"]),
+    },
+    ProviderProbe {
+        kind: ProviderLogin::Devin,
+        name: "Devin",
+        binary: "devin",
+        auth_args: Some(&["auth", "status"]),
+    },
+];
+
+pub fn providers() -> impl Iterator<Item = (&'static str, ProviderLogin)> {
+    PROVIDERS.iter().map(|item| (item.name, item.kind))
+}
+
+pub fn probe_all() -> Vec<ProviderStatus> {
+    let locations = location::list_location_choices(HostOs::current());
+    locations
+        .iter()
+        .flat_map(|location| {
+            PROVIDERS
+                .iter()
+                .map(move |provider| probe_provider(provider, location))
+        })
+        .collect()
+}
+
+pub fn probe(kind: ProviderLogin, location: &Location) -> ProviderStatus {
+    let provider = PROVIDERS
+        .iter()
+        .find(|provider| provider.kind == kind)
+        .expect("provider is listed");
+    probe_provider(provider, location)
+}
+
+fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStatus {
+    let mut command = provider_login::login_cmd(provider.kind);
+    if matches!(location, Location::Wsl { .. }) {
+        command.program = provider.binary.into();
+    }
+    if matches!(location, Location::Native) && !provider_login::available(&command) {
+        return ProviderStatus {
+            provider: provider.name.into(),
+            location: location.clone(),
+            installed: Some(false),
+            version: None,
+            auth: AuthState::Unknown,
+            message: "未導入".into(),
+        };
+    }
+    let version = run(location, &command.program, &["--version"]);
+    let Some(version_result) = version else {
+        return ProviderStatus {
+            provider: provider.name.into(),
+            location: location.clone(),
+            installed: None,
+            version: None,
+            auth: AuthState::Unknown,
+            message: "確認できない".into(),
+        };
+    };
+    if !version_result.success {
+        return ProviderStatus {
+            provider: provider.name.into(),
+            location: location.clone(),
+            installed: Some(false),
+            version: None,
+            auth: AuthState::Unknown,
+            message: "未導入".into(),
+        };
+    }
+    let version_text = clean_version(&version_result.output);
+    let Some(auth_args) = provider.auth_args else {
+        if provider.kind == ProviderLogin::Agy {
+            let status = run(location, &command.program, &["models"]);
+            let (auth, message) = status.map(|output| parse_agy_models(&output.output, output.success))
+                .unwrap_or((AuthState::Unknown, "ログイン状態は不明"));
+            return ProviderStatus { provider: provider.name.into(), location: location.clone(), installed: Some(true), version: version_text, auth, message: message.into() };
+        }
+        return ProviderStatus {
+            provider: provider.name.into(),
+            location: location.clone(),
+            installed: Some(true),
+            version: version_text,
+            auth: AuthState::Unknown,
+            message: "ログイン状態を確認する公式コマンドが無い".into(),
+        };
+    };
+    let status = run(location, &command.program, auth_args);
+    let auth = status
+        .as_ref()
+        .map(|result| parse_auth(provider.kind, &result.output, result.success))
+        .unwrap_or(AuthState::Unknown);
+    let message = match auth {
+        AuthState::Authenticated => "ログイン済み",
+        AuthState::Unauthenticated => "未ログイン",
+        AuthState::Unknown => "ログイン状態は不明",
+    };
+    ProviderStatus {
+        provider: provider.name.into(),
+        location: location.clone(),
+        installed: Some(true),
+        version: version_text,
+        auth,
+        message: message.into(),
+    }
+}
+
+fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
+    if output.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next().is_some_and(|id| id.contains('-')) && fields.next().is_some()
+    }) {
+        return (AuthState::Authenticated, "ログイン済み");
+    }
+    let lower = output.to_ascii_lowercase();
+    if !success && ["not logged in", "not authenticated", "sign in", "login required", "unauthorized"].iter().any(|needle| lower.contains(needle)) {
+        return (AuthState::Unauthenticated, "未ログイン");
+    }
+    (AuthState::Unknown, "ログイン状態は不明")
+}
+
+pub(crate) struct CommandOutput {
+    pub success: bool,
+    pub output: String,
+}
+
+pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<CommandOutput> {
+    let mut command = match location {
+        Location::Native => {
+            #[cfg(windows)]
+            let resolved = provider_login::native_cli(program)?;
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut cmd = crate::sys::cmd(&resolved.0);
+                cmd.args(resolved.1);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let mut cmd = crate::sys::cmd(program);
+            cmd.args(args);
+            cmd
+        }
+        Location::Wsl { distro } => {
+            let mut cmd = crate::sys::cmd("wsl.exe");
+            if let Some(path) = location::wsl_login_path(distro) {
+                let path_env = format!("PATH={path}");
+                cmd.args(["-d", distro, "--exec", "env", path_env.as_str(), program]);
+                cmd.args(args);
+            } else {
+                cmd.args([
+                    "-d",
+                    distro,
+                    "--exec",
+                    "bash",
+                    "-lc",
+                    "exec \"$@\"",
+                    "hisyocode",
+                    program,
+                ]);
+                cmd.args(args);
+            }
+            cmd
+        }
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out = thread::spawn(move || read_pipe(stdout));
+    let err = thread::spawn(move || read_pipe(stderr));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    }?;
+    let output = [out.join().ok()?, err.join().ok()?].concat();
+    Some(CommandOutput {
+        success: status.success(),
+        output,
+    })
+}
+
+fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
+    let mut text = String::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_string(&mut text);
+    }
+    text
+}
+
+fn clean_version(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().take(100).collect())
+}
+
+pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
+    let text = raw.to_ascii_lowercase();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        for key in ["loggedIn", "isLoggedIn", "authenticated"] {
+            if let Some(logged_in) = value.get(key).and_then(serde_json::Value::as_bool) {
+                return if logged_in {
+                    AuthState::Authenticated
+                } else {
+                    AuthState::Unauthenticated
+                };
+            }
+        }
+    }
+    if text.contains("not logged in")
+        || text.contains("unauthenticated")
+        || text.contains("not authenticated")
+        || text.contains("signed out")
+        || text.contains("no credentials")
+        || text.contains("no credentials stored")
+        || text.contains("not logged")
+    {
+        return AuthState::Unauthenticated;
+    }
+    if text.contains("authenticated")
+        || text.contains("logged in")
+        || text.contains("signed in")
+        || text.contains("isloggedin\":true")
+        || text.contains("is_logged_in\":true")
+    {
+        return AuthState::Authenticated;
+    }
+    if kind == ProviderLogin::OpenCode && success {
+        if text.trim().is_empty() || text.contains("no credentials") {
+            return AuthState::Unauthenticated;
+        }
+        if text.lines().any(|line| !line.trim().is_empty()) {
+            return AuthState::Authenticated;
+        }
+    }
+    AuthState::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_models_output_identifies_auth_state() {
+        assert_eq!(parse_agy_models("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n", true), (AuthState::Authenticated, "ログイン済み"));
+        assert_eq!(parse_agy_models("Error: login required\n", false), (AuthState::Unauthenticated, "未ログイン"));
+        assert_eq!(parse_agy_models("Fetching available models...\n", true), (AuthState::Unknown, "ログイン状態は不明"));
+    }
+
+    #[test]
+    fn parses_official_cli_status_samples_without_exposing_account_details() {
+        assert_eq!(
+            parse_auth(
+                ProviderLogin::Claude,
+                r#"{ "loggedIn": true, "email": "sample@example.test" }"#,
+                true
+            ),
+            AuthState::Authenticated
+        );
+        assert_eq!(
+            parse_auth(ProviderLogin::Codex, "Logged in", true),
+            AuthState::Authenticated
+        );
+        assert_eq!(
+            parse_auth(ProviderLogin::Cursor, r#"{ "isLoggedIn": false }"#, true),
+            AuthState::Unauthenticated
+        );
+        assert_eq!(
+            parse_auth(ProviderLogin::Devin, "Not authenticated", false),
+            AuthState::Unauthenticated
+        );
+        assert_eq!(
+            parse_auth(ProviderLogin::Claude, "unexpected output", true),
+            AuthState::Unknown
+        );
+    }
+}

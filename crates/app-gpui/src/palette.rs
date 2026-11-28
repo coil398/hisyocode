@@ -1,0 +1,631 @@
+//! コマンドパレット。コマンドとスレッド検索を同じ入力で絞る。
+
+use gpui::prelude::*;
+use gpui::{ClickEvent, Context, div, px, rgb};
+use hisyocode_core::search::{self, Query, Recents};
+use hisyocode_core::session::Session;
+use hisyocode_core::threads::{MetaStore, ThreadKey};
+
+use crate::session_list::{self, display_title, RowStatus};
+use crate::root::{InputField, RootView, TextInput, input_field};
+use crate::theme::Theme;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub label: String,
+    pub command: Option<String>,
+    pub thread_key: Option<ThreadKey>,
+    status: Option<RowStatus>,
+    group: &'static str,
+    hint: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette {
+    pub open: bool,
+    pub query: String,
+    pub selected: usize,
+    pub items: Vec<PaletteItem>,
+    pub(crate) threads_only: bool,
+    pub(crate) argument: Option<(&'static str, &'static str)>,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            selected: 0,
+            items: Vec::new(),
+            threads_only: false,
+            argument: None,
+        }
+    }
+}
+
+impl Palette {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+        self.open = true;
+        self.argument = None;
+        self.threads_only = false;
+        self.query.clear();
+        self.selected = 0;
+        self.refresh(sessions, now_ms, store);
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.selected = 0;
+        self.items.clear();
+        self.argument = None;
+        self.threads_only = false;
+    }
+
+    pub fn set_query(&mut self, query: impl Into<String>, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+        self.query = query.into();
+        self.selected = 0;
+        self.refresh(sessions, now_ms, store);
+    }
+
+    pub fn insert(&mut self, text: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+        let mut query = self.query.clone();
+        query.push_str(text);
+        self.set_query(query, sessions, now_ms, store);
+    }
+
+    pub fn backspace(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+        self.query.pop();
+        self.selected = 0;
+        self.refresh(sessions, now_ms, store);
+    }
+
+    pub fn move_down(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1).min(self.items.len() - 1);
+    }
+
+    pub fn move_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn selected_item(&self) -> Option<&PaletteItem> {
+        self.items.get(self.selected)
+    }
+
+    pub fn refresh(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+        self.items = if let Some((id, hint)) = self.argument {
+            let label = commands().iter().find(|(command, _)| *command == id).unwrap().1;
+            vec![command_item(id, label, "接続", Some(hint), format!("{id}:{}", self.query.trim()))]
+        } else {
+            collect(&self.query, sessions, now_ms, store)
+        };
+        if self.threads_only {
+            self.items.retain(|item| item.thread_key.is_some());
+        }
+        if self.selected >= self.items.len() {
+            self.selected = self.items.len().saturating_sub(1);
+        }
+    }
+
+    pub(crate) fn element(
+        &self,
+        input: &TextInput,
+        scroll: &gpui::ScrollHandle,
+        shortcuts: &std::collections::BTreeMap<String, String>,
+        max_height: gpui::Pixels,
+        error: Option<&str>,
+        cx: &mut Context<RootView>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let mut rows = div().id("palette-items").flex().flex_col()
+            .min_h_0().max_h(max_height).overflow_y_scroll().track_scroll(scroll)
+            .px_2().py_2().text_size(crate::theme::TEXT_XS);
+        for (index, item) in self.items.iter().enumerate() {
+            let group = item.group;
+            // 見出しと先頭行を同じスクロール項目にする。
+            let starts_group = index == 0 || self.items[index - 1].group != group;
+            let selected = index == self.selected;
+            let shortcut = item.command.as_deref().and_then(|id| shortcuts.get(id));
+            rows = rows.child(div().flex_shrink_0()
+                .when(starts_group, |section| section.child(
+                    div().px_2().pt_1().pb_1().text_size(crate::theme::TEXT_MICRO)
+                        .text_color(rgb(theme.fg[2])).child(group)))
+                .child(div().id(("palette-option", index))
+                    .flex().items_center().justify_between().gap_2()
+                    .min_h(px(30.)).px_2().py_1().rounded(crate::theme::R_SM)
+                    .bg(rgb(if selected { theme.bg[2] } else { theme.card }))
+                    .hover(|style| style.bg(rgb(theme.bg[2]))).cursor_pointer()
+                    .child(div().flex().flex_col().min_w_0().flex_1()
+                        .child(crate::theme::single_line(item.label.clone()))
+                        .when_some(item.hint.filter(|_| self.argument.is_none()), |row, hint| row.child(
+                            div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2])).child(hint))))
+                    .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))
+                    .when_some(shortcut, |row, shortcut| row.child(
+                        div().flex_shrink_0().text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(theme.fg[1])).child(shortcut.clone())))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.palette.selected = index;
+                        root.confirm_palette_click(cx);
+                    }))));
+        }
+        div().id("palette-panel")
+            .w(crate::theme::PALETTE_W).max_w_full().flex().flex_col().overflow_hidden()
+            .rounded(crate::theme::R_LG).bg(rgb(theme.card))
+            .border_1().border_color(rgb(theme.line)).text_color(rgb(theme.fg[0]))
+            .child(div().id("palette-query").flex().items_center().min_w_0()
+                .h(crate::theme::PALETTE_INPUT_H).px(crate::theme::SP_3)
+                .when(self.argument.is_none(), |input| input.border_b_1().border_color(rgb(theme.line)))
+                .child(input_field(input, InputField::Palette, &self.query,
+                    self.argument.map_or(
+                        if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" },
+                        |(_, hint)| hint,
+                    ), cx)))
+            .when_some(error.filter(|_| self.argument.is_some()), |panel, error| {
+                panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(error.to_owned()))
+            })
+            .when(self.argument.is_none(), |panel| panel.child(rows.when(self.items.is_empty(), |rows| rows.child(
+                div().px_2().py_2().text_color(rgb(theme.fg[2])).child("見つかりません")))))
+            .when_some(self.argument.filter(|_| !self.query.is_empty()), |panel, (_, hint)| {
+                panel.child(div().px_3().pb_2().text_size(crate::theme::TEXT_MICRO)
+                    .text_color(rgb(theme.fg[1])).child(hint))
+            })
+    }
+
+}
+
+pub fn commands() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("thread.new", "新規スレッド"),
+        ("settings.open", "設定"),
+        ("palette.searchThreads", "スレッドを検索・移動"),
+        ("composer.send", "送信"),
+        ("thread.interrupt", "中断"),
+        ("thread.stop", "停止"),
+        ("find.open", "スレッド内を検索"),
+        ("remote.link", "他の PC をつなぐ"),
+        ("remote.unlink", "他の PC を外す"),
+        ("thread.pin", "ピン留め"),
+        ("thread.unpin", "ピン解除"),
+        ("thread.settle", "完了にする"),
+        ("thread.settleRange", "範囲を完了にする"),
+        ("thread.unsettle", "完了を戻す"),
+        ("thread.snooze", "スヌーズ"),
+        ("thread.wake", "スヌーズ解除"),
+        ("thread.archive", "アーカイブ"),
+        ("thread.unarchive", "アーカイブ解除"),
+        ("thread.delete", "削除（ログは残す）"),
+        ("thread.undo", "操作を取り消す"),
+        ("thread.restart", "新しい会話を始める"),
+        ("thread.fanout", "複数モデルへ送る"),
+        ("thread.delegate", "子スレッドに任せる"),
+        ("composer.editFrom", "ここから編集"),
+        ("composer.commitMessage", "コミットメッセージ候補"),
+        ("approval.answer", "入力に答える"),
+        ("diagnostics.export", "診断ログを書き出す"),
+        ("settings.start", "接続サーバーを起動"),
+        ("settings.stop", "接続サーバーを停止"),
+        ("approval.allow", "今回のみ"),
+        ("approval.always", "このセッションで許可"),
+        ("approval.deny", "拒否"),
+        ("terminal.toggle", "ターミナル"),
+        ("composer.cyclePermission", "承認方法を切り替え"),
+        ("composer.cycleEffort", "思考の深さを切り替え"),
+        ("find.next", "次の一致"),
+        ("find.prev", "前の一致"),
+        ("composer.stash", "入力を退避"),
+        ("composer.restoreStash", "退避した入力を戻す"),
+        ("composer.cite", "選択中の発言を引用"),
+        ("composer.cycleSendMode", "送信方法を切り替え"),
+        ("composer.sendAndNew", "送って新規スレッド"),
+        ("list.toggleGroup", "プロジェクトごとに並べる"),
+        ("detail.cycleTools", "ツールをまとめて開閉"),
+        ("thread.copyRef", "スレッド参照をコピー"),
+        ("queue.hold", "キューを保留"),
+        ("queue.resume", "キューを再開"),
+        ("queue.sendNow", "キューを今すぐ送る"),
+        ("queue.remove", "キューの項目を削除"),
+        ("queue.moveUp", "キューを上へ"),
+        ("queue.moveDown", "キューを下へ"),
+        ("queue.edit", "キューの項目を編集"),
+        ("queue.applyEdit", "キューの編集を反映"),
+        ("settings.toggleTheme", "テーマを切り替え"),
+        ("folder.open", "フォルダを開く"),
+        ("files.toggle", "ファイル"),
+        ("file.open", "ファイルを開く"),
+        ("file.close", "ファイルを閉じる"),
+        ("models.setPrice", "モデル価格を書く"),
+        ("models.clearPrice", "モデル価格を消す"),
+        ("models.hide", "モデルを表示から外す"),
+        ("models.show", "モデルを再表示"),
+        ("repo.clone", "リポジトリを複製"),
+        ("repo.init", "リポジトリを新規作成"),
+        ("repo.publish", "リモートに送る"),
+        ("project.addRepo", "プロジェクトにリポジトリを足す"),
+        ("project.removeRepo", "プロジェクトからリポジトリを外す"),
+        ("project.addExclude", "リポジトリ除外を足す"),
+        ("diff.toggle", "差分"),
+        ("git.createBranch", "新しいブランチ"),
+        ("diff.comment", "差分にコメント"),
+        ("diff.deleteComment", "差分コメントを消す"),
+        ("action.add", "プロジェクトのアクションを足す"),
+        ("action.run", "プロジェクトのアクションを実行"),
+        ("action.stop", "プロジェクトのアクションを止める"),
+        ("action.remove", "プロジェクトのアクションを消す"),
+        ("pr.create", "PR を作る"),
+        ("pr.review", "PR をレビューする"),
+        ("pr.merge", "PR をマージする"),
+        ("pr.stack", "PR のスタックを見る"),
+        ("pr.status", "PR の状態を見る"),
+        ("pr.logs", "落ちたチェックのログを見る"),
+        ("pr.rerun", "落ちたチェックをやり直す"),
+        ("pr.watch", "PR を見張る"),
+        ("pr.unwatch", "PR の見張りをやめる"),
+        ("pr.threads", "レビューの指摘を見る"),
+        ("pr.reply", "レビューの指摘に返信する"),
+        ("pr.resolve", "レビューの指摘を解決にする"),
+        ("thread.retitle", "タイトルを再生成する"),
+        ("thread.rename", "タイトルを書き換える"),
+        ("titles.setInstructions", "タイトルの指示文を書く"),
+        ("git.login", "Git ホストへログインする"),
+        ("thread.export", "会話を書き出す"),
+        ("thread.fork", "会話をフォーク"),
+        ("thread.rollback", "会話を巻き戻す"),
+        ("thread.compact", "会話を整理する"),
+        ("features.toggleAutoCompact", "会話の自動圧縮を切り替え"),
+        ("features.setCompactThreshold", "圧縮を始める使用率を設定"),
+        ("settings.resetProject", "プロジェクト設定を戻す"),
+        ("thread.mention", "スレッドの参照を入力"),
+        ("thread.addToChat", "入力欄に参照を追加"),
+        ("thread.pinUp", "ピンを上へ"),
+        ("thread.pinDown", "ピンを下へ"),
+        ("thread.neverSettle", "自動完了しない"),
+        ("thread.followSettle", "自動完了に戻す"),
+        ("thread.snoozeFor", "指定時間スヌーズ"),
+        ("features.toggleSuggest", "次の入力の提案を切り替え"),
+        ("features.toggleAutoSettle", "自動完了を切り替え"),
+        ("prompt.use", "次の提案を使う"),
+        ("issue.list", "Issue を一覧"),
+        ("issue.create", "Issue を作る"),
+        ("providers.probe", "プロバイダーの版を調べる"),
+        ("action.start", "プロジェクトのアクションを起動したままにする"),
+        ("action.setWhen", "アクションのタイミングを書く"),
+        ("schedule.add", "予定を足す"),
+        ("schedule.remove", "予定を消す"),
+        ("project.setName", "プロジェクト名を書く"),
+        ("project.setIcon", "プロジェクトのアイコンを書く"),
+        ("project.pin", "プロジェクトをピンにする"),
+        ("project.unpin", "プロジェクトのピンを外す"),
+        ("project.archive", "プロジェクトをアーカイブ"),
+        ("project.unarchive", "プロジェクトのアーカイブを戻す"),
+        ("keys.bind", "キーを割り当てる"),
+        ("keys.unassign", "キーの割り当てを外す"),
+        ("keys.reset", "キー割り当てを戻す"),
+        ("keys.list", "キー割り当ての一覧"),
+        ("storage.prune", "古い記録を消す"),
+        ("sidebar.toggle", "サイドバーを折りたたむ"),
+        ("service.install", "サーバーを常駐させる"),
+        ("service.remove", "サーバーの常駐を解除"),
+        ("service.status", "サーバーの常駐状態"),
+        ("thread.snoozeUntilReset", "上限リセットまでスヌーズ"),
+        ("features.toggleWorking", "実行中の見出しを切り替え"),
+        ("detail.cards", "詳細カードを出す"),
+        ("preset.save", "プリセットを保存"),
+        ("preset.apply", "プリセットを適用"),
+        ("preset.list", "プリセットを一覧"),
+        ("folder.recent", "最近のフォルダ"),
+        ("thread.pickFolder", "フォルダを選ぶ"),
+        ("thread.pickFanout", "送信先のモデルを選ぶ"),
+        ("defaults.show", "既定を見る"),
+        ("defaults.set", "既定を書く"),
+        ("composer.citeTerminal", "端末抜粋を入れる"),
+        ("composer.citePreview", "プレビュー注釈を入れる"),
+        ("composer.toggleSteer", "割り込み送信を切り替え"),
+        ("thread.resumeAtReset", "リセット後に再開"),
+        ("diff.turn", "ターンの差分を見る"),
+        ("git.compare", "ブランチを比較する"),
+        ("file.markSeen", "ファイルを既読にする"),
+        ("file.unmarkSeen", "既読を外す"),
+        ("review.guide", "レビュー案内を見る"),
+        ("provider.login", "プロバイダーへログインする"),
+        ("instance.list", "インスタンスを一覧"),
+        ("instance.upsert", "インスタンスを保存"),
+        ("instance.remove", "インスタンスを消す"),
+        ("file.openEditor", "エディタで開く"),
+        ("mcp.requestWrite", "MCP の書き込みを依頼"),
+        ("mcp.approve", "MCP の書き込みを許可"),
+        ("mcp.deny", "MCP の書き込みを拒否"),
+        ("job.add", "ジョブを作る"),
+        ("job.assign", "ジョブを割り当てる"),
+        ("job.done", "ジョブを完了にする"),
+        ("job.list", "ジョブを一覧"),
+        ("usage.byModel", "モデル別の使用量"),
+        ("env.show", "環境設定を見る"),
+        ("env.set", "環境設定を書く"),
+        ("sidebar.widen", "サイドバーを広げる"),
+        ("sidebar.narrow", "サイドバーを狭める"),
+        ("update.check", "更新を調べる"),
+        ("update.install", "更新を入れる"),
+        ("thread.pinDrag", "ピンのドラッグを開始"),
+        ("thread.pinDrop", "ピンをドロップする"),
+        ("voice.start", "音声入力を開始"),
+        ("focus.cycle", "次の操作欄に移動"),
+    ]
+}
+
+pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        "thread.rename" => Some(("thread.rename", "新しいタイトルを入力")),
+        "pr.create" => Some(("pr.create", "PR のタイトルを入力")),
+        "git.createBranch" => Some(("git.createBranch", "ブランチ名を入力")),
+        "diff.comment" => Some(("diff.comment", "ファイル:行 コメント を入力")),
+        "diff.deleteComment" => Some(("diff.deleteComment", "差分コメントの ID を入力")),
+        "remote.link" => Some(("remote.link", "接続先の URL を貼って Enter")),
+        "remote.unlink" => Some(("remote.unlink", "外す PC の名前を入力")),
+        "keys.bind" => Some(("keys.bind", "キー と コマンド ID を空白で区切って Enter")),
+        "keys.unassign" => Some(("keys.unassign", "外すキーを入力して Enter")),
+        "provider.login" => Some(("provider.login", "プロバイダー名を入力（WSL は wsl:名前 も入力）")),
+        "thread.snoozeFor" => Some(("thread.snoozeFor", "スヌーズする時間を入力（時間単位）")),
+        "thread.addToChat" => Some(("thread.addToChat", "スレッド ID を入力")),
+        "thread.pickFanout" => Some(("thread.pickFanout", "モデル ID を空白かカンマで区切って入力")),
+        "models.setPrice" => Some(("models.setPrice", "モデル ID、入力価格、出力価格を空白で区切って入力")),
+        "models.clearPrice" => Some(("models.clearPrice", "モデル ID を入力")),
+        "models.hide" => Some(("models.hide", "モデル ID を入力")),
+        "models.show" => Some(("models.show", "モデル ID を入力")),
+        "repo.clone" => Some(("repo.clone", "Git の URL と、必要なら複製先を入力")),
+        "repo.init" => Some(("repo.init", "リポジトリのフォルダを入力")),
+        "repo.publish" => Some(("repo.publish", "リモートの URL を入力")),
+        "project.addRepo" => Some(("project.addRepo", "リポジトリのパスを入力")),
+        "project.removeRepo" => Some(("project.removeRepo", "外すリポジトリのパスを入力")),
+        "project.addExclude" => Some(("project.addExclude", "除外するパスを入力")),
+        "project.setName" => Some(("project.setName", "プロジェクト名を入力")),
+        "project.setIcon" => Some(("project.setIcon", "アイコンを入力")),
+        "action.add" => Some(("action.add", "名前、コマンド、引数を空白で区切って入力")),
+        "action.run" => Some(("action.run", "アクションの ID を入力")),
+        "action.start" => Some(("action.start", "起動するアクションの ID を入力")),
+        "action.stop" => Some(("action.stop", "止めるアクションの ID を入力")),
+        "action.remove" => Some(("action.remove", "削除するアクションの ID を入力")),
+        "action.setWhen" => Some(("action.setWhen", "アクションの ID と実行タイミングを入力")),
+        "schedule.add" => Some(("schedule.add", "アクションの ID と実行間隔（分）を入力")),
+        "schedule.remove" => Some(("schedule.remove", "消す予定の ID を入力")),
+        "issue.create" => Some(("issue.create", "Issue のタイトルを入力")),
+        "pr.reply" => Some(("pr.reply", "指摘番号と返信を入力")),
+        "pr.resolve" => Some(("pr.resolve", "解決する指摘番号を入力")),
+        "file.markSeen" => Some(("file.markSeen", "既読にするファイルの相対パスを入力")),
+        "file.unmarkSeen" => Some(("file.unmarkSeen", "既読を外すファイルの相対パスを入力")),
+        "titles.setInstructions" => Some(("titles.setInstructions", "タイトル生成の指示文を入力")),
+        "instance.upsert" => Some(("instance.upsert", "id=... provider=... bin=... の形で入力")),
+        "instance.remove" => Some(("instance.remove", "削除するインスタンスを指定")),
+        "preset.save" => Some(("preset.save", "プリセット名を入力")),
+        "preset.apply" => Some(("preset.apply", "プリセット名を入力")),
+        "defaults.set" => Some(("defaults.set", "model=... effort=... の形で入力")),
+        "mcp.requestWrite" => Some(("mcp.requestWrite", "ID と表示名を入力")),
+        "mcp.approve" => Some(("mcp.approve", "承認する ID を入力")),
+        "mcp.deny" => Some(("mcp.deny", "拒否する ID を入力")),
+        "job.add" => Some(("job.add", "タイトルと内容を入力")),
+        "job.assign" => Some(("job.assign", "ジョブ ID と担当を入力")),
+        "job.done" => Some(("job.done", "完了するジョブ ID を入力")),
+        "env.set" => Some(("env.set", "環境設定のキーと値を入力")),
+        _ => None,
+    }
+}
+
+fn command_item(id: &str, label: &str, group: &'static str, hint: Option<&'static str>, command: String) -> PaletteItem {
+    PaletteItem { id: id.into(), label: label.into(), command: Some(command), thread_key: None, status: None, group, hint }
+}
+
+const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
+    ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
+    ("会話", &["composer.send", "thread.interrupt", "thread.stop", "find.open"]),
+    ("表示", &["list.toggleGroup", "detail.cycleTools"]),
+    ("接続", &["remote.link", "remote.unlink"]),
+    ("その他", &["terminal.toggle", "diagnostics.export"]),
+];
+
+fn match_rank(haystack: &str, needle: &str) -> Option<u8> {
+    let haystack = haystack.to_lowercase();
+    if haystack == needle { return Some(0); }
+    if haystack.starts_with(needle) { return Some(1); }
+    if haystack.contains(needle) { return Some(2); }
+    let mut chars = haystack.chars();
+    needle.chars().filter(|ch| !ch.is_whitespace())
+        .all(|ch| chars.any(|candidate| candidate == ch)).then_some(3)
+}
+
+fn collect(query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) -> Vec<PaletteItem> {
+    let needle = query.trim().to_lowercase();
+    for (command, label) in [("remote.link", "他の PC をつなぐ"), ("remote.unlink", "他の PC を外す")] {
+        for prefix in [command, label] {
+            if let Some((head, tail)) = query.trim().split_at_checked(prefix.len()) {
+                if head.eq_ignore_ascii_case(prefix) && tail.starts_with(char::is_whitespace) {
+                    return vec![command_item(command, label, "接続", None, format!("{command}:{}", tail.trim()))];
+                }
+            }
+        }
+    }
+    let mut items = Vec::new();
+    if !needle.is_empty() {
+        let mut matches: Vec<_> = commands().iter().filter_map(|&(id, label)| {
+            let rank = [match_rank(label, &needle), match_rank(id, &needle)].into_iter().flatten().min()?;
+            if id == "service.install" && hisyocode_core::resident::detect().is_none() {
+                return None;
+            }
+            Some((rank, command_item(id, label, "コマンド", argument_prompt(id).map(|(_, hint)| hint), id.into())))
+        }).collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        items.extend(matches.into_iter().map(|(_, item)| item));
+    }
+
+    use std::collections::{BTreeMap, BTreeSet};
+    let sessions_by_key: BTreeMap<_, _> = sessions.iter().map(|session| (ThreadKey::of(session), session))
+        .filter(|(key, _)| !hisyocode_core::threads::is_deleted(store.and_then(|store| store.threads.get(key))))
+        .collect();
+    let visible = sessions_by_key.keys().cloned().collect();
+    let (_, children) = session_list::thread_tree(sessions, &visible);
+    let own_status = |key: &ThreadKey| session_list::row_status(sessions_by_key[key]);
+    let thread_item = |status, key: ThreadKey, group| PaletteItem {
+        id: format!("thread:{}", key.0),
+        label: display_title(sessions_by_key[&key]).into(),
+        command: Some("thread.select".into()),
+        thread_key: Some(key),
+        status: Some(status),
+        group,
+        hint: None,
+    };
+    if needle.is_empty() {
+        let mut recent: Vec<_> = sessions_by_key.iter().collect();
+        recent.sort_by_key(|(_, session)| std::cmp::Reverse(session.updated_at.or(session.started_at)));
+        items.extend(recent.into_iter().take(5).map(|(key, _)| {
+            thread_item(session_list::rollup_status(key, &children, &own_status), key.clone(), "最近のスレッド")
+        }));
+        // 検索前はよく使う操作を出す。残りの操作も名前や ID で検索できる。
+        for &(group, ids) in DEFAULT_GROUPS {
+            items.extend(ids.iter().filter_map(|id| {
+                let &(id, label) = commands().iter().find(|(command, _)| command == id)?;
+                Some(command_item(id, label, group, argument_prompt(id).map(|(_, hint)| hint), id.into()))
+            }));
+        }
+    } else {
+        let status_filter = matches!(needle.as_str(), "要対応" | "実行中" | "完了").then_some(needle.as_str());
+        let results = search::search_in(sessions, &Query::parse(query), &Recents::default(), now_ms, store);
+        let by_id = sessions_by_key.iter().filter(|(key, session)| {
+            match_rank(&key.0, &needle).is_some()
+                || match_rank(&session.id.0, &needle).is_some()
+                || match_rank(display_title(session), &needle).is_some()
+        }).map(|(key, _)| key.clone());
+        let by_text = results.metadata.iter().chain(&results.messages)
+            .map(|hit| ThreadKey::of(&sessions[hit.session]));
+        let by_status = status_filter.into_iter().flat_map(|_| sessions_by_key.keys().cloned());
+        let mut seen = BTreeSet::new();
+        let mut threads: Vec<_> = by_id.chain(by_text).chain(by_status).filter_map(|key| {
+            if !seen.insert(key.clone()) {
+                return None;
+            }
+            let status = session_list::rollup_status(&key, &children, &own_status);
+            if status_filter.is_some_and(|filter| status.label() != filter) {
+                return None;
+            }
+            Some((status, key))
+        }).collect();
+        threads.sort_by_key(|(status, _)| status.priority());
+        items.extend(threads.into_iter().map(|(status, key)| thread_item(status, key, "スレッド")));
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::session::{
+        AgentKind, ModelSelection, Session, SessionId, TokenUsage, Turn, TurnItem, TurnStatus,
+    };
+
+    fn session(id: &str, title: &str, text: &str) -> Session {
+        Session {
+            id: SessionId(id.to_string()),
+            agent: AgentKind::Codex,
+            title: Some(title.to_string()),
+            cwd: None,
+            location: None,
+            git: None,
+            parent: None,
+            model: ModelSelection {
+                model: None,
+                effort: None,
+                service_tier: None,
+            },
+            turns: vec![Turn {
+                index: 0,
+                status: TurnStatus::Completed,
+                started_at: None,
+                completed_at: None,
+                items: vec![TurnItem::UserMessage {
+                    text: text.to_string(),
+                }],
+                usage: None,
+                reported_usage: Vec::new(),
+                checkpoint: None,
+            }],
+            pending_approvals: Vec::new(),
+            usage: TokenUsage {
+                input: 0,
+                cached_input: 0,
+                cache_write: 0,
+                output: 0,
+                reasoning: 0,
+            },
+            context: None,
+            context_updated_at: None,
+            started_at: None,
+            updated_at: Some(1),
+        }
+    }
+
+    #[test]
+    fn filters_commands_and_threads() {
+        let sessions = vec![
+            session("a", "fix typo", "please typo"),
+            session("b", "review", "look at the change"),
+        ];
+        let mut palette = Palette::new();
+        palette.open(&sessions, 10, None);
+        assert!(palette.items.iter().any(|item| item.id == "thread.pin"));
+        palette.set_query("ピン留め", &sessions, 10, None);
+        assert_eq!(palette.items.len(), 1);
+        assert_eq!(palette.items[0].id, "thread.pin");
+        palette.set_query("typo", &sessions, 10, None);
+        assert!(palette.items.iter().any(|item| item.label == "fix typo"));
+        palette.move_down();
+        palette.move_down();
+        assert!(palette.selected_item().is_some());
+        palette.close();
+        assert!(!palette.open);
+    }
+    #[test]
+    fn recents_are_capped_and_commands_match_labels_and_ids() {
+        let sessions: Vec<_> = (0..7).map(|n| {
+            let mut row = session(&n.to_string(), "タイトル", "");
+            row.updated_at = Some(n);
+            row
+        }).collect();
+        let items = collect("", &sessions, 10, None);
+        let ids: Vec<_> = items.iter().take(7).map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, [
+            "thread:codex/6", "thread:codex/5", "thread:codex/4", "thread:codex/3", "thread:codex/2",
+            "thread.new", "settings.open",
+        ]);
+        assert_eq!(collect("新スレ", &[], 0, None)[0].id, "thread.new");
+        assert_eq!(collect("setop", &[], 0, None)[0].id, "settings.open");
+    }
+
+    #[test]
+    fn thread_results_sort_and_filter_by_rolled_up_status() {
+        let complete = session("done", "関連 完了", "");
+        let mut parent = session("parent", "関連 親", "");
+        parent.turns[0].status = TurnStatus::Running;
+        let mut child = session("child", "質問", "");
+        child.parent = Some(parent.id.clone());
+        child.pending_approvals.push(hisyocode_core::session::ApprovalRequest {
+            call_id: "question".into(),
+            kind: hisyocode_core::session::ApprovalKind::UserInput,
+            detail: "確認してください".into(),
+            requested_at: None,
+        });
+        let mut running = session("run", "関連 実行", "");
+        running.turns[0].status = TurnStatus::Running;
+        let sessions = [complete, running, parent, child];
+        let statuses = |query| collect(query, &sessions, 10, None).into_iter()
+            .filter_map(|item| item.status.map(RowStatus::text)).collect::<Vec<_>>();
+        assert_eq!(statuses("関連"), ["要対応 · 質問 1", "実行中", "完了"]);
+        assert_eq!(statuses("要対応"), ["要対応 · 質問 1", "要対応 · 質問 1"]);
+        assert_eq!(statuses("完了"), ["完了"]);
+    }
+
+}

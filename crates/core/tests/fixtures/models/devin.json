@@ -1,0 +1,26 @@
+{
+  "families": [
+    {
+      "slug": "adaptive",
+      "variants": [
+        {
+          "model_uid": "adaptive",
+          "label": "Adaptive"
+        }
+      ]
+    },
+    {
+      "slug": "swe-2.1",
+      "variants": [
+        {
+          "model_uid": "swe-2-1-medium",
+          "label": "SWE-2.1 Medium"
+        },
+        {
+          "model_uid": "swe-2-1",
+          "label": "SWE-2.1"
+        }
+      ]
+    }
+  ]
+}

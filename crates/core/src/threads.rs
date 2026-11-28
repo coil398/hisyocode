@@ -1,0 +1,1596 @@
+//! スレッドの pin / archive / settle / snooze。エージェントのログには書かない。
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::session::{AgentKind, Session, Timestamp, TurnStatus};
+
+const CORRUPT: &str = "corrupt threads file";
+const IO: &str = "threads file";
+const DAY_MS: u64 = 86_400_000;
+
+/// 安定キー `"<agent>/<session id>"`。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ThreadKey(pub String);
+
+impl ThreadKey {
+    pub fn of(session: &Session) -> Self {
+        Self(format!("{}/{}", agent_label(&session.agent), session.id.0))
+    }
+}
+
+fn agent_label(agent: &AgentKind) -> String {
+    match agent {
+        AgentKind::Codex => "codex".to_string(),
+        AgentKind::Claude => "claude".to_string(),
+        AgentKind::Cursor => "cursor".to_string(),
+        AgentKind::Grok => "grok".to_string(),
+        AgentKind::OpenCode => "opencode".to_string(),
+        AgentKind::Devin => "devin".to_string(),
+        AgentKind::Other(name) => format!("other:{}", name.to_lowercase()),
+    }
+}
+
+/// スレッドの置き場。pin は別フィールドで、snooze が切れても残る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Placement {
+    #[default]
+    Active,
+    Settled { at: Timestamp },
+    Archived { at: Timestamp },
+    Snoozed { until: Timestamp },
+    /// 一覧から隠すだけ。エージェントのログは消さない。
+    Deleted { at: Timestamp },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AutoSettle {
+    #[default]
+    Follow,
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadMeta {
+    #[serde(default)]
+    pub title: Option<String>,
+    /// pin された並び。小さいほど先。
+    #[serde(default)]
+    pub pin: Option<u32>,
+    /// Active の手動位置。小さいほど先。
+    #[serde(default)]
+    pub order: Option<u32>,
+    #[serde(default)]
+    pub placement: Placement,
+    #[serde(default)]
+    pub auto_settle: AutoSettle,
+    #[serde(default)]
+    pub changed_at: Timestamp,
+    /// hisyocode が作ったフォーク / 切替の親。
+    #[serde(default)]
+    pub parent: Option<ThreadKey>,
+    /// 手動または自動で付けた PR。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<crate::prlink::PrLink>,
+}
+
+impl Default for ThreadMeta {
+    fn default() -> Self {
+        Self {
+            title: None,
+            pin: None,
+            order: None,
+            placement: Placement::Active,
+            auto_settle: AutoSettle::Follow,
+            changed_at: 0,
+            parent: None,
+            pr: None,
+        }
+    }
+}
+
+/// 操作の直前。`previous` が None ならそのキーは無かった。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Undo {
+    pub key: ThreadKey,
+    pub previous: Option<ThreadMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaStore {
+    pub version: u32,
+    #[serde(default)]
+    pub threads: BTreeMap<ThreadKey, ThreadMeta>,
+}
+
+impl Default for MetaStore {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            threads: BTreeMap::new(),
+        }
+    }
+}
+
+impl MetaStore {
+    pub fn set_title(&mut self, key: ThreadKey, title: &str, now: Timestamp) -> Undo {
+        let title = normalize_title(title);
+        self.edit(key, now, |meta| {
+            if meta.title == title {
+                return false;
+            }
+            meta.title = title;
+            true
+        })
+    }
+
+    pub fn set_parent(&mut self, key: ThreadKey, parent: Option<ThreadKey>, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if meta.parent == parent {
+                return false;
+            }
+            meta.parent = parent;
+            true
+        })
+    }
+
+    pub fn set_pr(&mut self, key: ThreadKey, pr: Option<crate::prlink::PrLink>, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if meta.pr == pr {
+                return false;
+            }
+            meta.pr = pr;
+            true
+        })
+    }
+
+    /// 既存 pin の末尾に置く。すでに末尾なら変えない。
+    pub fn pin(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        let next = next_pin(&self.threads, &key);
+        self.edit(key, now, |meta| {
+            if meta.pin == Some(next) {
+                return false;
+            }
+            meta.pin = Some(next);
+            true
+        })
+    }
+
+    pub fn unpin(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if meta.pin.is_none() {
+                return false;
+            }
+            meta.pin = None;
+            true
+        })
+    }
+
+    /// Settled にし、pin を外す。
+    pub fn settle(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            let placement = Placement::Settled { at: now };
+            if meta.placement == placement && meta.pin.is_none() {
+                return false;
+            }
+            meta.pin = None;
+            meta.placement = placement;
+            true
+        })
+    }
+
+    pub fn unsettle(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if !matches!(meta.placement, Placement::Settled { .. }) {
+                return false;
+            }
+            meta.placement = Placement::Active;
+            true
+        })
+    }
+
+    /// `until <= now` のときは何もしない。
+    pub fn snooze(&mut self, key: ThreadKey, until: Timestamp, now: Timestamp) -> Undo {
+        if until <= now {
+            let previous = self.threads.get(&key).cloned();
+            return Undo { key, previous };
+        }
+        self.edit(key, now, |meta| {
+            let placement = Placement::Snoozed { until };
+            if meta.placement == placement {
+                return false;
+            }
+            meta.placement = placement;
+            true
+        })
+    }
+
+    pub fn wake(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if !matches!(meta.placement, Placement::Snoozed { .. }) {
+                return false;
+            }
+            meta.placement = Placement::Active;
+            true
+        })
+    }
+
+    pub fn archive(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            let placement = Placement::Archived { at: now };
+            if meta.placement == placement {
+                return false;
+            }
+            meta.placement = placement;
+            true
+        })
+    }
+
+    pub fn unarchive(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if !matches!(meta.placement, Placement::Archived { .. }) {
+                return false;
+            }
+            meta.placement = Placement::Active;
+            true
+        })
+    }
+
+    /// 一覧から隠す。エージェントのログや hisyocode のイベントファイルは消さない。
+    pub fn delete(&mut self, key: ThreadKey, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            let placement = Placement::Deleted { at: now };
+            if meta.placement == placement {
+                return false;
+            }
+            meta.placement = placement;
+            true
+        })
+    }
+
+    pub fn set_auto_settle(&mut self, key: ThreadKey, auto_settle: AutoSettle, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if meta.auto_settle == auto_settle {
+                return false;
+            }
+            meta.auto_settle = auto_settle;
+            true
+        })
+    }
+
+    pub fn remove(&mut self, key: ThreadKey, _now: Timestamp) -> Undo {
+        let previous = self.threads.remove(&key);
+        Undo { key, previous }
+    }
+
+    pub fn restore(&mut self, undo: &Undo) {
+        match &undo.previous {
+            Some(meta) if !blank(meta) => {
+                self.threads.insert(undo.key.clone(), meta.clone());
+            }
+            _ => {
+                self.threads.remove(&undo.key);
+            }
+        }
+    }
+
+    pub fn restore_all(&mut self, undos: &[Undo]) {
+        for undo in undos.iter().rev() {
+            self.restore(undo);
+        }
+    }
+
+    /// 各キーを Settled にする。
+    pub fn settle_many(&mut self, keys: &[ThreadKey], now: Timestamp) -> Vec<Undo> {
+        keys.iter().map(|key| self.settle(key.clone(), now)).collect()
+    }
+
+    /// ピンの並びを `ordered` にし、番号を 0 から振り直す。Settled / Snoozed / Archived は外す。
+    pub fn set_pins(&mut self, ordered: &[ThreadKey], now: Timestamp) -> Vec<Undo> {
+        ordered
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let want = u32::try_from(index).unwrap_or(u32::MAX);
+                self.edit(key.clone(), now, |meta| {
+                    let activate = !matches!(meta.placement, Placement::Active);
+                    if activate {
+                        meta.placement = Placement::Active;
+                    }
+                    if meta.pin == Some(want) && !activate {
+                        return false;
+                    }
+                    meta.pin = Some(want);
+                    true
+                })
+            })
+            .collect()
+    }
+
+    /// Active の並びを `ordered` にし、番号を 0 から振り直す。ピンは外す。
+    pub fn set_orders(&mut self, ordered: &[ThreadKey], now: Timestamp) -> Vec<Undo> {
+        ordered
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let want = u32::try_from(index).unwrap_or(u32::MAX);
+                self.edit(key.clone(), now, |meta| {
+                    let mut changed = false;
+                    if meta.pin.is_some() {
+                        meta.pin = None;
+                        changed = true;
+                    }
+                    if !matches!(meta.placement, Placement::Active) {
+                        meta.placement = Placement::Active;
+                        changed = true;
+                    }
+                    if meta.order != Some(want) {
+                        meta.order = Some(want);
+                        changed = true;
+                    }
+                    changed
+                })
+            })
+            .collect()
+    }
+
+    /// ファイルが無いときは空。壊れているときは上書きしない。
+    pub fn load(base: &Path) -> Result<Self, &'static str> {
+        let path = threads_path(base);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(_) => return Err(CORRUPT),
+        };
+        let mut store: Self = serde_json::from_str(&raw).map_err(|_| CORRUPT)?;
+        if store.version != 1 {
+            return Err(CORRUPT);
+        }
+        store.threads.retain(|_, meta| !blank(meta));
+        Ok(store)
+    }
+
+    pub fn save(&self, base: &Path) -> Result<(), &'static str> {
+        let path = threads_path(base);
+        let Some(dir) = path.parent() else {
+            return Err(IO);
+        };
+        ensure_dir(dir)?;
+        let mut body = serde_json::to_vec_pretty(&self.persisted()).map_err(|_| IO)?;
+        body.push(b'\n');
+        save_atomic(dir, &path, &body)
+    }
+
+    fn persisted(&self) -> Self {
+        let mut threads = self.threads.clone();
+        threads.retain(|_, meta| !blank(meta));
+        Self {
+            version: 1,
+            threads,
+        }
+    }
+
+    fn edit(&mut self, key: ThreadKey, now: Timestamp, apply: impl FnOnce(&mut ThreadMeta) -> bool) -> Undo {
+        let previous = self.threads.get(&key).cloned();
+        let mut meta = previous.clone().unwrap_or_default();
+        if !apply(&mut meta) {
+            return Undo { key, previous };
+        }
+        if blank(&meta) {
+            self.threads.remove(&key);
+        } else {
+            meta.changed_at = now;
+            self.threads.insert(key.clone(), meta);
+        }
+        Undo { key, previous }
+    }
+}
+
+/// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
+fn blank(meta: &ThreadMeta) -> bool {
+    meta.title.is_none()
+        && meta.pin.is_none()
+        && meta.order.is_none()
+        && meta.placement == Placement::Active
+        && meta.auto_settle == AutoSettle::Follow
+        && meta.parent.is_none()
+        && meta.pr.is_none()
+}
+
+fn normalize_title(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(200).collect())
+}
+
+/// 末尾の pin はそのまま。それ以外は最大値の次。
+fn next_pin(threads: &BTreeMap<ThreadKey, ThreadMeta>, key: &ThreadKey) -> u32 {
+    let current = threads.get(key).and_then(|meta| meta.pin);
+    let max = threads.values().filter_map(|meta| meta.pin).max();
+    match (current, max) {
+        (Some(pin), Some(top)) if pin == top => pin,
+        (_, Some(top)) => top.saturating_add(1),
+        (_, None) => 0,
+    }
+}
+
+pub fn threads_path(base: &Path) -> PathBuf {
+    base.join(".hisyocode").join("threads.json")
+}
+
+/// `until <= now` の Snoozed は Active。
+pub fn effective_placement(meta: &ThreadMeta, now: Timestamp) -> Placement {
+    match meta.placement {
+        Placement::Snoozed { until } if until <= now => Placement::Active,
+        other => other,
+    }
+}
+
+pub fn is_deleted(meta: Option<&ThreadMeta>) -> bool {
+    matches!(meta.map(|item| item.placement), Some(Placement::Deleted { .. }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sections {
+    pub pinned: Vec<ThreadKey>,
+    pub working: Vec<ThreadKey>,
+    pub active: Vec<ThreadKey>,
+    pub snoozed: Vec<ThreadKey>,
+    pub settled: Vec<ThreadKey>,
+}
+
+pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sections {
+    let mut pinned = Vec::new();
+    let mut working = Vec::new();
+    let mut active = Vec::new();
+    let mut snoozed = Vec::new();
+    let mut settled = Vec::new();
+
+    for session in sessions {
+        let key = ThreadKey::of(session);
+        let meta = store.threads.get(&key);
+        match resolved(session, meta, now) {
+            Placement::Archived { .. } | Placement::Deleted { .. } => {}
+            Placement::Snoozed { until } => snoozed.push((until, key)),
+            Placement::Settled { at } => settled.push((at, key)),
+            Placement::Active => {
+                if let Some(pin) = meta.and_then(|item| item.pin) {
+                    pinned.push((pin, key));
+                } else if is_working(session, sessions) {
+                    working.push(key);
+                } else {
+                    active.push((meta.and_then(|item| item.order), session.updated_at.unwrap_or(0), key));
+                }
+            }
+        }
+    }
+
+    pinned.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    active.sort_by(|a, b| order_rank(a.0).cmp(&order_rank(b.0)).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    snoozed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    settled.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+
+    Sections {
+        pinned: pinned.into_iter().map(|(_, key)| key).collect(),
+        working,
+        active: active.into_iter().map(|(_, _, key)| key).collect(),
+        snoozed: snoozed.into_iter().map(|(_, key)| key).collect(),
+        settled: settled.into_iter().map(|(_, key)| key).collect(),
+    }
+}
+
+/// 作業フォルダの末尾。無いときは「その他」。
+pub fn project_label(session: &Session) -> String {
+    session
+        .cwd
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "その他".into())
+}
+
+/// プロジェクトごとの一覧。削除済みは除き、新しいものから並べる。
+pub fn project_groups(sessions: &[Session], store: &MetaStore) -> Vec<(String, Vec<ThreadKey>)> {
+    let mut buckets: std::collections::BTreeMap<String, Vec<(u64, ThreadKey)>> =
+        std::collections::BTreeMap::new();
+    for session in sessions {
+        let key = ThreadKey::of(session);
+        if is_deleted(store.threads.get(&key)) {
+            continue;
+        }
+        let at = session.updated_at.or(session.started_at).unwrap_or(0);
+        buckets
+            .entry(project_label(session))
+            .or_default()
+            .push((at, key));
+    }
+    let mut groups: Vec<(u64, String, Vec<ThreadKey>)> = buckets
+        .into_iter()
+        .map(|(name, mut items)| {
+            items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let newest = items.first().map(|item| item.0).unwrap_or(0);
+            (
+                newest,
+                name,
+                items.into_iter().map(|(_, key)| key).collect(),
+            )
+        })
+        .collect();
+    groups.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    groups
+        .into_iter()
+        .map(|(_, name, keys)| (name, keys))
+        .collect()
+}
+
+/// 期限切れ、失敗、未処理の承認、settle より新しい `updated_at` は Active。
+fn resolved(session: &Session, meta: Option<&ThreadMeta>, now: Timestamp) -> Placement {
+    let fallback = ThreadMeta::default();
+    let placement = effective_placement(meta.unwrap_or(&fallback), now);
+    match placement {
+        Placement::Snoozed { .. } if wakes_early(session) => Placement::Active,
+        Placement::Settled { at } if session.updated_at.is_some_and(|updated| updated > at) => Placement::Active,
+        other => other,
+    }
+}
+
+fn wakes_early(session: &Session) -> bool {
+    !session.pending_approvals.is_empty()
+        || matches!(
+            session.turns.last().map(|turn| &turn.status),
+            Some(TurnStatus::WaitingApproval | TurnStatus::Failed(_))
+        )
+}
+
+fn is_working(session: &Session, sessions: &[Session]) -> bool {
+    matches!(
+        session.turns.last().map(|turn| &turn.status),
+        Some(TurnStatus::Running)
+    ) || child_running(session, sessions)
+}
+
+fn child_running(session: &Session, sessions: &[Session]) -> bool {
+    crate::subagents::children(sessions, session).iter().any(|child| {
+        matches!(child.turns.last().map(|turn| &turn.status), Some(TurnStatus::Running))
+    })
+}
+
+fn order_rank(order: Option<u32>) -> (u8, u32) {
+    match order {
+        Some(value) => (0, value),
+        None => (1, 0),
+    }
+}
+
+/// 仮。既定は有効、7 日アイドルで settle する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoSettlePolicy {
+    pub enabled: bool,
+    pub idle_days: u32,
+}
+
+impl Default for AutoSettlePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_days: 7,
+        }
+    }
+}
+
+/// 呼び出し側が `settle` する。pin は対象から外さない。
+pub fn due_for_settle(
+    sessions: &[Session],
+    store: &MetaStore,
+    policy: AutoSettlePolicy,
+    now: Timestamp,
+) -> Vec<ThreadKey> {
+    if !policy.enabled {
+        return Vec::new();
+    }
+    sessions
+        .iter()
+        .filter(|session| due(session, sessions, store, policy, now))
+        .map(ThreadKey::of)
+        .collect()
+}
+
+fn due(session: &Session, sessions: &[Session], store: &MetaStore, policy: AutoSettlePolicy, now: Timestamp) -> bool {
+    let meta = store.threads.get(&ThreadKey::of(session));
+    if !matches!(resolved(session, meta, now), Placement::Active) {
+        return false;
+    }
+    if matches!(meta.map(|item| item.auto_settle), Some(AutoSettle::Never)) {
+        return false;
+    }
+    if !session.pending_approvals.is_empty() {
+        return false;
+    }
+    if matches!(
+        session.turns.last().map(|turn| &turn.status),
+        Some(TurnStatus::Running | TurnStatus::WaitingApproval)
+    ) {
+        return false;
+    }
+    if child_running(session, sessions) {
+        return false;
+    }
+    if pr_merged(meta) || idle_done(session, policy, now) {
+        return true;
+    }
+    false
+}
+
+fn pr_merged(meta: Option<&ThreadMeta>) -> bool {
+    matches!(
+        meta.and_then(|item| item.pr.as_ref()).map(|pr| pr.state),
+        Some(crate::prlink::PrState::Merged)
+    )
+}
+
+fn idle_done(session: &Session, policy: AutoSettlePolicy, now: Timestamp) -> bool {
+    let Some(at) = session.updated_at.or(session.started_at) else {
+        return false;
+    };
+    if now < at {
+        return false;
+    }
+    let limit = u64::from(policy.idle_days).saturating_mul(DAY_MS);
+    now - at >= limit
+}
+
+fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
+    if dir.exists() && !dir.is_dir() {
+        return Err(IO);
+    }
+    fs::create_dir_all(dir).map_err(|_| IO)?;
+    if !dir.is_dir() {
+        return Err(IO);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| IO)?;
+    }
+    Ok(())
+}
+
+fn open_private(path: &Path) -> Result<File, &'static str> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(|_| IO)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| IO)?;
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
+    fs::rename(tmp, dest).map_err(|_| IO)
+}
+
+/// Windows の rename は既存ファイルを置き換えない。
+#[cfg(not(unix))]
+fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
+    if dest.exists() {
+        fs::remove_file(dest).map_err(|_| IO)?;
+    }
+    fs::rename(tmp, dest).map_err(|_| IO)
+}
+
+fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let tmp = dir.join(tmp_name());
+    let result = (|| {
+        let mut file = open_private(&tmp)?;
+        file.write_all(bytes).map_err(|_| IO)?;
+        file.sync_all().map_err(|_| IO)?;
+        drop(file);
+        publish(&tmp, dest)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn tmp_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!(".threads.json.{}.{n}.tmp", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::TurnItem;
+    use super::*;
+    use crate::session::{
+        ApprovalKind, ApprovalRequest, ErrorClass, ModelSelection, SessionId, TokenUsage, Turn,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const DAY: u64 = 86_400_000;
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("hisyocode-threads-{n}-{nanos}-{}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn bare(agent: AgentKind, id: &str) -> Session {
+        Session {
+            id: SessionId(id.into()),
+            agent,
+            title: None,
+            cwd: None,
+            location: None,
+            git: None,
+            parent: None,
+            model: ModelSelection {
+                model: None,
+                effort: None,
+                service_tier: None,
+            },
+            turns: Vec::new(),
+            pending_approvals: Vec::new(),
+            usage: TokenUsage {
+                input: 0,
+                cached_input: 0,
+                cache_write: 0,
+                output: 0,
+                reasoning: 0,
+            },
+            context: None,
+            context_updated_at: None,
+            started_at: None,
+            updated_at: None,
+        }
+    }
+
+    fn with_status(mut session: Session, status: TurnStatus) -> Session {
+        session.turns.push(Turn {
+            index: 0,
+            status,
+            started_at: None,
+            completed_at: None,
+            items: Vec::new(),
+            usage: None,
+            reported_usage: Vec::new(),
+            checkpoint: None,
+        });
+        session
+    }
+
+    fn key_of(agent: AgentKind, id: &str) -> ThreadKey {
+        ThreadKey::of(&bare(agent, id))
+    }
+
+    fn title_of(store: &MetaStore, key: &ThreadKey) -> Option<String> {
+        store.threads.get(key).and_then(|meta| meta.title.clone())
+    }
+
+    #[test]
+    fn thread_key_uses_lowercase_agent_label() {
+        let cases = [
+            (AgentKind::Codex, "Ab", "codex/Ab"),
+            (AgentKind::Claude, "c", "claude/c"),
+            (AgentKind::Cursor, "c", "cursor/c"),
+            (AgentKind::Grok, "c", "grok/c"),
+            (AgentKind::OpenCode, "c", "opencode/c"),
+            (AgentKind::Devin, "c", "devin/c"),
+            (AgentKind::Other("My Agent".into()), "c", "other:my agent/c"),
+        ];
+        for (agent, id, expect) in cases {
+            assert_eq!(ThreadKey::of(&bare(agent, id)).0, expect);
+        }
+    }
+
+    #[test]
+    fn each_mutation_restores_the_previous_record() {
+        let mut store = MetaStore::default();
+        let key = key_of(AgentKind::Codex, "s");
+
+        let undo = store.set_title(key.clone(), "  題  ", 10);
+        assert_eq!(undo.previous, None);
+        assert_eq!(title_of(&store, &key).as_deref(), Some("題"));
+        assert_eq!(store.threads[&key].changed_at, 10);
+        store.restore(&undo);
+        assert!(store.threads.get(&key).is_none());
+
+        store.set_title(key.clone(), "題", 10);
+        let undo = store.pin(key.clone(), 11);
+        assert_eq!(store.threads[&key].pin, Some(0));
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].pin, None);
+        assert_eq!(store.threads[&key].changed_at, 10);
+
+        store.pin(key.clone(), 11);
+        let undo = store.unpin(key.clone(), 12);
+        assert!(store.threads[&key].pin.is_none());
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].pin, Some(0));
+
+        let undo = store.settle(key.clone(), 13);
+        assert_eq!(store.threads[&key].placement, Placement::Settled { at: 13 });
+        assert!(store.threads[&key].pin.is_none());
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].pin, Some(0));
+        assert_eq!(store.threads[&key].placement, Placement::Active);
+
+        store.settle(key.clone(), 13);
+        store.set_auto_settle(key.clone(), AutoSettle::Never, 14);
+        let undo = store.unsettle(key.clone(), 15);
+        assert_eq!(store.threads[&key].placement, Placement::Active);
+        assert_eq!(store.threads[&key].auto_settle, AutoSettle::Never);
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].placement, Placement::Settled { at: 13 });
+
+        let undo = store.snooze(key.clone(), 40, 16);
+        assert_eq!(store.threads[&key].placement, Placement::Snoozed { until: 40 });
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].placement, Placement::Settled { at: 13 });
+
+        store.snooze(key.clone(), 40, 16);
+        let undo = store.wake(key.clone(), 17);
+        assert_eq!(store.threads[&key].placement, Placement::Active);
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].placement, Placement::Snoozed { until: 40 });
+
+        store.pin(key.clone(), 18);
+        let undo = store.archive(key.clone(), 19);
+        assert_eq!(store.threads[&key].placement, Placement::Archived { at: 19 });
+        assert_eq!(store.threads[&key].pin, Some(0));
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].placement, Placement::Snoozed { until: 40 });
+        assert_eq!(store.threads[&key].pin, Some(0));
+
+        store.archive(key.clone(), 18);
+        let undo = store.unarchive(key.clone(), 19);
+        assert_eq!(store.threads[&key].placement, Placement::Active);
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].placement, Placement::Archived { at: 18 });
+
+        let undo = store.set_auto_settle(key.clone(), AutoSettle::Follow, 20);
+        assert_eq!(store.threads[&key].auto_settle, AutoSettle::Follow);
+        store.restore(&undo);
+        assert_eq!(store.threads[&key].auto_settle, AutoSettle::Never);
+
+        let before = store.threads[&key].clone();
+        let undo = store.remove(key.clone(), 21);
+        assert!(store.threads.get(&key).is_none());
+        assert_eq!(undo.previous.as_ref(), Some(&before));
+        store.restore(&undo);
+        assert_eq!(store.threads[&key], before);
+
+        let missing = key_of(AgentKind::Grok, "none");
+        let undo = store.remove(missing.clone(), 22);
+        assert_eq!(undo.previous, None);
+        store.restore(&undo);
+        assert!(store.threads.get(&missing).is_none());
+    }
+
+    #[test]
+    fn pin_appends_and_settle_clears_it() {
+        let mut store = MetaStore::default();
+        let a = key_of(AgentKind::Codex, "a");
+        let b = key_of(AgentKind::Claude, "b");
+        let c = key_of(AgentKind::Cursor, "c");
+
+        store.pin(a.clone(), 1);
+        assert_eq!(store.threads[&a].pin, Some(0));
+        store.pin(a.clone(), 2);
+        assert_eq!(store.threads[&a].pin, Some(0));
+        assert_eq!(store.threads[&a].changed_at, 1);
+
+        store.pin(b.clone(), 3);
+        assert_eq!(store.threads[&b].pin, Some(1));
+        store.pin(a.clone(), 4);
+        assert_eq!(store.threads[&a].pin, Some(2));
+        assert_eq!(store.threads[&b].pin, Some(1));
+
+        store.settle(a.clone(), 5);
+        assert!(store.threads[&a].pin.is_none());
+        assert_eq!(store.threads[&a].placement, Placement::Settled { at: 5 });
+        store.pin(c.clone(), 6);
+        assert_eq!(store.threads[&c].pin, Some(2));
+        assert_eq!(store.threads[&b].pin, Some(1));
+    }
+
+    #[test]
+    fn snooze_refuses_the_past_and_expiry_is_active() {
+        let mut store = MetaStore::default();
+        let key = key_of(AgentKind::Codex, "s");
+        let undo = store.snooze(key.clone(), 5, 5);
+        assert!(store.threads.get(&key).is_none());
+        store.restore(&undo);
+        assert!(store.threads.get(&key).is_none());
+
+        store.set_title(key.clone(), "t", 1);
+        let before = store.threads[&key].clone();
+        let undo = store.snooze(key.clone(), 4, 5);
+        assert_eq!(store.threads[&key], before);
+        store.restore(&undo);
+        assert_eq!(store.threads[&key], before);
+
+        store.snooze(key.clone(), 6, 5);
+        assert_eq!(store.threads[&key].placement, Placement::Snoozed { until: 6 });
+        let meta = store.threads[&key].clone();
+        assert_eq!(effective_placement(&meta, 5), Placement::Snoozed { until: 6 });
+        assert_eq!(effective_placement(&meta, 6), Placement::Active);
+        assert_eq!(effective_placement(&meta, 7), Placement::Active);
+        assert_eq!(
+            effective_placement(&ThreadMeta::default(), 1),
+            Placement::Active
+        );
+        let settled = ThreadMeta {
+            placement: Placement::Settled { at: 3 },
+            ..ThreadMeta::default()
+        };
+        assert_eq!(effective_placement(&settled, 9), Placement::Settled { at: 3 });
+    }
+
+    #[test]
+    fn title_trims_and_caps_at_200_chars() {
+        let mut store = MetaStore::default();
+        let key = key_of(AgentKind::Grok, "t");
+        store.set_title(key.clone(), " \n\t ", 1);
+        assert!(store.threads.get(&key).is_none());
+
+        store.set_title(key.clone(), "  a b  ", 2);
+        assert_eq!(title_of(&store, &key).as_deref(), Some("a b"));
+
+        let exact = "a".repeat(200);
+        store.set_title(key.clone(), &exact, 3);
+        assert_eq!(title_of(&store, &key).as_deref(), Some(exact.as_str()));
+
+        let wide = "あ".repeat(201);
+        store.set_title(key.clone(), &format!("\n{wide}\t"), 4);
+        let title = title_of(&store, &key).unwrap();
+        assert_eq!(title.chars().count(), 200);
+        assert_eq!(title, "あ".repeat(200));
+
+        let undo = store.set_title(key.clone(), "   ", 5);
+        assert!(store.threads.get(&key).is_none());
+        store.restore(&undo);
+        assert_eq!(title_of(&store, &key).unwrap().chars().count(), 200);
+    }
+
+    #[test]
+    fn sections_sort_and_apply_wake_rules() {
+        let now = 1_000u64;
+        let p1 = with_status(bare(AgentKind::Codex, "p1"), TurnStatus::Running);
+        let p0 = with_status(bare(AgentKind::Codex, "p0"), TurnStatus::Completed);
+        let mut sx = with_status(bare(AgentKind::Codex, "sx"), TurnStatus::Running);
+        sx.updated_at = Some(1);
+        let run = with_status(bare(AgentKind::Claude, "run"), TurnStatus::Running);
+        let wait = with_status(bare(AgentKind::Claude, "wait"), TurnStatus::WaitingApproval);
+        let mut parent = with_status(bare(AgentKind::Claude, "parent"), TurnStatus::Completed);
+        parent.turns[0].items.push(TurnItem::Subagent {
+            child: SessionId("child".into()),
+        });
+        let child = with_status(bare(AgentKind::Cursor, "child"), TurnStatus::Running);
+        let mut back = with_status(bare(AgentKind::Claude, "back"), TurnStatus::Running);
+        back.updated_at = Some(11);
+        let mut done_parent = with_status(bare(AgentKind::Claude, "done-parent"), TurnStatus::Completed);
+        done_parent.updated_at = Some(400);
+        done_parent.turns[0].items.push(TurnItem::Subagent {
+            child: SessionId("done-child".into()),
+        });
+        let mut done_child = with_status(bare(AgentKind::Cursor, "done-child"), TurnStatus::Completed);
+        done_child.updated_at = Some(40);
+
+        let mut a0 = bare(AgentKind::Grok, "a0");
+        a0.updated_at = Some(1);
+        let mut a1 = bare(AgentKind::Grok, "a1");
+        a1.updated_at = Some(9);
+        let mut an = bare(AgentKind::Grok, "an");
+        an.updated_at = Some(800);
+        let mut sn = with_status(bare(AgentKind::Codex, "sn"), TurnStatus::Completed);
+        sn.updated_at = Some(700);
+        let mut sf = with_status(
+            bare(AgentKind::Devin, "sf"),
+            TurnStatus::Failed(ErrorClass::Provider),
+        );
+        sf.updated_at = Some(600);
+        let mut sq = with_status(bare(AgentKind::Devin, "sq"), TurnStatus::Completed);
+        sq.updated_at = Some(500);
+        sq.pending_approvals.push(ApprovalRequest {
+            kind: ApprovalKind::UserInput,
+            detail: "q".into(),
+            requested_at: None,
+            call_id: String::new(),
+        });
+        let mut ao = bare(AgentKind::Grok, "ao");
+        ao.updated_at = Some(100);
+        let mut plain = bare(AgentKind::OpenCode, "plain");
+        plain.updated_at = Some(50);
+
+        let mut soon = with_status(bare(AgentKind::OpenCode, "soon"), TurnStatus::Running);
+        soon.updated_at = Some(900);
+        let mut hold = with_status(bare(AgentKind::OpenCode, "hold"), TurnStatus::WaitingApproval);
+        hold.updated_at = Some(900);
+        let mut late = bare(AgentKind::OpenCode, "late");
+        late.updated_at = Some(900);
+        let mut sr = bare(AgentKind::Codex, "sr");
+        sr.updated_at = Some(20);
+        let mut so = bare(AgentKind::Codex, "so");
+        so.updated_at = Some(40);
+        let mut archived = with_status(bare(AgentKind::Codex, "ar"), TurnStatus::Running);
+        archived.updated_at = Some(9_999);
+
+        let sessions = [
+            p1, p0, sx, run, wait, parent, child, back, done_parent, done_child, a0, a1, an, sn, sf, sq, ao,
+            plain, soon, hold, late, sr, so, archived,
+        ];
+        let mut store = MetaStore::default();
+        let put = |store: &mut MetaStore, id: &str, agent: AgentKind, meta: ThreadMeta| {
+            store.threads.insert(ThreadKey::of(&bare(agent, id)), meta);
+        };
+        put(&mut store, "p1", AgentKind::Codex, ThreadMeta { pin: Some(0), ..ThreadMeta::default() });
+        put(&mut store, "p0", AgentKind::Codex, ThreadMeta { pin: Some(1), ..ThreadMeta::default() });
+        put(
+            &mut store,
+            "sx",
+            AgentKind::Codex,
+            ThreadMeta {
+                pin: Some(5),
+                placement: Placement::Snoozed { until: now },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "back",
+            AgentKind::Claude,
+            ThreadMeta {
+                placement: Placement::Settled { at: 10 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(&mut store, "a0", AgentKind::Grok, ThreadMeta { order: Some(0), ..ThreadMeta::default() });
+        put(&mut store, "a1", AgentKind::Grok, ThreadMeta { order: Some(1), ..ThreadMeta::default() });
+        put(
+            &mut store,
+            "sn",
+            AgentKind::Codex,
+            ThreadMeta {
+                placement: Placement::Settled { at: 10 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "sf",
+            AgentKind::Devin,
+            ThreadMeta {
+                pin: Some(4),
+                placement: Placement::Snoozed { until: 5_000 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "sq",
+            AgentKind::Devin,
+            ThreadMeta {
+                placement: Placement::Snoozed { until: 5_000 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "ao",
+            AgentKind::Grok,
+            ThreadMeta {
+                auto_settle: AutoSettle::Never,
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "soon",
+            AgentKind::OpenCode,
+            ThreadMeta {
+                pin: Some(9),
+                placement: Placement::Snoozed { until: 1_100 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "hold",
+            AgentKind::OpenCode,
+            ThreadMeta {
+                placement: Placement::Snoozed { until: 1_500 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "late",
+            AgentKind::OpenCode,
+            ThreadMeta {
+                placement: Placement::Snoozed { until: 2_000 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "sr",
+            AgentKind::Codex,
+            ThreadMeta {
+                placement: Placement::Settled { at: 80 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "so",
+            AgentKind::Codex,
+            ThreadMeta {
+                pin: Some(0),
+                placement: Placement::Settled { at: 50 },
+                ..ThreadMeta::default()
+            },
+        );
+        put(
+            &mut store,
+            "ar",
+            AgentKind::Codex,
+            ThreadMeta {
+                placement: Placement::Archived { at: 1 },
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::Grok, "ghost"),
+            ThreadMeta {
+                title: Some("ghost".into()),
+                ..ThreadMeta::default()
+            },
+        );
+
+        let got = sections(&sessions, &store, now);
+        assert_eq!(
+            got.pinned,
+            vec![
+                key_of(AgentKind::Codex, "p1"),
+                key_of(AgentKind::Codex, "p0"),
+                key_of(AgentKind::Devin, "sf"),
+                key_of(AgentKind::Codex, "sx"),
+            ]
+        );
+        assert_eq!(
+            got.working,
+            vec![
+                key_of(AgentKind::Claude, "run"),
+                key_of(AgentKind::Claude, "parent"),
+                key_of(AgentKind::Cursor, "child"),
+                key_of(AgentKind::Claude, "back"),
+            ]
+        );
+        assert_eq!(
+            got.active,
+            vec![
+                key_of(AgentKind::Grok, "a0"),
+                key_of(AgentKind::Grok, "a1"),
+                key_of(AgentKind::OpenCode, "hold"),
+                key_of(AgentKind::Grok, "an"),
+                key_of(AgentKind::Codex, "sn"),
+                key_of(AgentKind::Devin, "sq"),
+                key_of(AgentKind::Claude, "done-parent"),
+                key_of(AgentKind::Grok, "ao"),
+                key_of(AgentKind::OpenCode, "plain"),
+                key_of(AgentKind::Cursor, "done-child"),
+                key_of(AgentKind::Claude, "wait"),
+            ]
+        );
+        assert_eq!(
+            got.snoozed,
+            vec![
+                key_of(AgentKind::OpenCode, "soon"),
+                key_of(AgentKind::OpenCode, "late"),
+            ]
+        );
+        assert_eq!(
+            got.settled,
+            vec![key_of(AgentKind::Codex, "sr"), key_of(AgentKind::Codex, "so")]
+        );
+    }
+
+    #[test]
+    fn due_for_settle_uses_idle_window_and_keeps_pinned() {
+        let now = 30 * DAY;
+        let old = now - 7 * DAY;
+        let fresh = old + 1;
+
+        let mut exact = bare(AgentKind::Codex, "exact");
+        exact.updated_at = Some(old);
+        let mut fresh_session = bare(AgentKind::Codex, "fresh");
+        fresh_session.updated_at = Some(fresh);
+        let mut never = bare(AgentKind::Codex, "never");
+        never.updated_at = Some(old);
+        let mut pending = with_status(bare(AgentKind::Codex, "pending"), TurnStatus::Completed);
+        pending.updated_at = Some(old);
+        pending.pending_approvals.push(ApprovalRequest {
+            kind: ApprovalKind::Command,
+            detail: "rm".into(),
+            requested_at: None,
+            call_id: String::new(),
+        });
+        let mut running = with_status(bare(AgentKind::Claude, "running"), TurnStatus::Running);
+        running.updated_at = Some(old);
+        let mut waiting = with_status(bare(AgentKind::Claude, "waiting"), TurnStatus::WaitingApproval);
+        waiting.updated_at = Some(old);
+        let mut parent = with_status(bare(AgentKind::Claude, "parent"), TurnStatus::Completed);
+        parent.updated_at = Some(old);
+        parent.turns[0].items.push(TurnItem::Subagent {
+            child: SessionId("child".into()),
+        });
+        let mut child = with_status(bare(AgentKind::Cursor, "child"), TurnStatus::Running);
+        child.updated_at = Some(old);
+        let mut parent_done = with_status(bare(AgentKind::Claude, "parent-done"), TurnStatus::Completed);
+        parent_done.updated_at = Some(old);
+        parent_done.turns[0].items.push(TurnItem::Subagent {
+            child: SessionId("child-done".into()),
+        });
+        let mut child_done = with_status(bare(AgentKind::Cursor, "child-done"), TurnStatus::Completed);
+        child_done.updated_at = Some(now);
+        let mut pinned = bare(AgentKind::Grok, "pinned");
+        pinned.updated_at = Some(old);
+        let nostamp = bare(AgentKind::Grok, "nostamp");
+        let mut started = bare(AgentKind::Grok, "started");
+        started.started_at = Some(old);
+        let mut recent = bare(AgentKind::Grok, "recent");
+        recent.updated_at = Some(now);
+        recent.started_at = Some(old);
+        let mut settled_same = bare(AgentKind::OpenCode, "settled-same");
+        settled_same.updated_at = Some(old);
+        let mut settled_new = bare(AgentKind::OpenCode, "settled-new");
+        settled_new.updated_at = Some(old);
+        let mut future = bare(AgentKind::Devin, "future");
+        future.updated_at = Some(old);
+        let mut expired = bare(AgentKind::Devin, "expired");
+        expired.updated_at = Some(old);
+        let mut archived = bare(AgentKind::Codex, "archived");
+        archived.updated_at = Some(old);
+        let mut failed = with_status(
+            bare(AgentKind::Devin, "failed"),
+            TurnStatus::Failed(ErrorClass::Unknown),
+        );
+        failed.updated_at = Some(old);
+
+        let sessions = [
+            exact, fresh_session, never, pending, running, waiting, parent, child, parent_done, child_done, pinned,
+            nostamp, started, recent, settled_same, settled_new, future, expired, archived, failed,
+        ];
+        let mut store = MetaStore::default();
+        store.threads.insert(
+            key_of(AgentKind::Codex, "never"),
+            ThreadMeta {
+                auto_settle: AutoSettle::Never,
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::Grok, "pinned"),
+            ThreadMeta {
+                pin: Some(4),
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::OpenCode, "settled-same"),
+            ThreadMeta {
+                placement: Placement::Settled { at: old },
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::OpenCode, "settled-new"),
+            ThreadMeta {
+                placement: Placement::Settled { at: 1 },
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::Devin, "future"),
+            ThreadMeta {
+                placement: Placement::Snoozed { until: now + 1 },
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::Devin, "expired"),
+            ThreadMeta {
+                placement: Placement::Snoozed { until: now },
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::Codex, "archived"),
+            ThreadMeta {
+                placement: Placement::Archived { at: 1 },
+                ..ThreadMeta::default()
+            },
+        );
+        store.threads.insert(
+            key_of(AgentKind::Devin, "failed"),
+            ThreadMeta {
+                placement: Placement::Snoozed { until: now + DAY },
+                ..ThreadMeta::default()
+            },
+        );
+
+        let policy = AutoSettlePolicy::default();
+        assert_eq!(policy.enabled, true);
+        assert_eq!(policy.idle_days, 7);
+        assert_eq!(
+            due_for_settle(&sessions, &store, policy, now),
+            vec![
+                key_of(AgentKind::Codex, "exact"),
+                key_of(AgentKind::Claude, "parent-done"),
+                key_of(AgentKind::Grok, "pinned"),
+                key_of(AgentKind::Grok, "started"),
+                key_of(AgentKind::OpenCode, "settled-new"),
+                key_of(AgentKind::Devin, "expired"),
+                key_of(AgentKind::Devin, "failed"),
+            ]
+        );
+        assert!(due_for_settle(
+            &sessions,
+            &store,
+            AutoSettlePolicy {
+                enabled: true,
+                idle_days: 8
+            },
+            now
+        )
+        .is_empty());
+        assert!(due_for_settle(
+            &sessions,
+            &store,
+            AutoSettlePolicy {
+                enabled: false,
+                idle_days: 7
+            },
+            now
+        )
+        .is_empty());
+    }
+
+
+    #[test]
+    fn merged_pr_is_due_even_if_still_fresh() {
+        let now = 30 * DAY;
+        let mut session = bare(AgentKind::Codex, "pr");
+        session.updated_at = Some(now);
+        let key = key_of(AgentKind::Codex, "pr");
+        let mut store = MetaStore::default();
+        store.set_pr(
+            key.clone(),
+            Some(crate::prlink::PrLink {
+                number: 1,
+                url: "https://github.com/example-repo/app/pull/1".into(),
+                title: Some("fix".into()),
+                state: crate::prlink::PrState::Merged,
+            }),
+            now,
+        );
+        let due = due_for_settle(&[session], &store, AutoSettlePolicy::default(), now);
+        assert_eq!(due, vec![key]);
+    }
+
+    #[test]
+    fn save_round_trip_drops_defaults_and_keeps_corrupt_files() {
+        let tmp = Tmp::new();
+        let base = tmp.path();
+        assert!(!threads_path(base).exists());
+        let loaded = MetaStore::load(base).unwrap();
+        assert_eq!(loaded, MetaStore::default());
+        assert!(!threads_path(base).exists());
+
+        let mut store = MetaStore::default();
+        let key = key_of(AgentKind::Codex, "s");
+        store.set_title(key.clone(), "  題  ", 4);
+        store.pin(key.clone(), 5);
+        store.threads.get_mut(&key).unwrap().order = Some(3);
+        store.snooze(key.clone(), 99, 6);
+        store.set_auto_settle(key.clone(), AutoSettle::Never, 7);
+        let other = key_of(AgentKind::Claude, "gone");
+        store.pin(other.clone(), 8);
+        store.unpin(other.clone(), 9);
+        assert!(store.threads.get(&other).is_none());
+
+        store.save(base).unwrap();
+        let loaded = MetaStore::load(base).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.threads.len(), 1);
+        assert_eq!(loaded.threads[&key].title.as_deref(), Some("題"));
+        assert_eq!(loaded.threads[&key].pin, Some(0));
+        assert_eq!(loaded.threads[&key].order, Some(3));
+        assert_eq!(loaded.threads[&key].placement, Placement::Snoozed { until: 99 });
+        assert_eq!(loaded.threads[&key].auto_settle, AutoSettle::Never);
+        assert_eq!(loaded.threads[&key].changed_at, 7);
+        let raw = fs::read_to_string(threads_path(base)).unwrap();
+        assert!(!raw.contains("gone"));
+        let names: Vec<_> = fs::read_dir(base.join(".hisyocode"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("threads.json")]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(threads_path(base)).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(base.join(".hisyocode")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let hand = r#"{"version":1,"threads":{"codex/blank":{},"codex/stamp":{"changed_at":5},"codex/kept":{"title":"kept","changed_at":1}}}"#;
+        let hand_base = Tmp::new();
+        fs::create_dir_all(hand_base.path().join(".hisyocode")).unwrap();
+        fs::write(threads_path(hand_base.path()), hand).unwrap();
+        let loaded = MetaStore::load(hand_base.path()).unwrap();
+        assert_eq!(loaded.threads.len(), 1);
+        assert_eq!(title_of(&loaded, &key_of(AgentKind::Codex, "kept")).as_deref(), Some("kept"));
+        assert_eq!(fs::read_to_string(threads_path(hand_base.path())).unwrap(), hand);
+
+        for body in [
+            b"{".as_slice(),
+            b"",
+            b"{\"version\":2,\"threads\":{}}",
+            &[0xff, 0xfe][..],
+        ] {
+            let dir = Tmp::new();
+            fs::create_dir_all(dir.path().join(".hisyocode")).unwrap();
+            fs::write(threads_path(dir.path()), body).unwrap();
+            assert_eq!(MetaStore::load(dir.path()).unwrap_err(), "corrupt threads file");
+            assert_eq!(fs::read(threads_path(dir.path())).unwrap(), body);
+        }
+
+        let blocked = Tmp::new();
+        fs::create_dir_all(threads_path(blocked.path())).unwrap();
+        assert_eq!(MetaStore::load(blocked.path()).unwrap_err(), "corrupt threads file");
+        assert!(threads_path(blocked.path()).is_dir());
+
+        let file_dir = Tmp::new();
+        fs::write(file_dir.path().join(".hisyocode"), b"x").unwrap();
+        assert!(store.save(file_dir.path()).is_err());
+        assert_eq!(fs::read(file_dir.path().join(".hisyocode")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn set_pins_reorders_and_restore_all_puts_them_back() {
+        let mut store = MetaStore::default();
+        let a = ThreadKey("codex/a".into());
+        let b = ThreadKey("codex/b".into());
+        let c = ThreadKey("codex/c".into());
+        store.pin(a.clone(), 1);
+        store.pin(b.clone(), 2);
+        store.pin(c.clone(), 3);
+        let before = [
+            store.threads[&a].pin,
+            store.threads[&b].pin,
+            store.threads[&c].pin,
+        ];
+        let undos = store.set_pins(&[c.clone(), a.clone(), b.clone()], 4);
+        assert_eq!(store.threads[&c].pin, Some(0));
+        assert_eq!(store.threads[&a].pin, Some(1));
+        assert_eq!(store.threads[&b].pin, Some(2));
+        store.restore_all(&undos);
+        assert_eq!(
+            [
+                store.threads[&a].pin,
+                store.threads[&b].pin,
+                store.threads[&c].pin,
+            ],
+            before
+        );
+    }
+
+    #[test]
+    fn settle_many_and_set_orders_can_be_undone() {
+        let mut store = MetaStore::default();
+        let a = ThreadKey("codex/a".into());
+        let b = ThreadKey("codex/b".into());
+        let undos = store.settle_many(&[a.clone(), b.clone()], 10);
+        assert!(matches!(store.threads[&a].placement, Placement::Settled { at: 10 }));
+        assert!(matches!(store.threads[&b].placement, Placement::Settled { at: 10 }));
+        store.restore_all(&undos);
+        assert!(!store.threads.contains_key(&a));
+        assert!(!store.threads.contains_key(&b));
+        let moved = store.set_orders(&[b.clone(), a.clone()], 11);
+        assert_eq!(store.threads[&b].order, Some(0));
+        assert_eq!(store.threads[&a].order, Some(1));
+        store.restore_all(&moved);
+        assert!(!store.threads.contains_key(&a));
+        assert!(!store.threads.contains_key(&b));
+    }
+
+    #[test]
+    fn delete_hides_from_sections_and_undo_restores() {
+        let mut session = bare(AgentKind::Codex, "gone");
+        session.title = Some("keep-the-log-title".into());
+        session.updated_at = Some(10);
+        let sessions = [session];
+        let key = key_of(AgentKind::Codex, "gone");
+        let mut store = MetaStore::default();
+        store.pin(key.clone(), 1);
+        assert_eq!(sections(&sessions, &store, 2).pinned, vec![key.clone()]);
+        let undo = store.delete(key.clone(), 3);
+        assert!(matches!(store.threads[&key].placement, Placement::Deleted { at: 3 }));
+        assert!(is_deleted(store.threads.get(&key)));
+        let got = sections(&sessions, &store, 4);
+        assert!(got.pinned.is_empty());
+        assert!(got.active.is_empty());
+        assert!(got.working.is_empty());
+        assert!(got.snoozed.is_empty());
+        assert!(got.settled.is_empty());
+        store.restore(&undo);
+        assert_eq!(sections(&sessions, &store, 5).pinned, vec![key.clone()]);
+        assert_eq!(store.threads[&key].pin, Some(0));
+    }
+
+    #[test]
+    fn project_groups_clusters_by_cwd_and_skips_deleted() {
+        let mut docs = bare(AgentKind::Claude, "docs-1");
+        docs.cwd = Some(PathBuf::from("/tmp/example/docs"));
+        docs.updated_at = Some(20);
+        let mut api = bare(AgentKind::Claude, "api-1");
+        api.cwd = Some(PathBuf::from("/tmp/example/api-server"));
+        api.updated_at = Some(10);
+        let mut gone = bare(AgentKind::Claude, "gone");
+        gone.cwd = Some(PathBuf::from("/tmp/example/docs"));
+        gone.updated_at = Some(30);
+        let mut other = bare(AgentKind::Claude, "loose");
+        other.updated_at = Some(5);
+        let sessions = [docs, api, gone, other];
+        let mut store = MetaStore::default();
+        store.delete(key_of(AgentKind::Claude, "gone"), 1);
+        let groups = project_groups(&sessions, &store);
+        let names: Vec<_> = groups.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["docs", "api-server", "その他"]);
+        assert_eq!(groups[0].1, vec![key_of(AgentKind::Claude, "docs-1")]);
+        assert_eq!(groups[1].1, vec![key_of(AgentKind::Claude, "api-1")]);
+        assert_eq!(groups[2].1, vec![key_of(AgentKind::Claude, "loose")]);
+        assert_eq!(project_label(&sessions[0]), "docs");
+        assert_eq!(project_label(&sessions[3]), "その他");
+    }
+}

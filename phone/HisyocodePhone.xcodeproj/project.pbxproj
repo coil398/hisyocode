@@ -1,0 +1,270 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A100000000000000000001 /* HisyocodePhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000001 /* HisyocodePhoneApp.swift */; };
+		A100000000000000000002 /* PairStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000002 /* PairStore.swift */; };
+		A100000000000000000003 /* Client.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000003 /* Client.swift */; };
+		A100000000000000000004 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000004 /* RootView.swift */; };
+		A100000000000000000005 /* FleetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000005 /* FleetView.swift */; };
+		A100000000000000000006 /* SecretaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000006 /* SecretaryView.swift */; };
+		A100000000000000000007 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000008 /* AppDelegate.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A200000000000000000001 /* HisyocodePhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HisyocodePhoneApp.swift; sourceTree = "<group>"; };
+		A200000000000000000002 /* PairStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairStore.swift; sourceTree = "<group>"; };
+		A200000000000000000003 /* Client.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Client.swift; sourceTree = "<group>"; };
+		A200000000000000000004 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		A200000000000000000005 /* FleetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetView.swift; sourceTree = "<group>"; };
+		A200000000000000000006 /* SecretaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretaryView.swift; sourceTree = "<group>"; };
+		A200000000000000000008 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		A200000000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A300000000000000000001 /* HisyocodePhone.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HisyocodePhone.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A400000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A500000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A500000000000000000002 /* HisyocodePhone */,
+				A500000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A500000000000000000002 /* HisyocodePhone */ = {
+			isa = PBXGroup;
+			children = (
+				A200000000000000000001 /* HisyocodePhoneApp.swift */,
+				A200000000000000000002 /* PairStore.swift */,
+				A200000000000000000003 /* Client.swift */,
+				A200000000000000000004 /* RootView.swift */,
+				A200000000000000000005 /* FleetView.swift */,
+				A200000000000000000006 /* SecretaryView.swift */,
+				A200000000000000000008 /* AppDelegate.swift */,
+				A200000000000000000007 /* Info.plist */,
+			);
+			path = HisyocodePhone;
+			sourceTree = "<group>";
+		};
+		A500000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A300000000000000000001 /* HisyocodePhone.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A600000000000000000001 /* HisyocodePhone */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A800000000000000000003 /* Build configuration list for PBXNativeTarget "HisyocodePhone" */;
+			buildPhases = (
+				A700000000000000000001 /* Sources */,
+				A400000000000000000001 /* Frameworks */,
+				A700000000000000000002 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HisyocodePhone;
+			productName = HisyocodePhone;
+			productReference = A300000000000000000001 /* HisyocodePhone.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A900000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+				TargetAttributes = {
+					A600000000000000000001 = {
+						CreatedOnToolsVersion = 15.0;
+					};
+				};
+			};
+			buildConfigurationList = A800000000000000000001 /* Build configuration list for PBXProject "HisyocodePhone" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ja;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				ja,
+				Base,
+			);
+			mainGroup = A500000000000000000001;
+			productRefGroup = A500000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A600000000000000000001 /* HisyocodePhone */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A700000000000000000002 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A700000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A100000000000000000001 /* HisyocodePhoneApp.swift in Sources */,
+				A100000000000000000002 /* PairStore.swift in Sources */,
+				A100000000000000000003 /* Client.swift in Sources */,
+				A100000000000000000004 /* RootView.swift in Sources */,
+				A100000000000000000005 /* FleetView.swift in Sources */,
+				A100000000000000000006 /* SecretaryView.swift in Sources */,
+				A100000000000000000007 /* AppDelegate.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A800000000000000000011 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		A800000000000000000012 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A800000000000000000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = HisyocodePhone/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = HISYOCODE;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.hisyocode.phone;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A800000000000000000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = HisyocodePhone/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = HISYOCODE;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.hisyocode.phone;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A800000000000000000001 /* Build configuration list for PBXProject "HisyocodePhone" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A800000000000000000011 /* Debug */,
+				A800000000000000000012 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A800000000000000000003 /* Build configuration list for PBXNativeTarget "HisyocodePhone" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A800000000000000000021 /* Debug */,
+				A800000000000000000022 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A900000000000000000001 /* Project object */;
+}

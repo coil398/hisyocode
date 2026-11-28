@@ -1,0 +1,35 @@
+# hisyocode
+
+アプリで始めたスレッドだけを出す。会話の確認・送信・承認ができるデスクトップアプリ。macOS / Linux / Windows で動く。Windows では WSL2 が必要。
+
+プロバイダーの認証は、各 CLI のログインか環境変数の API キー（`OPENAI_API_KEY` / `XAI_API_KEY`）だけ。他ツールの認証ファイルは読まない。クラウドエージェントの一覧は無い。
+
+**AIへ:** [AI.md](./AI.md) を読んで、書いてある手順を最後まで自分で実行する。人にコマンドをコピーさせない。実装の約束は [AGENTS.md](./AGENTS.md)。機能を変えたら [使い方](./crates/core/secretary-agent/skills/guide/docs/使い方.md) も同じターンで直す。
+
+```
+zsh scripts/setup.sh
+cargo run -p hisyocode
+```
+
+Command Line Tools が必要。Xcode 本体は不要。
+
+テストは `cargo test --workspace`。
+
+cargo workspace。
+
+| path | package |
+| --- | --- |
+| `crates/core` | `hisyocode-core` |
+| `crates/app-gpui` | `hisyocode` |
+| `crates/server` | `hisyocode-server` |
+| `crates/relay` | `hisyocode-relay` |
+
+`hisyocode` がデスクトップ。窓のタイトルは hisyocode。標準サイズは 960×720、最小は 720×480。左にスレッド一覧、右に詳細と会話と入力欄。上の ＋ で新規スレッド、検索または Ctrl+K でコマンドパレット、設定または Ctrl+, で、左のカテゴリと検索から各設定を開く。
+
+シェルは会話上部の `>_`、ログインはアプリ内の端末欄で操作する。詳しい操作は [使い方](./crates/core/secretary-agent/skills/guide/docs/使い方.md)。
+
+Rust は stable。gpui は新しい toolchain が要る。1.85 では足りない。Linux のビルド依存と、ディスプレイが無いときの確認は [AI.md](./AI.md)。
+
+バージョンは [semver](https://semver.org/lang/ja/)。正本はルート [Cargo.toml](./Cargo.toml) の `[workspace.package] version`。今は `0.8.43`。0.x は追加も直しも基本 PATCH。まとまった機能だけ MINOR。[変更](./CHANGELOG.md)。
+
+遠隔の待ち受けは IP とポートの HTTP。このサーバーは TLS を終端しない。HTTPS は `tailscale serve` か、自分のプロキシと証明書で手前に置く。平文の HTTP は、この PC、LAN、tailnet のように信頼できるネットワークだけで使う。

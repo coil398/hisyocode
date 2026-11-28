@@ -1,0 +1,1057 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, fill, outline, point, px, rgb, size, App, Bounds, ClickEvent, Context, CursorStyle,
+    FontFeatures, FontStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, ScrollWheelEvent, StrikethroughStyle, TextRun, UnderlineStyle, Window,
+};
+use hisyocode_core::agent::location::{HostOs, Location};
+use hisyocode_core::terminal::{
+    spawn_shell, ProjectDirectory, ProjectTerminal, Terminal, TerminalColor, TerminalCursorShape,
+    TerminalFlags, TerminalNamedColor,
+};
+use serde::{Deserialize, Serialize};
+
+use super::{input_field, Focus, InputField, RootView};
+use crate::theme::Theme;
+
+const REMOTE_MESSAGE: &str = "つないだ PC の端末は未対応";
+const MIN_HEIGHT: f32 = 112.;
+const ROW_HEIGHT: f32 = 18.;
+const FONT_SIZE: f32 = 12.;
+const RESIZE_HANDLE_HEIGHT: f32 = 6.;
+const TAB_BAR_HEIGHT: f32 = 32.;
+const OUTPUT_PADDING: f32 = 8.;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct PanelPrefs {
+    height: f32,
+}
+
+impl Default for PanelPrefs {
+    fn default() -> Self {
+        Self {
+            height: 240.,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ProjectTerminals {
+    projects: BTreeMap<String, Panel>,
+    drag: Option<(String, Pixels, f32)>,
+}
+
+#[derive(Default)]
+struct Panel {
+    open: bool,
+    prefs: PanelPrefs,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: usize,
+}
+
+struct Tab {
+    id: usize,
+    title: String,
+    terminal: ProjectTerminal,
+    selecting: bool,
+    wheel_pixels: f32,
+    size: Option<gpui::Size<Pixels>>,
+}
+
+impl Panel {
+    fn push(&mut self, terminal: ProjectTerminal, title: String) {
+        self.tabs.push(Tab {
+            id: self.next_id,
+            title,
+            terminal,
+            selecting: false,
+            wheel_pixels: 0.,
+            size: None,
+        });
+        self.next_id += 1;
+        self.active = self.tabs.len() - 1;
+        self.open = true;
+    }
+
+    fn close(&mut self, index: usize) -> Result<(), String> {
+        let mut tab = self.tabs.remove(index);
+        self.active =
+            (self.active - usize::from(index < self.active)).min(self.tabs.len().saturating_sub(1));
+        self.open = !self.tabs.is_empty();
+        tab.terminal.close()
+    }
+
+    fn spawn(&mut self, project: &ProjectDirectory) -> Result<(), String> {
+        let choice = project.shell()?;
+        let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
+        let terminal = ProjectTerminal::new(io);
+        let title = if matches!(choice.location, Location::Wsl { .. }) {
+            choice.label
+        } else {
+            choice.id
+        };
+        self.push(terminal, title);
+        Ok(())
+    }
+}
+
+impl ProjectTerminals {
+    pub(super) fn load(home: &Path) -> Self {
+        let path = home.join(".hisyocode/project-terminals.json");
+        let prefs = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, PanelPrefs>>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            projects: prefs
+                .into_iter()
+                .map(|(key, prefs)| {
+                    (
+                        key,
+                        Panel {
+                            prefs,
+                            ..Panel::default()
+                        },
+                    )
+                })
+                .collect(),
+            drag: None,
+        }
+    }
+
+    fn save(&self, home: &Path) -> Result<(), String> {
+        let dir = home.join(".hisyocode");
+        let prefs: BTreeMap<_, _> = self
+            .projects
+            .iter()
+            .map(|(key, panel)| (key, panel.prefs))
+            .collect();
+        let bytes = serde_json::to_vec(&prefs).map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let tmp = dir.join(format!(".project-terminals-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
+        std::fs::rename(tmp, dir.join("project-terminals.json")).map_err(|err| err.to_string())
+    }
+}
+
+impl RootView {
+    pub(super) fn terminal_remote(&self) -> bool {
+        if self.new_thread.open {
+            self.new_thread.remote.is_some()
+        } else {
+            self.remote_selected.is_some()
+        }
+    }
+
+    pub(super) fn terminal_project(&self) -> Result<ProjectDirectory, String> {
+        if self.terminal_remote() {
+            return Err(REMOTE_MESSAGE.into());
+        }
+        let cwd = if self.new_thread.open {
+            Some(Path::new(self.new_thread.cwd.trim()))
+        } else {
+            self.list
+                .selected_session()
+                .and_then(|session| session.cwd.as_deref())
+        }
+        .ok_or("フォルダを選ぶ")?;
+        let location = self.composer_location();
+        #[cfg(unix)]
+        let location = match (location, std::env::var("WSL_DISTRO_NAME")) {
+            (Location::Native, Ok(distro))
+                if cwd.is_absolute()
+                    && hisyocode_core::agent::location::unc_linux(&cwd.to_string_lossy())
+                        .is_none() =>
+            {
+                Location::Wsl { distro }
+            }
+            (location, _) => location,
+        };
+        ProjectDirectory::new(cwd, location)
+    }
+
+    fn visible_project_terminal(&self) -> Option<(&Panel, &Tab)> {
+        let key = self.terminal_project().ok()?.key();
+        let panel = self.project_terminals.projects.get(&key)?;
+        if !panel.open {
+            return None;
+        }
+        Some((panel, panel.tabs.get(panel.active)?))
+    }
+
+    pub(crate) fn project_terminal_open(&self) -> bool {
+        self.visible_project_terminal().is_some()
+    }
+
+    fn visible_project_tab_mut(&mut self) -> Option<&mut Tab> {
+        let key = self.terminal_project().ok()?.key();
+        let panel = self.project_terminals.projects.get_mut(&key)?;
+        if !panel.open {
+            return None;
+        }
+        panel.tabs.get_mut(panel.active)
+    }
+
+    pub(crate) fn active_login_terminal_ref(&self) -> Option<&Terminal> {
+        self.active_login_terminal.as_ref()
+            .and_then(|key| self.login_terminals.get(key))
+    }
+
+    pub(super) fn terminal_input_focused(&self) -> bool {
+        self.pending_confirm.is_none() && self.input_target() == Some(InputField::Terminal)
+    }
+
+    pub(super) fn write_terminal_key(&mut self, key: &str) -> Result<(), String> {
+        let application = self.focus == Focus::Terminal
+            && self.visible_project_terminal().is_some_and(|(_, tab)| tab.terminal.application_cursor());
+        let bytes = terminal_key(key, application).ok_or("unbound")?;
+        self.write_terminal_input(&bytes);
+        Ok(())
+    }
+
+    pub(super) fn write_terminal_input(&mut self, bytes: &[u8]) {
+        let result = if self.focus == Focus::LoginTerminal {
+            self.active_login_terminal.as_ref()
+                .and_then(|key| self.login_terminals.get_mut(key))
+                .map(|terminal| terminal.write(bytes))
+        } else {
+            self.visible_project_tab_mut().map(|tab| tab.terminal.write(bytes))
+        };
+        if let Some(Err(error)) = result {
+            self.last_error = Some(error);
+        }
+    }
+
+    pub(super) fn paste_project_terminal(&mut self, text: &str) {
+        if let Some(tab) = self.visible_project_tab_mut() {
+            if let Err(error) = tab.terminal.paste(text) {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn project_terminal_selection(&self) -> Option<String> {
+        self.visible_project_terminal().and_then(|(_, tab)| tab.terminal.selection())
+    }
+
+    pub(crate) fn project_terminal_text(&self) -> Option<String> {
+        self.visible_project_terminal().map(|(_, tab)| tab.terminal.text())
+    }
+
+    fn save_project_terminals(&self) -> Result<(), String> {
+        if let Some(home) = &self.term_base {
+            self.project_terminals.save(home)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_project_terminal(&mut self) -> Result<(), String> {
+        let project = self.terminal_project()?;
+        let panel = self
+            .project_terminals
+            .projects
+            .entry(project.key())
+            .or_default();
+        if panel.open {
+            panel.open = false;
+            self.focus_composer();
+        } else {
+            if panel.tabs.is_empty() {
+                panel.spawn(&project)?;
+            }
+            panel.open = true;
+            self.focus = Focus::Terminal;
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_project_terminal(&mut self) -> Result<(), String> {
+        let project = self.terminal_project()?;
+        self.project_terminals
+            .projects
+            .entry(project.key())
+            .or_default()
+            .spawn(&project)?;
+        self.focus = Focus::Terminal;
+        Ok(())
+    }
+
+    pub(super) fn poll_project_terminals(&mut self) -> bool {
+        let mut changed = false;
+        for panel in self.project_terminals.projects.values_mut() {
+            for tab in &mut panel.tabs {
+                match tab.terminal.poll_changed() {
+                    Ok(output_changed) => changed |= output_changed,
+                    Err(error) => {
+                        tab.terminal.finish_with_error(&error);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(super) fn resize_project_terminal(&mut self, window: &Window, chat_width: f32) {
+        let Ok(project) = self.terminal_project() else {
+            return;
+        };
+        let Some(panel) = self.project_terminals.projects.get_mut(&project.key()) else {
+            return;
+        };
+        if !panel.open {
+            return;
+        }
+        let Some(tab) = panel.tabs.get_mut(panel.active) else {
+            return;
+        };
+        let theme = Theme::current();
+        tab.terminal.set_default_colors(theme.fg[0], theme.log);
+        let width = chat_width - 2. * OUTPUT_PADDING;
+        let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window))
+            - TAB_BAR_HEIGHT
+            - RESIZE_HANDLE_HEIGHT;
+        let bounds = size(px(width), px(height));
+        if width <= 0. || tab.size == Some(bounds) {
+            return;
+        }
+        let advance = f32::from(cell_width(window));
+        let cols = (width / advance).floor().clamp(2., 32767.) as u16;
+        let rows = (height / ROW_HEIGHT).floor().clamp(1., 32767.) as u16;
+        tab.size = Some(bounds);
+        if let Err(error) = tab.terminal.resize(cols, rows, advance.round() as u16, ROW_HEIGHT as u16) {
+            self.last_error = Some(error);
+        }
+    }
+
+    pub(super) fn render_terminal_toggle(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = Theme::current();
+        if self.terminal_remote() {
+            return div()
+                .flex_shrink_0()
+                .text_size(crate::theme::TEXT_MICRO)
+                .text_color(rgb(theme.fg[1]))
+                .child(REMOTE_MESSAGE)
+                .into_any_element();
+        }
+        if self.terminal_project().is_err() {
+            return div().into_any_element();
+        }
+        let open = self.visible_project_terminal().is_some();
+        let label = format!("ターミナル  {}", crate::keys::plus("`"));
+        super::toolbar_button("project-terminal-toggle", ">_", &label, theme)
+            .when(open, |button| button.text_color(rgb(theme.accent)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let _ = this.dispatch("terminal.toggle");
+                this.ensure_focus(cx).focus(window);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn drag_terminal(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
+        let Some((key, start, height)) = &self.project_terminals.drag else {
+            return false;
+        };
+        if !event.dragging() {
+            self.finish_terminal_drag();
+            return false;
+        }
+        if let Some(panel) = self.project_terminals.projects.get_mut(key) {
+            let delta = f32::from(*start - event.position.y);
+            panel.prefs.height = (height + delta).clamp(MIN_HEIGHT, max_height(window));
+        }
+        true
+    }
+
+    pub(super) fn finish_terminal_drag(&mut self) {
+        if let Some(tab) = self.visible_project_tab_mut() {
+            tab.selecting = false;
+        }
+        if self.project_terminals.drag.take().is_some() {
+            if let Err(err) = self.save_project_terminals() {
+                self.last_error = Some(err);
+            }
+        }
+    }
+
+    pub(super) fn render_project_terminal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some((panel, tab)) = self.visible_project_terminal() else {
+            return div().into_any_element();
+        };
+        let theme = Theme::current();
+        let key = self.terminal_project().expect("visible project").key();
+        let drag_key = key.clone();
+        let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));
+
+
+        div()
+            .id("project-terminal")
+            .debug_selector(|| "project-terminal".into())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .min_w_0()
+            .w_full()
+            .h(px(height))
+            .bg(rgb(theme.log))
+            .child(
+                div()
+                    .id("terminal-resize")
+                    .h(px(RESIZE_HANDLE_HEIGHT))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(theme.line_strong))
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .hover(|bar| bar.bg(rgb(theme.accent)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                            this.project_terminals.drag =
+                                Some((drag_key.clone(), event.position.y, height));
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(TAB_BAR_HEIGHT))
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_2()
+                    .pb_1()
+                    .child(
+                        div()
+                            .id("terminal-tabs")
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .gap_1()
+                            .children(panel.tabs.iter().enumerate().map(|(index, tab)| {
+                                let key = key.clone();
+                                let close_key = key.clone();
+                                div()
+                                    .id(("terminal-tab", tab.id))
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .rounded(crate::theme::R_SM)
+                                    .bg(rgb(if panel.active == index {
+                                        theme.bg[2]
+                                    } else {
+                                        theme.log
+                                    }))
+                                    .child(
+                                        div()
+                                            .id(("terminal-select", tab.id))
+                                            .px_2()
+                                            .py_1()
+                                            .cursor_pointer()
+                                            .text_size(crate::theme::TEXT_XS)
+                                            .child(tab.title.clone())
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, window, cx| {
+                                                    if let Some(panel) = this
+                                                        .project_terminals
+                                                        .projects
+                                                        .get_mut(&key)
+                                                    {
+                                                        panel.active = index;
+                                                        this.focus = Focus::Terminal;
+                                                        this.ensure_focus(cx).focus(window);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        super::toolbar_button(
+                                            ("terminal-close", tab.id),
+                                            "×",
+                                            "タブを閉じる",
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                if let Some(panel) = this
+                                                    .project_terminals
+                                                    .projects
+                                                    .get_mut(&close_key)
+                                                {
+                                                    let result = panel.close(index);
+                                                    if !panel.open {
+                                                        this.focus_composer();
+                                                    }
+                                                    this.last_error = result.err();
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                            })),
+                    )
+                    .child(
+                        super::toolbar_button("terminal-add", "+", "タブを追加", theme).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                let _ = this.dispatch("terminal.add");
+                                this.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(super::command_button(cx, "composer.citeTerminal", "端末抜粋を入れる", theme))
+                    .child(
+                        super::toolbar_button("terminal-hide", "—", "ターミナルを隠す", theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let _ = this.dispatch("terminal.toggle");
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(self.render_terminal_grid(tab, window, cx))
+            .into_any_element()
+    }
+
+    fn render_terminal_grid(&self, tab: &Tab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let width = cell_width(window);
+        let content = tab.terminal.content();
+        let cursor = content.cursor.point;
+        let cursor_row = (cursor.line.0 + content.display_offset as i32).max(0);
+        let focused = self.focus == Focus::Terminal && window.is_window_active();
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let prepaint_bounds = bounds.clone();
+        let mouse_down_bounds = bounds.clone();
+        let entity = cx.entity();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .mx(px(OUTPUT_PADDING))
+            .relative()
+            .overflow_hidden()
+            .id(("terminal-grid", tab.id))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.focus = Focus::Terminal;
+                this.ensure_focus(cx).focus(window);
+                if let Some(tab) = this.visible_project_tab_mut() {
+                    let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), width);
+                    tab.selecting = true;
+                    tab.terminal.select(row, col, right, false);
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some(tab) = this.visible_project_tab_mut() {
+                    if tab.selecting && event.pressed_button == Some(MouseButton::Left) {
+                        let (row, col, right) = mouse_cell(event.position, bounds.get(), width);
+                        tab.terminal.select(row, col, right, true);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                if let Some(tab) = this.visible_project_tab_mut() {
+                    tab.wheel_pixels += f32::from(event.delta.pixel_delta(px(ROW_HEIGHT)).y);
+                    let lines = (tab.wheel_pixels / ROW_HEIGHT) as i32;
+                    tab.wheel_pixels -= lines as f32 * ROW_HEIGHT;
+                    if lines != 0 {
+                        tab.terminal.scroll(lines);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .child(canvas(
+                move |bounds, _, _| prepaint_bounds.set(bounds),
+                move |bounds, (), window, cx| {
+                    entity.update(cx, |root, cx| {
+                        if let Some((_, tab)) = root.visible_project_terminal() {
+                            paint_grid(&tab.terminal, theme, focused, bounds, width, window, cx);
+                        }
+                    });
+                },
+            ).size_full())
+            .when(self.focus == Focus::Terminal, |body| body.child(
+                div()
+                    .absolute()
+                    .left(width * cursor.column.0 as f32)
+                    .top(px(ROW_HEIGHT * cursor_row as f32))
+                    .right_0()
+                    .font_family(terminal_font())
+                    .text_size(px(FONT_SIZE))
+                    .line_height(px(ROW_HEIGHT))
+                    .child(input_field(&self.text_input, InputField::Terminal, "", "", cx)),
+            ))
+    }
+}
+
+fn mouse_cell(position: Point<Pixels>, bounds: Bounds<Pixels>, width: Pixels) -> (usize, usize, bool) {
+    let x = f32::from(position.x - bounds.left()).max(0.) / f32::from(width);
+    let y = f32::from(position.y - bounds.top()).max(0.) / ROW_HEIGHT;
+    (y as usize, x as usize, x.fract() >= 0.5)
+}
+
+fn cell_width(window: &Window) -> Pixels {
+    let text = window.text_system();
+    let font = text.resolve_font(&gpui::font(terminal_font()));
+    text.advance(font, px(FONT_SIZE), 'M')
+        .map_or(px(7.2), |size| size.width.max(px(1.)))
+}
+
+
+fn terminal_font() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Consolas"
+    } else if cfg!(target_os = "linux") {
+        "DejaVu Sans Mono"
+    } else {
+        crate::theme::font_mono()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextStyle {
+    color: u32,
+    flags: TerminalFlags,
+}
+
+struct TextSpan {
+    origin: Point<Pixels>,
+    end_col: usize,
+    style: TextStyle,
+    ascii: bool,
+    text: String,
+}
+
+fn paint_grid(
+    terminal: &ProjectTerminal,
+    theme: Theme,
+    focused: bool,
+    bounds: Bounds<Pixels>,
+    width: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use TerminalCursorShape::*;
+
+    let content = terminal.content();
+    let cursor = content.cursor;
+    let cursor_color = rgb(terminal.color(TerminalColor::Named(TerminalNamedColor::Cursor)));
+    let default_bg = terminal.color(TerminalColor::Named(TerminalNamedColor::Background));
+    if default_bg != theme.log {
+        window.paint_quad(fill(bounds, rgb(default_bg)));
+    }
+    let mut spans: Vec<TextSpan> = Vec::new();
+    let mut cursor_outline = None;
+    let mut cursor_fill = None;
+    for cell in content.display_iter {
+        let col = cell.point.column.0;
+        let row = cell.point.line.0 + content.display_offset as i32;
+        let origin = bounds.origin + point(width * col as f32, px(ROW_HEIGHT * row as f32));
+        let cell_bounds = Bounds::new(origin, size(width, px(ROW_HEIGHT)));
+        let flags = cell.flags;
+        let mut fg = terminal.color(cell.fg);
+        let mut bg = terminal.color(cell.bg);
+        if flags.contains(TerminalFlags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if content.selection.is_some_and(|selection| selection.contains_cell(&cell, cursor.point, cursor.shape)) {
+            fg = theme.on_accent;
+            bg = theme.accent;
+        }
+
+        if bg != default_bg {
+            window.paint_quad(fill(cell_bounds, rgb(bg)));
+        }
+        let wide = flags.contains(TerminalFlags::WIDE_CHAR);
+        if cell.point == cursor.point && cursor.shape != Hidden {
+            let cursor_width = if wide { width * 2. } else { width };
+            let cursor_bounds = Bounds::new(origin, size(cursor_width, px(ROW_HEIGHT)));
+            match cursor.shape {
+                Block if focused => {
+                    cursor_fill = Some(cursor_bounds);
+                    fg = bg;
+                }
+                Beam if focused => {
+                    cursor_fill = Some(Bounds::new(origin, size(px(2.), px(ROW_HEIGHT))));
+                }
+                Underline if focused => {
+                    let bottom = origin + point(px(0.), px(ROW_HEIGHT - 2.));
+                    cursor_fill = Some(Bounds::new(bottom, size(cursor_width, px(2.))));
+                }
+                _ => cursor_outline = Some(cursor_bounds),
+            }
+        }
+        let decorations = TerminalFlags::ALL_UNDERLINES | TerminalFlags::STRIKEOUT;
+        if flags.intersects(TerminalFlags::WIDE_CHAR_SPACER | TerminalFlags::LEADING_WIDE_CHAR_SPACER | TerminalFlags::HIDDEN)
+            || (cell.c == ' ' && cell.zerowidth().is_none() && !flags.intersects(decorations))
+        {
+            continue;
+        }
+        let style = TextStyle {
+            color: fg,
+            flags: flags & (TerminalFlags::BOLD_ITALIC | TerminalFlags::DIM | decorations),
+        };
+        let ascii = cell.c.is_ascii() && cell.zerowidth().is_none();
+        if let Some(last) = spans.last_mut().filter(|last| {
+            ascii && last.ascii && last.end_col == col && last.origin.y == origin.y && last.style == style
+        }) {
+            last.text.push(cell.c);
+            last.end_col += 1;
+        } else {
+            let mut text = String::from(cell.c);
+            if let Some(marks) = cell.zerowidth() {
+                text.extend(marks);
+            }
+            spans.push(TextSpan { origin, end_col: col + 1, style, ascii, text });
+        }
+    }
+
+    if let Some(bounds) = cursor_fill {
+        window.paint_quad(fill(bounds, cursor_color));
+    }
+    let mut font = gpui::font(terminal_font());
+    font.features = FontFeatures::disable_ligatures();
+    let text_system = window.text_system().clone();
+    for span in spans {
+        let flags = span.style.flags;
+        let mut font = font.clone();
+        if flags.contains(TerminalFlags::BOLD) {
+            font.weight = FontWeight::BOLD;
+        }
+        if flags.contains(TerminalFlags::ITALIC) {
+            font.style = FontStyle::Italic;
+        }
+        let mut color: gpui::Hsla = rgb(span.style.color).into();
+        if flags.contains(TerminalFlags::DIM) {
+            color.a = 0.66;
+        }
+        let run = TextRun {
+            len: span.text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: flags.intersects(TerminalFlags::ALL_UNDERLINES).then_some(UnderlineStyle {
+                color: None,
+                thickness: px(1.),
+                wavy: flags.contains(TerminalFlags::UNDERCURL),
+            }),
+            strikethrough: flags.contains(TerminalFlags::STRIKEOUT).then_some(StrikethroughStyle {
+                color: None,
+                thickness: px(1.),
+            }),
+        };
+        let line = text_system.shape_line(span.text.into(), px(FONT_SIZE), &[run], span.ascii.then_some(width));
+        let _ = line.paint(span.origin, px(ROW_HEIGHT), window, cx);
+    }
+    if let Some(bounds) = cursor_outline {
+        window.paint_quad(outline(bounds, cursor_color, gpui::BorderStyle::Solid));
+    }
+}
+
+fn terminal_key(stroke: &str, application_cursor: bool) -> Option<Vec<u8>> {
+    let (modifiers, key) = stroke.rsplit_once('-').unwrap_or(("", stroke));
+    let mut shift = false;
+    let mut alt = false;
+    let mut ctrl = false;
+    for modifier in modifiers.split('-').filter(|part| !part.is_empty()) {
+        match modifier {
+            "shift" => shift = true,
+            "alt" => alt = true,
+            "ctrl" => ctrl = true,
+            _ => return None,
+        }
+    }
+    let parameter = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
+    let letter = match key {
+        "up" => Some('A'),
+        "down" => Some('B'),
+        "right" => Some('C'),
+        "left" => Some('D'),
+        "home" => Some('H'),
+        "end" => Some('F'),
+        "f1" => Some('P'),
+        "f2" => Some('Q'),
+        "f3" => Some('R'),
+        "f4" => Some('S'),
+        _ => None,
+    };
+    if let Some(letter) = letter {
+        return Some(if parameter != 1 {
+            format!("\x1b[1;{parameter}{letter}").into_bytes()
+        } else if application_cursor || matches!(letter, 'P'..='S') {
+            vec![b'\x1b', b'O', letter as u8]
+        } else {
+            vec![b'\x1b', b'[', letter as u8]
+        });
+    }
+
+    let number = match key {
+        "insert" => 2,
+        "delete" => 3,
+        "pageup" => 5,
+        "pagedown" => 6,
+        "f5" => 15,
+        "f6" => 17,
+        "f7" => 18,
+        "f8" => 19,
+        "f9" => 20,
+        "f10" => 21,
+        "f11" => 23,
+        "f12" => 24,
+        _ => 0,
+    };
+    if number != 0 {
+        return Some(if parameter == 1 {
+            format!("\x1b[{number}~").into_bytes()
+        } else {
+            format!("\x1b[{number};{parameter}~").into_bytes()
+        });
+    }
+
+    let mut bytes = Vec::new();
+    if alt {
+        bytes.push(b'\x1b');
+    }
+    let byte = match key {
+        "enter" => b'\r',
+        "backspace" if ctrl => b'\x08',
+        "backspace" => b'\x7f',
+        "tab" if shift => {
+            bytes.extend(b"\x1b[Z");
+            return Some(bytes);
+        }
+        "tab" => b'\t',
+        "escape" => b'\x1b',
+        "space" if ctrl => 0,
+        _ => match key.as_bytes() {
+            [letter @ b'a'..=b'z'] if ctrl => letter - b'a' + 1,
+            [letter @ b'a'..=b'z'] if alt && shift => letter.to_ascii_uppercase(),
+            [letter @ b'a'..=b'z'] if alt => *letter,
+            _ => return None,
+        },
+    };
+    bytes.push(byte);
+    Some(bytes)
+}
+
+fn max_height(window: &Window) -> f32 {
+    (f32::from(window.viewport_size().height) * 0.65).max(MIN_HEIGHT)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    use hisyocode_core::terminal::{MemoryShell, ShellIo};
+
+    use super::*;
+
+    #[test]
+    fn terminal_keys_encode_xterm_sequences() {
+        let cases: &[(&str, bool, &[u8])] = &[
+            ("up", false, b"\x1b[A"),
+            ("down", true, b"\x1bOB"),
+            ("left", true, b"\x1bOD"),
+            ("right", false, b"\x1b[C"),
+            ("ctrl-left", true, b"\x1b[1;5D"),
+            ("alt-shift-right", false, b"\x1b[1;4C"),
+            ("home", false, b"\x1b[H"),
+            ("end", true, b"\x1bOF"),
+            ("pageup", false, b"\x1b[5~"),
+            ("pagedown", false, b"\x1b[6~"),
+            ("f1", false, b"\x1bOP"),
+            ("f4", false, b"\x1bOS"),
+            ("f5", false, b"\x1b[15~"),
+            ("shift-f12", true, b"\x1b[24;2~"),
+            ("ctrl-c", false, b"\x03"),
+            ("ctrl-k", false, b"\x0b"),
+            ("ctrl-v", false, b"\x16"),
+            ("alt-x", false, b"\x1bx"),
+            ("alt-shift-x", false, b"\x1bX"),
+            ("enter", false, b"\r"),
+            ("tab", false, b"\t"),
+            ("shift-tab", false, b"\x1b[Z"),
+            ("backspace", false, b"\x7f"),
+            ("escape", false, b"\x1b"),
+        ];
+        for &(key, application, expected) in cases {
+            assert_eq!(terminal_key(key, application).as_deref(), Some(expected), "{key}");
+        }
+        assert!(terminal_key("a", false).is_none());
+        assert!(terminal_key("日本語", false).is_none());
+        assert!(terminal_key("cmd-c", false).is_none());
+    }
+
+    #[gpui::test]
+    fn project_terminal_receives_control_keys_and_committed_ime_text(cx: &mut gpui::TestAppContext) {
+        use gpui::{ElementInputHandler, InputHandler};
+        use std::sync::Mutex;
+
+        struct InputSpy(Arc<Mutex<Vec<u8>>>);
+        impl ShellIo for InputSpy {
+            fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(())
+            }
+            fn read(&mut self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.new_thread.open = true;
+            root.new_thread.cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+            root.focus = Focus::Terminal;
+            let project = root.terminal_project().unwrap();
+            let terminal = ProjectTerminal::new(Box::new(InputSpy(written.clone())));
+            root.project_terminals.projects.entry(project.key()).or_default().push(terminal, "sh".into());
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_keystrokes("a ctrl-k left");
+        assert_eq!(written.lock().unwrap().as_slice(), b"a\x0b\x1b[D");
+
+        let mut input = ElementInputHandler::new(Bounds::default(), view);
+        cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(None, "日本", None, window, cx);
+            assert_eq!(written.lock().unwrap().as_slice(), b"a\x0b\x1b[D");
+            input.replace_text_in_range(None, "日本語", window, cx);
+        });
+        assert_eq!(written.lock().unwrap().as_slice(), "a\x0b\x1b[D日本語".as_bytes());
+    }
+
+    #[test]
+    fn legacy_open_terminal_loads_closed_and_saves_only_height() {
+        let home = super::super::tests::temp_home("terminal-panel-prefs");
+        let path = home.join(".hisyocode/project-terminals.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"project":{"open":true,"height":312.0}}"#).unwrap();
+
+        let mut terminals = ProjectTerminals::load(&home);
+        let panel = terminals.projects.get_mut("project").unwrap();
+        assert!(!panel.open);
+        assert!(panel.tabs.is_empty());
+        assert_eq!(panel.prefs.height, 312.);
+        panel.push(ProjectTerminal::new(Box::new(MemoryShell::default())), "shell".into());
+        assert!(panel.open);
+        terminals.save(&home).unwrap();
+
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"project": {"height": 312.0}}));
+        assert!(!ProjectTerminals::load(&home).projects["project"].open);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn threads_and_fresh_view_share_the_same_project_terminal() {
+        let mut first = super::super::tests::session("first", "端末", hisyocode_core::session::TurnStatus::Completed);
+        first.cwd = Some("/project/one".into());
+        let mut second = first.clone();
+        second.id.0 = "second".into();
+        let mut other = second.clone();
+        other.id.0 = "other".into();
+        other.cwd = Some("/project/two".into());
+
+        let mut root = RootView::with_sessions(vec![first, second, other]);
+        root.list.select(0);
+        let project = root.terminal_project().unwrap();
+        let terminal = ProjectTerminal::new(Box::new(MemoryShell::default()));
+        root.project_terminals
+            .projects
+            .entry(project.key())
+            .or_default()
+            .push(terminal, "shared".into());
+
+        root.list.select(1);
+        assert_eq!(root.visible_project_terminal().unwrap().1.title, "shared");
+        root.dispatch("thread.settle").unwrap();
+        assert_eq!(root.visible_project_terminal().unwrap().1.title, "shared");
+        root.list.select(2);
+        assert!(!root.project_terminal_open());
+        root.new_thread.open = true;
+        root.new_thread.cwd = "/project/one".into();
+        assert_eq!(root.visible_project_terminal().unwrap().1.title, "shared");
+        root.handle_key("ctrl-`").unwrap();
+        assert!(!root.project_terminal_open());
+        root.handle_key("ctrl-`").unwrap();
+        assert_eq!(root.visible_project_terminal().unwrap().1.title, "shared");
+    }
+
+    #[test]
+    fn closing_a_tab_closes_its_shell_and_selects_a_neighbor() {
+        struct CloseSpy(Arc<AtomicBool>);
+        impl ShellIo for CloseSpy {
+            fn write(&mut self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn read(&mut self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn close(&mut self) -> Result<(), String> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let mut panel = Panel::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let first = ProjectTerminal::new(Box::new(CloseSpy(closed.clone())));
+        panel.push(first, "sh".into());
+        panel.push(ProjectTerminal::new(Box::new(MemoryShell::default())), "zsh".into());
+        assert_eq!(panel.tabs[panel.active].title, "zsh");
+        panel.close(0).unwrap();
+        assert!(closed.load(Ordering::Relaxed));
+        assert_eq!(panel.tabs[panel.active].title, "zsh");
+        panel.close(0).unwrap();
+        assert!(!panel.open);
+        assert!(panel.tabs.is_empty());
+    }
+
+    #[test]
+    fn project_visibility_and_height_round_trip_separately() {
+        let home =
+            std::env::temp_dir().join(format!("hisyocode-terminal-prefs-{}", std::process::id()));
+        let mut state = ProjectTerminals::default();
+        let first = state.projects.entry("native:/one".into()).or_default();
+        first.open = true;
+        first.prefs.height = 333.;
+        state
+            .projects
+            .entry("native:/two".into())
+            .or_default()
+            .prefs
+            .height = 456.;
+        state.save(&home).unwrap();
+        let restored = ProjectTerminals::load(&home);
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(!restored.projects["native:/one"].open);
+        assert_eq!(restored.projects["native:/one"].prefs.height, 333.);
+        assert!(!restored.projects["native:/two"].open);
+        assert_eq!(restored.projects["native:/two"].prefs.height, 456.);
+    }
+}

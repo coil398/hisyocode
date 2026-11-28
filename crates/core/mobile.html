@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="HISYOCODE" />
+<meta name="theme-color" content="#0b0c0f" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<title>HISYOCODE</title>
+<style>
+  :root {
+    --bg: #0b0c0f;
+    --fg: #e8e9ed;
+    --card: #13141a;
+    --muted: #1b1d24;
+    --dim: #8b8f9a;
+    --run: #3ecf9a;
+    --wait: #5ec4d6;
+    --err: #d46a6a;
+    --idle: #6d7380;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 -apple-system, "Hiragino Sans", sans-serif; }
+  body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  header { display: flex; align-items: center; gap: 8px; padding: 12px 16px 8px; }
+  header b { letter-spacing: .18em; font-size: 11px; color: var(--dim); }
+  .tabs { display: flex; gap: 4px; padding: 0 12px 8px; }
+  .tabs button, .btn { border: 0; background: transparent; color: var(--dim); font: inherit; padding: 8px 12px; border-radius: 8px; }
+  .tabs button.on, .btn.pri { background: var(--muted); color: var(--fg); }
+  .btn.pri { background: #6ee7d2; color: #0b0c0f; font-weight: 600; }
+  .btn.ghost { background: var(--muted); color: var(--fg); }
+  ul { list-style: none; margin: 0; padding: 0 10px 88px; }
+  li { background: var(--card); border-radius: 12px; padding: 12px; margin: 0 0 8px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 8px; height: 8px; border-radius: 99px; background: var(--idle); flex: none; }
+  .dot.run { background: var(--run); }
+  .dot.wait { background: var(--wait); }
+  .dot.err { background: var(--err); }
+  .name { font-weight: 600; }
+  .meta { color: var(--dim); font-size: 12px; }
+  .task { margin: 6px 0 0; font-size: 13px; color: #c9ccd3; }
+  .goal { color: var(--wait); font-size: 12px; margin-top: 4px; }
+  #detail { display: none; position: fixed; inset: 0; background: var(--bg); z-index: 5; padding-top: env(safe-area-inset-top); }
+  #detail.on { display: flex; flex-direction: column; }
+  #dbody { flex: 1; overflow: auto; padding: 12px; }
+  .bubble { background: var(--card); border-radius: 12px; padding: 10px 12px; margin: 0 0 8px; font-size: 14px; white-space: pre-wrap; }
+  .bubble.user { background: var(--muted); }
+  .who { font-size: 11px; color: var(--dim); margin-bottom: 4px; }
+  #composer { display: flex; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: var(--bg); }
+  #composer input, #sinput { flex: 1; min-width: 0; height: 42px; border: 0; border-radius: 10px; background: var(--muted); color: var(--fg); padding: 0 12px; font: inherit; }
+  .permit { background: #152028; border-radius: 12px; padding: 10px; margin-bottom: 10px; }
+  #sec { display: none; padding: 0 12px 88px; }
+  #sec.on { display: block; }
+  .hint { color: var(--dim); font-size: 12px; padding: 8px 16px; }
+</style>
+<body>
+  <header>
+    <b>HISYOCODE</b>
+    <span class="meta" id="stat"></span>
+  </header>
+  <div class="tabs">
+    <button class="on" id="tFleet" type="button">席</button>
+    <button id="tSec" type="button">秘書</button>
+  </div>
+  <p class="hint" id="hint" hidden>同じWi-Fiで、Macのhisyocodeを開いてください。Safariなら共有 → ホーム画面に追加。</p>
+  <ul id="list"></ul>
+  <div id="sec"></div>
+  <div id="detail">
+    <header>
+      <button class="btn ghost" id="back" type="button">戻る</button>
+      <div>
+        <div class="name" id="dname"></div>
+        <div class="meta" id="dmeta"></div>
+      </div>
+    </header>
+    <div id="dbody"></div>
+    <form id="composer">
+      <input id="dinput" autocomplete="off" placeholder="送る" />
+      <button class="btn pri" type="submit">送る</button>
+    </form>
+  </div>
+<script>
+const ST = { running: "実行中", waiting: "待ち", idle: "待機", error: "エラー", watching: "監視", done: "完了" };
+const DOT = { running: "run", waiting: "wait", error: "err" };
+let seats = [];
+let cur = null;
+let tab = "fleet";
+
+function api(path, opt) {
+  const base = opt || {};
+  return fetch(path, Object.assign({}, base, { credentials: "same-origin" })).then(async (r) => {
+    const t = await r.text();
+    if (!r.ok) throw new Error(t || r.status);
+    try { return JSON.parse(t); } catch { throw new Error(t || r.status); }
+  });
+}
+
+function isMain(a) { return !a.parentId; }
+
+function paintList() {
+  const el = document.getElementById("list");
+  const mains = seats.filter(isMain);
+  el.innerHTML = mains.map((a) => `
+    <li data-id="${a.id}">
+      <div class="row">
+        <span class="dot ${DOT[a.status] || ""}"></span>
+        <span class="name">${esc(a.name)}</span>
+        <span class="meta">${ST[a.status] || a.status}</span>
+      </div>
+      <div class="task">${esc(a.task || "—")}</div>
+      ${a.goal ? `<div class="goal">ゴール ${esc(a.goal)}</div>` : ""}
+      ${a.permit && a.permit.kind ? `<div class="goal">承認待ち ${esc(a.permit.title)}</div>` : ""}
+    </li>`).join("") || `<p class="hint">席がない</p>`;
+  el.querySelectorAll("li").forEach((n) => n.onclick = () => openSeat(n.dataset.id));
+  document.getElementById("stat").textContent = mains.length ? mains.length + " 席" : "";
+}
+
+async function openSeat(id) {
+  cur = seats.find((s) => s.id === id) || { id };
+  document.getElementById("detail").classList.add("on");
+  document.getElementById("dname").textContent = cur.name || "…";
+  document.getElementById("dmeta").textContent = (cur.runtime || "") + " · " + (ST[cur.status] || "");
+  document.getElementById("dbody").innerHTML = "<p class='hint'>読み込み</p>";
+  try {
+    const d = await api("/api/seat?id=" + encodeURIComponent(id));
+    if (d) cur = d;
+  } catch (e) {
+    document.getElementById("dbody").innerHTML = `<p class="hint">${esc(String(e))}</p>`;
+    return;
+  }
+  document.getElementById("dname").textContent = cur.name || id;
+  document.getElementById("dmeta").textContent = [cur.runtime, cur.model, ST[cur.status]].filter(Boolean).join(" · ");
+  const turns = (cur.turns && cur.turns.length) ? cur.turns : (cur.logs || []).map((l) => ({ role: l.role || "assistant", text: l.text }));
+  const permit = cur.permit && cur.permit.kind ? `
+    <div class="permit">
+      <div class="who">承認待ち</div>
+      <div>${esc(cur.permit.title)}</div>
+      <div class="meta">${esc(cur.permit.detail || "")}</div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn pri" data-a="allow">認める</button>
+        <button class="btn ghost" data-a="always">常に</button>
+        <button class="btn ghost" data-a="deny">拒否</button>
+      </div>
+    </div>` : "";
+  document.getElementById("dbody").innerHTML = permit + turns.slice(-40).map((t) => `
+    <div class="bubble ${t.role === "user" ? "user" : ""}">
+      <div class="who">${t.role === "user" ? "あなた" : "AI"}</div>
+      ${esc(t.text || "")}
+    </div>`).join("") || "<p class='hint'>履歴なし</p>";
+  document.getElementById("dbody").querySelectorAll("[data-a]").forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await api("/api/permit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            runtime: cur.runtime, sessionId: cur.sessionId, cwd: cur.cwd,
+            action: b.dataset.a, callId: (cur.permit && cur.permit.callId) || "",
+          }),
+        });
+        openSeat(cur.id);
+      } catch (e) { alert(e.message || e); }
+    };
+  });
+  document.getElementById("dbody").scrollTop = 9e9;
+}
+
+document.getElementById("back").onclick = () => document.getElementById("detail").classList.remove("on");
+document.getElementById("composer").onsubmit = async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("dinput");
+  const text = input.value.trim();
+  if (!text || !cur) return;
+  input.value = "";
+  try {
+    await api("/api/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runtime: cur.runtime, sessionId: cur.sessionId, cwd: cur.cwd, text }),
+    });
+    openSeat(cur.id);
+  } catch (err) { alert(err.message || err); }
+};
+
+document.getElementById("tFleet").onclick = () => {
+  tab = "fleet";
+  document.getElementById("tFleet").classList.add("on");
+  document.getElementById("tSec").classList.remove("on");
+  document.getElementById("list").style.display = "";
+  document.getElementById("sec").classList.remove("on");
+};
+document.getElementById("tSec").onclick = async () => {
+  tab = "sec";
+  document.getElementById("tSec").classList.add("on");
+  document.getElementById("tFleet").classList.remove("on");
+  document.getElementById("list").style.display = "none";
+  const box = document.getElementById("sec");
+  box.classList.add("on");
+  let chat = [];
+  try {
+    const st = await api("/api/secretary");
+    chat = st.chat || st.messages || [];
+  } catch {}
+  box.innerHTML = `
+    <div id="schat">${(chat.slice(-20)).map((m) => `<div class="bubble ${m.role === "user" ? "user" : ""}"><div class="who">${m.role === "user" ? "あなた" : "秘書"}</div>${esc(m.text || "")}</div>`).join("")}</div>
+    <form id="sform" class="row" style="margin-top:8px">
+      <input id="sinput" placeholder="秘書に話す" />
+      <button class="btn pri" type="submit">送る</button>
+    </form>`;
+  document.getElementById("sform").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const t = document.getElementById("sinput").value.trim();
+    if (!t) return;
+    document.getElementById("sinput").value = "";
+    try {
+      const r = await api("/api/secretary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: t, fleet: "" }),
+      });
+      const schat = document.getElementById("schat");
+      schat.innerHTML += `<div class="bubble user"><div class="who">あなた</div>${esc(t)}</div>
+        <div class="bubble"><div class="who">秘書</div>${esc((r && r.text) || "")}</div>`;
+    } catch (e) { alert(e.message || e); }
+  };
+};
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+async function tick() {
+  try {
+    seats = await api("/api/fleet") || [];
+    document.getElementById("hint").hidden = true;
+    paintList();
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    document.getElementById("hint").hidden = false;
+    document.getElementById("hint").textContent = msg.indexOf("token") >= 0
+      ? "Macの設定にあるQRを読んでください。"
+      : "Macに届かない。同じWi-Fiか、QRを読み直す。";
+  }
+}
+
+async function boot() {
+  const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const token = hash.get("k") || "";
+  if (hash.has("k")) {
+    const clean = new URL(location.href);
+    clean.hash = "";
+    clean.searchParams.delete("k");
+    history.replaceState(null, "", clean.pathname + clean.search);
+  }
+  if (token) {
+    try {
+      await fetch("/session", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { Authorization: "Bearer " + token },
+      });
+    } catch (e) {}
+  }
+  tick();
+  setInterval(tick, 4000);
+}
+boot();
+</script>
+</body>
+</html>

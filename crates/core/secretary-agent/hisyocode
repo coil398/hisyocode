@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+home = Path(os.environ.get("HISYOCODE_HOME", str(Path.home() / ".hisyocode/home")))
+
+
+def inbox(obj):
+    p = home / "inbox.jsonl"
+    with p.open("a") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    print("ok")
+
+
+def read_json(rel, fallback):
+    p = home / rel
+    if not p.exists():
+        print(fallback)
+        return
+    print(p.read_text())
+
+
+def fleet():
+    p = home / "state/fleet.json"
+    if not p.exists():
+        print("[]")
+        return
+    rows = json.loads(p.read_text() or "[]")
+    wait = [r for r in rows if r.get("status") == "waiting" or r.get("permit")]
+    run = [r for r in rows if r.get("status") == "running"]
+    rest = [r for r in rows if r not in wait and r not in run]
+    print(json.dumps({"waiting": wait, "running": run, "other": rest}, ensure_ascii=False, indent=2))
+
+
+def agent(sid):
+    p = home / "state/fleet.json"
+    rows = json.loads(p.read_text()) if p.exists() else []
+    hit = next((r for r in rows if r.get("id") == sid or r.get("name") == sid), None)
+    print(json.dumps(hit or {"error": "ない"}, ensure_ascii=False, indent=2))
+
+
+def inspect(sid=None):
+    p = home / "state/fleet.json"
+    rows = json.loads(p.read_text()) if p.exists() else []
+    by_id = {r.get("id"): r for r in rows}
+    by_sid = {r.get("session"): r for r in rows if r.get("session")}
+
+    def parent_of(r):
+        pid = r.get("parent") or ""
+        if not pid:
+            return None
+        return by_id.get(pid) or by_sid.get(pid)
+
+    def kids_of(r):
+        keys = {r.get("id"), r.get("session")}
+        return [c for c in rows if c.get("parent") and c.get("parent") in keys]
+
+    if sid:
+        hit = next((r for r in rows if r.get("id") == sid or r.get("name") == sid or r.get("session") == sid), None)
+        if not hit:
+            print(json.dumps({"error": "ない"}, ensure_ascii=False, indent=2))
+            return
+        par = parent_of(hit)
+        print(
+            json.dumps(
+                {
+                    "agent": hit,
+                    "parent": par,
+                    "children": kids_of(hit),
+                    "resolved": bool(par) if hit.get("parent") else None,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    trees = []
+    orphans = []
+    loose = []
+    for r in rows:
+        pid = r.get("parent") or ""
+        kind = r.get("kind") or ""
+        par = parent_of(r)
+        if pid and not par:
+            orphans.append({"id": r.get("id"), "name": r.get("name"), "parent": pid, "kind": kind})
+        if (kind or pid) and not par and not pid:
+            loose.append({"id": r.get("id"), "name": r.get("name"), "kind": kind, "cwd": r.get("cwd")})
+        if par:
+            continue
+        kids = kids_of(r)
+        if not kids:
+            continue
+        trees.append(
+            {
+                "id": r.get("id"),
+                "name": r.get("name"),
+                "session": r.get("session"),
+                "cwd": r.get("cwd"),
+                "path": r.get("path"),
+                "children": [
+                    {
+                        "id": c.get("id"),
+                        "name": c.get("name"),
+                        "kind": c.get("kind"),
+                        "parent": c.get("parent"),
+                        "path": c.get("path"),
+                    }
+                    for c in kids
+                ],
+            }
+        )
+    print(
+        json.dumps(
+            {"agents": len(rows), "trees": trees, "orphans": orphans, "loose": loose},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def logs():
+    d = Path.home() / ".hisyocode/debug"
+    files = sorted(d.glob("*.jsonl")) if d.exists() else []
+    if not files:
+        print("(ない)")
+        return
+    lines = files[-1].read_text(errors="replace").splitlines()[-40:]
+    print("\n".join(lines) if lines else "(ない)")
+
+
+def mcp_stdio():
+    # MCP クライアントから登録される stdio ブリッジ。
+    # stdin の JSON-RPC を1行ずつ loopback の /mcp へ POST して応答を返す。
+    # token/port は実行時に bridge.json から読むので設定ファイルに秘密を書かない。
+    import urllib.request
+
+    def fail(mid, msg):
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": msg}}), flush=True)
+
+    token = ""
+    try:
+        c = json.loads((Path.home() / ".hisyocode/bridge.json").read_text())
+        token = c["token"]
+        url = f"http://127.0.0.1:{c['port']}/mcp"
+    except Exception as e:
+        url = ""
+        err = f"~/.hisyocode/bridge.json が読めない: {e}"
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            mid = json.loads(line).get("id")
+        except Exception:
+            mid = None
+        if not url:
+            fail(mid, err)
+            continue
+        req = urllib.request.Request(
+            url,
+            data=line.encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                body = r.read()
+        except Exception as e:
+            fail(mid, f"hisyocode mcp: {e}")
+            continue
+        # 応答は要求に id があるときだけ返す(notification には返さない)
+        if mid is not None and body:
+            sys.stdout.write(body.decode(errors="replace"))
+            if not body.endswith(b"\n"):
+                sys.stdout.write("\n")
+            sys.stdout.flush()
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    args = sys.argv[2:]
+    if cmd == "fleet":
+        fleet()
+    elif cmd == "inspect":
+        inspect(args[0] if args else None)
+    elif cmd == "agent" and args:
+        agent(args[0])
+    elif cmd == "send" and len(args) >= 2:
+        inbox({"op": "send", "id": args[0], "text": " ".join(args[1:])})
+    elif cmd == "permit" and len(args) >= 2:
+        inbox({"op": "permit", "id": args[0], "action": args[1]})
+    elif cmd == "whip" and args:
+        inbox({"op": "whip", "id": args[0]})
+    elif cmd == "remember" and len(args) >= 2:
+        inbox({"op": "note", "id": args[0], "text": " ".join(args[1:])})
+    elif cmd == "jobs":
+        read_json("work/jobs.json", "[]")
+    elif cmd == "add" and args:
+        inbox({"op": "job-add", "id": args[0], "text": " ".join(args[1:])})
+    elif cmd == "assign" and len(args) >= 2:
+        inbox({"op": "assign", "id": args[0], "text": args[1]})
+    elif cmd == "done" and args:
+        inbox({"op": "job-done", "id": args[0]})
+    elif cmd == "issues":
+        read_json("state/issues.json", "[]")
+    elif cmd == "issue" and args:
+        inbox({"op": "issue", "id": args[0], "text": " ".join(args[1:])})
+    elif cmd == "bug" and args:
+        inbox({"op": "bug", "id": args[0], "text": " ".join(args[1:])})
+    elif cmd == "logs":
+        logs()
+    elif cmd == "mcp":
+        mcp_stdio()
+    elif cmd == "sql" and len(args) >= 2:
+        db = args[0]
+        sql = " ".join(args[1:])
+        import shutil, subprocess
+        bin = shutil.which("sqlite3")
+        if not bin:
+            print("sqlite3 がない")
+            sys.exit(1)
+        r = subprocess.run([bin, "-readonly", db, sql], capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        sys.exit(r.returncode)
+    elif cmd == "sqlw" and args:
+        sql = " ".join(args)
+        sock = home / "state/squeuelite.sock"
+        import json, socket, uuid
+        if not sock.exists():
+            print("squeuelite-gateway がない。squeuelite-gateway --db <db> --socket " + str(sock))
+            sys.exit(1)
+        req = {
+            "jsonrpc": "2.0",
+            "id": str(uuid.uuid4()),
+            "method": "execute",
+            "params": {
+                "actor_id": "hisyocode",
+                "operations": [{"sql": sql, "params": []}],
+            },
+        }
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(str(sock))
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        print(buf.decode().strip())
+    elif cmd == "repo":
+        p = home / "state/repo.txt"
+        print(p.read_text().strip() if p.exists() else "")
+    elif cmd == "help":
+        p = home / "skills/hisyocode-guide/docs/使い方.md"
+        if p.exists():
+            print(p.read_text())
+        else:
+            print("hisyocode fleet|inspect|agent|send|permit|whip|remember|jobs|add|assign|done|issue|bug|logs|sql|sqlw|issues")
+    elif cmd == "":
+        print(
+            "hisyocode fleet|inspect|agent|send|permit|whip|remember|jobs|add|assign|done|issue|bug|logs|sql|sqlw|issues|help"
+        )
+    else:
+        print("不明")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

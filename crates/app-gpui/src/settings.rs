@@ -1,0 +1,1817 @@
+//! 設定とペアリング。hisyocode-server の起動・停止と公式の共有 URL の QR。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use hisyocode_core::agent::Supervisor;
+use hisyocode_server::backend::CoreBackend;
+use hisyocode_server::launch::{self, Env};
+use hisyocode_server::pairing::OsIssuer;
+
+use gpui::prelude::*;
+use gpui::{div, px, rgb, Context, SharedString};
+
+use crate::qr;
+use crate::root::{input_field, Focus, InputField, RootView};
+use crate::theme::Theme;
+
+const DEFAULT_PORT: u16 = 17_475;
+const PAIR_PATH: &str = "/pair";
+const PAIR_HEADER: &str = "X-Hisyocode-Pairing-Code";
+const SCOPE_HEADER: &str = "X-Hisyocode-Token-Scope";
+const LISTEN_WAIT: Duration = Duration::from_secs(5);
+
+struct ListenWriter { sender: mpsc::Sender<String>, pending: Vec<u8> }
+
+impl Write for ListenWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(bytes);
+        if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line = String::from_utf8_lossy(&self.pending[..end]).into_owned();
+            self.pending.drain(..=end);
+            let _ = self.sender.send(line);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+/// 設定パネル。接続サーバーの実行スレッドを持つ。チケットはデバッグ表示しない。
+pub struct Settings {
+    pub open: bool,
+    page: Page,
+    pub(crate) return_focus: Focus,
+    pub(crate) focus_nav: bool,
+    page_scroll: [gpui::ScrollHandle; Page::ALL.len()],
+    search_scroll: gpui::ScrollHandle,
+    pub(crate) query: String,
+    pub(crate) search_focused: bool,
+    search_index: usize,
+    expanded_groups: BTreeSet<String>,
+    group_filters: BTreeMap<String, String>,
+    pub(crate) focused_filter: Option<String>,
+    jump_to: Option<&'static str>,
+    pub lan: bool,
+    pub lan_ips: Vec<String>,
+    pub selected_lan: usize,
+    pub status: String,
+    pub addr: Option<String>,
+    /// 公式形式 `http://host:port/#k=ticket`。ログに出さない。
+    share_url: Option<String>,
+    link_url: Option<String>,
+    ticket: Option<String>,
+    port: Option<u16>,
+    pub error: Option<String>,
+    pub light: bool,
+    pub provider_status: Vec<(
+        &'static str,
+        hisyocode_core::agent::location::Location,
+        Option<hisyocode_core::provider_status::ProviderStatus>,
+    )>,
+    pub provider_status_loading: usize,
+    pub(crate) provider_updates: BTreeMap<String, crate::root::provider_updates::UpdateRow>,
+    pub(crate) provider_checked: Option<std::time::Instant>,
+    pub provider_status_loaded: bool,
+    server: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    pairing_file: PathBuf,
+    bind: String,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("open", &self.open)
+            .field("lan", &self.lan)
+            .field("lan_ips", &self.lan_ips)
+            .field("selected_lan", &self.selected_lan)
+            .field("status", &self.status)
+            .field("addr", &self.addr)
+            .field("share_url", &self.share_url.as_ref().map(|_| "[redacted]"))
+            .field("link_url", &self.link_url.as_ref().map(|_| "[redacted]"))
+            .field("ticket", &self.ticket.as_ref().map(|_| "[redacted]"))
+            .field("error", &self.error)
+            .field("light", &self.light)
+            .field("running", &self.server.is_some())
+            .finish()
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+impl Settings {
+    pub fn new() -> Self {
+        Self::with_pairing_file(default_pairing_file())
+    }
+
+    pub fn with_pairing_file(pairing_file: PathBuf) -> Self {
+        Self {
+            open: false,
+            page: Page::General,
+            return_focus: Focus::Composer,
+            focus_nav: false,
+            page_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
+            search_scroll: gpui::ScrollHandle::new(),
+            query: String::new(),
+            search_focused: false,
+            search_index: 0,
+            expanded_groups: BTreeSet::new(),
+            group_filters: BTreeMap::new(),
+            focused_filter: None,
+            jump_to: None,
+            lan: false,
+            lan_ips: hisyocode_core::sys::listen_ips(),
+            selected_lan: 0,
+            status: "停止中".into(),
+            addr: None,
+            share_url: None,
+            link_url: None,
+            ticket: None,
+            port: None,
+            error: None,
+            light: load_light(),
+            provider_status: Vec::new(),
+            provider_status_loading: 0,
+            provider_updates: BTreeMap::new(),
+            provider_checked: None,
+            provider_status_loaded: false,
+            server: None,
+            pairing_file,
+            bind: format!("127.0.0.1:{DEFAULT_PORT}"),
+        }
+    }
+
+    pub(crate) fn scroll_key(&self, key: &str) -> bool {
+        let mut offset = self.scroll().offset();
+        let page = (self.scroll().bounds().size.height - px(32.)).max(px(32.));
+        let max = self.scroll().max_offset().height;
+        offset.y = match key {
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "up" => offset.y + px(32.),
+            "down" => offset.y - px(32.),
+            "home" => px(0.),
+            "end" => -max,
+            _ => return false,
+        }.clamp(-max, px(0.));
+        self.scroll().set_offset(offset);
+        true
+    }
+
+    pub fn toggle_light(&mut self) {
+        self.light = !self.light;
+        crate::theme::Theme::set_light(self.light);
+        save_light(self.light);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub fn share_url(&self) -> Option<&str> {
+        self.share_url.as_deref()
+    }
+
+    pub fn issue_link_url(&mut self) -> Result<(), String> {
+        if !self.is_running() || !self.lan { return Err("他の PC からつなぐには「同じネットワーク」で起動してください".into()); }
+        let host = self.share_host().ok_or("接続先が見つからない")?;
+        if host == "127.0.0.1" { return Err("接続先が見つからない".into()); }
+        let code = self.ticket.as_deref().ok_or("接続用のチケットがない")?;
+        self.link_url = Some(format!("http://{host}:{}/#link={code}", self.port.ok_or("待ち受け先がない")?));
+        Ok(())
+    }
+
+    pub fn revoke_link(&mut self, id: &str) -> Result<(), String> { hisyocode_core::links::revoke(id) }
+
+    pub fn refresh_ips(&mut self) {
+        self.lan_ips = hisyocode_core::sys::listen_ips();
+        if self.selected_lan >= self.lan_ips.len() {
+            self.selected_lan = 0;
+        }
+    }
+
+    pub fn share_host(&self) -> Option<String> {
+        if !self.lan {
+            return Some("127.0.0.1".into());
+        }
+        self.lan_ips.get(self.selected_lan).cloned()
+    }
+
+    fn rebuild_share(&mut self) {
+        match (self.ticket.as_deref(), self.port, self.share_host()) {
+            (Some(ticket), Some(port), Some(host)) => {
+                self.share_url = Some(share_url(&host, port, ticket));
+            }
+            _ => self.share_url = None,
+        }
+    }
+
+    pub fn listen_port(&self) -> Option<u16> {
+        self.port
+    }
+
+    pub fn listen_bind(&self) -> Option<String> {
+        let host = self.share_host()?;
+        if self.lan && host == "127.0.0.1" {
+            return None;
+        }
+        Some(format!("{host}:{DEFAULT_PORT}"))
+    }
+
+    pub fn select_lan(&mut self, index: usize) {
+        if !self.lan {
+            return;
+        }
+        if index >= self.lan_ips.len() {
+            return;
+        }
+        if self.is_running() && index != self.selected_lan {
+            self.error = Some("起動中は切り替えできない。一度停止する。".into());
+            return;
+        }
+        self.selected_lan = index;
+        if let Some(bind) = self.listen_bind() {
+            self.bind = bind;
+        }
+        self.rebuild_share();
+        if let (Some(host), Some(port)) = (self.share_host(), self.port) {
+            self.addr = Some(format!("{host}:{port}"));
+            if self.is_running() {
+                self.status = format!("待ち受け中 {host}:{port}");
+            }
+        }
+        self.error = None;
+    }
+
+    pub fn toggle_lan(&mut self) {
+        if self.is_running() {
+            self.error = Some("起動中は切り替えできない。一度停止する。".into());
+            return;
+        }
+        self.lan = !self.lan;
+        self.refresh_ips();
+        self.bind = self
+            .listen_bind()
+            .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}"));
+        if self.lan && self.lan_ips.is_empty() {
+            self.error = Some("同じネットワークの住所が見つからない。".into());
+        } else {
+            self.error = None;
+        }
+    }
+
+    pub fn start(&mut self, supervisor: Supervisor) -> Result<(), String> {
+        self.refresh_ips();
+        let bind = self.listen_bind().ok_or_else(|| {
+            if self.lan {
+                "同じネットワークの住所が見つからない。".to_string()
+            } else {
+                format!("127.0.0.1:{DEFAULT_PORT}")
+            }
+        })?;
+        self.start_on(&bind, supervisor)
+    }
+
+    pub fn start_on(&mut self, bind: &str, supervisor: Supervisor) -> Result<(), String> {
+        if self.server.is_some() {
+            return Ok(());
+        }
+        self.error = None;
+        self.share_url = None;
+        self.link_url = None;
+        if let Some(parent) = self.pairing_file.parent() {
+            fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れない".to_string())?;
+        }
+        self.bind = bind.to_string();
+        let pairing_file = self.pairing_file.to_string_lossy().to_string();
+        let launch = launch::parse(
+            ["--bind", &self.bind, "--pairing-file", &pairing_file],
+            &Env { bind: None, pairing_file: None, relay: None, relay_room: None, relay_token_file: None, relay_token: None, e2e_base: None },
+        ).map_err(|_| "hisyocode-server を起動できない".to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut out = ListenWriter { sender: tx, pending: Vec::new() };
+            let _ = launch::run(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle()), &thread_stop, &mut out, |_| {});
+        });
+        let addr = match rx.recv_timeout(LISTEN_WAIT) {
+            Ok(line) => line.strip_prefix("listening ").filter(|addr| !addr.is_empty()).map(str::to_string),
+            Err(_) => None,
+        };
+        let addr = match addr {
+            Some(addr) => addr,
+            None => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                self.status = "停止中".into();
+                self.addr = None;
+                return Err("待ち受け開始を確認できない".into());
+            }
+        };
+        let port = port_of(&addr).unwrap_or(DEFAULT_PORT);
+        let host = self.share_host().unwrap_or_else(|| "127.0.0.1".into());
+        match issue_ticket(&self.pairing_file, &host, port) {
+            Ok(ticket) => {
+                self.ticket = Some(ticket);
+                self.port = Some(port);
+                self.refresh_ips();
+                self.rebuild_share();
+                if self.lan && self.share_url.is_none() {
+                    self.error = Some("同じネットワークのアドレスが見つからず、QR を表示できません".into());
+                    self.addr = Some(format!("0.0.0.0:{port}"));
+                } else {
+                    self.error = None;
+                    if let Some(host) = self.share_host() {
+                        self.addr = Some(format!("{host}:{port}"));
+                    } else {
+                        self.addr = Some(display_addr(&addr, self.lan));
+                    }
+                }
+                self.status = format!("待ち受け中 {}", self.addr.as_deref().unwrap_or(&addr));
+                self.server = Some((stop, thread));
+                Ok(())
+            }
+            Err(err) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                self.status = "停止中".into();
+                self.addr = None;
+                self.port = None;
+                self.ticket = None;
+                self.share_url = None;
+                Err(err)
+            }
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        if let Some((stop, thread)) = self.server.take() {
+            stop.store(true, Ordering::SeqCst);
+            let _ = thread.join();
+        }
+        self.share_url = None;
+        self.link_url = None;
+        self.ticket = None;
+        self.port = None;
+        self.addr = None;
+        self.status = "停止中".into();
+        self.error = None;
+        Ok(())
+    }
+}
+
+/// 公式の共有 URL。トークンはフラグメントの `k`。クエリには置かない。
+pub fn share_url(host: &str, port: u16, ticket: &str) -> String {
+    format!("http://{host}:{port}/#k={ticket}")
+}
+
+pub fn ticket_from_pair_body(body: &str) -> Option<String> {
+    let key = "\"ticket\"";
+    let rest = body.split(key).nth(1)?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let ticket = &rest[..end];
+    if ticket.is_empty() {
+        None
+    } else {
+        Some(ticket.to_string())
+    }
+}
+
+pub fn default_pairing_file() -> PathBuf {
+    hisyocode_core::sys::home_dir().join(".hisyocode").join("pairing")
+}
+
+pub fn find_server_bin() -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(Path::to_path_buf);
+        for _ in 0..6 {
+            let Some(current) = dir else {
+                break;
+            };
+            dirs.push(current.clone());
+            dir = current.parent().map(Path::to_path_buf);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.clone());
+        dirs.push(cwd.join("target").join("debug"));
+        dirs.push(cwd.join("target").join("release"));
+    }
+    for dir in dirs {
+        for name in ["hisyocode-server", "hisyocode-server.exe"] {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn port_of(addr: &str) -> Option<u16> {
+    addr.rsplit(':').next()?.parse().ok()
+}
+
+fn display_addr(addr: &str, lan: bool) -> String {
+    if !lan {
+        return addr.to_string();
+    }
+    if let Some(port) = port_of(addr) {
+        if let Some(ip) = hisyocode_core::sys::listen_ips().into_iter().next() {
+            return format!("{ip}:{port}");
+        }
+        return format!("0.0.0.0:{port}");
+    }
+    addr.to_string()
+}
+
+fn issue_ticket(pairing_file: &Path, host: &str, port: u16) -> Result<String, String> {
+    let code = fs::read_to_string(pairing_file)
+        .map_err(|_| "ペアリングファイルが読めない".to_string())?;
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("ペアリングファイルが空".into());
+    }
+    redeem_ticket(host, port, code)
+}
+
+fn redeem_ticket(host: &str, port: u16, code: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(
+        &format!("{host}:{port}").parse().map_err(|_| "接続先が不正".to_string())?,
+        Duration::from_secs(2),
+    )
+    .map_err(|_| "サーバーに接続できない".to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET {PAIR_PATH} HTTP/1.1\r\nHost: {host}:{port}\r\n{PAIR_HEADER}: {code}\r\n{SCOPE_HEADER}: write\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|_| "ペアリング要求を送れない".to_string())?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|_| "ペアリング応答が読めない".to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+        return Err("接続用のチケットを発行できなかった".into());
+    };
+    ticket_from_pair_body(body).ok_or_else(|| "接続用のチケットを発行できなかった".into())
+}
+
+fn load_light() -> bool {
+    let path = hisyocode_core::sys::home_dir().join(".hisyocode").join("ui-theme");
+    fs::read_to_string(path)
+        .map(|text| text.trim() == "light")
+        .unwrap_or(false)
+}
+
+fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus) -> (String, bool) {
+    let label = match status.installed {
+        Some(false) => "未導入",
+        _ => match status.auth {
+            hisyocode_core::provider_status::AuthState::Authenticated => "ログイン済み",
+            hisyocode_core::provider_status::AuthState::Unauthenticated => "未ログイン",
+            hisyocode_core::provider_status::AuthState::Unknown => "不明",
+        },
+    };
+    (label.into(), status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated)
+}
+
+fn save_light(light: bool) {
+    let dir = hisyocode_core::sys::home_dir().join(".hisyocode");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("ui-theme"), if light { "light" } else { "dark" });
+}
+
+pub(crate) struct PanelData {
+    model_prices: BTreeMap<String, hisyocode_core::model_prefs::ModelPrice>,
+    project_cwd: Option<PathBuf>,
+    repo_lines: Vec<String>,
+    comment_lines: Vec<String>,
+    action_lines: Vec<String>,
+    schedule_lines: String,
+    service: hisyocode_core::resident::Status,
+    links: Vec<hisyocode_core::links::Link>,
+}
+
+impl Default for PanelData {
+    fn default() -> Self {
+        Self {
+            project_cwd: None, model_prices: BTreeMap::new(), repo_lines: Vec::new(), comment_lines: Vec::new(),
+            action_lines: Vec::new(), schedule_lines: String::new(),
+            service: hisyocode_core::resident::Status::unregistered(), links: Vec::new(),
+        }
+    }
+}
+
+impl PanelData {
+    pub fn load(home: &std::path::Path, cwd: Option<&std::path::Path>) -> Self {
+        use hisyocode_core::{model_prefs, diff_comments, project_actions, schedule};
+        let prefs = model_prefs::load_from(home);
+        let mut data = Self {
+            model_prices: prefs.prices, service: hisyocode_core::resident::status(home),
+            links: hisyocode_core::links::list().unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(cwd) = cwd {
+            data.project_cwd = Some(cwd.to_path_buf());
+            if hisyocode_core::checkpoint::git_context(cwd).is_some()
+                || !hisyocode_core::project_repos::load(cwd).roots.is_empty()
+            {
+                data.repo_lines = crate::root::repo_lines(cwd);
+            }
+            data.comment_lines = diff_comments::list(home, cwd).iter()
+                .map(|item| format!("{} {}:{} {}", item.id, item.file, item.line, item.body)).collect();
+            data.action_lines = project_actions::load(cwd).actions.iter()
+                .map(|item| format!("{} {}", item.id, item.label)).collect();
+            data.schedule_lines = schedule::load(cwd).jobs.iter()
+                .map(|job| format!("{} {} {}分", job.id, job.action_id, job.every_mins))
+                .collect::<Vec<_>>().join(" / ");
+        }
+        data
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Page {
+    #[default]
+    General,
+    Providers,
+    Permissions,
+    Keys,
+    Connection,
+    Data,
+    Project,
+    About,
+}
+
+impl Page {
+    const ALL: [Self; 8] = [
+        Self::General, Self::Providers, Self::Permissions, Self::Keys,
+        Self::Connection, Self::Data, Self::Project, Self::About,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Providers => "providers",
+            Self::Permissions => "permissions",
+            Self::Keys => "keys",
+            Self::Connection => "connection",
+            Self::Data => "data",
+            Self::Project => "project",
+            Self::About => "about",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => "一般",
+            Self::Providers => "プロバイダー",
+            Self::Permissions => "権限",
+            Self::Keys => "キー",
+            Self::Connection => "接続",
+            Self::Data => "データ",
+            Self::Project => "プロジェクト",
+            Self::About => "情報",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::General => "画面の表示と、会話中の自動処理を調整。",
+            Self::Providers => "エージェントの導入・ログイン状態、プロジェクトとモデルの設定。",
+            Self::Permissions => "新しいスレッドで使う承認方法。",
+            Self::Keys => "ショートカットを確認・変更。",
+            Self::Connection => "接続サーバーの起動と、ほかの端末との接続。",
+            Self::Data => "このアプリで記録した会話履歴と使用量。",
+            Self::Project => "",
+            Self::About => "hisyocode の版と診断ログ。",
+        }
+    }
+
+    fn groups(self) -> &'static [Group] {
+        match self {
+            Self::General => &[
+                Group("表示", &[
+                    Row("theme", "テーマ", "画面の配色を切り替え"),
+                    Row("language", "画面の言語", "メニューと操作の案内に使う言語"),
+                ]),
+                Group("動き", &[
+                    Row("features.toggleAutoWorktree", "作業ツリーを自動で作る", "新しい作業を別の作業ツリーで開始"),
+                    Row("features.toggleAutoTitle", "タイトルを自動で付ける", "会話の内容からスレッド名を作成"),
+                    Row("titles.setInstructions", "タイトルの指示文", "自動で付けるタイトルへの指示"),
+                    Row("features.toggleWorking", "実行中の見出し", "会話に現在の作業を表示"),
+                    Row("features.toggleAutoPrLink", "PR を自動でひも付ける", "作業中のブランチの PR を表示"),
+                    Row("features.toggleSuggest", "次の入力を提案", "エージェントの質問を入力候補に表示"),
+                    Row("features.toggleAutoSettle", "自動完了", "対応が終わったスレッドを自動で完了にする"),
+                    Row("features.toggleAutoCompact", "会話を自動で圧縮", "長くなった会話のコンテキストを整理"),
+                    Row("compact-threshold", "圧縮を始める使用率", "コンテキストがこの割合に達したら圧縮"),
+                ]),
+            ],
+            Self::Providers => &[
+                Group("この PC と WSL", &[
+                    Row("provider-status", "導入・ログイン状態", "場所ごとの導入状況、版、ログインを確認"),
+                    Row("provider-versions", "プロバイダーのバージョン", "パレットから調べた版"),
+                ]),
+                Group("プロジェクト", &[
+                    Row("project-providers", "プロバイダーの有効・無効", "このプロジェクトで使うエージェント"),
+                ]),
+                Group("モデル", &[
+                    Row("model-visibility", "モデルの表示・非表示", "エージェントのモデル選択欄に出すモデル"),
+                    Row("model-prices", "モデルの価格", "使用量の概算に使う入力・出力の価格"),
+                ]),
+            ],
+            Self::Permissions => &[
+                Group("新しいスレッド", &[
+                    Row("default-permission", "既定の承認方法", "対応するプロバイダーで適用"),
+                ]),
+            ],
+            Self::Keys => &[
+                Group("ショートカット", &[
+                    Row("keys.reset", "キー割り当ての初期化", "変更を消して既定に戻す"),
+                    Row("keys.list", "キー割り当て", "現在の割り当てと変更"),
+                ]),
+            ],
+            Self::Connection => &[
+                Group("接続サーバー", &[
+                    Row("server", "接続サーバー", "この PC のスレッドへ接続できるようにする"),
+                    Row("listen-scope", "接続できる端末", "同じネットワークに開くかを選択"),
+                    Row("listen-address", "待ち受けアドレス", "接続サーバーが使うネットワークの住所"),
+                    Row("share-qr", "接続用 QR", "同じネットワークの端末で読み取る"),
+                    Row("login-startup", "ログオン時に起動", "接続サーバーを起動する登録"),
+                ]),
+                Group("他の PC", &[
+                    Row("link-url", "他の PC からつなぐ URL", "接続元の設定に貼る URL"),
+                    Row("linked-pcs", "つないだ PC", "接続状態とこの PC への接続を管理"),
+                ]),
+            ],
+            Self::Data => &[
+                Group("会話履歴", &[
+                    Row("history", "会話の記録", "保存件数を確認し、古い記録を消す"),
+                    Row("thread.export", "会話の書き出し", "選択中の会話を Markdown で保存"),
+                ]),
+                Group("使用量", &[
+                    Row("usage", "使用量の集計", "スレッドとモデルごとのトークン合計"),
+                ]),
+            ],
+            Self::About => &[
+                Group("hisyocode", &[
+                    Row("version", "バージョン", "このアプリの版と更新"),
+                    Row("log-path", "ログの場所", "hisyocode の診断ログの保存先"),
+                    Row("diagnostics.export", "診断の書き出し", "調査に使うログをまとめて保存"),
+                ]),
+            ],
+            Self::Project => &[
+                Group("", &[
+                    Row("project.identity", "プロジェクト", "名前、アイコン、一覧での表示"),
+                    Row("repository", "リポジトリ", "選択中のプロジェクトの Git 情報"),
+                    Row("diff-comments", "差分コメント", "変更ファイルに付けたコメント"),
+                    Row("project-actions", "アクション", "プロジェクトに登録したアクション"),
+                    Row("running-servers", "起動中のサーバー", "このアプリから起動したアクション"),
+                    Row("schedule", "予定", "登録したアクションの実行間隔"),
+                    Row("issues", "Issue", "リポジトリの Issue を確認"),
+                    Row("settings.resetProject", "プロジェクト設定を戻す", "プロジェクトで上書きした設定を解除"),
+                ]),
+            ],
+        }
+    }
+}
+
+struct Group(&'static str, &'static [Row]);
+
+#[derive(Clone, Copy)]
+struct Row(&'static str, &'static str, &'static str);
+
+fn search_rows(query: &str) -> impl Iterator<Item = (Page, Row)> {
+    let query = query.trim().to_lowercase();
+    Page::ALL.into_iter().flat_map(|page| {
+        page.groups().iter().flat_map(move |group| group.1.iter().map(move |row| (page, *row)))
+    }).filter(move |(_, row)| row.1.to_lowercase().contains(&query) || row.2.to_lowercase().contains(&query))
+}
+
+impl Settings {
+    pub(crate) fn page(&self) -> Page { self.page }
+
+    pub(crate) fn restore_page(&mut self, id: &str) {
+        self.page = Page::ALL.into_iter().find(|page| page.id() == id).unwrap_or_default();
+    }
+
+    pub(crate) fn select_page(&mut self, page: Page) {
+        self.page = page;
+        self.query.clear();
+        self.search_focused = false;
+        self.focused_filter = None;
+        self.jump_to = None;
+    }
+
+    pub(crate) fn move_page(&mut self, delta: isize) {
+        let index = self.page as usize;
+        self.select_page(Page::ALL[index.saturating_add_signed(delta).min(Page::ALL.len() - 1)]);
+    }
+
+    pub(crate) fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.search_index = 0;
+        self.search_scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    pub(crate) fn filter_text(&self) -> &str {
+        self.focused_filter.as_ref().and_then(|id| self.group_filters.get(id))
+            .map_or("", String::as_str)
+    }
+
+    pub(crate) fn set_filter_text(&mut self, text: String) {
+        if let Some(id) = &self.focused_filter {
+            self.group_filters.insert(id.clone(), text);
+        }
+    }
+
+    fn jump(&mut self, page: Page, id: &'static str) {
+        self.select_page(page);
+        self.jump_to = Some(id);
+    }
+
+    pub(crate) fn scroll(&self) -> &gpui::ScrollHandle {
+        &self.page_scroll[self.page as usize]
+    }
+}
+
+fn matches(root: &RootView) -> impl Iterator<Item = (Page, Row)> + '_ {
+    search_rows(&root.settings.query).filter(|(_, row)| row_available(root, *row))
+}
+
+pub(crate) fn move_search(root: &mut RootView, delta: isize) {
+    let last = matches(root).count().saturating_sub(1);
+    let settings = &mut root.settings;
+    settings.search_index = settings.search_index.saturating_add_signed(delta).min(last);
+    settings.search_scroll.scroll_to_item(settings.search_index);
+}
+
+pub(crate) fn submit_search(root: &mut RootView) {
+    let result = matches(root).nth(root.settings.search_index);
+    if let Some((page, row)) = result {
+        root.settings.jump(page, row.0);
+        root.remember_settings_page();
+    }
+}
+
+fn meaningfully_present(value: &str) -> bool {
+    !matches!(value.trim(), "" | "なし" | "設定なし" | "未確認" | "未取得")
+}
+
+fn row_available(root: &RootView, row: Row) -> bool {
+    let settings = &root.settings;
+    let data = &root.frame_data().settings;
+    let project_loaded = data.project_cwd.is_some()
+        && root.settings_project_path() == data.project_cwd;
+    match row.0 {
+        "provider-versions" => root.last_probes.as_deref().is_some_and(meaningfully_present),
+        "project-providers" => root.settings_cwd().is_some(),
+        "listen-address" => settings.lan && !settings.lan_ips.is_empty(),
+        "share-qr" => settings.share_url().is_some(),
+        "login-startup" => hisyocode_core::resident::detect().is_some(),
+        "project.identity" | "repository" | "project-actions" | "schedule" | "issues" | "settings.resetProject" =>
+            root.settings_project_path().is_some(),
+        "diff-comments" => project_loaded && !data.comment_lines.is_empty(),
+        "running-servers" => !root.running_server_ids().is_empty(),
+        _ => true,
+    }
+}
+
+pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl IntoElement {
+    let jump_to = root.settings.jump_to.take();
+    let settings = &root.settings;
+    let page = settings.page;
+    let theme = Theme::current();
+    let cwd = root.settings_cwd();
+    let title = if page == Page::Project {
+        cwd.map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned())
+            .unwrap_or_else(|| page.title().into())
+    } else {
+        page.title().into()
+    };
+
+    let mut nav = div().id("settings-nav-items").flex().flex_col().min_h_0()
+        .overflow_y_scroll().track_scroll(&settings.search_scroll).gap_1().pb_3();
+    if settings.query.trim().is_empty() {
+        nav = nav.children(Page::ALL.into_iter().map(|entry| {
+            nav_item(format!("settings-nav-{}", entry.id()), entry.title(), entry == page, theme)
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                    root.settings.select_page(entry);
+                    root.remember_settings_page();
+                    root.focus = Focus::Settings;
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                }))
+        }));
+    } else {
+        let results: Vec<_> = matches(root).collect();
+        nav = nav.when(results.is_empty(), |nav| nav.child(hint("見つかりません", theme)))
+            .children(results.into_iter().enumerate().map(|(index, (page, row))| {
+                nav_item(format!("settings-result-{}", row.0), row.1, index == settings.search_index, theme)
+                    .child(hint(page.title(), theme))
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                        root.settings.jump(page, row.0);
+                        root.remember_settings_page();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+            }));
+    }
+
+    let mut content = div().id("settings-scroll").debug_selector(|| "settings-scroll".into())
+        .flex().flex_col().flex_1().min_h_0().overflow_y_scroll()
+        .track_scroll(settings.scroll()).px_6().pb_6();
+    if page == Page::Project && cwd.is_none() {
+        content = content.child(div().id("settings-project-empty").debug_selector(|| "settings-project-empty".into())
+            .pt_4().child(hint("プロジェクトを選ぶと出ます", theme)));
+    }
+    let mut row_index = 0;
+    for Group(title, rows) in page.groups() {
+        let rows = rows.iter().copied().filter(|row| row_available(root, *row));
+        for (index, row) in rows.enumerate() {
+            if jump_to == Some(row.0) {
+                settings.scroll().scroll_to_top_of_item(row_index);
+            }
+            row_index += 1;
+            content = content.child(div().w_full().max_w(px(960.)).mx_auto().flex_shrink_0()
+                .when(index == 0 && !title.is_empty(), |section| section.child(section_label(title, theme)))
+                .child(render_row(root, row, theme, cx)));
+        }
+    }
+
+    div().id("settings-panel").debug_selector(|| "settings-panel".into())
+        .size_full().flex().overflow_hidden()
+        .child(div().w(px(212.)).flex_shrink_0().min_h_0().flex().flex_col()
+            .bg(rgb(theme.card)).border_r_1().border_color(rgb(theme.line)).px_3().gap_3()
+            .child(div().pt_5().px_2().text_size(crate::theme::TEXT_LG)
+                .font_weight(gpui::FontWeight::SEMIBOLD).child("設定"))
+            .child(div().id("settings-search").debug_selector(|| "settings-search".into())
+                .min_w_0().h(px(34.)).flex().items_center().gap_2().px_2()
+                .rounded(crate::theme::R_SM).border_1().bg(rgb(theme.bg[1]))
+                .border_color(rgb(if settings.search_focused { theme.ring } else { theme.line }))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, window, cx| {
+                    root.settings.focused_filter = None;
+                    root.settings.search_focused = true;
+                    root.focus = Focus::Settings;
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                }))
+                .child(div().flex_1().min_w_0().child(input_field(
+                    &root.text_input, InputField::SettingsSearch, &settings.query, "設定を検索", cx,
+                )))
+                .when(!settings.query.is_empty(), |field| field.child(
+                    div().id("settings-search-clear").cursor_pointer().text_color(rgb(theme.fg[1])).child("×")
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
+                            root.settings.set_query(String::new());
+                            root.settings.search_focused = true;
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })),
+                )))
+            .child(nav))
+        .child(div().flex().flex_col().flex_1().min_w_0().min_h_0()
+            .child(div().flex().items_start().justify_between().gap_3().px_6().pt_5().pb_3()
+                .flex_shrink_0().border_b_1().border_color(rgb(theme.line))
+                .child(div().min_w_0().flex().flex_col().gap_1()
+                    .child(div().text_size(px(23.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                    .when(!page.description().is_empty(), |header| header.child(hint(page.description(), theme))))
+                .child(control_button("settings-close", "×", false, theme)
+                    .tab_index(2).text_size(crate::theme::TEXT_LG)
+                    .tooltip(crate::theme::tooltip("設定を閉じる (Esc)"))
+                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                        let _ = root.dispatch("settings.close");
+                        cx.notify();
+                    }))))
+            .when_some(root.last_error.as_ref(), |panel, error| {
+                panel.child(div().px_6().py_1().text_color(rgb(theme.danger)).child(error.clone()))
+            })
+            .when_some(root.fill.status.as_deref(), |panel, status| {
+                panel.child(div().id("settings-command-result").px_6().py_1().max_h(px(100.)).overflow_y_scroll()
+                    .child(crate::session_list::stacked_text(status, theme, None)))
+            })
+            .child(content)
+            .when(page == Page::Providers && root.active_login_terminal_ref().is_some(), |page| {
+                page.child(div().id("settings-login-terminal").px_6().pb_3().max_h(px(190.)).overflow_y_scroll()
+                    .child(root.render_login_terminal(cx)))
+            }))
+}
+
+fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    let selector = id.clone();
+    div().id(SharedString::from(id)).debug_selector(move || selector.clone())
+        .flex().flex_col().justify_center().min_h(px(36.)).flex_shrink_0().px_2().py_1()
+        .rounded(crate::theme::R_SM).cursor_pointer()
+        .bg(rgb(if active { theme.bg[2] } else { theme.card }))
+        .text_color(rgb(if active { theme.accent } else { theme.fg[1] }))
+        .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+        .child(label)
+}
+
+fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
+    use hisyocode_core::{event_replay, settings_layers::Layer, sys};
+    let Row(id, label, description) = row;
+    let settings = &root.settings;
+    let frame = root.frame_data();
+    let features = &frame.features;
+    let data = &frame.settings;
+    let home = sys::home_dir();
+
+    let mut details = div().flex().flex_col().min_w_0().pl_3();
+    let mut subtitle = description.to_owned();
+    let control = match id {
+        "theme" => chip(cx, "settings-theme", if settings.light { "ライト" } else { "ダーク" }, theme, "settings.toggleTheme").into_any_element(),
+        "language" => setting_value("日本語", theme).into_any_element(),
+        "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
+        "features.toggleWorking" => toggle(cx, id, root.fill.prefs.show_working, theme, id).into_any_element(),
+        "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
+            .child(chip(cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
+            .child(div().min_w(px(36.)).text_center().child(format!("{}%", features.auto_compact_threshold)))
+            .child(chip(cx, "compact-increase", "＋", theme, "features.increaseCompactThreshold"))
+            .into_any_element(),
+        "provider-status" => {
+            use crate::root::provider_updates::{terminal_key, UpdateProgress, UpdateRow};
+            use hisyocode_core::provider_update::is_newer;
+            let mut any_outdated = false;
+            let updating = settings.provider_updates.values().any(UpdateRow::pending);
+            let checking = settings.provider_status_loading > 0;
+            details = details.children(settings.provider_status.iter().map(|(name, location, status)| {
+                let location = location.clone();
+                let location_text = crate::live::location_label(&location);
+                let provider = name.to_ascii_lowercase();
+                let key = terminal_key(name, &location);
+                let update = settings.provider_updates.get(&key);
+                let (status_text, show_login) = status.as_ref().map_or_else(
+                    || ("確認中".to_owned(), false), provider_status_view,
+                );
+                let version = status.as_ref().and_then(|status| status.version.as_deref());
+                let latest = update.and_then(|row| row.latest.as_deref())
+                    .filter(|latest| version.is_some_and(|installed| is_newer(latest, installed)));
+                any_outdated |= latest.is_some();
+                let installed = status.as_ref().is_some_and(|status| status.installed == Some(true));
+                let verb = match update.map(|row| row.progress) {
+                    Some(UpdateProgress::Queued) => "更新待ち",
+                    Some(UpdateProgress::Running) => "更新中…",
+                    _ => "更新",
+                };
+                let update_key = key.clone();
+                let terminal_id = key.clone();
+                let version = version.map(|version| format!(" · {}", version.strip_prefix("codex-cli ").unwrap_or(version)))
+                    .unwrap_or_default();
+                div().flex().flex_col().flex_shrink_0()
+                    .child(setting_row(
+                        *name, &location_text,
+                        div().flex().flex_wrap().justify_end().items_center().gap_2()
+                            .child(setting_value(format!("{status_text}{version}"), theme))
+                            .when_some(latest, |row, latest| row.child(
+                                div().text_color(rgb(theme.warn)).child(format!("更新あり {latest}")),
+                            ))
+                            .when(installed, |row| row.child(
+                                control_button(update_key.clone(), verb, false, theme)
+                                    .when(!updating, |button| button.on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                        root.update_providers(Some(&update_key), cx);
+                                    }))),
+                            ))
+                            .when(update.is_some_and(|row| row.has_terminal), |row| row.child(
+                                control_button(format!("{terminal_id}-output"), "端末", false, theme)
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                        root.show_update_terminal(&terminal_id);
+                                        cx.notify();
+                                    })),
+                            ))
+                            .when(show_login, |row| row.child(
+                                control_button(format!("provider-login-{provider}-{location_text}"), "ログイン", false, theme)
+                                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                        root.last_error = root.login_provider_at(&provider, location.clone(), cx).err();
+                                        cx.notify();
+                                    })),
+                            )),
+                        theme,
+                    ))
+                    .when_some(update.and_then(|row| row.error.as_deref()), |row, error| {
+                        row.child(div().pb_2().text_color(rgb(theme.danger)).child(error.to_owned()))
+                    })
+            }));
+            div().flex().gap_2()
+                .child(control_button("provider-update-all", "まとめて更新", any_outdated && !updating && !checking, theme)
+                    .when(any_outdated && !updating && !checking, |button| button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                        root.update_providers(None, cx);
+                    }))))
+                .child(control_button("provider-status-refresh", if checking { "確認中…" } else { "再確認" }, false, theme)
+                    .when(!updating, |button| button.on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| root.refresh_provider_status(cx)))))
+                .into_any_element()
+        }
+        "provider-versions" => long_value(root.last_probes.clone().unwrap_or_default(), theme).into_any_element(),
+        "project-providers" => {
+            let project = root.current_project();
+            let title = hisyocode_core::project_meta::label(
+                root.settings_cwd().and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd)),
+                &project,
+            );
+            details = details.children(root.provider_ids().into_iter().map(|id| {
+                let on = root.providers.is_enabled(&project, &id);
+                setting_row(crate::live::provider_label(&id).to_owned(), "", control_button(format!("provider-toggle-{id}"), on_off(on), on, theme)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.toggle_provider(&id);
+                        cx.notify();
+                    })), theme)
+            }));
+            setting_value(title, theme).into_any_element()
+        }
+        "model-visibility" => {
+            details = details.children(model_visibility_groups(root, &home, theme, cx));
+            div().into_any_element()
+        }
+        "model-prices" => {
+            details = details.children(data.model_prices.iter().map(|(id, price)| {
+                let id = id.clone();
+                let label = root.models.display_name_for_id(&id).to_owned();
+                let price = format!("入力 {} / 出力 {}", price.input, price.output);
+                setting_row(label, &price, value_button(cx, "models.clearPrice", "価格を消す", id, theme), theme)
+            }));
+            commands(cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
+        }
+        "default-permission" => {
+            let selected = hisyocode_core::defaults::load(&home).permission_mode();
+            div().flex().flex_wrap().justify_end().gap_1()
+                .children(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
+                    let label = crate::composer::permission_label(&mode);
+                    control_button(format!("settings-permission-{label}"), label, selected == mode, theme)
+                        .tooltip(crate::theme::tooltip(crate::composer::permission_description(&mode)))
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_default_permission(mode.clone()).err();
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        }
+        "keys.list" => {
+            details = details.children(crate::keys::display_groups(&home).into_iter().map(|(category, lines)| {
+                let id = format!("keys-group-{category}");
+                let title = format!("{category} · {} 件", lines.len());
+                let group = collapsible_group(&id, title, settings, theme, cx);
+                group.when(settings.expanded_groups.contains(&id), |group| {
+                    group.children(lines.into_iter().map(|line| match line.split_once(" → ") {
+                        Some((key, action)) => setting_row(action.to_owned(), "", setting_value(key.to_owned(), theme), theme),
+                        None => setting_row(line, "", div(), theme),
+                    }))
+                })
+            }));
+            div().flex().gap_1()
+                .children([
+                    ("keys.bind", "変更"),
+                    ("keys.unassign", "割り当てを外す"),
+                ].into_iter().map(|(command, label)| {
+                    control_button(command, label, false, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.edit_settings_key(command);
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        }
+        "keys.reset" => chip(cx, "settings-key-reset", "初期化", theme, "keys.reset").into_any_element(),
+        "server" => div().flex().items_center().gap_2()
+            .child(setting_value(settings.status.clone(), theme))
+            .child(if settings.is_running() {
+                chip(cx, "settings-server-toggle", "停止", theme, "settings.stop")
+            } else {
+                chip(cx, "settings-server-toggle", "起動", theme, "settings.start")
+            }).into_any_element(),
+        "listen-scope" => {
+            if settings.lan {
+                subtitle = "信頼できるネットワークで使う".into();
+            }
+            chip(cx, "settings-lan", if settings.lan { "同じネットワーク" } else { "この PC だけ" }, theme, "settings.toggleLan").into_any_element()
+        }
+        "listen-address" => lan_ip_row(settings, theme, cx).into_any_element(),
+        "share-qr" => match settings.share_url().and_then(|url| qr::encode(url).ok()) {
+            Some(qr) => qr_grid(&qr, theme).into_any_element(),
+            None => div().into_any_element(),
+        },
+        "link-url" => {
+            let can_issue = settings.is_running() && settings.lan;
+            if let Some(url) = settings.link_url.clone() {
+                details = details.child(div().id("settings-link-url-value").w_full().truncate().child(url));
+            }
+            div().flex().flex_wrap().justify_end().gap_1()
+                .when(can_issue, |row| row.child(chip(cx, "settings-link-url",
+                    if settings.link_url.is_some() { "新しい URL" } else { "URL を出す" }, theme, "settings.link")))
+                .when_some(settings.link_url.clone(), |row, url| row.child(
+                    control_button("settings-link-url-copy", "コピー", false, theme)
+                        .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                        }))))
+                .when(!can_issue && settings.link_url.is_none(), |row| row.child(
+                    setting_value("同じネットワークで起動すると表示できます", theme)))
+                .into_any_element()
+        }
+        "linked-pcs" => {
+            details = details.children(root.remotes.iter().map(|remote| {
+                let id = remote.remote.id.clone();
+                setting_row(remote.remote.name.clone(), if remote.connected() { "つながっている" } else { "切断" },
+                    control_button(format!("remote-unlink-{id}"), "外す", false, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.unlink_remote(id.clone()).err();
+                            cx.notify();
+                        })), theme)
+            })).children(data.links.iter().map(|link| {
+                let id = link.id.clone();
+                setting_row(link.name.clone(), "この PC への接続",
+                    control_button(format!("linked-pc-revoke-{id}"), "外す", false, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.settings.revoke_link(&id).err();
+                            root.refresh_frame(cx);
+                            cx.notify();
+                        })), theme)
+            }));
+            commands(cx, &[("remote.link", "他の PC をつなぐ")], theme).into_any_element()
+        }
+        "login-startup" => {
+            let service = root.last_service.as_ref().unwrap_or(&data.service);
+            div().flex().items_center().gap_2()
+                .child(setting_value(service.label().trim_start_matches("常駐: ").to_owned(), theme))
+                .child(if service.registered {
+                    chip(cx, "service-remove", "解除", theme, "service.remove")
+                } else {
+                    chip(cx, "service-install", "登録", theme, "service.install")
+                }).into_any_element()
+        }
+        "history" => {
+            if let Some(dropped) = root.last_prune {
+                details = details.child(hint(format!("{dropped} 件削除"), theme));
+            }
+            div().flex().items_center().gap_2()
+                .child(setting_value(format!("{} 件", event_replay::usage(&home).files), theme))
+                .child(chip(cx, "storage-prune", "古い記録を消す", theme, "storage.prune"))
+                .into_any_element()
+        }
+        "thread.export" => {
+            if let Some(path) = &root.last_thread_export {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                details = details.child(
+                    crate::theme::single_line(format!("~/.hisyocode/exports/{name}"))
+                        .id("settings-thread-export-location").text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1]))
+                        .tooltip(crate::theme::tooltip(path.display().to_string())),
+                );
+            }
+            if root.can_export_thread() {
+                chip(cx, "settings-export-thread", "書き出す", theme, "thread.export").into_any_element()
+            } else {
+                setting_value("会話を選ぶと書き出せます", theme).into_any_element()
+            }
+        }
+        "usage" => {
+            if !root.list.sessions.is_empty() {
+                details = details.child(hint(root.usage_by_model_text(), theme));
+            }
+            long_value(crate::root::usage_summary(&root.list.sessions), theme).into_any_element()
+        }
+        "version" => {
+            details = details.child(hint(env!("CARGO_PKG_VERSION"), theme));
+            commands(cx, &[("update.check", "更新を調べる"), ("update.install", "更新を入れる")], theme).into_any_element()
+        }
+        "log-path" => {
+            let path = hisyocode_core::dlog::dir().display().to_string();
+            long_value(path, theme).into_any_element()
+        }
+        "diagnostics.export" => {
+            if let Some(path) = &root.last_export {
+                details = details.child(hint(path.display().to_string(), theme));
+            }
+            chip(cx, "settings-export", "書き出す", theme, "diagnostics.export").into_any_element()
+        }
+        "project.identity" => {
+            let meta = root.settings_cwd().and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd));
+            let pin = if meta.is_some_and(|meta| meta.pin) { ("project.unpin", "ピン解除") } else { ("project.pin", "ピン留め") };
+            let archive = if meta.is_some_and(|meta| meta.archived) { ("project.unarchive", "アーカイブ解除") } else { ("project.archive", "アーカイブ") };
+            commands(cx, &[("project.setName", "名前を編集"), ("project.setIcon", "アイコンを編集"), pin, archive], theme).into_any_element()
+        }
+        "repository" => {
+            if root.settings_project_path() == data.project_cwd {
+                details = details.child(hint(data.repo_lines.join(" · "), theme));
+            }
+            commands(cx, &[
+                ("repo.clone", "複製"), ("repo.init", "新規作成"), ("repo.publish", "リモートに送る"),
+                ("project.addRepo", "追加"), ("project.removeRepo", "外す"), ("project.addExclude", "除外"),
+                ("git.login", "Git ホストへログイン"),
+            ], theme).into_any_element()
+        }
+        "diff-comments" => {
+            details = details.children(frame.comments.iter().map(|comment| {
+                setting_row(format!("{}:{}", comment.file, comment.line), &comment.body,
+                    value_button(cx, "diff.deleteComment", "消す", comment.id.clone(), theme), theme)
+            }));
+            div().into_any_element()
+        }
+        "project-actions" => {
+            if root.settings_project_path() == data.project_cwd {
+                details = details.child(hint(data.action_lines.join(" · "), theme));
+            }
+            commands(cx, &[("action.add", "追加"), ("action.run", "実行"), ("action.start", "起動"),
+                ("action.setWhen", "タイミング"), ("action.remove", "削除")], theme).into_any_element()
+        }
+        "running-servers" => {
+            details = details.children(root.running_server_ids().into_iter().map(|id| {
+                setting_row(id.clone(), "", value_button(cx, "action.stop", "停止", id, theme), theme)
+            }));
+            div().into_any_element()
+        }
+        "schedule" => {
+            if root.settings_project_path() == data.project_cwd {
+                details = details.child(hint(data.schedule_lines.clone(), theme));
+            }
+            commands(cx, &[("schedule.add", "追加"), ("schedule.remove", "削除")], theme).into_any_element()
+        }
+        "issues" => {
+            if let Some(issues) = root.project_issues() {
+                details = details.child(hint(issues.to_owned(), theme));
+            }
+            commands(cx, &[("issue.list", "一覧を取得"), ("issue.create", "作成")], theme).into_any_element()
+        }
+        "settings.resetProject" => commands(cx, &[("settings.resetProject", "戻す")], theme).into_any_element(),
+        command => {
+            let resolved = frame.resolved.as_ref();
+            let (on, flag) = match command {
+                "features.toggleAutoWorktree" => (features.auto_worktree, resolved.map(|r| &r.auto_worktree)),
+                "features.toggleAutoTitle" => (features.auto_title, resolved.map(|r| &r.auto_title)),
+                "features.toggleAutoPrLink" => (features.auto_pr_link, resolved.map(|r| &r.auto_pr_link)),
+                "features.toggleSuggest" => (features.suggest_prompts, resolved.map(|r| &r.suggest_prompts)),
+                "features.toggleAutoSettle" => (features.auto_settle, resolved.map(|r| &r.auto_settle)),
+                "features.toggleAutoCompact" => (features.auto_compact, resolved.map(|r| &r.auto_compact)),
+                _ => unreachable!("unknown setting {command}"),
+            };
+            if let Some(flag) = flag {
+                if flag.mixed {
+                    subtitle.push_str(&format!(" · 設定が競合（{}を使用）", flag.source.label()));
+                } else if flag.source != Layer::Default {
+                    subtitle.push_str(&format!(" · {}", flag.source.label()));
+                }
+            }
+            toggle(cx, command, on, theme, command).into_any_element()
+        }
+    };
+    div().id(id).debug_selector(move || format!("settings-row-{id}"))
+        .flex().flex_col().w_full().min_w_0().border_b_1().border_color(rgb(theme.line))
+        .child(setting_row(label, &subtitle, control, theme)).child(details).into_any_element()
+}
+
+fn commands(cx: &mut Context<RootView>, entries: &[(&'static str, &'static str)], theme: Theme) -> gpui::Div {
+    div().flex().flex_wrap().justify_end().gap_1()
+        .children(entries.iter().map(|&(id, label)| crate::root::command_button(cx, id, label, theme)))
+}
+
+fn value_button(cx: &mut Context<RootView>, command: &'static str, label: &'static str, value: String, theme: Theme) -> impl IntoElement {
+    control_button(format!("{command}-{value}"), label, false, theme)
+        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+            root.last_error = root.command_with_value(command, &value).err();
+            root.refresh_frame(cx);
+            cx.notify();
+        }))
+}
+
+fn collapsible_group(
+    id: &str,
+    title: String,
+    settings: &Settings,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> gpui::Div {
+    let expanded = settings.expanded_groups.contains(id);
+    let id = id.to_owned();
+    let selector = id.clone();
+    div().flex().flex_col().min_w_0().child(
+        control_button(id.clone(), format!("{}  {title}", if expanded { "▾" } else { "▸" }), false, theme)
+            .debug_selector(move || selector.clone())
+            .w_full().my_1()
+            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                if !root.settings.expanded_groups.remove(&id) {
+                    root.settings.expanded_groups.insert(id.clone());
+                }
+                root.settings.focused_filter = None;
+                cx.notify();
+            })),
+    )
+}
+
+fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> impl IntoElement {
+    let query = root.settings.group_filters.get(id).map_or("", String::as_str);
+    let active = root.settings.focused_filter.as_deref() == Some(id);
+    let id = id.to_owned();
+    let selector = format!("{id}-filter");
+    div().id(SharedString::from(selector.clone())).debug_selector(move || selector.clone()).h(px(34.)).px_2()
+        .flex().items_center().cursor_text().border_1().rounded(crate::theme::R_SM)
+        .border_color(rgb(if active { theme.ring } else { theme.line }))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, _, window, cx| {
+            root.settings.search_focused = false;
+            root.settings.focused_filter = Some(id.clone());
+            root.focus = Focus::Settings;
+            root.ensure_focus(cx).focus(window);
+            cx.notify();
+        }))
+        .child(input_field(&root.text_input, InputField::SettingsFilter, query, "モデルを絞り込む", cx))
+}
+
+fn model_visibility_groups(
+    root: &RootView, home: &Path, theme: Theme, cx: &mut Context<RootView>,
+) -> Vec<gpui::Div> {
+    use hisyocode_core::{agent::ProviderId, model_prefs::{self, FavoriteModel}};
+    let prefs = model_prefs::load_from(home);
+    let mut groups = Vec::new();
+    for entry in &root.models.entries {
+        if entry.models.is_empty() { continue; }
+        let place = crate::live::location_label(&entry.location);
+        let provider = match entry.provider.to_ascii_lowercase().as_str() {
+            "antigravity" => "agy".to_owned(),
+            name => name.to_owned(),
+        };
+        let id = format!("model-group-{provider}-{place}");
+        let models: BTreeMap<_, _> = entry.models.iter().map(|model| (model.id.as_str(), model)).collect();
+        let title = format!("{} · {place} · {} 件", crate::live::provider_label(&provider), models.len());
+        let mut group = collapsible_group(&id, title, &root.settings, theme, cx);
+        if root.settings.expanded_groups.contains(&id) {
+            let target = |model: &str| FavoriteModel {
+                remote: None,
+                location: entry.location.clone(),
+                provider: ProviderId(provider.clone()),
+                model: model.to_owned(),
+            };
+            let targets: Vec<_> = models.keys().map(|model| target(model)).collect();
+            let actions = div().flex().gap_2().my_1()
+                .children([(true, "すべて表示"), (false, "すべて隠す")].into_iter().map(|(visible, label)| {
+                    let targets = targets.clone();
+                    control_button(format!("{id}-{visible}"), label, false, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_group_model_visibility(&targets, visible).err();
+                            cx.notify();
+                        }))
+                }));
+            group = group.child(actions);
+            let query = if models.len() > 20 {
+                group = group.child(group_filter(&id, root, theme, cx));
+                root.settings.group_filters.get(&id).map_or(String::new(), |query| query.trim().to_lowercase())
+            } else {
+                String::new()
+            };
+            group = group.children(models.into_iter().filter(|(_, model)| {
+                model.id.to_lowercase().contains(&query) || model.name.to_lowercase().contains(&query)
+            }).map(|(key, model)| {
+                let scoped = target(key);
+                let hidden = prefs.is_scoped_hidden(&scoped, model.resolved_id.as_deref());
+                setting_row(model.display_name().to_owned(), "",
+                    control_button(format!("{id}-{key}"), if hidden { "非表示" } else { "表示" }, !hidden, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            root.last_error = root.set_group_model_visibility(std::slice::from_ref(&scoped), hidden).err();
+                            cx.notify();
+                        })), theme)
+            }));
+        }
+        groups.push(group);
+    }
+    let unavailable: Vec<_> = prefs.hidden.iter().filter(|id| !root.models.entries.iter()
+        .any(|entry| entry.models.iter().any(|model| model.id == **id || model.resolved_id.as_ref() == Some(id))))
+        .cloned().collect();
+    if !unavailable.is_empty() {
+        let id = "model-group-unavailable";
+        let group = collapsible_group(id, format!("取得できていないモデル · {} 件", unavailable.len()), &root.settings, theme, cx);
+        groups.push(group.when(root.settings.expanded_groups.contains(id), |group| {
+            group.children(unavailable.into_iter().map(|model| setting_row(model.clone(), "",
+                control_button(format!("{id}-{model}"), "非表示", false, theme)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.last_error = root.set_model_visibility(&model, true).err();
+                        cx.notify();
+                    })), theme)))
+        }));
+    }
+    if groups.is_empty() {
+        groups.push(hint("導入・ログイン状態の「再確認」で、使えるモデルを取得", theme));
+    }
+    groups
+}
+
+fn section_label(text: &'static str, theme: Theme) -> gpui::Div {
+    div().pt_4().pb_1().text_size(crate::theme::TEXT_SM)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(theme.fg[1])).child(text)
+}
+
+fn setting_row(label: impl Into<SharedString>, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
+    div().flex().flex_shrink_0().w_full().min_w_0().items_center().justify_between().gap_4()
+        .min_h(px(if description.is_empty() { 34. } else { 48. })).py_1()
+        .child(div().min_w_0().flex_1().flex().flex_col().whitespace_normal().child(label.into())
+            .when(!description.is_empty(), |label| label.child(hint(description.to_owned(), theme))))
+        .child(div().w(gpui::relative(0.56)).flex_shrink_0().flex().items_center().justify_end().child(control))
+}
+
+fn setting_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
+    div().max_w_full().text_right().truncate().text_color(rgb(theme.fg[1])).child(label.into())
+}
+
+fn long_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
+    div().w_full().text_right().whitespace_normal().text_color(rgb(theme.fg[1])).child(label.into())
+}
+
+fn hint(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
+    div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+        .whitespace_normal().child(label.into())
+}
+
+fn lan_ip_row(settings: &Settings, theme: Theme, cx: &mut Context<crate::root::RootView>) -> impl IntoElement {
+    div().id("settings-lan-ips").flex().flex_wrap().justify_end().gap_1()
+        .children(settings.lan_ips.iter().enumerate().map(|(index, ip)| {
+            control_button(format!("settings-lan-ip-{index}"), ip.clone(), index == settings.selected_lan, theme)
+                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                    this.settings.select_lan(index);
+                    cx.notify();
+                }))
+        }))
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "オン" } else { "オフ" }
+}
+
+fn control_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let id = id.into();
+    div().id(id.clone()).debug_selector(move || id.to_string()).flex().items_center().flex_shrink_0().h(px(26.)).px_2()
+        .rounded(crate::theme::R_SM).cursor_pointer().tab_index(1)
+        .border_1().border_color(gpui::transparent_black())
+        .focus(move |style| style.border_color(rgb(theme.ring)))
+        .bg(theme.chip_bg(active)).text_color(rgb(theme.chip_fg(active)))
+        .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+        .child(label.into())
+}
+
+fn toggle(
+    cx: &mut Context<crate::root::RootView>,
+    id: &'static str,
+    on: bool,
+    theme: Theme,
+    command: &'static str,
+) -> impl IntoElement {
+    control_button(id, on_off(on), on, theme).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+        let _ = this.dispatch(command);
+        this.refresh_frame(cx);
+        cx.notify();
+    }))
+}
+
+fn chip(
+    cx: &mut Context<crate::root::RootView>,
+    id: &'static str,
+    label: &'static str,
+    theme: Theme,
+    command: &'static str,
+) -> impl IntoElement {
+    control_button(id, label, false, theme).on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+        let _ = this.dispatch(command);
+        this.refresh_frame(cx);
+        cx.notify();
+    }))
+}
+
+fn qr_grid(qr: &qr::Qr, _theme: Theme) -> impl IntoElement {
+    let size = qr.size;
+    let cell = 3.0;
+    let quiet = 12.0;
+    let side = cell * size as f32 + quiet * 2.0;
+    div()
+        .id("pairing-qr")
+        .w(px(side))
+        .h(px(side))
+        .flex()
+        .flex_col()
+        .p(px(quiet))
+        .bg(rgb(0xffffff)) // QR は白地が要る（読み取りのため、テーマに依らない）
+        .children((0..size).map(move |row| {
+            div()
+                .flex()
+                .flex_row()
+                .children((0..size).map(move |col| {
+                    let dark = qr.module(row, col);
+                    div()
+                        .w(px(cell))
+                        .h(px(cell))
+                        .bg(rgb(if dark { 0x000000 } else { 0xffffff }))
+                }))
+        }))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn model_groups_start_collapsed_and_filter_only_the_open_group(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{agent::location::Location, model_catalog::{Model, ModelList, ModelState}};
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.settings.open = true;
+            root.settings.select_page(Page::Providers);
+            root.settings.provider_status_loaded = true;
+            root.models.entries = [Location::Native, Location::Wsl { distro: "Ubuntu".into() }]
+                .into_iter().map(|location| ModelList {
+                    provider: "Codex".into(),
+                    location,
+                    state: ModelState::Ready,
+                    fetched_at_ms: None,
+                    models: (0..21).map(|index| Model {
+                        id: format!("model-{index}"),
+                        name: format!("Model {index}"),
+                        resolved_id: None,
+                        is_default: index == 0,
+                        efforts: vec![],
+                    }).collect(),
+                }).collect();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(980.), px(760.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let group = "model-group-codex-この PC";
+        let filter = "model-group-codex-この PC-filter";
+        let model = "model-group-codex-この PC-model-20";
+        let list = "settings-row-model-visibility";
+        let collapsed = cx.debug_bounds(list).unwrap().size.height;
+        assert!(cx.debug_bounds("model-group-codex-WSL2 Ubuntu").is_some());
+        assert!(cx.debug_bounds(filter).is_none());
+        assert!(cx.debug_bounds(model).is_none());
+        let click = cx.debug_bounds(group).unwrap().center();
+        cx.simulate_click(click, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("model-group-codex-この PC-true").is_some());
+        assert!(cx.debug_bounds("model-group-codex-この PC-false").is_some());
+        let expanded = cx.debug_bounds(list).unwrap().size.height;
+        assert!(expanded > collapsed);
+        let click = cx.debug_bounds(filter).unwrap().center();
+        cx.simulate_click(click, gpui::Modifiers::default());
+        view.update(cx, |root, cx| { root.type_text("model-20"); cx.notify(); });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds(model).is_some());
+        assert_eq!(view.read_with(cx, |root, _| root.settings.filter_text().to_owned()), "model-20");
+        assert!(cx.debug_bounds(list).unwrap().size.height < expanded);
+        assert!(cx.debug_bounds("model-group-codex-WSL2 Ubuntu-model-20").is_none());
+        let click = cx.debug_bounds(group).unwrap().center();
+        cx.simulate_click(click, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(cx.debug_bounds(list).unwrap().size.height, collapsed);
+    }
+
+    #[gpui::test]
+    fn keys_groups_start_collapsed_and_expand_by_category(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.settings.open = true;
+            root.settings.select_page(Page::Keys);
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let category = "keys-group-スレッド";
+        let before = cx.debug_bounds("settings-row-keys.list").unwrap().size.height;
+        let click = cx.debug_bounds(category).unwrap().center();
+        cx.simulate_click(click, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-row-keys.list").unwrap().size.height > before);
+        assert_eq!(view.read_with(cx, |root, _| root.settings.expanded_groups.len()), 1);
+    }
+
+    #[test]
+    fn settings_ids_belong_to_exactly_one_page() {
+        let expected: &[(Page, &[&str])] = &[
+            (Page::General, &[
+                "theme", "language", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "titles.setInstructions", "features.toggleWorking",
+                "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
+                "features.toggleAutoCompact", "compact-threshold",
+            ]),
+            (Page::Providers, &[
+                "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
+            ]),
+            (Page::Permissions, &["default-permission"]),
+            (Page::Keys, &["keys.reset", "keys.list"]),
+            (Page::Connection, &[
+                "server", "listen-scope", "listen-address", "share-qr", "login-startup", "link-url", "linked-pcs",
+            ]),
+            (Page::Data, &["history", "thread.export", "usage"]),
+            (Page::Project, &["project.identity", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
+            (Page::About, &["version", "log-path", "diagnostics.export"]),
+        ];
+        let mut all_ids = std::collections::BTreeSet::new();
+        for (page, expected_ids) in expected {
+            let ids: Vec<_> = page.groups().iter().flat_map(|group| group.1.iter().map(|row| row.0)).collect();
+            assert_eq!(&ids, expected_ids, "{}", page.title());
+            assert!(ids.into_iter().all(|id| all_ids.insert(id)));
+        }
+        assert_eq!(expected.len(), Page::ALL.len());
+    }
+
+    #[test]
+    fn search_finds_a_setting_by_its_label_across_pages() {
+        let matches: Vec<_> = search_rows(" url ").map(|(page, row)| (page, row.0)).collect();
+        assert_eq!(matches, [(Page::Connection, "link-url")]);
+        assert_eq!(search_rows("該当しない語").count(), 0);
+    }
+
+    #[test]
+    fn saved_page_id_resolves_to_the_same_category() {
+        let home = std::env::temp_dir();
+        let mut settings = Settings::with_pairing_file(home.join("unused-settings-page-pairing"));
+        for page in Page::ALL {
+            settings.restore_page(page.id());
+            assert_eq!(settings.page(), page);
+        }
+        settings.restore_page("");
+        assert_eq!(settings.page(), Page::General);
+    }
+
+    #[test]
+    fn provider_rows_render_status_and_login_button_for_unknown_state() {
+        let status = hisyocode_core::provider_status::ProviderStatus {
+            provider: "Grok".into(),
+            location: hisyocode_core::agent::location::Location::Native,
+            installed: Some(true),
+            version: Some("grok 1.2.3".into()),
+            auth: hisyocode_core::provider_status::AuthState::Unknown,
+            message: "ログイン状態を確認する公式コマンドが無い".into(),
+        };
+        let (label, show_login) = provider_status_view(&status);
+        assert_eq!(label, "不明");
+        assert!(show_login);
+        let installed = hisyocode_core::provider_status::ProviderStatus { installed: Some(false), ..status };
+        let (label, show_login) = provider_status_view(&installed);
+        assert_eq!(label, "未導入");
+        assert!(!show_login);
+    }
+
+    #[test]
+    fn share_url_uses_fragment_and_never_query() {
+        let url = share_url("127.0.0.1", 17475, "ticket-1");
+        assert_eq!(url, "http://127.0.0.1:17475/#k=ticket-1");
+        assert!(!url.contains("?k="));
+        assert!(url.contains("#k="));
+    }
+
+    #[test]
+    fn share_url_uses_selected_lan_host() {
+        let url = share_url("192.0.2.10", 17475, "ticket-1");
+        assert_eq!(url, "http://192.0.2.10:17475/#k=ticket-1");
+        assert!(url.contains("#k="));
+        assert!(!url.contains("?k="));
+    }
+
+    #[test]
+    fn ticket_parser_reads_json_field() {
+        let body = r#"{"ticket":"abc-123","scope":"write","expiresAtMs":1}"#;
+        assert_eq!(ticket_from_pair_body(body).as_deref(), Some("abc-123"));
+        assert!(ticket_from_pair_body("{}").is_none());
+        assert!(ticket_from_pair_body("{\"ticket\":\"\"}").is_none());
+    }
+
+    #[test]
+    fn debug_redacts_share_url() {
+        let mut s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        s.share_url = Some("http://127.0.0.1:17475/#k=secret-ticket".into());
+        s.ticket = Some("secret-ticket".into());
+        let text = format!("{s:?}");
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains("secret-ticket"));
+    }
+
+    #[test]
+    fn default_listen_is_this_computer() {
+        let s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        assert!(!s.lan);
+        assert_eq!(s.share_host().as_deref(), Some("127.0.0.1"));
+        assert!(s.bind.starts_with("127.0.0.1:"));
+    }
+
+    #[test]
+    fn select_lan_rebuilds_share_url() {
+        let mut s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        s.lan = true;
+        s.lan_ips = vec!["192.0.2.10".into(), "192.0.2.11".into()];
+        s.selected_lan = 0;
+        s.port = Some(17475);
+        s.ticket = Some("ticket-1".into());
+        s.rebuild_share();
+        assert_eq!(s.share_url(), Some("http://192.0.2.10:17475/#k=ticket-1"));
+        s.select_lan(1);
+        assert_eq!(s.selected_lan, 1);
+        assert_eq!(s.share_url(), Some("http://192.0.2.11:17475/#k=ticket-1"));
+    }
+
+    #[test]
+    fn select_lan_ignored_when_this_computer_only() {
+        let mut s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        s.lan_ips = vec!["192.0.2.10".into()];
+        s.port = Some(17475);
+        s.ticket = Some("ticket-1".into());
+        s.select_lan(0);
+        assert_eq!(s.selected_lan, 0);
+        assert!(s.share_url.is_none());
+    }
+
+    #[test]
+    fn toggle_lan_changes_bind_when_stopped() {
+        let mut s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        assert!(!s.lan);
+        s.toggle_lan();
+        assert!(s.lan);
+        if s.lan_ips.is_empty() {
+            assert!(s.listen_bind().is_none());
+        } else {
+            let bind = s.listen_bind().expect("lan bind");
+            assert!(bind.starts_with(&format!("{}:", s.lan_ips[s.selected_lan])));
+            assert!(!bind.starts_with("0.0.0.0:"));
+            assert!(!bind.starts_with("127.0.0.1:"));
+        }
+        s.toggle_lan();
+        assert!(!s.lan);
+        assert!(s.bind.starts_with("127.0.0.1:"));
+        assert_eq!(s.listen_bind().as_deref(), Some("127.0.0.1:17475"));
+    }
+
+    #[test]
+    fn listen_bind_uses_selected_lan_ip() {
+        let mut s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        s.lan = true;
+        s.lan_ips = vec!["192.0.2.10".into(), "192.0.2.11".into()];
+        s.selected_lan = 1;
+        assert_eq!(s.listen_bind().as_deref(), Some("192.0.2.11:17475"));
+        assert_eq!(s.share_host().as_deref(), Some("192.0.2.11"));
+    }
+
+    #[test]
+    fn select_lan_refused_while_running() {
+        let mut s = Settings::with_pairing_file(PathBuf::from("/tmp/example-pairing"));
+        s.lan = true;
+        s.lan_ips = vec!["192.0.2.10".into(), "192.0.2.11".into()];
+        s.selected_lan = 0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
+        s.server = Some((stop, thread));
+        s.select_lan(1);
+        assert_eq!(s.selected_lan, 0);
+        assert_eq!(
+            s.error.as_deref(),
+            Some("起動中は切り替えできない。一度停止する。")
+        );
+        s.stop().unwrap();
+    }
+
+    #[test]
+    fn start_and_stop_issues_share_url_without_query_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-pair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pairing = dir.join("pairing");
+        let mut s = Settings::with_pairing_file(pairing);
+        s.start_on("127.0.0.1:0", Supervisor::new(vec![])).expect("start");
+        let url = s.share_url().expect("share url").to_string();
+        assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+        assert!(url.contains("/#k="), "{url}");
+        assert!(!url.contains("?k="), "{url}");
+        assert!(crate::qr::encode(&url).is_ok());
+        s.stop().expect("stop");
+        assert!(!s.is_running());
+        assert!(s.share_url().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switches_use_short_labels() {
+        assert_eq!(on_off(false), "オフ");
+        assert_eq!(on_off(true), "オン");
+    }
+}

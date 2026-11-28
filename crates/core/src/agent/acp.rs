@@ -1,0 +1,1560 @@
+//! Agent Client Protocol (ACP) v1 の共有クライアント。
+//!
+//! 通信は stdio の改行区切り JSON-RPC 2.0。メッセージの形は公式スキーマ
+//! <https://agentclientprotocol.com/protocol/v1/schema> と、同サイトの
+//! Initialization / Session Setup / Prompt Turn に合わせる。
+//!
+//! OpenCode と Agy（`agy acp`）は、それぞれの公式ドキュメントで ACP v1 を話すと
+//! している。ベンダー固有の起動引数と、公式に書かれた能力の差だけを外側で分ける。
+//!
+//! 認証は起動した CLI 自身に任せる。他ツールの認証ファイルは読まない。
+//! `authenticate` は送らない（資格情報を集めない）。必要なときは CLI 側のログインを
+//! 先に済ませる。失敗は ACP の `auth_required`（-32000）として扱う。
+//!
+//! 公式 ACP v1 スキーマに `session/fork` は無い。OpenCode のドキュメントは
+//! `session/fork` に触れるが、リクエスト形が公式スキーマに無いので fork は未実装。
+
+use std::collections::HashMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::location::{build_launch, location_cwd, CommandSpec, HostOs, LaunchSpec, Location};
+use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
+use super::{
+    prompt::{encode_image, PromptPart},
+    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemPhase,
+    ITEM_TEXT_MAX_BYTES, Live, ProviderId, RunStatus, StartParams, TurnOutcome,
+};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(20);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const STOP_GRACE: Duration = Duration::from_secs(2);
+const AUTH_REQUIRED: i64 = -32000;
+const ACP_VERSION: u64 = 1;
+
+/// 一つの ACP プロバイダの起動と、公式ドキュメントに書かれた能力。
+#[derive(Debug, Clone)]
+pub struct AcpProfile {
+    pub id: &'static str,
+    pub program: &'static str,
+    pub steer: bool,
+    pub resume_method: Option<&'static str>,
+    pub images: bool,
+    /// 公式 ACP v1 に method が無いので、現状は常に false。
+    pub fork: bool,
+    pub rate_limits: bool,
+    /// 子プロセスへ渡す引数の全体（サブコマンドを含む）。
+    pub args: fn(&StartParams) -> Vec<String>,
+}
+
+pub struct AcpAdapter {
+    profile: AcpProfile,
+}
+
+impl AcpAdapter {
+    pub fn cursor() -> Self {
+        Self::new(AcpProfile {
+            id: "cursor",
+            program: "cursor-agent",
+            steer: false,
+            resume_method: Some("session/load"),
+            images: true,
+            fork: false,
+            rate_limits: false,
+            args: |_| vec!["acp".into()],
+        })
+    }
+
+    pub fn devin() -> Self {
+        Self::new(AcpProfile {
+            id: "devin",
+            program: "devin",
+            steer: false,
+            resume_method: Some("session/load"),
+            images: true,
+            fork: false,
+            rate_limits: false,
+            args: |_| vec!["acp".into()],
+        })
+    }
+
+    pub fn new(profile: AcpProfile) -> Self {
+        Self { profile }
+    }
+}
+
+impl Adapter for AcpAdapter {
+    fn id(&self) -> ProviderId {
+        ProviderId(self.profile.id.into())
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: self.profile.resume_method.is_some(),
+            images: self.profile.images,
+            fork: self.profile.fork,
+            steer: self.profile.steer,
+            interrupt: true,
+            rollback: false,
+            subagents: false,
+            approvals: true,
+            rate_limits: self.profile.rate_limits,
+            models: true,
+        }
+    }
+
+    fn probe(&self) -> Availability {
+        match find_in_path(self.profile.program) {
+            Some(path) => match version_of(&path) {
+                Ok(version) => Availability::Ready { version },
+                Err(reason) => Availability::Broken { reason },
+            },
+            None => match super::location::find_program_in_wsl(self.profile.program) {
+                Some(found) => Availability::Ready {
+                    version: found.availability_version(),
+                },
+                None => Availability::Missing,
+            },
+        }
+    }
+
+    fn start(
+        &self,
+        params: StartParams,
+        events: Sender<AgentEvent>,
+    ) -> Result<Box<dyn Live>, AgentError> {
+        if params.fork_from_native_id.is_some() {
+            return Err(AgentError::Unsupported { op: "fork".into() });
+        }
+        if params.resume_native_id.is_some() && self.profile.resume_method.is_none() {
+            return Err(AgentError::Unsupported { op: "resume".into() });
+        }
+        let raw = params.cwd.to_string_lossy();
+        if matches!(params.location, Location::Native) && !Path::new(raw.as_ref()).is_absolute() {
+            return Err(AgentError::Protocol {
+                message: "cwd must be an absolute path".into(),
+            });
+        }
+        let cwd = location_cwd(&raw, &params.location, HostOs::current()).map_err(|err| AgentError::Io {
+            message: err.to_string(),
+        })?;
+        let args = (self.profile.args)(&params);
+        let env = match &params.location {
+            Location::Wsl { distro } => super::location::wsl_login_path(distro)
+                .map(|path| vec![("PATH".to_string(), path)])
+                .unwrap_or_default(),
+            Location::Native => Vec::new(),
+        };
+        let spec = build_launch(
+            &params.location,
+            &CommandSpec {
+                program: self.profile.program.into(),
+                args,
+                cwd: Some(cwd.clone()),
+                env,
+            },
+            HostOs::current(),
+        )
+        .map_err(|err| AgentError::Io {
+            message: err.to_string(),
+        })?;
+        start_live(spec, params, cwd, self.profile.clone(), events)
+    }
+}
+
+struct PendingApproval {
+    options: Vec<Value>,
+}
+
+struct LiveState {
+    native_id: Option<String>,
+    model: String,
+    pending: HashMap<String, PendingApproval>,
+    unknown: AtomicU64,
+    stopped: bool,
+    turn_seq: AtomicU64,
+    prompt_active: bool,
+    can_close: bool,
+    config_options: Vec<Value>,
+    commands: Vec<String>,
+    images: bool,
+    builtin_compact: bool,
+}
+
+struct AcpLive {
+    rpc: Arc<RpcClient>,
+    state: Arc<Mutex<LiveState>>,
+    events: Sender<AgentEvent>,
+    steer: bool,
+}
+
+impl Live for AcpLive {
+    fn native_session_id(&self) -> Option<String> {
+        lock(&self.state).native_id.clone()
+    }
+
+    fn supports_images(&self) -> bool { lock(&self.state).images }
+
+    fn send(&self, text: &str) -> Result<(), AgentError> {
+        self.submit_blocks(&[json!({ "type": "text", "text": text })], false)
+    }
+
+    fn send_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
+        self.send_prompt_with_options(parts, &super::TurnOptions::default())
+    }
+
+    fn send_prompt_with_options(&self, parts: &[PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
+        let images = lock(&self.state).images;
+        self.submit_blocks_with_options(&acp_blocks(parts, images)?, false, options)
+    }
+
+    fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
+        if !self.has_command("goal") {
+            return Err(AgentError::Unsupported { op: "goal".into() });
+        }
+        let objective = objective.trim();
+        if objective.is_empty() {
+            return Err(AgentError::Rejected {
+                message: "目標が空".into(),
+            });
+        }
+        self.send(&format!("/goal {objective}"))
+    }
+
+    fn compact(&self) -> Result<(), AgentError> {
+        if !self.has_command("compact") && !lock(&self.state).builtin_compact {
+            return Err(AgentError::Unsupported { op: "compact".into() });
+        }
+        self.send("/compact")
+    }
+
+    fn steer(&self, text: &str) -> Result<(), AgentError> {
+        if !self.steer {
+            return Err(AgentError::Unsupported { op: "steer".into() });
+        }
+        self.submit(text, true)
+    }
+
+    fn interrupt(&self) -> Result<(), AgentError> {
+        let (session_id, pending_ids) = {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Err(AgentError::NotRunning);
+            }
+            let id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
+            let ids: Vec<String> = state.pending.keys().cloned().collect();
+            state.pending.clear();
+            (id, ids)
+        };
+        for approval_id in pending_ids {
+            let _ = self.rpc.respond(
+                &json!(approval_id),
+                json!({ "outcome": { "outcome": "cancelled" } }),
+            );
+        }
+        self.rpc
+            .notify("session/cancel", json!({ "sessionId": session_id }))
+            .map_err(map_rpc)
+    }
+
+    fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError> {
+        let pending = {
+            let mut state = lock(&self.state);
+            state
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: approval_id.to_string(),
+                })?
+        };
+        let result = permission_result(&pending.options, decision)?;
+        let id = parse_rpc_id(approval_id);
+        self.rpc.respond(&id, result).map_err(map_rpc)
+    }
+
+    fn stop(&self) -> Result<(), AgentError> {
+        let (session_id, can_close) = {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Ok(());
+            }
+            state.stopped = true;
+            (state.native_id.clone(), state.can_close)
+        };
+        if can_close {
+            if let Some(id) = session_id {
+                let _ = self.rpc.request(
+                    "session/close",
+                    json!({ "sessionId": id }),
+                    SESSION_TIMEOUT,
+                );
+            }
+        }
+        self.rpc.stop(STOP_GRACE)
+    }
+}
+
+impl Drop for AcpLive {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn start_live(
+    spec: LaunchSpec,
+    params: StartParams,
+    cwd: String,
+    profile: AcpProfile,
+    events: Sender<AgentEvent>,
+) -> Result<Box<dyn Live>, AgentError> {
+    let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::JsonRpc2)?);
+    let incoming = match rpc.take_incoming() {
+        Some(rx) => rx,
+        None => {
+            let _ = rpc.stop(Duration::ZERO);
+            return Err(AgentError::Io {
+                message: "incoming receiver missing".into(),
+            });
+        }
+    };
+    let state = Arc::new(Mutex::new(LiveState {
+        native_id: None,
+        model: params.model.clone().unwrap_or_default(),
+        pending: HashMap::new(),
+        unknown: AtomicU64::new(0),
+        stopped: false,
+        turn_seq: AtomicU64::new(1),
+        prompt_active: false,
+        can_close: false,
+        config_options: Vec::new(),
+        commands: Vec::new(),
+        images: false,
+        builtin_compact: profile.id == "opencode",
+    }));
+    let pump_rpc = Arc::clone(&rpc);
+    let pump_state = Arc::clone(&state);
+    let pump_events = events.clone();
+    let _ = thread::Builder::new()
+        .name(format!("{}-acp-pump", profile.id))
+        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events));
+
+    if let Err(err) = handshake(&rpc, &state, &params, &cwd, &profile, &events) {
+        return Err(rpc.failed_start(err));
+    }
+    let live = AcpLive {
+        rpc,
+        state,
+        events,
+        steer: profile.steer,
+    };
+    if let Some(prompt) = params.initial_prompt.as_deref() {
+        if let Err(err) = live.send(prompt) {
+            let _ = live.stop();
+            return Err(err);
+        }
+    }
+    Ok(Box::new(live))
+}
+
+fn handshake(
+    rpc: &RpcClient,
+    state: &Arc<Mutex<LiveState>>,
+    params: &StartParams,
+    cwd: &str,
+    profile: &AcpProfile,
+    events: &Sender<AgentEvent>,
+) -> Result<(), AgentError> {
+    let init = rpc
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": ACP_VERSION,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                },
+                "clientInfo": {
+                    "name": "hisyocode",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+            INIT_TIMEOUT,
+        )
+        .map_err(map_rpc)?;
+    let version = init.get("protocolVersion").and_then(Value::as_u64);
+    if version != Some(ACP_VERSION) {
+        return Err(AgentError::Protocol {
+            message: format!("unsupported ACP protocolVersion: {version:?}"),
+        });
+    }
+    let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);
+    let can_close = caps
+        .pointer("/sessionCapabilities/close")
+        .is_some_and(|v| !v.is_null());
+    {
+        let mut st = lock(state);
+        st.can_close = can_close;
+        // Grok accepts image blocks in session/prompt even though initialize omits image support.
+        st.images = profile.id == "grok" || caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
+    }
+
+    let opened = if let (Some(id), Some(method)) = (&params.resume_native_id, profile.resume_method) {
+        rpc.request(
+            method,
+            json!({
+                "sessionId": id,
+                "cwd": cwd,
+                "mcpServers": []
+            }),
+            SESSION_TIMEOUT,
+        )
+        .map_err(map_rpc)?
+    } else {
+        rpc.request(
+            "session/new",
+            json!({
+                "cwd": cwd,
+                "mcpServers": []
+            }),
+            SESSION_TIMEOUT,
+        )
+        .map_err(map_rpc)?
+    };
+    let session_id = opened_session_id(&opened, params.resume_native_id.as_deref())?;
+    let config_options = opened
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    {
+        let mut st = lock(state);
+        st.native_id = Some(session_id.clone());
+        st.config_options = config_options.clone();
+    }
+
+    apply_config_options(rpc, &session_id, params, &config_options, &mut lock(state).model);
+    if let Some(current) = opened.pointer("/models/currentModelId").and_then(Value::as_str) {
+        let mut st = lock(state);
+        if st.model.is_empty() {
+            st.model = current.to_string();
+        }
+    }
+
+    let model = lock(state).model.clone();
+    let _ = events.send(AgentEvent::Started {
+        native_session_id: session_id,
+        model,
+    });
+    Ok(())
+}
+/// ACP v1 の session/resume と session/load の応答は sessionId を返さない（新規の session/new だけが返す）。
+/// 再開のときは要求した id をそのまま使う。
+fn opened_session_id(opened: &Value, resumed: Option<&str>) -> Result<String, AgentError> {
+    if let Some(id) = opened.get("sessionId").and_then(Value::as_str) {
+        return Ok(id.to_string());
+    }
+    match resumed.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Ok(id.to_string()),
+        None => Err(AgentError::Protocol {
+            message: "session response missing sessionId".into(),
+        }),
+    }
+}
+
+impl AcpLive {
+    fn has_command(&self, name: &str) -> bool {
+        lock(&self.state)
+            .commands
+            .iter()
+            .any(|item| item == name)
+    }
+
+    fn submit(&self, text: &str, is_steer: bool) -> Result<(), AgentError> {
+        self.submit_blocks(&[json!({ "type": "text", "text": text })], is_steer)
+    }
+
+    fn apply_turn_options(&self, session_id: &str, options: &super::TurnOptions) -> Result<(), AgentError> {
+        if options.permission_mode.is_some() {
+            return Err(AgentError::Unsupported { op: "permission mode".into() });
+        }
+        for (value, category, names) in [
+            (options.model.as_ref(), "model", &["model"][..]),
+            (options.effort.as_ref(), "thought_level", &["effort", "thinking", "thinking level"][..]),
+        ] {
+            let Some(value) = value else { continue };
+            let id = config_id_for(&lock(&self.state).config_options, category, names)
+                .ok_or_else(|| AgentError::Unsupported { op: category.to_string() })?;
+            let response = self.rpc.request(
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": id, "value": value }),
+                SESSION_TIMEOUT,
+            ).map_err(map_rpc)?;
+            let mut state = lock(&self.state);
+            if let Some(updated) = response.get("configOptions").and_then(Value::as_array) {
+                state.config_options = updated.clone();
+            }
+            if category == "model" {
+                state.model = value.clone();
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_blocks(&self, blocks: &[Value], is_steer: bool) -> Result<(), AgentError> {
+        self.submit_blocks_with_options(blocks, is_steer, &super::TurnOptions::default())
+    }
+
+    fn submit_blocks_with_options(
+        &self, blocks: &[Value], is_steer: bool, options: &super::TurnOptions,
+    ) -> Result<(), AgentError> {
+        let (session_id, turn_id) = {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                return Err(AgentError::NotRunning);
+            }
+            let session_id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
+            if state.prompt_active && !is_steer {
+                return Err(AgentError::Rejected {
+                    message: "a prompt is already active".into(),
+                });
+            }
+            state.prompt_active = true;
+            let n = state.turn_seq.fetch_add(1, Ordering::Relaxed);
+            (session_id, format!("turn-{n}"))
+        };
+        if let Err(error) = self.apply_turn_options(&session_id, options) {
+            lock(&self.state).prompt_active = false;
+            return Err(error);
+        }
+        let _ = self.events.send(AgentEvent::TurnStarted {
+            turn_id: turn_id.clone(),
+        });
+        let _ = self.events.send(AgentEvent::Status {
+            status: RunStatus::Running,
+        });
+        let rpc = Arc::clone(&self.rpc);
+        let state = Arc::clone(&self.state);
+        let events = self.events.clone();
+        let prompt = Value::Array(blocks.to_vec());
+        let _ = thread::Builder::new()
+            .name("acp-prompt".into())
+            .spawn(move || {
+                let result = rpc.request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": session_id,
+                        "prompt": prompt
+                    }),
+                    PROMPT_TIMEOUT,
+                );
+                lock(&state).prompt_active = false;
+                match result {
+                    Ok(value) => {
+                        let reason = value
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let outcome = match reason {
+                            "cancelled" => TurnOutcome::Interrupted,
+                            "end_turn" => TurnOutcome::Completed,
+                            other => TurnOutcome::Failed {
+                                message: bound(
+                                    if other.is_empty() { "prompt ended" } else { other },
+                                    ITEM_TEXT_MAX_BYTES,
+                                ),
+                            },
+                        };
+                        let idle = matches!(outcome, TurnOutcome::Completed | TurnOutcome::Interrupted);
+                        let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
+                        if idle {
+                            let _ = events.send(AgentEvent::Status {
+                                status: RunStatus::Idle,
+                            });
+                        }
+                    }
+                    Err(RpcError::Remote { code, message, .. }) if code == AUTH_REQUIRED => {
+                        let _ = events.send(AgentEvent::Error {
+                            message: bound(&format!("auth_required: {message}"), ITEM_TEXT_MAX_BYTES),
+                            fatal: false,
+                        });
+                        let _ = events.send(AgentEvent::TurnCompleted {
+                            turn_id,
+                            outcome: TurnOutcome::Failed {
+                                message: bound(&message, ITEM_TEXT_MAX_BYTES),
+                            },
+                        });
+                    }
+                    Err(RpcError::Closed) => {} // The pump emits Exited and closes the unfinished turn.
+                    Err(err) => {
+                        let _ = events.send(AgentEvent::TurnCompleted {
+                            turn_id,
+                            outcome: TurnOutcome::Failed {
+                                message: bound(&err.to_string(), ITEM_TEXT_MAX_BYTES),
+                            },
+                        });
+                    }
+                }
+            });
+        Ok(())
+    }
+}
+
+fn apply_config_options(
+    rpc: &RpcClient,
+    session_id: &str,
+    params: &StartParams,
+    options: &[Value],
+    model_out: &mut String,
+) {
+    if let Some(model) = params.model.as_deref() {
+        if let Some(id) = config_id_for(options, "model", &["model"]) {
+            let _ = rpc.request(
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": id, "value": model }),
+                SESSION_TIMEOUT,
+            );
+            *model_out = model.to_string();
+        }
+    }
+    if let Some(effort) = params.effort.as_deref() {
+        if let Some(id) = config_id_for(options, "thought_level", &["effort", "thinking", "thinking level"]) {
+            let _ = rpc.request(
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": id, "value": effort }),
+                SESSION_TIMEOUT,
+            );
+        }
+    }
+}
+
+/// 応答に含まれた options からだけ選ぶ。ID は推測で埋めない。
+/// `category` または名前（大小無視）が候補に一致したものを使う。
+fn config_id_for(options: &[Value], category: &str, names: &[&str]) -> Option<String> {
+    for opt in options {
+        let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+        let name = opt.get("name").and_then(Value::as_str).unwrap_or("");
+        let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        if cat == category {
+            return Some(id.to_string());
+        }
+        let lowered = name.to_ascii_lowercase();
+        if names.iter().any(|n| lowered == *n || id == *n) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn acp_blocks(parts: &[PromptPart], images: bool) -> Result<Vec<Value>, AgentError> {
+    if parts.is_empty() {
+        return Err(AgentError::Rejected { message: "空".into() });
+    }
+    let mut blocks = Vec::new();
+    for part in parts {
+        match part {
+            PromptPart::Text(text) => {
+                if !text.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+            }
+            PromptPart::LocalImage { path } => {
+                if !images {
+                    return Err(AgentError::Unsupported { op: "image".into() });
+                }
+                let (mime, data) = encode_image(path)?;
+                blocks.push(json!({
+                    "type": "image",
+                    "mimeType": mime,
+                    "data": data,
+                }));
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return Err(AgentError::Rejected { message: "空".into() });
+    }
+    Ok(blocks)
+}
+
+
+fn pump(
+    incoming: Receiver<Incoming>,
+    rpc: Arc<RpcClient>,
+    state: Arc<Mutex<LiveState>>,
+    events: Sender<AgentEvent>,
+) {
+    for item in incoming {
+        match item {
+            Incoming::Notification { method, params } => match method.as_str() {
+                "session/update" => {
+                    handle_update(params.as_ref().unwrap_or(&Value::Null), &state, &events)
+                }
+                _ => {
+                    lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            Incoming::Request { id, method, params } => match method.as_str() {
+                "session/request_permission" => {
+                    handle_permission(id, params.unwrap_or(Value::Null), &state, &events);
+                }
+                _ => {
+                    lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
+                    let _ = rpc.respond_error(&id, -32601, "method not found");
+                }
+            },
+            Incoming::Closed { code, stderr_tail } => {
+                let unexpected = !lock(&state).stopped;
+                if unexpected {
+                    let message = if stderr_tail.is_empty() {
+                        "acp agent exited".into()
+                    } else {
+                        bound(&stderr_tail, ITEM_TEXT_MAX_BYTES)
+                    };
+                    let _ = events.send(AgentEvent::Error {
+                        message,
+                        fatal: true,
+                    });
+                }
+                let _ = events.send(AgentEvent::Exited { code });
+                break;
+            }
+        }
+    }
+}
+
+fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let update = params.get("update").unwrap_or(params);
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "user_message_chunk" => emit_chunk(
+            &session_id,
+            update,
+            ItemKind::UserMessage,
+            DeltaStream::UserMessage,
+            events,
+        ),
+        "agent_message_chunk" => emit_chunk(
+            &session_id,
+            update,
+            ItemKind::AgentMessage,
+            DeltaStream::Message,
+            events,
+        ),
+        "agent_thought_chunk" => emit_chunk(
+            &session_id,
+            update,
+            ItemKind::Reasoning,
+            DeltaStream::Reasoning,
+            events,
+        ),
+        "tool_call" | "tool_call_update" => emit_tool(session_id, update, kind == "tool_call", events),
+        "plan" => emit_plan(&session_id, update, events),
+        "session_info_update" => {
+            if let Some(title) = update.get("title").and_then(Value::as_str) {
+                if !title.is_empty() {
+                    let _ = events.send(AgentEvent::Title {
+                        title: bound(title, ITEM_TEXT_MAX_BYTES),
+                    });
+                }
+            }
+            if let Some(meta) = update.get("_meta") {
+                if let Some(retry) = meta.get("opencode/retry") {
+                    if !retry.is_null() {
+                        let message = retry
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| retry.get("error").and_then(Value::as_str))
+                            .unwrap_or("retry");
+                        let _ = events.send(AgentEvent::Warning {
+                            message: bound(message, ITEM_TEXT_MAX_BYTES),
+                        });
+                    }
+                }
+            }
+        }
+        "available_commands_update" => {
+            let names = update
+                .get("availableCommands")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect::<Vec<_>>();
+            lock(state).commands = names;
+        }
+        "current_mode_update"
+        | "config_option_update"
+        | "usage_update"
+        | "notice"
+        | "compaction_update"
+        | "compaction_summary_chunk"
+        | "subagent_update"
+        | "session_message"
+        | "session_message_chunk"
+        | "plan_update"
+        | "plan_removed" => {}
+        _ => {
+            lock(state).unknown.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn emit_chunk(
+    turn_id: &str,
+    update: &Value,
+    kind: ItemKind,
+    stream: DeltaStream,
+    events: &Sender<AgentEvent>,
+) {
+    let text = content_text(update.get("content"));
+    if text.is_empty() {
+        return;
+    }
+    let item_id = update
+        .get("messageId")
+        .and_then(Value::as_str)
+        .unwrap_or(match kind {
+            ItemKind::Reasoning => "thought",
+            ItemKind::UserMessage => "user",
+            _ => "message",
+        })
+        .to_string();
+    let _ = kind;
+    let _ = events.send(AgentEvent::Delta {
+        turn_id: turn_id.to_string(),
+        item_id,
+        stream,
+        text: bound(&text, ITEM_TEXT_MAX_BYTES),
+    });
+}
+
+fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<AgentEvent>) {
+    let item_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_string();
+    let tool_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+    let title = update.get("title").and_then(Value::as_str).unwrap_or("");
+    let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+    let kind = match tool_kind {
+        "execute" => ItemKind::Command,
+        "edit" | "delete" | "move" => ItemKind::FileChange,
+        "think" => ItemKind::Reasoning,
+        "other" | "" if title.is_empty() => ItemKind::ToolCall,
+        _ => ItemKind::ToolCall,
+    };
+    let mut text = if title.is_empty() {
+        tool_kind.to_string()
+    } else {
+        title.to_string()
+    };
+    if let Some(cmd) = update.pointer("/rawInput/command").and_then(Value::as_str) {
+        text = cmd.to_string();
+    } else if let Some(paths) = location_paths(update.get("locations")) {
+        if !paths.is_empty() {
+            text = paths.join("\n");
+        }
+    }
+    let phase = match status {
+        "pending" | "" if started => ItemPhase::Started,
+        "in_progress" => ItemPhase::Updated,
+        "completed" | "failed" => ItemPhase::Completed,
+        _ if started => ItemPhase::Started,
+        _ => ItemPhase::Updated,
+    };
+    let _ = events.send(AgentEvent::Item {
+        turn_id,
+        item_id,
+        phase,
+        kind,
+        text: bound(&text, ITEM_TEXT_MAX_BYTES),
+                    exit_code: None,
+                    outcome: None,
+                });
+}
+
+fn emit_plan(turn_id: &str, update: &Value, events: &Sender<AgentEvent>) {
+    let mut lines = Vec::new();
+    if let Some(Value::Array(entries)) = update.get("entries") {
+        for entry in entries {
+            if let Some(content) = entry.get("content").and_then(Value::as_str) {
+                let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+                if status.is_empty() {
+                    lines.push(content.to_string());
+                } else {
+                    lines.push(format!("[{status}] {content}"));
+                }
+            }
+        }
+    }
+    let _ = events.send(AgentEvent::Item {
+        turn_id: turn_id.to_string(),
+        item_id: "plan".into(),
+        phase: ItemPhase::Updated,
+        kind: ItemKind::Plan,
+        text: bound(&lines.join("\n"), ITEM_TEXT_MAX_BYTES),
+                    exit_code: None,
+                    outcome: None,
+                });
+}
+
+fn handle_permission(
+    id: Value,
+    params: Value,
+    state: &Arc<Mutex<LiveState>>,
+    events: &Sender<AgentEvent>,
+) {
+    let approval_id = render_id(&id);
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let tool = params.get("toolCall").cloned().unwrap_or(Value::Null);
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    {
+        let mut st = lock(state);
+        st.pending
+            .insert(approval_id.clone(), PendingApproval { options });
+    }
+    let _ = events.send(AgentEvent::Status {
+        status: RunStatus::WaitingApproval,
+    });
+    let _ = events.send(AgentEvent::Approval {
+        request: approval_from_tool(approval_id, session_id, &tool),
+    });
+}
+
+fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequest {
+    let item_id = tool
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let title = tool.get("title").and_then(Value::as_str).unwrap_or("");
+    let kind_name = tool.get("kind").and_then(Value::as_str).unwrap_or("");
+    let command = tool
+        .pointer("/rawInput/command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let paths = location_paths(tool.get("locations")).unwrap_or_default();
+    let kind = match kind_name {
+        "execute" => ApprovalKind::Command {
+            command: if command.is_empty() {
+                title.to_string()
+            } else {
+                command.clone()
+            },
+            cwd: tool
+                .pointer("/rawInput/cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        },
+        "edit" | "delete" | "move" => ApprovalKind::FileChange {
+            summary: if title.is_empty() {
+                kind_name.to_string()
+            } else {
+                title.to_string()
+            },
+            paths,
+        },
+        _ => ApprovalKind::Other {
+            summary: if title.is_empty() {
+                kind_name.to_string()
+            } else {
+                title.to_string()
+            },
+        },
+    };
+    let detail = if !command.is_empty() {
+        Some(bound(&command, DETAIL_MAX_BYTES))
+    } else if title.is_empty() {
+        None
+    } else {
+        Some(bound(title, DETAIL_MAX_BYTES))
+    };
+    ApprovalRequest {
+        id,
+        turn_id,
+        item_id,
+        kind,
+        detail,
+    }
+}
+
+fn permission_result(options: &[Value], decision: ApprovalDecision) -> Result<Value, AgentError> {
+    if matches!(decision, ApprovalDecision::Cancel) {
+        return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+    }
+    let wanted = match decision {
+        ApprovalDecision::Accept => &["allow_once", "allow_always"][..],
+        ApprovalDecision::AcceptForSession => &["allow_always", "allow_once"][..],
+        ApprovalDecision::Decline => &["reject_once", "reject_always"][..],
+        ApprovalDecision::Cancel => unreachable!(),
+    };
+    for kind in wanted {
+        if let Some(opt) = options.iter().find(|o| o.get("kind").and_then(Value::as_str) == Some(*kind))
+        {
+            let option_id = opt.get("optionId").and_then(Value::as_str).ok_or_else(|| {
+                AgentError::Protocol {
+                    message: "permission option missing optionId".into(),
+                }
+            })?;
+            return Ok(json!({ "outcome": { "outcome": "selected", "optionId": option_id } }));
+        }
+    }
+    Err(AgentError::Protocol {
+        message: format!("no permission option for {decision:?}"),
+    })
+}
+
+fn content_text(content: Option<&Value>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    if let Some(text) = content.get("text").and_then(Value::as_str) {
+        return text.to_string();
+    }
+    if let Some(Value::Array(parts)) = content.get("content") {
+        let mut out = Vec::new();
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                out.push(t);
+            }
+        }
+        return out.join("");
+    }
+    String::new()
+}
+
+fn location_paths(value: Option<&Value>) -> Option<Vec<String>> {
+    let Value::Array(items) = value? else {
+        return None;
+    };
+    Some(
+        items
+            .iter()
+            .filter_map(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+            .collect(),
+    )
+}
+
+fn render_id(id: &Value) -> String {
+    match id {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_rpc_id(id: &str) -> Value {
+    if let Ok(n) = id.parse::<i64>() {
+        return json!(n);
+    }
+    json!(id)
+}
+
+fn map_rpc(err: RpcError) -> AgentError {
+    match err {
+        RpcError::Remote { code, message, .. } if code == AUTH_REQUIRED => AgentError::Rejected {
+            message: format!("auth_required: {message}"),
+        },
+        RpcError::Remote { message, .. } => AgentError::Protocol { message },
+        RpcError::Timeout => AgentError::Io {
+            message: "timeout".into(),
+        },
+        RpcError::Closed => AgentError::NotRunning,
+        RpcError::Protocol { message } => AgentError::Protocol { message },
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+        None
+    })
+}
+
+fn version_of(path: &Path) -> Result<String, String> {
+    let out = crate::sys::cmd(path)
+        .arg("--version")
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !out.status.success() {
+        return Err(format!("{} --version exited {}", path.display(), out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return Err("empty --version output".into());
+    }
+    Ok(line.to_string())
+}
+
+fn lock(state: &Arc<Mutex<LiveState>>) -> MutexGuard<'_, LiveState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(all(test, unix))]
+fn start_live_for_test(
+    spec: LaunchSpec,
+    params: StartParams,
+    cwd: String,
+    profile: AcpProfile,
+    events: Sender<AgentEvent>,
+) -> Result<Box<dyn Live>, AgentError> {
+    start_live(spec, params, cwd, profile, events)
+}
+
+#[cfg(test)]
+fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let state = Arc::new(Mutex::new(LiveState {
+        native_id: Some("sess-1".into()),
+        model: String::new(),
+        pending: HashMap::new(),
+        unknown: AtomicU64::new(0),
+        stopped: false,
+        turn_seq: AtomicU64::new(1),
+        prompt_active: false,
+        can_close: false,
+        config_options: Vec::new(),
+        commands: Vec::new(),
+        images: false,
+        builtin_compact: false,
+    }));
+    handle_update(params, &state, &tx);
+    drop(tx);
+    rx.iter().collect()
+}
+
+#[cfg(test)]
+fn config_id_for_test(options: &[Value], category: &str, names: &[&str]) -> Option<String> {
+    config_id_for(options, category, names)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::PermissionMode;
+    use serde_json::json;
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    fn sample_start(cwd: &str) -> StartParams {
+        StartParams {
+            cwd: PathBuf::from(cwd),
+            model: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: Default::default(),
+        }
+    }
+
+    fn test_profile(steer: bool) -> AcpProfile {
+        fn no_extra(_: &StartParams) -> Vec<String> {
+            Vec::new()
+        }
+        AcpProfile {
+            id: "opencode",
+            program: "opencode",
+            steer,
+            resume_method: Some("session/resume"),
+            images: true,
+            fork: false,
+            rate_limits: false,
+            args: no_extra,
+        }
+    }
+
+    #[test]
+    fn acp_image_blocks_follow_the_negotiated_capability() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-acp-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shot.png");
+        std::fs::write(&path, b"image").unwrap();
+        let parts = [PromptPart::Text("色は？".into()), PromptPart::LocalImage { path }];
+        assert_eq!(super::acp_blocks(&parts, true).unwrap(), [
+            json!({"type": "text", "text": "色は？"}),
+            json!({"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="}),
+        ]);
+        assert_eq!(super::acp_blocks(&parts, false).unwrap_err().to_string(), super::super::IMAGE_UNSUPPORTED);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resume_response_without_session_id_keeps_requested_id() {
+        assert_eq!(super::opened_session_id(&json!({}), Some("s-1")).unwrap(), "s-1");
+        assert_eq!(super::opened_session_id(&json!({"sessionId": "new"}), None).unwrap(), "new");
+        assert!(super::opened_session_id(&json!({}), None).is_err());
+        assert!(super::opened_session_id(&json!(null), Some(" ")).is_err());
+    }
+
+    #[test]
+    fn relative_cwd_is_rejected() {
+        let (tx, _rx) = mpsc::channel();
+        let result = AcpAdapter::new(test_profile(false)).start(sample_start("relative/path"), tx);
+        match result {
+            Err(AgentError::Protocol { message }) => assert!(message.contains("absolute")),
+            Ok(_) => panic!("expected protocol error"),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fork_is_unsupported_without_schema_method() {
+        let (tx, _rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.fork_from_native_id = Some("sess-1".into());
+        let result = AcpAdapter::new(test_profile(false)).start(params, tx);
+        match result {
+            Err(AgentError::Unsupported { op }) if op == "fork" => {}
+            Ok(_) => panic!("expected unsupported fork"),
+            Err(other) => panic!("{other:?}"),
+        }
+        assert!(!test_profile(false).fork);
+    }
+
+    #[test]
+    fn permission_outcomes_follow_option_kinds() {
+        let options = vec![
+            json!({"optionId": "once", "kind": "allow_once", "name": "Allow once"}),
+            json!({"optionId": "always", "kind": "allow_always", "name": "Always allow"}),
+            json!({"optionId": "reject", "kind": "reject_once", "name": "Reject"}),
+        ];
+        assert_eq!(
+            permission_result(&options, ApprovalDecision::Accept).unwrap(),
+            json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
+        );
+        assert_eq!(
+            permission_result(&options, ApprovalDecision::AcceptForSession).unwrap(),
+            json!({ "outcome": { "outcome": "selected", "optionId": "always" } })
+        );
+        assert_eq!(
+            permission_result(&options, ApprovalDecision::Decline).unwrap(),
+            json!({ "outcome": { "outcome": "selected", "optionId": "reject" } })
+        );
+        assert_eq!(
+            permission_result(&options, ApprovalDecision::Cancel).unwrap(),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+    }
+
+    #[test]
+    fn acp_chunks_keep_user_text_out_of_the_assistant_bubble_and_separate_turns() {
+        let mut events = vec![AgentEvent::Started { native_session_id: "acp".into(), model: "model".into() }];
+        for turn_id in ["turn-1", "turn-2"] {
+            events.push(AgentEvent::TurnStarted { turn_id: turn_id.into() });
+            for (kind, text) in [("user_message_chunk", "question"),
+                ("agent_message_chunk", "part "), ("agent_message_chunk", turn_id)] {
+                events.extend(map_session_update_for_test(&json!({
+                    "sessionId":"acp","update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
+                })));
+            }
+        }
+        let events: Vec<_> = events.into_iter().enumerate().map(|(index, event)| super::super::ThreadEvent {
+            thread_id: super::super::ThreadId("h-acp".into()), seq: index as u64 + 1, at_ms: 0, event,
+        }).collect();
+        let session = crate::event_replay::session_from_events("h-acp", None, &events);
+        assert_eq!(session.turns.len(), 2);
+        for (index, turn) in session.turns.iter().enumerate() {
+            assert!(matches!(&turn.items[..], [
+                crate::session::TurnItem::UserMessage { text: prompt },
+                crate::session::TurnItem::AssistantMessage { text }
+            ] if prompt == "question" && text == &format!("part turn-{}", index + 1)));
+        }
+    }
+
+    #[test]
+    fn maps_official_session_updates() {
+        let deltas = map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-1",
+                "content": { "type": "text", "text": "hello" }
+            }
+        }));
+        match &deltas[0] {
+            AgentEvent::Delta {
+                turn_id,
+                item_id,
+                stream,
+                text,
+            } => {
+                assert_eq!(turn_id, "sess-1");
+                assert_eq!(item_id, "msg-1");
+                assert_eq!(*stream, DeltaStream::Message);
+                assert_eq!(text, "hello");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let thought = map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "hmm" }
+            }
+        }));
+        match &thought[0] {
+            AgentEvent::Delta {
+                stream: DeltaStream::Reasoning,
+                text,
+                ..
+            } => assert_eq!(text, "hmm"),
+            other => panic!("{other:?}"),
+        }
+
+        let tool = map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "list files",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "command": "ls" }
+            }
+        }));
+        match &tool[0] {
+            AgentEvent::Item {
+                kind: ItemKind::Command,
+                text,
+                phase: ItemPhase::Started,
+                item_id,
+                ..
+            } => {
+                assert_eq!(item_id, "call-1");
+                assert_eq!(text, "ls");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let title = map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "example"
+            }
+        }));
+        assert_eq!(
+            title[0],
+            AgentEvent::Title {
+                title: "example".into()
+            }
+        );
+
+        let retry = map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": {
+                    "opencode/retry": {
+                        "attempt": 1,
+                        "error": { "type": "provider.rate-limit", "message": "Rate limit exceeded" }
+                    }
+                }
+            }
+        }));
+        match &retry[0] {
+            AgentEvent::Warning { message } => assert!(message.contains("Rate limit exceeded")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn config_option_id_comes_from_advertised_list_only() {
+        let options = vec![
+            json!({"id": "model", "name": "Model", "category": "model"}),
+            json!({"id": "effort", "name": "Thinking level", "category": "thought_level"}),
+        ];
+        assert_eq!(config_id_for_test(&options, "model", &["model"]).as_deref(), Some("model"));
+        assert_eq!(
+            config_id_for_test(&options, "thought_level", &["effort", "thinking level"]).as_deref(),
+            Some("effort")
+        );
+        assert_eq!(config_id_for_test(&[], "model", &["model"]), None);
+    }
+
+    #[cfg(unix)]
+    fn launch_mock(one_prompt: bool, log: Option<&Path>) -> LaunchSpec {
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/acp/mock-acp.py"
+        );
+        let mut env = Vec::new();
+        if one_prompt {
+            env.push(("ACP_ONE_PROMPT".into(), "1".into()));
+        }
+        if let Some(log) = log {
+            env.push(("MOCK_LOG".into(), log.to_string_lossy().into()));
+        }
+        LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), script.to_string()],
+            cwd: None,
+            env,
+        }
+    }
+
+    #[cfg(unix)]
+    fn recv_until(
+        rx: &mpsc::Receiver<AgentEvent>,
+        timeout: Duration,
+        pred: impl Fn(&AgentEvent) -> bool,
+    ) -> AgentEvent {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = rx.recv_timeout(left).expect("event");
+            if pred(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_initialize_prompt_and_permission_wire() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-acp-mock-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let log = dir.join("rpc.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.initial_prompt = Some("hello".into());
+        let live = start_live_for_test(
+            launch_mock(true, Some(&log)),
+            params,
+            "/tmp/example".into(),
+            test_profile(false),
+            tx,
+        )
+        .unwrap();
+        match recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Started { .. })
+        }) {
+            AgentEvent::Started {
+                native_session_id,
+                ..
+            } => assert_eq!(native_session_id, "sess-1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(live.native_session_id().as_deref(), Some("sess-1"));
+
+        let approval = recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Approval { .. })
+        });
+        match approval {
+            AgentEvent::Approval { request } => {
+                assert_eq!(request.id, "perm-1");
+                match request.kind {
+                    ApprovalKind::Command { command, .. } => assert_eq!(command, "ls"),
+                    other => panic!("{other:?}"),
+                }
+                live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+            }
+            other => panic!("{other:?}"),
+        }
+
+        recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )
+        });
+
+        assert!(matches!(
+            live.steer("side").unwrap_err(),
+            AgentError::Unsupported { op } if op == "steer"
+        ));
+
+        live.stop().unwrap();
+        live.stop().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_resume_and_cancel() {
+        let (tx, rx) = mpsc::channel();
+        let mut params = sample_start("/tmp/example");
+        params.resume_native_id = Some("sess-resume".into());
+        let live = start_live_for_test(
+            launch_mock(true, None),
+            params,
+            "/tmp/example".into(),
+            test_profile(false),
+            tx,
+        )
+        .unwrap();
+        match recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Started { .. })
+        }) {
+            AgentEvent::Started {
+                native_session_id, ..
+            } => assert_eq!(native_session_id, "sess-resume"),
+            other => panic!("{other:?}"),
+        }
+        live.send("hello").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::Approval { .. })
+        });
+        live.interrupt().unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted {
+                    outcome: TurnOutcome::Interrupted,
+                    ..
+                }
+            )
+        });
+        live.stop().unwrap();
+    }
+}

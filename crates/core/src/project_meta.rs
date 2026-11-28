@@ -1,0 +1,173 @@
+//! プロジェクトの名前・ピン・アーカイブ・アイコン。作業フォルダ自体は動かさない。
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMeta {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub pin: bool,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Store {
+    #[serde(default)]
+    pub projects: Vec<ProjectMeta>,
+}
+
+pub fn path(home: &Path) -> PathBuf {
+    home.join(".hisyocode/projects.json")
+}
+
+pub fn load(home: &Path) -> Store {
+    let Ok(raw) = fs::read_to_string(path(home)) else {
+        return Store::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save(home: &Path, store: &Store) -> Result<(), String> {
+    if let Some(dir) = path(home).parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(
+        path(home),
+        serde_json::to_string_pretty(store).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn normalize(path: &Path) -> String {
+    path.display().to_string()
+}
+
+pub fn get<'a>(store: &'a Store, project: &Path) -> Option<&'a ProjectMeta> {
+    let key = normalize(project);
+    store.projects.iter().find(|item| item.path == key)
+}
+
+fn upsert<'a>(store: &'a mut Store, project: &Path) -> &'a mut ProjectMeta {
+    let key = normalize(project);
+    if let Some(index) = store.projects.iter().position(|item| item.path == key) {
+        return &mut store.projects[index];
+    }
+    store.projects.push(ProjectMeta {
+        path: key,
+        name: None,
+        icon: None,
+        pin: false,
+        archived: false,
+    });
+    store.projects.last_mut().unwrap()
+}
+
+pub fn set_name(home: &Path, project: &Path, name: &str) -> Result<ProjectMeta, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("名前が空".into());
+    }
+    let mut store = load(home);
+    upsert(&mut store, project).name = Some(name.to_string());
+    let out = get(&store, project).cloned().unwrap();
+    save(home, &store)?;
+    Ok(out)
+}
+
+pub fn set_icon(home: &Path, project: &Path, icon: &str) -> Result<ProjectMeta, String> {
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return Err("アイコンが空".into());
+    }
+    if icon.chars().count() > 8 {
+        return Err("アイコンが長い".into());
+    }
+    let mut store = load(home);
+    upsert(&mut store, project).icon = Some(icon.to_string());
+    let out = get(&store, project).cloned().unwrap();
+    save(home, &store)?;
+    Ok(out)
+}
+
+pub fn set_pin(home: &Path, project: &Path, pin: bool) -> Result<ProjectMeta, String> {
+    let mut store = load(home);
+    upsert(&mut store, project).pin = pin;
+    let out = get(&store, project).cloned().unwrap();
+    save(home, &store)?;
+    Ok(out)
+}
+
+pub fn set_archived(home: &Path, project: &Path, archived: bool) -> Result<ProjectMeta, String> {
+    let mut store = load(home);
+    upsert(&mut store, project).archived = archived;
+    let out = get(&store, project).cloned().unwrap();
+    save(home, &store)?;
+    Ok(out)
+}
+
+pub fn label(meta: Option<&ProjectMeta>, fallback: &str) -> String {
+    match meta {
+        Some(item) => {
+            let name = item.name.as_deref().unwrap_or(fallback);
+            let icon = item.icon.as_deref().unwrap_or("");
+            let mut out = if icon.is_empty() {
+                name.to_string()
+            } else {
+                format!("{icon} {name}")
+            };
+            if item.pin {
+                out.push_str("（ピン）");
+            }
+            if item.archived {
+                out.push_str("（アーカイブ）");
+            }
+            out
+        }
+        None => fallback.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-pmeta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn writes_name_pin_archive_icon() {
+        let home = tmp();
+        let project = home.join("proj");
+        fs::create_dir_all(&project).unwrap();
+        set_name(&home, &project, "仕事").unwrap();
+        set_icon(&home, &project, "📁").unwrap();
+        set_pin(&home, &project, true).unwrap();
+        let meta = set_archived(&home, &project, true).unwrap();
+        let text = label(Some(&meta), "proj");
+        assert!(text.contains("仕事"));
+        assert!(text.contains("ピン"));
+        assert!(text.contains("アーカイブ"));
+        assert!(text.contains("📁"));
+        let _ = fs::remove_dir_all(&home);
+    }
+}

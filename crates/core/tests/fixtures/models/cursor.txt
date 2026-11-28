@@ -1,0 +1,6 @@
+Available models
+
+auto - Auto (default)
+gpt-5.3-codex - Codex 5.3
+
+Tip: use --model <id> to switch.

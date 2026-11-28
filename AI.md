@@ -1,0 +1,114 @@
+# AI セットアップ
+
+人間にコマンドを渡さない。このファイルを上から実行する。完了は hisyocode の窓が開いていること。
+
+対象は macOS、Linux、Windows。Windows は WSL からではなく、Windows 上の PowerShell でビルド・起動する。リポジトリは `https://github.com/coil398/hisyocode`。
+
+## 方針
+
+- ツールが無ければ自分で入れる
+- 失敗したら自分で直して続きから再開する
+- Xcode 本体は入れない。Command Line Tools だけ
+- Rust は stable。gpui は新しい toolchain が要る。1.85 では足りない
+
+## 1. リポジトリ
+
+すでに `hisyocode` の中にいるならその場で続ける。いなければ:
+
+```
+gh auth status || gh auth login
+gh repo clone coil398/hisyocode
+cd hisyocode
+```
+
+## 2. ツール
+
+macOS では `scripts/setup.sh` を実行する。実行ビットが無ければ `zsh scripts/setup.sh`。
+
+入るもの:
+
+- Xcode Command Line Tools
+- Homebrew
+- Rust（`rustup` の stable）
+- GitHub CLI（`gh`）
+
+`gh auth status` が失敗したら `gh auth login` を対話で終わらせる。
+
+Linux のビルド依存。root があれば:
+
+```
+sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev
+```
+
+Rust は `rustup` の stable。`gh` も入れる。古ければ `rustup update`。1.85 では足りない。
+
+ディスプレイが無い確認には `xvfb` と `x11-utils`（`xwininfo`）も要る。
+
+## Windows
+
+Visual Studio Build Tools の C++ build tools と Windows SDK が必要。Rust は [rustup.rs](https://rustup.rs) の `rustup-init.exe` で入れる（既定の MSVC toolchain）。
+
+Windows の repo root（例: `C:\Users\<you>\hisyocode`）で PowerShell を開き、実行する:
+
+```
+cargo run -p hisyocode
+```
+
+WSL/Linux からのクロスビルドは使えない。Windows manifest と HLSL shader が正しく組み込まれない。
+
+WSLg の Linux 窓は使えない。Windows 版から WSL でスレッドを始められる。操作に使うシェルは会話上部の `>_` で開く。
+
+## 3. 起動
+
+リポジトリのルートで:
+
+```
+cargo run -p hisyocode
+```
+
+初回の Rust ビルドは数分かかる。960x600 の窓が開くまで待つ。タイトルは hisyocode。タイトルとバージョンが出る。開いたら完了。
+
+止め方は Ctrl+C。次からは同じディレクトリで `cargo run -p hisyocode` だけ。
+
+テスト:
+
+```
+cargo test --workspace
+```
+
+## 4. ディスプレイが無い Linux
+
+`Xvfb` を `:99` で起動する。`XDG_RUNTIME_DIR` は空のディレクトリ。
+
+```
+Xvfb :99 &
+mkdir -p /tmp/hisyocode-xdg
+DISPLAY=:99 XDG_RUNTIME_DIR=/tmp/hisyocode-xdg DBUS_SESSION_BUS_ADDRESS=/dev/null cargo run -p hisyocode
+```
+
+別の端末で:
+
+```
+DISPLAY=:99 xwininfo -root -children
+```
+
+960x600 の `hisyocode` が出ていれば開いている。
+
+Xvfb 上で画素を取ると黒になる。未解決。
+
+## 5. 動いたあとのこと
+
+- 画面は最小の窓。セッション一覧などは後のマイルストーン
+- workspace は `crates/core`（`hisyocode-core`）、`crates/app-gpui`（`hisyocode`）、`crates/server`（`hisyocode-server`）、`crates/relay`（`hisyocode-relay`）
+- 操作説明は `crates/core/secretary-agent/skills/guide/docs/使い方.md`。機能を足す・変える・消すなら同じターンでこのファイルを直す。エージェント向けの約束は `AGENTS.md`
+- バージョンの正本はルート `Cargo.toml` の `[workspace.package] version`。今は `0.8.43`。0.x は追加も直しも基本 PATCH。大きい機能だけ MINOR。タグは `v0.8.43` の形。勝手に 1.0 にしない。履歴は `CHANGELOG.md`
+
+## うまくいかないとき
+
+- `xcode-select` のダイアログが出た → インストール完了後に `scripts/setup.sh` を再実行
+- `gh` が 403 → `gh auth login`。このリポジトリは private
+- `Could not compile` で Rust が古い → `rustup update` のあと `cargo run -p hisyocode`
+
+## 秘密情報の確認
+
+出す前に `scripts/leaks.sh` を回す。gitleaks で全ブランチの履歴と未コミットの変更を見る。

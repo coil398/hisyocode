@@ -1,0 +1,21 @@
+#[cfg(test)]
+#[path = "../../test_home.rs"]
+mod test_home;
+
+pub mod composer;
+#[cfg(any(windows, test))]
+mod windows_clipboard;
+pub mod fill;
+pub mod find;
+pub mod keys;
+pub mod live;
+pub mod remote;
+pub mod palette;
+mod prose;
+pub mod qr;
+pub mod root;
+pub mod session_list;
+pub mod settings;
+pub mod sidebar;
+pub mod theme;
+mod usage_pricing;

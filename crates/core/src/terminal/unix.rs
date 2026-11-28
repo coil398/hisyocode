@@ -1,0 +1,186 @@
+//! Unix PTY。試験は必須にしない。プロセスは Drop / close で止める。
+
+#![cfg(unix)]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, Stdio};
+
+use super::ShellIo;
+use super::shells::ShellChoice;
+
+pub struct UnixPty {
+    master: File,
+    child: Option<Child>,
+    exit_code: Option<i32>,
+    closed: bool,
+}
+
+impl UnixPty {
+    pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>) -> Result<Self, String> {
+        let (master_fd, slave_fd) = open_pty()?;
+        let master = unsafe { File::from_raw_fd(master_fd) };
+        let slave = unsafe { File::from_raw_fd(slave_fd) };
+        set_nonblock(master_fd)?;
+        set_size(master_fd, 80, 24)?;
+        let slave_in = slave.try_clone().map_err(|err| err.to_string())?;
+        let slave_out = slave.try_clone().map_err(|err| err.to_string())?;
+        let mut command = crate::sys::cmd(&choice.program);
+        command
+            .args(&choice.args)
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave));
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        if std::env::var_os("TERM").is_none_or(|term| term == "dumb") {
+            command.env("TERM", "xterm-256color");
+        }
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    // stdin はまだ slave に付いているとは限らないので、制御端末の設定に失敗しても続行する。
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(|err| err.to_string())?;
+        Ok(Self {
+            master,
+            child: Some(child),
+            exit_code: None,
+            closed: false,
+        })
+    }
+}
+
+impl ShellIo for UnixPty {
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        set_size(self.master.as_raw_fd(), cols, rows)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.closed {
+            return Err("closed".into());
+        }
+        self.master.write_all(bytes).map_err(|err| err.to_string())
+    }
+
+    fn read(&mut self) -> Result<Vec<u8>, String> {
+        if self.closed {
+            return Err("closed".into());
+        }
+        let mut buf = [0u8; 4096];
+        match self.master.read(&mut buf) {
+            Ok(0) => Ok(Vec::new()),
+            Ok(n) => Ok(buf[..n].to_vec()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(Vec::new()),
+            Err(err) if err.raw_os_error() == Some(libc::EIO) => {
+                // Linux PTYs report normal slave closure as EIO.
+                self.exit_code()?;
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn exit_code(&mut self) -> Result<Option<i32>, String> {
+        if let Some(child) = &mut self.child {
+            if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
+                self.exit_code = status.code().or_else(|| status.signal().map(|signal| 128 + signal));
+                self.child = None;
+            }
+        }
+        Ok(self.exit_code)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UnixPty {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn open_pty() -> Result<(RawFd, RawFd), String> {
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    if master < 0 {
+        return Err("pty を開けない".into());
+    }
+    if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
+        let _ = unsafe { libc::close(master) };
+        return Err("pty を初期化できない".into());
+    }
+    let Some(path) = pty_name(master) else {
+        let _ = unsafe { libc::close(master) };
+        return Err("pty 名が取れない".into());
+    };
+    let slave = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    if slave < 0 {
+        let _ = unsafe { libc::close(master) };
+        return Err("pty を開けない".into());
+    }
+    Ok((master, slave))
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn pty_name(master: RawFd) -> Option<std::ffi::CString> {
+    let mut name = [0u8; 128];
+    let rc = unsafe { libc::ptsname_r(master, name.as_mut_ptr() as *mut libc::c_char, name.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+    std::ffi::CString::new(&name[..end]).ok()
+}
+
+/// macOS の libc には `ptsname_r` が無い。`ptsname` は静的領域を返すので、ロックしてすぐ写す。
+#[cfg(target_vendor = "apple")]
+fn pty_name(master: RawFd) -> Option<std::ffi::CString> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let raw = unsafe { libc::ptsname(master) };
+    if raw.is_null() {
+        return None;
+    }
+    Some(unsafe { std::ffi::CStr::from_ptr(raw) }.to_owned())
+}
+
+fn set_size(fd: RawFd, cols: u16, rows: u16) -> Result<(), String> {
+    let size = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) } < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+fn set_nonblock(fd: RawFd) -> Result<(), String> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+    if flags < 0 {
+        return Err("pty を設定できない".into());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err("pty を設定できない".into());
+    }
+    Ok(())
+}
+

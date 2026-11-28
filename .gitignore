@@ -1,0 +1,9 @@
+/target
+screenshots
+artifacts
+.local
+*.log
+.DS_Store
+
+# 実行時のローカル状態
+.hisyocode/

@@ -1,0 +1,553 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Google Cloud SDK の公開クライアント。Gmail/Calendar ではブロックされる。
+const GOOGLE_GCLOUD: &str = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com";
+
+pub const GOOGLE_REDIRECT: &str = "http://127.0.0.1:4781/";
+pub const NOTION_REDIRECT: &str = "http://127.0.0.1:4782/callback";
+pub const SLACK_REDIRECT: &str = "http://127.0.0.1:4783/callback";
+pub const GOOGLE_PORT: u16 = 4781;
+pub const NOTION_PORT: u16 = 4782;
+pub const SLACK_PORT: u16 = 4783;
+
+static LISTEN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_listen() {
+    LISTEN_CANCEL.store(true, Ordering::SeqCst);
+}
+
+pub fn reset_listen() {
+    LISTEN_CANCEL.store(false, Ordering::SeqCst);
+}
+
+pub fn listen_canceled() -> bool {
+    LISTEN_CANCEL.load(Ordering::SeqCst)
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthFile {
+    #[serde(default)]
+    pub google_client_id: String,
+    #[serde(default)]
+    pub google_client_secret: String,
+    #[serde(default)]
+    pub notion_client_id: String,
+    #[serde(default)]
+    pub notion_client_secret: String,
+    #[serde(default)]
+    pub slack_client_id: String,
+    #[serde(default)]
+    pub slack_client_secret: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthApps {
+    pub google: bool,
+    pub notion: bool,
+    pub slack: bool,
+    pub google_redirect: String,
+    pub notion_redirect: String,
+    pub slack_redirect: String,
+}
+
+fn oauth_path() -> PathBuf {
+    let home = crate::sys::home_dir();
+    PathBuf::from(home).join(".hisyocode/oauth.json")
+}
+
+pub fn load_file() -> OAuthFile {
+    let raw = fs::read_to_string(oauth_path()).unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_file(f: &OAuthFile) -> Result<(), String> {
+    if let Some(d) = oauth_path().parent() {
+        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    fs::write(oauth_path(), serde_json::to_string_pretty(f).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn env_first(runtime: &str, baked: Option<&str>) -> String {
+    let a = std::env::var(runtime).unwrap_or_default();
+    if !a.trim().is_empty() {
+        return a.trim().into();
+    }
+    baked.unwrap_or("").trim().into()
+}
+
+pub fn is_blocked_google_id(id: &str) -> bool {
+    let id = id.trim();
+    id == GOOGLE_GCLOUD || id.starts_with("764086051850-")
+}
+
+fn first_google_id(vals: &[String]) -> (String, usize) {
+    for (i, s) in vals.iter().enumerate() {
+        let t = s.trim();
+        if !t.is_empty() && !is_blocked_google_id(t) {
+            return (t.into(), i);
+        }
+    }
+    (String::new(), 0)
+}
+
+fn parse_google_json(raw: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = v.get("installed").or_else(|| v.get("web")).unwrap_or(&v);
+    let id = obj.get("client_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if id.is_empty() || is_blocked_google_id(id) {
+        return None;
+    }
+    let secret = obj.get("client_secret").and_then(|x| x.as_str()).unwrap_or("").trim();
+    Some((id.into(), secret.into()))
+}
+
+fn discover_google_file() -> (String, String) {
+    let home = crate::sys::home_dir();
+    let mut paths = vec![
+        PathBuf::from(&home).join(".hisyocode/google.json"),
+        PathBuf::from(&home).join(".hisyocode/client_secret.json"),
+    ];
+    if let Ok(rd) = fs::read_dir(PathBuf::from(&home).join("Downloads")) {
+        let mut extra: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                n.starts_with("client_secret") && n.ends_with(".json")
+            })
+            .collect();
+        extra.sort();
+        extra.reverse();
+        paths.extend(extra);
+    }
+    for p in paths {
+        if let Some(pair) = parse_google_json(&fs::read_to_string(p).unwrap_or_default()) {
+            return pair;
+        }
+    }
+    (String::new(), String::new())
+}
+
+fn baked_file() -> OAuthFile {
+    serde_json::from_str(include_str!("../hisyocode-oauth.json")).unwrap_or_default()
+}
+
+pub fn google_client(cfg_id: &str, cfg_secret: &str) -> (String, String) {
+    let f = load_file();
+    let baked = baked_file();
+    let file = discover_google_file();
+    let ids = [
+        cfg_id.to_string(),
+        f.google_client_id.clone(),
+        env_first("HISYOCODE_GOOGLE_CLIENT_ID", option_env!("HISYOCODE_GOOGLE_CLIENT_ID")),
+        baked.google_client_id.clone(),
+        file.0.clone(),
+    ];
+    let (id, idx) = first_google_id(&ids);
+    if id.is_empty() {
+        return (String::new(), String::new());
+    }
+    let secrets = [
+        cfg_secret.to_string(),
+        f.google_client_secret.clone(),
+        env_first("HISYOCODE_GOOGLE_CLIENT_SECRET", option_env!("HISYOCODE_GOOGLE_CLIENT_SECRET")),
+        baked.google_client_secret.clone(),
+        file.1,
+    ];
+    let secret = secrets
+        .get(idx)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            secrets
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    (id, secret)
+}
+
+pub fn save_google_client(id: &str, secret: &str) -> Result<(), String> {
+    let mut f = load_file();
+    f.google_client_id = id.trim().into();
+    f.google_client_secret = secret.trim().into();
+    save_file(&f)
+}
+
+pub fn notion_client() -> (String, String) {
+    let f = load_file();
+    let baked = baked_file();
+    let id = [
+        f.notion_client_id,
+        env_first("HISYOCODE_NOTION_CLIENT_ID", option_env!("HISYOCODE_NOTION_CLIENT_ID")),
+        baked.notion_client_id,
+    ]
+    .into_iter()
+    .map(|s| s.trim().to_string())
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let secret = [
+        f.notion_client_secret,
+        env_first("HISYOCODE_NOTION_CLIENT_SECRET", option_env!("HISYOCODE_NOTION_CLIENT_SECRET")),
+        baked.notion_client_secret,
+    ]
+    .into_iter()
+    .map(|s| s.trim().to_string())
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    (id, secret)
+}
+
+pub fn save_notion_oauth(id: &str, secret: &str) -> Result<(), String> {
+    let mut f = load_file();
+    f.notion_client_id = id.trim().into();
+    f.notion_client_secret = secret.trim().into();
+    save_file(&f)
+}
+
+pub fn slack_client() -> (String, String) {
+    let f = load_file();
+    let baked = baked_file();
+    let id = [
+        f.slack_client_id,
+        env_first("HISYOCODE_SLACK_CLIENT_ID", option_env!("HISYOCODE_SLACK_CLIENT_ID")),
+        baked.slack_client_id,
+    ]
+    .into_iter()
+    .map(|s| s.trim().to_string())
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let secret = [
+        f.slack_client_secret,
+        env_first("HISYOCODE_SLACK_CLIENT_SECRET", option_env!("HISYOCODE_SLACK_CLIENT_SECRET")),
+        baked.slack_client_secret,
+    ]
+    .into_iter()
+    .map(|s| s.trim().to_string())
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    (id, secret)
+}
+
+pub fn save_slack_oauth(id: &str, secret: &str) -> Result<(), String> {
+    let mut f = load_file();
+    f.slack_client_id = id.trim().into();
+    f.slack_client_secret = secret.trim().into();
+    save_file(&f)
+}
+
+pub fn apps(cfg_google_id: &str, cfg_google_secret: &str) -> OAuthApps {
+    let (gid, _) = google_client(cfg_google_id, cfg_google_secret);
+    let (nid, nsec) = notion_client();
+    let (sid, ssec) = slack_client();
+    OAuthApps {
+        google: !gid.is_empty(),
+        notion: !nid.is_empty() && !nsec.is_empty(),
+        slack: !sid.is_empty() && !ssec.is_empty(),
+        google_redirect: GOOGLE_REDIRECT.into(),
+        notion_redirect: NOTION_REDIRECT.into(),
+        slack_redirect: SLACK_REDIRECT.into(),
+    }
+}
+
+pub fn find_token(kind: &str) -> String {
+    let (keys, prefix): (&[&str], &[&str]) = match kind {
+        "notion" => (
+            &["NOTION_TOKEN", "NOTION_API_KEY", "HISYOCODE_NOTION_TOKEN"],
+            &["secret_", "ntn_"],
+        ),
+        "slack" => (
+            &["SLACK_TOKEN", "SLACK_USER_TOKEN", "SLACK_BOT_TOKEN", "HISYOCODE_SLACK_TOKEN"],
+            &["xoxp-", "xoxb-"],
+        ),
+        _ => return String::new(),
+    };
+    for k in keys {
+        let v = std::env::var(k).unwrap_or_default();
+        if let Some(t) = take_token(v.trim(), prefix) {
+            return t;
+        }
+    }
+    let home = crate::sys::home_dir();
+    for name in [format!(".hisyocode/{kind}.token"), format!(".hisyocode/{kind}")] {
+        let raw = fs::read_to_string(PathBuf::from(&home).join(name)).unwrap_or_default();
+        if let Some(t) = take_token(raw.trim(), prefix) {
+            return t;
+        }
+    }
+    String::new()
+}
+
+fn take_token(s: &str, prefixes: &[&str]) -> Option<String> {
+    let t = s.trim().trim_matches(|c| c == '"' || c == '\'');
+    for p in prefixes {
+        if t.starts_with(p)
+            && t.len() >= p.len() + 20
+            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Some(t.into());
+        }
+    }
+    None
+}
+
+pub fn pkce() -> (String, String) {
+    let raw = crate::sys::cmd("openssl")
+        .args(["rand", "-base64", "32"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| format!("{}", now_bits()));
+    let verifier = b64url(raw.as_bytes());
+    let hash = crate::sys::cmd("openssl")
+        .args(["dgst", "-binary", "-sha256"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()
+        .and_then(|mut c| {
+            if let Some(mut i) = c.stdin.take() {
+                let _ = i.write_all(verifier.as_bytes());
+            }
+            c.wait_with_output().ok()
+        });
+    let challenge = hash
+        .map(|o| b64url(&o.stdout))
+        .unwrap_or_else(|| verifier.clone());
+    (verifier, challenge)
+}
+
+fn now_bits() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+}
+
+fn b64url(b: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let n = (b.len() - i).min(3);
+        let mut v = 0u32;
+        for k in 0..n {
+            v |= (b[i + k] as u32) << (16 - 8 * k);
+        }
+        let chars = match n {
+            1 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        for k in 0..chars {
+            s.push(T[((v >> (18 - 6 * k)) & 63) as usize] as char);
+        }
+        i += 3;
+    }
+    s.replace('+', "-").replace('/', "_")
+}
+
+pub fn open_url(url: &str) {
+    let _ = crate::sys::open_url(url);
+}
+
+pub fn listen_code(port: u16, timeout: Duration) -> Result<String, String> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            "前のログインが残っています。やめるを押してから、もう一度。".into()
+        } else {
+            e.to_string()
+        }
+    })?;
+    let _ = listener.set_nonblocking(true);
+    let start = Instant::now();
+    let (mut stream, _) = loop {
+        if LISTEN_CANCEL.load(Ordering::SeqCst) {
+            return Err("やめた".into());
+        }
+        if start.elapsed() > timeout {
+            return Err("待ち時間が過ぎました。もう一度どうぞ。".into());
+        }
+        match listener.accept() {
+            Ok(x) => break x,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let first = req.lines().next().unwrap_or("");
+    let qs = first.split(' ').nth(1).unwrap_or("").split('?').nth(1).unwrap_or("");
+    let code = qs
+        .split('&')
+        .find_map(|p| p.strip_prefix("code="))
+        .unwrap_or("")
+        .to_string();
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、HISYOCODE に戻ってください。";
+    let _ = stream.write_all(html.as_bytes());
+    if code.is_empty() {
+        return Err("許可されませんでした".into());
+    }
+    Ok(urldec(&code))
+}
+
+fn urldec(s: &str) -> String {
+    fn hexval(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let s = s.replace('+', " ");
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hexval(b[i + 1]), hexval(b[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into()
+}
+
+pub fn urlenc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn curl_post(url: &str, headers: &[(&str, &str)], body: &str) -> Result<String, String> {
+    let mut cmd = crate::sys::cmd("curl");
+    cmd.args(["-sSL", "--max-time", "12", url, "-d", body]);
+    for (k, v) in headers {
+        cmd.args(["-H", &format!("{k}: {v}")]);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if stdout.is_empty() && !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into());
+    }
+    Ok(stdout)
+}
+
+pub fn b64(s: &str) -> String {
+    b64_bytes(s.as_bytes())
+}
+
+pub fn b64_bytes(b: &[u8]) -> String {
+    let mut child = match crate::sys::cmd("openssl")
+        .args(["base64", "-A"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(b);
+    }
+    child
+        .wait_with_output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcloud_id_is_blocked() {
+        assert!(is_blocked_google_id(
+            "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
+        ));
+        assert!(!is_blocked_google_id("123-abc.apps.googleusercontent.com"));
+    }
+
+    #[test]
+    fn blocked_id_falls_through() {
+        let (id, idx) = first_google_id(&[
+            "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com".into(),
+            String::new(),
+            "123-abc.apps.googleusercontent.com".into(),
+        ]);
+        assert_eq!(id, "123-abc.apps.googleusercontent.com");
+        assert_eq!(idx, 2);
+    }
+
+    #[test]
+    fn parse_installed_google_json() {
+        let raw = r#"{
+          "installed": {
+            "client_id": "abc.apps.googleusercontent.com",
+            "client_secret": "s"
+          }
+        }"#;
+        assert_eq!(
+            parse_google_json(raw),
+            Some(("abc.apps.googleusercontent.com".into(), "s".into()))
+        );
+        let blocked = r#"{"installed":{"client_id":"764086051850-x.apps.googleusercontent.com"}}"#;
+        assert!(parse_google_json(blocked).is_none());
+    }
+
+    #[test]
+    fn cancel_unblocks_listen() {
+        reset_listen();
+        let h = std::thread::spawn(|| listen_code(4789, Duration::from_secs(8)));
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_listen();
+        let r = h.join().expect("join");
+        assert_eq!(r.unwrap_err(), "やめた");
+    }
+
+    #[test]
+    fn take_token_rejects_short() {
+        assert!(take_token("secret_short", &["secret_"]).is_none());
+        assert!(take_token(
+            "secret_abcdefghijklmnopqrstuvwxyz012345",
+            &["secret_"]
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn urldec_never_panics_on_multibyte() {
+        // % の直後がマルチバイトだと str slice が境界を切って panic していた
+        let _ = urldec("%あ");
+        let _ = urldec("%");
+        let _ = urldec("%2");
+        assert_eq!(urldec("%E3%81%82"), "あ");
+        assert_eq!(urldec("a+b"), "a b");
+    }
+}
