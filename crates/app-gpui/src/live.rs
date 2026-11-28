@@ -880,6 +880,7 @@ impl LivePanel {
         }
         let params = StartParams {
             cwd: PathBuf::from(&self.cwd),
+            additional_folders: Vec::new(),
             model: if self.model.trim().is_empty() {
                 None
             } else {

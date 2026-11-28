@@ -1142,6 +1142,7 @@ pub fn owned_start_params(
     };
     let params = crate::agent::StartParams {
         cwd,
+        additional_folders: Vec::new(),
         model: options.model.clone().or(saved.model.model).or_else(|| session.model.model.clone()),
         permission_mode: options.permission_mode.clone().unwrap_or(permission),
         initial_prompt: None,

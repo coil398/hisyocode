@@ -297,6 +297,7 @@ impl RootView {
         let title = format!("{}（分岐）", self.presented_title(session));
         let mut params = StartParams {
             cwd: path.clone(),
+            additional_folders: Vec::new(),
             model: model.clone(),
             permission_mode: self.current_permission(),
             initial_prompt: None,

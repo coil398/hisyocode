@@ -32,6 +32,7 @@ pub(super) enum ComposerMenu {
 pub(super) struct FreshThread {
     pub(super) open: bool,
     pub(super) cwd: String,
+    pub(super) workspace: Option<u64>,
     provider: Option<ProviderId>,
     location: usize,
     pub(super) remote: Option<String>,
@@ -253,6 +254,9 @@ impl RootView {
 
     pub(super) fn composer_location(&self) -> Location {
         if self.new_thread.open {
+            if let Some(workspace) = self.current_workspace() {
+                return workspace.location.clone();
+            }
             let panel = self
                 .fresh_remote()
                 .map_or(&self.live, |remote| &remote.panel);
@@ -621,7 +625,7 @@ impl RootView {
         self.focus = Focus::Composer;
     }
 
-    fn toggle_composer_menu(&mut self, menu: ComposerMenu) {
+    pub(super) fn toggle_composer_menu(&mut self, menu: ComposerMenu) {
         if self.composer_menu == Some(menu) {
             self.focus_composer();
             return;
@@ -1049,6 +1053,22 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
+        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
+        let panel = match &workspace.remote {
+            Some(id) => &self.remotes.iter().find(|remote| remote.remote.id == *id)
+                .ok_or("つないだ PC が見つかりません")?.panel,
+            None => &self.live,
+        };
+        let location = panel.locations.iter().position(|location| *location == workspace.location).unwrap_or(0);
+        self.open_new_thread()?;
+        self.set_fresh_location(workspace.remote, location);
+        self.set_fresh_folder(workspace.folder);
+        self.new_thread.workspace = Some(id);
+        self.remember_fresh_folder();
+        Ok(())
+    }
+
     pub(crate) fn close_new_thread(&mut self) {
         if let Some(previous) = self.new_thread.previous_composer.take() {
             self.composer = previous;
@@ -1060,6 +1080,7 @@ impl RootView {
     pub(crate) fn set_fresh_folder(&mut self, folder: String) {
         let previous = self.composer_provider();
         if self.new_thread.cwd != folder {
+            self.new_thread.workspace = None;
             self.new_thread.worktree = None;
             self.new_thread.worktree_base = None;
             self.new_thread.worktree_branch = None;
@@ -1095,6 +1116,7 @@ impl RootView {
     pub(super) fn set_fresh_location(&mut self, remote: Option<String>, location: usize) {
         if self.new_thread.remote != remote || self.new_thread.location != location {
             let provider = self.composer_provider();
+            self.new_thread.workspace = None;
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
@@ -1129,6 +1151,9 @@ impl RootView {
             .unwrap_or(PermissionMode::Supervised);
         let params = StartParams {
             cwd: PathBuf::from(cwd),
+            additional_folders: self.current_workspace()
+                .filter(|_| hisyocode_core::workspaces::supports_additional_folders(&provider.0))
+                .map(|workspace| workspace.additional_folders.clone()).unwrap_or_default(),
             model: self.composer.model.clone(),
             permission_mode: permission,
             initial_prompt: None,
@@ -1151,6 +1176,7 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         let (provider, mut params) = self.fresh_start_params()?;
+        let workspace = self.new_thread.workspace;
         let draft = self.composer.draft.clone();
         let text = self.composer.prompt_text();
         let attachments = self.composer.attachments.clone();
@@ -1166,6 +1192,7 @@ impl RootView {
                 let sent = LivePanel::send_input(&agent, &thread, &text, &images);
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
+                    let workspace_result = root.record_workspace(workspace, ThreadKey(format!("@{remote_id}:{}", thread.0)));
                     if let Some(effort) = params.effort {
                         root.launched_efforts.insert(thread.0.clone(), effort);
                     }
@@ -1181,7 +1208,7 @@ impl RootView {
                             }
                         }
                     }
-                    sent
+                    sent.and(workspace_result)
                 }))
             })?;
             self.fresh_starting = true;
@@ -1233,6 +1260,7 @@ impl RootView {
         let session = self.provisional_session(&meta);
         let key = ThreadKey::of(&session);
         self.list.sessions.push(session);
+        let workspace_result = self.record_workspace(workspace, key.clone());
         self.finish_fresh_thread();
         self.select_key(&key);
         LivePanel::send_input(client.as_ref(), &id, &text, &images)?;
@@ -1241,7 +1269,7 @@ impl RootView {
         if open_new {
             self.open_new_thread()?;
         }
-        Ok(())
+        workspace_result
     }
 
     fn finish_fresh_thread(&mut self) {
@@ -1256,13 +1284,17 @@ impl RootView {
     }
 
     pub(crate) fn open_folder_picker(&mut self) {
+        self.start_folder_picker(self.new_thread.cwd.clone(), self.new_thread.remote.is_some());
+    }
+
+    pub(super) fn start_folder_picker(&mut self, folder: String, remote: bool) {
         self.toggle_composer_menu(ComposerMenu::Folder);
         if self.composer_menu == Some(ComposerMenu::Folder) {
-            if self.new_thread.remote.is_some() {
-                self.picker.query = self.new_thread.cwd.clone();
+            if remote {
+                self.picker.query = folder;
             } else {
                 self.picker.selected_all = false;
-                self.picker.folder.start(self.new_thread.cwd.clone());
+                self.picker.folder.start(folder);
             }
         }
     }
@@ -1707,6 +1739,33 @@ mod tests {
         );
         assert!(!root.new_thread.open);
         assert!(root.composer.draft.is_empty());
+    }
+
+    #[gpui::test]
+    fn workspace_plus_presets_the_fresh_view_and_launch_without_starting_it(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.live = fake_live();
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Work".into(),
+                folder: std::env::temp_dir().join("work").to_string_lossy().into_owned(),
+                additional_folders: vec!["/shared data".into()],
+                ..Default::default()
+            });
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let plus = cx.debug_bounds("workspace-new-1").unwrap();
+        cx.simulate_click(plus.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert!(root.new_thread.open);
+            assert!(root.live.threads.is_empty());
+            assert_eq!(root.new_thread.workspace, Some(1));
+            let (_, params) = root.fresh_start_params().unwrap();
+            assert_eq!(params.cwd, std::env::temp_dir().join("work"));
+            assert_eq!(params.location, Location::Native);
+            assert_eq!(params.additional_folders, ["/shared data"]);
+        });
     }
 
     #[test]

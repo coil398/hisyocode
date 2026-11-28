@@ -55,6 +55,7 @@ pub fn profile() -> AcpProfile {
 pub fn cli_args(params: &StartParams) -> Vec<String> {
     let mut args = vec!["acp".into()];
     args.extend(extra_args(params));
+    args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
     args
 }
 
@@ -108,6 +109,7 @@ mod tests {
     fn params(mode: PermissionMode) -> crate::agent::StartParams {
         crate::agent::StartParams {
             cwd: PathBuf::from("/tmp/example"),
+            additional_folders: Vec::new(),
             model: None,
             permission_mode: mode,
             initial_prompt: None,

@@ -911,6 +911,7 @@ mod tests {
     fn params() -> StartParams {
         StartParams {
             cwd: PathBuf::from("."),
+            additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,

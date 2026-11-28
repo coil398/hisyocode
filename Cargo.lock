@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode"
-version = "0.8.45"
+version = "0.8.46"
 dependencies = [
  "base64",
  "embed-resource",
@@ -2644,24 +2644,32 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-core"
-version = "0.8.45"
+version = "0.8.46"
 dependencies = [
  "alacritty_terminal",
+ "async-std",
+ "async_zip",
  "dirs 6.0.0",
+ "flate2",
+ "futures-lite 2.6.1",
  "libc",
  "notify",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tempfile",
  "walkdir",
  "windows-sys 0.61.2",
+ "zed-async-tar",
+ "zed-reqwest",
 ]
 
 [[package]]
 name = "hisyocode-relay"
-version = "0.8.45"
+version = "0.8.46"
 dependencies = [
  "sha2 0.10.9",
  "subtle",
@@ -2670,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-server"
-version = "0.8.45"
+version = "0.8.46"
 dependencies = [
  "base64",
  "chacha20poly1305",

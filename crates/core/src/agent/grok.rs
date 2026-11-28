@@ -96,6 +96,7 @@ mod tests {
     fn params(mode: PermissionMode, model: Option<&str>, effort: Option<&str>) -> crate::agent::StartParams {
         crate::agent::StartParams {
             cwd: PathBuf::from("/tmp/example"),
+            additional_folders: Vec::new(),
             model: model.map(Into::into),
             permission_mode: mode,
             initial_prompt: None,

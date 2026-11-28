@@ -1187,8 +1187,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             long_value(crate::root::usage_summary(&root.list.sessions), theme).into_any_element()
         }
         "version" => {
-            details = details.child(hint(env!("CARGO_PKG_VERSION"), theme));
-            commands(cx, &[("update.check", "更新を調べる"), ("update.install", "更新を入れる")], theme).into_any_element()
+            details = details.child(hint(format!("{} · {}", env!("CARGO_PKG_VERSION"), root.app_update_label()), theme));
+            root.app_update_buttons(theme, cx).into_any_element()
         }
         "log-path" => {
             let path = hisyocode_core::dlog::dir().display().to_string();
@@ -1450,7 +1450,7 @@ fn on_off(on: bool) -> &'static str {
     if on { "オン" } else { "オフ" }
 }
 
-fn control_button(
+pub(crate) fn control_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     active: bool,

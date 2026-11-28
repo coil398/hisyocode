@@ -67,6 +67,8 @@ pub mod subagents;
 pub mod sys;
 pub mod terminal;
 pub mod update;
+pub mod release_update;
+pub mod workspaces;
 pub mod watch;
 pub mod widgets;
 pub mod work;

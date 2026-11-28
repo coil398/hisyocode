@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateResult {
     pub available: bool,
@@ -11,27 +11,12 @@ pub struct UpdateResult {
     pub message: String,
 }
 
-fn empty() -> UpdateResult {
-    UpdateResult {
-        available: false,
-        pulled: false,
-        local: String::new(),
-        remote: String::new(),
-        message: String::new(),
-    }
-}
-
 pub fn check() -> Result<UpdateResult, String> {
-    let Some(root) = find_repo() else {
-        return Ok(empty());
-    };
+    let root = find_repo().ok_or("リポジトリが見つかりません")?;
     remember(&root);
-    let local_sha = git(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
-    if local_sha.is_empty() {
-        return Ok(empty());
-    }
-    let remote_sha = remote_sha(&root);
-    if remote_sha.is_empty() || same_sha(&local_sha, &remote_sha) {
+    let local_sha = git(&root, &["rev-parse", "HEAD"])?;
+    let remote_sha = remote_sha(&root)?;
+    if same_sha(&local_sha, &remote_sha) {
         return Ok(UpdateResult {
             available: false,
             pulled: false,
@@ -79,32 +64,17 @@ pub fn install() -> Result<UpdateResult, String> {
     })
 }
 
-fn remote_sha(root: &Path) -> String {
+fn remote_sha(root: &Path) -> Result<String, String> {
     for spec in ["HEAD", "refs/heads/main", "refs/heads/master"] {
         if let Ok(out) = git_timeout(root, &["ls-remote", "origin", spec], 10_000) {
             if let Some(sha) = out.split_whitespace().next() {
                 if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return sha.to_string();
+                    return Ok(sha.to_string());
                 }
             }
         }
     }
-    let _ = git_timeout(
-        root,
-        &[
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=8",
-            "fetch",
-            "--quiet",
-            "origin",
-        ],
-        12_000,
-    );
-    git(root, &["rev-parse", "origin/main"])
-        .or_else(|_| git(root, &["rev-parse", "origin/master"]))
-        .unwrap_or_default()
+    Err("ソースの更新を確認できません".into())
 }
 
 fn same_sha(a: &str, b: &str) -> bool {

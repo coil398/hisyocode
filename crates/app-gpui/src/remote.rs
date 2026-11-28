@@ -250,6 +250,7 @@ impl AgentClient for RemoteAgent {
         let args = json!({
             "provider": provider.0,
             "cwd": params.cwd,
+            "additionalFolders": params.additional_folders,
             "model": params.model,
             "permissionMode": params.permission_mode,
             "initialPrompt": params.initial_prompt,

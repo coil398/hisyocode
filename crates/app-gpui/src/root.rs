@@ -29,6 +29,10 @@ use crate::theme::Theme;
 #[path = "root_refresh.rs"]
 pub(crate) mod refresh;
 use refresh::RefreshState;
+#[path = "app_update.rs"]
+mod app_update;
+#[path = "workspaces.rs"]
+mod workspaces;
 
 #[path = "composer_controls.rs"]
 mod composer_controls;
@@ -181,6 +185,10 @@ pub struct RootView {
     palette_scroll: gpui::ScrollHandle,
     palette_shortcuts: BTreeMap<String, String>,
     pub sidebar: Sidebar,
+    app_update: app_update::AppUpdate,
+    workspaces: hisyocode_core::workspaces::Workspaces,
+    workspace_editor: Option<workspaces::WorkspaceEditor>,
+    workspace_error: Option<String>,
     open_children: BTreeMap<ThreadKey, bool>,
     pub focus: Focus,
     pub marked: Vec<ThreadKey>,
@@ -392,6 +400,10 @@ impl RootView {
             palette_scroll: gpui::ScrollHandle::new(),
             palette_shortcuts: BTreeMap::new(),
             sidebar: Sidebar::empty(),
+            app_update: app_update::AppUpdate::default(),
+            workspaces: Default::default(),
+            workspace_editor: None,
+            workspace_error: None,
             open_children: BTreeMap::new(),
             focus: Focus::Composer,
             marked: Vec::new(),
@@ -1053,6 +1065,7 @@ impl RootView {
     }
 
     pub(crate) fn close_overlays(&mut self) {
+        self.workspace_editor = None;
         self.composer_menu = None;
         self.thread_actions_open = false;
         self.thread_context = None;
@@ -1195,6 +1208,9 @@ impl RootView {
 
     fn on_window_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let stroke = keystroke_label(&event.keystroke);
+        if self.workspace_editor_key(&stroke, cx) {
+            return true;
+        }
         if self.focus == Focus::Terminal && self.terminal_input_focused() {
             match stroke.as_str() {
                 "ctrl-shift-c" | "cmd-c" => {
@@ -1251,6 +1267,9 @@ impl RootView {
         }
         if self.composer_menu.is_some() && self.composer_menu_key(&stroke) {
             return true;
+        }
+        if self.workspace_editor.is_some() {
+            return false;
         }
         if self.terminal_input_focused() {
             return self.handle_key(&stroke).is_ok()
@@ -2262,7 +2281,7 @@ impl RootView {
                     .px(crate::theme::SP_3)
                     .border_b_1()
                     .border_color(rgb(theme.line))
-                    .when(self.fill.sidebar.width >= 240, |bar| {
+                    .when(self.fill.sidebar.width >= if self.app_update_available() { 340 } else { 240 }, |bar| {
                         bar.child(div().flex().items_center().flex_shrink_0().gap_1()
                             .child(gpui::img(crate::theme::logo()).size(px(16.)))
                             .child(div().text_size(crate::theme::TEXT_XS).font_weight(gpui::FontWeight::MEDIUM)
@@ -2321,14 +2340,9 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        toolbar_button("list-group-toggle", "≡", self.list_mode.label(), theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let _ = this.dispatch("list.toggleGroup");
-                                cx.notify();
-                            })),
-                    )
-            );
+                    .when_some(self.sidebar_update(theme, cx), |bar, button| bar.child(button))
+            )
+            .child(self.workspace_sidebar_tools(theme, cx));
         let mut list = div()
             .id("sidebar-list")
             .flex()
@@ -2343,7 +2357,7 @@ impl RootView {
         let reveal = self.reveal_sidebar_selection.replace(false);
         let mut item_index = 0;
         let mut list_loading = self.initial_list_pending();
-        if self.list.sessions.is_empty() && self.remotes.is_empty() && !list_loading {
+        if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.workspaces.grouped() && !list_loading {
             list = list.child(
                 div()
                     .id("empty-list")
@@ -2367,17 +2381,29 @@ impl RootView {
         } else {
             let selected_key = self.displayed_key();
             for (name, label, keys) in section_list {
+                let workspace_section = name.starts_with("workspace:");
+                let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
+                if workspace_section {
+                    if !name.contains('/') {
+                        item_index += 1;
+                        list = list.child(self.workspace_group_header(name, label, theme, cx));
+                        continue;
+                    }
+                    if !self.section_open(&name) {
+                        continue;
+                    }
+                }
                 let remote = self.remotes.iter().find(|remote| remote.section() == name);
                 let is_remote = remote.is_some();
                 let collapsible = is_remote;
                 let open_section = self.section_open(&name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
-                if count == 0 && !is_remote {
+                if count == 0 && !is_remote && !workspace_section {
                     continue;
                 }
-                let header_section = name.clone();
+                let header_section = section_status.to_owned();
                 let toggle_section = name.clone();
-                if name != "working" || self.fill.prefs.show_working {
+                if workspace_section || section_status != "working" || self.fill.prefs.show_working {
                     item_index += 1;
                     list = list.child(
                         div()
@@ -2385,7 +2411,8 @@ impl RootView {
                             .debug_selector(|| format!("section-{name}"))
                             .flex().justify_between().gap_1()
                             .px(crate::theme::SP_2)
-                            .pt(crate::theme::SP_3)
+                            .when(workspace_section, |header| header.pl_4().pt_1())
+                            .when(!workspace_section, |header| header.pt(crate::theme::SP_3))
                             .pb(crate::theme::SP_1)
                             .text_size(crate::theme::TEXT_MICRO)
                             .text_color(rgb(theme.fg[1]))
@@ -2442,7 +2469,7 @@ impl RootView {
                         keys: drag_keys,
                         label: SharedString::from(title.clone()),
                     };
-                    let row_section = name.to_string();
+                    let row_section = section_status.to_owned();
                     let row_key = key.clone();
                     let menu_key = key.clone();
                     let drop_key = key.clone();
@@ -2476,7 +2503,7 @@ impl RootView {
                             this.show_thread_context(menu_key.clone(), event.position);
                             cx.notify();
                         }))
-                        .when(!collapsible && *depth == 0, |row| {
+                        .when(!collapsible && *depth == 0 && !key.0.starts_with('@'), |row| {
                             row.on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
                                 .on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
                                     let _ = this.drop_before(&drag.keys, &row_section, &drop_key);
@@ -2554,10 +2581,6 @@ impl RootView {
                 .child(list_loading_indicator(theme)));
         }
         sidebar.child(list)
-            .child(div().flex().items_center().justify_end().gap_1().p_2().border_t_1().border_color(rgb(theme.line))
-                .child(command_button_with_tooltip(cx, "sidebar.narrow", "−", "サイドバーを狭める", theme))
-                .child(command_button_with_tooltip(cx, "sidebar.widen", "＋", "サイドバーを広げる", theme))
-                .child(command_button_with_tooltip(cx, "sidebar.toggle", "‹", "サイドバーを折りたたむ", theme)))
             .into_any_element()
     }
 
@@ -3750,7 +3773,7 @@ impl RootView {
                 ("snoozed", placements.snoozed),
             ])
         };
-        let (parents, children) = self.sidebar_tree(&sections);
+        let (mut parents, mut children) = self.sidebar_tree(&sections);
         if self.list_mode == ListMode::Status {
             let mut by_state: [Vec<ThreadKey>; 3] = Default::default();
             for (_, _, keys) in &mut sections[1..4] {
@@ -3776,6 +3799,9 @@ impl RootView {
             let keys = threads.into_iter().map(|thread| remote.key(&thread.thread_id)).collect();
             (remote.section(), format!("{} · {state}", remote.remote.name), keys)
         }));
+        if self.workspaces.grouped() {
+            sections = self.workspace_sections(sections, &mut parents, &mut children);
+        }
         (sections, parents, children)
     }
 
@@ -3787,7 +3813,9 @@ impl RootView {
     }
 
     fn section_open(&self, name: &str) -> bool {
-        self.open_sections.get(name).copied().unwrap_or(true)
+        let group_open = name.strip_prefix("workspace:").and_then(|rest| rest.split_once('/'))
+            .is_none_or(|(id, _)| self.open_sections.get(&format!("workspace:{id}")).copied().unwrap_or(true));
+        group_open && self.open_sections.get(name).copied().unwrap_or(true)
     }
 
     fn section_rows(
@@ -5065,6 +5093,7 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.log_first_list_paint(window);
+        self.drive_app_update(cx);
         if self.settings.open && self.settings.page() == crate::settings::Page::Providers
             && self.settings.provider_status_loading == 0
             && (!self.settings.provider_status_loaded
@@ -5282,6 +5311,7 @@ impl Render for RootView {
                         })),
                 ))
             )
+            .child(self.render_workspace_editor(window, cx))
             .child(self.render_thread_context(window, cx))
             .child(self.render_confirm(cx))
             .when(self.palette.open, |parent| {
@@ -5418,6 +5448,7 @@ pub fn open(cx: &mut App) {
                 root.project_terminals = ProjectTerminals::load(&home);
                 root.project_files = ProjectFiles::load(&home);
                 root.term_base = Some(home.clone());
+                root.load_workspaces(&home);
                 root.queue = QueueStore::load(&home).unwrap_or_default();
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
                 root.start_queue_writer(home.clone());
@@ -5462,6 +5493,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     root.models = models;
                     cx.notify();
                 }
+                root.drive_app_update(cx);
                 root.sidebar.sync_clock();
                 root.poll_owned_list(cx);
                 root.refresh_detail(cx);
@@ -5729,6 +5761,41 @@ mod tests {
             checkpoint: None,
         });
         session
+    }
+
+    #[test]
+    fn sidebar_groups_threads_by_workspace_and_status_only_when_enabled() {
+        use hisyocode_core::workspaces::Workspace;
+        let input = [
+            ("running", "/projects/main", TurnStatus::Running),
+            ("waiting", "/projects/main/sub", TurnStatus::WaitingApproval),
+            ("done", "/projects/docs", TurnStatus::Completed),
+            ("other", "/projects/mainland", TurnStatus::Completed),
+        ];
+        let mut root = RootView::with_sessions(input.into_iter().map(|(id, cwd, status)| {
+            let mut row = session(id, id, status);
+            row.cwd = Some(cwd.into());
+            row
+        }).collect());
+        root.workspaces.put(Workspace { name: "Main".into(), folder: "/projects/main".into(), ..Default::default() });
+        root.workspaces.put(Workspace { name: "Docs".into(), folder: "/projects/docs".into(), ..Default::default() });
+        let check = |root: &RootView, bucket: &str, ids: &[&str]| {
+            let sections = root.sidebar_sections();
+            let (_, _, keys) = sections.iter().find(|(id, _, _)| id == bucket).unwrap();
+            assert_eq!(keys.iter().map(|key| key.0.rsplit('/').next().unwrap()).collect::<Vec<_>>(), ids);
+        };
+        check(&root, "workspace:1/working", &["running"]);
+        check(&root, "workspace:1/active", &["waiting"]);
+        check(&root, "workspace:2/settled", &["done"]);
+        check(&root, "workspace:other/settled", &["other"]);
+        root.open_sections.insert("workspace:1".into(), false);
+        let visible = root.visible_sidebar_keys();
+        assert_eq!(visible.len(), 2);
+        root.workspaces.grouped = Some(false);
+        check(&root, "working", &["running"]);
+        check(&root, "active", &["waiting"]);
+        let (_, _, done) = root.sidebar_sections().into_iter().find(|(id, _, _)| id == "settled").unwrap();
+        assert_eq!(done.len(), 2);
     }
 
     #[test]

@@ -153,7 +153,9 @@ impl RootView {
         if self.terminal_remote() {
             return Err(REMOTE_MESSAGE.into());
         }
-        let cwd = if self.new_thread.open {
+        let cwd = if let Some(workspace) = self.current_workspace() {
+            Some(Path::new(&workspace.folder))
+        } else if self.new_thread.open {
             Some(Path::new(self.new_thread.cwd.trim()))
         } else {
             self.list

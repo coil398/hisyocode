@@ -13,15 +13,25 @@ serde.workspace = true
 serde_json.workspace = true
 subtle = "2"
 sha2 = "0.10"
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+semver = "1"
+tempfile = "3"
 walkdir.workspace = true
 rusqlite.workspace = true
 dirs.workspace = true
 notify.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+async-std = "1.13"
+flate2 = "1"
+zed-async-tar = "=0.5.0-zed"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+async_zip = { version = "0.0.17", features = ["deflate"] }
+futures-lite = "2.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

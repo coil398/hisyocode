@@ -127,6 +127,7 @@ impl Fixture {
                 &ProviderId("fake".into()),
                 StartParams {
                     cwd: self.home.clone(),
+                    additional_folders: Vec::new(),
                     model: None,
                     permission_mode: PermissionMode::Supervised,
                     initial_prompt: None,

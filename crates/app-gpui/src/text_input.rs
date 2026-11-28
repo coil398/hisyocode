@@ -23,6 +23,7 @@ pub(crate) enum InputField {
     Find,
     Model,
     Folder,
+    WorkspaceName,
     FileFilter,
     Terminal,
 }
@@ -191,6 +192,8 @@ impl RootView {
             }
         } else if self.composer_menu.is_some() {
             self.picker_input_field()
+        } else if self.workspace_editor.is_some() {
+            Some(InputField::WorkspaceName)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
         } else if self.focus == Focus::FileFilter {
@@ -277,6 +280,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::Folder | InputField::Model => &self.picker.query,
+            InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
             InputField::Terminal => "",
         }
     }
@@ -291,7 +295,8 @@ impl RootView {
         }
         let text = self.committed_input(field);
         let all =
-            matches!(field, InputField::Folder | InputField::Model) && self.picker.selected_all;
+            (matches!(field, InputField::Folder | InputField::Model) && self.picker.selected_all)
+                || (field == InputField::WorkspaceName && self.workspace_editor.as_ref().is_some_and(|editor| editor.selected_name));
         (
             text,
             if all {
@@ -349,6 +354,12 @@ impl RootView {
             InputField::Find => self.find.set_query(text, self.list.selected_session()),
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::Folder | InputField::Model => self.set_picker_query(text),
+            InputField::WorkspaceName => {
+                if let Some(editor) = &mut self.workspace_editor {
+                    editor.draft.name = text;
+                    editor.selected_name = false;
+                }
+            }
             InputField::Terminal if !text.is_empty() => {
                 self.write_terminal_input(text.as_bytes());
             }

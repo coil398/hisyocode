@@ -608,6 +608,7 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "--permission-prompt-tool".into(),
         "stdio".into(),
     ];
+    args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
     if let Some(mode) = permission_flag(&params.permission_mode) {
         args.push("--permission-mode".into());
         args.push(mode.into());
@@ -1695,6 +1696,7 @@ mod tests {
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
             cwd: PathBuf::from(cwd),
+            additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
@@ -1800,6 +1802,17 @@ mod tests {
         let args = cli_args(&fork);
         assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
         assert!(args.contains(&"--fork-session".into()));
+    }
+
+    #[test]
+    fn launch_spec_passes_each_workspace_folder_as_its_own_argument() {
+        let mut params = sample_start(if cfg!(windows) { r"C:\work" } else { "/work" });
+        params.additional_folders = vec!["/shared one".into(), "/shared-two".into()];
+        let spec = launch_spec(&params, None).unwrap();
+        assert_eq!(spec.cwd.as_deref(), Some(params.cwd.as_path()));
+        let folders: Vec<_> = spec.args.windows(2).filter(|pair| pair[0] == "--add-dir")
+            .map(|pair| pair[1].as_str()).collect();
+        assert_eq!(folders, ["/shared one", "/shared-two"]);
     }
 
     #[test]

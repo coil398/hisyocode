@@ -249,11 +249,22 @@ impl FolderBrowser {
 }
 
 impl RootView {
+    pub(super) fn folder_browser_location(&self) -> Location {
+        self.workspace_editor.as_ref().map_or_else(|| self.composer_location(), |editor| editor.draft.location.clone())
+    }
+
+    pub(super) fn folder_browser_remote(&self) -> Option<&str> {
+        self.workspace_editor.as_ref().map_or_else(
+            || self.new_thread.remote.as_deref(),
+            |editor| editor.draft.remote.as_deref(),
+        )
+    }
+
     pub(in crate::root) fn sync_folder_browser(&mut self, cx: &mut Context<Self>) {
-        if self.composer_menu != Some(ComposerMenu::Folder) || self.new_thread.remote.is_some() {
+        if self.composer_menu != Some(ComposerMenu::Folder) || self.folder_browser_remote().is_some() {
             return;
         }
-        let location = self.composer_location();
+        let location = self.folder_browser_location();
         let query = &self.picker.query;
         let folder = &mut self.picker.folder;
         if folder.request.is_none() && !folder.checked_query && absolute_folder(query, &location) {
@@ -340,7 +351,7 @@ impl RootView {
     }
 
     pub(super) fn select_browser_folder(&mut self, path: String) {
-        let location = self.composer_location();
+        let location = self.folder_browser_location();
         let path = match location {
             Location::Native => Ok(path),
             Location::Wsl { .. } => {
@@ -348,6 +359,7 @@ impl RootView {
             }
         };
         match path {
+            Ok(path) if self.workspace_editor.is_some() => self.apply_workspace_folder(path),
             Ok(path) => {
                 self.set_fresh_folder(path);
                 self.focus_composer();
@@ -409,7 +421,7 @@ impl RootView {
             self.set_picker_query(query);
             return true;
         }
-        if self.new_thread.remote.is_some() {
+        if self.folder_browser_remote().is_some() {
             return match key {
                 "enter" => {
                     if !self.picker.query.trim().is_empty() {
@@ -420,7 +432,7 @@ impl RootView {
                 _ => false,
             };
         }
-        let location = self.composer_location();
+        let location = self.folder_browser_location();
         let query = &self.picker.query;
         let folder = &mut self.picker.folder;
         folder.click = None;

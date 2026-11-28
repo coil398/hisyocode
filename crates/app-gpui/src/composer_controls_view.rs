@@ -871,8 +871,9 @@ impl RootView {
     }
 
     fn recent_folders(&self) -> Vec<String> {
-        let location = self.composer_location();
-        let mut sessions: Vec<_> = if let Some(remote) = self.fresh_remote() {
+        let location = self.folder_browser_location();
+        let remote = self.folder_browser_remote().and_then(|id| self.remotes.iter().find(|remote| remote.remote.id == id));
+        let mut sessions: Vec<_> = if let Some(remote) = remote {
             remote
                 .panel
                 .threads
@@ -902,11 +903,11 @@ impl RootView {
             .collect()
     }
 
-    fn render_folder_picker(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::root) fn render_folder_picker(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let recent = self.recent_folders();
         let folder = &self.picker.folder;
-        let location = self.composer_location();
+        let location = self.folder_browser_location();
         let current = folder.directory();
         let rows: Vec<_> = folder.rows(&self.picker.query).into_iter().cloned().collect();
         let header_height = px(130. + 32. * recent.len() as f32);
@@ -932,8 +933,8 @@ impl RootView {
             }
         }
         let list_height = (max_height - header_height).max(px(32.)).min(rows_height);
-        let message = if self.new_thread.remote.is_some() {
-            Some("つないだ PC の参照は未対応")
+        let message = if self.folder_browser_remote().is_some() {
+            Some("つないだ PC のフォルダはパスを入力")
         } else if folder.loading() {
             Some("読み込み中")
         } else {
@@ -1016,15 +1017,15 @@ impl RootView {
         deferred(popup.child(pane)).with_priority(2)
     }
 
-    fn render_location_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::root) fn render_location_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let mut locations: Vec<_> = self
-            .live
-            .location_labels()
-            .into_iter()
-            .enumerate()
-            .map(|(index, label)| (None, index, label, true))
-            .collect();
+        let mut locations: Vec<_> = self.live.locations.iter().cloned().enumerate()
+            .map(|(index, location)| {
+                (None, index, crate::live::location_label(&location), true, location)
+            }).collect();
+        if locations.is_empty() {
+            locations.push((None, 0, "この PC".into(), true, Location::Native));
+        }
         for remote in &self.remotes {
             if remote.panel.locations.is_empty() {
                 locations.push((
@@ -1032,6 +1033,7 @@ impl RootView {
                     0,
                     remote.remote.name.clone(),
                     false,
+                    Location::Native,
                 ));
             } else {
                 locations.extend(remote.panel.locations.iter().enumerate().map(
@@ -1041,6 +1043,7 @@ impl RootView {
                             index,
                             remote.location_label(location),
                             remote.connected(),
+                            location.clone(),
                         )
                     },
                 ));
@@ -1052,9 +1055,11 @@ impl RootView {
             .overflow_y_scroll()
             .p_2()
             .children(locations.into_iter().enumerate().map(
-                |(row, (remote, index, label, connected))| {
-                    let selected =
-                        self.new_thread.remote == remote && self.new_thread.location == index;
+                |(row, (remote, index, label, connected, location))| {
+                    let selected = self.workspace_editor.as_ref().map_or_else(
+                        || self.new_thread.remote == remote && self.new_thread.location == index,
+                        |editor| editor.draft.remote == remote && editor.draft.location == location,
+                    );
                     menu_row(("fresh-location", row), theme)
                         .child(crate::theme::single_line(label).flex_1())
                         .when(selected, |row| row.text_color(rgb(theme.accent)).child("✓"))
@@ -1064,7 +1069,18 @@ impl RootView {
                         .when(connected, |row| {
                             row.cursor_pointer().on_click(cx.listener(
                                 move |root, _: &ClickEvent, _, cx| {
-                                    root.set_fresh_location(remote.clone(), index);
+                                    if let Some(editor) = &mut root.workspace_editor {
+                                        let draft = &mut editor.draft;
+                                        if draft.remote != remote || draft.location != location {
+                                            draft.remote = remote.clone();
+                                            draft.location = location.clone();
+                                            draft.folder.clear();
+                                            draft.additional_folders.clear();
+                                        }
+                                        root.focus_composer();
+                                    } else {
+                                        root.set_fresh_location(remote.clone(), index);
+                                    }
                                     cx.notify();
                                 },
                             ))
@@ -1093,7 +1109,8 @@ impl RootView {
         let folder_anchor = self.folder_anchor.clone();
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
-            .text_size(px(26.)).child("新しいスレッド");
+            .text_size(px(26.)).child(self.current_workspace()
+                .map_or_else(|| "新しいスレッド".into(), |workspace| format!("新しいスレッド · {}", workspace.name)));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())
             .flex()
@@ -1182,7 +1199,7 @@ impl RootView {
                                         ),
                                     )
                                     .when(
-                                        self.composer_menu == Some(ComposerMenu::Folder),
+                                        self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Folder),
                                         |trigger| {
                                             trigger.child(self.render_folder_picker(window, cx))
                                         },
@@ -1210,7 +1227,7 @@ impl RootView {
                                         ),
                                     )
                                     .when(
-                                        self.composer_menu == Some(ComposerMenu::Location),
+                                        self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
                                         |trigger| {
                                             trigger.child(popup(self.render_location_picker(cx)))
                                         },

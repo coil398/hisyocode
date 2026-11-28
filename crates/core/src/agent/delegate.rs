@@ -53,7 +53,7 @@ fn delegate_with_wait(
     let observed_parent = req.parent.clone();
     let tx_events = tx.clone();
     let sub = sup.subscribe(Arc::new(move |event| { if event.thread_id == observed_parent || event.thread_id.0.starts_with("h-") { let _ = tx_events.send(event.clone()); } }));
-    let child = sup.start_delegated(&req.provider, StartParams { cwd: cwd.clone(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, effort: None, location: req.location }, req.parent.clone())
+    let child = sup.start_delegated(&req.provider, StartParams { cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, effort: None, location: req.location }, req.parent.clone())
         .map_err(|e| { sup.unsubscribe(sub); e.to_string() })?;
     let child_id = child.clone(); let parent_id = req.parent.clone();
     let provider = req.provider.0.clone(); let branch_name = branch.clone().unwrap_or_else(|| cwd.display().to_string());
@@ -227,7 +227,7 @@ mod tests {
     }
 
     fn start_parent(sup: &Supervisor) -> ThreadId {
-        sup.start(&ProviderId("fake".into()), StartParams { cwd: std::env::temp_dir(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native }).unwrap()
+        sup.start(&ProviderId("fake".into()), StartParams { cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native }).unwrap()
     }
 
     fn wait_send(adapter: &super::super::FakeAdapter, contains: &str) -> String {

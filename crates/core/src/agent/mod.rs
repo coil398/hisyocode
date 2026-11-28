@@ -123,6 +123,8 @@ pub enum Availability {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartParams {
     pub cwd: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_folders: Vec<String>,
     pub model: Option<String>,
     pub permission_mode: PermissionMode,
     pub initial_prompt: Option<String>,

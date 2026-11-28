@@ -6,6 +6,7 @@
 mod test_home;
 
 fn main() {
+    std::thread::spawn(hisyocode_core::release_update::cleanup_backups);
     if let Some(path) = open_cwd_from_args(std::env::args().skip(1)) {
         unsafe { std::env::set_var("HISYOCODE_OPEN_CWD", path) };
     }

@@ -175,7 +175,8 @@ impl RootView {
     }
 
     pub(super) fn fresh_worktree(&self) -> bool {
-        self.new_thread.worktree.unwrap_or_else(|| self.resolved_features().auto_worktree)
+        self.new_thread.workspace.is_none()
+            && self.new_thread.worktree.unwrap_or_else(|| self.resolved_features().auto_worktree)
             && self.project_git.branches.as_ref().is_some_and(|b| b.has_head)
             && self.project_git.project.as_ref() == self.terminal_project().ok().as_ref()
     }
@@ -284,7 +285,7 @@ impl RootView {
                 ).with_priority(2))))
             .child(div().id("branch-change-count").text_color(rgb(theme.fg[1]))
                 .child(format!("変更 {} 件", branches.changed)))
-            .when(self.new_thread.open && branches.has_head, |row| row
+            .when(self.new_thread.open && self.new_thread.workspace.is_none() && branches.has_head, |row| row
                 .children([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
                     toolbar_button(("workspace-mode", usize::from(mode)), label, label, theme)
                         .when(mode == worktree, |button| button.text_color(rgb(theme.accent)))

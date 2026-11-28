@@ -506,6 +506,11 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
         "approvalsReviewer": "user",
         "sandbox": sandbox,
     });
+    if !params.additional_folders.is_empty() {
+        body["config"] = json!({
+            "sandbox_workspace_write": { "writable_roots": params.additional_folders }
+        });
+    }
     if let Some(model) = &params.model {
         body["model"] = json!(model);
     }
@@ -1435,6 +1440,7 @@ mod tests {
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
             cwd: PathBuf::from(cwd),
+            additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,
@@ -1508,6 +1514,15 @@ mod tests {
             [crate::session::TurnItem::AssistantMessage { text }] if text == "part one"));
         assert!(matches!(&view(&events).turns[0].items[..],
             [crate::session::TurnItem::AssistantMessage { text }] if text == "final"));
+    }
+
+    #[test]
+    fn workspace_folders_extend_the_codex_workspace_write_sandbox() {
+        let mut params = sample_start("/project");
+        params.additional_folders.push("/shared".into());
+        let (_, body) = thread_open_params(&params, "/project");
+        assert_eq!(body["cwd"], "/project");
+        assert_eq!(body["config"]["sandbox_workspace_write"]["writable_roots"], json!(["/shared"]));
     }
 
     #[test]
@@ -2118,6 +2133,7 @@ mod tests {
         let result = CodexAdapter::new().start(
             StartParams {
                 cwd: dir.clone(),
+                additional_folders: Vec::new(),
                 model: None,
                 permission_mode: PermissionMode::Supervised,
                 initial_prompt: None,

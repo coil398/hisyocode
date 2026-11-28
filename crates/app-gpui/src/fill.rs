@@ -159,8 +159,8 @@ impl RootView {
             "env.set" => self.set_env_setting(),
             "sidebar.widen" => self.resize_sidebar(24),
             "sidebar.narrow" => self.resize_sidebar(-24),
-            "update.check" => self.check_update(),
-            "update.install" => self.install_update(),
+            "update.check" => self.request_app_update(false),
+            "update.install" => self.request_app_update(true),
             "thread.pinDrag" => self.start_pin_drag(),
             "thread.pinDrop" => self.drop_pin(),
             "voice.start" => self.start_voice(),
@@ -817,18 +817,6 @@ impl RootView {
         Ok(())
     }
 
-    fn check_update(&mut self) -> Result<(), String> {
-        let result = hisyocode_core::update::check()?;
-        self.fill.note(format_update(&result));
-        Ok(())
-    }
-
-    fn install_update(&mut self) -> Result<(), String> {
-        let result = hisyocode_core::update::install()?;
-        self.fill.note(format_update(&result));
-        Ok(())
-    }
-
     fn start_pin_drag(&mut self) -> Result<(), String> {
         let key = self.selected_key().ok_or("未選択")?;
         self.fill.pin_drag = Some(key.0);
@@ -945,50 +933,4 @@ fn term_text(term: &hisyocode_core::terminal::Terminal) -> String {
         .map(|(text, _)| text)
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn format_update(result: &hisyocode_core::update::UpdateResult) -> String {
-    let span = format!("{} → {}", result.local, result.remote);
-    if result.pulled {
-        format!("更新した: {span}")
-    } else if result.available {
-        if result.message.is_empty() {
-            format!("更新がある: {span}")
-        } else {
-            format!("更新がある: {span}（{}）", result.message)
-        }
-    } else if result.local.is_empty() {
-        "更新の確認先が無い（ソースの作業コピーで動いていない）".into()
-    } else if !result.message.is_empty() {
-        result.message.clone()
-    } else {
-        format!("最新: {}", result.local)
-    }
-}
-
-#[cfg(test)]
-mod update_label_tests {
-    use super::format_update;
-    use hisyocode_core::update::UpdateResult;
-
-    fn result(available: bool, pulled: bool, local: &str, message: &str) -> UpdateResult {
-        UpdateResult {
-            available,
-            pulled,
-            local: local.into(),
-            remote: "bbb".into(),
-            message: message.into(),
-        }
-    }
-
-    #[test]
-    fn update_label_says_whether_an_update_exists() {
-        assert_eq!(
-            format_update(&result(true, false, "aaa", "件名")),
-            "更新がある: aaa → bbb（件名）"
-        );
-        assert_eq!(format_update(&result(false, false, "aaa", "")), "最新: aaa");
-        assert_eq!(format_update(&result(false, true, "aaa", "更新した")), "更新した: aaa → bbb");
-        assert!(format_update(&result(false, false, "", "")).starts_with("更新の確認先が無い"));
-    }
 }

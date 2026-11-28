@@ -114,7 +114,7 @@ mod core_backend_tests {
     fn core_backend_with_supervisor_lists_given_threads() {
         let supervisor = hisyocode_core::agent::Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("native")))]);
         let id = supervisor.start(&ProviderId("fake".into()), StartParams {
-            cwd: std::env::temp_dir(), model: None, permission_mode: PermissionMode::Supervised,
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised,
             initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None,
             location: Location::Native,
         }).unwrap();

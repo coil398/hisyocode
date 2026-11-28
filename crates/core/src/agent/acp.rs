@@ -70,7 +70,12 @@ impl AcpAdapter {
             images: true,
             fork: false,
             rate_limits: false,
-            args: |_| vec!["acp".into()],
+            args: |params| {
+                let mut args: Vec<String> = params.additional_folders.iter()
+                    .flat_map(|dir| ["--add-dir".into(), dir.clone()]).collect();
+                args.push("acp".into());
+                args
+            },
         })
     }
 
@@ -1183,6 +1188,7 @@ mod tests {
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
             cwd: PathBuf::from(cwd),
+            additional_folders: Vec::new(),
             model: None,
             permission_mode: PermissionMode::Supervised,
             initial_prompt: None,

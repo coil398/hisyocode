@@ -25,6 +25,8 @@ pub struct AgentStartBody {
     pub provider: String,
     pub cwd: PathBuf,
     #[serde(default)]
+    pub additional_folders: Vec<String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default = "supervised")]
     pub permission_mode: PermissionMode,
@@ -409,6 +411,7 @@ fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcRe
         AgentStartBody {
             provider: incoming.provider,
             cwd: incoming.cwd,
+            additional_folders: Vec::new(),
             model: incoming.model,
             permission_mode: incoming.permission_mode,
             initial_prompt: incoming.initial_prompt,
@@ -427,6 +430,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
     let provider = ProviderId(body.provider);
     let mut params = StartParams {
         cwd: body.cwd,
+        additional_folders: body.additional_folders,
         model: body.model,
         permission_mode: body.permission_mode,
         initial_prompt: body.initial_prompt,
