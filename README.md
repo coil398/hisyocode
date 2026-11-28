@@ -32,6 +32,6 @@ cargo workspace。
 
 Rust は stable。gpui は新しい toolchain が要る。1.85 では足りない。Linux のビルド依存と、ディスプレイが無いときの確認は [AI.md](./AI.md)。
 
-バージョンは [semver](https://semver.org/lang/ja/)。正本はルート [Cargo.toml](./Cargo.toml) の `[workspace.package] version`。今は `0.8.57`。0.x は追加も直しも基本 PATCH。まとまった機能だけ MINOR。[変更](./CHANGELOG.md)。
+バージョンは [semver](https://semver.org/lang/ja/)。正本はルート [Cargo.toml](./Cargo.toml) の `[workspace.package] version`。今は `0.8.58`。0.x は追加も直しも基本 PATCH。まとまった機能だけ MINOR。[変更](./CHANGELOG.md)。
 
 遠隔の待ち受けは IP とポートの HTTP。このサーバーは TLS を終端しない。HTTPS は `tailscale serve` か、自分のプロキシと証明書で手前に置く。平文の HTTP は、この PC、LAN、tailnet のように信頼できるネットワークだけで使う。
