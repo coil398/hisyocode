@@ -12,7 +12,7 @@ use hisyocode_core::agent::{
     ApprovalDecision, EventWindow, PromptPart, ProviderId, ProviderInfo, StartParams, ThreadEvent,
     ThreadId, ThreadInfo, UsageState,
 };
-use hisyocode_core::event_replay::{self, ThreadMeta};
+use hisyocode_core::event_replay::ThreadMeta;
 use hisyocode_core::links::Remote;
 use hisyocode_core::model_catalog::ModelCatalog;
 use hisyocode_core::reconnect::Backoff;
@@ -416,9 +416,15 @@ pub(crate) struct RemotePanel {
     pub models: ModelCatalog,
     refresh_models: bool,
     pub state: RemoteState,
-    history: HashMap<ThreadId, (Vec<ThreadEvent>, std::sync::Arc<Session>)>,
+    history: HashMap<ThreadId, RemoteHistory>,
     refreshing: bool,
     next_poll_ms: u64,
+}
+
+struct RemoteHistory {
+    events: Vec<ThreadEvent>,
+    session: std::sync::Arc<Session>,
+    usage: std::sync::Arc<hisyocode_core::usage_history::ThreadUsage>,
 }
 
 pub(crate) struct RemotePoll {
@@ -503,7 +509,11 @@ impl RemotePanel {
     }
 
     pub fn session(&self, thread: &ThreadId) -> Option<&Session> {
-        self.history.get(thread).map(|(_, session)| session.as_ref())
+        self.history.get(thread).map(|entry| entry.session.as_ref())
+    }
+
+    pub(super) fn usage_history(&self, thread: &ThreadId) -> Option<std::sync::Arc<hisyocode_core::usage_history::ThreadUsage>> {
+        self.history.get(thread).map(|entry| entry.usage.clone())
     }
 
     pub(crate) fn thread_status(&self, thread: &ThreadId) -> crate::session_list::RowStatus {
@@ -527,12 +537,12 @@ impl RemotePanel {
     }
 
     pub fn session_ref(&self, thread: &ThreadId) -> Option<std::sync::Arc<Session>> {
-        self.history.get(thread).map(|(_, session)| session.clone())
+        self.history.get(thread).map(|entry| entry.session.clone())
     }
 
     pub fn latest_turn_id(&self, thread: &ThreadId) -> Option<String> {
-        let (events, session) = self.history.get(thread)?;
-        hisyocode_core::event_replay::visible_turn_ids(events, session.agent == hisyocode_core::session::AgentKind::Claude).pop()
+        let entry = self.history.get(thread)?;
+        hisyocode_core::event_replay::visible_turn_ids(&entry.events, entry.session.agent == hisyocode_core::session::AgentKind::Claude).pop()
     }
 
     pub fn refresh_models(&mut self) {
@@ -561,7 +571,7 @@ impl RemotePanel {
             cursors: self
                 .history
                 .iter()
-                .filter_map(|(id, (events, _))| Some((id.clone(), events.last()?.seq)))
+                .filter_map(|(id, entry)| Some((id.clone(), entry.events.last()?.seq)))
                 .collect(),
         })
     }
@@ -617,11 +627,11 @@ impl RemotePanel {
             let previous = self.history.remove(id);
             let entry = match previous {
                 Some(entry) if window.events.is_empty() && info.prompt_title.as_ref().is_none_or(|title| {
-                    entry.1.title.as_ref() == Some(title)
+                    entry.session.title.as_ref() == Some(title)
                 }) => entry,
                 previous => {
-                    let (mut events, previous_title) = previous.map(|(events, session)| {
-                        (events, session.title.clone())
+                    let (mut events, previous_title) = previous.map(|entry| {
+                        (entry.events, entry.session.title.clone())
                     }).unwrap_or_default();
                     if window.truncated {
                         events.clear();
@@ -637,18 +647,22 @@ impl RemotePanel {
                         model: None,
                         parent: None,
                     };
-                    let mut session =
-                        event_replay::session_from_events(&id.0, Some(&meta), &events);
+                    let (mut session, usage) =
+                        hisyocode_core::usage_history::from_events(&id.0, Some(&meta), &events, 0);
                     if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
                         session.title = hisyocode_core::titles::suggest(&session);
                     }
                     session.id.0 = self.key(id).0;
-                    (events, std::sync::Arc::new(session))
+                    RemoteHistory {
+                        events,
+                        session: std::sync::Arc::new(session),
+                        usage: std::sync::Arc::new(usage),
+                    }
                 }
             };
             if info.pending_approvals_count > 0 {
                 pending.extend(
-                    crate::live::pending_approvals(&entry.0)
+                    crate::live::pending_approvals(&entry.events)
                         .into_iter()
                         .map(|request| (id.clone(), request)),
                 );

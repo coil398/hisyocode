@@ -1,0 +1,277 @@
+use hisyocode_core::agent::{AgentEvent, ThreadEvent, UsageState};
+use hisyocode_core::event_replay::ThreadMeta;
+use hisyocode_core::model_prefs::{ModelPrefs, ModelPrice};
+use hisyocode_core::session::TokenUsage;
+use hisyocode_core::threads::ThreadKey;
+use hisyocode_core::usage::{quote_usage, PriceSource};
+use hisyocode_core::usage_history::{
+    day_label, from_events, inherited_prefix, limit_display, merge_limit, Project, ThreadUsage,
+    UsageReport, UsageThread,
+};
+use serde_json::Value;
+
+const NOW: u64 = 1_795_953_600_000;
+
+fn load_fixture(name: &str) -> (ThreadMeta, Vec<ThreadEvent>) {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/usage");
+    let meta =
+        serde_json::from_slice(&std::fs::read(base.join(format!("{name}.meta.json"))).unwrap())
+            .unwrap();
+    let lines = std::fs::read_to_string(base.join(format!("{name}.jsonl"))).unwrap();
+    let events = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (meta, events)
+}
+
+fn rates() -> Value {
+    serde_json::from_str(include_str!("fixtures/usage/rates.json")).unwrap()
+}
+
+fn project(key: &str, name: &str) -> Project {
+    Project {
+        key: key.into(),
+        name: name.into(),
+        detail: None,
+    }
+}
+
+fn source<'a>(
+    key: &'a ThreadKey,
+    provider: &'a str,
+    project: &'a Project,
+    usage: &'a ThreadUsage,
+) -> UsageThread<'a> {
+    UsageThread {
+        key,
+        provider,
+        project,
+        title: &key.0,
+        tier: None,
+        usage,
+    }
+}
+
+fn assert_cost(actual: Option<f64>, expected: f64) {
+    assert!(
+        (actual.unwrap() - expected).abs() < 1e-9,
+        "{actual:?} != {expected}"
+    );
+}
+
+#[test]
+fn aggregates_replayed_usage_by_day_provider_model_and_workspace() {
+    let names = ["h-usage-codex", "h-usage-claude", "h-usage-opencode"];
+    let usage = names.map(|name| {
+        let (meta, events) = load_fixture(name);
+        from_events(name, Some(&meta), &events, 0).1
+    });
+    let keys = names.map(|name| ThreadKey(name.into()));
+    let northwind = project("workspace:1", "Northwind");
+    let tools = project("/projects/tools", "Tools");
+    let threads = || {
+        [
+            source(&keys[0], "codex", &northwind, &usage[0]),
+            source(&keys[1], "claude", &northwind, &usage[1]),
+            source(&keys[2], "opencode", &tools, &usage[2]),
+        ]
+    };
+    let table = rates();
+    let prefs = ModelPrefs::default();
+    let week = UsageReport::collect(threads(), 7, NOW, &prefs, Some(&table));
+    assert_eq!(week.days.len(), 7);
+    assert_eq!(day_label(week.days[0].index), "11/23");
+    assert_eq!(day_label(week.days[6].index), "11/29");
+    assert_eq!(week.days[0].total.token_count(), 0);
+    assert_eq!(week.days[4].providers.len(), 2);
+    assert_eq!(week.days[4].providers["codex"].tokens.input, 100_000);
+    assert_eq!(week.days[6].providers["codex"].tokens.input, 300_000);
+    assert_eq!(week.total.tokens.input, 660_000);
+    assert_eq!(week.total.cached(), 752_000);
+    assert_eq!(week.total.tokens.output, 144_000);
+    assert_eq!(week.total.token_count(), 1_556_000);
+    assert_eq!(
+        week.models[&("codex".into(), "gpt-fixture".into())]
+            .tokens
+            .input,
+        100_000
+    );
+    assert_eq!(
+        week.models[&("codex".into(), "gpt-fixture-next".into())]
+            .tokens
+            .input,
+        300_000
+    );
+    assert_eq!(week.projects[&northwind].tokens.input, 630_000);
+    assert_eq!(week.projects[&tools].tokens.input, 30_000);
+    assert_eq!(week.threads[&keys[1]].1.tokens.output, 48_000);
+    assert_cost(week.providers["claude"].cost, 2.313);
+    assert_cost(week.total.cost, 5.511);
+    assert!(week.total.estimated && week.total.unpriced);
+    assert!(week.providers["opencode"].unpriced);
+    assert_eq!(week.providers["opencode"].cost, None);
+    assert!(!week.providers["opencode"].estimated);
+
+    let month = UsageReport::collect(threads(), 30, NOW, &prefs, Some(&table));
+    assert_eq!(month.days.len(), 30);
+    assert_eq!(month.days[18].providers["codex"].tokens.input, 700_000);
+    assert_eq!(month.providers["codex"].tokens.input, 1_100_000);
+    assert_cost(month.total.cost, 7.561);
+}
+
+#[test]
+fn marks_estimates_and_keeps_reported_cost_when_the_remainder_is_unpriced() {
+    let (meta, events) = load_fixture("h-usage-claude");
+    let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
+    let key = ThreadKey(meta.thread_id.clone());
+    let project = project("workspace:1", "Northwind");
+    let mut prefs = ModelPrefs::default();
+    let thread = || source(&key, "claude", &project, &usage);
+    let reported = UsageReport::collect([thread()], 7, NOW, &prefs, None);
+    assert_cost(reported.total.cost, 2.1);
+    assert!(!reported.total.estimated);
+    assert!(reported.total.unpriced);
+
+    prefs.prices.insert(
+        "claude-fixture".into(),
+        ModelPrice {
+            input: "2".into(),
+            output: "5".into(),
+            cache_read: Some("0.2".into()),
+            cache_write: Some("2.5".into()),
+        },
+    );
+    let table = rates();
+    let custom = UsageReport::collect([thread()], 7, NOW, &prefs, Some(&table));
+    assert_cost(custom.total.cost, 0.957);
+    assert!(custom.total.estimated);
+    assert!(!custom.total.unpriced);
+
+    let usage = TokenUsage {
+        input: 100_000,
+        ..TokenUsage::default()
+    };
+    let quote = |model, reported| quote_usage(Some(&table), model, &usage, None, &prefs, reported);
+    assert_eq!(
+        quote("claude-fixture", Some(900.)).unwrap().source,
+        PriceSource::Custom
+    );
+    assert_eq!(
+        quote("gpt-fixture", Some(0.)).unwrap().source,
+        PriceSource::Reported
+    );
+    assert_eq!(
+        quote("gpt-fixture", None).unwrap().source,
+        PriceSource::Table
+    );
+    assert_eq!(quote("missing", None), None);
+}
+
+#[test]
+fn uses_latest_limits_and_calculates_reset_with_an_injected_clock() {
+    let (meta, events) = load_fixture("h-usage-codex");
+    let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
+    let mut state = UsageState::Unknown;
+    merge_limit(&mut state, usage.limits.as_ref().unwrap());
+    merge_limit(&mut state, &UsageState::Unknown);
+    let UsageState::Known { snapshot, at_ms } = &state else {
+        panic!("missing limits")
+    };
+    assert_eq!(snapshot.plan.as_deref(), Some("Plus"));
+    let session = &snapshot.windows[0];
+    let display = limit_display(session, NOW);
+    assert_eq!(display.used_percent, 34.5);
+    assert_eq!(display.percent, "34.5%");
+    assert_eq!(display.reset, "あと 2時間 27分");
+    let weekly = &snapshot.windows[1];
+    assert_eq!(limit_display(weekly, NOW).reset, "あと 2日 14時間");
+    assert_eq!(
+        limit_display(session, session.resets_at_ms.unwrap() - 1).reset,
+        "あと 1分未満"
+    );
+    assert_eq!(
+        limit_display(session, session.resets_at_ms.unwrap()).reset,
+        "更新待ち"
+    );
+    let mut unavailable = session.clone();
+    unavailable.resets_at_ms = None;
+    assert_eq!(limit_display(&unavailable, NOW).reset, "リセット不明");
+
+    let older = UsageState::Known {
+        snapshot: snapshot.clone(),
+        at_ms: at_ms - 1,
+    };
+    let latest = state.clone();
+    merge_limit(&mut state, &older);
+    assert_eq!(state, latest);
+
+    let (meta, events) = load_fixture("h-usage-claude");
+    let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
+    let Some(UsageState::Known { snapshot, .. }) = usage.limits else {
+        panic!("missing limits")
+    };
+    assert_eq!(limit_display(&snapshot.windows[0], NOW).percent, "88.0%");
+    assert_eq!(limit_display(&snapshot.windows[1], NOW).percent, "51.0%");
+}
+
+#[test]
+fn leaves_inherited_usage_out_of_the_fork_and_replays_a_revert() {
+    let (meta, parent) = load_fixture("h-usage-codex");
+    let mut fork: Vec<_> = parent
+        .iter()
+        .filter(|record| !matches!(record.event, AgentEvent::RateLimits { .. }))
+        .cloned()
+        .collect();
+    fork.push(ThreadEvent {
+        thread_id: fork[0].thread_id.clone(),
+        seq: 100,
+        at_ms: NOW - 10,
+        event: AgentEvent::TurnReverted {
+            before_turn_id: "new-model".into(),
+            native_session_id: None,
+        },
+    });
+    let inherited = inherited_prefix(&fork, &parent);
+    assert_eq!(inherited, parent.len() - 1);
+    let (_, copied) = from_events("fork", Some(&meta), &fork, inherited);
+    assert!(copied.records.is_empty());
+    let (_, reverted) = from_events("fork", Some(&meta), &fork, 0);
+    let key = ThreadKey("fork".into());
+    let project = project("workspace:1", "Northwind");
+    let report = UsageReport::collect(
+        [source(&key, "codex", &project, &reverted)],
+        7,
+        NOW,
+        &ModelPrefs::default(),
+        None,
+    );
+    assert_eq!(report.total.tokens.input, 100_000);
+    assert!(!report
+        .models
+        .contains_key(&("codex".into(), "gpt-fixture-next".into())));
+}
+
+#[test]
+fn conflicting_request_counts_keep_the_turn_total_and_use_reported_cost() {
+    let (meta, mut events) = load_fixture("h-usage-claude");
+    for event in &mut events {
+        if let AgentEvent::ReportedUsage { records } = &mut event.event {
+            records[0].usage.input = 500_000;
+        }
+    }
+    let (session, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
+    let key = ThreadKey(meta.thread_id.clone());
+    let project = project("workspace:1", "Northwind");
+    let report = UsageReport::collect(
+        [source(&key, "claude", &project, &usage)],
+        7,
+        NOW,
+        &ModelPrefs::default(),
+        Some(&rates()),
+    );
+    assert_eq!(report.total.tokens, session.usage);
+    assert_cost(report.total.cost, 2.223);
+    assert!(report.total.estimated);
+    assert!(!report.total.unpriced);
+}

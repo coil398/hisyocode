@@ -340,6 +340,21 @@ fn owned_sessions(base: &Path, supervisor: Option<&crate::agent::Supervisor>) ->
 }
 
 pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &[ThreadEvent]) -> Session {
+    replay_events(thread_id, meta, events, None)
+}
+
+pub(crate) struct UsageStamp {
+    pub at_ms: Timestamp,
+    pub model: Option<String>,
+    pub event_index: usize,
+}
+
+pub(crate) fn replay_events(
+    thread_id: &str,
+    meta: Option<&ThreadMeta>,
+    events: &[ThreadEvent],
+    mut usage_stamps: Option<&mut Vec<Option<UsageStamp>>>,
+) -> Session {
     let agent = meta.map(|m| agent_kind(&m.agent)).unwrap_or(AgentKind::Other("unknown".into()));
     let is_claude = agent == AgentKind::Claude;
     let mut title = meta.and_then(|m| m.title.clone());
@@ -459,6 +474,9 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                 }
                 if let Some(&pos) = revert_index.get(before_turn_id.as_str()) {
                     turns.truncate(pos);
+                    if let Some(stamps) = &mut usage_stamps {
+                        stamps.truncate(pos);
+                    }
                     revert_index.retain(|_, index| *index < pos);
                     turn_index.retain(|_, index| *index < pos);
                     items.retain(|_, (index, _)| *index < pos);
@@ -672,11 +690,19 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                 };
                 if let Some(turn) = turns.last_mut() {
                     turn.usage = Some(usage.clone());
+                    if let Some(stamps) = &mut usage_stamps {
+                        stamps.resize_with(turns.len(), || None);
+                        stamps[turns.len() - 1] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index });
+                    }
                 }
             }
             AgentEvent::ReportedUsage { records } => {
                 let pos = ensure_turn(&mut turns, &mut turn_index, "", ev.at_ms);
                 turns[pos].reported_usage = records.clone();
+                if let Some(stamps) = &mut usage_stamps {
+                    stamps.resize_with(turns.len(), || None);
+                    stamps[pos] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index });
+                }
             }
             AgentEvent::ContextWindow { context: next } => {
                 context_updated_at = Some(ev.at_ms);

@@ -1,0 +1,7 @@
+{
+  "threadId": "h-usage-claude",
+  "agent": "claude",
+  "cwd": "/projects/northwind/web",
+  "title": "Northwind の画面を更新",
+  "model": "claude-fixture"
+}

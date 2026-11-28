@@ -185,6 +185,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
         ("settings.open", "設定"),
+        ("usage.open", "使用量"),
         ("mcp.sharing", "他のアプリから hisyocode を使う（MCP）"),
         ("palette.searchThreads", "スレッドを検索・移動"),
         ("composer.send", "送信"),

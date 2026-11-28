@@ -194,6 +194,8 @@ impl RootView {
             } else {
                 self.hermes.editing
             }
+        } else if self.usage_page.open {
+            None
         } else if self.composer_menu.is_some() {
             self.picker_input_field()
         } else if self.workspace_editor.is_some() {

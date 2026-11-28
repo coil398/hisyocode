@@ -1170,16 +1170,9 @@ fn push_window(out: &mut Vec<RateWindow>, value: Option<&Value>, fallback_minute
     if value.is_null() {
         return;
     }
-    let used = value
-        .get("usedPercent")
-        .and_then(Value::as_f64)
-        .or_else(|| {
-            value
-                .get("usedPercent")
-                .and_then(Value::as_i64)
-                .map(|n| n as f64)
-        })
-        .unwrap_or(0.0) as f32;
+    let Some(used) = value.get("usedPercent").and_then(Value::as_f64) else {
+        return;
+    };
     let window_minutes = value
         .get("windowDurationMins")
         .and_then(Value::as_u64)
@@ -1202,7 +1195,7 @@ fn push_window(out: &mut Vec<RateWindow>, value: Option<&Value>, fallback_minute
         .map(|n| (n as u64).saturating_mul(1000));
     out.push(RateWindow {
         label: label.into(),
-        used_percent: used,
+        used_percent: used as f32,
         window_minutes: Some(window_minutes),
         resets_at_ms,
     });
@@ -1879,6 +1872,18 @@ mod tests {
             AgentEvent::Item { kind: ItemKind::FileChange, text, .. } => assert_eq!(text, "a.rs"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn rate_limit_without_used_percent_leaves_the_window_unknown() {
+        let snapshot = rate_limits_from_value(&json!({
+            "planType": "plus",
+            "primary": {"resetsAt": 42},
+            "secondary": {"usedPercent": 0, "resetsAt": 50}
+        })).unwrap();
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].used_percent, 0.0);
+        assert_eq!(snapshot.windows[0].window_minutes, Some(10_080));
     }
 
     #[test]

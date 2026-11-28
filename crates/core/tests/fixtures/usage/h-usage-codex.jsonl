@@ -1,0 +1,13 @@
+{"threadId":"h-usage-codex","seq":1,"atMs":1795003200000,"event":{"type":"started","native_session_id":"fixture-codex","model":"gpt-fixture"}}
+{"threadId":"h-usage-codex","seq":2,"atMs":1795003201000,"event":{"type":"turn_started","turn_id":"old"}}
+{"threadId":"h-usage-codex","seq":3,"atMs":1795003202000,"event":{"type":"usage","usage":{"input":700000,"cached_input":250000,"cache_write":0,"output":60000,"reasoning":0}}}
+{"threadId":"h-usage-codex","seq":4,"atMs":1795003203000,"event":{"type":"turn_completed","turn_id":"old","outcome":{"type":"completed"}}}
+{"threadId":"h-usage-codex","seq":5,"atMs":1795780800000,"event":{"type":"turn_started","turn_id":"recent"}}
+{"threadId":"h-usage-codex","seq":6,"atMs":1795780801000,"event":{"type":"usage","usage":{"input":80000,"cached_input":40000,"cache_write":0,"output":4000,"reasoning":0}}}
+{"threadId":"h-usage-codex","seq":7,"atMs":1795780802000,"event":{"type":"usage","usage":{"input":100000,"cached_input":50000,"cache_write":0,"output":10000,"reasoning":2000}}}
+{"threadId":"h-usage-codex","seq":8,"atMs":1795780803000,"event":{"type":"turn_completed","turn_id":"recent","outcome":{"type":"completed"}}}
+{"threadId":"h-usage-codex","seq":9,"atMs":1795950000000,"event":{"type":"started","native_session_id":"fixture-codex","model":"gpt-fixture-next"}}
+{"threadId":"h-usage-codex","seq":10,"atMs":1795950001000,"event":{"type":"turn_started","turn_id":"new-model"}}
+{"threadId":"h-usage-codex","seq":11,"atMs":1795950002000,"event":{"type":"usage","usage":{"input":300000,"cached_input":220000,"cache_write":0,"output":80000,"reasoning":0}}}
+{"threadId":"h-usage-codex","seq":12,"atMs":1795950003000,"event":{"type":"turn_completed","turn_id":"new-model","outcome":{"type":"completed"}}}
+{"threadId":"h-usage-codex","seq":13,"atMs":1795953570000,"event":{"type":"rate_limits","snapshot":{"plan":"Plus","windows":[{"label":"Session","usedPercent":34.5,"windowMinutes":300,"resetsAtMs":1795962420000},{"label":"Weekly","usedPercent":72,"windowMinutes":10080,"resetsAtMs":1796178600000}]}}}
