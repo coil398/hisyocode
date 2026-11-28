@@ -4,6 +4,10 @@
 
 バージョンの正本は `Cargo.toml` の `[workspace.package] version`。
 
+## 0.8.53 — 2026-11-29
+
+- 右パネルに Issue・PR・Actions を足した。今のブランチの PR を会話の上に出す。
+
 ## 0.8.52 — 2026-11-29
 
 - 「共有とアクセス」から hisyocode の MCP に接続。OAuth の承認、権限付きトークン、スレッドの読み取りと操作に対応。

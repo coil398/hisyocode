@@ -349,6 +349,7 @@ impl RootView {
             })
             .map(|workspace| workspace.id);
         self.open_new_thread()?;
+        let location = self.live.locations[location].clone();
         self.set_fresh_location(None, location);
         self.set_fresh_folder(repo.project.cwd.to_string_lossy().into_owned());
         self.new_thread.workspace = workspace;
