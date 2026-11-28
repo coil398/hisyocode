@@ -340,29 +340,27 @@ impl Composer {
         Ok(message)
     }
 
-    pub fn recall_previous(&mut self) {
-        if self.history.is_empty() {
-            return;
-        }
+    pub fn recall_previous(&mut self) -> bool {
         match self.history_index {
             None => {
+                let Some(index) = self.history.len().checked_sub(1) else { return false };
                 self.stash = Some(self.draft.clone());
-                let index = self.history.len() - 1;
                 self.history_index = Some(index);
                 self.draft = self.history[index].clone();
             }
-            Some(0) => {}
+            Some(0) => return false,
             Some(index) => {
                 let index = index - 1;
                 self.history_index = Some(index);
                 self.draft = self.history[index].clone();
             }
         }
+        true
     }
 
-    pub fn recall_next(&mut self) {
+    pub fn recall_next(&mut self) -> bool {
         let Some(index) = self.history_index else {
-            return;
+            return false;
         };
         if index + 1 < self.history.len() {
             let index = index + 1;
@@ -372,6 +370,7 @@ impl Composer {
             self.history_index = None;
             self.draft = self.stash.take().unwrap_or_default();
         }
+        true
     }
 
     pub fn cycle_send_mode(&mut self) {
