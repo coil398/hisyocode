@@ -2,6 +2,8 @@
 
 アプリで始めたスレッドだけを出す。会話の確認・送信・承認ができるデスクトップアプリ。macOS / Linux / Windows で動く。Windows では WSL2 が必要。
 
+配布ページ: https://coil398.github.io/hisyocode/ 。Windows（x86_64）と Linux（x86_64）の実行ファイルは [リリース](https://github.com/coil398/hisyocode/releases) にある。
+
 プロバイダーの認証は、各 CLI のログインか環境変数の API キー（`OPENAI_API_KEY` / `XAI_API_KEY`）だけ。他ツールの認証ファイルは読まない。クラウドエージェントの一覧は無い。
 
 **AIへ:** [AI.md](./AI.md) を読んで、書いてある手順を最後まで自分で実行する。人にコマンドをコピーさせない。実装の約束は [AGENTS.md](./AGENTS.md)。機能を変えたら [使い方](./crates/core/secretary-agent/skills/guide/docs/使い方.md) も同じターンで直す。
