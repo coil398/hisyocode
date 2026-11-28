@@ -101,7 +101,7 @@ Xvfb 上で画素を取ると黒になる。未解決。
 - 画面は最小の窓。セッション一覧などは後のマイルストーン
 - workspace は `crates/core`（`hisyocode-core`）、`crates/app-gpui`（`hisyocode`）、`crates/server`（`hisyocode-server`）、`crates/relay`（`hisyocode-relay`）
 - 操作説明は `crates/core/secretary-agent/skills/guide/docs/使い方.md`。機能を足す・変える・消すなら同じターンでこのファイルを直す。エージェント向けの約束は `AGENTS.md`
-- バージョンの正本はルート `Cargo.toml` の `[workspace.package] version`。今は `0.8.55`。0.x は追加も直しも基本 PATCH。大きい機能だけ MINOR。タグは `v0.8.55` の形。勝手に 1.0 にしない。履歴は `CHANGELOG.md`
+- バージョンの正本はルート `Cargo.toml` の `[workspace.package] version`。今は `0.8.56`。0.x は追加も直しも基本 PATCH。大きい機能だけ MINOR。タグは `v0.8.56` の形。勝手に 1.0 にしない。履歴は `CHANGELOG.md`
 
 ## うまくいかないとき
 
