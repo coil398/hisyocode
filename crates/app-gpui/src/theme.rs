@@ -318,13 +318,19 @@ pub(crate) fn hide_hover_tooltips(cx: &mut App, hide: bool) {
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = Theme::current();
-        div().when(!cx.try_global::<HideHoverTooltips>().is_some_and(|state| state.0), |tip| {
-            tip.max_w(px(360.)).px_2().py_1().rounded(R_SM).bg(rgb(theme.card))
-                .border_1().border_color(rgb(theme.line_strong))
-                .text_size(TEXT_XS).text_color(rgb(theme.fg[0])).child(self.0.clone())
-        })
+        div().when(hover_tooltips_visible(cx), |_| tooltip_panel().child(self.0.clone()))
     }
+}
+
+pub(crate) fn hover_tooltips_visible(cx: &App) -> bool {
+    !cx.try_global::<HideHoverTooltips>().is_some_and(|state| state.0)
+}
+
+pub(crate) fn tooltip_panel() -> Div {
+    let theme = Theme::current();
+    div().max_w(px(360.)).px_2().py_1().rounded(R_SM).bg(rgb(theme.card))
+        .border_1().border_color(rgb(theme.line_strong))
+        .text_size(TEXT_XS).text_color(rgb(theme.fg[0]))
 }
 
 pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
