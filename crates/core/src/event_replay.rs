@@ -172,6 +172,7 @@ pub fn replay(base: &Path, thread_id: &str) -> Result<Session, String> {
 pub fn replay_with_supervisor(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>,
 ) -> Result<Session, String> {
+    let _timer = crate::dlog::slow("events.replay");
     let events = events::load(base, thread_id).map_err(|e| e.to_string())?;
     let meta = load_meta(base, thread_id);
     let mut session = session_from_events(thread_id, meta.as_ref(), &events);

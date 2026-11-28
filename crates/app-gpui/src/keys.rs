@@ -203,7 +203,7 @@ pub fn lookup_in_for(home: &Path, keys: &str, focus: &str) -> Option<String> {
     assigned_command(&load(home), keys, focus).map(str::to_owned)
 }
 
-fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) -> Option<&'a str> {
+pub(crate) fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) -> Option<&'a str> {
     let normalized = normalize(keys);
     if let Some(binding) = user.bindings.iter().find(|binding| {
         normalize(&binding.keys) == normalized

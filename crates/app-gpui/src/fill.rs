@@ -188,7 +188,7 @@ impl RootView {
 
     fn toggle_working(&mut self) -> Result<(), String> {
         self.fill.prefs.show_working = !self.fill.prefs.show_working;
-        hisyocode_core::ui_prefs::save(&home(), &self.fill.prefs)?;
+        self.save_ui_preferences()?;
         self.fill.note(if self.fill.prefs.show_working {
             "実行中の見出しを表示"
         } else {
@@ -417,7 +417,7 @@ impl RootView {
             return Err("このプロバイダーは割り込み送信に対応していません".into());
         }
         self.fill.prefs.prefer_steer = !self.fill.prefs.prefer_steer;
-        hisyocode_core::ui_prefs::save(&home(), &self.fill.prefs)?;
+        self.save_ui_preferences()?;
         if self.fill.prefs.prefer_steer {
             self.composer.send_mode = "steer".into();
             self.fill.note("割り込み送信に切り替え");

@@ -41,6 +41,7 @@ impl Default for Retention {
 
 /// 1 行を追記する。本文は上限で切ってから書く。
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
+    let _timer = crate::dlog::slow("events.write");
     let capped = cap_thread_event(event);
     let path = log_path(base, &capped.thread_id.0)?;
     if let Some(dir) = path.parent() {
@@ -56,6 +57,7 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
 
 /// ファイルにある全件。掃除や巻き戻し用。再生窓は掛けない。
 pub fn load(base: &Path, thread_id: &str) -> Result<Vec<ThreadEvent>, &'static str> {
+    let _timer = crate::dlog::slow("events.read");
     let path = log_path(base, thread_id)?;
     read_log(&path)
 }

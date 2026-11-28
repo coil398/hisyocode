@@ -1,7 +1,8 @@
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 const MAX_BYTES: u64 = 48 * 1024 * 1024;
 const LINE_MAX: usize = 8_000;
+const UI_SUMMARY_LIMIT: usize = 100;
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 static WRITE: Mutex<()> = Mutex::new(());
@@ -44,6 +46,24 @@ pub fn kv(kind: &str, fields: &[(&str, &str)]) {
         }
     }
     write_line(&o);
+}
+
+pub struct SlowOperation {
+    span: &'static str,
+    start: Instant,
+}
+
+pub fn slow(span: &'static str) -> SlowOperation {
+    SlowOperation { span, start: Instant::now() }
+}
+
+impl Drop for SlowOperation {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        if elapsed > Duration::from_millis(50) {
+            kv("operation.slow", &[("span", self.span), ("ms", &elapsed.as_millis().to_string())]);
+        }
+    }
 }
 
 pub fn err(where_: &str, msg: &str) {
@@ -150,6 +170,7 @@ pub fn export(dest: &std::path::Path) -> Result<Stat, String> {
     }
     fs::create_dir_all(dest).map_err(|err| err.to_string())?;
     let mut copied = 0u32;
+    let mut logs = Vec::new();
     if let Ok(rd) = fs::read_dir(dir()) {
         for entry in rd.flatten() {
             let src = entry.path();
@@ -157,7 +178,9 @@ pub fn export(dest: &std::path::Path) -> Result<Stat, String> {
                 continue;
             }
             let Some(name) = src.file_name() else { continue };
-            fs::copy(&src, dest.join(name)).map_err(|err| err.to_string())?;
+            let copy = dest.join(name);
+            fs::copy(&src, &copy).map_err(|err| err.to_string())?;
+            logs.push(copy);
             copied += 1;
         }
     }
@@ -169,7 +192,44 @@ pub fn export(dest: &std::path::Path) -> Result<Stat, String> {
     if copied == 0 {
         fs::write(dest.join("empty.txt"), b"").map_err(|err| err.to_string())?;
     }
+    logs.sort();
+    let summary = ui_timing_summary(&logs).map_err(|err| err.to_string())?;
+    fs::write(dest.join("ui-timing-summary.json"), summary).map_err(|err| err.to_string())?;
     Ok(stat())
+}
+
+fn ui_timing_summary(logs: &[PathBuf]) -> std::io::Result<Vec<u8>> {
+    let mut stalls = VecDeque::new();
+    let mut spans = VecDeque::new();
+    for path in logs {
+        for line in BufReader::new(fs::File::open(path)?).lines() {
+            let line = line?;
+            let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            let rows = match kind {
+                "ui.stall" | "ui.stall.end" => &mut stalls,
+                "ui.span" => &mut spans,
+                _ => continue,
+            };
+            let Some(ms) = entry["ms"].as_str().and_then(|ms| ms.parse::<u64>().ok()) else { continue };
+            if rows.len() == UI_SUMMARY_LIMIT {
+                rows.pop_front();
+            }
+            rows.push_back(json!({
+                "kind": kind, "at": entry["at"], "pid": entry["pid"],
+                "span": entry["span"], "ms": ms,
+            }));
+        }
+    }
+    let worst = |rows: &VecDeque<Value>| rows.iter().filter_map(|row| row["ms"].as_u64()).max();
+    Ok(serde_json::to_vec_pretty(&json!({
+        "limitPerCategory": UI_SUMMARY_LIMIT,
+        "stallCount": stalls.iter().filter(|entry| entry["kind"] == "ui.stall").count(),
+        "worstStallMs": worst(&stalls),
+        "worstSpanMs": worst(&spans),
+        "stalls": stalls,
+        "spans": spans,
+    }))?)
 }
 
 pub fn maybe_sweep() {
@@ -250,14 +310,25 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
+#[cfg(windows)]
 fn day() -> String {
-    if let Ok(o) = crate::sys::cmd("date").arg("+%Y-%m-%d").output() {
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if s.len() == 10 {
-            return s;
-        }
-    }
     "log".into()
+}
+
+#[cfg(not(windows))]
+fn day() -> String {
+    static DAY: Mutex<Option<(u128, String)>> = Mutex::new(None);
+    let utc_day = now_ms() / 86_400_000;
+    let mut cached = DAY.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some((_, name)) = cached.as_ref().filter(|(day, _)| *day == utc_day) {
+        return name.clone();
+    }
+    let name = crate::sys::cmd("date").arg("-u").arg("+%Y-%m-%d").output().ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|date| date.len() == 10)
+        .unwrap_or_else(|| "log".into());
+    *cached = Some((utc_day, name.clone()));
+    name
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -288,6 +359,25 @@ mod tests {
         assert!(skip_key("clientSecret"));
         assert!(!skip_key("kind"));
         assert!(!skip_key("ms"));
+    }
+
+    #[test]
+    fn summary_limits_records_and_keeps_recovery_duration() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        let mut log = input.reopen().unwrap();
+        for ms in 1..=102 {
+            writeln!(log, "{}", json!({"kind":"ui.span","span":"render.root","ms":ms.to_string()})).unwrap();
+        }
+        writeln!(log, "{}", json!({"kind":"ui.stall","span":"event_loop","ms":"501","body":"private"})).unwrap();
+        writeln!(log, "{}", json!({"kind":"ui.stall.end","span":"event_loop","ms":"817"})).unwrap();
+        writeln!(log, "incomplete").unwrap();
+        let result: Value = serde_json::from_slice(&ui_timing_summary(&[input.path().to_owned()]).unwrap()).unwrap();
+        assert_eq!(result["stallCount"], 1);
+        assert_eq!(result["worstStallMs"], 817);
+        assert_eq!(result["worstSpanMs"], 102);
+        assert_eq!(result["spans"].as_array().unwrap().len(), 100);
+        assert_eq!(result["spans"][0]["ms"], 3);
+        assert!(result["stalls"][0].get("body").is_none());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::ui_diagnostics;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::prelude::*;
@@ -25,6 +26,30 @@ use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
 use crate::sidebar::{DropTarget, Sidebar};
 use crate::theme::Theme;
+
+enum LocalSendTarget {
+    Active(ThreadId),
+    Saved {
+        home: std::path::PathBuf,
+        session: Box<Session>,
+        permission: hisyocode_core::session::PermissionMode,
+    },
+}
+
+impl LocalSendTarget {
+    fn send(
+        self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
+    ) -> Result<(), String> {
+        let (thread, options) = match self {
+            Self::Active(thread) => (thread, options),
+            Self::Saved { home, session, permission } => {
+                let thread = LivePanel::resume_session_in(client, &home, &session, &options, permission)?;
+                (thread, TurnOptions::default())
+            }
+        };
+        LivePanel::send_input_with_options(client, &thread, text, images, &options)
+    }
+}
 
 enum ForcedQueueSend {
     Steered,
@@ -195,6 +220,10 @@ impl DetailFollow {
 pub struct RootView {
     /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
     detail_scroll: gpui::ScrollHandle,
+    detail_list: gpui::ListState,
+    detail_rows: std::rc::Rc<Vec<session_list::TranscriptRow>>,
+    detail_list_key: Option<ThreadKey>,
+    detail_list_hit: Option<(u32, usize)>,
     sidebar_scroll: gpui::ScrollHandle,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
@@ -208,6 +237,10 @@ pub struct RootView {
     pub(crate) remote_selected: Option<(String, ThreadId)>,
     pub(crate) hermes: hermes::HermesPanel,
     remote_job: Option<RemoteJob>,
+    local_jobs: Vec<(&'static str, RemoteJob)>,
+    sending_threads: BTreeSet<ThreadKey>,
+    controlling_threads: BTreeSet<String>,
+    approval_answers: BTreeMap<(ThreadKey, String), bool>,
     remote_busy: bool,
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
@@ -264,7 +297,7 @@ pub struct RootView {
     pub queue_editing: Option<String>,
     queue_collapsed: BTreeSet<ThreadKey>,
     pub last_copied: Option<String>,
-    queue_writer: Option<refresh::QueueWriter>,
+    queue_writer: Option<refresh::StateWriter>,
     pub providers: hisyocode_core::project_providers::ProjectProviders,
     providers_dir: Option<std::path::PathBuf>,
     pub git_status: Option<GitStatusView>,
@@ -447,6 +480,10 @@ impl RootView {
             remote_selected: None,
             hermes: hermes::HermesPanel::new(),
             remote_job: None,
+            local_jobs: Vec::new(),
+            sending_threads: BTreeSet::new(),
+            controlling_threads: BTreeSet::new(),
+            approval_answers: BTreeMap::new(),
             remote_busy: false,
             composer,
             composer_menu: None,
@@ -490,6 +527,10 @@ impl RootView {
             desktop_services: false,
             provisional_owned: BTreeMap::new(),
             detail_scroll: gpui::ScrollHandle::new(),
+            detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(160.)),
+            detail_rows: Default::default(),
+            detail_list_key: None,
+            detail_list_hit: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_drag: None,
             reveal_sidebar_selection: std::cell::Cell::new(false),
@@ -553,13 +594,21 @@ impl RootView {
         self.list.selected_session().map(ThreadKey::of)
     }
 
+    fn lookup_key(&self, stroke: &str) -> Option<String> {
+        if self.desktop_services {
+            keys::assigned_command(&self.frame_data().key_bindings, stroke, self.focus.name()).map(str::to_owned)
+        } else {
+            keys::lookup_for(stroke, self.focus.name())
+        }
+    }
+
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
             return self.dispatch("settings.close");
         }
         if self.terminal_input_focused() {
-            if let Some(command) = keys::lookup_for(keystroke, self.focus.name())
+            if let Some(command) = self.lookup_key(keystroke)
                 .filter(|command| {
                     matches!(command.as_str(), "terminal.toggle" | "files.toggle")
                         || (command == "palette.open"
@@ -634,7 +683,7 @@ impl RootView {
                 "enter" => return self.dispatch("confirm"),
                 "backspace" => self.palette.backspace(&self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store)),
                 _ => {
-                    return keys::lookup_for(keystroke, self.focus.name())
+                    return self.lookup_key(keystroke)
                         .ok_or_else(|| "unbound".to_string())
                         .and_then(|command| self.dispatch(&command));
                 }
@@ -642,7 +691,7 @@ impl RootView {
             self.palette_scroll.scroll_to_item(self.palette.selected);
             return Ok(());
         }
-        if let Some(command) = keys::lookup_for(keystroke, self.focus.name()) {
+        if let Some(command) = self.lookup_key(keystroke) {
             return self.dispatch(&command);
         }
         if matches!(self.focus, Focus::Files | Focus::FileFilter) {
@@ -696,7 +745,7 @@ impl RootView {
                 self.settings.set_query(query);
             }
             _ if self.settings.scroll_key(key) => {}
-            _ => return keys::lookup_for(key, self.focus.name())
+            _ => return self.lookup_key(key)
                 .filter(|command| matches!(command.as_str(), "palette.open" | "settings.open"))
                 .ok_or_else(|| "unbound".to_string())
                 .and_then(|command| self.dispatch(&command)),
@@ -705,6 +754,15 @@ impl RootView {
     }
 
     pub fn dispatch(&mut self, command: &str) -> Result<(), String> {
+        let category = match command.split_once('.').map(|(group, _)| group) {
+            Some("queue") => "command.queue",
+            Some("approval") => "command.approval",
+            Some("git" | "repo" | "pr" | "issue" | "github") => "command.git_gh",
+            Some("settings" | "model") => "command.preferences",
+            Some("thread" | "composer") => "command.thread",
+            _ => "command",
+        };
+        let _span = ui_diagnostics::span(category);
         self.thread_context = None;
         self.thread_submenu = None;
         if command != "detail.actions" {
@@ -725,7 +783,9 @@ impl RootView {
             Ok(()) => {
                 self.last_error = None;
                 if self.remote_selected.is_none() && !self.displaying_hermes() && matches!(command, "composer.send" | "composer.sendAndNew") {
-                    self.fill.announce(hisyocode_core::announce::sent());
+                    if !self.selected_key().is_some_and(|key| self.sending_threads.contains(&key)) && !self.fresh_starting {
+                        self.fill.announce(hisyocode_core::announce::sent());
+                    }
                 }
             }
             Err(error) => {
@@ -1131,9 +1191,7 @@ impl RootView {
         let id = self.settings.page().id();
         if self.desktop_services && self.fill.prefs.settings_page != id {
             self.fill.prefs.settings_page = id.to_owned();
-            self.last_error = hisyocode_core::ui_prefs::save(
-                &hisyocode_core::sys::home_dir(), &self.fill.prefs,
-            ).err();
+            self.last_error = self.save_ui_preferences().err();
         }
     }
 
@@ -1211,10 +1269,13 @@ impl RootView {
 
     fn local_approvals(&self) -> impl Iterator<Item = &(ThreadId, ApprovalRequest)> {
         let thread = self.local_approval_thread();
-        self.live.pending.iter().filter(move |(owner, _)| Some(owner) == thread.as_ref())
+        self.live.pending.iter().filter(move |(owner, request)| {
+            Some(owner) == thread.as_ref() && !self.approval_hidden(&ThreadKey(owner.0.clone()), &request.id)
+        })
     }
 
     fn decide_current_approval(&mut self, action: &str) -> Result<(), String> {
+        let _span = ui_diagnostics::span("approval.answer");
         if self.displaying_hermes() {
             if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
                 return if action == "deny" { self.respond_hermes(String::new()) } else { self.answer_user_input() };
@@ -1234,20 +1295,24 @@ impl RootView {
             let approval_id = approval.id.clone();
             let agent = remote.agent();
             let thread = thread.clone();
-            return self.queue_remote(move || {
-                agent.approve(&thread, &approval_id, decision)?;
-                Ok(Box::new(|_| Ok(())))
-            });
+            let key = remote.key(&thread);
+            return self.submit_approval(key, approval_id, None, move |id| agent.approve(&thread, id, decision));
         }
-        // 一覧の読み直しは間引かれている。承認の要求が来た直後に押されても取りこぼさないよう、
-        // 起動中スレッドの状態を今読み直してから判断する。
-        self.live.refresh();
+        if !self.desktop_services {
+            self.live.refresh();
+        }
         let pending = self.local_approvals().next().cloned();
         if let Some((thread_id, request)) = pending {
             if matches!(&request.kind, hisyocode_core::agent::ApprovalKind::UserInput { .. })
                 && action != "deny"
             {
                 return self.answer_user_input();
+            }
+            if self.desktop_services {
+                let client = self.live.client();
+                return self.submit_approval(ThreadKey(thread_id.0.clone()), request.id, None, move |id| {
+                    client.approve(&thread_id, id, decision)
+                });
             }
             return self.live.approve(&thread_id, &request.id, decision);
         }
@@ -1331,6 +1396,7 @@ impl RootView {
     }
 
     pub(crate) fn refresh_find(&mut self) {
+        let _span = ui_diagnostics::span("transcript.find");
         let cache = self.markdown_cache.borrow();
         let visible = self.find.open.then_some(&*cache);
         self.find.refresh_with_cache(self.list.selected_session(), visible);
@@ -1430,9 +1496,9 @@ impl RootView {
             self.last_error = result.err();
             return true;
         }
-        if let Some(command) = keys::lookup_for(&stroke, self.focus.name()) {
+        if let Some(command) = self.lookup_key(&stroke) {
             if command.starts_with("approval.") {
-                if self.remote_selected.is_none() && !self.displaying_hermes() {
+                if !self.desktop_services && self.remote_selected.is_none() && !self.displaying_hermes() {
                     self.live.refresh();
                 }
                 if !self.has_open_approval() {
@@ -1651,6 +1717,7 @@ impl RootView {
     }
 
     fn answer_user_input(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("approval.input");
         let text = self.composer.draft.clone();
         if text.trim().is_empty() {
             return Err("空".into());
@@ -1671,17 +1738,15 @@ impl RootView {
             if question_id.is_empty() { return Err("質問が無い".into()); }
             let mut answers = std::collections::BTreeMap::new();
             answers.insert(question_id, vec![text.clone()]);
-            let approval_id = request.id;
             let agent = remote.agent();
-            return self.queue_remote(move || {
-                agent.answer_input(&thread, &approval_id, &answers)?;
-                Ok(Box::new(move |root| {
-                    if root.composer.draft == text { root.composer.set_draft(""); }
-                    Ok(())
-                }))
+            let key = remote.key(&thread);
+            return self.submit_approval(key, request.id, Some(text), move |id| {
+                agent.answer_input(&thread, id, &answers)
             });
         }
-        self.live.refresh();
+        if !self.desktop_services {
+            self.live.refresh();
+        }
         let target = self.local_approvals().find_map(|(owner, request)| {
             if let hisyocode_core::agent::ApprovalKind::UserInput { questions, .. } = &request.kind {
                 let id = questions
@@ -1700,7 +1765,13 @@ impl RootView {
             return Err("質問が無い".into());
         }
         let mut answers = std::collections::BTreeMap::new();
-        answers.insert(question_id, vec![text]);
+        answers.insert(question_id, vec![text.clone()]);
+        if self.desktop_services {
+            let client = self.live.client();
+            return self.submit_approval(ThreadKey(owner.0.clone()), approval_id, Some(text), move |id| {
+                client.answer_input(&owner, id, &answers)
+            });
+        }
         let result = self.live.answer_input(&owner, &approval_id, &answers);
         if result.is_ok() {
             self.composer.set_draft("");
@@ -1709,6 +1780,7 @@ impl RootView {
     }
 
     fn export_diagnostics(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("diagnostics.export");
         let dest = match &self.export_dest {
             Some(path) => path.clone(),
             None => {
@@ -1722,6 +1794,16 @@ impl RootView {
                     .join(stamp.to_string())
             }
         };
+        if self.desktop_services {
+            self.local_jobs.push(("diagnostics.export", Box::new(move || {
+                hisyocode_core::dlog::export(&dest)?;
+                Ok(Box::new(move |root| {
+                    root.last_export = Some(dest);
+                    Ok(())
+                }))
+            })));
+            return Ok(());
+        }
         hisyocode_core::dlog::export(&dest)?;
         self.last_export = Some(dest);
         Ok(())
@@ -1744,7 +1826,7 @@ impl RootView {
         if self.remote_selected.is_some() {
             return self.send_remote(false);
         }
-        self.send_composer_inner()
+        self.send_composer_inner(false)
     }
 
     fn send_and_new(&mut self) -> Result<(), String> {
@@ -1759,24 +1841,68 @@ impl RootView {
         if self.remote_selected.is_some() {
             return self.send_remote(true);
         }
-        self.send_composer_inner()?;
-        self.open_new_thread()
+        self.send_composer_inner(true)
     }
 
-    fn send_composer_inner(&mut self) -> Result<(), String> {
+    fn send_composer_inner(&mut self, open_new: bool) -> Result<(), String> {
+        if self.selected_key().is_some_and(|key| self.sending_threads.contains(&key)) {
+            return Err("送信中".into());
+        }
         self.composer.message()?;
         let images = self.composer_images()?;
         let draft = self.composer.draft.clone();
         let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
         if self.composer.send_mode == "queue" && self.is_selected_busy() {
-            return self.enqueue_draft(&text, images);
+            self.enqueue_draft(&text, images)?;
+        } else if self.desktop_services {
+            return self.schedule_local_send(text, images, open_new);
+        } else {
+            self.send_local_prompt(&text, &images)?;
+            self.composer.take_sent()?;
         }
-        self.send_local_prompt(&text, &images)?;
-        self.composer.take_sent()?;
+        if open_new {
+            self.open_new_thread()?;
+        }
+        Ok(())
+    }
+
+    fn schedule_local_send(
+        &mut self, text: String, images: Vec<std::path::PathBuf>, open_new: bool,
+    ) -> Result<(), String> {
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
+        }
+        let key = self.selected_key().ok_or("未選択")?;
+        let target = self.local_send_target(&text)?;
+        if !self.sending_threads.insert(key.clone()) {
+            return Err("送信中".into());
+        }
+        let client = self.live.client();
+        let options = self.composer_turn_options();
+        let draft = self.composer.draft.clone();
+        let attachments = self.composer.attachments.clone();
+        self.local_jobs.push(("supervisor.send", Box::new(move || {
+            let result = target.send(client.as_ref(), &text, &images, options);
+            Ok(Box::new(move |root| {
+                root.sending_threads.remove(&key);
+                result?;
+                if root.displayed_key().as_ref() == Some(&key)
+                    && root.composer.draft == draft && root.composer.attachments == attachments
+                {
+                    root.composer.take_sent()?;
+                    if open_new {
+                        root.open_new_thread()?;
+                    }
+                }
+                root.fill.announce(hisyocode_core::announce::sent());
+                Ok(())
+            }))
+        })));
         Ok(())
     }
 
     fn send_local_prompt(&mut self, text: &str, images: &[std::path::PathBuf]) -> Result<(), String> {
+        let _span = ui_diagnostics::span("supervisor.send");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
@@ -1789,28 +1915,45 @@ impl RootView {
         Ok(())
     }
 
-    fn prepare_local_send(&mut self, text: &str, options: &TurnOptions) -> Result<(ThreadId, bool), String> {
+    fn local_send_target(&self, text: &str) -> Result<LocalSendTarget, String> {
         if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains(&key)) {
             return Err("再接続中".into());
         }
-        let session = self.list.selected_session().cloned();
-        let Some(session) = session else {
-            return self.live.selected_thread()
-                .filter(|thread| !thread.status.is_exited())
-                .map(|thread| (thread.thread_id.clone(), false)).ok_or_else(|| "未選択".into());
-        };
-        if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(&session))) {
-            return Err("このスレッドは削除されています".into());
+        let session = self.list.selected_session();
+        let live = session.map_or_else(|| self.live.selected_thread(), |session| self.live.thread_info(&session.id.0));
+        if let Some(session) = session {
+            if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(session))) {
+                return Err("このスレッドは削除されています".into());
+            }
         }
-        if let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| !thread.status.is_exited()) {
-            return Ok((thread.thread_id.clone(), false));
+        if let Some(thread) = live.filter(|thread| !thread.status.is_exited()) {
+            return Ok(LocalSendTarget::Active(thread.thread_id.clone()));
         }
+        let session = session.ok_or("未選択")?;
         if parse_slash(text).is_some() {
             return Err("この操作は起動中のプロバイダーにだけ送れる".into());
         }
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let permission = self.session_permission(&session);
-        self.live.resume_session_with_options(&home, &session, options, permission).map(|id| (id, true))
+        let permission = self.session_permission(session);
+        // The worker reloads the saved conversation; the fallback only needs its metadata.
+        let session = Session {
+            id: session.id.clone(),
+            agent: session.agent.clone(),
+            cwd: session.cwd.clone(),
+            location: session.location.clone(),
+            model: session.model.clone(),
+            title: None, git: None, parent: None, turns: Vec::new(), pending_approvals: Vec::new(),
+            usage: Default::default(), context: None, context_updated_at: None, started_at: None, updated_at: None,
+        };
+        Ok(LocalSendTarget::Saved { home, session: Box::new(session), permission })
+    }
+
+    fn prepare_local_send(&mut self, text: &str, options: &TurnOptions) -> Result<(ThreadId, bool), String> {
+        match self.local_send_target(text)? {
+            LocalSendTarget::Active(thread) => Ok((thread, false)),
+            LocalSendTarget::Saved { home, session, permission } =>
+                self.live.resume_session_with_options(&home, &session, options, permission).map(|id| (id, true)),
+        }
     }
 
     pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
@@ -1820,6 +1963,9 @@ impl RootView {
     }
 
     fn is_selected_busy(&self) -> bool {
+        if self.selected_key().is_some_and(|key| self.sending_threads.contains(&key)) {
+            return true;
+        }
         let current = self.list.selected_session().map_or_else(
             || self.live.selected_thread(),
             |session| self.live.thread_info(&session.id.0),
@@ -1844,6 +1990,7 @@ impl RootView {
     }
 
     fn enqueue_draft(&mut self, text: &str, images: Vec<std::path::PathBuf>) -> Result<(), String> {
+        let _span = ui_diagnostics::span("queue.enqueue");
         let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
         let now = self.sidebar.now_ms;
         let item = self
@@ -1857,6 +2004,7 @@ impl RootView {
     }
 
     fn persist_queue(&self) {
+        let _span = ui_diagnostics::span("queue.save");
         if let Some(writer) = &self.queue_writer {
             writer.save(self.queue.clone(), None);
         }
@@ -1950,6 +2098,7 @@ impl RootView {
     }
 
     fn queue_send_now(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("queue.send_now");
         let id = self.selected_queue_id()?;
         let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
         self.queue.send_now(&id).map_err(|err| err.to_string())?;
@@ -2258,8 +2407,11 @@ impl RootView {
     }
 
     fn remote_approvals(&self) -> impl Iterator<Item = &ApprovalRequest> {
-        self.selected_remote().into_iter().flat_map(|(remote, selected)| {
-            remote.panel.pending.iter().filter_map(move |(thread, request)| (thread == selected).then_some(request))
+        self.selected_remote().into_iter().flat_map(move |(remote, selected)| {
+            let key = remote.key(selected);
+            remote.panel.pending.iter().filter_map(move |(thread, request)| {
+                (thread == selected && !self.approval_hidden(&key, &request.id)).then_some(request)
+            })
         })
     }
 
@@ -2293,10 +2445,26 @@ impl RootView {
     }
 
     fn control_thread(&mut self, stop: bool) -> Result<(), String> {
+        let _span = ui_diagnostics::span("supervisor.control");
         if self.displaying_hermes() { return self.interrupt_hermes(); }
         let Some((remote, thread)) = self.selected_remote() else {
             self.select_local_control_target()?;
-            return if stop { self.live.stop() } else { self.live.interrupt() };
+            if !self.desktop_services {
+                return if stop { self.live.stop() } else { self.live.interrupt() };
+            }
+            let thread = self.live.selected_thread().ok_or("未選択")?.thread_id.clone();
+            if !self.controlling_threads.insert(thread.0.clone()) {
+                return Ok(());
+            }
+            let client = self.live.client();
+            self.local_jobs.push((if stop { "supervisor.stop" } else { "supervisor.interrupt" }, Box::new(move || {
+                let result = if stop { client.stop(&thread) } else { client.interrupt(&thread) };
+                Ok(Box::new(move |root| {
+                    root.controlling_threads.remove(&thread.0);
+                    result
+                }))
+            })));
+            return Ok(());
         };
         let agent = remote.agent();
         let thread = thread.clone();
@@ -2308,6 +2476,68 @@ impl RootView {
             }
             Ok(Box::new(|_| Ok(())))
         })
+    }
+
+    fn approval_hidden(&self, key: &ThreadKey, id: &str) -> bool {
+        self.approval_answers.contains_key(&(key.clone(), id.to_owned()))
+    }
+
+    fn submit_approval(
+        &mut self, key: ThreadKey, id: String, draft: Option<String>,
+        answer: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let selected = self.displayed_key();
+        let approval = (key, id);
+        self.approval_answers.insert(approval.clone(), false);
+        self.local_jobs.push(("approval.submit", Box::new(move || {
+            let result = answer(&approval.1);
+            Ok(Box::new(move |root| {
+                if result.is_ok() {
+                    root.approval_answers.insert(approval, true);
+                    if let Some(draft) = draft {
+                        if root.displayed_key() == selected && root.composer.draft == draft {
+                            root.composer.set_draft("");
+                        }
+                    }
+                } else {
+                    root.approval_answers.remove(&approval);
+                }
+                result
+            }))
+        })));
+        Ok(())
+    }
+
+    fn prune_approval_answers(&mut self) {
+        self.approval_answers.retain(|(key, id), completed| {
+            !*completed || self.live.pending.iter().any(|(thread, request)| thread.0 == key.0 && request.id == *id)
+                || self.remotes.iter().any(|remote| remote.panel.pending.iter()
+                    .any(|(thread, request)| remote.key(thread) == *key && request.id == *id))
+        });
+    }
+
+    fn drive_local_jobs(&mut self, cx: &mut Context<Self>) {
+        for (name, job) in std::mem::take(&mut self.local_jobs) {
+            cx.spawn(async move |this, cx| {
+                let result = cx.background_executor().spawn(async move {
+                    let started = std::time::Instant::now();
+                    let result = job();
+                    hisyocode_core::dlog::kv("operation.done", &[
+                        ("span", name), ("ms", &started.elapsed().as_millis().to_string()),
+                    ]);
+                    result
+                }).await;
+                let _ = this.update(cx, |root, cx| {
+                    let _span = ui_diagnostics::span("operation.apply");
+                    if let Err(error) = result.and_then(|finish| finish(root)) {
+                        root.fill.announce(hisyocode_core::announce::error(&error));
+                        root.last_error = Some(error);
+                    }
+                    root.refresh_live(cx);
+                    cx.notify();
+                });
+            }).detach();
+        }
     }
 
     fn queue_remote(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
@@ -2525,6 +2755,7 @@ impl RootView {
     }
 
     pub(crate) fn save_sidebar_width(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("preferences.sidebar");
         self.fill.sidebar.collapsed = self.sidebar.collapsed;
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         hisyocode_core::sidebar_layout::save(&base, &self.fill.sidebar)
@@ -3082,6 +3313,7 @@ impl RootView {
     }
 
     pub(crate) fn settings_project_path(&self) -> Option<std::path::PathBuf> {
+        let _span = ui_diagnostics::span("wsl.path.settings");
         let path = self.settings_cwd()?;
         if self.composer_remote().is_some() {
             return None;
@@ -3223,6 +3455,7 @@ impl RootView {
     }
 
     fn clone_repo(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("git.clone");
         let query = self.palette_query();
         let (url, dest) = match query.split_once(char::is_whitespace) {
             Some((url, dest)) => (url.to_string(), dest.trim().to_string()),
@@ -3262,6 +3495,7 @@ impl RootView {
     }
 
     fn init_repo(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("git.init");
         let raw = self.palette_query();
         let path = if raw.is_empty() {
             self.require_cwd()?
@@ -3276,6 +3510,7 @@ impl RootView {
     }
 
     fn publish_repo(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("git.publish");
         let cwd = self.require_cwd()?;
         let url = self.palette_query();
         let out = hisyocode_core::git_ops::publish(&cwd, &url)?;
@@ -3347,10 +3582,19 @@ impl RootView {
         let Ok(cwd) = self.diff_comment_cwd() else {
             return Vec::new();
         };
+        let format = |item: &hisyocode_core::diff_comments::DiffComment| {
+            format!("{} {}:{} {}", item.id, item.file, item.line, item.body)
+        };
+        if self.desktop_services {
+            let frame = self.frame_data();
+            return if frame.comment_cwd.as_ref() == Some(&cwd) {
+                frame.comments.iter().map(format).collect()
+            } else {
+                Vec::new()
+            };
+        }
         hisyocode_core::diff_comments::list(&hisyocode_core::sys::home_dir(), &cwd)
-            .into_iter()
-            .map(|item| format!("{} {}:{} {}", item.id, item.file, item.line, item.body))
-            .collect()
+            .iter().map(format).collect()
     }
 
     fn add_project_action(&mut self) -> Result<(), String> {
@@ -3396,6 +3640,7 @@ impl RootView {
     }
 
     fn create_pull_request(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.pr.create");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
@@ -3409,6 +3654,7 @@ impl RootView {
     }
 
     fn list_pr_stack(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.pr.stack");
         if !hisyocode_core::pr_open::available() {
             return Err("gh が無い".into());
         }
@@ -3423,6 +3669,7 @@ impl RootView {
     }
 
     fn show_pr_status(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.pr.status");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
@@ -3435,6 +3682,7 @@ impl RootView {
     }
 
     fn show_pr_logs(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.pr.logs");
         let cwd = self.require_cwd()?;
         let text = hisyocode_core::pr_open::failed_logs(&cwd, None, 80)?;
         self.last_pr = Some(text.clone());
@@ -3444,6 +3692,7 @@ impl RootView {
     }
 
     fn rerun_pr_checks(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.pr.rerun");
         let cwd = self.require_cwd()?;
         let text = hisyocode_core::pr_open::rerun_failed(&cwd, None)?;
         self.last_pr = Some(text.clone());
@@ -3453,6 +3702,7 @@ impl RootView {
     }
 
     fn watch_pr(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.pr.watch");
         let cwd = self.require_cwd()?;
         let status = hisyocode_core::pr_open::status(&cwd, None)?;
         if self.pr_watches.iter().any(|w| w.cwd == cwd && w.number == status.number) { return Err("この PR は見張り中".into()); }
@@ -3707,6 +3957,7 @@ impl RootView {
     }
 
     fn rollback_thread(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("events.rollback");
         if let Some((remote, thread)) = self.selected_remote() {
             let before = remote.latest_turn_id(thread).ok_or("巻き戻すターンが無い")?;
             let agent = remote.agent();
@@ -3973,6 +4224,7 @@ impl RootView {
     }
 
     fn list_issues(&mut self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("gh.issue.list");
         let cwd = self.require_cwd()?;
         let text = hisyocode_core::issues::list(&cwd)?;
         self.fill.note(text.clone());
@@ -4454,28 +4706,146 @@ impl RootView {
         self.focus = Focus::Composer;
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        {
-            let key = self.displayed_key().map(|key| key.0);
-            let offset: f32 = self.detail_scroll.offset().y.into();
-            let max: f32 = self.detail_scroll.max_offset().height.into();
-            if self.detail_follow.step(key, offset, max) {
+    fn transcript_session(&self) -> Option<&Session> {
+        if self.displaying_hermes() {
+            return None;
+        }
+        if let Some((remote, thread)) = self.selected_remote() {
+            return remote.session(thread);
+        }
+        self.list.selected_session()
+    }
+
+    fn transcript_hit(&self) -> Option<(u32, usize)> {
+        self.find.open.then(|| self.find.current().map(|hit| (hit.turn, hit.item))).flatten()
+    }
+
+    fn render_transcript_rows(
+        &self,
+        rows: &[session_list::TranscriptRow],
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let _span = ui_diagnostics::span("render.transcript.rows");
+        let Some(session) = self.transcript_session() else {
+            return div().into_any_element();
+        };
+        let local = self.remote_selected.is_none();
+        let hit = if local { self.transcript_hit() } else { None };
+        let query = (local && self.find.open && !self.find.query.trim().is_empty())
+            .then_some(self.find.query.as_str());
+        session_list::render_rows(
+            session, rows, self.expand_all_tools, hit, query,
+            &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache,
+            self.transcript_selection.clone(), cx,
+        ).into_any_element()
+    }
+
+    fn render_detail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let _span = ui_diagnostics::span("render.transcript");
+        let key = self.displayed_key();
+        let hit = self.transcript_hit();
+        let rows = self.transcript_session().map_or_else(Vec::new, |session| {
+            session_list::transcript_rows(session, self.expand_all_tools, hit, &self.expanded_tool_groups)
+        });
+        let mut detail = div().id("detail").debug_selector(|| "detail".into()).tab_group()
+            .flex().flex_col().flex_1().items_center().relative()
+            .w_full().min_w_0().min_h_0();
+
+        // Keep the same scroll container for this thread once it has grown into a list.
+        let offset: f32 = self.detail_scroll.offset().y.into();
+        let max: f32 = self.detail_scroll.max_offset().height.into();
+        let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key);
+        let away;
+        if virtualized {
+            if self.detail_list_key != key {
+                self.detail_list_key = key.clone();
+                self.detail_list.reset(rows.len() + 1);
+                self.detail_list_hit = None;
+                let previous = self.detail_follow.last_key.borrow_mut().take();
+                if key.as_ref().map(|key| &key.0) == previous.as_ref() && offset + max > 1.0 {
+                    // The old viewport stored pixels. Keep the reader near that position
+                    // when the transcript first crosses the virtualization threshold.
+                    let previous_count = 32.0;
+                    let item_ix = (previous_count * (-offset / max)).floor() as usize;
+                    self.detail_list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.) });
+                }
+            } else if rows != *self.detail_rows {
+                let old = &self.detail_rows;
+                let prefix = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
+                let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
+                    .take_while(|(a, b)| a == b).count();
+                self.detail_list.splice(prefix + 1..old.len() - suffix + 1, rows.len() - prefix - suffix);
+            }
+            if rows != *self.detail_rows {
+                self.detail_rows = std::rc::Rc::new(rows);
+            }
+            if hit != self.detail_list_hit {
+                self.detail_list_hit = hit;
+                if let Some(hit) = hit {
+                    if let Some(index) = self.transcript_session().and_then(|session|
+                        self.detail_rows.iter().position(|row| row.matches(session, hit)))
+                    {
+                        self.detail_list.scroll_to(gpui::ListOffset { item_ix: index + 1, offset_in_item: px(0.) });
+                    }
+                }
+            }
+            self.detail_follow.keep_offset.set(false);
+            away = self.detail_list.logical_scroll_top().item_ix < self.detail_list.item_count();
+            let rows = self.detail_rows.clone();
+            let root = cx.entity();
+            detail = detail.child(
+                gpui::list(self.detail_list.clone(), move |index, _, cx| {
+                    root.update(cx, |root, cx| {
+                        div().w_full().flex().justify_center().px(crate::theme::SP_4)
+                            .child(div().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                                .when(index == 0, |row| row.pt_3())
+                                .pb(crate::theme::SP_4)
+                                .child(if index == 0 {
+                                    root.render_transcript(cx).into_any_element()
+                                } else {
+                                    root.render_transcript_rows(&rows[index - 1..index], cx)
+                                }))
+                            .into_any_element()
+                    })
+                }).flex_1().w_full().min_h_0()
+            );
+        } else {
+            self.detail_list_key = None;
+            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max);
+            away = !follow && offset + max > 1.;
+            if follow {
                 self.detail_scroll.scroll_to_bottom();
             }
-        }
-        let mut detail = div()
-            .id("detail")
-            .debug_selector(|| "detail".into())
-            .tab_group()
-            .flex().flex_col().flex_1().items_center()
-            .w_full().min_w_0().min_h_0().overflow_x_hidden().overflow_y_scroll()
-            .track_scroll(&self.detail_scroll)
-            .px(crate::theme::SP_4);
-        detail.style().restrict_scroll_to_axis = Some(true);
-        detail.child(
+            let mut viewport = div().id("transcript-scroll")
+                .flex().flex_col().flex_1().items_center()
+                .w_full().min_w_0().min_h_0().overflow_x_hidden().overflow_y_scroll()
+                .track_scroll(&self.detail_scroll).px(crate::theme::SP_4)
+                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
+            viewport.style().restrict_scroll_to_axis = Some(true);
+            detail = detail.child(viewport.child(
                 div().flex().flex_col().flex_shrink_0().w_full().min_w_0().max_w(crate::theme::CHAT_W)
-                    .min_h_full().pt_3().pb_4().child(self.render_transcript(cx)),
-            )
+                    .min_h_full().pt_3().pb_4()
+                    .child(self.render_transcript(cx))
+                    .when(!rows.is_empty(), |content| content.child(self.render_transcript_rows(&rows, cx))),
+            ));
+        }
+        let theme = Theme::current();
+        detail.when(away, |detail| detail.child(
+            div().id("transcript-latest").debug_selector(|| "transcript-latest".into())
+                .absolute().bottom_2().right_5().cursor_pointer()
+                .rounded(crate::theme::R_MD).border_1().border_color(rgb(theme.line_strong))
+                .bg(rgb(theme.card)).px_3().py_1().child("最新へ")
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    if root.detail_list_key.is_some() {
+                        root.detail_list.scroll_to(gpui::ListOffset {
+                            item_ix: root.detail_list.item_count(), offset_in_item: px(0.),
+                        });
+                    } else {
+                        root.detail_scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                })),
+        )).into_any_element()
     }
 
     fn render_thread_header(
@@ -4706,17 +5076,13 @@ impl RootView {
     }
 
     fn render_transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let _span = ui_diagnostics::span("render.transcript");
         let theme = Theme::current();
         let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
         if self.displaying_hermes() { return body.child(self.render_hermes_transcript(cx)); }
         if let Some((remote, thread)) = self.selected_remote() {
-            let session = remote.session(thread);
-            return body.when_some(session, |body, session| {
-                body.child(crate::session_list::session_detail(
-                    session, &[], self.expand_all_tools, None, None,
-                    &self.expanded_tools, &self.expanded_tool_groups, &self.expanded_reasoning,
-                    &self.markdown_cache, self.transcript_selection.clone(), cx,
-                ))
+            return body.when_some(remote.session(thread), |body, session| {
+                body.child(session_list::session_detail_header(session, &[], cx))
             });
         }
         if self.find.open {
@@ -4788,19 +5154,6 @@ impl RootView {
             }
         }
         if let Some(session) = self.list.selected_session() {
-            if !self.provisional_owned.contains_key(&session.id.0) && self.detail_loading(&ThreadKey::of(session)) {
-                return body.child(div().id("detail-loading").debug_selector(|| "detail-loading".into()).py_4().child("読み込み中"));
-            }
-            let find_hit = if self.find.open {
-                self.find.current().map(|hit| (hit.turn, hit.item))
-            } else {
-                None
-            };
-            let find_query = if self.find.open && !self.find.query.trim().is_empty() {
-                Some(self.find.query.as_str())
-            } else {
-                None
-            };
             if let Some(git) = self.git_status.as_ref().filter(|_| session.cwd == self.git_status_cwd) {
                 let mut lines = Vec::new();
                 if let Some((behind, ahead)) = git.ahead_behind {
@@ -4843,8 +5196,8 @@ impl RootView {
                     );
                 }
             }
-            if !self.diff_comment_lines().is_empty() {
-                let comments = self.diff_comment_lines();
+            let comments = self.diff_comment_lines();
+            if !comments.is_empty() {
                 body = body.child(
                     div()
                         .id("diff-comments")
@@ -4864,20 +5217,7 @@ impl RootView {
                         })),
                 );
             }
-            body = body
-                .child(crate::session_list::session_detail(
-                    session,
-                    &self.list.sessions,
-                    self.expand_all_tools,
-                    find_hit,
-                    find_query,
-                    &self.expanded_tools,
-                    &self.expanded_tool_groups,
-                    &self.expanded_reasoning,
-                    &self.markdown_cache,
-                    self.transcript_selection.clone(),
-                    cx,
-                ));
+            body = body.child(session_list::session_detail_header(session, &self.list.sessions, cx));
         } else if self.active_login_terminal.is_none() {
             body = body.child(
                 div().id("empty-guide").flex().flex_col().flex_1().justify_center().items_center()
@@ -5414,6 +5754,8 @@ fn project_label_path(path: &str) -> String {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _span = ui_diagnostics::span("render.root");
+        ui_diagnostics::beat();
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
         if self.settings.open && self.settings.page() == crate::settings::Page::Sharing {
@@ -5463,8 +5805,13 @@ impl Render for RootView {
         let conversation_width = chat_width - panel_width;
         let composer_width = (conversation_width - 32.).min(f32::from(crate::theme::CHAT_W));
         self.resize_project_terminal(window, conversation_width);
-        let (sections, parents, children) = self.sidebar_layout();
-        div()
+        let detail = (!self.settings.open && !self.new_thread.open && self.file_view.is_none())
+            .then(|| self.render_detail(cx));
+        let (sections, parents, children) = {
+            let _span = ui_diagnostics::span("render.sidebar.layout");
+            self.sidebar_layout()
+        };
+        let body = div()
             .id("hisyocode-root")
             .track_focus(&focus)
             .key_context("hisyocode")
@@ -5565,7 +5912,10 @@ impl Render for RootView {
             }))
             .when(self.settings.open, |view| view.child(crate::settings::element(self, cx)))
             .when(!self.settings.open, |view| view
-                .child(self.render_list(sidebar_width, sections, &parents, &children, cx))
+                .child({
+                    let _span = ui_diagnostics::span("render.sidebar");
+                    self.render_list(sidebar_width, sections, &parents, &children, cx)
+                })
                 .child(
                     div()
                         .flex()
@@ -5579,7 +5929,7 @@ impl Render for RootView {
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&children, cx))
                         .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
-                        .when(self.file_view.is_none(), |chat| chat.child(self.render_detail(cx)))
+                        .children(detail)
                         .child(self.render_project_terminal(window, cx))
                         .child(
                             div().flex().justify_center().w_full().min_w_0().flex_shrink_0().px(crate::theme::SP_4)
@@ -5630,7 +5980,10 @@ impl Render for RootView {
                             )
                         }),
                 )
-                .when_some(self.panel_tab(), |root, tab| root.child(self.render_right_panel(tab, panel_width, cx)))
+                .when_some(self.panel_tab(), |root, tab| {
+                    let _span = ui_diagnostics::span("render.right_panel");
+                    root.child(self.render_right_panel(tab, panel_width, cx))
+                })
                 .when(self.project_git.picker, |root| root.child(
                     div().id("branch-picker-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -5678,7 +6031,8 @@ impl Render for RootView {
                                 self.last_error.as_deref(), cx))),
                 )
             })
-            .child(crate::mcp_settings::approval(self, theme, cx))
+            .child(crate::mcp_settings::approval(self, theme, cx));
+        ui_diagnostics::TimedElement(body.into_element())
     }
 }
 
@@ -5763,6 +6117,8 @@ impl RootView {
 }
 
 pub fn open(cx: &mut App) {
+    let monitor = ui_diagnostics::Monitor::start();
+    let _span = ui_diagnostics::span("startup");
     let started = std::time::Instant::now();
     let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
     cx.open_window(
@@ -5797,7 +6153,7 @@ pub fn open(cx: &mut App) {
                 root.start_hermes(&home, cx);
                 root.queue = QueueStore::load(&home).unwrap_or_default();
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
-                root.start_queue_writer(home.clone());
+                root.start_state_writer(home.clone());
                 root.providers = hisyocode_core::project_providers::ProjectProviders::load(&home);
                 root.providers_dir = Some(home);
                 root.settings.restore_page(&root.fill.prefs.settings_page);
@@ -5813,7 +6169,7 @@ pub fn open(cx: &mut App) {
                 model_catalog::request_refresh(false);
                 root.models = model_catalog::snapshot(None).unwrap_or_default();
                 start_refresh_tick(window, cx);
-                start_terminal_tick(window, cx);
+                start_terminal_tick(window, monitor, cx);
                 root
             })
         },
@@ -5832,10 +6188,15 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 .await;
             ticks = ticks.wrapping_add(1);
             if this.update(cx, |root, cx| {
+                let _span = ui_diagnostics::span("refresh.tick");
                 if !root.desktop_services {
                     return;
                 }
-                if let Some(models) = model_catalog::snapshot(Some(root.models.revision)) {
+                let models = {
+                    let _span = ui_diagnostics::span("model_catalog.snapshot");
+                    model_catalog::snapshot(Some(root.models.revision))
+                };
+                if let Some(models) = models {
                     root.models = models;
                     cx.notify();
                 }
@@ -5847,6 +6208,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.flush_queue_background(cx);
                 root.drive_remotes(started, cx);
+                root.prune_approval_answers();
                 root.drive_hermes(cx);
                 if !root.settings.open && !root.new_thread.open && root.file_view.is_none()
                     && root.progress_turn().is_some()
@@ -5875,11 +6237,16 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     }).detach();
 }
 
-fn start_terminal_tick(window: &mut Window, cx: &mut Context<RootView>) {
+fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnostics::Monitor>, cx: &mut Context<RootView>) {
     cx.spawn_in(window, async move |this, cx| {
+        let _monitor = monitor;
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
             if this.update(cx, |root, cx| {
+                ui_diagnostics::beat();
+                let _span = ui_diagnostics::span("terminal.tick");
+                root.drive_local_jobs(cx);
+                root.poll_state_save(cx);
                 if root.poll_project_terminals() | root.poll_project_files() | root.poll_project_git() {
                     cx.notify();
                 }
@@ -5897,6 +6264,100 @@ pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn virtual_transcript_keeps_its_position_and_can_follow_the_last_message(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("long-follow", "会話", TurnStatus::Running);
+            row.turns[0].items.extend((0..80).map(|index| TurnItem::AssistantMessage {
+                text: format!("発言 {index}"),
+            }));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        let offset = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            (root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count())
+        });
+        assert_eq!(offset(cx), (81, 81));
+        let position = cx.debug_bounds("detail").unwrap().center();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(240.))),
+            ..Default::default()
+        });
+        draw(cx);
+        let (scrolled, _) = offset(cx);
+        assert!(scrolled < 80);
+        let append = |cx: &mut gpui::VisualTestContext| view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().turns[0].items.push(TurnItem::AssistantMessage {
+                text: "最新の発言".to_owned(),
+            });
+            cx.notify();
+        });
+        append(cx);
+        draw(cx);
+        assert_eq!(offset(cx), (scrolled, 82));
+        let latest = cx.debug_bounds("transcript-latest").unwrap().center();
+        cx.simulate_click(latest, gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(offset(cx), (82, 82));
+        append(cx);
+        draw(cx);
+        assert_eq!(offset(cx), (83, 83));
+    }
+
+    #[gpui::test]
+    fn approval_is_hidden_before_the_background_job_runs(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let (live, id) = start_waiting_child();
+            let mut root = RootView::with_sessions(vec![session(&id.0, "承認", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, _| {
+            assert!(root.has_open_approval());
+            root.dispatch("approval.allow").unwrap();
+            assert!(!root.has_open_approval());
+            assert_eq!(root.local_jobs.len(), 1);
+            assert_eq!(root.live.pending.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    #[ignore = "requires the owner's event snapshot in HISYOCODE_REPLAY_HOME"]
+    fn real_replay_frame_budget(cx: &mut gpui::TestAppContext) {
+        let home = std::path::PathBuf::from(std::env::var_os("HISYOCODE_REPLAY_HOME").unwrap());
+        let rows = session_list::load_owned(&home, None).sessions;
+        let index = rows.iter().position(|session| session.id.0 == "h-22f4cab700000001").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(rows);
+            root.list.select(index);
+            root.desktop_services = true;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        cx.run_until_parked();
+        let mut measurements = Vec::new();
+        for _ in 0..31 {
+            view.update(cx, |_, cx| cx.notify());
+            let start = std::time::Instant::now();
+            draw(cx);
+            measurements.push(start.elapsed());
+        }
+        measurements.sort();
+        let p95 = measurements[29];
+        let rows = view.read_with(cx, |root, _| root.detail_list.item_count());
+        eprintln!("real replay rows={rows} frame p50={:?} p95={p95:?} max={:?}", measurements[15], measurements[30]);
+        assert!(rows > 32, "long transcript should use a virtual list");
+        assert!(p95 < std::time::Duration::from_micros(16_667), "60 Hz frame budget: {p95:?}");
+    }
+
     #[test]
     fn detail_follows_new_messages_only_while_at_the_bottom() {
         let follow = DetailFollow::default();

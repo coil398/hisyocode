@@ -320,14 +320,18 @@ impl LivePoll {
         let threads = self.client.list();
         let usage = self.client.usage();
         let mut pending = Vec::new();
+        let supervisor = self.client.supervisor_handle();
         for thread in threads.as_ref().unwrap_or(&self.threads) {
             if thread.pending_approvals_count == 0 {
                 continue;
             }
-            if let Ok(window) = self.client.events_since(&thread.thread_id, 0) {
-                pending.extend(pending_approvals(&window.events).into_iter()
-                    .map(|request| (thread.thread_id.clone(), request)));
-            }
+            let requests = if let Some(supervisor) = &supervisor {
+                supervisor.pending_requests(&thread.thread_id)
+            } else {
+                self.client.events_since(&thread.thread_id, 0)
+                    .map(|window| pending_approvals(&window.events)).unwrap_or_default()
+            };
+            pending.extend(requests.into_iter().map(|request| (thread.thread_id.clone(), request)));
         }
         LiveSnapshot { threads, usage, pending, revision: self.revision }
     }
@@ -509,14 +513,22 @@ impl LivePanel {
         if self.thread_info(&id.0).is_some_and(|thread| !thread.status.is_exited()) {
             return self.fail("すでに起動している");
         }
+        let id = Self::resume_session_in(self.client.as_ref(), home, session, options, permission)?;
+        self.refresh();
+        Ok(id)
+    }
+
+    pub(crate) fn resume_session_in(
+        client: &dyn AgentClient, home: &std::path::Path, session: &hisyocode_core::session::Session,
+        options: &hisyocode_core::agent::TurnOptions, permission: PermissionMode,
+    ) -> Result<ThreadId, String> {
+        let id = ThreadId(session.id.0.clone());
         let (params, seq) = hisyocode_core::event_replay::owned_start_params(
             home, &id, session, permission, options, true,
         )?;
         let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
-        let supervisor = self.client.supervisor_handle().ok_or("スレッドを再開できない")?;
-        let id = supervisor.resume_owned(&provider, params, id, seq).map_err(|err| err.to_string())?;
-        self.refresh();
-        Ok(id)
+        let supervisor = client.supervisor_handle().ok_or("スレッドを再開できない")?;
+        supervisor.resume_owned(&provider, params, id, seq).map_err(|err| err.to_string())
     }
 
     pub(crate) fn restart_session(

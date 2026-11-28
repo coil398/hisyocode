@@ -13,7 +13,6 @@ pub(super) struct RefreshState {
     last_connection_selection: Option<ThreadKey>,
     home: Option<PathBuf>,
     detail_busy: bool,
-    detail_available: bool,
     detail: Option<(ThreadKey, u64)>,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
@@ -49,14 +48,65 @@ struct OwnedWatcher {
     results: mpsc::Receiver<SessionList>,
 }
 
+#[derive(PartialEq, Eq)]
+struct HistoryStamp {
+    log: Option<(u64, std::time::SystemTime)>,
+    meta: Option<(u64, std::time::SystemTime)>,
+    pending: Option<BTreeSet<String>>,
+}
+
+impl HistoryStamp {
+    fn read(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Self {
+        let stamp = |path: Result<PathBuf, &'static str>| {
+            let meta = std::fs::metadata(path.ok()?).ok()?;
+            Some((meta.len(), meta.modified().ok()?))
+        };
+        Self {
+            log: stamp(hisyocode_core::events::log_path(home, id)),
+            meta: stamp(hisyocode_core::event_replay::meta_path(home, id)),
+            pending: supervisor.and_then(|supervisor| supervisor.pending_ids(&ThreadId(id.to_owned()))),
+        }
+    }
+}
+
 impl OwnedWatcher {
     fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
         let (finished, results) = mpsc::channel();
+        let mut cache = BTreeMap::<String, (HistoryStamp, Session, bool)>::new();
+        let mut first = true;
         let watcher = hisyocode_core::watch::start_owned(home.clone(), move || {
             let started = std::time::Instant::now();
-            let list = session_list::load_owned(&home, supervisor.as_ref());
+            let mut next = BTreeMap::new();
+            let mut replayed = 0;
+            for id in hisyocode_core::event_replay::list_thread_ids(&home) {
+                let stamp = HistoryStamp::read(&home, &id, supervisor.as_ref());
+                let entry = match cache.remove(&id) {
+                    Some(entry) if entry.0 == stamp => Some(entry),
+                    _ => {
+                        replayed += 1;
+                        session_list::load_owned_thread(&home, &id, supervisor.as_ref())
+                            .map(|(session, reconnectable)| (stamp, session, reconnectable))
+                    }
+                };
+                if let Some(entry) = entry {
+                    next.insert(id, entry);
+                }
+            }
+            let changed = std::mem::take(&mut first) || replayed != 0 || !cache.is_empty();
+            cache = next;
+            if !changed {
+                return true;
+            }
+            let mut list = SessionList::new(Vec::with_capacity(cache.len()));
+            for (_, session, reconnectable) in cache.values() {
+                if *reconnectable {
+                    list.reconnectable.insert(ThreadKey::of(session));
+                }
+                list.sessions.push(session.clone());
+            }
             hisyocode_core::dlog::kv("app.owned.load", &[
                 ("n", &list.sessions.len().to_string()),
+                ("replayed", &replayed.to_string()),
                 ("ms", &started.elapsed().as_millis().to_string()),
             ]);
             finished.send(list).is_ok()
@@ -73,6 +123,7 @@ pub(crate) struct FrameData {
     pub projects: project_meta::Store,
     pub comment_cwd: Option<PathBuf>,
     pub comments: Vec<diff_comments::DiffComment>,
+    pub key_bindings: keys::UserKeys,
     pub settings: crate::settings::PanelData,
 }
 
@@ -114,6 +165,7 @@ impl RootView {
     }
 
     pub(super) fn poll_owned_list(&mut self, cx: &mut Context<Self>) {
+        let _span = ui_diagnostics::span("owned.apply");
         let Some(watcher) = self.refresh.owned_watcher.as_mut() else {
             return;
         };
@@ -135,8 +187,10 @@ impl RootView {
         if let Some(key) = selected {
             if let Some(index) = self.list.index_of(&key) {
                 self.list.select(index);
-                if let Some(detail) = old.take_detail().filter(|detail| ThreadKey::of(detail) == key) {
-                    self.list.set_detail(detail);
+                if let Some(detail) = old.take_detail() {
+                    if ThreadKey::of(&detail) == key && old.selected_summary() == self.list.selected_summary() {
+                        self.list.set_detail(detail);
+                    }
                 }
             }
         }
@@ -220,7 +274,7 @@ impl RootView {
             let _ = this.update(cx, |root, cx| {
                 root.refresh.reconnecting.remove(&key);
                 match result {
-                    Ok(_) => root.live.refresh(),
+                    Ok(_) => root.refresh_live(cx),
                     Err(error) if root.selected_key().as_ref() == Some(&key) => {
                         root.last_error = Some(error);
                     }
@@ -232,17 +286,6 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn detail_loading(&self, key: &ThreadKey) -> bool {
-        self.desktop_services
-            && (self
-                .refresh
-                .detail
-                .as_ref()
-                .is_none_or(|(loaded, _)| loaded != key)
-                || (self.refresh.detail_available && !self.list.has_detail())
-                || (self.refresh.revision == 0 && !self.refresh.detail_available))
-    }
-
     pub(super) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
         if !self.desktop_services || self.refresh.detail_busy {
             return;
@@ -250,16 +293,16 @@ impl RootView {
         if self.list.selected_session().is_some_and(|session| self.provisional_owned.contains_key(&session.id.0)) {
             return;
         }
-        let Some(request) = self.list.detail_request() else {
+        let Some(session) = self.list.selected_session() else {
             return;
         };
+        let key = ThreadKey::of(session);
         let revision = self.refresh.revision;
         if self
             .refresh
             .detail
             .as_ref()
-            .is_some_and(|(key, rev)| *key == request.key && *rev == revision)
-            && (!self.refresh.detail_available || self.list.has_detail())
+            .is_some_and(|(loaded, rev)| *loaded == key && *rev == revision)
         {
             return;
         }
@@ -269,20 +312,16 @@ impl RootView {
             .home
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
-        let supervisor = self.live.client().supervisor_handle();
+        let session = session.clone();
         let prices = self.refresh.prices.clone();
         let thresholds = self.refresh.thresholds.clone();
         cx.spawn(async move |this, cx| {
-            let key = request.key.clone();
-            let (detail, price, threshold) = cx
+            let (price, threshold) = cx
                 .background_executor()
                 .spawn(async move {
-                    let detail = request.load(&home, supervisor.as_ref());
-                    let price = detail.as_ref().and_then(|session| {
-                        let prefs = hisyocode_core::model_prefs::load_from(&home);
-                        prices.lock().unwrap().get(session, prefs)
-                    });
-                    let threshold = detail.as_ref().and_then(|session| {
+                    let prefs = hisyocode_core::model_prefs::load_from(&home);
+                    let price = prices.lock().unwrap().get(&session, prefs);
+                    let threshold = (|| {
                         if session.agent != AgentKind::Claude {
                             return None;
                         }
@@ -302,22 +341,17 @@ impl RootView {
                                 ))?;
                             hisyocode_core::usage::claude_threshold(window, max)
                         })
-                    });
-                    (detail, price, threshold)
+                    })();
+                    (price, threshold)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
+                let _span = ui_diagnostics::span("owned.detail.apply");
                 root.refresh.detail_busy = false;
                 if root.selected_key().as_ref() == Some(&key) {
-                    root.refresh.detail_available = detail.is_some();
-                    if let Some(detail) = detail {
-                        root.list.set_detail(detail);
-                    }
                     root.refresh.detail = Some((key, revision));
                     root.refresh.price = price;
                     root.refresh.compact_threshold = threshold;
-                    root.refresh_find();
-                    root.refresh_suggestions();
                 }
                 cx.notify();
             });
@@ -402,6 +436,7 @@ impl RootView {
                         projects,
                         comment_cwd,
                         comments,
+                        key_bindings: keys::load(&home),
                         settings,
                     }
                 })
@@ -678,20 +713,26 @@ impl RefreshState {
     }
 }
 
-pub(super) struct QueueWriter {
-    sender: Option<mpsc::Sender<(QueueStore, Option<mpsc::Sender<()>>)>>,
+enum StateSave {
+    Queue(QueueStore, Option<mpsc::Sender<()>>),
+    Preferences(hisyocode_core::ui_prefs::UiPrefs),
+}
+
+pub(super) struct StateWriter {
+    sender: Option<mpsc::Sender<StateSave>>,
+    errors: mpsc::Receiver<String>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-impl QueueWriter {
+impl StateWriter {
     pub fn save(&self, queue: QueueStore, done: Option<mpsc::Sender<()>>) {
         if let Some(sender) = &self.sender {
-            let _ = sender.send((queue, done));
+            let _ = sender.send(StateSave::Queue(queue, done));
         }
     }
 }
 
-impl Drop for QueueWriter {
+impl Drop for StateWriter {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(worker) = self.worker.take() {
@@ -701,22 +742,51 @@ impl Drop for QueueWriter {
 }
 
 impl RootView {
-    pub(super) fn start_queue_writer(&mut self, home: PathBuf) {
-        let (sender, snapshots) = mpsc::channel::<(QueueStore, Option<mpsc::Sender<()>>)>();
+    pub(super) fn start_state_writer(&mut self, home: PathBuf) {
+        let (sender, snapshots) = mpsc::channel();
+        let (errors, received_errors) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            while let Ok((queue, done)) = snapshots.recv() {
-                if let Err(error) = queue.save(&home) {
-                    hisyocode_core::dlog::err("queue.save", error);
-                }
-                if let Some(done) = done {
-                    let _ = done.send(());
+            while let Ok(save) = snapshots.recv() {
+                match save {
+                    StateSave::Queue(queue, done) => {
+                        let _timer = hisyocode_core::dlog::slow("queue.write");
+                        if let Err(error) = queue.save(&home) {
+                            hisyocode_core::dlog::err("queue.save", error);
+                        }
+                        if let Some(done) = done {
+                            let _ = done.send(());
+                        }
+                    }
+                    StateSave::Preferences(prefs) => {
+                        if let Err(error) = hisyocode_core::ui_prefs::save(&home, &prefs) {
+                            let _ = errors.send(error);
+                        }
+                    }
                 }
             }
         });
-        self.queue_writer = Some(QueueWriter {
+        self.queue_writer = Some(StateWriter {
             sender: Some(sender),
+            errors: received_errors,
             worker: Some(worker),
         });
+    }
+
+    pub(crate) fn save_ui_preferences(&self) -> Result<(), String> {
+        let _span = ui_diagnostics::span("preferences.save");
+        if let Some(sender) = self.queue_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
+            sender.send(StateSave::Preferences(self.fill.prefs.clone()))
+                .map_err(|_| "設定を保存できない".into())
+        } else {
+            hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs)
+        }
+    }
+
+    pub(super) fn poll_state_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(error) = self.queue_writer.as_ref().and_then(|writer| writer.errors.try_iter().last()) {
+            self.last_error = Some(error);
+            cx.notify();
+        }
     }
 
     pub(super) fn start_desktop_services(&mut self, cx: &mut Context<Self>) {
@@ -896,6 +966,7 @@ impl RootView {
 
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
         use hisyocode_core::agent::SessionStatus;
+        let _span = ui_diagnostics::span("queue.flush");
         if self.refresh.queue_sending || self.project_git.switching || self.queue.threads.is_empty() {
             return;
         }
@@ -913,7 +984,10 @@ impl RootView {
             }
             let session = self.list.sessions.get(self.list.index_of(&key)?)?;
             let thread = ThreadId(session.id.0.clone());
-            let status = supervisor.status(&thread);
+            if self.sending_threads.contains(&key) || self.controlling_threads.contains(&thread.0) {
+                return None;
+            }
+            let status = self.live.thread_info(&thread.0).map(|info| info.status);
             let active = status.is_some_and(|status| !status.is_exited());
             let busy = matches!(status, Some(SessionStatus::Running | SessionStatus::WaitingApproval));
             if !active && (selected.as_ref() != Some(&key) || self.is_selected_busy()) {
@@ -924,6 +998,7 @@ impl RootView {
         });
         let Some((item, thread, active, state)) = target else { return };
         self.refresh.queue_sending = true;
+        self.sending_threads.insert(item.thread.clone());
         if state == ThreadState::Busy {
             cx.spawn(async move |this, cx| {
                 let (item, result) = cx.background_executor().spawn(async move {
@@ -932,6 +1007,7 @@ impl RootView {
                 }).await;
                 let _ = this.update(cx, |root, cx| {
                     root.refresh.queue_sending = false;
+                    root.sending_threads.remove(&item.thread);
                     root.finish_forced_queue_send(&item, result);
                     cx.notify();
                 });
@@ -941,14 +1017,15 @@ impl RootView {
 
         let options = self.turn_options.get(&item.thread).cloned().unwrap_or_default();
         let target = if active {
-            Ok((thread, false))
+            Ok(LocalSendTarget::Active(thread))
         } else {
-            self.prepare_local_send(&item.text, &options)
+            self.local_send_target(&item.text)
         };
-        let (thread, options_applied_on_resume) = match target {
+        let target = match target {
             Ok(target) => target,
             Err(error) => {
                 self.refresh.queue_sending = false;
+                self.sending_threads.remove(&item.thread);
                 self.queue.hold(&item.thread);
                 self.persist_queue();
                 self.fill.announce(hisyocode_core::announce::error(&error));
@@ -959,6 +1036,7 @@ impl RootView {
         };
         let Ok(item) = self.queue.remove(&item.id) else {
             self.refresh.queue_sending = false;
+            self.sending_threads.remove(&item.thread);
             return;
         };
         let saved = self.queue_writer.as_ref().map(|writer| {
@@ -972,12 +1050,12 @@ impl RootView {
                 if let Some(saved) = saved {
                     let _ = saved.recv();
                 }
-                let options = if options_applied_on_resume { TurnOptions::default() } else { options };
-                let result = LivePanel::send_input_with_options(client.as_ref(), &thread, &item.text, &item.images, &options);
+                let result = target.send(client.as_ref(), &item.text, &item.images, options);
                 (item, result)
             }).await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.queue_sending = false;
+                root.sending_threads.remove(&item.thread);
                 if let Err(error) = result {
                     root.queue.requeue_front(item);
                     root.persist_queue();
@@ -1039,7 +1117,7 @@ mod owned_watch_tests {
         let mut list = session_list::load_owned(&home, None);
         assert_eq!(list.sessions.len(), 1);
         list.select(0);
-        let detail = list.detail_request().unwrap().load(&home, None).unwrap();
+        let detail = list.selected_session().unwrap();
         assert_eq!(detail.id.0, "h-owned");
         assert_eq!(detail.title.as_deref(), Some("owned prompt"));
         assert_eq!(detail.cwd.as_deref(), Some(Path::new("/owned")));

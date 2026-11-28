@@ -5,7 +5,7 @@
 //! ポンプは購読者一覧をロックの中で複製し、外してから呼ぶ。
 //! 購読者は `shutdown` と `forget` を呼んではいけない。どちらもポンプの終了を待つ。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -70,7 +70,7 @@ struct SessionRec {
     params: StartParams,
     native_session_id: Option<String>,
     status: SessionStatus,
-    pending: BTreeSet<String>,
+    pending: BTreeMap<String, super::ApprovalRequest>,
     prompt_title: Option<String>,
     started_at_ms: Timestamp,
     location: Location,
@@ -259,7 +259,7 @@ impl Supervisor {
                 params: stored,
                 native_session_id,
                 status: SessionStatus::Idle,
-                pending: BTreeSet::new(),
+                pending: BTreeMap::new(),
                 prompt_title,
                 started_at_ms: now_ms(),
                 location,
@@ -586,7 +586,7 @@ impl Supervisor {
             if session.status.is_exited() {
                 return Err(AgentError::NotRunning);
             }
-            if !session.pending.contains(approval_id) {
+            if !session.pending.contains_key(approval_id) {
                 return Err(AgentError::NotFound {
                     what: approval_id.to_string(),
                 });
@@ -664,7 +664,14 @@ impl Supervisor {
     pub fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {
         let guard = self.lock();
         find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
-            .map(|session| session.pending.clone())
+            .map(|session| session.pending.keys().cloned().collect())
+    }
+
+    pub fn pending_requests(&self, thread_id: &ThreadId) -> Vec<super::ApprovalRequest> {
+        let guard = self.lock();
+        find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
+            .map(|session| session.pending.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn status(&self, thread_id: &ThreadId) -> Option<SessionStatus> {
@@ -902,6 +909,7 @@ fn apply(session: &mut SessionRec, event: &AgentEvent) {
             native_session_id, ..
         } => {
             session.native_session_id = Some(native_session_id.clone());
+            session.pending.clear();
         }
         AgentEvent::Title { title } if !title.trim().is_empty() => {
             session.prompt_title = Some(title.clone());
@@ -916,7 +924,7 @@ fn apply(session: &mut SessionRec, event: &AgentEvent) {
             session.status = SessionStatus::Running;
         }
         AgentEvent::Approval { request } => {
-            session.pending.insert(request.id.clone());
+            session.pending.insert(request.id.clone(), request.clone());
         }
         AgentEvent::ApprovalResolved { approval_id, .. } => {
             session.pending.remove(approval_id);

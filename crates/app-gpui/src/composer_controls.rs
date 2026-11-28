@@ -1147,7 +1147,7 @@ impl RootView {
         if self.fill.prefs.last_folder.as_ref() != Some(&folder) {
             self.fill.prefs.last_folder = Some(folder);
             if self.desktop_services {
-                if let Err(error) = hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs) {
+                if let Err(error) = self.save_ui_preferences() {
                     self.last_error = Some(error);
                 }
             }
@@ -1193,7 +1193,7 @@ impl RootView {
         if self.fill.prefs.new_thread.as_ref() == Some(&choice) { return; }
         self.fill.prefs.new_thread = Some(choice);
         if self.desktop_services {
-            if let Err(error) = hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs) {
+            if let Err(error) = self.save_ui_preferences() {
                 self.last_error = Some(error);
             }
         }
@@ -1317,25 +1317,91 @@ impl RootView {
             self.remember_fresh_folder();
             return Ok(());
         }
-        if self.fresh_worktree() {
-            let project = self.terminal_project()?;
-            let cwd = if let Some(path) = &self.new_thread.prepared_worktree {
-                path.clone()
+        let worktree = if self.fresh_worktree() {
+            if let Some(path) = &self.new_thread.prepared_worktree {
+                params.cwd = path.clone();
+                None
             } else {
+                let project = self.terminal_project()?;
+                let branch = self.new_thread.worktree_branch.clone();
                 let base = self.new_thread.worktree_base.as_ref().map(|name| format!("refs/heads/{name}"));
-                let (path, _) = hisyocode_core::agent::delegate::prepare_worktree(
-                    &project.location, &project.cwd, &draft,
-                    self.new_thread.worktree_branch.clone(), base.as_deref(),
-                )?;
-                self.new_thread.prepared_worktree = Some(path.clone());
-                path
-            };
-            params.cwd = cwd;
-        }
+                Some((project, branch, base))
+            }
+        } else {
+            None
+        };
         let client = self.live.client();
+        if self.desktop_services {
+            self.fresh_starting = true;
+            self.remember_fresh_folder();
+            self.local_jobs.push(("supervisor.start", Box::new(move || {
+                let mut prepared = None;
+                let started: Result<_, String> = (|| {
+                    if let Some((project, branch, base)) = worktree {
+                        params.cwd = hisyocode_core::agent::delegate::prepare_worktree(
+                            &project.location, &project.cwd, &draft, branch, base.as_deref(),
+                        )?.0;
+                        prepared = Some(params.cwd.clone());
+                    }
+                    let id = client.start(&provider, params.clone())?;
+                    let sent = LivePanel::send_input(client.as_ref(), &id, &text, &images);
+                    Ok((id, sent))
+                })();
+                Ok(Box::new(move |root| {
+                    root.fresh_starting = false;
+                    let same_draft = root.new_thread.open
+                        && root.composer.draft == draft && root.composer.attachments == attachments;
+                    if started.is_err() && same_draft {
+                        if let Some(path) = prepared {
+                            root.new_thread.prepared_worktree = Some(path);
+                        }
+                    }
+                    let (id, sent) = started?;
+                    let recorded = root.record_local_fresh_launch(&id, provider, params, workspace);
+                    if same_draft {
+                        root.finish_fresh_thread();
+                        root.select_key(&recorded.0);
+                        if sent.is_ok() {
+                            root.composer.take_sent()?;
+                            if open_new {
+                                root.open_new_thread()?;
+                            }
+                        }
+                    }
+                    if sent.is_ok() {
+                        root.fill.announce(hisyocode_core::announce::sent());
+                    }
+                    sent.and(recorded.1)
+                }))
+            })));
+            return Ok(());
+        }
+        if let Some((project, branch, base)) = worktree {
+            let (path, _) = hisyocode_core::agent::delegate::prepare_worktree(
+                &project.location, &project.cwd, &draft, branch, base.as_deref(),
+            )?;
+            self.new_thread.prepared_worktree = Some(path.clone());
+            params.cwd = path;
+        }
         let id = client.start(&provider, params.clone())?;
         self.remember_fresh_folder();
         self.live.refresh();
+        let (key, workspace_result) = self.record_local_fresh_launch(&id, provider, params, workspace);
+        self.finish_fresh_thread();
+        self.select_key(&key);
+        LivePanel::send_input(client.as_ref(), &id, &text, &images)?;
+        self.composer.take_sent()?;
+        self.live.refresh();
+        if open_new {
+            self.open_new_thread()?;
+        }
+        workspace_result
+    }
+
+    fn record_local_fresh_launch(
+        &mut self, id: &ThreadId, provider: ProviderId, params: StartParams,
+        workspace: Option<u64>,
+    ) -> (ThreadKey, Result<(), String>) {
         self.live.cwd = params.cwd.display().to_string();
         self.live.model = params.model.clone().unwrap_or_default();
         self.live.permission = params.permission_mode;
@@ -1358,20 +1424,14 @@ impl RootView {
             model: params.model,
             parent: None,
         };
-        self.provisional_owned.insert(id.0.clone(), meta.clone());
         let session = self.provisional_session(&meta);
         let key = ThreadKey::of(&session);
-        self.list.sessions.push(session);
-        let workspace_result = self.record_workspace(workspace, key.clone());
-        self.finish_fresh_thread();
-        self.select_key(&key);
-        LivePanel::send_input(client.as_ref(), &id, &text, &images)?;
-        self.composer.take_sent()?;
-        self.live.refresh();
-        if open_new {
-            self.open_new_thread()?;
+        if self.list.index_of(&key).is_none() {
+            self.provisional_owned.insert(id.0.clone(), meta);
+            self.list.sessions.push(session);
         }
-        workspace_result
+        let result = self.record_workspace(workspace, key.clone());
+        (key, result)
     }
 
     fn finish_fresh_thread(&mut self) {
