@@ -109,6 +109,8 @@ Xvfb 上で画素を取ると黒になる。未解決。
 - `gh` が 403 → `gh auth login`。このリポジトリは private
 - `Could not compile` で Rust が古い → `rustup update` のあと `cargo run -p hisyocode`
 
+- アプリが固まる・おかしい → `~/.hisyocode/debug/log.jsonl` を読む（Windows は `%USERPROFILE%\.hisyocode\debug\log.jsonl`、WSL からは `/mnt/c/Users/<you>/.hisyocode/debug/log.jsonl`）。`ui.stall` に止まった処理名、`ui.span` に遅い処理、`err` に失敗が出る。書き方は `hisyocode_core::dlog`（`kv`・`err`・`slow`）。本文や秘密は書かない。種類の一覧は使い方.md の「ログ」
+
 ## 秘密情報の確認
 
 出す前に `scripts/leaks.sh` を回す。配布用の Linux 版は `scripts/dist-linux.sh` で作る。gitleaks で全ブランチの履歴と未コミットの変更を見る。
