@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, Div, SharedString, Stateful};
+use gpui::{AnyElement, ClickEvent, Context, Div, SharedString, Stateful, div, px, rgb};
 use hisyocode_core::{queue::QueueItem, threads::ThreadKey};
 
 use super::{RootView, Theme};
@@ -15,7 +15,7 @@ impl RootView {
     }
 
     pub(super) fn render_queue(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(key) = self.selected_key() else {
+        let Some(key) = self.queue_key() else {
             return div().into_any_element();
         };
         let items = self.queue_items();
@@ -26,14 +26,17 @@ impl RootView {
 
         let theme = Theme::current();
         let collapsed = self.queue_collapsed.contains(&key);
+        let toggle_key = key.clone();
         let editing = self
             .queue_editing
-            .as_deref()
-            .filter(|id| items.iter().any(|item| item.id == *id));
+            .as_ref()
+            .filter(|edit| edit.key == key)
+            .map(|edit| edit.id.as_str());
         let count = items.len();
 
         div()
             .id("queue-panel")
+            .debug_selector(|| "queue-panel".into())
             .mb_1()
             .w_full()
             .min_w_0()
@@ -65,7 +68,7 @@ impl RootView {
                             .child(if collapsed { "▸" } else { "▾" })
                             .child(format!("キュー {count} 件"))
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.toggle_queue(&key);
+                                root.toggle_queue(&toggle_key);
                                 cx.notify();
                             })),
                     )
@@ -101,28 +104,30 @@ impl RootView {
                     ),
             )
             .when(!collapsed, |panel| {
-                panel.children(
-                    items.into_iter().enumerate().map(|(index, item)| {
-                        self.queue_row(item, index, count, editing, theme, cx)
-                    }),
-                )
+                panel.children(items.into_iter().enumerate().map(|(index, item)| {
+                    self.queue_row(&key, item, index, count, editing, theme, cx)
+                }))
             })
             .into_any_element()
     }
 
     fn queue_row(
         &self,
-        item: QueueItem,
+        key: &ThreadKey,
+        item: &QueueItem,
         index: usize,
         count: usize,
         editing: Option<&str>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let id: Arc<str> = item.id.into();
+        let id = Arc::<str>::from(item.id.as_str());
+        let row_key = key.clone();
+        let sending = self.refresh.queue_sending.as_deref() == Some(&id);
         let editing = editing == Some(&id);
         let preview = RootView::one_line(&item.text, 160);
         let row_group = SharedString::from(format!("queue-row-{id}"));
+        let row_group_name = row_group.clone();
         let image_count = item.images.len();
         div()
             .id(row_group.clone())
@@ -146,7 +151,12 @@ impl RootView {
                         .child("›"),
                 )
             })
-            .child(theme::single_line(preview).flex_1())
+            .child(
+                theme::single_line(preview)
+                    .id("queue-preview")
+                    .debug_selector(move || row_group_name.to_string().into())
+                    .flex_1(),
+            )
             .when(image_count > 0, |row| {
                 row.child(
                     div()
@@ -155,52 +165,67 @@ impl RootView {
                         .child(format!("画像 {image_count} 枚")),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_1()
-                    .invisible()
-                    .group_hover(row_group, |style| style.visible())
-                    .children(
-                        [
-                            ("queue-send", "➤", "今すぐ送る", "queue.sendNow", true),
-                            ("queue-edit", "✎", "編集", "queue.edit", true),
-                            ("queue-up", "↑", "上へ", "queue.moveUp", index > 0),
-                            (
-                                "queue-down",
-                                "↓",
-                                "下へ",
-                                "queue.moveDown",
-                                index + 1 < count,
+            .when(sending, |row| row.child("送信中…"))
+            .when(!sending, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .invisible()
+                        .group_hover(row_group, |style| style.visible())
+                        .children(
+                            [
+                                ("queue-send", "➤", "今すぐ送る", "queue.sendNow", true),
+                                ("queue-edit", "✎", "編集", "queue.edit", true),
+                                ("queue-up", "↑", "上へ", "queue.moveUp", index > 0),
+                                (
+                                    "queue-down",
+                                    "↓",
+                                    "下へ",
+                                    "queue.moveDown",
+                                    index + 1 < count,
+                                ),
+                                ("queue-remove", "×", "削除", "queue.remove", true),
+                            ]
+                            .into_iter()
+                            .map(
+                                |(button, icon, description, command, enabled)| {
+                                    let id = id.clone();
+                                    let key = row_key.clone();
+                                    queue_button(button, icon, description, enabled, theme)
+                                        .debug_selector({
+                                            let id = id.clone();
+                                            move || format!("{command}-{id}").into()
+                                        })
+                                        .when(enabled, |button| {
+                                            button.on_click(cx.listener(
+                                                move |root, _: &ClickEvent, window, cx| {
+                                                    if root.queue_key().as_ref() != Some(&key)
+                                                        || !root
+                                                            .queue_items()
+                                                            .iter()
+                                                            .any(|item| item.id == id.as_ref())
+                                                    {
+                                                        return;
+                                                    }
+                                                    root.queue_selected = Some(id.to_string());
+                                                    if root.dispatch(command).is_ok()
+                                                        && command == "queue.edit"
+                                                    {
+                                                        root.ensure_focus(cx).focus(window);
+                                                    }
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                },
+                                            ))
+                                        })
+                                },
                             ),
-                            ("queue-remove", "×", "削除", "queue.remove", true),
-                        ]
-                        .into_iter()
-                        .map(
-                            |(button, icon, description, command, enabled)| {
-                                let id = id.clone();
-                                queue_button(button, icon, description, enabled, theme).when(
-                                    enabled,
-                                    |button| {
-                                        button.on_click(cx.listener(
-                                            move |root, _: &ClickEvent, window, cx| {
-                                                root.queue_selected = Some(id.to_string());
-                                                if root.dispatch(command).is_ok()
-                                                    && command == "queue.edit"
-                                                {
-                                                    root.ensure_focus(cx).focus(window);
-                                                }
-                                                cx.notify();
-                                            },
-                                        ))
-                                    },
-                                )
-                            },
                         ),
-                    ),
-            )
+                )
+            })
     }
 }
 

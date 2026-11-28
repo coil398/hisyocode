@@ -33,7 +33,7 @@ pub(crate) enum Block {
         text: Arc<str>,
         lines: Vec<Arc<Line>>,
     },
-    Math(String),
+    Math { text: String, range: Range<usize> },
     Table {
         align: Vec<Alignment>,
         rows: Vec<Vec<Arc<Line>>>,
@@ -198,7 +198,7 @@ fn blocks<'a>(
                     }
                 }
                 if language.as_deref() == Some("math") {
-                    Block::Math(text.trim_end_matches('\n').into())
+                    Block::Math { text: text.trim_end_matches('\n').into(), range: 0..0 }
                 } else {
                     let lines = text
                         .strip_suffix('\n')
@@ -371,7 +371,7 @@ fn flush_text(blocks: &mut Vec<Block>, checked: &mut Option<bool>, heading: u8, 
                         .collect(),
                 });
             }
-            blocks.push(Block::Math(span.text));
+            blocks.push(Block::Math { text: span.text, range: 0..0 });
         } else {
             push_lines(&mut lines, span);
         }
@@ -550,8 +550,10 @@ fn index_blocks(blocks: &mut [Block], plain: &mut String) {
                     index_blocks(&mut item.blocks, plain);
                 }
             }
-            Block::Math(body) => {
-                plain.push_str(&hisyocode_core::math::plain(body));
+            Block::Math { text, range } => {
+                let start = plain.len();
+                plain.push_str(&hisyocode_core::math::plain(text));
+                *range = start..plain.len();
                 plain.push('\n');
             }
             Block::Table { rows, .. } => {
@@ -626,7 +628,7 @@ mod tests {
     fn preserves_math_forms_without_converting_code_or_currency() {
         let doc = parse(r"式 \(x^2\) と `\(y\)` と $5 and $10");
         assert_eq!(doc.plain.as_ref(), "式 x² と \\(y\\) と $5 and $10\n");
-        assert!(matches!(&parse(r"\[a^2\]").blocks[0], Block::Math(text) if text == "a^2"));
+        assert!(matches!(&parse(r"\[a^2\]").blocks[0], Block::Math { text, range } if text == "a^2" && *range == (0..3)));
     }
 
     #[test]

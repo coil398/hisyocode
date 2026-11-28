@@ -248,6 +248,7 @@ impl RootView {
         if self.hermes.selected.as_ref() != Some(&id) {
             self.hermes.clear_detail();
         }
+        self.cancel_queue_edit();
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -820,7 +821,6 @@ impl RootView {
                 &self.expanded_tool_groups,
                 &self.expanded_reasoning,
                 &self.markdown_cache,
-                self.transcript_selection.clone(),
                 cx,
             ))
             .into_any_element()

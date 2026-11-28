@@ -10,8 +10,8 @@ use hisyocode_core::session::Session;
 use pulldown_cmark::Alignment;
 
 use crate::{
-    prose::{OpenLink, Prose, RichText, SelectionHandle},
-    root::RootView,
+    prose::{OpenLink, Prose, RichText},
+    root::{RootView, TranscriptMessage, TranscriptText},
     theme::{self, Theme},
     transcript_link::Target,
     transcript_markdown::{Block, Document, Item, Line},
@@ -20,7 +20,7 @@ use crate::{
 pub(crate) struct MarkdownView<'a> {
     theme: Theme,
     find_query: Option<&'a str>,
-    selection: SelectionHandle,
+    thread: hisyocode_core::threads::ThreadKey,
     open: OpenLink,
     mono: SharedString,
 }
@@ -30,7 +30,6 @@ impl<'a> MarkdownView<'a> {
         session: &Session,
         theme: Theme,
         find_query: Option<&'a str>,
-        selection: SelectionHandle,
         mono: SharedString,
         cx: &Context<RootView>,
     ) -> Self {
@@ -61,14 +60,17 @@ impl<'a> MarkdownView<'a> {
         Self {
             theme,
             find_query,
-            selection,
+            thread: hisyocode_core::threads::ThreadKey::of(session),
             open,
             mono,
         }
     }
 
-    pub(crate) fn render(&self, doc: &Document, key: (u32, usize), short: bool) -> Div {
-        let mut blocks = self.blocks(&doc.blocks, &doc.plain, &mut 0);
+    pub(crate) fn render(&self, doc: &Document, key: (u32, usize), short: bool, cx: &mut Context<RootView>) -> Div {
+        let selection = TranscriptText::new(
+            TranscriptMessage(self.thread.clone(), key.0, key.1), doc.plain.clone(), cx,
+        );
+        let mut blocks = self.blocks(&doc.blocks, &selection, &mut 0);
         if short {
             blocks = blocks.w_auto();
         }
@@ -79,21 +81,21 @@ impl<'a> MarkdownView<'a> {
             .child(
                 div()
                     .id(SharedString::from(format!("markdown-{}-{}", key.0, key.1)))
-                    .child(blocks),
+                    .child(selection.wrap(blocks, cx)),
             )
     }
 
-    fn blocks(&self, blocks: &[Block], plain: &Arc<str>, next: &mut usize) -> Div {
+    fn blocks(&self, blocks: &[Block], selection: &TranscriptText, next: &mut usize) -> Div {
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
             .gap(theme::SP_2)
-            .children(blocks.iter().map(|block| self.block(block, plain, next)))
+            .children(blocks.iter().map(|block| self.block(block, selection, next)))
     }
 
-    fn block(&self, block: &Block, plain: &Arc<str>, next: &mut usize) -> Div {
+    fn block(&self, block: &Block, selection: &TranscriptText, next: &mut usize) -> Div {
         let id = *next;
         *next += 1;
         let theme = self.theme;
@@ -116,26 +118,27 @@ impl<'a> MarkdownView<'a> {
                     lines
                         .iter()
                         .enumerate()
-                        .map(|(i, line)| self.line(i, line, plain)),
+                        .map(|(i, line)| self.line(i, line, selection)),
                 ),
             Block::Quote(blocks) => div()
                 .border_l_2()
                 .border_color(rgb(theme.fg[2]))
                 .pl_3()
                 .text_color(rgb(theme.fg[1]))
-                .child(self.blocks(blocks, plain, next)),
-            Block::List(items) => self.list(items, plain, next),
+                .child(self.blocks(blocks, selection, next)),
+            Block::List(items) => self.list(items, selection, next),
             Block::Code {
                 language,
                 text,
                 lines,
-            } => self.code(language.as_deref(), text, lines, plain),
-            Block::Math(text) => crate::session_list::display_math(text, theme),
+            } => self.code(language.as_deref(), text, lines, selection),
+            Block::Math { text, range } => selection.span(range.clone())
+                .atom(crate::session_list::display_math(text, theme)),
             Block::Table {
                 align,
                 rows,
                 widths,
-            } => self.table(align, rows, widths, plain),
+            } => self.table(align, rows, widths, selection),
             Block::Rule => div().my_2().h(px(1.)).bg(rgb(theme.line)),
         };
         div()
@@ -144,14 +147,13 @@ impl<'a> MarkdownView<'a> {
             .child(div().id(("md-block", id)).child(content))
     }
 
-    fn line(&self, id: usize, line: &Arc<Line>, plain: &Arc<str>) -> gpui::Stateful<Div> {
+    fn line(&self, id: usize, line: &Arc<Line>, selection: &TranscriptText) -> gpui::Stateful<Div> {
         let theme = self.theme;
         div().id(("md-line", id)).min_w_0().child(Prose::rich(
             RichText {
                 line: line.clone(),
-                document: plain.clone(),
+                span: selection.span(line.offset..line.offset + line.text.len()),
                 open: self.open.clone(),
-                selection: self.selection.clone(),
                 mono: self.mono.clone(),
                 theme,
             },
@@ -159,7 +161,7 @@ impl<'a> MarkdownView<'a> {
         ))
     }
 
-    fn list(&self, items: &[Item], plain: &Arc<str>, next: &mut usize) -> Div {
+    fn list(&self, items: &[Item], selection: &TranscriptText, next: &mut usize) -> Div {
         let theme = self.theme;
         let digits = items
             .last()
@@ -196,7 +198,7 @@ impl<'a> MarkdownView<'a> {
                                 },
                             )),
                     )
-                    .child(self.blocks(&item.blocks, plain, next).flex_1())
+                    .child(self.blocks(&item.blocks, selection, next).flex_1())
             }))
     }
 
@@ -205,7 +207,7 @@ impl<'a> MarkdownView<'a> {
         language: Option<&str>,
         text: &Arc<str>,
         lines: &[Arc<Line>],
-        plain: &Arc<str>,
+        selection: &TranscriptText,
     ) -> Div {
         let theme = self.theme;
         let copied = text.clone();
@@ -268,7 +270,7 @@ impl<'a> MarkdownView<'a> {
                             lines
                                 .iter()
                                 .enumerate()
-                                .map(|(i, line)| self.line(i, line, plain)),
+                                .map(|(i, line)| self.line(i, line, selection)),
                         ),
                 ),
             )
@@ -279,7 +281,7 @@ impl<'a> MarkdownView<'a> {
         align: &[Alignment],
         rows: &[Vec<Arc<Line>>],
         widths: &[f32],
-        plain: &Arc<str>,
+        selection: &TranscriptText,
     ) -> Div {
         let theme = self.theme;
         let mut scroll = div()
@@ -327,7 +329,7 @@ impl<'a> MarkdownView<'a> {
                                         .when(*alignment == Alignment::Center, |cell| {
                                             cell.justify_center()
                                         })
-                                        .child(self.line(i * align.len() + j, cell, plain))
+                                        .child(self.line(i * align.len() + j, cell, selection))
                                 },
                             ))
                     })),

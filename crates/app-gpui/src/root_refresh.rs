@@ -30,7 +30,7 @@ pub(super) struct RefreshState {
     git_busy: bool,
     pr_busy: BTreeSet<(PathBuf, u64)>,
     terminals_saving: bool,
-    queue_sending: bool,
+    pub(super) queue_sending: Option<String>,
 }
 
 type Thresholds = BTreeMap<(Option<PathBuf>, String), Option<u64>>;
@@ -447,6 +447,7 @@ impl RootView {
                 if root.sync_announce() || root.live.pending != before || root.live.usage != usage || root.live.threads != threads || provisional {
                     cx.notify();
                 }
+                root.flush_queue_background(cx);
             });
         })
         .detach();
@@ -679,14 +680,14 @@ impl RefreshState {
 }
 
 pub(super) struct QueueWriter {
-    sender: Option<mpsc::Sender<(QueueStore, Option<mpsc::Sender<()>>)>>,
+    sender: Option<mpsc::Sender<QueueStore>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl QueueWriter {
-    pub fn save(&self, queue: QueueStore, done: Option<mpsc::Sender<()>>) {
+    pub fn save(&self, queue: QueueStore) {
         if let Some(sender) = &self.sender {
-            let _ = sender.send((queue, done));
+            let _ = sender.send(queue);
         }
     }
 }
@@ -702,14 +703,11 @@ impl Drop for QueueWriter {
 
 impl RootView {
     pub(super) fn start_queue_writer(&mut self, home: PathBuf) {
-        let (sender, snapshots) = mpsc::channel::<(QueueStore, Option<mpsc::Sender<()>>)>();
+        let (sender, snapshots) = mpsc::channel::<QueueStore>();
         let worker = std::thread::spawn(move || {
-            while let Ok((queue, done)) = snapshots.recv() {
+            while let Ok(queue) = snapshots.recv() {
                 if let Err(error) = queue.save(&home) {
                     hisyocode_core::dlog::err("queue.save", error);
-                }
-                if let Some(done) = done {
-                    let _ = done.send(());
                 }
             }
         });
@@ -896,14 +894,11 @@ impl RootView {
 
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
         use hisyocode_core::agent::SessionStatus;
-        if self.refresh.queue_sending || self.project_git.switching || self.queue.threads.is_empty() {
+        if self.refresh.queue_sending.is_some() || self.project_git.switching || self.queue.threads.is_empty() {
             return;
         }
         let Some(supervisor) = self.live.supervisor_handle() else { return };
-        let selected = self.selected_key().filter(|key| {
-            !self.new_thread.open && !self.displaying_hermes() && self.remote_selected.is_none()
-                && !self.refresh.reconnecting.contains(key)
-        });
+        let selected = self.queue_key();
         let mut keys = selected.iter().cloned().collect::<Vec<_>>();
         keys.extend(self.queue.threads.keys().filter(|key| Some(*key) != selected.as_ref()).cloned());
         let target = keys.into_iter().find_map(|key| {
@@ -913,6 +908,9 @@ impl RootView {
             }
             let session = self.list.sessions.get(self.list.index_of(&key)?)?;
             let thread = ThreadId(session.id.0.clone());
+            if self.thread_controls.keys().any(|(id, _)| id == &thread.0) {
+                return None;
+            }
             let status = supervisor.status(&thread);
             let active = status.is_some_and(|status| !status.is_exited());
             let busy = matches!(status, Some(SessionStatus::Running | SessionStatus::WaitingApproval));
@@ -920,10 +918,11 @@ impl RootView {
                 return None;
             }
             let state = if busy { ThreadState::Busy } else { ThreadState::Idle };
-            self.queue.next_to_send(&key, state).map(|item| (item, thread, active, state))
+            self.next_queued_prompt(&key, state).map(|item| (item, thread, active, state))
         });
         let Some((item, thread, active, state)) = target else { return };
-        self.refresh.queue_sending = true;
+        self.refresh.queue_sending = Some(item.id.clone());
+        cx.notify();
         if state == ThreadState::Busy {
             cx.spawn(async move |this, cx| {
                 let (item, result) = cx.background_executor().spawn(async move {
@@ -931,7 +930,7 @@ impl RootView {
                     (item, result)
                 }).await;
                 let _ = this.update(cx, |root, cx| {
-                    root.refresh.queue_sending = false;
+                    root.refresh.queue_sending = None;
                     root.finish_forced_queue_send(&item, result);
                     cx.notify();
                 });
@@ -948,7 +947,8 @@ impl RootView {
         let (thread, options_applied_on_resume) = match target {
             Ok(target) => target,
             Err(error) => {
-                self.refresh.queue_sending = false;
+                self.refresh.queue_sending = None;
+                self.queue_send_now_held.remove(&item.thread);
                 self.queue.hold(&item.thread);
                 self.persist_queue();
                 self.fill.announce(hisyocode_core::announce::error(&error));
@@ -957,33 +957,26 @@ impl RootView {
                 return;
             }
         };
-        let Ok(item) = self.queue.remove(&item.id) else {
-            self.refresh.queue_sending = false;
-            return;
-        };
-        let saved = self.queue_writer.as_ref().map(|writer| {
-            let (done, saved) = mpsc::channel();
-            writer.save(self.queue.clone(), Some(done));
-            saved
-        });
         let client = self.live.client();
         cx.spawn(async move |this, cx| {
             let (item, result) = cx.background_executor().spawn(async move {
-                if let Some(saved) = saved {
-                    let _ = saved.recv();
-                }
                 let options = if options_applied_on_resume { TurnOptions::default() } else { options };
                 let result = LivePanel::send_input_with_options(client.as_ref(), &thread, &item.text, &item.images, &options);
                 (item, result)
             }).await;
             let _ = this.update(cx, |root, cx| {
-                root.refresh.queue_sending = false;
+                root.refresh.queue_sending = None;
+                if root.queue_send_now_held.get(&item.thread) == Some(&item.id) {
+                    root.queue_send_now_held.remove(&item.thread);
+                }
                 if let Err(error) = result {
                     root.queue.requeue_front(item);
-                    root.persist_queue();
                     root.fill.announce(hisyocode_core::announce::error(&error));
                     root.last_error = Some(error);
+                } else {
+                    let _ = root.queue.remove(&item.id);
                 }
+                root.persist_queue();
                 cx.notify();
             });
         }).detach();

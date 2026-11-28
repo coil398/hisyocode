@@ -35,8 +35,7 @@ pub fn list_shells(
         }
         HostOs::Windows => {
             for (id, label, program) in [
-                ("powershell", "PowerShell", "powershell.exe"),
-                ("pwsh", "PowerShell 7", "pwsh.exe"),
+                ("pwsh", "pwsh", "pwsh.exe"),
                 ("cmd", "コマンド プロンプト", "cmd.exe"),
             ] {
                 if exists(program) {
@@ -182,9 +181,9 @@ mod tests {
     #[test]
     fn windows_list_adds_wsl_distros() {
         let list = list_shells(HostOs::Windows, &["Ubuntu".into()], |p| {
-            p == "powershell.exe" || p == "cmd.exe"
+            p == "pwsh.exe" || p == "cmd.exe"
         });
-        assert!(list.iter().any(|item| item.id == "powershell"));
+        assert!(list.iter().any(|item| item.id == "pwsh"));
         assert!(list.iter().any(|item| item.id == "cmd"));
         let wsl = list.iter().find(|item| item.id == "wsl:Ubuntu").unwrap();
         assert_eq!(wsl.label, "WSL2 Ubuntu");

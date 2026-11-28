@@ -462,6 +462,7 @@ impl Composer {
             .debug_selector(|| "composer".into())
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .w_full()
             .min_w(px(0.))
@@ -506,18 +507,10 @@ impl Composer {
                 div()
                     .id("composer-input")
                     .cursor_text()
-                    .min_h(px(44.))
-                    .max_h(px(112.))
                     .w_full()
                     .min_w(px(0.))
-                    .overflow_y_scroll()
                     .whitespace_normal()
-                    .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "入力…", cx))
-                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
-                        root.ensure_focus(cx).focus(window);
-                        root.focus_composer();
-                        cx.notify();
-                    })),
+                    .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "入力…", cx)),
             )
             .child(toolbar)
     }

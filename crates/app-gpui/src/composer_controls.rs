@@ -810,6 +810,10 @@ impl RootView {
         }
     }
 
+    pub(super) fn focus_model_search(&mut self) {
+        self.picker.focus = PickerFocus::Search;
+    }
+
     pub(super) fn picker_input_field(&self) -> Option<InputField> {
         match self.composer_menu {
             Some(ComposerMenu::Model) if self.picker.focus == PickerFocus::Search => Some(InputField::Model),
@@ -1021,6 +1025,7 @@ impl RootView {
             self.focus_composer();
             return Ok(());
         }
+        self.cancel_queue_edit();
         self.close_overlays();
         self.find.close();
         if self.empty_composer() {

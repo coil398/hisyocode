@@ -148,7 +148,6 @@ pub(crate) fn session_detail(
     expanded_groups: &BTreeSet<(u32, usize)>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
-    selection: crate::prose::SelectionHandle,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
     let theme = crate::theme::Theme::current();
@@ -179,7 +178,7 @@ pub(crate) fn session_detail(
         );
     }
     let mono = markdown_cache.borrow().monospace(cx);
-    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, selection, mono, cx);
+    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
     let mut frame = markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let editable = !session.id.0.starts_with('@');
     for turn in &session.turns {
@@ -303,7 +302,7 @@ fn append_turn_item<E: ParentElement>(
                 mine,
                 short,
                 speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, mine && editable, theme, cx),
-                mark_hit(message.map_or_else(div, |m| markdown.render(&m.document, key, short)), hit, theme),
+                mark_hit(message.map_or_else(div, |m| markdown.render(&m.document, key, short, cx)), hit, theme),
                 theme,
             ))
         }

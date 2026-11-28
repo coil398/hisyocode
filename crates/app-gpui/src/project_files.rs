@@ -482,6 +482,13 @@ impl RootView {
         }
     }
 
+    pub(super) fn focus_file_filter(&mut self) {
+        self.focus = Focus::FileFilter;
+        if let Some(tree) = &mut self.project_files.active {
+            tree.menu = None;
+        }
+    }
+
     pub(super) fn project_files_key(&mut self, stroke: &str) -> Option<Result<(), String>> {
         if self.palette.open
             || self.settings.open
@@ -686,10 +693,7 @@ impl RootView {
                             .w_full(),
                         )
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.focus = Focus::FileFilter;
-                            if let Some(tree) = &mut this.project_files.active {
-                                tree.menu = None;
-                            }
+                            this.focus_file_filter();
                             this.ensure_focus(cx).focus(window);
                             cx.notify();
                         })),

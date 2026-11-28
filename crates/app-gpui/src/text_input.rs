@@ -1,18 +1,22 @@
 //! GPUI の入力メソッドと各入力欄の確定済みテキストをつなぐ。
 
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, px, rgb, size, Bounds, Context, Div, ElementInputHandler,
-    EntityInputHandler, HighlightStyle, MouseButton, Pixels, Point, SharedString, StyledText, Task, TextLayout,
-    TextStyle, UTF16Selection, UnderlineStyle, WhiteSpace, Window,
+    anchored, canvas, deferred, div, fill, point, px, rgb, rgba, size, Bounds, ClipboardItem,
+    App, Context, Corner, DispatchPhase, Div, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, HighlightStyle,
+    LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    ShapedLine, SharedString, Stateful, StyledText, Task, TextLayout, TextStyle, UTF16Selection, UnderlineStyle, WhiteSpace,
+    Window,
 };
 
 use super::{Focus, RootView, Theme};
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
+#[cfg(any(windows, test))]
+const IME_ENTER_GRACE: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputField {
@@ -39,11 +43,421 @@ struct Composition {
     selection: Range<usize>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Caret {
+    byte: usize,
+    // At a soft wrap, the same byte can be at the end of one row or the start of the next.
+    upstream: bool,
+}
+
+impl From<usize> for Caret {
+    fn from(byte: usize) -> Self {
+        Self { byte, upstream: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    anchor: usize,
+    head: Caret,
+}
+
+impl Selection {
+    fn at(caret: Caret) -> Self {
+        Self { anchor: caret.byte, head: caret }
+    }
+
+    fn all(text: &str) -> Self {
+        Self { anchor: 0, head: text.len().into() }
+    }
+
+    fn range(self) -> Range<usize> {
+        self.anchor.min(self.head.byte)..self.anchor.max(self.head.byte)
+    }
+
+    fn to(self, caret: Caret, extend: bool) -> Self {
+        if extend {
+            Self { head: caret, ..self }
+        } else {
+            Self::at(caret)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SelectionUnit {
+    Character,
+    Word,
+    Paragraph,
+}
+
+impl SelectionUnit {
+    fn for_click(count: usize) -> Self {
+        match count {
+            0 | 1 => Self::Character,
+            2 => Self::Word,
+            _ => Self::Paragraph,
+        }
+    }
+
+    fn range(self, text: &str, byte: usize) -> Range<usize> {
+        match self {
+            Self::Character => byte..byte,
+            Self::Word => word_at(text, byte),
+            Self::Paragraph => paragraph_at(text, byte),
+        }
+    }
+}
+
+struct SelectionDrag {
+    origin: Range<usize>,
+    unit: SelectionUnit,
+}
+
+impl SelectionDrag {
+    fn start(text: &str, previous: Selection, hit: Caret, count: usize, extend: bool) -> (Self, Selection) {
+        let unit = if extend { SelectionUnit::Character } else { SelectionUnit::for_click(count) };
+        let origin = if extend { previous.anchor..previous.anchor } else { unit.range(text, hit.byte) };
+        let drag = Self { origin, unit };
+        let selection = drag.selection(text, hit);
+        (drag, selection)
+    }
+
+    fn selection(&self, text: &str, hit: Caret) -> Selection {
+        let range = self.unit.range(text, hit.byte);
+        match self.unit {
+            SelectionUnit::Character => Selection { anchor: self.origin.start, head: hit },
+            _ if range.start < self.origin.start => Selection { anchor: self.origin.end, head: range.start.into() },
+            _ => Selection { anchor: self.origin.start, head: range.end.into() },
+        }
+    }
+}
+
+struct TextRow {
+    range: Range<usize>,
+    origin: Point<Pixels>,
+    layout: RowLayout,
+    line_start: usize,
+    soft_end: bool,
+}
+
+enum RowLayout {
+    Wrapped(Arc<LineLayout>),
+    Prose(ShapedLine),
+}
+
+impl std::ops::Deref for RowLayout {
+    type Target = LineLayout;
+
+    fn deref(&self) -> &LineLayout {
+        match self {
+            Self::Wrapped(line) => line,
+            Self::Prose(line) => line,
+        }
+    }
+}
+
+impl TextRow {
+    fn x(&self, byte: usize) -> Pixels {
+        self.origin.x + self.layout.x_for_index(byte - self.line_start)
+            - self.layout.x_for_index(self.range.start - self.line_start)
+    }
+
+    fn hit(&self, x: Pixels, closest: bool) -> Caret {
+        let start_x = self.layout.x_for_index(self.range.start - self.line_start);
+        let x = x - self.origin.x + start_x;
+        let floor = self.layout.index_for_x(x).unwrap_or(self.layout.len);
+        let index = if closest {
+            let nearest = self.layout.closest_index_for_x(x);
+            if nearest == self.layout.len && x - self.layout.x_for_index(floor) <= self.layout.width - x {
+                floor
+            } else {
+                nearest
+            }
+        } else {
+            floor
+        };
+        let byte = (self.line_start + index).clamp(self.range.start, self.range.end);
+        Caret { byte, upstream: byte == self.range.end && self.soft_end }
+    }
+}
+
+struct TextRows {
+    rows: Vec<TextRow>,
+    height: Pixels,
+}
+
+impl TextRows {
+    fn from_layout(text: &str, layout: &TextLayout) -> Self {
+        let height = layout.line_height();
+        let mut rows = Vec::new();
+        let mut origin = layout.bounds().origin;
+        let mut line_start = 0;
+        for line in text.split('\n') {
+            let Some(shaped) = layout.line_layout_for_index(line_start) else { break };
+            let mut start = line_start;
+            let line_end = line_start + line.len();
+            for end in shaped.wrap_boundaries().iter().map(|boundary| {
+                line_start + shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index
+            }).take_while(|end| *end < line_end).chain([line_end]) {
+                rows.push(TextRow {
+                    range: start..end,
+                    origin,
+                    layout: RowLayout::Wrapped(shaped.unwrapped_layout.clone()),
+                    line_start,
+                    soft_end: end < line_end,
+                });
+                origin.y += height;
+                start = end;
+            }
+            line_start = line_end + 1;
+        }
+        Self { rows, height }
+    }
+
+    fn row_at(&self, caret: Caret) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.range.start <= caret.byte
+                && (caret.byte < row.range.end
+                    || caret.byte == row.range.end && (!row.soft_end || caret.upstream))
+        })
+    }
+
+    fn position(&self, caret: Caret) -> Option<Point<Pixels>> {
+        let row = &self.rows[self.row_at(caret)?];
+        Some(point(row.x(caret.byte), row.origin.y))
+    }
+
+    fn hit(&self, position: Point<Pixels>, closest: bool) -> Caret {
+        let Some(first) = self.rows.first() else { return 0.into() };
+        if position.y < first.origin.y {
+            return first.range.start.into();
+        }
+        let index = ((position.y - first.origin.y) / self.height) as usize;
+        match self.rows.get(index) {
+            Some(row) => row.hit(position.x, closest),
+            None => self.rows.last().unwrap().range.end.into(),
+        }
+    }
+
+    fn paint_selection(&self, selection: Range<usize>, tint: gpui::Rgba, window: &mut Window) {
+        if selection.is_empty() {
+            return;
+        }
+        for row in &self.rows {
+            let start = selection.start.max(row.range.start);
+            let end = selection.end.min(row.range.end);
+            let newline = !row.soft_end && end == row.range.end && end < selection.end;
+            if start < end || (start == end && newline) {
+                let left = row.x(start);
+                let right = row.x(end) + if newline { px(5.) } else { px(0.) };
+                window.paint_quad(fill(
+                    Bounds::new(point(left.min(right), row.origin.y), size((right - left).abs(), self.height)),
+                    tint,
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TranscriptMessage(pub hisyocode_core::threads::ThreadKey, pub u32, pub usize);
+
+struct TranscriptLayout {
+    text: std::sync::Arc<str>,
+    parts: Vec<TranscriptPart>,
+}
+
+struct TranscriptPart {
+    range: Range<usize>,
+    bounds: Bounds<Pixels>,
+    rows: Option<TextRows>,
+}
+
+impl TranscriptLayout {
+    fn hit(&self, point: Point<Pixels>, closest: bool) -> Option<Caret> {
+        let part = self.parts.iter().min_by_key(|part| {
+            let bounds = part.bounds;
+            let vertical = (bounds.top() - point.y).max(point.y - bounds.bottom()).max(px(0.));
+            let horizontal = (bounds.left() - point.x).max(point.x - bounds.right()).max(px(0.));
+            (vertical, horizontal)
+        })?;
+        if point.y < self.parts.iter().map(|part| part.bounds.top()).min()? {
+            return Some(0.into());
+        }
+        if point.y > self.parts.iter().map(|part| part.bounds.bottom()).max()? {
+            return Some(self.text.len().into());
+        }
+        if let Some(rows) = &part.rows {
+            let local = rows.hit(point, closest);
+            Some(Caret { byte: part.range.start + local.byte, ..local })
+        } else {
+            let byte = if closest && point.x > part.bounds.left() + part.bounds.size.width / 2. {
+                part.range.end
+            } else {
+                part.range.start
+            };
+            Some(byte.into())
+        }
+    }
+}
+
+pub(crate) struct TranscriptText {
+    message: TranscriptMessage,
+    entity: Entity<RootView>,
+    layout: Rc<RefCell<TranscriptLayout>>,
+}
+
+impl TranscriptText {
+    pub(crate) fn new(message: TranscriptMessage, text: std::sync::Arc<str>, cx: &Context<RootView>) -> Self {
+        Self {
+            message,
+            entity: cx.entity(),
+            layout: Rc::new(RefCell::new(TranscriptLayout { text, parts: Vec::new() })),
+        }
+    }
+
+    pub(crate) fn span(&self, range: Range<usize>) -> TranscriptSpan {
+        TranscriptSpan {
+            message: self.message.clone(),
+            entity: self.entity.clone(),
+            layout: self.layout.clone(),
+            range,
+        }
+    }
+
+    pub(crate) fn wrap(self, body: Div, cx: &mut Context<RootView>) -> Div {
+        let Self { message, entity, layout } = self;
+        let painted_message = message.clone();
+        let painted_layout = layout.clone();
+        body.relative().cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                let snapshot = layout.borrow();
+                let Some(hit) = snapshot.hit(event.position, event.click_count < 2 || event.modifiers.shift) else { return };
+                let previous = root.transcript_selection(&message, &snapshot.text)
+                    .unwrap_or_else(|| Selection::at(hit));
+                let (drag, selection) = SelectionDrag::start(&snapshot.text, previous, hit, event.click_count, event.modifiers.shift);
+                root.focus = Focus::List;
+                root.text_input.transcript_focus.as_ref().unwrap().focus(window);
+                root.text_input.transcript = Some(TranscriptSelection {
+                    message: message.clone(),
+                    layout: layout.clone(),
+                    selection,
+                    drag: Some(drag),
+                });
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(canvas(|_, _, _| (), move |_, (), _, cx| {
+                entity.update(cx, |root, _| {
+                    if let Some(state) = &mut root.text_input.transcript {
+                        if state.message == painted_message && state.layout.borrow().text == painted_layout.borrow().text {
+                            state.layout = painted_layout;
+                        }
+                    }
+                });
+            }).absolute().inset_0())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TranscriptSpan {
+    message: TranscriptMessage,
+    entity: Entity<RootView>,
+    layout: Rc<RefCell<TranscriptLayout>>,
+    range: Range<usize>,
+}
+
+impl TranscriptSpan {
+    pub(crate) fn paint_prose(&self, bounds: Bounds<Pixels>, lines: &[ShapedLine], height: Pixels, window: &mut Window, cx: &mut App) {
+        if !bounds.intersects(&window.content_mask().bounds) {
+            return;
+        }
+        let mut offset = 0;
+        let rows = lines.iter().enumerate().map(|(index, line)| {
+            let start = offset;
+            offset += line.len().min(self.range.len() - offset);
+            TextRow {
+                range: start..offset,
+                origin: bounds.origin + point(px(0.), height * index,
+                ),
+                layout: RowLayout::Prose(line.clone()),
+                line_start: start,
+                soft_end: index + 1 < lines.len(),
+            }
+        }).collect();
+        self.paint(bounds, Some(TextRows { rows, height }), window, cx);
+    }
+
+    pub(crate) fn has_selection(&self, cx: &App) -> bool {
+        self.entity.read(cx).transcript_selection(&self.message, &self.layout.borrow().text)
+            .is_some_and(|selection| !selection.range().is_empty())
+    }
+
+    pub(crate) fn atom(self, child: Div) -> Div {
+        child.relative().child(canvas(|_, _, _| (), move |bounds, (), window, cx| {
+            self.paint(bounds, None, window, cx);
+        }).absolute().inset_0())
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, rows: Option<TextRows>, window: &mut Window, cx: &mut App) {
+        let root = self.entity.read(cx);
+        let selection = root.transcript_selection(&self.message, &self.layout.borrow().text)
+            .filter(|_| window.is_window_active()
+                && root.text_input.transcript_focus.as_ref().is_some_and(|focus| focus.is_focused(window)));
+        if let Some(selection) = selection {
+            let range = selection.range();
+            let start = range.start.max(self.range.start);
+            let end = range.end.min(self.range.end);
+            if start < end {
+                let tint = rgba((Theme::current().accent << 8) | 0x59);
+                if let Some(rows) = &rows {
+                    rows.paint_selection(start - self.range.start..end - self.range.start, tint, window);
+                } else {
+                    window.paint_quad(fill(bounds, tint));
+                }
+            }
+        }
+        if bounds.intersects(&window.content_mask().bounds) {
+            let hit_bounds = bounds.intersect(&window.content_mask().bounds);
+            self.layout.borrow_mut().parts.push(TranscriptPart { range: self.range.clone(), bounds: hit_bounds, rows });
+        }
+    }
+}
+
+struct TranscriptSelection {
+    message: TranscriptMessage,
+    layout: Rc<RefCell<TranscriptLayout>>,
+    selection: Selection,
+    drag: Option<SelectionDrag>,
+}
+
 struct PaintedInput {
     field: InputField,
     text: SharedString,
     layout: TextLayout,
+    rows: TextRows,
     style: TextStyle,
+}
+
+struct InputSelection {
+    field: InputField,
+    text: String,
+    selection: Selection,
+    vertical_x: Option<Pixels>,
+}
+
+#[derive(Clone, Copy)]
+enum EditMenuAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+struct EditMenu {
+    field: InputField,
+    position: Point<Pixels>,
 }
 
 #[derive(Default)]
@@ -79,7 +493,19 @@ impl CaretBlink {
 #[derive(Default)]
 pub(crate) struct TextInput {
     composition: Option<Composition>,
+    #[cfg(any(windows, test))]
+    composition_ended: Option<(InputField, std::time::Instant)>,
     painted: Option<PaintedInput>,
+    transcript: Option<TranscriptSelection>,
+    transcript_focus: Option<FocusHandle>,
+    selection: Option<InputSelection>,
+    drag: Option<(InputField, SelectionDrag)>,
+    menu: Option<EditMenu>,
+    single_scroll: ScrollHandle,
+    composer_scroll: ScrollHandle,
+    reveal_caret: bool,
+    target: Option<InputField>,
+    filter: Option<String>,
     caret: CaretBlink,
     caret_timer: Option<Task<()>>,
 }
@@ -90,11 +516,32 @@ pub(crate) fn input_field(
     committed: &str,
     hint: &str,
     cx: &mut Context<RootView>,
-) -> Div {
+) -> Stateful<Div> {
+    input_field_with_filter(input, field, None, committed, hint, cx)
+}
+
+pub(crate) fn settings_filter_field(
+    input: &TextInput,
+    id: &str,
+    committed: &str,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    input_field_with_filter(input, InputField::SettingsFilter, Some(id), committed, "モデルを絞り込む", cx)
+}
+
+fn input_field_with_filter(
+    input: &TextInput,
+    field: InputField,
+    filter: Option<&str>,
+    committed: &str,
+    hint: &str,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    let active = input.target == Some(field) && (filter.is_none() || filter == input.filter.as_deref());
     let composition = input
         .composition
         .as_ref()
-        .filter(|value| value.field == field);
+        .filter(|value| value.field == field && active);
     let visible = composition.map_or(committed, |value| &value.text);
     let empty = visible.is_empty();
     let theme = Theme::current();
@@ -119,59 +566,87 @@ pub(crate) fn input_field(
         )]);
     }
     let layout = text.layout().clone();
-    let caret = composition.map_or(committed.len(), |value| value.selection.end);
+    let left_layout = layout.clone();
+    let right_layout = layout.clone();
+    let left_filter = filter.map(str::to_owned);
+    let right_filter = left_filter.clone();
     let entity = cx.entity();
+    let single_line = !matches!(field, InputField::Composer | InputField::Terminal);
+    let input_scroll = input.single_scroll.clone();
     div()
+        .id(("text-input", field as usize))
         .relative()
         .min_w_0()
-        .pr(px(2.))
+        .pr(px(3.))
         .cursor_text()
         .text_color(color)
-        .when(
-            !matches!(field, InputField::Composer | InputField::Terminal),
-            |input| input.whitespace_nowrap().overflow_hidden(),
-        )
-        .on_mouse_down(MouseButton::Left, cx.listener(|root, _, _, cx| {
-            root.reset_text_caret();
-            cx.notify();
-        }))
-        .child(text)
+        .when(single_line, |input| {
+            input.w_full().flex().whitespace_nowrap().overflow_x_scroll()
+                .when(active, |input| input.track_scroll(&input_scroll))
+        })
+        .when(field == InputField::Composer, |element| {
+            element.min_h(px(44.)).max_h(px(112.)).overflow_y_scroll()
+                .track_scroll(&input.composer_scroll)
+        })
+        .when(field != InputField::Terminal, |element| {
+            element
+                .on_mouse_down(MouseButton::Left, cx.listener(move |root, event, window, cx| {
+                    root.press_text_field(field, left_filter.as_deref(), &left_layout, event, window, cx);
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |root, event, window, cx| {
+                    root.press_text_field(field, right_filter.as_deref(), &right_layout, event, window, cx);
+                }))
+        })
+        .child(if single_line {
+            div().flex_shrink_0().pr(px(3.)).child(text)
+        } else {
+            div().min_w_0().child(text)
+        })
         .child(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, cx| {
-                    let root = entity.read(cx);
-                    let Some(focus) = root
-                        .focus_handle
-                        .as_ref()
-                        .filter(|focus| focus.is_focused(window))
-                    else {
-                        return;
-                    };
-                    if root.input_target() != Some(field) {
+                    if !active {
                         return;
                     }
-                    window.handle_input(
-                        focus,
-                        ElementInputHandler::new(bounds, entity.clone()),
-                        cx,
-                    );
-                    if root.text_input.caret.visible(field, window.is_window_active()) {
-                        let position = layout.position_for_index(caret)
-                            .unwrap_or(bounds.origin);
+                    let root = entity.read(cx);
+                    let Some(focus) = root.focus_handle.as_ref().filter(|focus| focus.is_focused(window)) else {
+                        return;
+                    };
+                    window.handle_input(focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                    let (_, selection, _) = root.current_input(field);
+                    let rows = TextRows::from_layout(&visible, &layout);
+                    let caret_position = rows.position(selection.head).unwrap_or(layout.bounds().origin);
+                    if window.is_window_active() {
+                        rows.paint_selection(selection.range(), rgba((theme.accent << 8) | 0x59), window);
+                    }
+                    if selection.range().is_empty() && root.text_input.caret.visible(field, window.is_window_active()) {
                         window.paint_quad(fill(
-                            Bounds::new(position, size(px(2.), layout.line_height())),
+                            Bounds::new(caret_position, size(px(2.), layout.line_height())),
                             rgb(theme.accent),
                         ));
                     }
                     let style = window.text_style();
-                    entity.update(cx, |root, _| {
-                        root.text_input.painted = Some(PaintedInput {
-                            field,
-                            text: visible,
-                            layout,
-                            style,
-                        });
+                    entity.update(cx, |root, cx| {
+                        let input = &mut root.text_input;
+                        if std::mem::take(&mut input.reveal_caret) {
+                            let scroll = if single_line { &input.single_scroll } else { &input.composer_scroll };
+                            let viewport = scroll.bounds();
+                            let offset = scroll.offset();
+                            let mut next = offset;
+                            if single_line {
+                                next.x += (viewport.right() - caret_position.x - px(3.)).min(px(0.))
+                                    + (viewport.left() - caret_position.x).max(px(0.));
+                            } else if field == InputField::Composer {
+                                next.y += (viewport.bottom() - caret_position.y - layout.line_height()).min(px(0.))
+                                    + (viewport.top() - caret_position.y).max(px(0.));
+                            }
+                            if next != offset {
+                                scroll.set_offset(next);
+                                cx.notify();
+                            }
+                        }
+                        input.painted = Some(PaintedInput { field, text: visible, layout, rows, style });
                     });
                 },
             )
@@ -230,6 +705,18 @@ impl RootView {
 
     pub(super) fn sync_text_input(&mut self, window: &Window, cx: &mut Context<Self>) {
         let target = self.platform_input_target(window);
+        let filter = self.settings.focused_filter.as_deref();
+        if self.text_input.target != target || self.text_input.filter.as_deref() != filter {
+            self.text_input.target = target;
+            self.text_input.filter = filter.map(str::to_owned);
+            self.text_input.single_scroll.set_offset(Point::default());
+            if self.text_input.selection.as_ref().is_some_and(|state| Some(state.field) != target) {
+                self.text_input.selection = None;
+            }
+            if self.text_input.menu.as_ref().is_some_and(|menu| Some(menu.field) != target) {
+                self.text_input.menu = None;
+            }
+        }
         if self
             .text_input
             .composition
@@ -276,6 +763,40 @@ impl RootView {
         self.composition_for(self.input_target()).is_some()
     }
 
+    pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            // GPUI maps VK_PROCESSKEY to the original key. The commit callback can
+            // clear the marked range before that key reaches the window listener.
+            let target = self.input_target();
+            self.text_input.composition_ended.take().is_some_and(|(field, at)| {
+                key == "enter" && target == Some(field)
+                    && cx.background_executor().now().saturating_duration_since(at) < IME_ENTER_GRACE
+            })
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            let _ = (key, cx);
+            false
+        }
+    }
+
+    pub(super) fn ime_key_up(&mut self) {
+        #[cfg(any(windows, test))]
+        {
+            self.text_input.composition_ended = None;
+        }
+    }
+
+    fn note_composition_end(&mut self, field: InputField, cx: &Context<Self>) {
+        #[cfg(any(windows, test))]
+        {
+            self.text_input.composition_ended = Some((field, cx.background_executor().now()));
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = (field, cx);
+    }
+
     fn composition_for(&self, field: Option<InputField>) -> Option<&Composition> {
         self.text_input
             .composition
@@ -301,54 +822,60 @@ impl RootView {
         }
     }
 
-    fn current_input(&self, field: InputField) -> (&str, Range<usize>, Option<Range<usize>>) {
+    fn current_input(&self, field: InputField) -> (&str, Selection, Option<Range<usize>>) {
         if let Some(value) = self.composition_for(Some(field)) {
             return (
                 &value.text,
-                value.selection.clone(),
+                Selection { anchor: value.selection.start, head: value.selection.end.into() },
                 Some(value.marked.clone()),
             );
         }
         let text = self.committed_input(field);
-        let all =
-            (matches!(field, InputField::Folder | InputField::Model) && self.picker.selected_all)
-                || (field == InputField::WorkspaceName && self.workspace_editor.as_ref().is_some_and(|editor| editor.selected_name));
-        (
-            text,
-            if all {
-                0..text.len()
-            } else {
-                text.len()..text.len()
-            },
-            None,
-        )
+        let initial_all = matches!(field, InputField::Folder | InputField::Model) && self.picker.selected_all;
+        let selection = if initial_all {
+            Selection::all(text)
+        } else {
+            self.text_input.selection.as_ref()
+                .filter(|state| state.field == field && state.text == text)
+                .map_or_else(|| Selection::at(text.len().into()), |state| state.selection)
+        };
+        (text, selection, None)
     }
 
-    fn edit_input(
-        &self,
-        field: InputField,
-        utf16: Option<Range<usize>>,
-        text: &str,
-    ) -> (String, usize) {
+    fn set_input_selection(&mut self, field: InputField, selection: Selection, vertical_x: Option<Pixels>) {
+        if matches!(field, InputField::Folder | InputField::Model) {
+            self.picker.selected_all = false;
+        }
+        let text = self.committed_input(field);
+        if self.text_input.selection.as_ref().is_some_and(|state| state.field == field && state.text == text) {
+            let state = self.text_input.selection.as_mut().unwrap();
+            state.selection = selection;
+            state.vertical_x = vertical_x;
+        } else {
+            self.text_input.selection = Some(InputSelection { field, text: text.to_owned(), selection, vertical_x });
+        }
+        self.text_input.reveal_caret = true;
+        self.reset_text_caret();
+    }
+
+    fn edit_input(&self, field: InputField, utf16: Option<Range<usize>>, text: &str) -> (String, usize) {
         let (current, selected, marked) = self.current_input(field);
-        let range = utf16
-            .map(|range| byte_range(current, range))
-            .or(marked)
-            .unwrap_or(selected);
-        let start = range.start;
-        let mut value = current.to_owned();
-        value.replace_range(range, text);
-        (value, start)
+        let range = utf16.map(|range| byte_range(current, range)).or(marked).unwrap_or_else(|| selected.range());
+        replace_range(current, range, text)
     }
 
     pub fn type_text(&mut self, text: &str) {
         if let Some(field) = self.input_target() {
-            let (value, _) = self.edit_input(field, None, text);
-            self.commit_input(field, value);
+            self.insert_input(field, text);
         }
     }
 
-    fn commit_input(&mut self, field: InputField, text: String) {
+    fn insert_input(&mut self, field: InputField, text: &str) {
+        let (value, start) = self.edit_input(field, None, text);
+        self.commit_input(field, value, start + text.len());
+    }
+
+    fn commit_input(&mut self, field: InputField, text: String, caret: usize) {
         self.reset_text_caret();
         self.text_input.composition = None;
         match field {
@@ -381,13 +908,336 @@ impl RootView {
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {
                     editor.draft.name = text;
-                    editor.selected_name = false;
                 }
             }
             InputField::Terminal if !text.is_empty() => {
                 self.write_terminal_input(text.as_bytes());
             }
             InputField::Terminal => {}
+        }
+        if field != InputField::Terminal {
+            self.set_input_selection(field, Selection::at(caret.into()), None);
+        }
+    }
+
+    fn press_text_field(
+        &mut self,
+        field: InputField,
+        filter: Option<&str>,
+        layout: &TextLayout,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
+        let same_field = self.input_target() == Some(field)
+            && (filter.is_none() || self.settings.focused_filter.as_deref() == filter);
+        match field {
+            InputField::Composer => self.focus_composer(),
+            InputField::Find => self.focus = Focus::Find,
+            InputField::FileFilter => self.focus_file_filter(),
+            InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
+            InputField::Model => self.focus_model_search(),
+            InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile => {
+                self.focus = Focus::Settings;
+                self.settings.search_focused = field == InputField::SettingsSearch;
+                self.settings.focused_filter = filter.map(str::to_owned);
+                self.hermes.editing = matches!(field, InputField::HermesHost | InputField::HermesProfile).then_some(field);
+            }
+            _ => {}
+        }
+        if self.input_target() != Some(field) {
+            return;
+        }
+        self.ensure_focus(cx).focus(window);
+        if !same_field {
+            self.text_input.selection = None;
+            self.text_input.composition = None;
+        }
+        let (text, previous, marked) = self.current_input(field);
+        let extend = same_field && event.modifiers.shift && event.button == MouseButton::Left;
+        let count = if event.button == MouseButton::Right { 1 } else { event.click_count };
+        let rows = TextRows::from_layout(text, layout);
+        let hit = rows.hit(event.position, count < 2 || extend);
+        let (drag, selection) = SelectionDrag::start(text, previous, hit, count, extend);
+        let select = if event.button == MouseButton::Right
+            && !previous.range().is_empty() && (previous.range().contains(&hit.byte) || hit.byte == previous.range().end)
+        {
+            previous
+        } else {
+            selection
+        };
+        if marked.is_some() {
+            self.commit_input(field, text.to_owned(), select.head.byte);
+        }
+        self.set_input_selection(field, select, None);
+        if event.button == MouseButton::Right {
+            self.text_input.menu = Some(EditMenu { field, position: event.position });
+            self.text_input.drag = None;
+        } else {
+            self.text_input.menu = None;
+            self.text_input.drag = Some((field, drag));
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn transcript_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.text_input.transcript_focus.get_or_insert_with(|| cx.focus_handle()).clone()
+    }
+
+    pub(super) fn clear_transcript_selection(&mut self) -> bool {
+        self.text_input.transcript.take().is_some()
+    }
+
+    fn transcript_selection(&self, message: &TranscriptMessage, text: &str) -> Option<Selection> {
+        self.text_input.transcript.as_ref()
+            .filter(|state| &state.message == message && state.layout.borrow().text.as_ref() == text)
+            .map(|state| state.selection)
+    }
+
+    fn drag_transcript(&mut self, point: Point<Pixels>) -> bool {
+        let Some(state) = &mut self.text_input.transcript else { return false };
+        let Some(drag) = &state.drag else { return false };
+        let layout = state.layout.borrow();
+        let Some(hit) = layout.hit(point, matches!(drag.unit, SelectionUnit::Character)) else { return false };
+        let selection = drag.selection(&layout.text, hit);
+        if selection == state.selection {
+            return false;
+        }
+        state.selection = selection;
+        true
+    }
+
+    pub(super) fn text_mouse_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        canvas(|_, _, _| (), move |_, (), window, _| {
+            let moving = entity.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
+                    moving.update(cx, |root, cx| {
+                        if root.drag_text_field(event.position) || root.drag_transcript(event.position) {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    entity.update(cx, |root, _| {
+                        root.text_input.drag = None;
+                        if let Some(state) = &mut root.text_input.transcript {
+                            state.drag = None;
+                        }
+                    });
+                }
+            });
+        }).absolute().inset_0()
+    }
+
+    fn drag_text_field(&mut self, point: Point<Pixels>) -> bool {
+        let Some((field, drag)) = &self.text_input.drag else { return false };
+        let (text, previous, _) = self.current_input(*field);
+        let Some(painted) = self.text_input.painted.as_ref()
+            .filter(|painted| painted.field == *field && painted.text.as_ref() == text) else { return false };
+        let next = drag.selection(text, painted.rows.hit(point, matches!(drag.unit, SelectionUnit::Character)));
+        if next == previous {
+            return false;
+        }
+        self.set_input_selection(*field, next, None);
+        true
+    }
+
+    pub(super) fn render_text_edit_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let menu = self.text_input.menu.as_ref()?;
+        let theme = Theme::current();
+        let field = menu.field;
+        let selected = !self.current_input(field).1.range().is_empty();
+        Some(deferred(anchored().anchor(Corner::TopLeft).position(menu.position)
+            .snap_to_window_with_margin(px(8.))
+            .child(div().id("text-edit-menu").occlude().min_w(px(136.)).p_1()
+                .rounded(crate::theme::R_SM).border_1().border_color(rgb(theme.line))
+                .bg(rgb(theme.card)).text_size(crate::theme::TEXT_SM)
+                .on_mouse_down_out(cx.listener(|root, _, _, cx| {
+                    root.text_input.menu = None;
+                    cx.notify();
+                }))
+                .children([
+                    ("切り取り", EditMenuAction::Cut, selected),
+                    ("コピー", EditMenuAction::Copy, selected),
+                    ("貼り付け", EditMenuAction::Paste, true),
+                    ("すべて選択", EditMenuAction::SelectAll, true),
+                ].into_iter().enumerate().map(|(index, (label, action, enabled))| {
+                    div().id(("text-edit-action", index)).px_2().py_1().rounded(crate::theme::R_SM)
+                        .text_color(rgb(if enabled { theme.fg[0] } else { theme.fg[2] }))
+                        .child(label).when(enabled, |item| {
+                            item.cursor_pointer().hover(|style| style.bg(rgb(theme.bg[2])))
+                                .on_click(cx.listener(move |root, _, _, cx| {
+                                    root.text_input.menu = None;
+                                    root.text_edit_action(field, action, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                        })
+                })))
+            ).with_priority(10))
+    }
+
+    pub(super) fn on_text_edit_key(&mut self, stroke: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        if stroke == "escape" && self.text_input.menu.take().is_some() {
+            return true;
+        }
+        if matches!(stroke, "ctrl-c" | "cmd-c")
+            && self.text_input.transcript_focus.as_ref().is_some_and(|focus| focus.is_focused(window))
+        {
+            if let Some(state) = &self.text_input.transcript {
+                let range = state.selection.range();
+                if !range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(state.layout.borrow().text[range].to_owned()));
+                }
+            }
+            return true;
+        }
+        let Some(field) = self.platform_input_target(window).filter(|field| {
+            self.pending_confirm.is_none() && *field != InputField::Terminal
+                && (*field != InputField::Composer || self.focus == Focus::Composer
+                    || matches!(stroke, "ctrl-v" | "cmd-v"))
+        }) else { return false };
+        let action = match stroke {
+            "ctrl-c" | "cmd-c" => Some(EditMenuAction::Copy),
+            "ctrl-x" | "cmd-x" => Some(EditMenuAction::Cut),
+            "ctrl-v" | "cmd-v" => Some(EditMenuAction::Paste),
+            "ctrl-a" | "cmd-a" => Some(EditMenuAction::SelectAll),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.text_input.menu = None;
+            self.text_edit_action(field, action, cx);
+            return true;
+        }
+        let (text, selection, _) = self.current_input(field);
+        let range = selection.range();
+        if field == InputField::Folder && text.is_empty() && matches!(stroke, "left" | "right" | "backspace") {
+            return false;
+        }
+        if matches!(stroke, "backspace" | "delete") {
+            let range = if range.is_empty() {
+                let at = selection.head.byte;
+                match stroke {
+                    "backspace" => previous_char(text, at)..at,
+                    _ => at..next_char(text, at),
+                }
+            } else {
+                range
+            };
+            if !range.is_empty() {
+                let (value, at) = replace_range(text, range, "");
+                self.commit_input(field, value, at);
+            }
+            return true;
+        }
+        let extend = stroke.split('-').any(|part| part == "shift");
+        let (key, by_word) = match stroke {
+            "left" | "shift-left" | "right" | "shift-right" => (stroke.rsplit('-').next().unwrap(), false),
+            "ctrl-left" | "ctrl-shift-left" | "ctrl-right" | "ctrl-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
+            #[cfg(target_os = "macos")]
+            "alt-left" | "alt-shift-left" | "alt-right" | "alt-shift-right" => (stroke.rsplit('-').next().unwrap(), true),
+            "up" | "shift-up" | "down" | "shift-down" if field == InputField::Composer => (stroke.rsplit('-').next().unwrap(), false),
+            #[cfg(target_os = "macos")]
+            "cmd-left" | "cmd-shift-left" => ("home", false),
+            #[cfg(target_os = "macos")]
+            "cmd-right" | "cmd-shift-right" => ("end", false),
+            "shift-up" => ("home", false),
+            "shift-down" => ("end", false),
+            "home" | "shift-home" | "end" | "shift-end" | "ctrl-home" | "ctrl-shift-home" | "ctrl-end" | "ctrl-shift-end" => (stroke.rsplit('-').next().unwrap(), false),
+            _ => return false,
+        };
+        let at = selection.head.byte;
+        let rows = self.text_input.painted.as_ref()
+            .filter(|value| value.field == field && value.text.as_ref() == text)
+            .map(|value| &value.rows);
+        let row_index = rows.and_then(|rows| rows.row_at(selection.head));
+        let mut vertical_x = None;
+        let caret = match key {
+            "left" if !extend && !range.is_empty() => range.start.into(),
+            "right" if !extend && !range.is_empty() => range.end.into(),
+            "left" => if by_word { word_left(text, at) } else { previous_char(text, at) }.into(),
+            "right" => {
+                let byte = if by_word { word_right(text, at) } else { next_char(text, at) };
+                let upstream = byte == at && selection.head.upstream || rows.zip(row_index)
+                    .is_some_and(|(rows, index)| rows.rows[index].soft_end && rows.rows[index].range.end == byte);
+                Caret { byte, upstream }
+            }
+            "home" if stroke.starts_with("ctrl-") => 0.into(),
+            "end" if stroke.starts_with("ctrl-") => text.len().into(),
+            "home" => rows.zip(row_index).map_or_else(
+                || paragraph_at(text, at).start.into(),
+                |(rows, index)| rows.rows[index].range.start.into()),
+            "end" => rows.zip(row_index).map_or_else(
+                || (at + text[at..].find('\n').unwrap_or(text.len() - at)).into(),
+                |(rows, index)| {
+                    let row = &rows.rows[index];
+                    Caret { byte: row.range.end, upstream: row.soft_end }
+                }),
+            _ => {
+                let Some((rows, index)) = rows.zip(row_index) else { return true };
+                let current = &rows.rows[index];
+                let x = self.text_input.selection.as_ref().and_then(|state| state.vertical_x)
+                    .unwrap_or_else(|| current.x(at) - current.origin.x);
+                vertical_x = Some(x);
+                let next = if key == "up" { index.checked_sub(1) } else { Some(index + 1) };
+                next.and_then(|index| rows.rows.get(index))
+                    .map_or_else(|| if key == "up" { 0.into() } else { text.len().into() },
+                        |row| row.hit(row.origin.x + x, true))
+            }
+        };
+        self.set_input_selection(field, selection.to(caret, extend), vertical_x);
+        true
+    }
+
+    fn text_edit_action(&mut self, field: InputField, action: EditMenuAction, cx: &mut Context<Self>) {
+        match action {
+            EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
+            EditMenuAction::Copy | EditMenuAction::Cut => {
+                let (text, selection, _) = self.current_input(field);
+                let range = selection.range();
+                if !range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text[range.clone()].to_owned()));
+                    if matches!(action, EditMenuAction::Cut) {
+                        let (value, at) = replace_range(text, range, "");
+                        self.commit_input(field, value, at);
+                    }
+                }
+            }
+            EditMenuAction::Paste => {
+                #[cfg(windows)]
+                let image = (field == InputField::Composer).then(crate::windows_clipboard::read_image).flatten();
+                #[cfg(not(windows))]
+                let image: Option<ClipboardItem> = None;
+                let Some(item) = image.or_else(|| cx.read_from_clipboard()) else { return };
+                if field == InputField::Composer {
+                    let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+                    let images_supported = self.composer_supports_images();
+                    if images_supported || item.text().is_none() {
+                        match self.composer.attach_clipboard(&home, &item, images_supported) {
+                            Ok(false) => {}
+                            Ok(true) => { self.last_error = None; return; }
+                            Err(error) => { self.last_error = Some(error); return; }
+                        }
+                    }
+                }
+                if let Some(text) = item.text() {
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    if field == InputField::Composer {
+                        self.insert_input(field, &text);
+                    } else {
+                        self.insert_input(field, &text.replace('\n', " "));
+                    }
+                }
+            }
         }
     }
 }
@@ -414,8 +1264,8 @@ impl EntityInputHandler for RootView {
     ) -> Option<UTF16Selection> {
         let (text, selection, _) = self.current_input(self.platform_input_target(window)?);
         Some(UTF16Selection {
-            range: utf16_range(text, selection),
-            reversed: false,
+            range: utf16_range(text, selection.range()),
+            reversed: selection.head.byte < selection.anchor,
         })
     }
 
@@ -436,7 +1286,8 @@ impl EntityInputHandler for RootView {
             .take()
             .filter(|value| Some(value.field) == target)
         {
-            self.commit_input(value.field, value.text);
+            self.note_composition_end(value.field, cx);
+            self.commit_input(value.field, value.text, value.selection.end);
             cx.notify();
         }
     }
@@ -451,11 +1302,15 @@ impl EntityInputHandler for RootView {
         if let Some(field) = self.platform_input_target(window) {
             let composition = self.composition_for(Some(field));
             // A platform can clear preedit with an empty replacement.
-            if range.is_none() && text.is_empty() && composition.is_none() {
+            if range.is_none() && text.is_empty() && composition.is_none()
+                && self.current_input(field).1.range().is_empty() {
                 return;
             }
-            let (value, _) = self.edit_input(field, range, text);
-            self.commit_input(field, value);
+            if composition.is_some() {
+                self.note_composition_end(field, cx);
+            }
+            let (value, start) = self.edit_input(field, range, text);
+            self.commit_input(field, value, start + text.len());
             cx.notify();
         }
     }
@@ -472,7 +1327,11 @@ impl EntityInputHandler for RootView {
             return;
         };
         self.reset_text_caret();
+        self.text_input.reveal_caret = true;
         if text.is_empty() {
+            if self.composition_for(Some(field)).is_some() {
+                self.note_composition_end(field, cx);
+            }
             self.text_input.composition = None;
         } else {
             let (value, start) = self.edit_input(field, range, text);
@@ -508,10 +1367,12 @@ impl EntityInputHandler for RootView {
         let bytes = byte_range(text, range);
         let line_height = painted.layout.line_height();
         let (start, end) = if painted.text.as_ref() == text {
-            (
-                painted.layout.position_for_index(bytes.start),
-                painted.layout.position_for_index(bytes.end),
-            )
+            let selection = self.current_input(field).1;
+            let position = |byte: usize| {
+                let caret = if byte == selection.head.byte { selection.head } else { byte.into() };
+                painted.rows.position(caret)
+            };
+            (position(bytes.start), position(bytes.end))
         } else {
             // XIM asks for candidate geometry immediately after delivering preedit.
             let style = &painted.style;
@@ -564,9 +1425,74 @@ impl EntityInputHandler for RootView {
         if painted.text.as_ref() != text {
             return None;
         }
-        let byte = painted.layout.index_for_position(position).ok()?;
+        let byte = painted.rows.hit(position, true).byte;
         text.get(..byte).map(|prefix| prefix.encode_utf16().count())
     }
+}
+
+fn replace_range(text: &str, range: Range<usize>, replacement: &str) -> (String, usize) {
+    let start = range.start;
+    let mut value = text.to_owned();
+    value.replace_range(range, replacement);
+    (value, start)
+}
+
+fn previous_char(text: &str, at: usize) -> usize {
+    text[..at].char_indices().next_back().map_or(0, |(index, _)| index)
+}
+
+fn next_char(text: &str, at: usize) -> usize {
+    at + text[at..].chars().next().map_or(0, char::len_utf8)
+}
+
+#[derive(PartialEq, Eq)]
+enum WordClass { Space, Letter, Han, Hiragana, Katakana, Hangul, Symbol }
+
+fn word_class(ch: char) -> WordClass {
+    match ch {
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}' => WordClass::Han,
+        '\u{3041}'..='\u{309f}' => WordClass::Hiragana,
+        '\u{30a1}'..='\u{30fa}' | '\u{30fc}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}' => WordClass::Katakana,
+        '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7af}' => WordClass::Hangul,
+        _ if ch.is_whitespace() => WordClass::Space,
+        _ if ch.is_alphanumeric() || ch == '_' => WordClass::Letter,
+        _ => WordClass::Symbol,
+    }
+}
+
+fn word_at(text: &str, at: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let at = if at == text.len() { previous_char(text, at) } else { at };
+    let ch = text[at..].chars().next().unwrap();
+    let class = word_class(ch);
+    let end = at + ch.len_utf8();
+    if matches!(class, WordClass::Symbol | WordClass::Space) {
+        return at..end;
+    }
+    let start = text[..at].char_indices().rev().take_while(|&(_, ch)| word_class(ch) == class)
+        .last().map_or(at, |(i, _)| i);
+    let end = end + text[end..].chars().take_while(|&ch| word_class(ch) == class)
+        .map(char::len_utf8).sum::<usize>();
+    start..end
+}
+
+fn word_left(text: &str, at: usize) -> usize {
+    let left = text[..at].trim_end_matches(char::is_whitespace);
+    if left.is_empty() { 0 } else { word_at(text, previous_char(text, left.len())).start }
+}
+
+fn word_right(text: &str, at: usize) -> usize {
+    if at == text.len() { return at }
+    let end = if text[at..].starts_with(char::is_whitespace) { at } else { word_at(text, at).end };
+    text.len() - text[end..].trim_start_matches(char::is_whitespace).len()
+}
+
+fn paragraph_at(text: &str, at: usize) -> Range<usize> {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
+    start..end
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -623,10 +1549,170 @@ mod tests {
         assert!(!caret.visible(InputField::Find, true));
     }
 
+    #[test]
+    fn click_drag_and_shift_click_keep_a_directed_selection() {
+        let text = "alpha beta";
+        let (drag, click) = SelectionDrag::start(text, Selection::at(0.into()), 6.into(), 1, false);
+        assert_eq!(click.range(), 6..6);
+        let backwards = drag.selection(text, 2.into());
+        assert_eq!(backwards.range(), 2..6);
+        assert_eq!(backwards.head.byte, 2);
+        let (_, extend) = SelectionDrag::start(text, backwards, 10.into(), 1, true);
+        assert_eq!(extend.range(), 6..10);
+    }
+
+    #[test]
+    fn double_click_selects_a_word_by_script_and_triple_click_selects_a_paragraph() {
+        let text = "alpha 日本語でテスト。\nbeta";
+        let start = Selection::at(0.into());
+        let (drag, word) = SelectionDrag::start(text, start, 9.into(), 2, false);
+        assert_eq!(&text[word.range()], "日本語");
+        assert_eq!(&text[drag.selection(text, 21.into()).range()], "日本語でテスト");
+        assert_eq!(&text[drag.selection(text, 2.into()).range()], "alpha 日本語");
+        let (_, line) = SelectionDrag::start(text, start, 18.into(), 3, false);
+        assert_eq!(&text[line.range()], "alpha 日本語でテスト。\n");
+    }
+
+    #[gpui::test]
+    fn mouse_selection_and_clipboard_use_the_active_field(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("alpha beta");
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let (start, end) = view.read_with(cx, |root, _| {
+            let rows = &root.text_input.painted.as_ref().unwrap().rows;
+            let mut start = rows.position(0.into()).unwrap();
+            let mut end = rows.position(5.into()).unwrap();
+            start.y += rows.height / 2.;
+            end.y = start.y;
+            (start, end)
+        });
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_keystrokes("ctrl-c");
+        cx.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("alpha"));
+        });
+        cx.simulate_keystrokes("ctrl-x");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, " beta"));
+        cx.simulate_keystrokes("end ctrl-v");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, " betaalpha"));
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_keystrokes("ctrl-v home shift-end ctrl-x");
+        view.read_with(cx, |root, _| {
+            assert!(root.palette.open);
+            assert!(root.palette.query.is_empty());
+            assert_eq!(root.composer.draft, " betaalpha");
+        });
+        cx.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("alpha"));
+        });
+    }
+
+    #[gpui::test]
+    fn keyboard_movement_and_selection_follow_visual_wraps(cx: &mut TestAppContext) {
+        let draft = "alpha beta gamma delta ".repeat(10) + "\nlast line";
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft(draft.clone());
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let (first_end, second_start, third_start) = view.read_with(cx, |root, _| {
+            let rows = &root.text_input.painted.as_ref().unwrap().rows.rows;
+            assert!(rows[0].soft_end && rows[1].soft_end);
+            (rows[0].range.end, rows[1].range.start, rows[2].range.start)
+        });
+        let read_selection = |cx: &_| view.read_with(cx, |root, _| root.current_input(InputField::Composer).1);
+
+        cx.simulate_keystrokes("ctrl-home ctrl-right shift-right");
+        assert_eq!(read_selection(cx).range(), 6..7);
+        cx.simulate_keystrokes("left ctrl-left end");
+        assert_eq!(read_selection(cx).head, Caret { byte: first_end, upstream: true });
+        cx.simulate_keystrokes("home down shift-down");
+        assert_eq!(read_selection(cx).range(), second_start..third_start);
+        cx.simulate_keystrokes("shift-up");
+        assert_eq!(read_selection(cx).head.byte, second_start);
+        cx.simulate_keystrokes("ctrl-home shift-end delete");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, draft[first_end..]));
+    }
+
+    #[gpui::test]
+    fn transcript_copies_a_selection_across_markdown_blocks(cx: &mut TestAppContext) {
+        use hisyocode_core::session::{TurnItem, TurnStatus};
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = super::super::tests::session("selection", "Selection", TurnStatus::Completed);
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: "# Heading\n\nBody\n\n```sh\necho value\n```".into(),
+            });
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let code = cx.debug_bounds("transcript-code-text").unwrap();
+        let start = point(code.left() + px(14.), code.top() + px(12.));
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(point(code.left(), code.top() - px(180.)), MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(start, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_keystrokes("ctrl-c");
+        cx.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("Heading\nBody\n"));
+        });
+        view.read_with(cx, |root, _| assert!(root.composer.draft.is_empty()));
+    }
+
+    #[gpui::test]
+    fn ime_replaces_a_reversed_selection_and_leaves_caret_at_commit(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("a🙂z");
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_keystrokes("left shift-left");
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        cx.update(|window, cx| {
+            let selection = input.selected_text_range(false, window, cx).unwrap();
+            assert_eq!(selection.range, 1..3);
+            assert!(selection.reversed);
+            input.replace_and_mark_text_in_range(None, "に", Some(1..1), window, cx);
+            assert_eq!(input.marked_text_range(window, cx), Some(1..2));
+            input.replace_text_in_range(None, "日本", window, cx);
+            assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 3..3);
+            assert!(input.marked_text_range(window, cx).is_none());
+            let mut actual = None;
+            assert_eq!(input.text_for_range(0..4, &mut actual, window, cx).as_deref(), Some("a日本z"));
+        });
+        cx.simulate_keystrokes("b");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "a日本bz"));
+        cx.update(|window, cx| {
+            input.replace_text_in_range(Some(1..4), "🙂", window, cx);
+            assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 3..3);
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.update(|window, cx| {
+            input.replace_text_in_range(None, "再", window, cx);
+        });
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "再"));
+    }
+
     #[gpui::test]
     fn ime_marks_updates_and_commits_without_sending(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(Vec::new());
+            let session = super::super::tests::session("ime", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
             root.composer.set_draft("🙂 ");
             root.focus = Focus::Composer;
             root
@@ -675,10 +1761,23 @@ mod tests {
             input.replace_text_in_range(None, "日本語", window, cx);
             assert_eq!(input.marked_text_range(window, cx), None);
         });
+        cx.simulate_keystrokes("enter");
         assert_eq!(
             view.read_with(cx, |root, _| root.composer.draft.clone()),
             "🙂 日本語"
         );
+        view.read_with(cx, |root, _| {
+            assert!(!root.is_fresh_thread());
+            assert!(root.last_error.is_none());
+            assert!(root.queue.threads.is_empty());
+        });
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(view.read_with(cx, |root, _| root.composer.draft.clone()), "🙂 日本語\n");
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.queue_items().len(), 1);
+            assert_eq!(root.queue_items()[0].text, "🙂 日本語");
+        });
     }
 
     #[gpui::test]
