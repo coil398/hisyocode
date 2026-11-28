@@ -37,7 +37,7 @@ pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_c
     load_owned_thread(home, id, supervisor).map(|(session, _)| session)
 }
 
-fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<(Session, bool)> {
+pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<(Session, bool)> {
     let mut session = event_replay::replay_with_supervisor(home, id, supervisor).ok()?;
     if session.title.is_none() {
         session.title = hisyocode_core::titles::suggest(&session);
@@ -73,18 +73,6 @@ pub struct SessionList {
     detail: Option<(usize, Session)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DetailRequest {
-    pub key: ThreadKey,
-    id: String,
-}
-
-impl DetailRequest {
-    pub fn load(&self, home: &Path, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<Session> {
-        load_thread(home, &self.id, supervisor)
-    }
-}
-
 impl SessionList {
     pub fn new(sessions: Vec<Session>) -> Self {
         Self { sessions, selected: None, reconnectable: BTreeSet::new(), detail: None }
@@ -97,16 +85,6 @@ impl SessionList {
             }
             self.selected = Some(index);
         }
-    }
-
-    pub(crate) fn detail_request(&self) -> Option<DetailRequest> {
-        let session = self.sessions.get(self.selected?)?;
-        let id = session.id.0.clone();
-        Some(DetailRequest { key: ThreadKey::of(session), id })
-    }
-
-    pub(crate) fn has_detail(&self) -> bool {
-        self.detail.as_ref().is_some_and(|(index, _)| self.selected == Some(*index))
     }
 
     pub(crate) fn take_detail(&mut self) -> Option<Session> {
@@ -125,6 +103,10 @@ impl SessionList {
         }
     }
 
+    pub(crate) fn selected_summary(&self) -> Option<&Session> {
+        self.sessions.get(self.selected?)
+    }
+
     pub fn selected_session_mut(&mut self) -> Option<&mut Session> {
         let index = self.selected?;
         match &mut self.detail {
@@ -138,18 +120,11 @@ impl SessionList {
     }
 }
 
-pub(crate) fn session_detail(
+pub(crate) fn session_detail_header(
     session: &Session,
     sessions: &[Session],
-    expand_all: bool,
-    find_hit: Option<(u32, usize)>,
-    find_query: Option<&str>,
-    expanded: &BTreeSet<(u32, usize)>,
-    expanded_groups: &BTreeSet<(u32, usize)>,
-    expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
-    markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     cx: &mut Context<crate::root::RootView>,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let theme = crate::theme::Theme::current();
     let mut body = div()
         .id("session-detail")
@@ -177,67 +152,140 @@ pub(crate) fn session_detail(
                 })),
         );
     }
+    body
+}
+
+pub(crate) fn session_detail(
+    session: &Session,
+    sessions: &[Session],
+    expand_all: bool,
+    find_hit: Option<(u32, usize)>,
+    find_query: Option<&str>,
+    expanded: &BTreeSet<(u32, usize)>,
+    expanded_groups: &BTreeSet<(u32, usize)>,
+    expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
+    markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
+    cx: &mut Context<crate::root::RootView>,
+) -> impl IntoElement {
+    let rows = transcript_rows(session, expand_all, find_hit, expanded_groups);
+    session_detail_header(session, sessions, cx).child(render_rows(
+        session, &rows, expand_all, find_hit, find_query, expanded, expanded_reasoning,
+        markdown_cache, cx,
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TranscriptRow {
+    Item(usize, usize),
+    Tools(usize, Range<usize>, bool),
+    Tool(usize, usize),
+}
+
+impl TranscriptRow {
+    pub(crate) fn matches(&self, session: &Session, hit: (u32, usize)) -> bool {
+        match self {
+            Self::Item(turn, item) | Self::Tool(turn, item) =>
+                (session.turns[*turn].index, *item) == hit,
+            Self::Tools(turn, range, open) =>
+                !open && session.turns[*turn].index == hit.0 && range.contains(&hit.1),
+        }
+    }
+}
+
+pub(crate) fn transcript_rows(
+    session: &Session,
+    expand_all: bool,
+    find_hit: Option<(u32, usize)>,
+    expanded_groups: &BTreeSet<(u32, usize)>,
+) -> Vec<TranscriptRow> {
+    let mut rows = Vec::new();
+    for (turn_index, turn) in session.turns.iter().enumerate() {
+        for segment in timeline_segments(&turn.items) {
+            match segment {
+                TimelineSegment::Item(index) => rows.push(TranscriptRow::Item(turn_index, index)),
+                TimelineSegment::Tools(range) => {
+                    let hit = find_hit.is_some_and(|(t, i)| t == turn.index && range.contains(&i));
+                    let open = hit || (expand_all ^ expanded_groups.contains(&(turn.index, range.start)));
+                    rows.push(TranscriptRow::Tools(turn_index, range.clone(), open));
+                    if open {
+                        rows.extend(range.filter(|&index| tool_view::is_tool(&turn.items[index]))
+                            .map(|index| TranscriptRow::Tool(turn_index, index)));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+pub(crate) fn render_rows(
+    session: &Session,
+    rows: &[TranscriptRow],
+    expand_all: bool,
+    find_hit: Option<(u32, usize)>,
+    find_query: Option<&str>,
+    expanded: &BTreeSet<(u32, usize)>,
+    expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
+    markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
+    cx: &mut Context<crate::root::RootView>,
+) -> gpui::Div {
+    let theme = crate::theme::Theme::current();
     let mono = markdown_cache.borrow().monospace(cx);
     let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
     let mut frame = markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let editable = !session.id.0.starts_with('@');
-    for turn in &session.turns {
-        let interrupted = interrupted_message_index(turn);
-        for segment in timeline_segments(&turn.items) {
-            match segment {
-                TimelineSegment::Item(index) => {
-                    let item = &turn.items[index];
-                    let key = (turn.index, index);
-                    let hit = find_hit == Some(key);
-                    if let TurnItem::Reasoning { text } = item {
-                        body = body.child(reasoning_block(turn, index, text, hit, find_query, expanded_reasoning, theme, cx));
-                    } else {
-                        let document = match item {
-                            TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text } =>
-                                markdown_cache.borrow_mut().document(&mut frame, key, text),
-                            _ => None,
-                        };
-                        body = append_turn_item(body, turn.index, index, item, theme, hit, find_query,
-                            expanded, interrupted == Some(index), editable, &markdown, document.as_deref(), cx);
-                    }
+    let mut body = div().flex().flex_col().w_full().min_w_0().gap(crate::theme::SP_4);
+    for row in rows {
+        match row {
+            TranscriptRow::Item(turn_index, index) => {
+                let turn = &session.turns[*turn_index];
+                let index = *index;
+                let item = &turn.items[index];
+                let key = (turn.index, index);
+                let hit = find_hit == Some(key);
+                if let TurnItem::Reasoning { text } = item {
+                    body = body.child(reasoning_block(turn, index, text, hit, find_query, expanded_reasoning, theme, cx));
+                } else {
+                    let document = match item {
+                        TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text } =>
+                            markdown_cache.borrow_mut().document(&mut frame, key, text),
+                        _ => None,
+                    };
+                    body = append_turn_item(body, turn.index, index, item, theme, hit, find_query,
+                        expanded, interrupted_message_index(turn) == Some(index), editable,
+                        &markdown, document.as_deref(), cx);
                 }
-                TimelineSegment::Tools(range) => {
-                    let key = (turn.index, range.start);
-                    let tools = range.clone().filter(|&index| tool_view::is_tool(&turn.items[index]));
-                    let tool_count = tools.clone().count();
-                    let hit = find_hit.is_some_and(|(t, i)| t == turn.index && range.contains(&i));
-                    let open = hit || (expand_all ^ expanded_groups.contains(&key));
-                    let failed = tools.clone()
-                        .filter(|&index| matches!(command_status_in_turn(&turn.items[index], &turn.status),
-                            Some(CommandStatus::Failed(_) | CommandStatus::Rejected)))
-                        .count();
-                    let mut title = format!("ツール {tool_count} 件");
-                    if let Some(activity) = tool_view::current_activity(turn, range) {
-                        title.push_str(" · ");
-                        title.push_str(&activity.label(false));
-                    }
-                    let summary = if failed == 0 { String::new() } else { format!("失敗 {failed} 件") };
-                    body = body.child(disclosure(
-                        format!("tool-group-{}-{}", turn.index, key.1),
-                        open,
-                        ">_",
-                        title,
-                        summary,
-                        if failed > 0 { theme.danger } else { theme.fg[1] },
-                        theme,
-                        cx,
-                        move |root| root.toggle_tool_group(key),
-                    ));
-                    if open {
-                        body = body.child(div().flex().flex_col().gap_1().w_full().min_w_0().pl_3()
-                            .children(tools.map(|index| {
-                                let key = (turn.index, index);
-                                let hit = find_hit == Some(key);
-                                tool_row(key, &turn.items[index], &turn.status,
-                                    hit || (expand_all ^ expanded.contains(&key)), hit, find_query, theme, cx)
-                            })));
-                    }
+            }
+            TranscriptRow::Tools(turn_index, range, open) => {
+                let turn = &session.turns[*turn_index];
+                let key = (turn.index, range.start);
+                let tools = range.clone().filter(|&index| tool_view::is_tool(&turn.items[index]));
+                let tool_count = tools.clone().count();
+                let failed = tools.filter(|&index| matches!(
+                    command_status_in_turn(&turn.items[index], &turn.status),
+                    Some(CommandStatus::Failed(_) | CommandStatus::Rejected)
+                )).count();
+                let mut title = format!("ツール {tool_count} 件");
+                if let Some(activity) = tool_view::current_activity(turn, range.clone()) {
+                    title.push_str(" · ");
+                    title.push_str(&activity.label(false));
                 }
+                let summary = if failed == 0 { String::new() } else { format!("失敗 {failed} 件") };
+                body = body.child(disclosure(
+                    format!("tool-group-{}-{}", turn.index, key.1),
+                    *open, ">_", title, summary,
+                    if failed > 0 { theme.danger } else { theme.fg[1] },
+                    theme, cx, move |root| root.toggle_tool_group(key),
+                ));
+            }
+            TranscriptRow::Tool(turn_index, index) => {
+                let turn = &session.turns[*turn_index];
+                let key = (turn.index, *index);
+                let hit = find_hit == Some(key);
+                body = body.child(div().w_full().min_w_0().pl_3().child(tool_row(
+                    key, &turn.items[*index], &turn.status,
+                    hit || (expand_all ^ expanded.contains(&key)), hit, find_query, theme, cx,
+                )));
             }
         }
     }
