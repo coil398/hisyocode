@@ -528,6 +528,9 @@ pub trait Live: Send + Sync {
     fn set_goal(&self, _objective: &str) -> Result<(), AgentError> {
         Err(AgentError::Unsupported { op: "goal".into() })
     }
+    fn set_permission_mode(&self, _mode: &PermissionMode) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported { op: "permission mode".into() })
+    }
     fn compact(&self) -> Result<(), AgentError> {
         Err(AgentError::Unsupported { op: "compact".into() })
     }

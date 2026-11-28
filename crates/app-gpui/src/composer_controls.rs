@@ -418,10 +418,12 @@ impl RootView {
     }
 
     pub(super) fn composer_turn_options(&self) -> TurnOptions {
-        self.displayed_key()
-            .and_then(|key| self.turn_options.get(&key))
-            .cloned()
-            .unwrap_or_default()
+        let Some(key) = self.displayed_key() else { return TurnOptions::default(); };
+        let mut options = self.turn_options.get(&key).cloned().unwrap_or_default();
+        if let Some(mode) = self.saved_thread_permission(&key) {
+            options.permission_mode = Some(mode);
+        }
+        options
     }
 
     pub(crate) fn current_model_id(&self) -> Option<String> {
@@ -528,17 +530,50 @@ impl RootView {
         self.new_composer()
             || self
                 .thread_provider_location()
-                .is_some_and(|(id, _)| matches!(id.as_str(), "codex" | "claude"))
+                .is_some_and(|(id, _)| hisyocode_core::mode_filter::declared_for(id.as_str()).is_some())
     }
 
     pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
         if self.new_composer() {
             self.composer.permission = mode;
             self.remember_fresh_choice();
-        } else if self.can_change_permission() {
-            if let Some(key) = self.displayed_key() {
-                self.turn_options.entry(key).or_default().permission_mode = Some(mode);
-            }
+            return;
+        }
+        if !self.can_change_permission() || !self.composer_permissions().contains(&mode) {
+            return;
+        }
+        let Some(key) = self.displayed_key() else { return; };
+        let active = if let Some((remote, id)) = self.selected_remote() {
+            remote.panel.thread_info(id.as_str())
+                .filter(|thread| !thread.status.is_exited())
+                .map(|thread| (remote.panel.client(), thread.thread_id.clone()))
+        } else {
+            self.list.selected_session().and_then(|session| self.live.thread_info(&session.id.0))
+                .filter(|thread| !thread.status.is_exited())
+                .map(|thread| (self.live.client(), thread.thread_id.clone()))
+        };
+        if let Some((agent, thread)) = active {
+            self.last_error = self.queue_remote(move || {
+                agent.set_permission_mode(&thread, &mode)?;
+                Ok(Box::new(move |root| {
+                    root.save_thread_permission(key, mode);
+                    Ok(())
+                }))
+            }).err();
+        } else {
+            self.save_thread_permission(key, mode);
+        }
+    }
+
+    pub(super) fn saved_thread_permission(&self, key: &ThreadKey) -> Option<PermissionMode> {
+        self.sidebar.store.threads.get(key)?.permission_mode.clone()
+    }
+
+    fn save_thread_permission(&mut self, key: ThreadKey, mode: PermissionMode) {
+        let saved = &mut self.sidebar.store.threads.entry(key).or_default().permission_mode;
+        if saved.as_ref() != Some(&mode) {
+            *saved = Some(mode);
+            self.sidebar.persist_now();
         }
     }
 
@@ -1300,7 +1335,9 @@ impl RootView {
                 let sent = LivePanel::send_input(&agent, &thread, &text, &images);
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
-                    let workspace_result = root.record_workspace(workspace, ThreadKey(format!("@{remote_id}:{}", thread.0)));
+                    let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
+                    root.save_thread_permission(key.clone(), params.permission_mode);
+                    let workspace_result = root.record_workspace(workspace, key);
                     if let Some(effort) = params.effort {
                         root.launched_efforts.insert(thread.0.clone(), effort);
                     }
@@ -1344,7 +1381,7 @@ impl RootView {
         self.live.refresh();
         self.live.cwd = params.cwd.display().to_string();
         self.live.model = params.model.clone().unwrap_or_default();
-        self.live.permission = params.permission_mode;
+        self.live.permission = params.permission_mode.clone();
         self.live.selected_location = self.live.locations.iter().position(|place| *place == params.location).unwrap_or(0);
         if let Some(index) = self
             .live
@@ -1367,6 +1404,7 @@ impl RootView {
         self.provisional_owned.insert(id.0.clone(), meta.clone());
         let session = self.provisional_session(&meta);
         let key = ThreadKey::of(&session);
+        self.save_thread_permission(key.clone(), params.permission_mode);
         self.list.sessions.push(session);
         let workspace_result = self.record_workspace(workspace, key.clone());
         self.finish_fresh_thread();
@@ -1496,6 +1534,44 @@ mod tests {
         let mut script = FakeScript::new("native");
         script.provider_id = Some("codex".into());
         LivePanel::fake(script)
+    }
+
+    #[gpui::test]
+    fn provider_rows_keep_equal_height_below_location_in_light_and_dark(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.live = fake_live();
+            root.open_new_thread().unwrap();
+            let location = Location::Wsl { distro: "Ubuntu-with-a-long-name".into() };
+            root.new_thread.location = location.clone();
+            catalog(&mut root, "codex", location.clone(), vec![model("ready", "Ready", true)]);
+            for provider in ["agy", "claude"] {
+                root.models.entries.push(ModelList {
+                    provider: provider.into(),
+                    location: location.clone(),
+                    models: Vec::new(),
+                    state: ModelState::Unavailable,
+                    failure: Some("not_installed".into()),
+                    fetched_at_ms: None,
+                });
+            }
+            root.open_model_picker();
+            root
+        });
+        for (light, width) in [(false, 1024.), (true, 520.)] {
+            cx.simulate_resize(gpui::size(px(width), px(720.)));
+            view.update(cx, |root, _| root.settings.light = light);
+            cx.update(|window, cx| window.draw(cx).clear());
+            let place = cx.debug_bounds("model-picker-place").unwrap();
+            let mut rows = ["picker-provider-agy", "picker-provider-claude", "picker-provider-codex"]
+                .map(|id| cx.debug_bounds(id).unwrap());
+            rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+            for row in rows {
+                assert_eq!(row.size.height, px(42.));
+                assert!(row.top() >= place.bottom());
+            }
+            assert!(rows.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
+        }
     }
 
     #[test]

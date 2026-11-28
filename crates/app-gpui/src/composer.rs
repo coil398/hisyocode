@@ -468,7 +468,6 @@ impl Composer {
             .min_w(px(0.))
             .px(crate::theme::SP_3)
             .py(crate::theme::SP_3)
-            .mb(crate::theme::SP_4)
             .rounded(crate::theme::R_LG)
             .bg(rgb(theme.card))
             .border_1()

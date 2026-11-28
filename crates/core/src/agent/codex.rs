@@ -131,6 +131,7 @@ struct LiveState {
     decisions: HashMap<String, ApprovalDecision>,
     unknown: AtomicU64,
     stopped: bool,
+    permission_mode: Option<PermissionMode>,
 }
 
 struct PendingApproval {
@@ -153,6 +154,13 @@ impl Live for CodexLive {
     }
 
     fn supports_images(&self) -> bool { true }
+
+    fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
+        let mut state = lock(&self.state);
+        if state.stopped { return Err(AgentError::NotRunning); }
+        state.permission_mode = Some(mode.clone());
+        Ok(())
+    }
 
     fn send(&self, text: &str) -> Result<(), AgentError> {
         self.start_turn(text)
@@ -346,8 +354,9 @@ impl CodexLive {
         if let Some(model) = &options.model {
             params["model"] = json!(model);
         }
-        if let Some(mode) = &options.permission_mode {
-            let (approval, sandbox) = permission_policy(mode);
+        let mode = options.permission_mode.clone().or_else(|| lock(&self.state).permission_mode.clone());
+        if let Some(mode) = mode {
+            let (approval, sandbox) = permission_policy(&mode);
             let sandbox = match sandbox {
                 "read-only" => "readOnly",
                 "workspace-write" => "workspaceWrite",
@@ -437,6 +446,7 @@ fn start_live(
         decisions: HashMap::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
+        permission_mode: None,
     }));
 
     let pump_rpc = Arc::clone(&rpc);
@@ -2193,6 +2203,7 @@ mod tests {
             decisions: HashMap::new(),
             unknown: AtomicU64::new(0),
             stopped: false,
+            permission_mode: None,
         }));
         let pump_rpc = Arc::clone(&rpc);
         let pump_state = Arc::clone(&state);

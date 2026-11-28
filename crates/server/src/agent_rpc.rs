@@ -216,6 +216,7 @@ pub fn dispatch(
         "agent.resume" => resume(supervisor, id, body),
         "agent.send" => send(supervisor, id, body),
         "agent.sendPrompt" => send_prompt(supervisor, id, body),
+        "agent.setPermissionMode" => set_permission_mode(supervisor, id, body),
         "agent.answerInput" => answer_input(supervisor, id, body),
         "agent.setGoal" => set_goal(supervisor, id, body),
         "agent.compact" => thread_op(supervisor, id, body, |sup, tid| sup.compact(tid)),
@@ -338,6 +339,22 @@ fn set_name(supervisor: &Supervisor, id: String, body: serde_json::Value) -> Rpc
         return fail(id, "invalid request");
     };
     match supervisor.set_name(&ThreadId(req.thread_id), &req.name) {
+        Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
+        Err(err) => fail(id, agent_error(&err)),
+    }
+}
+
+fn set_permission_mode(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        thread_id: String,
+        mode: hisyocode_core::session::PermissionMode,
+    }
+    let Ok(req) = serde_json::from_value::<Request>(body) else {
+        return fail(id, "invalid request");
+    };
+    match supervisor.set_permission_mode(&ThreadId(req.thread_id), &req.mode) {
         Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
         Err(err) => fail(id, agent_error(&err)),
     }

@@ -668,6 +668,7 @@ fn write_method(method: &str) -> bool {
             | "agent.resume"
             | "agent.send"
             | "agent.sendPrompt"
+            | "agent.setPermissionMode"
             | "agent.answerInput"
             | "agent.setGoal"
             | "agent.compact"

@@ -1455,10 +1455,10 @@ impl RootView {
         let declared = mode_filter::declared_for(provider);
         let allowed = mode_filter::allowed(declared.as_deref());
         let key = ThreadKey::of(session);
-        let raw = self
+        let raw = self.saved_thread_permission(&key).or_else(|| self
             .turn_options
             .get(&key)
-            .and_then(|options| options.permission_mode.clone())
+            .and_then(|options| options.permission_mode.clone()))
             .or_else(|| {
                 let id = ThreadId(session.id.0.clone());
                 self.live
@@ -5700,6 +5700,7 @@ impl Render for RootView {
                         .child(self.render_project_terminal(window, cx))
                         .child(
                             div().flex().justify_center().w_full().min_w_0().flex_shrink_0().px(crate::theme::SP_4)
+                                .pb(crate::theme::SP_6)
                                 .child(div().flex().flex_col().w_full().min_w_0().max_w(crate::theme::CHAT_W)
                                     .when(!self.displaying_hermes(), |chat| chat.child(div().id("composer-context").flex().flex_col()
                                         .max_h(viewport_height * 0.18)
@@ -6905,7 +6906,7 @@ mod tests {
         let heading = cx.debug_bounds("fresh-heading").unwrap();
         let composer = cx.debug_bounds("composer").unwrap();
         assert!(heading.bottom() < composer.top());
-        assert_eq!(chat.bottom() - composer.bottom(), crate::theme::SP_4);
+        assert_eq!(chat.bottom() - composer.bottom(), crate::theme::SP_6);
     }
 
     #[gpui::test]

@@ -4,8 +4,7 @@
 //! initialize の応答は loadSession と sessionCapabilities の list / resume / close を返す。
 //! `--no-leader` は共有の leader プロセスに繋がず、このスレッド専用の子を立てる。
 //!
-//! - `PermissionMode::FullAccess` のときだけ `--always-approve` を `stdio` の前に付ける。
-//!   ほかのモードは承認要求を ACP の session/request_permission で受ける。
+//! - 承認方法は ACP のセッション設定と承認応答で適用する。
 //! - モデルと推論の強さは ACP セッションの選択肢を使う。
 //! - fork と利用上限イベントは ACP に無いので false。
 //!
@@ -13,16 +12,10 @@
 
 use super::acp::{AcpAdapter, AcpProfile};
 use super::{Adapter, AgentError, Availability, Capabilities, Live, ProviderId, StartParams};
-use crate::session::PermissionMode;
 use std::sync::mpsc::Sender;
 
-pub fn cli_args(params: &StartParams) -> Vec<String> {
-    let mut args: Vec<String> = vec!["agent".into(), "--no-leader".into()];
-    if matches!(params.permission_mode, PermissionMode::FullAccess) {
-        args.push("--always-approve".into());
-    }
-    args.push("stdio".into());
-    args
+pub fn cli_args(_: &StartParams) -> Vec<String> {
+    vec!["agent".into(), "--no-leader".into(), "stdio".into()]
 }
 
 pub fn profile() -> AcpProfile {
@@ -109,14 +102,14 @@ mod tests {
     }
 
     #[test]
-    fn args_put_options_before_stdio() {
+    fn all_permission_modes_use_the_same_acp_startup() {
         assert_eq!(
             cli_args(&params(PermissionMode::Supervised)),
             ["agent", "--no-leader", "stdio"]
         );
         assert_eq!(
             cli_args(&params(PermissionMode::FullAccess)),
-            ["agent", "--no-leader", "--always-approve", "stdio"]
+            ["agent", "--no-leader", "stdio"]
         );
         assert_eq!(
             cli_args(&params(PermissionMode::Auto)),

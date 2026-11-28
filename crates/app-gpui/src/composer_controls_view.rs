@@ -290,7 +290,9 @@ impl RootView {
                         );
                         trigger.child(
                             div().absolute().top_0().left_0()
-                                .child(popup(self.render_model_picker(max_height, cx))),
+                                .child(popup(self.render_model_picker(
+                                    max_height, window.viewport_size().width - px(16.), cx,
+                                ))),
                         )
                     }),
             )
@@ -458,7 +460,7 @@ impl RootView {
             })
     }
 
-    fn render_model_picker(&self, max_height: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_model_picker(&self, max_height: Pixels, max_width: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.picker.location_open {
             return self.render_location_picker(cx).into_any_element();
         }
@@ -536,6 +538,7 @@ impl RootView {
 
         popup_surface("model-picker-popup", theme)
             .w(px(548.))
+            .max_w(max_width)
             .max_h(max_height)
             .child(
                 div()
@@ -549,23 +552,26 @@ impl RootView {
                                 .id("picker-providers")
                                 .flex()
                                 .flex_col()
-                                .w(px(144.))
+                                .w(px(156.))
+                                .min_w(px(156.))
                                 .flex_shrink_0()
                                 .border_r_1()
                                 .border_color(rgb(theme.line))
                                 .p_1()
                                 .gap_1()
-                                .overflow_y_scroll()
                                 .child({
                                     let label = format!("{} ▾", self.composer_location_label());
                                     let hint = if self.new_composer() { "場所を選ぶ" } else { "新規スレッドの場所を選ぶ" };
                                     toolbar_button("model-picker-place", &label, hint, theme)
-                                        .w_full().min_w_0()
+                                        .debug_selector(|| "model-picker-place".into())
+                                        .w_full().min_w_0().flex_shrink_0()
                                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                             root.picker.location_open = true;
                                             cx.notify();
                                         }))
                                 })
+                                .child(div().id("picker-provider-scroll").flex().flex_col()
+                                .flex_1().min_h_0().gap_1().overflow_y_scroll()
                                 .child(
                                     menu_row("picker-favorites", theme)
                                         .text_size(crate::theme::TEXT_XS)
@@ -587,17 +593,23 @@ impl RootView {
                                         && !self.picker.favorites && tab.as_ref() == Some(&id);
                                     let label = crate::live::provider_label(id.as_str());
                                     menu_row(SharedString::from(format!("picker-{}", id.0)), theme)
+                                        .debug_selector({
+                                            let name = format!("picker-provider-{}", id.0);
+                                            move || name.clone()
+                                        })
+                                        .h(px(42.))
                                         .justify_between()
                                         .text_size(crate::theme::TEXT_XS)
                                         .tooltip(crate::theme::tooltip(
                                             entry.disabled.as_deref().unwrap_or(label).to_string(),
                                         ))
-                                        .child(div().flex().flex_col().min_w_0()
+                                        .child(div().flex().flex_col().flex_1().min_w_0()
                                             .child(crate::theme::single_line(label.to_owned()))
-                                            .when(entry.missing, |col| {
-                                                col.child(subdued(entry.disabled.clone().unwrap_or_default(), theme))
+                                            .when_some(entry.disabled.clone().filter(|_| entry.missing), |col, note| {
+                                                col.child(div().text_color(rgb(theme.fg[2]))
+                                                    .text_size(crate::theme::TEXT_MICRO)
+                                                    .child(crate::theme::single_line(note)))
                                             }))
-                                        .when(entry.missing, |row| row.min_h(px(34.)))
                                         .when(selected, |row| {
                                             row.bg(rgb(theme.bg[2])).child(
                                                 div()
@@ -612,7 +624,7 @@ impl RootView {
                                             selected && self.picker.focus == PickerFocus::Providers,
                                             |row| row.border_1().border_color(rgb(theme.ring)),
                                         )
-                                        .when(entry.disabled.is_some(), |row| row.opacity(0.48))
+                                        .when(entry.disabled.is_some(), |row| row.text_color(rgb(theme.fg[1])))
                                         .when(entry.disabled.is_none(), |row| {
                                             row.cursor_pointer().on_click(cx.listener(
                                                 move |this, _: &ClickEvent, _, cx| {
@@ -622,7 +634,7 @@ impl RootView {
                                                 },
                                             ))
                                         })
-                                })),
+                                }))),
                         )
                     })
                     .child(
@@ -1139,6 +1151,7 @@ impl RootView {
                     .w_full()
                     .min_w_0()
                     .px(crate::theme::SP_4)
+                    .pb(crate::theme::SP_6)
                     .flex_shrink_0()
                     .max_w(crate::theme::CHAT_W)
                     .child(self.render_branch_bar(cx))

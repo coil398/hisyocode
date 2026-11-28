@@ -338,6 +338,11 @@ impl AgentClient for RemoteAgent {
         self.call::<Value>("agent.setGoal", json!({"threadId":id.0,"objective":objective}))
             .map(|_| ())
     }
+    fn set_permission_mode(&self, id: &ThreadId, mode: &hisyocode_core::session::PermissionMode) -> Result<(), String> {
+        self.call_with_timeout::<Value>(
+            "agent.setPermissionMode", json!({"threadId":id.0,"mode":mode}), IMAGE_IO_TIMEOUT,
+        ).map(|_| ())
+    }
     fn compact(&self, id: &ThreadId) -> Result<(), String> {
         self.call::<Value>("agent.compact", json!({"threadId":id.0}))
             .map(|_| ())

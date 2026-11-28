@@ -279,6 +279,11 @@ impl Live for ClaudeLive {
         self.send_prompt_with_options(parts, &super::TurnOptions::default())
     }
 
+    fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
+        let _guard = lock(&self.prompt_gate);
+        self.apply_control(json!({"subtype": "set_permission_mode", "mode": permission_flag(mode).unwrap_or("default")}))
+    }
+
     fn send_prompt_with_options(&self, parts: &[super::PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
         let (message, text) = user_prompt(parts)?;
         let _guard = lock(&self.prompt_gate);

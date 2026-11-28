@@ -7,6 +7,8 @@ import sys
 log_path = os.environ.get("MOCK_LOG")
 # OpenCode docs: a second session/prompt while one is active is an error.
 one_prompt = os.environ.get("ACP_ONE_PROMPT") == "1"
+permission_style = os.environ.get("ACP_PERMISSION_STYLE")
+mode = "default"
 
 
 def read():
@@ -74,6 +76,12 @@ def config_options(model, effort=None):
             "currentValue": effort or levels[0][0],
             "options": [{"value": value, "name": name} for value, name in levels],
         })
+    if permission_style == "config":
+        options.append({
+            "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+            "currentValue": mode,
+            "options": [{"value": value, "name": value} for value in ("default", "accept-edits", "plan")],
+        })
     return options
 
 
@@ -114,7 +122,13 @@ while True:
             err(msg, -32602, "mcpServers is required")
             continue
         session_id = "sess-1"
-        ok(msg, {"sessionId": session_id, "configOptions": config_options(model, effort)})
+        opened = {"sessionId": session_id, "configOptions": config_options(model, effort)}
+        if permission_style == "legacy":
+            opened["modes"] = {
+                "currentModeId": mode,
+                "availableModes": [{"id": value, "name": value} for value in ("default", "accept-edits", "plan")],
+            }
+        ok(msg, opened)
     elif method == "session/resume":
         session_id = params.get("sessionId") or "sess-1"
         cwd = params.get("cwd")
@@ -146,10 +160,13 @@ while True:
             continue
         if config_id == "model":
             model, effort = value, None
+        elif config_id == "mode":
+            mode = value
         else:
             effort = value
         ok(msg, {"configOptions": config_options(model, effort)})
     elif method == "session/set_mode":
+        mode = params["modeId"]
         ok(msg, {})
     elif method == "session/prompt":
         if one_prompt and prompt_active is not None:
@@ -194,7 +211,7 @@ while True:
                 "toolCall": {
                     "toolCallId": "call-1",
                     "title": "list files",
-                    "kind": "execute",
+                    "kind": "read" if text == "request read permission" else "execute",
                     "rawInput": {"command": "ls"},
                 },
                 "options": [
