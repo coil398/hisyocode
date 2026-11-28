@@ -630,6 +630,7 @@ impl Page {
                 ]),
             ],
             Self::Providers => &[
+                Group("Hermes", &[Row("hermes", "Hermes をつなぐ", "SSH ホストとプロファイル")]),
                 Group("この PC と WSL", &[
                     Row("provider-status", "導入・ログイン状態", "場所ごとの導入状況、版、ログインを確認"),
                     Row("provider-versions", "プロバイダーのバージョン", "パレットから調べた版"),
@@ -932,6 +933,7 @@ fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::{event_replay, settings_layers::Layer, sys};
     let Row(id, label, description) = row;
+    if id == "hermes" { return root.render_hermes_settings(theme, cx); }
     let settings = &root.settings;
     let frame = root.frame_data();
     let features = &frame.features;
@@ -1493,7 +1495,7 @@ pub(crate) fn control_button(
         .child(label.into())
 }
 
-fn toggle(
+pub(crate) fn toggle(
     cx: &mut Context<crate::root::RootView>,
     id: &'static str,
     label: &'static str,
@@ -1663,7 +1665,7 @@ mod tests {
                 "features.toggleAutoCompact", "compact-threshold",
             ]),
             (Page::Providers, &[
-                "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
+                "hermes", "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
             ]),
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),

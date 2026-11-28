@@ -28,6 +28,8 @@ use crate::theme::Theme;
 
 #[path = "root_refresh.rs"]
 pub(crate) mod refresh;
+#[path = "hermes.rs"]
+mod hermes;
 use refresh::RefreshState;
 #[path = "app_update.rs"]
 mod app_update;
@@ -173,6 +175,7 @@ pub struct RootView {
     pub live: LivePanel,
     pub(crate) remotes: Vec<RemotePanel>,
     remote_selected: Option<(String, ThreadId)>,
+    hermes: hermes::HermesPanel,
     remote_job: Option<RemoteJob>,
     remote_busy: bool,
     pub composer: Composer,
@@ -397,6 +400,7 @@ impl RootView {
             live: LivePanel::empty(),
             remotes: Vec::new(),
             remote_selected: None,
+            hermes: hermes::HermesPanel::new(),
             remote_job: None,
             remote_busy: false,
             composer: Composer::new(),
@@ -597,6 +601,19 @@ impl RootView {
     }
 
     fn handle_settings_key(&mut self, key: &str) -> Result<(), String> {
+        if let Some(field) = self.hermes.editing {
+            match key {
+                "enter" => return self.dispatch("hermes.save"),
+                "backspace" => {
+                    match field {
+                        InputField::HermesHost => self.hermes.host.pop(),
+                        _ => self.hermes.profile.pop(),
+                    };
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match key {
             "up" | "down" => {
                 let delta = if key == "up" { -1 } else { 1 };
@@ -647,7 +664,7 @@ impl RootView {
         match &result {
             Ok(()) => {
                 self.last_error = None;
-                if self.remote_selected.is_none() && matches!(command, "composer.send" | "composer.sendAndNew") {
+                if self.remote_selected.is_none() && !self.displaying_hermes() && matches!(command, "composer.send" | "composer.sendAndNew") {
                     self.fill.announce(hisyocode_core::announce::sent());
                 }
             }
@@ -739,6 +756,10 @@ impl RootView {
                 self.settings.start(supervisor)
             }
             "settings.stop" => self.settings.stop(),
+            "hermes.toggle" => self.toggle_hermes(),
+            "hermes.save" => self.save_hermes(self.hermes.enabled()),
+            "hermes.create" => self.create_hermes(),
+            "hermes.approvalSession" => self.respond_hermes("session".into()),
             "settings.link" => self.settings.issue_link_url(),
             "settings.toggleLan" => {
                 self.settings.toggle_lan();
@@ -1037,6 +1058,7 @@ impl RootView {
     }
 
     pub(crate) fn remember_settings_page(&mut self) {
+        self.hermes.editing = None;
         let id = self.settings.page().id();
         if self.desktop_services && self.fill.prefs.settings_page != id {
             self.fill.prefs.settings_page = id.to_owned();
@@ -1047,6 +1069,7 @@ impl RootView {
     }
 
     fn close_settings(&mut self) {
+        self.hermes.editing = None;
         if self.settings.open {
             self.settings.open = false;
             self.settings.select_page(self.settings.page());
@@ -1105,6 +1128,7 @@ impl RootView {
         if self.new_thread.open {
             return false;
         }
+        if self.displaying_hermes() { return self.hermes.approval().is_some(); }
         if self.remote_selected.is_some() {
             return self.remote_approvals().next().is_some();
         }
@@ -1121,6 +1145,12 @@ impl RootView {
     }
 
     fn decide_current_approval(&mut self, action: &str) -> Result<(), String> {
+        if self.displaying_hermes() {
+            if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
+                return if action == "deny" { self.respond_hermes(String::new()) } else { self.answer_user_input() };
+            }
+            return self.respond_hermes(if action == "allow" { "once" } else { action }.into());
+        }
         let decision = match action {
             "allow" | "once" => ApprovalDecision::Accept,
             "always" => ApprovalDecision::AcceptForSession,
@@ -1208,6 +1238,7 @@ impl RootView {
             return;
         }
         if let Some(index) = self.list.index_of(key) {
+            self.leave_hermes();
             self.reveal_sidebar_selection.set(true);
             self.remote_selected = None;
             self.list.select(index);
@@ -1251,7 +1282,7 @@ impl RootView {
             }
         }
         if (matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress) || self.composer_menu.is_some()
-            || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter))
+            || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile))
             || (self.focus == Focus::LoginTerminal && self.terminal_input_focused()))
             && matches!(stroke.as_str(), "ctrl-v" | "cmd-v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -1306,7 +1337,7 @@ impl RootView {
         }
         if let Some(command) = keys::lookup_for(&stroke, self.focus.name()) {
             if command.starts_with("approval.") {
-                if self.remote_selected.is_none() {
+                if self.remote_selected.is_none() && !self.displaying_hermes() {
                     self.live.refresh();
                 }
                 if !self.has_open_approval() {
@@ -1503,6 +1534,12 @@ impl RootView {
         if text.trim().is_empty() {
             return Err("空".into());
         }
+        if self.displaying_hermes() {
+            if !matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
+                return Err("入力待ちがありません".into());
+            }
+            return self.respond_hermes(text);
+        }
         if let Some((remote, thread)) = self.selected_remote() {
             let thread = thread.clone();
             let request = self.remote_approvals().find(|request| matches!(request.kind, ApprovalKind::UserInput { .. })).cloned().ok_or("入力待ちが無い")?;
@@ -1573,6 +1610,12 @@ impl RootView {
         if self.new_thread.open {
             return self.send_fresh_thread(false);
         }
+        if self.displaying_hermes() {
+            if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
+                return self.answer_user_input();
+            }
+            return self.send_hermes();
+        }
         if self.remote_selected.is_some() {
             return self.send_remote(false);
         }
@@ -1583,6 +1626,7 @@ impl RootView {
         if self.new_thread.open {
             return self.send_fresh_thread(true);
         }
+        if self.displaying_hermes() { return self.send_composer(); }
         if self.remote_selected.is_some() {
             return self.send_remote(true);
         }
@@ -1992,6 +2036,7 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.leave_hermes();
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -2014,6 +2059,9 @@ impl RootView {
     fn displayed_key(&self) -> Option<ThreadKey> {
         if self.new_thread.open {
             return None;
+        }
+        if let Some(id) = &self.hermes.selected {
+            return Some(ThreadKey(format!("hermes:{id}")));
         }
         self.selected_remote().map(|(remote, thread)| remote.key(thread)).or_else(|| self.selected_key())
     }
@@ -2054,6 +2102,7 @@ impl RootView {
     }
 
     fn control_thread(&mut self, stop: bool) -> Result<(), String> {
+        if self.displaying_hermes() { return self.interrupt_hermes(); }
         let Some((remote, thread)) = self.selected_remote() else {
             self.select_local_control_target()?;
             return if stop { self.live.stop() } else { self.live.interrupt() };
@@ -2414,10 +2463,11 @@ impl RootView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
+        if self.hermes.enabled() { list = list.child(self.render_hermes_group(cx)); }
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = 0;
+        let mut item_index = usize::from(self.hermes.enabled());
         let mut list_loading = self.initial_list_pending();
-        if self.list.sessions.is_empty() && self.remotes.is_empty()
+        if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.hermes.enabled()
             && (!self.workspace_grouped() || section_list.is_empty()) && !list_loading
         {
             list = list.child(
@@ -2722,12 +2772,15 @@ impl RootView {
                         cx.notify();
                     })),
             )
+            .when(self.hermes.enabled(), |rail| rail.child(
+                command_button_with_tooltip(cx, "sidebar.toggle", "H", "Hermes · サイドバーを開く", theme)
+                    .id("hermes-rail")))
             .when(self.initial_list_pending(), |rail| {
                 rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
                     .tooltip(crate::theme::tooltip("読み込み中")))
             });
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = 1 + usize::from(self.initial_list_pending());
+        let mut item_index = 1 + usize::from(self.initial_list_pending()) + usize::from(self.hermes.enabled());
         for (name, _, keys) in section_list {
             for (_, key, _, _, _) in self.section_rows(name, keys, parents, children) {
                 let key = &key;
@@ -4221,6 +4274,7 @@ impl RootView {
         children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.displaying_hermes() { return self.render_hermes_header(cx); }
         let theme = Theme::current();
         let remote = self.selected_remote();
         let session = match remote {
@@ -4389,6 +4443,7 @@ impl RootView {
     fn render_transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
+        if self.displaying_hermes() { return body.child(self.render_hermes_transcript(cx)); }
         if let Some((remote, thread)) = self.selected_remote() {
             let session = remote.session(thread);
             return body.when_some(session, |body, session| {
@@ -4612,7 +4667,9 @@ impl RootView {
 
     fn render_approval_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let (request, count) = if self.remote_selected.is_some() {
+        let (request, count) = if self.displaying_hermes() {
+            (self.hermes.approval(), self.hermes.prompt_count())
+        } else if self.remote_selected.is_some() {
             (self.remote_approvals().next(), self.remote_approvals().count())
         } else {
             (self.local_approvals().next().map(|(_, request)| request), self.local_approvals().count())
@@ -4667,15 +4724,23 @@ impl RootView {
                     .child(session_list::stacked_text(&body, theme, None)),
             );
         let actions = div().flex().flex_wrap().flex_shrink_0().justify_end().gap_1();
-        dock = dock.child(if is_input {
+        let hermes_choices = self.displaying_hermes().then(|| self.hermes.prompt_choices()).flatten();
+        let choice = |name: &str| hermes_choices.is_none_or(|choices| choices.iter().any(|choice| choice == name));
+        dock = dock.child(if self.displaying_hermes() && self.hermes.approval_answer_pending {
+            actions
+        } else if is_input {
             actions
                 .child(button(cx, "approval-skip", "スキップ", 0, theme.danger, "approval.deny"))
                 .child(button(cx, "approval-send", "送信", theme.accent, theme.on_accent, "approval.answer"))
         } else {
             actions
-                .child(button(cx, "approval-deny", &keys::approval_deny_label(), 0, theme.danger, "approval.deny"))
-                .child(button(cx, "approval-always", &keys::approval_always_label(), 0, theme.fg[0], "approval.always"))
-                .child(button(cx, "approval-allow", &keys::approval_allow_label(), theme.accent, theme.on_accent, "approval.allow"))
+                .when(choice("deny"), |actions| actions.child(button(cx, "approval-deny", &keys::approval_deny_label(), 0, theme.danger, "approval.deny")))
+                .when(self.displaying_hermes() && choice("session"), |actions| actions.child(
+                    button(cx, "hermes-approval-session", "このセッションで許可", 0, theme.fg[0], "hermes.approvalSession")))
+                .when(choice("always"), |actions| actions.child(button(cx, "approval-always",
+                    &keys::approval_always_label(), 0, theme.fg[0], "approval.always")))
+                .when(choice("once"), |actions| actions.child(button(cx, "approval-allow",
+                    &keys::approval_allow_label(), theme.accent, theme.on_accent, "approval.allow")))
         });
         dock.into_any()
     }
@@ -5206,7 +5271,9 @@ impl Render for RootView {
             || self.thread_actions_open);
         let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
             .or_else(|| self.list.selected_session());
-        let title = window_title(if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) });
+        let title = window_title(if self.displaying_hermes() {
+            self.hermes.selected.as_deref().map(|id| self.hermes.title(id))
+        } else if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) });
         if window.window_title() != title {
             window.set_window_title(&title);
         }
@@ -5270,6 +5337,7 @@ impl Render for RootView {
                     if matches!(key.as_str(), "tab" | "shift-tab") {
                         this.settings.search_focused = false;
                         this.settings.focused_filter = None;
+                        this.hermes.editing = None;
                         if modifiers.shift {
                             window.focus_prev();
                         } else {
@@ -5340,23 +5408,24 @@ impl Render for RootView {
                         .child(
                             div().flex().justify_center().w_full().min_w_0().flex_shrink_0().px(crate::theme::SP_4)
                                 .child(div().flex().flex_col().w_full().min_w_0().max_w(crate::theme::CHAT_W)
-                                    .child(div().id("composer-context").flex().flex_col()
+                                    .when(!self.displaying_hermes(), |chat| chat.child(div().id("composer-context").flex().flex_col()
                                         .max_h(viewport_height * 0.18)
                                         .overflow_y_scroll()
                                         .child(self.render_slash())
                                         .child(self.render_suggestions(cx))
                                         .child(self.render_queue(cx))
                                         .child(self.render_context_chips(cx))
-                                        .child(self.render_fill_panel()))
+                                        .child(self.render_fill_panel())))
                                     .child(self.render_approval_dock(cx))
-                                    .child(self.composer.element(
+                                    .when(!self.displaying_hermes() || self.hermes.can_compose(), |chat| chat.child(self.composer.element(
                                         &self.text_input,
-                                        self.render_composer_bar(composer_width, window, cx),
+                                        if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
+                                        else { self.render_composer_bar(composer_width, window, cx).into_any_element() },
                                         self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
                                         self.composer_supports_images(),
                                         cx,
-                                    ))
-                                    .child(self.render_branch_bar(cx))),
+                                    )))
+                                    .when(!self.displaying_hermes(), |chat| chat.child(self.render_branch_bar(cx)))),
                         ))
                         .when_some(self.sidebar.visible_toast().map(|toast| toast.message.clone()), |parent, message| {
                             parent.child(
@@ -5542,6 +5611,7 @@ pub fn open(cx: &mut App) {
                 root.project_files = ProjectFiles::load(&home);
                 root.term_base = Some(home.clone());
                 root.load_workspaces(&home);
+                root.start_hermes(&home, cx);
                 root.queue = QueueStore::load(&home).unwrap_or_default();
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
                 root.start_queue_writer(home.clone());
@@ -5592,6 +5662,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_detail(cx);
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
+                root.drive_hermes(cx);
                 root.refresh_remote_price(cx);
                 root.poll_terminals_background(cx);
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));

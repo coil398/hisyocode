@@ -18,6 +18,7 @@ pub mod generate;
 pub mod git_ops;
 pub mod githost;
 pub mod health;
+pub mod hermes;
 pub mod instances;
 pub mod file_view;
 pub mod project_files;

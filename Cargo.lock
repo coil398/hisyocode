@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode"
-version = "0.8.50"
+version = "0.8.51"
 dependencies = [
  "base64",
  "embed-resource",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-core"
-version = "0.8.50"
+version = "0.8.51"
 dependencies = [
  "alacritty_terminal",
  "async-std",
@@ -2661,6 +2661,8 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "tungstenite",
+ "uuid",
  "walkdir",
  "windows-sys 0.61.2",
  "zed-async-tar",
@@ -2669,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-relay"
-version = "0.8.50"
+version = "0.8.51"
 dependencies = [
  "sha2 0.10.9",
  "subtle",
@@ -2678,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-server"
-version = "0.8.50"
+version = "0.8.51"
 dependencies = [
  "base64",
  "chacha20poly1305",

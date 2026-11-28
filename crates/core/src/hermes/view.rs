@@ -1,0 +1,723 @@
+use super::{string, values};
+use crate::session::{
+    AgentKind, CommandEnd, ErrorClass, ModelSelection, Session, SessionId, Turn, TurnItem,
+    TurnStatus,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRow {
+    pub id: String,
+    pub title: String,
+    pub source: String,
+    pub activity: u64,
+    pub running: bool,
+    pub waiting: bool,
+    pub(super) model: Option<String>,
+}
+
+impl SessionRow {
+    pub(super) fn read(wire: &Value) -> Option<Self> {
+        let mut row = Self {
+            id: string(&wire["session_id"]).or_else(|| string(&wire["id"]))?,
+            title: string(&wire["title"])
+                .or_else(|| string(&wire["preview"]))
+                .unwrap_or_else(|| "タイトルなし".into()),
+            source: string(&wire["source"]).unwrap_or_default(),
+            activity: ["last_active_at", "last_active", "updated_at", "started_at"]
+                .iter()
+                .find_map(|key| wire[*key].as_f64())
+                .map_or(0, |seconds| (seconds * 1_000.) as u64),
+            running: false,
+            waiting: false,
+            model: string(&wire["model"]),
+        };
+        row.apply_liveness(wire);
+        Some(row)
+    }
+
+    pub fn source_label(&self) -> &str {
+        match self.source.as_str() {
+            "telegram" => "Telegram",
+            "discord" => "Discord",
+            "gui" | "desktop" => "Desktop",
+            "cli" => "CLI",
+            "tui" => "TUI",
+            "slack" => "Slack",
+            "whatsapp" => "WhatsApp",
+            "acp" => "ACP",
+            "" => "経路不明",
+            other => other,
+        }
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.waiting {
+            "要対応"
+        } else if self.running {
+            "実行中"
+        } else {
+            "完了"
+        }
+    }
+
+    pub(super) fn apply_liveness(&mut self, wire: &Value) {
+        self.running = wire["running"] == true
+            || wire["execution_state"] == "running"
+            || matches!(wire["status"].as_str(), Some("working" | "waiting"))
+            || wire["inflight"]["streaming"] == true
+            || values(&wire["pending"]).any(|item| item["status"] == "started");
+        self.waiting = wire["status"] == "waiting"
+            || values(&wire["prompts"]).next().is_some()
+            || values(&wire["open_requests"])
+                .any(|request| request["method"] == "approval" || request["method"] == "clarify")
+            || values(&wire["waiting_kinds"]).next().is_some();
+    }
+
+    pub(super) fn event(&mut self, kind: &str, payload: &Value) -> bool {
+        let old = (self.running, self.waiting, self.activity);
+        match kind {
+            "message.start" | "message.delta" | "tool.start" => self.running = true,
+            "message.complete" => {
+                self.running = false;
+                self.waiting = false;
+            }
+            "approval.request" | "clarify.request" => {
+                self.running = true;
+                self.waiting = true;
+            }
+            "approval.settled" | "clarify.settled" => self.waiting = false,
+            "session.info" if has_liveness(payload) => {
+                let waiting = self.waiting;
+                self.apply_liveness(payload);
+                self.waiting |= waiting && self.running;
+            }
+            _ => return false,
+        }
+        if (self.running, self.waiting) != (old.0, old.1) {
+            self.activity = now_ms();
+        }
+        (self.running, self.waiting, self.activity) != old
+    }
+}
+
+pub(super) fn has_liveness(wire: &Value) -> bool {
+    wire["running"].is_boolean()
+        || wire["pending"].is_array()
+        || wire["execution_state"].is_string()
+        || wire["inflight"].is_object()
+}
+
+/// Receives the activity-ordered listing, so the newest row stays visible even when idle.
+pub fn sidebar_rows(rows: &[SessionRow]) -> (Vec<&SessionRow>, Vec<&SessionRow>) {
+    let mut visible = Vec::new();
+    let mut collapsed = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if index == 0 || row.running || row.waiting {
+            visible.push(row);
+        } else {
+            collapsed.push(row);
+        }
+    }
+    (visible, collapsed)
+}
+
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub id: String,
+    pub clarify: bool,
+    pub title: String,
+    pub detail: Option<String>,
+    pub choices: Vec<String>,
+    pub(super) generation: Option<u64>,
+    pub(super) wire_id: Option<Value>,
+    pub questions: Vec<Question>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Question {
+    pub id: String,
+    pub title: String,
+    pub choices: Vec<String>,
+}
+
+impl Question {
+    fn read(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: string(&value["qid"])
+                .or_else(|| string(&value["id"]))
+                .unwrap_or_else(|| "answer".into()),
+            title: string(&value["question"]).or_else(|| string(&value["text"]))?,
+            choices: values(&value["choices"]).filter_map(string).collect(),
+        })
+    }
+}
+
+impl Prompt {
+    fn read(kind: &str, payload: &Value, wire_id: Option<Value>) -> Option<Self> {
+        let clarify = match kind {
+            "clarify" => true,
+            "approval" => false,
+            _ => return None,
+        };
+        let id = string(&payload["prompt_id"])
+            .or_else(|| string(&payload["request_id"]))
+            .or_else(|| {
+                wire_id
+                    .as_ref()
+                    .map(|id| string(id).unwrap_or_else(|| id.to_string()))
+            })?;
+        let mut questions = Vec::new();
+        let title = if clarify {
+            questions.extend(values(&payload["questions"]).filter_map(Question::read));
+            if questions.is_empty() {
+                questions.extend(Question::read(payload));
+            }
+            questions.first()?.title.clone()
+        } else {
+            string(&payload["command"])
+                .or_else(|| string(&payload["description"]))
+                .unwrap_or_else(|| "Hermes の操作".into())
+        };
+        let choices = if let Some(choices) = payload["choices"].as_array() {
+            choices.iter().filter_map(string).collect()
+        } else if clarify {
+            Vec::new()
+        } else {
+            ["once", "deny", "session", "always"]
+                .into_iter()
+                .filter(|choice| match *choice {
+                    "session" => {
+                        payload["allow_session"] != false && payload["smart_denied"] != true
+                    }
+                    "always" => {
+                        payload["allow_permanent"] != false && payload["smart_denied"] != true
+                    }
+                    _ => true,
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        Some(Self {
+            id,
+            clarify,
+            title,
+            detail: string(&payload["description"]),
+            choices,
+            generation: payload["execution_generation"].as_u64(),
+            wire_id,
+            questions,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryRow {
+    key: Option<String>,
+    item: TurnItem,
+}
+
+#[derive(Clone, Debug)]
+struct LiveTurn {
+    turn: Turn,
+    tools: HashMap<String, usize>,
+    segment: Option<(u64, usize)>,
+    admission_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Detail {
+    pub id: String,
+    pub older: Option<String>,
+    pub prompts: Vec<Prompt>,
+    pub(super) attached: bool,
+    pub(super) subscription: Option<String>,
+    pub(super) generation: Option<u64>,
+    pub(super) refresh_history: bool,
+    rows: Vec<HistoryRow>,
+    live: Option<LiveTurn>,
+    admissions: HashMap<String, String>,
+    last_event: Option<(String, u64)>,
+}
+
+impl Detail {
+    pub(super) fn new(id: String) -> Self {
+        Self {
+            id,
+            older: None,
+            prompts: Vec::new(),
+            attached: false,
+            subscription: None,
+            generation: None,
+            refresh_history: false,
+            rows: Vec::new(),
+            live: None,
+            admissions: HashMap::new(),
+            last_event: None,
+        }
+    }
+
+    pub fn session(&self, row: Option<&SessionRow>) -> Session {
+        let mut turns = Vec::new();
+        for row in &self.rows {
+            if turns.is_empty() || matches!(row.item, TurnItem::UserMessage { .. }) {
+                turns.push(turn(turns.len() as u32, TurnStatus::Completed));
+            }
+            if let Some(turn) = turns.last_mut() {
+                turn.items.push(row.item.clone());
+            }
+        }
+        if let Some(live) = &self.live {
+            let mut turn = live.turn.clone();
+            turn.index = turns.len() as u32;
+            turns.push(turn);
+        }
+        Session {
+            id: SessionId(self.id.clone()),
+            agent: AgentKind::Other("Hermes".into()),
+            title: row.map(|row| row.title.clone()),
+            cwd: None,
+            location: None,
+            git: None,
+            parent: None,
+            model: ModelSelection {
+                model: row.and_then(|row| row.model.clone()),
+                effort: None,
+                service_tier: None,
+            },
+            turns,
+            pending_approvals: Vec::new(),
+            usage: Default::default(),
+            context: None,
+            context_updated_at: None,
+            started_at: None,
+            updated_at: row.map(|row| row.activity),
+        }
+    }
+
+    pub(super) fn history(&mut self, reply: &Value, older: bool) {
+        let mut page: Vec<_> = values(&reply["rows"]).filter_map(history_row).collect();
+        let reset = reply["reset"] == true;
+        if older && !reset {
+            page.append(&mut self.rows);
+            self.rows = page;
+            self.older = string(&reply["next_cursor"]);
+            return;
+        }
+        let overlap = page
+            .first()
+            .and_then(|first| first.key.as_ref())
+            .and_then(|key| {
+                self.rows
+                    .iter()
+                    .position(|row| row.key.as_ref() == Some(key))
+            });
+        let changed = self.rows.last() != page.last();
+        if let Some(overlap) = overlap.filter(|_| !reset) {
+            self.rows.truncate(overlap);
+            self.rows.append(&mut page);
+        } else {
+            self.rows = page;
+            self.older = string(&reply["next_cursor"]);
+        }
+        if let Some(live) = &self.live {
+            if live.turn.status != TurnStatus::Running {
+                let final_reply = live.turn.items.iter().rev().find_map(|item| match item {
+                    TurnItem::AssistantMessage { text } => Some(text),
+                    _ => None,
+                });
+                let persisted = self.rows.last().is_some_and(|row| match &row.item {
+                    TurnItem::AssistantMessage { text } => Some(text) == final_reply,
+                    _ => false,
+                });
+                if persisted || (changed && final_reply.is_none()) {
+                    self.live = None;
+                }
+            }
+        }
+    }
+
+    pub(super) fn snapshot(&mut self, reply: &Value) {
+        self.attached = true;
+        self.subscription = string(&reply["subscription_id"]);
+        self.update_generation(reply);
+        self.prompts = values(&reply["prompts"])
+            .filter_map(|prompt| {
+                Prompt::read(prompt["kind"].as_str().unwrap_or_default(), prompt, None)
+            })
+            .collect();
+        for wire in values(&reply["open_requests"]) {
+            self.add_request(
+                wire["id"].clone(),
+                wire["method"].as_str().unwrap_or_default(),
+                &wire["params"],
+            );
+        }
+        let inflight = &reply["inflight"];
+        if inflight.is_object() && inflight["streaming"] != false {
+            if inflight["display_kind"] != "hidden" {
+                if let Some(text) = string(&inflight["user"]) {
+                    self.user_text(&text);
+                }
+            }
+            if let Some(text) = string(&inflight["assistant"]) {
+                self.delta(&text, 0, None);
+            }
+        }
+    }
+
+    pub(super) fn recover(&mut self, resume: &Value, replay: &Value) {
+        if replay["snapshot_required"] == true || self.live.is_some() {
+            return;
+        }
+        let generation = resume["execution_generation"].as_u64();
+        for event in values(&replay["events"]) {
+            if event["execution_generation"].as_u64() == generation
+                && matches!(
+                    event["type"].as_str(),
+                    Some(
+                        "message.start"
+                            | "message.delta"
+                            | "message.interim"
+                            | "tool.start"
+                            | "tool.complete"
+                    )
+                )
+            {
+                self.event_frame(event);
+            }
+        }
+    }
+
+    pub(super) fn admitted(&mut self, receipt: &Value, text: &str) {
+        if receipt["status"] == "started" {
+            self.update_generation(receipt);
+            // A start/complete notification can precede the admission reply.
+            let id = receipt["admission_id"].as_str();
+            if self
+                .live
+                .as_ref()
+                .is_none_or(|live| live.admission_id.as_deref() == id)
+            {
+                self.live().admission_id = id.map(str::to_owned);
+                self.user_text(text);
+            }
+        } else if receipt["status"] == "queued" {
+            if let Some(id) = string(&receipt["admission_id"]) {
+                if self
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.admission_id.as_ref())
+                    == Some(&id)
+                {
+                    self.user_text(text);
+                } else {
+                    self.admissions.insert(id, text.into());
+                }
+            }
+        }
+    }
+
+    pub(super) fn event_frame(&mut self, event: &Value) -> bool {
+        if let (Some(epoch), Some(sequence)) =
+            (event["replay_epoch"].as_str(), event["seq"].as_u64())
+        {
+            if self
+                .last_event
+                .as_ref()
+                .is_some_and(|(old_epoch, old_seq)| epoch == old_epoch && sequence <= *old_seq)
+            {
+                return false;
+            }
+            self.last_event = Some((epoch.into(), sequence));
+        }
+        self.update_generation(event);
+        let kind = event["type"].as_str().unwrap_or_default();
+        if kind == "message.start" {
+            let id = string(&event["admission_id"]);
+            if self.live.as_ref().is_some_and(|live| {
+                live.turn.status != TurnStatus::Running
+                    || (live.admission_id.is_some() && live.admission_id != id)
+            }) {
+                self.live = None;
+            }
+            self.live().admission_id = id.clone();
+            if let Some(text) = id.and_then(|id| self.admissions.remove(&id)) {
+                self.user_text(&text);
+            }
+        }
+        self.event(kind, &event["payload"])
+    }
+
+    fn update_generation(&mut self, payload: &Value) {
+        if let Some(generation) = payload["execution_generation"]
+            .as_u64()
+            .or_else(|| payload["handle"]["execution_generation"].as_u64())
+        {
+            self.generation = Some(
+                self.generation
+                    .map_or(generation, |last| last.max(generation)),
+            );
+        }
+    }
+
+    pub(super) fn add_request(&mut self, id: Value, method: &str, params: &Value) -> bool {
+        let Some(prompt) = Prompt::read(method, params, Some(id)) else {
+            return false;
+        };
+        self.insert_prompt(prompt);
+        true
+    }
+
+    fn insert_prompt(&mut self, prompt: Prompt) {
+        if !self.prompts.iter().any(|existing| existing.id == prompt.id) {
+            self.prompts.push(prompt);
+        }
+    }
+
+    fn live(&mut self) -> &mut LiveTurn {
+        self.live.get_or_insert_with(|| LiveTurn {
+            turn: turn(0, TurnStatus::Running),
+            tools: HashMap::new(),
+            segment: None,
+            admission_id: None,
+        })
+    }
+
+    pub(super) fn user_text(&mut self, text: &str) {
+        let live = self.live();
+        if !live
+            .turn
+            .items
+            .iter()
+            .any(|item| matches!(item, TurnItem::UserMessage { .. }))
+        {
+            live.turn
+                .items
+                .insert(0, TurnItem::UserMessage { text: text.into() });
+            for index in live.tools.values_mut() {
+                *index += 1;
+            }
+            if let Some((_, index)) = &mut live.segment {
+                *index += 1;
+            }
+        }
+    }
+
+    fn delta(&mut self, text: &str, segment: u64, offset: Option<u64>) {
+        let live = self.live();
+        if let Some((current, index)) = live.segment {
+            if current == segment {
+                if let TurnItem::AssistantMessage { text: previous } = &mut live.turn.items[index] {
+                    let skip = offset.map_or(0, |offset| {
+                        previous
+                            .encode_utf16()
+                            .count()
+                            .saturating_sub(offset as usize)
+                    });
+                    previous.extend(
+                        text.chars()
+                            .scan(skip, |left, ch| {
+                                let keep = *left == 0;
+                                *left = left.saturating_sub(ch.len_utf16());
+                                Some(keep.then_some(ch))
+                            })
+                            .flatten(),
+                    );
+                    return;
+                }
+            }
+        }
+        live.segment = Some((segment, live.turn.items.len()));
+        live.turn
+            .items
+            .push(TurnItem::AssistantMessage { text: text.into() });
+    }
+
+    pub(super) fn event(&mut self, kind: &str, payload: &Value) -> bool {
+        self.update_generation(payload);
+        match kind {
+            "message.start" => {
+                self.live();
+                if payload["display_kind"] != "hidden" {
+                    if let Some(text) =
+                        string(&payload["display_text"]).or_else(|| string(&payload["text"]))
+                    {
+                        self.user_text(&text);
+                    }
+                }
+            }
+            "message.delta" => {
+                if let Some(text) = payload["text"].as_str() {
+                    self.delta(
+                        text,
+                        payload["segment"].as_u64().unwrap_or(0),
+                        payload["offset"].as_u64(),
+                    );
+                } else if let Some(live) = &mut self.live {
+                    live.segment = None;
+                }
+            }
+            "message.interim" => {
+                let live = self.live();
+                if payload["already_streamed"] != true {
+                    if let Some(text) = string(&payload["text"]) {
+                        live.turn.items.push(TurnItem::AssistantMessage { text });
+                    }
+                }
+                live.segment = None;
+            }
+            "message.complete" => {
+                let live = self.live();
+                if payload["response_reused"] != true {
+                    if let Some(text) = string(&payload["text"]) {
+                        if let Some(TurnItem::AssistantMessage { text: previous }) = live
+                            .segment
+                            .and_then(|(_, index)| live.turn.items.get_mut(index))
+                        {
+                            *previous = text;
+                        } else {
+                            live.turn.items.push(TurnItem::AssistantMessage { text });
+                        }
+                    }
+                }
+                live.turn.status = match payload["status"].as_str() {
+                    Some("interrupted" | "cancelled") => TurnStatus::Interrupted,
+                    Some("failed" | "error") => TurnStatus::Failed(ErrorClass::Unknown),
+                    _ => TurnStatus::Completed,
+                };
+                self.prompts.clear();
+                self.refresh_history = true;
+            }
+            "tool.start" | "tool.complete" => {
+                let tool_id = string(&payload["tool_id"]).unwrap_or_default();
+                let name = string(&payload["name"]).unwrap_or_else(|| "ツール".into());
+                let output = string(&payload["result_text"])
+                    .or_else(|| string(&payload["summary"]))
+                    .or_else(|| string(&payload["result"]));
+                let item = TurnItem::Command {
+                    command: name,
+                    exit_code: None,
+                    output,
+                    end: if kind == "tool.complete" {
+                        CommandEnd::Finished
+                    } else {
+                        CommandEnd::Unspecified
+                    },
+                };
+                let live = self.live();
+                live.segment = None;
+                if let Some(index) = live.tools.get(&tool_id) {
+                    live.turn.items[*index] = item;
+                } else {
+                    live.tools.insert(tool_id, live.turn.items.len());
+                    live.turn.items.push(item);
+                }
+            }
+            "approval.request" | "clarify.request" => {
+                if let Some(prompt) =
+                    Prompt::read(kind.split('.').next().unwrap_or_default(), payload, None)
+                {
+                    self.insert_prompt(prompt);
+                }
+            }
+            "approval.settled" | "clarify.settled" | "request.cancel" => {
+                self.prompts.retain(|prompt| {
+                    payload["prompt_id"] != prompt.id
+                        && payload["id"] != prompt.id
+                        && !prompt
+                            .wire_id
+                            .as_ref()
+                            .is_some_and(|wire| Some(wire) == payload.get("id"))
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn history_row(row: &Value) -> Option<HistoryRow> {
+    if row["display_kind"] == "hidden" {
+        return None;
+    }
+    let key = row
+        .get("row_id")
+        .or_else(|| row.get("_row_id"))
+        .filter(|value| !value.is_null())
+        .map(|id| format!("{}:{id}", row["row_kind"].as_str().unwrap_or("message")));
+    let text = string(&row["display_metadata"]["display_text"])
+        .or_else(|| string(&row["text"]))
+        .or_else(|| string(&row["content"]))
+        .unwrap_or_default();
+    let item = match row["role"].as_str()? {
+        "user" if !text.is_empty() => TurnItem::UserMessage { text },
+        "assistant" if !text.is_empty() => TurnItem::AssistantMessage { text },
+        "system" if row["row_kind"] == "compaction" && !text.is_empty() => {
+            TurnItem::Reasoning { text }
+        }
+        "tool" => TurnItem::Command {
+            command: string(&row["name"])
+                .or_else(|| string(&row["tool_name"]))
+                .unwrap_or_else(|| "ツール".into()),
+            exit_code: None,
+            output: (!text.is_empty()).then_some(text),
+            end: CommandEnd::Finished,
+        },
+        _ => return None,
+    };
+    Some(HistoryRow { key, item })
+}
+
+fn turn(index: u32, status: TurnStatus) -> Turn {
+    Turn {
+        index,
+        status,
+        started_at: None,
+        completed_at: None,
+        items: Vec::new(),
+        usage: None,
+        reported_usage: Vec::new(),
+        checkpoint: None,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sidebar_keeps_latest_and_running_or_waiting_visible() {
+        let read = |id: &str, pending: Value, waiting: Value| {
+            SessionRow::read(&json!({
+                "session_id":id, "pending":pending, "waiting_kinds":waiting, "is_active":true,
+            }))
+            .unwrap()
+        };
+        let rows = [
+            read("latest", json!([]), json!([])),
+            read("recent-but-idle", json!([]), json!([])),
+            read("running", json!([{"status":"started"}]), json!([])),
+            read("waiting", json!([]), json!(["approval"])),
+            read("queued-only", json!([{"status":"queued"}]), json!([])),
+        ];
+        let (visible, collapsed) = sidebar_rows(&rows);
+        let ids = |rows: Vec<&SessionRow>| {
+            rows.into_iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(visible), ["latest", "running", "waiting"]);
+        assert_eq!(ids(collapsed), ["recent-but-idle", "queued-only"]);
+    }
+}

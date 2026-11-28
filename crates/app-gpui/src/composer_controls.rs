@@ -349,6 +349,7 @@ impl RootView {
     }
 
     pub(crate) fn composer_supports_images(&self) -> bool {
+        if self.displaying_hermes() { return false; }
         let panel = self.composer_remote().map_or(&self.live, |remote| &remote.panel);
         if !self.new_thread.open {
             let thread = if let Some((_, id)) = self.selected_remote() {

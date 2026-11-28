@@ -20,6 +20,8 @@ pub(crate) enum InputField {
     Palette,
     SettingsSearch,
     SettingsFilter,
+    HermesHost,
+    HermesProfile,
     Find,
     Model,
     Folder,
@@ -189,8 +191,10 @@ impl RootView {
             } else if self.settings.search_focused {
                 Some(InputField::SettingsSearch)
             } else {
-                None
+                self.hermes.editing
             }
+        } else if self.displaying_hermes() && !self.hermes.can_compose() {
+            None
         } else if self.composer_menu.is_some() {
             self.picker_input_field()
         } else if self.workspace_editor.is_some() {
@@ -280,6 +284,8 @@ impl RootView {
             InputField::Palette => &self.palette.query,
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
+            InputField::HermesHost => &self.hermes.host,
+            InputField::HermesProfile => &self.hermes.profile,
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::BrowserAddress => &self.right_panel.address,
@@ -355,6 +361,8 @@ impl RootView {
             }
             InputField::SettingsSearch => self.settings.set_query(text),
             InputField::SettingsFilter => self.settings.set_filter_text(text),
+            InputField::HermesHost => self.hermes.host = text,
+            InputField::HermesProfile => self.hermes.profile = text,
             InputField::Find => self.find.set_query(text, self.list.selected_session()),
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
