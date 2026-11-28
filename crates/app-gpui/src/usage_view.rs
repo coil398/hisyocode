@@ -12,7 +12,7 @@ use hisyocode_core::usage::{format_tokens, format_usd};
 use hisyocode_core::usage_history::{
     self, day_label, Day, Project, ThreadUsage, Totals, UsageReport, UsageThread,
 };
-use hisyocode_core::{dlog, event_replay, events, model_prefs};
+use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
 
 use super::{command_button, Focus, RootView};
 use crate::live::provider_label;
@@ -61,7 +61,7 @@ enum Breakdown {
 }
 
 struct PageData {
-    reports: [UsageReport; 2],
+    reports: [Option<UsageReport>; 2],
     local: Arc<LocalUsage>,
     revision: u64,
 }
@@ -262,9 +262,14 @@ impl RootView {
                                 .map(|(source, project)| source.thread(project)),
                             days,
                             now,
+                            sys::local_utc_offset,
                             &prefs,
                             rates.as_deref(),
                         )
+                        .inspect_err(|at_ms| {
+                            dlog::kv("app.usage.local_time_error", &[("at_ms", &at_ms.to_string())]);
+                        })
+                        .ok()
                     });
                     dlog::kv(
                         "app.usage.aggregate",
@@ -345,7 +350,7 @@ impl RootView {
         let report = page
             .data
             .as_ref()
-            .map(|data| &data.reports[usize::from(page.long_range)]);
+            .and_then(|data| data.reports[usize::from(page.long_range)].as_ref());
         let tabs = div().flex().gap_1().children(
             [
                 (Tab::Trend, "推移"),
@@ -376,7 +381,11 @@ impl RootView {
             (_, None) => div()
                 .p_4()
                 .text_color(muted)
-                .child("使用量を読み込み中")
+                .child(if page.data.is_some() {
+                    "ローカルの日付に変換できません"
+                } else {
+                    "使用量を読み込み中"
+                })
                 .into_any_element(),
             (Tab::Trend, Some(report)) => trend(report, page.metric, theme, cx).into_any_element(),
             (Tab::Breakdown, Some(report)) => {
@@ -638,7 +647,7 @@ fn trend(report: &UsageReport, metric: Metric, theme: Theme, cx: &mut Context<Ro
             .zip(report.days.last())
             .map_or_else(String::new, |(first, last)| {
                 format!(
-                    "{} – {}  UTC",
+                    "{} – {}",
                     day_label(first.index),
                     day_label(last.index)
                 )
@@ -777,9 +786,9 @@ fn chart(report: &UsageReport, metric: Metric, theme: Theme) -> Div {
 }
 
 fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful<Div> {
-    let mut tip = format!("{}  UTC\n{}", day_label(day.index), exact(&day.total));
+    let mut tip = format!("{}\n{}", day_label(day.index), exact(&day.total));
     if day.providers.is_empty() {
-        tip = format!("{}  UTC · 記録なし", day_label(day.index));
+        tip = format!("{} · 記録なし", day_label(day.index));
     }
     for (provider, totals) in &day.providers {
         tip.push_str(&format!(
@@ -789,7 +798,7 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful
         ));
     }
     div()
-        .id(("usage-day", day.index))
+        .id(("usage-day", day.index as u64))
         .relative()
         .h_full()
         .flex_1()

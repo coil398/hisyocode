@@ -79,7 +79,7 @@ fn aggregates_replayed_usage_by_day_provider_model_and_workspace() {
     };
     let table = rates();
     let prefs = ModelPrefs::default();
-    let week = UsageReport::collect(threads(), 7, NOW, &prefs, Some(&table));
+    let week = UsageReport::collect(threads(), 7, NOW, |_| Some(0), &prefs, Some(&table)).unwrap();
     assert_eq!(week.days.len(), 7);
     assert_eq!(day_label(week.days[0].index), "11/23");
     assert_eq!(day_label(week.days[6].index), "11/29");
@@ -113,7 +113,7 @@ fn aggregates_replayed_usage_by_day_provider_model_and_workspace() {
     assert_eq!(week.providers["opencode"].cost, None);
     assert!(!week.providers["opencode"].estimated);
 
-    let month = UsageReport::collect(threads(), 30, NOW, &prefs, Some(&table));
+    let month = UsageReport::collect(threads(), 30, NOW, |_| Some(0), &prefs, Some(&table)).unwrap();
     assert_eq!(month.days.len(), 30);
     assert_eq!(month.days[18].providers["codex"].tokens.input, 700_000);
     assert_eq!(month.providers["codex"].tokens.input, 1_100_000);
@@ -128,7 +128,7 @@ fn marks_estimates_and_keeps_reported_cost_when_the_remainder_is_unpriced() {
     let project = project("workspace:1", "Northwind");
     let mut prefs = ModelPrefs::default();
     let thread = || source(&key, "claude", &project, &usage);
-    let reported = UsageReport::collect([thread()], 7, NOW, &prefs, None);
+    let reported = UsageReport::collect([thread()], 7, NOW, |_| Some(0), &prefs, None).unwrap();
     assert_cost(reported.total.cost, 2.1);
     assert!(!reported.total.estimated);
     assert!(reported.total.unpriced);
@@ -143,7 +143,7 @@ fn marks_estimates_and_keeps_reported_cost_when_the_remainder_is_unpriced() {
         },
     );
     let table = rates();
-    let custom = UsageReport::collect([thread()], 7, NOW, &prefs, Some(&table));
+    let custom = UsageReport::collect([thread()], 7, NOW, |_| Some(0), &prefs, Some(&table)).unwrap();
     assert_cost(custom.total.cost, 0.957);
     assert!(custom.total.estimated);
     assert!(!custom.total.unpriced);
@@ -243,9 +243,11 @@ fn leaves_inherited_usage_out_of_the_fork_and_replays_a_revert() {
         [source(&key, "codex", &project, &reverted)],
         7,
         NOW,
+        |_| Some(0),
         &ModelPrefs::default(),
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(report.total.tokens.input, 100_000);
     assert!(!report
         .models
@@ -267,11 +269,53 @@ fn conflicting_request_counts_keep_the_turn_total_and_use_reported_cost() {
         [source(&key, "claude", &project, &usage)],
         7,
         NOW,
+        |_| Some(0),
         &ModelPrefs::default(),
         Some(&rates()),
-    );
+    )
+    .unwrap();
     assert_eq!(report.total.tokens, session.usage);
     assert_cost(report.total.cost, 2.223);
     assert!(report.total.estimated);
     assert!(!report.total.unpriced);
+}
+
+#[test]
+fn aggregates_and_labels_days_at_local_midnight() {
+    let (meta, mut events) = load_fixture("h-usage-codex");
+    let midnight_jst = 1_795_878_000_000; // 2026-11-29 00:00:00 +09:00
+    for event in &mut events {
+        event.at_ms = match event.seq {
+            1..=4 => midnight_jst - 86_400_001,
+            5..=8 => midnight_jst - 1,
+            9..=12 => midnight_jst,
+            _ => midnight_jst + 1,
+        };
+    }
+    let (_, usage) = from_events(&meta.thread_id, Some(&meta), &events, 0);
+    let key = ThreadKey(meta.thread_id.clone());
+    let project = project("workspace:1", "Northwind");
+    let collect = |now| {
+        UsageReport::collect(
+            [source(&key, "codex", &project, &usage)],
+            2,
+            now,
+            |_| Some(9 * 3_600),
+            &ModelPrefs::default(),
+            None,
+        )
+        .unwrap()
+    };
+
+    let before = collect(midnight_jst - 1);
+    assert_eq!(day_label(before.days[1].index), "11/28");
+    assert_eq!(before.days[1].total.tokens.input, 100_000);
+    assert_eq!(before.total.tokens.input, 800_000);
+
+    let after = collect(midnight_jst);
+    assert_eq!(day_label(after.days[0].index), "11/28");
+    assert_eq!(day_label(after.days[1].index), "11/29");
+    assert_eq!(after.days[0].total.tokens.input, 100_000);
+    assert_eq!(after.days[1].total.tokens.input, 300_000);
+    assert_eq!(after.total.tokens.input, 400_000);
 }

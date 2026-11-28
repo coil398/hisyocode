@@ -11,7 +11,7 @@ use crate::session::{Session, Timestamp, TokenUsage};
 use crate::threads::ThreadKey;
 use crate::usage::{self, PriceSource, UsageQuote};
 
-const DAY_MS: u64 = 86_400_000;
+const DAY_SECONDS: i64 = 86_400;
 
 pub struct UsageRecord {
     at_ms: Timestamp,
@@ -139,7 +139,7 @@ pub struct UsageThread<'a> {
 
 #[derive(Default)]
 pub struct Day {
-    pub index: u64,
+    pub index: i64,
     pub total: Totals,
     pub providers: BTreeMap<String, Totals>,
 }
@@ -159,11 +159,16 @@ impl UsageReport {
         threads: impl IntoIterator<Item = UsageThread<'a>>,
         days: u64,
         now_ms: Timestamp,
+        utc_offset: impl Fn(Timestamp) -> Option<i32>,
         prefs: &ModelPrefs,
         rates: Option<&Value>,
-    ) -> Self {
-        let end = now_ms / DAY_MS + 1;
-        let start = end.saturating_sub(days);
+    ) -> Result<Self, Timestamp> {
+        let local_day = |at_ms| -> Result<i64, Timestamp> {
+            let offset = utc_offset(at_ms).ok_or(at_ms)?;
+            Ok(((at_ms / 1_000) as i64 + i64::from(offset)).div_euclid(DAY_SECONDS))
+        };
+        let end = local_day(now_ms)? + 1;
+        let start = end.saturating_sub_unsigned(days);
         let mut report = Self {
             days: (start..end)
                 .map(|index| Day {
@@ -175,8 +180,11 @@ impl UsageReport {
         };
         for thread in threads {
             for record in &thread.usage.records {
-                let day = record.at_ms / DAY_MS;
-                if day < start || record.at_ms > now_ms {
+                if record.at_ms > now_ms {
+                    continue;
+                }
+                let day = local_day(record.at_ms)?;
+                if !(start..end).contains(&day) {
                     continue;
                 }
                 let model = record.model.as_deref().unwrap_or("不明");
@@ -218,17 +226,17 @@ impl UsageReport {
                     .add(&record.usage, quote);
             }
         }
-        report
+        Ok(report)
     }
 }
 
-/// UTC の表示用に、UNIX epoch からの日数を月日にする。
-pub fn day_label(index: u64) -> String {
-    let mut year = 1970 + 400 * (index / 146_097);
-    let mut day = index % 146_097;
+/// ローカル日付の日番号を月日にする。
+pub fn day_label(index: i64) -> String {
+    let mut year = 1970 + 400 * index.div_euclid(146_097);
+    let mut day = index.rem_euclid(146_097);
     let leap = |year| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     loop {
-        let days_in_year = 365 + u64::from(leap(year));
+        let days_in_year = 365 + i64::from(leap(year));
         if day < days_in_year {
             break;
         }
@@ -237,7 +245,7 @@ pub fn day_label(index: u64) -> String {
     }
     let months = [
         31,
-        28 + u64::from(leap(year)),
+        28 + i64::from(leap(year)),
         31,
         30,
         31,

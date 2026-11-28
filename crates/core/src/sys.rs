@@ -4,6 +4,55 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// 指定時刻のローカル時刻と UTC の差（秒）。
+#[cfg(unix)]
+pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
+    let seconds = libc::time_t::try_from(at_ms / 1_000).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // localtime_r は成功時に呼び出し元のバッファを初期化する。
+    unsafe {
+        if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        i32::try_from(local.assume_init().tm_gmtoff).ok()
+    }
+}
+
+/// 指定時刻のローカル時刻と UTC の差（秒）。
+#[cfg(windows)]
+pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
+        SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID,
+    };
+
+    const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    const TICKS_PER_SECOND: i128 = 10_000_000;
+    let ticks = at_ms.checked_mul(10_000)?.checked_add(EPOCH_TICKS)?;
+    let utc_file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut local_file = FILETIME::default();
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // ローカルの年月日時分秒を UTC として戻し、元の値との差を取る。
+    unsafe {
+        if GetDynamicTimeZoneInformation(&mut zone) == TIME_ZONE_ID_INVALID
+            || FileTimeToSystemTime(&utc_file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) == 0
+            || SystemTimeToFileTime(&local, &mut local_file) == 0
+        {
+            return None;
+        }
+    }
+    let local_ticks =
+        (u64::from(local_file.dwHighDateTime) << 32) | u64::from(local_file.dwLowDateTime);
+    i32::try_from((i128::from(local_ticks) - i128::from(ticks)) / TICKS_PER_SECOND).ok()
+}
+
 /// 子プロセス生成は必ずこれを通す。
 /// Windows の GUI サブシステム exe からコンソール系子プロセスをそのまま spawn すると
 /// 毎回コンソールウィンドウが開いてしまうため CREATE_NO_WINDOW を必ず付ける。
