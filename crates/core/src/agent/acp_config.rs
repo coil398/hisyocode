@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 
 use crate::model_catalog::Model;
+use crate::session::PermissionMode;
 
 use super::rpc::{RpcClient, RpcError};
 use super::AgentError;
@@ -17,6 +18,7 @@ pub(super) enum Selector {
 pub(super) struct SessionConfig {
     options: Vec<Value>,
     legacy_models: Value,
+    legacy_modes: Value,
 }
 
 impl SessionConfig {
@@ -27,6 +29,43 @@ impl SessionConfig {
         if let Some(models) = response.get("models").filter(|models| models.is_object()) {
             self.legacy_models = models.clone();
         }
+        if let Some(modes) = response.get("modes").filter(|modes| modes.is_object()) {
+            self.legacy_modes = modes.clone();
+        }
+    }
+
+    pub(super) fn permission_request(&self, session_id: &str, mode: &PermissionMode) -> Option<OptionRequest> {
+        let (primary, fallback): (&[&str], &[&str]) = match mode {
+            PermissionMode::Supervised => (&["ask", "default", "supervised", "manual"], &[]),
+            PermissionMode::AutoEdits => (&["accept-edits", "auto-edits"], &["ask", "default", "supervised", "manual"]),
+            PermissionMode::Auto => (&["auto"], &["ask", "default", "supervised", "manual"]),
+            PermissionMode::FullAccess => (&["bypass", "bypass-permissions", "full-access", "always-allow"], &["ask", "default", "supervised", "manual"]),
+        };
+        let match_id = |id: &str, names: &[&str]| {
+            let normalized: String = id.chars().filter(char::is_ascii_alphanumeric).collect();
+            names.iter().any(|name| normalized.eq_ignore_ascii_case(&name.replace('-', "")))
+        };
+        let select = self.options.iter().find(|option| {
+            option["type"] == "select" && option["category"] == "mode" && option["id"].is_string()
+        });
+        if let Some(option) = select {
+            let value = choices(option).find(|(id, _, _)| match_id(id, primary))
+                .or_else(|| choices(option).find(|(id, _, _)| match_id(id, fallback)))
+                .map(|(id, _, _)| id);
+            if let Some(value) = value {
+                return (option["currentValue"] != value).then(|| OptionRequest {
+                    method: "session/set_config_option",
+                    params: json!({"sessionId": session_id, "configId": option["id"], "value": value}),
+                });
+            }
+        }
+        let modes = || array(&self.legacy_modes["availableModes"]).filter_map(|row| row["id"].as_str());
+        let value = modes().find(|id| match_id(id, primary))
+            .or_else(|| modes().find(|id| match_id(id, fallback)))?;
+        (self.legacy_modes["currentModeId"] != value).then(|| OptionRequest {
+            method: "session/set_mode",
+            params: json!({"sessionId": session_id, "modeId": value}),
+        })
     }
 
     fn select(&self, selector: Selector) -> Option<&Value> {
@@ -154,6 +193,9 @@ impl SessionConfig {
         self.update(response);
         if request.method == "session/set_model" && response["models"].is_null() {
             self.legacy_models["currentModelId"] = request.params["modelId"].clone();
+        }
+        if request.method == "session/set_mode" && response["modes"].is_null() {
+            self.legacy_modes["currentModeId"] = request.params["modeId"].clone();
         }
     }
 }

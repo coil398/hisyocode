@@ -18,7 +18,7 @@ use super::{
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
 use crate::provider_login::{self, ProviderLogin};
-use crate::session::Timestamp;
+use crate::session::{PermissionMode, Timestamp};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -444,6 +444,14 @@ impl Supervisor {
         self.running(thread_id)?.set_name(name)?;
         if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
             session.prompt_title = (!name.trim().is_empty()).then(|| name.to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), AgentError> {
+        self.running(thread_id)?.set_permission_mode(mode)?;
+        if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+            session.params.permission_mode = mode.clone();
         }
         Ok(())
     }

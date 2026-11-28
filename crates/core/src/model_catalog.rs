@@ -383,12 +383,12 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
             Some(sys::home_dir().to_string_lossy().into_owned()),
         ),
         Location::Wsl { distro } => {
-            let path = location::wsl_login_path(distro);
-            let mut probe = location::which_launch(distro, cli.official_name, path.as_deref()).map_err(|_| "location")?;
-            probe.args.last_mut().ok_or("location")?.push_str(" || true");
-            let found = location::capture_wsl(&probe.args).map_err(|_| "location")?;
-            if location::parse_command_v(&found).is_none() { return Err("not_installed"); }
-            if let Some(path) = path { env.push(("PATH".into(), path)); }
+            if location::wsl_program_path(distro, cli.official_name)
+                .map_err(|_| "location")?.is_none()
+            {
+                return Err("not_installed");
+            }
+            if let Some(path) = location::wsl_login_path(distro) { env.push(("PATH".into(), path)); }
             (cli.official_name.into(), location::wsl_home(distro).ok())
         }
     };

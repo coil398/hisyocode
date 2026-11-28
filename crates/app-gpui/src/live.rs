@@ -31,6 +31,7 @@ pub trait AgentClient: Send + Sync {
         &self, thread_id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
     ) -> Result<(), String>;
     fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String>;
+    fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String>;
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String>;
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String>;
     fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), String>;
@@ -131,6 +132,10 @@ impl AgentClient for LocalAgent {
         self.supervisor
             .set_goal(thread_id, objective)
             .map_err(|err| err.to_string())
+    }
+
+    fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String> {
+        self.supervisor.set_permission_mode(thread_id, mode).map_err(|err| err.to_string())
     }
 
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String> {

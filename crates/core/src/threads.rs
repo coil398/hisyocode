@@ -58,6 +58,8 @@ pub enum AutoSettle {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<crate::session::PermissionMode>,
     #[serde(default)]
     pub title: Option<String>,
     /// pin された並び。小さいほど先。
@@ -83,6 +85,7 @@ pub struct ThreadMeta {
 impl Default for ThreadMeta {
     fn default() -> Self {
         Self {
+            permission_mode: None,
             title: None,
             pin: None,
             order: None,
@@ -394,7 +397,8 @@ impl MetaStore {
 
 /// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
 fn blank(meta: &ThreadMeta) -> bool {
-    meta.title.is_none()
+    meta.permission_mode.is_none()
+        && meta.title.is_none()
         && meta.pin.is_none()
         && meta.order.is_none()
         && meta.placement == Placement::Active

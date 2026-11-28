@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::{dlog, model_catalog::Model, provider_login};
+use crate::session::PermissionMode;
 
 use super::acp_config::{Selector, SessionConfig};
 use super::location::{self, build_launch, location_cwd, CommandSpec, HostOs, LaunchSpec, Location};
@@ -214,12 +215,9 @@ impl AcpAdapter {
                 builder.tempdir()
             }
             Location::Wsl { distro } => {
-                let path = location::wsl_login_path(distro);
-                let mut probe = location::which_launch(distro, self.profile.program, path.as_deref())
-                    .map_err(|_| "location")?;
-                probe.args.last_mut().ok_or("location")?.push_str(" || true");
-                let found = location::capture_wsl(&probe.args).map_err(|_| "location")?;
-                if location::parse_command_v(&found).is_none() {
+                if location::wsl_program_path(distro, self.profile.program)
+                    .map_err(|_| "location")?.is_none()
+                {
                     return Err("not_installed");
                 }
                 let tmp = location::wsl_unc("/tmp", distro).map_err(|_| "location")?;
@@ -313,6 +311,8 @@ fn discover_efforts(
 struct PendingApproval {
     id: Value,
     options: Vec<Value>,
+    session_id: String,
+    kind: String,
 }
 
 struct PromptTurn {
@@ -325,6 +325,7 @@ struct PromptTurn {
 struct LiveState {
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
+    permission_mode: PermissionMode,
     unknown: AtomicU64,
     stopped: bool,
     turn_seq: AtomicU64,
@@ -351,6 +352,12 @@ impl Live for AcpLive {
     }
 
     fn supports_images(&self) -> bool { lock(&self.state).images }
+
+    fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let session_id = lock(&self.state).native_id.clone().ok_or(AgentError::NotRunning)?;
+        apply_permission_mode(&self.rpc, &self.state, &session_id, mode, &self.events)
+    }
 
     fn send(&self, text: &str) -> Result<(), AgentError> {
         self.submit_blocks(&[json!({ "type": "text", "text": text })], false)
@@ -500,6 +507,7 @@ fn start_live(
     let state = Arc::new(Mutex::new(LiveState {
         native_id: None,
         pending: HashMap::new(),
+        permission_mode: params.permission_mode.clone(),
         unknown: AtomicU64::new(0),
         stopped: false,
         turn_seq: AtomicU64::new(1),
@@ -616,6 +624,7 @@ fn handshake(
         st.native_id = Some(session_id.clone());
         st.config.update(&opened);
     }
+    apply_permission_mode(rpc, state, &session_id, &params.permission_mode, events)?;
     apply_session_options(rpc, state, &session_id, params.model.as_deref(), params.effort.as_deref())?;
 
     let model = lock(state).config.current_model().unwrap_or_default().to_owned();
@@ -659,8 +668,8 @@ impl AcpLive {
     }
 
     fn apply_turn_options(&self, session_id: &str, options: &super::TurnOptions) -> Result<(), AgentError> {
-        if options.permission_mode.is_some() {
-            return Err(AgentError::Unsupported { op: "permission mode".into() });
+        if let Some(mode) = &options.permission_mode {
+            apply_permission_mode(&self.rpc, &self.state, session_id, mode, &self.events)?;
         }
         apply_session_options(
             &self.rpc, &self.state, session_id, options.model.as_deref(), options.effort.as_deref(),
@@ -836,7 +845,7 @@ fn pump(
             },
             Incoming::Request { id, method, params } => match method.as_str() {
                 "session/request_permission" => {
-                    handle_permission(id, params.unwrap_or(Value::Null), &state, &events);
+                    handle_permission(id, params.unwrap_or(Value::Null), &rpc, &state, &events);
                 }
                 _ => {
                     lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
@@ -1086,6 +1095,7 @@ fn emit_plan(turn_id: &str, update: &Value, events: &Sender<AgentEvent>) {
 fn handle_permission(
     id: Value,
     params: Value,
+    rpc: &RpcClient,
     state: &Arc<Mutex<LiveState>>,
     events: &Sender<AgentEvent>,
 ) {
@@ -1101,17 +1111,80 @@ fn handle_permission(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let pending = PendingApproval {
+        id, options, session_id: session_id.clone(),
+        kind: tool["kind"].as_str().unwrap_or("").to_owned(),
+    };
+    let mut st = lock(state);
+    if st.native_id.as_deref() == Some(&session_id)
+        && auto_approve(rpc, &pending, &st.permission_mode).is_some()
     {
-        let mut st = lock(state);
-        st.pending
-            .insert(approval_id.clone(), PendingApproval { id, options });
+        return;
     }
+    st.pending.insert(approval_id.clone(), pending);
     let _ = events.send(AgentEvent::Status {
         status: RunStatus::WaitingApproval,
     });
     let _ = events.send(AgentEvent::Approval {
         request: approval_from_tool(approval_id, session_id, &tool),
     });
+}
+
+fn apply_permission_mode(
+    rpc: &RpcClient, state: &Arc<Mutex<LiveState>>, session_id: &str, mode: &PermissionMode,
+    events: &Sender<AgentEvent>,
+) -> Result<(), AgentError> {
+    let request = {
+        let st = lock(state);
+        if st.stopped { return Err(AgentError::NotRunning); }
+        st.config.permission_request(session_id, mode)
+    };
+    if let Some(request) = request {
+        let response = request.send(rpc, SESSION_TIMEOUT).map_err(map_rpc)?;
+        lock(state).config.apply(&request, &response);
+    }
+    let mut st = lock(state);
+    st.permission_mode = mode.clone();
+    let had_pending = !st.pending.is_empty();
+    st.pending.retain(|id, pending| {
+        if pending.session_id != session_id { return true; }
+        let Some(decision) = auto_approve(rpc, pending, mode) else { return true; };
+        let _ = events.send(AgentEvent::ApprovalResolved {
+            approval_id: id.clone(), decision: Some(decision),
+        });
+        false
+    });
+    if had_pending && st.pending.is_empty() {
+        let _ = events.send(AgentEvent::Status { status: RunStatus::Running });
+    }
+    Ok(())
+}
+
+fn auto_approve(rpc: &RpcClient, pending: &PendingApproval, mode: &PermissionMode) -> Option<ApprovalDecision> {
+    let decision = match mode {
+        // An allow-once reply leaves the next request subject to the thread's current mode.
+        PermissionMode::FullAccess => ApprovalDecision::Accept,
+        PermissionMode::Auto | PermissionMode::AutoEdits
+            if matches!(pending.kind.as_str(), "read" | "edit" | "search") =>
+        {
+            ApprovalDecision::Accept
+        }
+        _ => return None,
+    };
+    let result = permission_result(&pending.options, decision).ok()?;
+    let option_id = result["outcome"]["optionId"].as_str()?.to_owned();
+    if let Err(error) = rpc.respond(&pending.id, result) {
+        dlog::err("acp-auto-approval", &error.to_string());
+        return None;
+    }
+    dlog::kv("acp-auto-approval", &[
+        ("session", &pending.session_id),
+        ("request", &render_id(&pending.id)),
+        ("tool_kind", &pending.kind),
+        ("mode", if *mode == PermissionMode::FullAccess { "bypass" } else { "auto" }),
+        ("option", &option_id),
+    ]);
+    Some(decision)
 }
 
 fn approval_from_tool(id: String, turn_id: String, tool: &Value) -> ApprovalRequest {
@@ -1305,6 +1378,7 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some("sess-1".into()),
         pending: HashMap::new(),
+        permission_mode: PermissionMode::Supervised,
         unknown: AtomicU64::new(0),
         stopped: false,
         turn_seq: AtomicU64::new(1),
@@ -1660,6 +1734,60 @@ mod tests {
         live.stop().unwrap();
         live.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_permissions_apply_at_start_and_can_change_without_a_new_thread() {
+        for (style, method, value_key) in [
+            ("config", "session/set_config_option", "value"),
+            ("legacy", "session/set_mode", "modeId"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_str().unwrap();
+            let log = dir.path().join("wire.jsonl");
+            let mut spec = launch_mock(false, Some(&log));
+            spec.env.push(("ACP_PERMISSION_STYLE".into(), style.into()));
+            let (tx, rx) = mpsc::channel();
+            let mut params = sample_start(cwd);
+            params.permission_mode = PermissionMode::FullAccess;
+            params.initial_prompt = Some("request command permission".into());
+            let live = start_live_for_test(spec, params, cwd.into(), test_profile(false), tx).unwrap();
+
+            let expect_no_card = || {
+                recv_until(&rx, Duration::from_secs(5), |event| {
+                    assert!(!matches!(event, AgentEvent::Approval { .. }
+                        | AgentEvent::Status { status: RunStatus::WaitingApproval }));
+                    matches!(event, AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. })
+                });
+            };
+            expect_no_card();
+            live.set_permission_mode(&PermissionMode::AutoEdits).unwrap();
+            live.send("request read permission").unwrap();
+            expect_no_card();
+            live.send("request command permission").unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+            live.respond("perm-1", ApprovalDecision::Accept).unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+            live.set_permission_mode(&PermissionMode::Supervised).unwrap();
+            live.send("request read permission").unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+            live.set_permission_mode(&PermissionMode::FullAccess).unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::ApprovalResolved {
+                decision: Some(ApprovalDecision::Accept), ..
+            }));
+            expect_no_card();
+            live.stop().unwrap();
+
+            let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let modes: Vec<_> = wire.iter().filter(|row| row["method"] == method)
+                .map(|row| row["params"][value_key].as_str().unwrap()).collect();
+            assert_eq!(modes, ["accept-edits", "default"]);
+            let replies: Vec<_> = wire.iter().filter(|row| row["id"] == "perm-1")
+                .map(|row| row["result"]["outcome"]["optionId"].as_str().unwrap()).collect();
+            assert_eq!(replies, ["once", "once", "once", "once"]);
+        }
     }
 
     #[cfg(unix)]

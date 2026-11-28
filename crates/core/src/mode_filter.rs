@@ -9,14 +9,13 @@ pub const ALL: [PermissionMode; 4] = [
     PermissionMode::FullAccess,
 ];
 
-/// 各アダプタが実際に起動引数へ落とす権限だけを宣言とみなす（アダプタの実装に合わせる）。
-/// Codex と Claude は 4 種すべて。Agy は全権の引数だけが公式にあるので 監督 / 全権。
-/// Grok は `--always-approve` だけが全権の引数なので 監督 / 全権。
-/// それ以外は宣言なし（監督のみ）。
+/// ACP の編集は自動と Bypass は、エージェントから届く承認要求にも適用する。
 pub fn declared_for(provider: &str) -> Option<Vec<PermissionMode>> {
     match provider {
         "codex" | "claude" => Some(ALL.to_vec()),
-        "agy" | "grok" => Some(vec![PermissionMode::Supervised, PermissionMode::FullAccess]),
+        "agy" | "grok" | "cursor" | "devin" | "opencode" => Some(vec![
+            PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::FullAccess,
+        ]),
         _ => None,
     }
 }
@@ -54,13 +53,12 @@ mod tests {
         for provider in ["codex", "claude"] {
             assert_eq!(allowed(declared_for(provider).as_deref()), ALL);
         }
-        for provider in ["agy", "grok"] {
+        for provider in ["agy", "grok", "cursor", "devin", "opencode"] {
             assert_eq!(
                 allowed(declared_for(provider).as_deref()),
-                [PermissionMode::Supervised, PermissionMode::FullAccess]
+                [PermissionMode::Supervised, PermissionMode::AutoEdits, PermissionMode::FullAccess]
             );
         }
-        assert_eq!(allowed(declared_for("opencode").as_deref()), [PermissionMode::Supervised]);
     }
 
     #[test]
