@@ -168,6 +168,7 @@ pub struct RootView {
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
     picker: Picker,
+    model_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     folder_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     turn_options: BTreeMap<ThreadKey, TurnOptions>,
     launched_efforts: BTreeMap<String, String>,
@@ -378,6 +379,7 @@ impl RootView {
             composer: Composer::new(),
             composer_menu: None,
             picker: Picker::default(),
+            model_anchor: Default::default(),
             folder_anchor: Default::default(),
             turn_options: BTreeMap::new(),
             launched_efforts: BTreeMap::new(),
@@ -5093,7 +5095,7 @@ impl Render for RootView {
         {
             focus.focus(window);
         }
-        self.sync_text_input(window);
+        self.sync_text_input(window, cx);
         let viewport_height = window.viewport_size().height;
         let sidebar_width = if self.sidebar.collapsed { 48. } else { self.fill.sidebar.width as f32 };
         let chat_width = f32::from(window.viewport_size().width) - sidebar_width;
@@ -5126,11 +5128,13 @@ impl Render for RootView {
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.reset_text_caret();
                 if this.is_composing() {
                     // XKB can return a composed character through the platform's key-to-text path.
                     if event.keystroke.key_char.as_deref().is_none_or(|text| text.chars().any(char::is_control)) {
                         cx.stop_propagation();
                     }
+                    cx.notify();
                     return;
                 }
                 let modifiers = event.keystroke.modifiers;

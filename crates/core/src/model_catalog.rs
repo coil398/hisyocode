@@ -30,6 +30,8 @@ pub struct Model {
     pub resolved_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 impl Model {
@@ -39,6 +41,12 @@ impl Model {
 
     pub fn display_name(&self) -> &str {
         if self.name.trim().is_empty() { &self.id } else { &self.name }
+    }
+
+    pub fn effort_or_default<'a>(&'a self, chosen: Option<&'a str>) -> Option<&'a str> {
+        chosen
+            .filter(|chosen| self.efforts.iter().any(|level| level == chosen))
+            .or(self.default_effort.as_deref())
     }
 }
 
@@ -394,6 +402,7 @@ fn parse_codex_models(response: Value) -> ProbeResult<(Vec<Model>, Option<String
                 .into_iter()
                 .map(|choice| choice.reasoning_effort)
                 .collect(),
+            default_effort: row.default_reasoning_effort,
         })
         .collect();
     Ok((models, page.next_cursor))
@@ -414,6 +423,7 @@ struct CodexModel {
     is_default: bool,
     #[serde(default)]
     supported_reasoning_efforts: Vec<CodexEffort>,
+    default_reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -482,6 +492,7 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
                 } else {
                     Vec::new()
                 },
+                default_effort: None,
             }
         })
         .collect())
@@ -545,6 +556,7 @@ fn parse_cli(kind: ProviderLogin, output: &str) -> ProbeResult<Vec<Model>> {
                 is_default: false,
                 resolved_id: None,
                 efforts: Vec::new(),
+                default_effort: None,
             })
             .collect());
     }
@@ -595,6 +607,7 @@ fn parse_cli(kind: ProviderLogin, output: &str) -> ProbeResult<Vec<Model>> {
                 is_default,
                 resolved_id: None,
                 efforts: Vec::new(),
+                default_effort: None,
             })
         })
         .collect())
@@ -616,6 +629,7 @@ fn parse_opencode_models(output: &str) -> ProbeResult<Vec<Model>> {
                 .into_iter()
                 .map(|variant| variant.id)
                 .collect(),
+            default_effort: None,
         })
         .collect())
 }
@@ -670,6 +684,8 @@ mod tests {
         assert_eq!(models[0].name, "GPT-6.2-Sol");
         assert!(models[0].is_default);
         assert!(!models[0].efforts.is_empty());
+        assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+        assert_eq!(models[0].effort_or_default(Some("missing")), Some("low"));
         assert_eq!(cursor, None);
     }
 
@@ -683,6 +699,7 @@ mod tests {
         assert_eq!(models[0].name, "Opus");
         assert!(models[0].is_default);
         assert!(models[0].efforts.contains(&"xhigh".into()));
+        assert_eq!(models[0].effort_or_default(Some("ultra")), None);
         assert_eq!(models[1].id, "claude-fable-5-2[1m]");
         assert!(!models[1].is_default);
     }
@@ -766,6 +783,7 @@ mod tests {
             is_default: true,
             resolved_id: Some("claude-opus-5-5".into()),
             efforts: vec!["high".into()],
+            default_effort: Some("high".into()),
         };
         let native = ModelList {
             provider: "Claude".into(),

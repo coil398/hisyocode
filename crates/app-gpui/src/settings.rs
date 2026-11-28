@@ -1546,6 +1546,7 @@ mod tests {
                         resolved_id: None,
                         is_default: index == 0,
                         efforts: vec![],
+                        default_effort: None,
                     }).collect(),
                 }).collect();
             root

@@ -428,17 +428,16 @@ impl RootView {
         self.current_model().map(|model| model.display_name().to_owned())
     }
 
-    fn effort_levels(&self) -> Vec<String> {
-        self.current_model()
-            .map_or_else(Vec::new, |model| model.efforts.clone())
+    fn effort_levels(&self) -> &[String] {
+        self.current_model().map_or(&[], |model| model.efforts.as_slice())
     }
 
-    fn current_effort(&self) -> Option<String> {
+    fn chosen_effort(&self) -> Option<String> {
         if self.new_thread.open {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
         let options = self.composer_turn_options();
-        let effort = options.effort.or_else(|| {
+        options.effort.or_else(|| {
             if options.model.is_some() {
                 return None;
             }
@@ -458,8 +457,13 @@ impl RootView {
                 .and_then(|supervisor| supervisor.start_meta(&id))
                 .and_then(|(_, params, _)| params.effort)
                 .or(effort)
-        });
-        effort.filter(|effort| self.effort_levels().contains(effort))
+        })
+    }
+
+    fn current_effort(&self) -> Option<String> {
+        self.current_model()?
+            .effort_or_default(self.chosen_effort().as_deref())
+            .map(str::to_owned)
     }
 
     pub fn current_permission(&self) -> PermissionMode {
@@ -505,10 +509,7 @@ impl RootView {
         }
     }
 
-    fn pick_effort(&mut self, effort: String) {
-        if !self.effort_levels().contains(&effort) {
-            return;
-        }
+    fn set_effort(&mut self, effort: String) {
         if self.new_thread.open {
             self.composer.effort = Some(parse_reasoning_effort(effort));
         } else if self.live_model_options_supported() {
@@ -524,8 +525,8 @@ impl RootView {
             .current_effort()
             .and_then(|current| levels.iter().position(|level| *level == current))
             .map_or(0, |index| (index + 1) % levels.len());
-        if let Some(effort) = levels.get(next) {
-            self.pick_effort(effort.clone());
+        if let Some(effort) = levels.get(next).cloned() {
+            self.set_effort(effort);
         }
         Ok(())
     }
@@ -668,10 +669,13 @@ impl RootView {
         self.picker.tab = provider;
         self.picker.query.clear();
         self.picker.highlight = None;
+        if self.picker.focus == PickerFocus::Effort {
+            self.picker.focus = PickerFocus::Search;
+        }
         self.picker.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    fn activate_model_row(&mut self, row: PickerRow, close: bool) {
+    fn activate_model_row(&mut self, index: usize, row: PickerRow) -> bool {
         match row {
             PickerRow::Group(name, expanded, _) => {
                 if expanded {
@@ -686,18 +690,22 @@ impl RootView {
                     .iter()
                     .any(|tab| tab.id == row.provider && tab.disabled.is_none())
                 {
-                    return;
+                    return false;
                 }
                 let same = self.composer_provider().as_ref() == Some(&row.provider)
                     && self
                         .current_model_id()
                         .as_deref()
                         .map_or(row.model.is_default, |id| model_matches(&row.model, id));
+                let effort = row
+                    .model
+                    .effort_or_default(self.chosen_effort().as_deref())
+                    .map(str::to_owned);
                 if self.new_thread.open {
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(row.model.id));
                     if !same {
-                        self.composer.effort = None;
+                        self.composer.effort = effort.map(parse_reasoning_effort);
                     }
                     let permissions = self.composer_permissions();
                     if !permissions.contains(&self.composer.permission) {
@@ -708,29 +716,62 @@ impl RootView {
                     }
                 } else if !same {
                     if !self.live_model_options_supported() {
-                        return;
+                        return false;
                     }
                     if let Some(key) = self.displayed_key() {
                         let options = self.turn_options.entry(key).or_default();
                         options.model = Some(row.model.id);
-                        options.effort = None;
+                        options.effort = effort;
                     }
-                }
-                if close {
-                    self.focus_composer();
                 }
             }
         }
+        self.picker.highlight = Some(index);
+        self.picker.focus = PickerFocus::Search;
+        true
     }
 
-    fn effort_index(&self) -> usize {
-        self.current_effort()
-            .and_then(|current| {
-                self.effort_levels()
-                    .iter()
-                    .position(|effort| *effort == current)
-            })
-            .unwrap_or(0)
+    fn picker_effort_model<'a>(&self, rows: &'a [PickerRow]) -> Option<(usize, &'a ModelRow)> {
+        let active = self.composer_provider();
+        let active_model = self.current_model_id();
+        let mut models = rows.iter().enumerate().filter_map(|(index, row)| match row {
+            PickerRow::Model(row) => Some((index, row)),
+            PickerRow::Group(..) => None,
+        });
+        if let Some(index) = self.picker.highlight {
+            if let Some(PickerRow::Model(row)) = rows.get(index) {
+                return Some((index, row));
+            }
+        }
+        models.clone().find(|(_, row)| {
+            active.as_ref() == Some(&row.provider)
+                && active_model.as_deref().map_or(row.model.is_default, |id| model_matches(&row.model, id))
+        }).or_else(|| models.next())
+    }
+
+    fn focus_model_effort(&mut self, rows: &[PickerRow]) {
+        let Some((_, row)) = self.picker_effort_model(rows) else { return };
+        if row.model.efforts.is_empty() {
+            return;
+        }
+        let chosen = self.chosen_effort();
+        let selected = row.model.effort_or_default(chosen.as_deref());
+        self.picker.effort_highlight = row.model.efforts.iter()
+            .position(|level| Some(level.as_str()) == selected)
+            .unwrap_or(0);
+        self.picker.focus = PickerFocus::Effort;
+    }
+
+    fn pick_model_effort(&mut self, row_index: usize, row: &ModelRow, effort_index: usize) {
+        if !self.new_thread.open && !self.live_model_options_supported() {
+            return;
+        }
+        let Some(effort) = row.model.efforts.get(effort_index) else { return };
+        if self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
+            self.set_effort(effort.clone());
+            self.picker.focus = PickerFocus::Effort;
+            self.picker.effort_highlight = effort_index;
+        }
     }
 
     pub(super) fn picker_input_field(&self) -> Option<InputField> {
@@ -846,7 +887,8 @@ impl RootView {
         {
             let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
             if let Some(index) = jump_row(&rows, number) {
-                self.activate_model_row(rows[index].clone(), true);
+                self.activate_model_row(index, rows[index].clone());
+                self.picker.scroll.scroll_to_item(index, ScrollStrategy::Center);
             }
             return true;
         }
@@ -857,7 +899,9 @@ impl RootView {
                 _ => return false,
             },
             PickerFocus::Effort => {
-                let efforts = self.effort_levels();
+                let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+                let target = self.picker_effort_model(&rows);
+                let efforts = target.map_or(&[][..], |(_, row)| row.model.efforts.as_slice());
                 match key {
                     "left" | "shift-tab" => self.picker.focus = PickerFocus::Search,
                     "up" => {
@@ -869,8 +913,8 @@ impl RootView {
                             (self.picker.effort_highlight + 1).min(efforts.len().saturating_sub(1))
                     }
                     "enter" | "space" => {
-                        if let Some(effort) = efforts.get(self.picker.effort_highlight) {
-                            self.pick_effort(effort.clone());
+                        if let Some((index, row)) = target {
+                            self.pick_model_effort(index, row, self.picker.effort_highlight);
                         }
                     }
                     _ => {
@@ -906,24 +950,16 @@ impl RootView {
                                 .scroll_to_item(next, ScrollStrategy::Center);
                         }
                         "enter" => {
-                            if let Some(row) = index
+                            if let Some(index) = index
                                 .or_else(|| self.picker.query.is_empty().then_some(0))
                                 .or_else(|| jump_row(&rows, 1))
-                                .and_then(|index| rows.get(index))
+                                .filter(|index| *index < rows.len())
                             {
-                                self.activate_model_row(row.clone(), true);
+                                self.activate_model_row(index, rows[index].clone());
                             }
                         }
                         "right" | "tab" => {
-                            if let Some(PickerRow::Model(row)) =
-                                index.and_then(|index| rows.get(index))
-                            {
-                                self.activate_model_row(PickerRow::Model(row.clone()), false);
-                            }
-                            if !self.effort_levels().is_empty() {
-                                self.picker.focus = PickerFocus::Effort;
-                                self.picker.effort_highlight = self.effort_index();
-                            }
+                            self.focus_model_effort(&rows);
                         }
                         _ => {}
                     }
@@ -981,7 +1017,7 @@ impl RootView {
             }
         }
         let old_model = self.current_model_id();
-        let old_effort = self.current_effort();
+        let old_effort = self.chosen_effort();
         let permission = hisyocode_core::defaults::load(&hisyocode_core::sys::home_dir()).permission_mode();
         let previous_composer = self.composer.clone();
         self.composer.set_draft("");
@@ -1099,7 +1135,7 @@ impl RootView {
             resume_native_id: None,
             fork_from_native_id: None,
             effort: self
-                .current_effort()
+                .chosen_effort()
                 .filter(|effort| self.effort_levels().contains(effort)),
             location: self.composer_location(),
         };
@@ -1235,8 +1271,8 @@ impl RootView {
         if self.composer_menu != Some(ComposerMenu::Model) {
             self.toggle_composer_menu(ComposerMenu::Model);
         }
-        self.picker.focus = PickerFocus::Effort;
-        self.picker.effort_highlight = self.effort_index();
+        let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+        self.focus_model_effort(&rows);
     }
 }
 
@@ -1278,6 +1314,7 @@ mod tests {
             is_default,
             resolved_id: None,
             efforts: vec!["low".into(), "high".into()],
+            default_effort: None,
         }
     }
 
@@ -1295,6 +1332,7 @@ mod tests {
         catalog(&mut root, "codex", location, vec![Model {
             id: "sol".into(), resolved_id: Some("gpt-6.2-sol".into()), name: "GPT-6.2-Sol".into(),
             is_default: false, efforts: Vec::new(),
+            default_effort: None,
         }]);
         assert_eq!(root.current_model_label().as_deref(), Some("GPT-6.2-Sol"));
         root.list.sessions[0].model.model = Some("unknown-model".into());
@@ -1427,7 +1465,7 @@ mod tests {
         root.handle_key("ctrl-1").unwrap();
         assert_eq!(root.composer_provider().as_ref(), Some(&opencode));
         assert_eq!(root.focus, Focus::Composer);
-        assert_eq!(root.composer_menu, None);
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Model));
         root.close_new_thread();
 
         root.live.cwd = "/tmp/example".into();
@@ -1442,6 +1480,73 @@ mod tests {
         assert!(root.picker_rows(&tabs, &ModelPrefs::default()).is_empty());
         assert_eq!(root.composer_provider().as_ref(), Some(&codex));
         assert_eq!(root.composer_location(), Location::Native);
+    }
+
+    #[test]
+    fn picker_previews_catalog_efforts_and_stays_open_when_selecting() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        let claude = ProviderId("claude".into());
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: claude.clone(),
+            ..root.live.providers[0].clone()
+        });
+        root.open_new_thread().unwrap();
+        let codex_levels = ["low", "medium", "high", "xhigh", "max", "ultra"];
+        let opus_levels = ["low", "medium", "high", "xhigh", "max"];
+        let sonnet_levels = ["low", "medium", "high", "max"];
+        let fixture = |id, levels: &[&str], default: Option<&str>| Model {
+            efforts: levels.iter().map(|level| (*level).into()).collect(),
+            default_effort: default.map(str::to_owned),
+            ..model(id, id, false)
+        };
+        catalog(&mut root, "codex", Location::Native, vec![
+            fixture("gpt-6-sol", &codex_levels, Some("medium")),
+        ]);
+        catalog(&mut root, "claude", Location::Native, vec![
+            fixture("opus", &opus_levels, Some("high")),
+            fixture("sonnet", &sonnet_levels, Some("medium")),
+            fixture("no-effort", &[], None),
+        ]);
+        root.open_model_picker();
+        root.browse_provider(Some(ProviderId("codex".into())));
+        root.handle_key("down").unwrap();
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Model));
+        assert_eq!(root.current_model_id().as_deref(), Some("gpt-6-sol"));
+        assert_eq!(root.current_effort().as_deref(), Some("medium"));
+        root.handle_key("tab").unwrap();
+        assert!(root.picker.focus == PickerFocus::Effort);
+        root.handle_key("u").unwrap();
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.chosen_effort().as_deref(), Some("ultra"));
+
+        let preview = |root: &RootView| {
+            let rows = root.picker_rows(&root.composer_provider_tabs(), &ModelPrefs::default());
+            let (_, row) = root.picker_effort_model(&rows).unwrap();
+            (row.model.id.clone(), row.model.efforts.clone())
+        };
+        assert_eq!(preview(&root), ("gpt-6-sol".into(), codex_levels.map(str::to_owned).to_vec()));
+        root.browse_provider(Some(claude));
+        assert_eq!(preview(&root), ("opus".into(), opus_levels.map(str::to_owned).to_vec()));
+        assert_eq!(root.current_model_id().as_deref(), Some("gpt-6-sol"));
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.chosen_effort().as_deref(), Some("high"));
+        root.handle_key("down").unwrap();
+        assert_eq!(preview(&root), ("sonnet".into(), sonnet_levels.map(str::to_owned).to_vec()));
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.current_model_id().as_deref(), Some("sonnet"));
+        assert_eq!(root.chosen_effort().as_deref(), Some("high"));
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Model));
+
+        root.handle_key("down").unwrap();
+        assert_eq!(preview(&root), ("no-effort".into(), vec![]));
+        root.handle_key("tab").unwrap();
+        assert!(root.picker.focus == PickerFocus::Search);
+        root.handle_key("enter").unwrap();
+        assert!(root.chosen_effort().is_none());
+        root.handle_key("escape").unwrap();
+        assert_eq!(root.composer_menu, None);
     }
 
     #[test]
@@ -1626,10 +1731,9 @@ mod tests {
         assert!(root.live.threads.is_empty());
         root.composer.set_draft("");
         root.handle_key("enter").unwrap();
-        assert_eq!(root.composer_menu, None);
+        assert_eq!(root.composer_menu, Some(ComposerMenu::Model));
         assert_eq!(root.focus, Focus::Composer);
-        root.toggle_composer_menu(ComposerMenu::Model);
-        root.handle_key("right").unwrap();
+        root.handle_key("tab").unwrap();
         root.handle_key("down").unwrap();
         root.handle_key("enter").unwrap();
         root.handle_key("escape").unwrap();

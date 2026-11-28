@@ -1,24 +1,11 @@
 //! 入力欄のフッター、選択用ポップオーバー、新規画面。
 
-use gpui::{anchored, deferred, uniform_list, Corner};
+use gpui::{anchored, deferred, uniform_list, Corner, Pixels};
 use hisyocode_core::model_catalog::ModelState;
 
 use super::*;
 
 use crate::composer::permission_description;
-
-fn effort_label(effort: &str) -> &str {
-    match effort {
-        "minimal" => "最小",
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "最高",
-        "max" => "最大",
-        "ultra" => "超",
-        _ => effort,
-    }
-}
 
 fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoElement {
     let special = |level: &str| matches!(level, "max" | "ultra" | "ultracode" | "default");
@@ -186,6 +173,7 @@ impl RootView {
             156.
         };
         let effort = self.current_effort();
+        let model_anchor = self.model_anchor.clone();
         let model_width =
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
@@ -259,6 +247,9 @@ impl RootView {
                     .relative()
                     .min_w_0()
                     .flex_shrink()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        model_anchor.set(bounds.first().copied());
+                    })
                     .child(
                         toolbar_button(
                             "composer-model",
@@ -274,12 +265,12 @@ impl RootView {
                         .when_some(effort, |button, effort| {
                             button
                                 .gap_2()
-                                .child(effort_glyph(&effort, &self.effort_levels(), theme))
+                                .child(effort_glyph(&effort, self.effort_levels(), theme))
                                 .when(
                                     matches!(effort.as_str(), "max" | "ultra" | "ultracode"),
                                     |button| {
                                         button.child(subdued(
-                                            effort_label(&effort).to_string(),
+                                            effort,
                                             theme,
                                         ))
                                     },
@@ -293,7 +284,14 @@ impl RootView {
                         )),
                     )
                     .when(self.composer_menu == Some(ComposerMenu::Model), |trigger| {
-                        trigger.child(popup(self.render_model_picker(cx)))
+                        let max_height = self.model_anchor.get().map_or(
+                            window.viewport_size().height * 0.45,
+                            |bounds| (bounds.top() - px(16.)).max(px(0.)),
+                        );
+                        trigger.child(
+                            div().absolute().top_0().left_0()
+                                .child(popup(self.render_model_picker(max_height, cx))),
+                        )
                     }),
             )
             .when(
@@ -460,11 +458,14 @@ impl RootView {
             })
     }
 
-    fn render_model_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_model_picker(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
         let prefs = model_prefs::load();
         let rows = self.picker_rows(&tabs, &prefs);
+        let effort_column = self.picker_effort_model(&rows)
+            .filter(|(_, row)| !row.model.efforts.is_empty())
+            .map(|(index, row)| self.render_effort_column(index, row, theme, cx));
         let query = &self.picker.query;
         let searching = !query.trim().is_empty();
         let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
@@ -531,10 +532,12 @@ impl RootView {
 
         popup_surface("model-picker-popup", theme)
             .w(px(548.))
+            .max_h(max_height)
             .child(
                 div()
                     .flex()
                     .h(px(346.))
+                    .min_h_0()
                     .min_w_0()
                     .when(!searching, |pane| {
                         pane.child(
@@ -632,11 +635,12 @@ impl RootView {
                             .child(list)
                             .when_some(status, |pane, status| pane.child(subdued(status, theme))),
                     )
-                    .child(self.render_effort_column(theme, cx)),
+                    .children(effort_column),
             )
             .when(self.can_change_permission(), |pane| {
                 pane.child(
                     div()
+                        .flex_shrink_0()
                         .border_t_1()
                         .border_color(rgb(theme.line))
                         .child(self.render_permission_section(false, cx)),
@@ -667,8 +671,7 @@ impl RootView {
                 .child(crate::theme::single_line(name.clone()).flex_1())
                 .child(subdued(len.to_string(), theme))
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.picker.highlight = Some(index);
-                    root.activate_model_row(row.clone(), true);
+                    root.activate_model_row(index, row.clone());
                     cx.notify();
                 })),
             PickerRow::Model(item) => {
@@ -748,12 +751,8 @@ impl RootView {
                     .when(!enabled, |row| row.opacity(0.48))
                     .when(enabled, |button| {
                         button.cursor_pointer().on_click(cx.listener(
-                            move |root, _: &ClickEvent, window, cx| {
-                                root.picker.highlight = Some(index);
-                                root.activate_model_row(row.clone(), true);
-                                if root.composer_menu.is_none() {
-                                    root.ensure_focus(cx).focus(window);
-                                }
+                            move |root, _: &ClickEvent, _, cx| {
+                                root.activate_model_row(index, row.clone());
                                 cx.notify();
                             },
                         ))
@@ -762,12 +761,17 @@ impl RootView {
         }
     }
 
-    fn render_effort_column(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.current_effort();
-        let levels = self.effort_levels();
-        let label = self.current_model_label();
+    fn render_effort_column(
+        &self,
+        row_index: usize,
+        row: &ModelRow,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let chosen = self.chosen_effort();
+        let selected = row.model.effort_or_default(chosen.as_deref());
+        let levels = &row.model.efforts;
         let can_edit = self.new_thread.open || self.live_model_options_supported();
-        let scale = levels.clone();
         div()
             .id("model-picker-effort")
             .w(px(146.))
@@ -782,22 +786,21 @@ impl RootView {
             .border_color(rgb(theme.line))
             .bg(Theme::mix(theme.bg[2], theme.card, 42))
             .child(
-                crate::theme::single_line(label.unwrap_or_else(|| "モデル".into()))
+                crate::theme::single_line(row.model.display_name().to_owned())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(crate::theme::TEXT_XS),
             )
             .child(subdued("思考量", theme))
-            .when(levels.is_empty(), |column| {
-                column.child(subdued("選べる思考量はありません", theme))
-            })
-            .when(!can_edit && !levels.is_empty(), |column| {
+            .when(!can_edit, |column| {
                 column.child(subdued("新規スレッドで選ぶ", theme))
             })
-            .children(levels.into_iter().enumerate().map(|(index, level)| {
-                let current = selected.as_ref() == Some(&level);
+            .children(levels.iter().enumerate().map(|(index, level)| {
+                let current = selected == Some(level.as_str());
+                let default = row.model.default_effort.as_ref() == Some(level);
                 menu_row(("effort-level", index), theme)
-                    .child(effort_glyph(&level, &scale, theme))
-                    .child(div().flex_1().child(effort_label(&level).to_string()))
+                    .child(effort_glyph(level, levels, theme))
+                    .child(div().flex_1().child(level.clone()))
+                    .when(default, |row| row.child(subdued("既定", theme)))
                     .when(current, |row| row.text_color(rgb(theme.accent)).child("✓"))
                     .when(
                         self.picker.focus == PickerFocus::Effort
@@ -809,12 +812,11 @@ impl RootView {
                         },
                     )
                     .when(!can_edit, |row| row.opacity(0.48))
-                    .when(can_edit, |row| {
-                        row.cursor_pointer().on_click(cx.listener(
+                    .when(can_edit, |button| {
+                        let row = row.clone();
+                        button.cursor_pointer().on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
-                                root.picker.focus = PickerFocus::Effort;
-                                root.picker.effort_highlight = index;
-                                root.pick_effort(level.clone());
+                                root.pick_model_effort(row_index, &row, index);
                                 cx.notify();
                             },
                         ))

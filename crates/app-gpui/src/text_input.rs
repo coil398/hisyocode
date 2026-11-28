@@ -1,17 +1,20 @@
 //! GPUI の入力メソッドと各入力欄の確定済みテキストをつなぐ。
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, px, rgb, size, Bounds, Context, Div, ElementInputHandler,
-    EntityInputHandler, HighlightStyle, Pixels, Point, SharedString, StyledText, TextLayout,
+    EntityInputHandler, HighlightStyle, MouseButton, Pixels, Point, SharedString, StyledText, Task, TextLayout,
     TextStyle, UTF16Selection, UnderlineStyle, WhiteSpace, Window,
 };
 
 use super::{Focus, RootView, Theme};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const CARET_INTERVAL: Duration = Duration::from_millis(530);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputField {
     Composer,
     Palette,
@@ -39,9 +42,41 @@ struct PaintedInput {
 }
 
 #[derive(Default)]
+struct CaretBlink {
+    field: Option<InputField>,
+    visible: bool,
+}
+
+impl CaretBlink {
+    fn sync(&mut self, target: Option<InputField>, active: bool) -> bool {
+        let field = target.filter(|_| active);
+        if self.field == field {
+            return false;
+        }
+        self.field = field;
+        self.reset();
+        true
+    }
+
+    fn reset(&mut self) {
+        self.visible = self.field.is_some();
+    }
+
+    fn tick(&mut self) {
+        self.visible = self.field.is_some() && !self.visible;
+    }
+
+    fn visible(&self, field: InputField, active: bool) -> bool {
+        active && self.field == Some(field) && self.visible
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct TextInput {
     composition: Option<Composition>,
     painted: Option<PaintedInput>,
+    caret: CaretBlink,
+    caret_timer: Option<Task<()>>,
 }
 
 pub(crate) fn input_field(
@@ -79,17 +114,22 @@ pub(crate) fn input_field(
         )]);
     }
     let layout = text.layout().clone();
-    let caret = composition.map(|value| value.selection.end);
+    let caret = composition.map_or(committed.len(), |value| value.selection.end);
     let entity = cx.entity();
     div()
         .relative()
         .min_w_0()
+        .pr(px(2.))
         .cursor_text()
         .text_color(color)
         .when(
             !matches!(field, InputField::Composer | InputField::Terminal),
             |input| input.whitespace_nowrap().overflow_hidden(),
         )
+        .on_mouse_down(MouseButton::Left, cx.listener(|root, _, _, cx| {
+            root.reset_text_caret();
+            cx.notify();
+        }))
         .child(text)
         .child(
             canvas(
@@ -111,12 +151,12 @@ pub(crate) fn input_field(
                         ElementInputHandler::new(bounds, entity.clone()),
                         cx,
                     );
-                    if let Some(position) =
-                        caret.and_then(|offset| layout.position_for_index(offset))
-                    {
+                    if root.text_input.caret.visible(field, window.is_window_active()) {
+                        let position = layout.position_for_index(caret)
+                            .unwrap_or(bounds.origin);
                         window.paint_quad(fill(
-                            Bounds::new(position, size(px(1.), layout.line_height())),
-                            color,
+                            Bounds::new(position, size(px(2.), layout.line_height())),
+                            rgb(theme.accent),
                         ));
                     }
                     let style = window.text_style();
@@ -173,7 +213,7 @@ impl RootView {
         self.input_target()
     }
 
-    pub(super) fn sync_text_input(&mut self, window: &Window) {
+    pub(super) fn sync_text_input(&mut self, window: &Window, cx: &mut Context<Self>) {
         let target = self.platform_input_target(window);
         if self
             .text_input
@@ -191,6 +231,30 @@ impl RootView {
         {
             self.text_input.painted = None;
         }
+        let caret_target = target.filter(|field| match field {
+            InputField::Composer => self.focus == Focus::Composer && self.pending_confirm.is_none(),
+            InputField::Terminal => self.composition_for(target).is_some(),
+            _ => true,
+        });
+        let input = &mut self.text_input;
+        if input.caret.sync(caret_target, window.is_window_active()) {
+            input.caret_timer = None;
+        }
+        if input.caret.field.is_some() && input.caret_timer.is_none() {
+            input.caret_timer = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(CARET_INTERVAL).await;
+                let _ = view.update(cx, |root, cx| {
+                    root.text_input.caret_timer = None;
+                    root.text_input.caret.tick();
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    pub(super) fn reset_text_caret(&mut self) {
+        self.text_input.caret.reset();
+        self.text_input.caret_timer = None;
     }
 
     pub(super) fn is_composing(&self) -> bool {
@@ -264,6 +328,7 @@ impl RootView {
     }
 
     fn commit_input(&mut self, field: InputField, text: String) {
+        self.reset_text_caret();
         self.text_input.composition = None;
         match field {
             InputField::Composer => {
@@ -371,6 +436,7 @@ impl EntityInputHandler for RootView {
         let Some(field) = self.platform_input_target(window) else {
             return;
         };
+        self.reset_text_caret();
         if text.is_empty() {
             self.text_input.composition = None;
         } else {
@@ -492,6 +558,35 @@ mod tests {
     use gpui::{InputHandler, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn caret_blinks_resets_and_only_shows_in_the_active_field() {
+        let mut caret = CaretBlink::default();
+        assert!(!caret.visible(InputField::Composer, true));
+        assert!(caret.sync(Some(InputField::Composer), true));
+        assert!(caret.visible(InputField::Composer, true));
+        assert!(!caret.visible(InputField::Composer, false));
+        assert!(!caret.visible(InputField::Find, true));
+        caret.tick();
+        assert!(!caret.visible(InputField::Composer, true));
+        assert!(!caret.sync(Some(InputField::Composer), true));
+        caret.tick();
+        assert!(caret.visible(InputField::Composer, true));
+        caret.tick();
+        caret.reset();
+        assert!(caret.visible(InputField::Composer, true));
+
+        assert!(caret.sync(Some(InputField::Find), true));
+        assert!(!caret.visible(InputField::Composer, true));
+        assert!(caret.visible(InputField::Find, true));
+        assert!(caret.sync(Some(InputField::Find), false));
+        caret.tick();
+        assert!(!caret.visible(InputField::Find, true));
+        assert!(caret.sync(Some(InputField::Find), true));
+        assert!(caret.visible(InputField::Find, true));
+        assert!(caret.sync(None, true));
+        assert!(!caret.visible(InputField::Find, true));
+    }
 
     #[gpui::test]
     fn ime_marks_updates_and_commits_without_sending(cx: &mut TestAppContext) {
