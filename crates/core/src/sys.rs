@@ -548,10 +548,49 @@ pub fn listen_ips() -> Vec<String> {
     out
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
 pub fn listen_ips() -> Vec<String> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_BUFFER_OVERFLOW,
+        NetworkManagement::{
+            IpHelper::{GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST},
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{AF_INET, SOCKADDR_IN},
+    };
+
+    let mut bytes = 15 * 1024u32;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    for _ in 0..2 {
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(size_of::<u64>())];
+        let head = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // The API writes the adapter and address chains into this aligned buffer.
+        let status = unsafe { GetAdaptersAddresses(AF_INET.into(), flags, std::ptr::null(), head, &mut bytes) };
+        if status == ERROR_BUFFER_OVERFLOW { continue; }
+        if status != 0 { break; }
+        let mut ips = Vec::new();
+        let mut next = head;
+        // These pointers stay valid until buffer is dropped.
+        while let Some(adapter) = unsafe { next.as_ref() } {
+            next = adapter.Next;
+            if adapter.OperStatus != IfOperStatusUp { continue; }
+            let mut address = adapter.FirstUnicastAddress;
+            while let Some(row) = unsafe { address.as_ref() } {
+                address = row.Next;
+                if row.Address.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 { continue; }
+                let Some(ipv4) = (unsafe { row.Address.lpSockaddr.cast::<SOCKADDR_IN>().as_ref() }) else { continue; };
+                if ipv4.sin_family != AF_INET { continue; }
+                let ip = std::net::Ipv4Addr::from(unsafe { ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+                if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) { ips.push(ip); }
+            }
+        }
+        return ips.into_iter().map(|ip| ip.to_string()).collect();
+    }
     Vec::new()
 }
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub fn listen_ips() -> Vec<String> { Vec::new() }
 
 /// マシンのホスト名。取れなければ "hisyocode"。
 pub fn host_name() -> String {

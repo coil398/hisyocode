@@ -1,0 +1,1201 @@
+//! Streamable HTTP と OAuth の公開ルート。デスクトップ側の承認 API はここから呼ばない。
+
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::SystemTime;
+
+use hisyocode_core::agent::Supervisor;
+use serde_json::{json, Value};
+use url::Url;
+
+use crate::{
+    http::{self, HttpRequest},
+    mcp,
+    mcp_auth::{self, AuthPage, AuthResult, Authorization, Fields, Handoff, Registration, Scope},
+};
+
+const RESOURCE_META: &str = "/.well-known/oauth-protected-resource/mcp";
+const SERVER_META: &str = "/.well-known/oauth-authorization-server";
+
+pub(crate) fn handles(path: &str) -> bool {
+    matches!(
+        path,
+        "/mcp"
+            | RESOURCE_META
+            | "/.well-known/oauth-protected-resource"
+            | SERVER_META
+            | "/oauth/register"
+            | "/oauth/authorize"
+            | "/oauth/consent"
+            | "/oauth/continue"
+            | "/oauth/token"
+            | "/oauth/revoke"
+    )
+}
+
+pub(crate) fn serve(
+    stream: &mut TcpStream,
+    request: &HttpRequest,
+    peer: IpAddr,
+    auth: &Authorization,
+    supervisor: Option<&Supervisor>,
+    remotes: Option<&mcp::RemoteCall>,
+    clock: impl Fn() -> SystemTime,
+    running: impl Fn() -> bool,
+) {
+    let https = auth.https_origin();
+    let response = match stream
+        .local_addr()
+        .ok()
+        .and_then(|addr| origin(request, addr, peer, https.as_deref()))
+    {
+        Some(origin) => route(request, &origin, auth, supervisor, remotes, clock, running),
+        None => Reply::json(403, json!({"error":"invalid_origin"})),
+    };
+    response.write(stream);
+}
+
+fn origin(
+    request: &HttpRequest,
+    addr: SocketAddr,
+    peer: IpAddr,
+    https: Option<&str>,
+) -> Option<String> {
+    let host = request.header("host")?;
+    let local = format!("http://{addr}");
+    let localhost = format!("http://localhost:{}", addr.port());
+    let candidate = format!("http://{host}");
+    let origin = if peer.is_loopback() && addr.ip().is_loopback() {
+        https.filter(|origin| {
+            origin.strip_prefix("https://").is_some_and(|configured| {
+                configured.eq_ignore_ascii_case(host.strip_suffix(":443").unwrap_or(host))
+            })
+        })
+    } else {
+        None
+    };
+    let origin = origin.or_else(|| {
+        (candidate == local || (addr.ip().is_loopback() && candidate == localhost))
+            .then_some(candidate.as_str())
+    })?;
+    if request
+        .header("origin")
+        .is_some_and(|header| header != origin)
+    {
+        return None;
+    }
+    Some(origin.into())
+}
+
+fn route(
+    req: &HttpRequest,
+    origin: &str,
+    auth: &Authorization,
+    supervisor: Option<&Supervisor>,
+    remotes: Option<&mcp::RemoteCall>,
+    clock: impl Fn() -> SystemTime,
+    running: impl Fn() -> bool,
+) -> Reply {
+    let resource = format!("{origin}/mcp");
+    let tls_or_loopback =
+        Url::parse(origin).is_ok_and(|url| url.scheme() == "https" || mcp_auth::loopback(&url));
+    let now = clock();
+    if req.path == "/mcp" {
+        if req.has_query {
+            return Reply::json(400, json!({"error":"invalid_request"}));
+        }
+        let token = req.header("authorization").and_then(|value| {
+            let (kind, token) = value.split_once(' ')?;
+            kind.eq_ignore_ascii_case("bearer").then_some(token)
+        });
+        let scope = match token.map(|token| auth.authenticate(token, &resource, now, true)) {
+            Some(Ok(Some(scope))) => scope,
+            Some(Err(error)) => return oauth_error(error),
+            _ => {
+                let challenge = if tls_or_loopback {
+                    format!("Bearer resource_metadata=\"{origin}{RESOURCE_META}\"")
+                } else {
+                    "Bearer".into()
+                };
+                return Reply::json(401, json!({"error":"unauthorized"}))
+                    .header("WWW-Authenticate", challenge);
+            }
+        };
+        if req.method != "POST" {
+            return Reply::json(405, json!({"error":"method_not_allowed"})).header("Allow", "POST");
+        }
+        if !content_type(req, "application/json") {
+            return Reply::json(415, json!({"error":"unsupported_media_type"}));
+        }
+        if req.header("accept").is_some_and(|value| {
+            !value.split(',').any(|item| {
+                matches!(
+                    item.split(';').next().map(str::trim),
+                    Some("application/json" | "application/*" | "*/*")
+                )
+            })
+        }) {
+            return Reply::json(406, json!({"error":"not_acceptable"}));
+        }
+        let token = token.unwrap_or_default();
+        let response = mcp::rpc(
+            supervisor,
+            &hisyocode_core::sys::home_dir(),
+            scope,
+            &req.body,
+            remotes,
+            Some((
+                req.header("mcp-protocol-version"),
+                req.header("mcp-method"),
+                req.header("mcp-name"),
+            )),
+            || {
+                running()
+                    && auth.authenticate(token, &resource, clock(), false).ok() == Some(Some(scope))
+            },
+        );
+        return response.map_or_else(
+            || Reply::empty(202),
+            |(status, body)| {
+                let challenge = body
+                    .pointer("/error/data/requiredScope")
+                    .and_then(Value::as_str)
+                    .map(|scope| {
+                        let metadata = if tls_or_loopback {
+                            format!(", resource_metadata=\"{origin}{RESOURCE_META}\"")
+                        } else {
+                            String::new()
+                        };
+                        format!("Bearer error=\"insufficient_scope\", scope=\"{scope}\"{metadata}")
+                    });
+                let reply = Reply::json(status, body);
+                if let Some(challenge) = challenge {
+                    reply.header("WWW-Authenticate", challenge)
+                } else {
+                    reply
+                }
+            },
+        );
+    }
+    if !tls_or_loopback {
+        return Reply::json(404, json!({"error":"https_required"}));
+    }
+    if req.body.len() > 16 * 1024 || req.query.as_ref().is_some_and(|q| q.len() > 16 * 1024) {
+        return oauth_error("invalid_request");
+    }
+    if req.has_query && !matches!(req.path.as_str(), "/oauth/authorize" | "/oauth/continue") {
+        return oauth_error("invalid_request");
+    }
+    oauth(req, origin, &resource, auth, now).unwrap_or_else(oauth_error)
+}
+
+fn oauth(
+    req: &HttpRequest,
+    issuer: &str,
+    resource: &str,
+    auth: &Authorization,
+    now: SystemTime,
+) -> AuthResult<Reply> {
+    Ok(match (req.method.as_str(), req.path.as_str()) {
+        ("GET", RESOURCE_META | "/.well-known/oauth-protected-resource") => Reply::json(
+            200,
+            json!({
+                "resource":resource,"resource_name":"hisyocode","authorization_servers":[issuer],
+                "bearer_methods_supported":["header"]
+            }),
+        ),
+        ("GET", SERVER_META) => Reply::json(
+            200,
+            json!({
+                "issuer":issuer,"authorization_endpoint":format!("{issuer}/oauth/authorize"),
+                "token_endpoint":format!("{issuer}/oauth/token"),
+                "registration_endpoint":format!("{issuer}/oauth/register"),
+                "revocation_endpoint":format!("{issuer}/oauth/revoke"),
+                "response_types_supported":["code"],"response_modes_supported":["query"],
+                "authorization_response_iss_parameter_supported":true,
+                "grant_types_supported":["authorization_code","refresh_token"],
+                "token_endpoint_auth_methods_supported":["none"],"revocation_endpoint_auth_methods_supported":["none"],
+                "code_challenge_methods_supported":["S256"],
+                "scopes_supported":Scope::ALL.map(Scope::as_str)
+            }),
+        ),
+        ("POST", "/oauth/register") => {
+            if !content_type(req, "application/json") {
+                return Err("invalid_client_metadata");
+            }
+            let info: Registration =
+                serde_json::from_slice(&req.body).map_err(|_| "invalid_client_metadata")?;
+            let id = auth.register(&info, issuer)?;
+            Reply::json(
+                201,
+                json!({
+                    "client_id":id,"client_name":info.client_name.trim(),"redirect_uris":info.redirect_uris,
+                    "grant_types":["authorization_code","refresh_token"],"response_types":["code"],
+                    "token_endpoint_auth_method":"none"
+                }),
+            )
+        }
+        ("GET", "/oauth/authorize") => consent_page(auth.authorize(&query(req)?, issuer, now)?),
+        ("POST", "/oauth/consent") => {
+            let fields = form(req)?;
+            let id = mcp_auth::field(&fields, "request")?;
+            let scope = if fields.get("action").is_some_and(|action| action == "deny") {
+                None
+            } else {
+                Some(Scope::parse(mcp_auth::field(&fields, "scope")?).ok_or("invalid_scope")?)
+            };
+            auth.submit_consent(id, scope, resource, now)?;
+            Reply::empty(303).header("Location", format!("/oauth/continue?request={id}"))
+        }
+        ("GET", "/oauth/continue") => {
+            let fields = query(req)?;
+            let id = mcp_auth::field(&fields, "request")?;
+            match auth.handoff(id, resource, now)? {
+                Handoff::Waiting { client_name } => {
+                    let name = escape(&client_name);
+                    let code = &id[..8];
+                    page(
+                        "デスクトップで承認",
+                        "<meta http-equiv=\"refresh\" content=\"3\">",
+                        &format!("<h1>デスクトップで承認</h1><p>hisyocode で {name} の接続リクエストを確認してください。</p><p>確認コード <strong>{code}</strong></p>"),
+                    )
+                }
+                Handoff::Redirect(location) => Reply::empty(302).header("Location", location),
+            }
+        }
+        ("POST", "/oauth/token") => {
+            Reply::json(200, json!(auth.token(&form(req)?, resource, now)?))
+        }
+        ("POST", "/oauth/revoke") => {
+            auth.revoke_token(&form(req)?, resource)?;
+            Reply::empty(200)
+        }
+        _ => return Err("invalid_request"),
+    })
+}
+
+fn content_type(req: &HttpRequest, wanted: &str) -> bool {
+    req.header("content-type")
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(wanted))
+}
+
+fn query(req: &HttpRequest) -> AuthResult<Fields> {
+    fields(req.query.as_deref().unwrap_or_default().as_bytes())
+}
+
+fn form(req: &HttpRequest) -> AuthResult<Fields> {
+    if !content_type(req, "application/x-www-form-urlencoded") {
+        return Err("invalid_request");
+    }
+    fields(&req.body)
+}
+
+fn fields(raw: &[u8]) -> AuthResult<Fields> {
+    let mut out = Fields::new();
+    for (key, value) in url::form_urlencoded::parse(raw) {
+        if out.insert(key.into_owned(), value.into_owned()).is_some() {
+            return Err("invalid_request");
+        }
+    }
+    Ok(out)
+}
+
+fn consent_page(info: AuthPage) -> Reply {
+    let name = escape(&info.client_name);
+    let redirect = escape(&info.redirect);
+    let choices = Scope::ALL.into_iter().filter(|scope| *scope <= info.max_scope).map(|scope| {
+        let value = scope.as_str();
+        let label = scope.label();
+        let detail = scope.description();
+        let checked = if scope == Scope::Read { " checked" } else { "" };
+        format!(r#"<div class="choice"><input type="radio" name="scope" id="{value}" value="{value}" aria-describedby="{value}-detail"{checked}><label for="{value}">{label}</label><small id="{value}-detail">{detail}</small></div>"#)
+    }).collect::<String>();
+    page(
+        "hisyocode への接続",
+        "",
+        &format!(
+            r#"
+        <h1>hisyocode への接続</h1>
+        <p><strong>{name}</strong> が接続を求めています。</p>
+        <p class="detail">戻り先 <code>{redirect}</code></p>
+        <form action="/oauth/consent" method="post">
+          <input type="hidden" name="request" value="{}">
+          <fieldset><legend>共有する権限</legend>{choices}</fieldset>
+          <p>次に hisyocode のデスクトップ画面で承認します。</p>
+          <div class="actions"><button type="submit" name="action" value="allow">承認へ進む</button>
+          <button type="submit" name="action" value="deny">拒否</button></div>
+        </form>"#,
+            info.id
+        ),
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn page(title: &str, head: &str, body: &str) -> Reply {
+    Reply {
+        status: 200,
+        content_type: "text/html; charset=utf-8",
+        body: format!(r#"<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>{head}
+<style>
+:root {{ color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif }}
+body {{ max-inline-size: 34rem; margin: 4rem auto; padding: 0 1rem }}
+main {{ border: 1px solid GrayText; border-radius: 1rem; padding: clamp(1rem, 4vw, 2rem) }}
+h1 {{ margin-block-start: 0; font-size: 1.55rem }}
+.detail {{ font-size: .875rem; overflow-wrap: anywhere }}
+.choice {{ padding: .6rem 0 }}
+.choice label {{ font-weight: 600 }}
+.choice small {{ display: block; margin-inline-start: 1.5rem }}
+.actions {{ display: flex; flex-wrap: wrap; gap: .5rem }}
+button {{ min-block-size: 3rem; padding: .4rem 1rem; font: inherit }}
+</style></head><body><main>{body}</main></body></html>"#).into_bytes(),
+        headers: Vec::new(),
+    }.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+}
+
+struct Reply {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    headers: Vec<(&'static str, String)>,
+}
+
+impl Reply {
+    fn json(status: u16, json: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: json.to_string().into_bytes(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "text/plain",
+            body: Vec::new(),
+            headers: Vec::new(),
+        }
+    }
+
+    fn header(mut self, key: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((key, value.into()));
+        self
+    }
+
+    fn write(self, stream: &mut TcpStream) {
+        let reason = match self.status {
+            200 => "OK",
+            201 => "Created",
+            202 => "Accepted",
+            302 => "Found",
+            303 => "See Other",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            406 => "Not Acceptable",
+            415 => "Unsupported Media Type",
+            503 => "Service Unavailable",
+            _ => "Internal Server Error",
+        };
+        let mut headers = vec![
+            ("Cache-Control", "no-store"),
+            ("Pragma", "no-cache"),
+            ("Referrer-Policy", "no-referrer"),
+            ("X-Content-Type-Options", "nosniff"),
+        ];
+        headers.extend(
+            self.headers
+                .iter()
+                .map(|(key, value)| (*key, value.as_str())),
+        );
+        let _ = http::write_response_headers(
+            stream,
+            self.status,
+            reason,
+            self.content_type,
+            &headers,
+            &self.body,
+        );
+    }
+}
+
+fn oauth_error(error: &'static str) -> Reply {
+    let status = match error {
+        "server_error" => 500,
+        "temporarily_unavailable" => 503,
+        _ => 400,
+    };
+    Reply::json(status, json!({"error":error}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use hisyocode_core::agent::{
+        AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, RunStatus,
+        TurnOutcome,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{Read, Write},
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    struct Client {
+        _server: Server<OsIssuer, MemoryBackend>,
+        addr: SocketAddr,
+        auth: Authorization,
+        seconds: Arc<AtomicU64>,
+    }
+
+    impl Client {
+        fn start(auth: Authorization, script: FakeScript) -> Self {
+            let seconds = Arc::new(AtomicU64::new(1_000_000));
+            let clock = Arc::clone(&seconds);
+            auth.set_https_origin(Some("https://hisyocode.test.ts.net".into()));
+            let server = Server::bind_with_mcp(
+                "127.0.0.1:0".parse().unwrap(),
+                OsIssuer,
+                MemoryBackend::with_supervisor(Supervisor::new(vec![Arc::new(FakeAdapter::new(
+                    script,
+                ))])),
+                Arc::new(move || UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst))),
+                auth.clone(),
+            )
+            .unwrap();
+            Self {
+                addr: server.local_addr(),
+                _server: server,
+                auth,
+                seconds,
+            }
+        }
+
+        fn now(&self) -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(self.seconds.load(Ordering::SeqCst))
+        }
+
+        fn origin(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            content: &str,
+            body: &str,
+            headers: &[(&str, &str)],
+        ) -> Response {
+            let mut stream = TcpStream::connect(self.addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let host = self.addr.to_string();
+            let host = headers
+                .iter()
+                .find(|(name, _)| *name == "Host")
+                .map_or(host.as_str(), |(_, value)| *value);
+            write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content}\r\nContent-Length: {}\r\n", body.len()).unwrap();
+            for (name, value) in headers.iter().filter(|(name, _)| *name != "Host") {
+                write!(stream, "{name}: {value}\r\n").unwrap();
+            }
+            write!(stream, "\r\n{body}").unwrap();
+            let mut bytes = String::new();
+            stream.read_to_string(&mut bytes).unwrap();
+            let (headers, body) = bytes.split_once("\r\n\r\n").unwrap();
+            let mut rows = headers.lines();
+            let status = rows
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            Response {
+                status,
+                headers: rows
+                    .map(|row| {
+                        let (name, value) = row.split_once(':').unwrap();
+                        (name.to_ascii_lowercase(), value.trim().into())
+                    })
+                    .collect(),
+                body: body.into(),
+            }
+        }
+
+        fn rpc(&self, token: &str, value: Value) -> Response {
+            let bearer = format!("Bearer {token}");
+            self.request(
+                "POST",
+                "/mcp",
+                "application/json",
+                &value.to_string(),
+                &[
+                    ("Authorization", &bearer),
+                    ("Accept", "application/json, text/event-stream"),
+                ],
+            )
+        }
+
+        fn form(&self, path: &str, fields: &[(&str, &str)]) -> Response {
+            self.request(
+                "POST",
+                path,
+                "application/x-www-form-urlencoded",
+                &encode(fields),
+                &[],
+            )
+        }
+
+        fn call(&self, token: &str, name: &str, args: Value) -> Value {
+            self.rpc(
+                token,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":format!("hisyocode_{name}"),"arguments":args}}),
+            )
+            .json()["result"]
+                .clone()
+        }
+    }
+
+    struct Response {
+        status: u16,
+        headers: Fields,
+        body: String,
+    }
+    impl Response {
+        fn json(&self) -> Value {
+            serde_json::from_str(&self.body).unwrap()
+        }
+        fn ok(&self, code: u16) -> &Self {
+            assert_eq!(self.status, code);
+            self
+        }
+    }
+
+    fn encode(fields: &[(&str, &str)]) -> String {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields)
+            .finish()
+    }
+
+    fn request_id(response: &Response) -> &str {
+        response
+            .body
+            .split("name=\"request\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+    }
+
+    fn registration(client: &Client, name: &str, redirect: &str) -> String {
+        let body = json!({"client_name":name,"redirect_uris":[redirect],"token_endpoint_auth_method":"none",
+            "grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
+        client
+            .request(
+                "POST",
+                "/oauth/register",
+                "application/json",
+                &body.to_string(),
+                &[],
+            )
+            .ok(201)
+            .json()["client_id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    fn start_consent(client: &Client, id: &str, redirect: &str, challenge: &str) -> Response {
+        let query = encode(&[
+            ("client_id", id),
+            ("redirect_uri", redirect),
+            ("response_type", "code"),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", challenge),
+            ("state", "the state"),
+            ("resource", &format!("{}/mcp", client.origin())),
+        ]);
+        client.request("GET", &format!("/oauth/authorize?{query}"), "", "", &[])
+    }
+
+    #[test]
+    fn oauth_http_registration_pkce_desktop_approval_refresh_revocation_and_expiry() {
+        let _home = crate::backend::IsolatedHome::new();
+        let client = Client::start(Authorization::memory(), FakeScript::new("native"));
+        let unauthed = client.rpc("", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        assert_eq!(unauthed.status, 401);
+        assert!(unauthed.headers["www-authenticate"].contains(RESOURCE_META));
+        let metadata = client
+            .request("GET", RESOURCE_META, "", "", &[])
+            .ok(200)
+            .json();
+        assert_eq!(metadata["resource"], format!("{}/mcp", client.origin()));
+        let issuer = client
+            .request("GET", SERVER_META, "", "", &[])
+            .ok(200)
+            .json();
+        assert_eq!(issuer["issuer"], client.origin());
+        assert_eq!(issuer["code_challenge_methods_supported"], json!(["S256"]));
+
+        let redirect = "http://127.0.0.1:17001/callback";
+        let client_id = registration(&client, "<Hermes>", redirect);
+        let verifier = "a".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+        assert_eq!(
+            start_consent(
+                &client,
+                &client_id,
+                "https://unexpected.example/callback",
+                &challenge
+            )
+            .status,
+            400
+        );
+        let page = start_consent(&client, &client_id, redirect, &challenge);
+        assert_eq!(page.status, 200);
+        assert!(page.body.contains("&lt;Hermes&gt;"));
+        let request = request_id(&page);
+        assert!(client.auth.decide(request, true, client.now()).is_err());
+        let consent = client.form(
+            "/oauth/consent",
+            &[
+                ("request", request),
+                ("scope", "supervised"),
+                ("action", "allow"),
+            ],
+        );
+        let continuation = consent.ok(303).headers["location"].clone();
+        assert_eq!(
+            client.request("GET", &continuation, "", "", &[]).status,
+            200
+        );
+        assert_eq!(
+            client
+                .form("/oauth/approve", &[("request", request)])
+                .status,
+            404
+        );
+        let pending = client.auth.pending(client.now());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].scope, Scope::Supervised);
+        client.auth.decide(request, true, client.now()).unwrap();
+        assert!(client.auth.pending(client.now()).is_empty());
+        let callback = client
+            .request("GET", &continuation, "", "", &[])
+            .ok(302)
+            .headers["location"]
+            .clone();
+        let callback: Fields = Url::parse(&callback)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        assert_eq!(callback["state"], "the state");
+        assert_eq!(callback["iss"], client.origin());
+        assert_eq!(
+            client.request("GET", &continuation, "", "", &[]).status,
+            400
+        );
+        let exchange = |verifier: &str, resource: &str| {
+            client.form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", &client_id),
+                    ("code", &callback["code"]),
+                    ("redirect_uri", redirect),
+                    ("code_verifier", verifier),
+                    ("resource", resource),
+                ],
+            )
+        };
+        let resource = format!("{}/mcp", client.origin());
+        assert_eq!(
+            exchange(&"b".repeat(43), &resource).json()["error"],
+            "invalid_grant"
+        );
+        assert_eq!(
+            exchange(&verifier, "https://elsewhere.example/mcp").json()["error"],
+            "invalid_target"
+        );
+        let tokens = exchange(&verifier, &resource).ok(200).json();
+        assert_eq!(exchange(&verifier, &resource).status, 400);
+        assert_eq!(tokens["scope"], "supervised");
+        let access = tokens["access_token"].as_str().unwrap();
+        let refresh = tokens["refresh_token"].as_str().unwrap();
+        let list = json!({"jsonrpc":"2.0","id":5,"method":"tools/list"});
+        assert_eq!(
+            client.rpc(access, list.clone()).ok(200).json()["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        let wrong_resource = client.request(
+            "POST",
+            "/mcp",
+            "application/json",
+            &list.to_string(),
+            &[
+                ("Host", "hisyocode.test.ts.net"),
+                ("Authorization", &format!("Bearer {access}")),
+            ],
+        );
+        assert_eq!(wrong_resource.status, 401);
+
+        let refresh_grant = |token: &str| {
+            client.form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", &client_id),
+                    ("refresh_token", token),
+                    ("resource", &resource),
+                ],
+            )
+        };
+        client.seconds.fetch_add(3600, Ordering::SeqCst);
+        assert_eq!(client.rpc(access, list.clone()).status, 401);
+        let renewed = refresh_grant(refresh).ok(200).json();
+        assert_eq!(refresh_grant(refresh).status, 400);
+        let renewed_access = renewed["access_token"].as_str().unwrap();
+        let renewed_refresh = renewed["refresh_token"].as_str().unwrap();
+        assert_eq!(client.rpc(renewed_access, list.clone()).status, 200);
+        let grants = client.auth.grants(client.now()).unwrap();
+        assert_eq!(grants[0].last_used, Some(1_003_600));
+        assert_eq!(grants[0].client_name, "<Hermes>");
+        client
+            .seconds
+            .fetch_add(29 * 24 * 3600 + 23 * 3600, Ordering::SeqCst);
+        assert_eq!(
+            refresh_grant(renewed_refresh).json()["error"],
+            "invalid_grant"
+        );
+        assert!(client.auth.grants(client.now()).unwrap().is_empty());
+        let new_token = client
+            .auth
+            .issue_bearer("script", Scope::Read, client.now())
+            .unwrap();
+        let grant = client.auth.grants(client.now()).unwrap().remove(0);
+        assert_eq!(client.rpc(&new_token, list.clone()).status, 200);
+        client.auth.revoke(&grant.id).unwrap();
+        assert_eq!(client.rpc(&new_token, list).status, 401);
+    }
+
+    #[test]
+    fn protocol_handshakes_and_origin_and_link_credential_boundaries() {
+        let _home = crate::backend::IsolatedHome::new();
+        let client = Client::start(Authorization::memory(), FakeScript::new("native"));
+        let token = client
+            .auth
+            .issue_bearer("script", Scope::Full, client.now())
+            .unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        assert_eq!(client.rpc(&token,json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}))
+            .ok(200).json()["result"]["protocolVersion"],"2025-06-18");
+        assert_eq!(
+            client
+                .rpc(
+                    &token,
+                    json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+                )
+                .status,
+            202
+        );
+        let listed = client.rpc(&token, list.clone()).ok(200).json();
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 9);
+        let authorization = format!("Bearer {token}");
+        let mut headers = vec![
+            ("Authorization", authorization.as_str()),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "server/discover"),
+        ];
+        let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}});
+        let discover = json!({"jsonrpc":"2.0","id":"discover","method":"server/discover","params":{"_meta":meta}});
+        let found = client
+            .request(
+                "POST",
+                "/mcp",
+                "application/json",
+                &discover.to_string(),
+                &headers,
+            )
+            .ok(200)
+            .json();
+        assert_eq!(found["result"]["supportedVersions"][0], "2026-07-28");
+        assert_eq!(found["result"]["resultType"], "complete");
+        assert_eq!(
+            found["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "hisyocode"
+        );
+        headers[2].1 = "tools/list";
+        assert_eq!(
+            client
+                .request(
+                    "POST",
+                    "/mcp",
+                    "application/json",
+                    &discover.to_string(),
+                    &headers
+                )
+                .ok(400)
+                .json()["error"]["code"],
+            -32020
+        );
+        let list_modern =
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":meta}});
+        let tools = client
+            .request(
+                "POST",
+                "/mcp",
+                "application/json",
+                &list_modern.to_string(),
+                &headers,
+            )
+            .ok(200)
+            .json();
+        assert_eq!(tools["result"]["cacheScope"], "private");
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+        headers[1].1 = "1900-01-01";
+        let denied = client
+            .request(
+                "POST",
+                "/mcp",
+                "application/json",
+                &list_modern.to_string(),
+                &headers,
+            )
+            .ok(400)
+            .json();
+        assert_eq!(denied["error"]["code"], -32022);
+        assert_eq!(denied["error"]["data"]["supported"][0], "2026-07-28");
+        let read = client
+            .auth
+            .issue_bearer("reader", Scope::Read, client.now())
+            .unwrap();
+        let read_header = format!("Bearer {read}");
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"_meta":meta,"name":"hisyocode_thread_stop","arguments":{"thread_id":"h-missing"}}});
+        let challenge = client.request(
+            "POST",
+            "/mcp",
+            "application/json",
+            &call.to_string(),
+            &[
+                ("Authorization", &read_header),
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "hisyocode_thread_stop"),
+            ],
+        );
+        assert!(challenge.ok(403).headers["www-authenticate"].contains("scope=\"supervised\""));
+        assert_eq!(
+            client
+                .request(
+                    "POST",
+                    "/mcp",
+                    "application/json",
+                    &list.to_string(),
+                    &[
+                        ("Authorization", &authorization),
+                        ("Origin", "http://foreign.example")
+                    ]
+                )
+                .status,
+            403
+        );
+        assert_eq!(
+            client
+                .request(
+                    "POST",
+                    "/rpc",
+                    "application/json",
+                    r#"{"id":"1","method":"agent.list","body":{}}"#,
+                    &[("Authorization", &authorization)]
+                )
+                .status,
+            401
+        );
+        assert_eq!(
+            client
+                .request("GET", SERVER_META, "", "", &[("Host", "bad.example")])
+                .status,
+            403
+        );
+        assert_eq!(
+            client
+                .request(
+                    "GET",
+                    SERVER_META,
+                    "",
+                    "",
+                    &[("Host", "hisyocode.test.ts.net")]
+                )
+                .ok(200)
+                .json()["issuer"],
+            "https://hisyocode.test.ts.net"
+        );
+    }
+
+    #[test]
+    fn every_tool_runs_with_fake_owned_threads_and_enforces_scope() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let mut script = FakeScript::new("fake-native");
+        script.rules.push(FakeRule {
+            text: "begin".into(),
+            events: vec![
+                AgentEvent::Status {
+                    status: RunStatus::Running,
+                },
+                AgentEvent::TurnStarted {
+                    turn_id: "1".into(),
+                },
+                AgentEvent::Approval {
+                    request: ApprovalRequest {
+                        id: "approve".into(),
+                        turn_id: "1".into(),
+                        item_id: None,
+                        kind: ApprovalKind::Command {
+                            command: "fake command".into(),
+                            cwd: "example".into(),
+                        },
+                        detail: None,
+                    },
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: "1".into(),
+                    outcome: TurnOutcome::Completed,
+                },
+                AgentEvent::Status {
+                    status: RunStatus::Idle,
+                },
+            ],
+        });
+        script.rules.push(FakeRule {
+            text: "again".into(),
+            events: vec![
+                AgentEvent::Status {
+                    status: RunStatus::Running,
+                },
+                AgentEvent::TurnCompleted {
+                    turn_id: "2".into(),
+                    outcome: TurnOutcome::Completed,
+                },
+                AgentEvent::Status {
+                    status: RunStatus::Idle,
+                },
+            ],
+        });
+        let client = Client::start(Authorization::memory(), script);
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: home.to_string_lossy().into_owned(),
+            name: "qa".into(),
+            ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let read = client
+            .auth
+            .issue_bearer("reader", Scope::Read, client.now())
+            .unwrap();
+        let supervised = client
+            .auth
+            .issue_bearer("supervised", Scope::Supervised, client.now())
+            .unwrap();
+        let full = client
+            .auth
+            .issue_bearer("full", Scope::Full, client.now())
+            .unwrap();
+        let args = json!({"workspace":1,"provider":"fake","prompt":"begin"});
+        let ok = |token: &str, name: &str, args: Value| {
+            let out = client.call(token, name, args);
+            assert_eq!(out["isError"], false, "{name}: {out}");
+            out["structuredContent"].clone()
+        };
+        assert_eq!(
+            ok(&read, "workspace_list", json!({}))["workspaces"][0]["name"],
+            "qa"
+        );
+        assert_eq!(
+            ok(&read, "providers_list", json!({}))["providers"][0]["id"],
+            "fake"
+        );
+        assert_eq!(
+            client.call(&read, "thread_launch", args.clone())["isError"],
+            true
+        );
+        let bypass = json!({"folder":home,"provider":"fake","prompt":"begin","permission_mode":"full_access"});
+        assert_eq!(
+            client.call(&supervised, "thread_launch", bypass)["isError"],
+            true
+        );
+        let launched = ok(&supervised, "thread_launch", args);
+        let id = launched["thread_id"].as_str().unwrap();
+        let waiting = ok(
+            &read,
+            "thread_wait",
+            json!({"thread_id":id,"after_seq":0,"timeout_ms":2000}),
+        );
+        assert_eq!(waiting["reason"], "approval");
+        let listed = ok(
+            &read,
+            "thread_list",
+            json!({"workspace":1,"state":"要対応","limit":1}),
+        );
+        assert_eq!(listed["threads"][0]["thread_id"], id);
+        let history = ok(
+            &read,
+            "thread_read",
+            json!({"thread_id":id,"offset":0,"limit":1}),
+        );
+        assert_eq!(history["pending_approvals"][0]["id"], "approve");
+        assert_eq!(history["turns"].as_array().unwrap().len(), 1);
+        let approve = json!({"thread_id":id,"approval_id":"approve","decision":"accept"});
+        assert_eq!(
+            client.call(&supervised, "approval_respond", approve.clone())["isError"],
+            true
+        );
+        ok(&full, "approval_respond", approve);
+        let completed = ok(
+            &read,
+            "thread_wait",
+            json!({"thread_id":id,"after_seq":waiting["next_seq"],"timeout_ms":2000}),
+        );
+        assert_eq!(completed["reason"], "turn_end");
+        let sent = ok(
+            &supervised,
+            "thread_send",
+            json!({"thread_id":id,"prompt":"again"}),
+        );
+        assert_eq!(
+            ok(
+                &read,
+                "thread_wait",
+                json!({"thread_id":id,"after_seq":sent["after_seq"],"timeout_ms":2000})
+            )["reason"],
+            "turn_end"
+        );
+        assert_eq!(
+            ok(
+                &read,
+                "thread_wait",
+                json!({"thread_id":id,"after_seq":u64::MAX,"timeout_ms":0})
+            )["reason"],
+            "timeout"
+        );
+        assert_eq!(
+            client.call(&read, "thread_stop", json!({"thread_id":id}))["isError"],
+            true
+        );
+        assert_eq!(
+            ok(&supervised, "thread_stop", json!({"thread_id":id}))["ok"],
+            true
+        );
+    }
+
+    #[test]
+    fn oauth_decline_and_revocation_invalidate_an_active_session() {
+        let _home = crate::backend::IsolatedHome::new();
+        let client = Client::start(Authorization::memory(), FakeScript::new("native"));
+        let redirect = "http://localhost:17001/callback";
+        let id = registration(&client, "test", redirect);
+        let verifier = "a".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+        let consent = |allow| {
+            let page = start_consent(&client, &id, redirect, &challenge);
+            let request = request_id(&page);
+            let response =
+                client.form("/oauth/consent", &[("request", request), ("scope", "read")]);
+            client.auth.decide(request, allow, client.now()).unwrap();
+            let redirect =
+                client.request("GET", &response.ok(303).headers["location"], "", "", &[]);
+            let uri = Url::parse(&redirect.ok(302).headers["location"]).unwrap();
+            uri.query_pairs().into_owned().collect::<Fields>()
+        };
+        assert_eq!(consent(false)["error"], "access_denied");
+        let code = &consent(true)["code"];
+        let tokens = client
+            .form(
+                "/oauth/token",
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", &id),
+                    ("code", code),
+                    ("redirect_uri", redirect),
+                    ("code_verifier", &verifier),
+                ],
+            )
+            .ok(200)
+            .json();
+        let access = tokens["access_token"].as_str().unwrap();
+        let refresh = tokens["refresh_token"].as_str().unwrap();
+        let listed = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        assert_eq!(client.rpc(access, listed.clone()).status, 200);
+        assert_eq!(
+            client
+                .form("/oauth/revoke", &[("client_id", &id), ("token", refresh)])
+                .status,
+            200
+        );
+        assert_eq!(client.rpc(access, listed).status, 401);
+        assert!(client.auth.grants(client.now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bearer_survives_restart_and_expiry_is_preserved() {
+        let _home = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let auth = Authorization::persisted(&home);
+        let token = auth.issue_bearer("test", Scope::Read, now).unwrap();
+        let id = auth.grants(now).unwrap().remove(0).id;
+        drop(auth);
+        let auth = Authorization::persisted(&home);
+        assert_eq!(
+            auth.authenticate(&token, "http://127.0.0.1/mcp", now, true)
+                .unwrap(),
+            Some(Scope::Read)
+        );
+        assert_eq!(
+            auth.authenticate(
+                &token,
+                "http://127.0.0.1/mcp",
+                now + Duration::from_secs(30 * 24 * 3600),
+                false
+            )
+            .unwrap(),
+            None
+        );
+        auth.revoke(&id).unwrap();
+        assert_eq!(
+            auth.authenticate(&token, "http://127.0.0.1/mcp", now, false)
+                .unwrap(),
+            None
+        );
+    }
+}

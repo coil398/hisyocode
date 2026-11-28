@@ -123,27 +123,30 @@ fn bin(env_name: &str, fallback: &str) -> String {
 }
 
 pub(crate) fn program_path(program: &str) -> Option<std::path::PathBuf> {
-    if program.contains('/') || program.contains('\\') {
-        let path = Path::new(program);
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    let path = std::env::var_os("PATH")?;
     let names = vec![program.to_string()];
     #[cfg(windows)]
     let names = if Path::new(program).extension().is_none() {
         let mut names = names;
-        if let Some(exts) = std::env::var_os("PATHEXT") {
-            names.extend(
-                std::env::split_paths(&exts)
-                    .map(|ext| format!("{program}{}", ext.to_string_lossy())),
-            );
-        }
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
+        names.extend(extensions.split(';').chain([".PS1"])
+            .filter(|ext| ext.starts_with('.') && ext[1..].bytes().all(|c| c.is_ascii_alphanumeric()))
+            .map(|ext| format!("{program}{ext}")));
         names
     } else {
         names
     };
-    std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|path| path.is_file())
+    if Path::new(program).is_absolute() || program.contains('/') || program.contains('\\') {
+        return names.into_iter().map(std::path::PathBuf::from).find(|path| path.is_file());
+    }
+    let path = std::env::var_os("PATH")?;
+    let found = std::env::split_paths(&path).flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| path.is_file());
+    #[cfg(windows)]
+    if found.is_none() && program.eq_ignore_ascii_case("cursor-agent") {
+        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("cursor-agent");
+        return names.iter().map(|name| dir.join(name)).find(|path| path.is_file());
+    }
+    found
 }
 
 #[cfg(test)]
@@ -168,6 +171,30 @@ mod tests {
     }
 
     #[test]
+    fn cursor_windows_shims_resolve_the_packaged_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("cursor-agent.cmd");
+        std::fs::write(&shim, b"").unwrap();
+        let ps1 = shim.with_extension("ps1");
+        std::fs::write(&ps1, b"").unwrap();
+        for version in ["2026.9.30-a1", "2026.11.2-07-08-09-a2", "2026.12.1-a3.new"] {
+            let path = dir.path().join("versions").join(version);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("node.exe"), []).unwrap();
+            std::fs::write(path.join("index.js"), []).unwrap();
+        }
+        let actual = dir.path().join("versions/2026.11.2-07-08-09-a2");
+        for launcher in [&shim, &ps1] {
+            assert_eq!(cursor_native_target(launcher), Some((
+                actual.join("node.exe"), vec![actual.join("index.js").to_string_lossy().into_owned()],
+            )));
+        }
+        let exe = shim.with_extension("exe");
+        std::fs::write(&exe, []).unwrap();
+        assert_eq!(cursor_native_target(&shim), Some((exe, vec![])));
+    }
+
+    #[test]
     fn wsl_login_builds_shell_command_for_the_requested_distro() {
         let cmd = login_cmd(ProviderLogin::Claude);
         let spec = wsl_launch("Ubuntu", "/home/user/project", &cmd).unwrap();
@@ -189,6 +216,9 @@ pub(crate) fn native_cli(program: &str) -> Option<(std::path::PathBuf, Vec<Strin
     let path = program_path(program)?;
     if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("exe")) {
         let name = path.file_stem()?.to_str()?;
+        if name.eq_ignore_ascii_case("cursor-agent") || name.eq_ignore_ascii_case("agent") {
+            return cursor_native_target(&path);
+        }
         let modules = path.parent()?.join("node_modules");
         let package = match name {
             "codex" => "@openai/codex",
@@ -207,4 +237,43 @@ pub(crate) fn native_cli(program: &str) -> Option<(std::path::PathBuf, Vec<Strin
         return script.is_file().then(|| (node, vec![script.to_string_lossy().into_owned()]));
     }
     Some((path, Vec::new()))
+}
+
+/// Resolve the installed Cursor package behind the Windows launchers.
+#[cfg(any(windows, test))]
+fn cursor_native_target(shim: &Path) -> Option<(std::path::PathBuf, Vec<String>)> {
+    if !shim.extension().is_some_and(|ext| ["cmd", "bat", "ps1"].iter().any(|name| ext.eq_ignore_ascii_case(name))) {
+        return None;
+    }
+    let executable = shim.with_extension("exe");
+    if executable.is_file() { return Some((executable, Vec::new())); }
+    let root = shim.parent()?;
+    let node_entry = |dir: &Path| {
+        let node = dir.join("node.exe");
+        let entry = dir.join("index.js");
+        (node.is_file() && entry.is_file()).then(|| (node, vec![entry.to_string_lossy().into_owned()]))
+    };
+    if let Some(command) = node_entry(root) { return Some(command); }
+    std::fs::read_dir(root.join("versions")).ok()?.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let version = cursor_package_version(name.to_str()?)?;
+        Some((version, node_entry(&entry.path())?))
+    }).max_by_key(|(version, _)| *version).map(|(_, command)| command)
+}
+
+#[cfg(any(windows, test))]
+fn cursor_package_version(name: &str) -> Option<[u32; 6]> {
+    let (stamp, commit) = name.rsplit_once('-')?;
+    if commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let mut stamp = stamp.split('-');
+    let mut date = stamp.next()?.split('.');
+    let mut parts = [0; 6];
+    for part in &mut parts[..3] { *part = date.next()?.parse().ok()?; }
+    if date.next().is_some() { return None; }
+    if let Some(hour) = stamp.next() {
+        parts[3] = hour.parse().ok()?;
+        parts[4] = stamp.next()?.parse().ok()?;
+        parts[5] = stamp.next()?.parse().ok()?;
+    }
+    stamp.next().is_none().then_some(parts)
 }

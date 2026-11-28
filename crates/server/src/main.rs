@@ -20,9 +20,6 @@ fn main() {
 
 fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
     let args = args()?;
-    if args.iter().any(|arg| arg == "--mcp-stdio") {
-        return serve_mcp_stdio(&args);
-    }
     let bind = env_opt("HISYOCODE_SERVER_BIND")?;
     let pairing_file = env_opt("HISYOCODE_SERVER_PAIRING_FILE")?;
     let relay = env_opt("HISYOCODE_SERVER_RELAY")?;
@@ -52,25 +49,6 @@ fn serve(stop: &AtomicBool) -> Result<(), &'static str> {
     )?;
     let _ = out.flush();
     Ok(())
-}
-
-fn serve_mcp_stdio(args: &[String]) -> Result<(), &'static str> {
-    let write = args.iter().any(|arg| arg == "--mcp-write");
-    let scope = if write {
-        hisyocode_server::pairing::TokenScope::Write
-    } else {
-        hisyocode_server::pairing::TokenScope::Read
-    };
-    let backend = hisyocode_server::backend::CoreBackend::new();
-    let mut loopback = hisyocode_server::Loopback::new(backend);
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    hisyocode_server::mcp::serve_stdio(
-        &mut loopback,
-        scope,
-        stdin.lock(),
-        stdout.lock(),
-    )
 }
 
 fn args() -> Result<Vec<String>, &'static str> {

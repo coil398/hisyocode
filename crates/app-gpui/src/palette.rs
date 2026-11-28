@@ -185,6 +185,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("thread.new", "新規スレッド"),
         ("settings.open", "設定"),
+        ("mcp.sharing", "他のアプリから hisyocode を使う（MCP）"),
         ("palette.searchThreads", "スレッドを検索・移動"),
         ("composer.send", "送信"),
         ("thread.interrupt", "中断"),
@@ -340,9 +341,6 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("instance.upsert", "インスタンスを保存"),
         ("instance.remove", "インスタンスを消す"),
         ("file.openEditor", "エディタで開く"),
-        ("mcp.requestWrite", "MCP の書き込みを依頼"),
-        ("mcp.approve", "MCP の書き込みを許可"),
-        ("mcp.deny", "MCP の書き込みを拒否"),
         ("job.add", "ジョブを作る"),
         ("job.assign", "ジョブを割り当てる"),
         ("job.done", "ジョブを完了にする"),
@@ -407,9 +405,6 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "preset.save" => Some(("preset.save", "プリセット名を入力")),
         "preset.apply" => Some(("preset.apply", "プリセット名を入力")),
         "defaults.set" => Some(("defaults.set", "model=... effort=... の形で入力")),
-        "mcp.requestWrite" => Some(("mcp.requestWrite", "ID と表示名を入力")),
-        "mcp.approve" => Some(("mcp.approve", "承認する ID を入力")),
-        "mcp.deny" => Some(("mcp.deny", "拒否する ID を入力")),
         "job.add" => Some(("job.add", "タイトルと内容を入力")),
         "job.assign" => Some(("job.assign", "ジョブ ID と担当を入力")),
         "job.done" => Some(("job.done", "完了するジョブ ID を入力")),
@@ -426,7 +421,7 @@ const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
     ("会話", &["composer.send", "thread.interrupt", "thread.stop", "find.open"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools"]),
-    ("接続", &["remote.link", "remote.unlink"]),
+    ("接続", &["mcp.sharing", "remote.link", "remote.unlink"]),
     ("その他", &["terminal.toggle", "diagnostics.export"]),
 ];
 

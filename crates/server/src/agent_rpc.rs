@@ -541,7 +541,6 @@ fn agent_error(err: &AgentError) -> String {
 #[cfg(test)]
 mod tests {
     use crate::backend::MemoryBackend;
-    use crate::pairing::TokenScope;
     use crate::{Loopback, RpcRequest};
     use base64::{engine::general_purpose::STANDARD, Engine};
     use hisyocode_core::agent::{
@@ -647,10 +646,12 @@ mod tests {
         let model = Model { id: "opus".into(), name: "Claude Opus".into(), is_default: true, resolved_id: None, efforts: vec![], default_effort: None, variants: vec![] };
         let native = ModelList {
             provider: "Claude".into(), location: Location::Native, state: ModelState::Ready,
+            failure: None,
             fetched_at_ms: Some(123), models: vec![model],
         };
         let wsl = ModelList {
             location: Location::Wsl { distro: "Ubuntu".into() }, state: ModelState::Loading,
+            failure: None,
             fetched_at_ms: None, models: vec![], ..native.clone()
         };
         let fixture = Fixture(ModelCatalog { revision: 7, refreshing: true, entries: vec![native, wsl] });
@@ -705,31 +706,6 @@ mod tests {
             }),
         ));
         assert_eq!(response.error.as_deref(), Some("画像は10MBまでです"));
-    }
-
-    #[test]
-    fn remote_thread_operations_refuse_read_scope() {
-        let mut loopback = loopback();
-        for name in [
-            "agent_sendPrompt",
-            "agent_answerInput",
-            "agent_setGoal",
-            "agent_compact",
-            "agent_revert",
-            "agent_setName",
-            "agent_clear",
-        ] {
-            let body = json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": name, "arguments": {} },
-            });
-            let (status, response) =
-                crate::mcp::rpc(&mut loopback, TokenScope::Read, &body.to_string()).unwrap();
-            assert_eq!(status, 200, "{name}");
-            let response: Value = serde_json::from_slice(&response).unwrap();
-            assert_eq!(response["result"]["isError"], true, "{name}");
-            assert_eq!(response["result"]["content"][0]["text"], "read only", "{name}");
-        }
     }
 
     #[test]

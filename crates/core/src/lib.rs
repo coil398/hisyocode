@@ -29,7 +29,6 @@ pub mod issues;
 pub mod keybindings;
 pub mod markdown;
 pub mod math;
-pub mod mcp;
 pub mod model_prefs;
 pub mod multimodel;
 pub mod node;
@@ -92,7 +91,6 @@ pub mod usage_dash;
 pub mod defaults;
 pub mod context_chips;
 pub mod mode_filter;
-pub mod mcp_confirm;
 pub mod plan_card;
 pub mod ui_prefs;
 pub mod sidebar_layout;
@@ -141,16 +139,5 @@ mod tests {
         assert!(!api.contains("Bearer"), "api calls must not send a bearer token");
         assert!(html.contains("Authorization"), "the one exchange still sends Authorization");
         assert!(html.contains("Bearer "), "the one exchange still sends a bearer token");
-    }
-
-    #[test]
-    fn hisyocode_mcp_sends_bearer_without_query_token() {
-        let src = include_str!("../secretary-agent/hisyocode");
-        assert!(src.contains("Authorization"), "script must send Authorization");
-        assert!(src.contains("Bearer "), "script must send a bearer token");
-        assert!(src.contains("/mcp"), "script must still call /mcp");
-        assert!(!src.contains("?k="), "script must not build a k query");
-        assert!(!src.contains("&k="), "script must not append a k query");
-        assert!(!src.contains("\"k\":"), "script must not put k in a JSON body");
     }
 }

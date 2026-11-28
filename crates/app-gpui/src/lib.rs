@@ -16,6 +16,7 @@ pub mod qr;
 pub mod root;
 pub mod session_list;
 pub mod settings;
+mod mcp_settings;
 pub mod sidebar;
 pub mod theme;
 mod usage_pricing;

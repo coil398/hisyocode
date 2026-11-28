@@ -15,8 +15,7 @@
 //! `session/fork` に触れるが、リクエスト形が公式スキーマに無いので fork は未実装。
 
 use std::collections::HashMap;
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,6 +23,8 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+
+use crate::provider_login;
 
 use super::location::{build_launch, location_cwd, CommandSpec, HostOs, LaunchSpec, Location};
 use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
@@ -118,15 +119,14 @@ impl Adapter for AcpAdapter {
     }
 
     fn probe(&self) -> Availability {
-        match find_in_path(self.profile.program) {
-            Some(path) => match version_of(&path) {
+        let program = self.native_program();
+        match provider_login::program_path(&program) {
+            Some(_) => match version_of(&program) {
                 Ok(version) => Availability::Ready { version },
                 Err(reason) => Availability::Broken { reason },
             },
             None => match super::location::find_program_in_wsl(self.profile.program) {
-                Some(found) => Availability::Ready {
-                    version: found.availability_version(),
-                },
+                Some(found) => Availability::Ready { version: found.availability_version() },
                 None => Availability::Missing,
             },
         }
@@ -153,6 +153,11 @@ impl Adapter for AcpAdapter {
             message: err.to_string(),
         })?;
         let args = (self.profile.args)(&params);
+        let (program, args) = if matches!(params.location, Location::Native) {
+            native_command(self.native_program(), args)?
+        } else {
+            (self.profile.program.into(), args)
+        };
         let env = match &params.location {
             Location::Wsl { distro } => super::location::wsl_login_path(distro)
                 .map(|path| vec![("PATH".to_string(), path)])
@@ -162,7 +167,7 @@ impl Adapter for AcpAdapter {
         let spec = build_launch(
             &params.location,
             &CommandSpec {
-                program: self.profile.program.into(),
+                program,
                 args,
                 cwd: Some(cwd.clone()),
                 env,
@@ -1099,31 +1104,30 @@ fn map_rpc(err: RpcError) -> AgentError {
     }
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path).find_map(|dir| {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-        None
-    })
+impl AcpAdapter {
+    fn native_program(&self) -> String {
+        provider_login::from_name(self.profile.id)
+            .map(|kind| provider_login::login_cmd(kind).program)
+            .unwrap_or_else(|| self.profile.program.into())
+    }
 }
 
-fn version_of(path: &Path) -> Result<String, String> {
-    let out = crate::sys::cmd(path)
-        .arg("--version")
-        .output()
-        .map_err(|err| err.to_string())?;
+fn native_command(program: String, args: Vec<String>) -> Result<(String, Vec<String>), AgentError> {
+    #[cfg(windows)]
+    {
+        let (path, mut prefix) = provider_login::native_cli(&program).ok_or(AgentError::NotFound { what: program })?;
+        prefix.extend(args);
+        Ok((path.to_string_lossy().into_owned(), prefix))
+    }
+    #[cfg(not(windows))]
+    Ok((program, args))
+}
+
+fn version_of(program: &str) -> Result<String, String> {
+    let (program, args) = native_command(program.into(), vec!["--version".into()]).map_err(|err| err.to_string())?;
+    let out = crate::sys::cmd(&program).args(args).output().map_err(|err| err.to_string())?;
     if !out.status.success() {
-        return Err(format!("{} --version exited {}", path.display(), out.status));
+        return Err(format!("{program} --version exited {}", out.status));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().next().unwrap_or("").trim();
@@ -1179,6 +1183,7 @@ mod tests {
     use super::*;
     use crate::session::PermissionMode;
     use serde_json::json;
+    use std::path::PathBuf;
     use std::sync::mpsc;
     #[cfg(unix)]
     use std::fs;

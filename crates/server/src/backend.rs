@@ -27,6 +27,8 @@ pub trait Backend: Send {
         None
     }
 
+    fn mcp_remotes(&self) -> Option<crate::mcp::RemoteCall> { None }
+
     fn load_queue(&self) -> Result<hisyocode_core::queue::QueueStore, &'static str> {
         Ok(hisyocode_core::queue::QueueStore::default())
     }
@@ -64,6 +66,7 @@ pub trait Backend: Send {
 /// Production backend. Delegates observational APIs to `hisyocode_core` and owns a `Supervisor`.
 pub struct CoreBackend {
     supervisor: std::sync::Arc<hisyocode_core::agent::Supervisor>,
+    mcp_remotes: Option<crate::mcp::RemoteCall>,
 }
 
 impl Default for CoreBackend {
@@ -76,6 +79,7 @@ impl Clone for CoreBackend {
     fn clone(&self) -> Self {
         Self {
             supervisor: std::sync::Arc::clone(&self.supervisor),
+            mcp_remotes: self.mcp_remotes.clone(),
         }
     }
 }
@@ -83,7 +87,12 @@ impl Clone for CoreBackend {
 impl CoreBackend {
     /// 既存のアプリ所有 `Supervisor` を使う。イベント永続化は所有側に任せる。
     pub fn with_supervisor(supervisor: hisyocode_core::agent::Supervisor) -> Self {
-        Self { supervisor: std::sync::Arc::new(supervisor) }
+        Self { supervisor: std::sync::Arc::new(supervisor), mcp_remotes: None }
+    }
+
+    pub fn with_mcp_remotes(mut self, remotes: crate::mcp::RemoteCall) -> Self {
+        self.mcp_remotes = Some(remotes);
+        self
     }
 
     pub fn new() -> Self {
@@ -99,7 +108,7 @@ impl CoreBackend {
                 Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
         ]));
         hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &supervisor);
-        Self { supervisor }
+        Self { supervisor, mcp_remotes: None }
     }
 }
 
@@ -124,6 +133,8 @@ mod core_backend_tests {
 }
 
 impl Backend for CoreBackend {
+    fn mcp_remotes(&self) -> Option<crate::mcp::RemoteCall> { self.mcp_remotes.clone() }
+
     fn sessions(&self) -> Vec<Session> {
         let scanned = hisyocode_core::scan::collect()
             .iter()

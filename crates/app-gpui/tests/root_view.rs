@@ -277,11 +277,11 @@ fn session_detail_shows_tools_plan_and_error(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn composer_cannot_send_to_an_unselected_thread(cx: &mut TestAppContext) {
+fn empty_composer_requires_a_folder_before_starting_a_thread(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, _| hisyocode::root::RootView::new());
     view.update(cx, |model, _| {
         model.composer.set_draft("hello from hisyocode");
-        assert_eq!(model.dispatch("composer.send"), Err("未選択".into()));
+        assert_eq!(model.dispatch("composer.send"), Err("フォルダを指定してください".into()));
         assert_eq!(model.composer.draft, "hello from hisyocode");
     });
 }

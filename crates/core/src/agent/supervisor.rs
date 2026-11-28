@@ -270,6 +270,7 @@ impl Supervisor {
             });
             id
         };
+        let replayed = fork.is_some();
         if let Some((title, history)) = fork {
             for record in history {
                 // The inherited Started records delimit processes during replay. The
@@ -279,14 +280,17 @@ impl Supervisor {
                 }
             }
             deliver(&self.inner, &id, provider, AgentEvent::Title { title });
-            for event in rx.try_iter() {
-                deliver(&self.inner, &id, provider, event);
-            }
+        }
+        // Publish the adapter's queued start events before callers can send the first turn.
+        for event in rx.try_iter().take(EVENT_RING) {
+            deliver(&self.inner, &id, provider, event);
         }
         let mut guard = self.lock();
         if let Some(session) = guard.sessions.iter_mut().find(|session| session.thread_id == id) {
-            session.status = SessionStatus::Idle;
-            session.pending.clear();
+            if replayed {
+                session.status = SessionStatus::Idle;
+                session.pending.clear();
+            }
             let inner = Arc::clone(&self.inner);
             let pump_id = id.clone();
             let provider = provider.clone();
@@ -632,7 +636,7 @@ impl Supervisor {
             .collect()
     }
 
-    pub(crate) fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {
+    pub fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {
         let guard = self.lock();
         find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
             .map(|session| session.pending.clone())
@@ -732,6 +736,10 @@ impl Supervisor {
             return Err(AgentError::NotRunning);
         }
         Ok((session.provider.clone(), Arc::clone(&session.live)))
+    }
+
+    pub fn provider_capabilities(&self, provider: &ProviderId) -> Option<Capabilities> {
+        self.caps(provider).ok()
     }
 
     fn caps(&self, provider: &ProviderId) -> Result<Capabilities, AgentError> {

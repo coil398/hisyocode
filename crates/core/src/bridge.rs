@@ -34,8 +34,6 @@ pub struct BridgeInfo {
     pub name: String,
     #[serde(default)]
     pub ips: Vec<String>,
-    #[serde(default)]
-    pub mcp: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -100,7 +98,7 @@ pub fn info() -> BridgeInfo {
     ON.store(c.on, Ordering::Relaxed);
     let ts = tailscale_status();
     let lan = listen_ips();
-    let (urls, mcp) = share_links(c.port, &c.token, &lan, ts.as_ref());
+    let urls = share_links(c.port, &c.token, &lan, ts.as_ref());
     let via = if ts.is_some() { "tailscale".into() } else { String::new() };
     let missing = if ts.is_none() { "tailscale".into() } else { String::new() };
     let remote = urls.first().cloned().unwrap_or_default();
@@ -114,11 +112,10 @@ pub fn info() -> BridgeInfo {
         missing,
         name: crate::node::computer_name(),
         ips: lan,
-        mcp,
     }
 }
 
-fn share_links(port: u16, token: &str, lan: &[String], ts: Option<&Ts>) -> (Vec<String>, String) {
+fn share_links(port: u16, token: &str, lan: &[String], ts: Option<&Ts>) -> Vec<String> {
     let mut urls = Vec::new();
     for ip in lan {
         urls.push(format!("http://{}:{}/#k={}", ip, port, token));
@@ -133,7 +130,7 @@ fn share_links(port: u16, token: &str, lan: &[String], ts: Option<&Ts>) -> (Vec<
         }
     }
     urls.dedup();
-    (urls, format!("http://127.0.0.1:{port}/mcp"))
+    urls
 }
 
 pub fn set_on(on: bool) -> Result<BridgeInfo, String> {
@@ -300,7 +297,6 @@ fn serve() {
 }
 
 fn handle(mut stream: TcpStream) {
-    // loopback の MCP だけ「公開」OFF でも通す(token は必須)。LAN 側は従来どおり ON が要る
     let peer_local = stream
         .peer_addr()
         .map(|a| a.ip().is_loopback())
@@ -556,13 +552,6 @@ fn handle(mut stream: TcpStream) {
             let voice = json_bool(body, "voice");
             let out = crate::secretary::ask(text, fleet, voice, vec![]).map(|o| o.text);
             json_result(&mut stream, out);
-        }
-        ("POST", "/mcp") => match crate::mcp::rpc(body) {
-            Some((code, bytes)) => reply(&mut stream, code, "application/json", &bytes),
-            None => reply(&mut stream, 202, "text/plain", b""),
-        },
-        ("GET", "/mcp") => {
-            reply(&mut stream, 405, "application/json", br#"{"error":"POST only"}"#);
         }
         ("GET", "/api/secretary") => {
             let st = crate::secretary::state();
@@ -1035,23 +1024,19 @@ mod tests {
     }
 
     #[test]
-    fn share_links_use_fragment_and_mcp_has_no_token() {
+    fn share_links_use_fragment() {
         let ts = Ts {
             ip: "100.64.0.2".into(),
             dns: "box.example.ts.net".into(),
             https: "https://box.example.ts.net".into(),
         };
-        let (urls, mcp) = share_links(4747, TOKEN, &["192.168.0.10".into()], Some(&ts));
+        let urls = share_links(4747, TOKEN, &["192.168.0.10".into()], Some(&ts));
         assert!(!urls.is_empty());
         for url in &urls {
             if url.contains("?k=") || !url.contains("#k=") {
                 panic!("share url must use #k= and never ?k=");
             }
         }
-        if mcp.contains(TOKEN) || mcp.contains("k=") {
-            panic!("mcp url must not carry a token");
-        }
-        assert_eq!(mcp, "http://127.0.0.1:4747/mcp");
         assert!(urls.iter().any(|u| u.starts_with("http://192.168.0.10:4747/#k=")));
         assert!(urls.iter().any(|u| u.starts_with("http://box.example.ts.net:4747/#k=")));
         assert!(urls.iter().any(|u| u.starts_with("https://box.example.ts.net/#k=")));

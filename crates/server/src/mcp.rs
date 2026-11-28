@@ -1,604 +1,960 @@
-//! server の全 RPC を MCP ツールとして 1:1 で載せる。
-//!
-//! 既存 core の `/mcp`（11 ツール、bridge トークン）は残す。
-//! こちらはペアリングまたは stdio の親プロセス権限で、書き込みは明示した範囲だけ。
+//! 外部アプリ向けの MCP ツール。アプリが所有するスレッドだけを扱う。
 
-use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
+use hisyocode_core::{
+    agent::{
+        location::Location, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+        ProviderId, SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo,
+    },
+    event_replay::{self, ThreadMeta},
+    session::{PermissionMode, Session},
+    threads::ThreadKey,
+    workspaces::Workspaces,
+};
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
-use crate::backend::Backend;
-use crate::pairing::TokenScope;
-use crate::{Loopback, RpcRequest, RpcResponse, RPC_METHODS};
+use crate::mcp_auth::Scope;
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
-const READ_ONLY: &str = "read only";
+pub const VERSION: &str = "2025-11-25";
+const CURRENT: &str = "2026-07-28";
+const VERSIONS: [&str; 4] = [CURRENT, VERSION, "2025-06-18", "2025-03-26"];
+pub type RemoteCall = Arc<dyn Fn(&str, Scope, &str, Value) -> Result<Value, String> + Send + Sync>;
+pub fn supports_version(version: &str) -> bool {
+    VERSIONS.contains(&version)
+}
 
-pub fn write_method(method: &str) -> bool {
-    matches!(
-        method,
-        "send"
-            | "permit.decide"
-            | "threads.pin"
-            | "threads.unpin"
-            | "threads.rename"
-            | "threads.settle"
-            | "threads.unsettle"
-            | "threads.snooze"
-            | "threads.wake"
-            | "threads.archive"
-            | "threads.unarchive"
-            | "threads.delete"
-            | "threads.autoSettle"
-            | "threads.undo"
-            | "agent.start"
-            | "agent.delegate"
-            | "agent.resume"
-            | "agent.send"
-            | "agent.sendPrompt"
-            | "agent.answerInput"
-            | "agent.setGoal"
-            | "agent.compact"
-            | "agent.revert"
-            | "agent.setName"
-            | "agent.clear"
-            | "agent.approve"
-            | "agent.stop"
-            | "agent.interrupt"
-            | "queue.enqueue"
-            | "queue.edit"
-            | "queue.remove"
-            | "queue.moveUp"
-            | "queue.moveDown"
-            | "queue.sendNow"
-            | "queue.hold"
-            | "queue.resume"
-            | "queue.holdAll"
-            | "pending.enqueue"
-            | "pending.flush"
-            | "workspace.worktree"
-            | "workspace.scratch"
-            | "workspace.remove"
+#[derive(Clone, Copy)]
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    scope: Scope,
+}
+
+const TOOLS: [Tool; 9] = [
+    Tool {
+        name: "workspace_list",
+        description: "ワークスペースと実行場所を一覧する。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "thread_list",
+        description: "ワークスペース、状態、件数を指定して所有スレッドを一覧する。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "thread_read",
+        description: "スレッドの状態、承認待ち、会話を読む。offset がなければ直近のターンを返す。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "thread_launch",
+        description: "指定のワークスペースまたはフォルダで新しいスレッドを開始する。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "thread_send",
+        description: "スレッドへメッセージを送る。返された after_seq を thread_wait に渡せる。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "thread_wait",
+        description: "ターン終了または承認・質問まで待ち、after_seq より後のイベントを読む。",
+        scope: Scope::Read,
+    },
+    Tool {
+        name: "thread_stop",
+        description: "所有スレッドの実行を停止する。",
+        scope: Scope::Supervised,
+    },
+    Tool {
+        name: "approval_respond",
+        description: "承認リクエストへの判断、または質問への回答を送る。全権が必要。",
+        scope: Scope::Full,
+    },
+    Tool {
+        name: "providers_list",
+        description: "プロバイダー、実行場所、モデル、推論レベルを確認する。",
+        scope: Scope::Read,
+    },
+];
+
+fn schema(name: &str) -> Value {
+    let thread = json!({"type":"string", "description":"thread_list / thread_launch の thread_id"});
+    let limit = json!({"type":"integer","minimum":1,"maximum":200});
+    let (properties, required) = match name {
+        "thread_list" => (
+            json!({
+                "workspace": {"type":"integer","minimum":1},
+                "remote": {"type":"string","description":"workspace_list の computers にある ID"},
+                "state": {"enum":["実行中","要対応","完了"]},
+                "limit": limit
+            }),
+            &[][..],
+        ),
+        "thread_read" => (
+            json!({
+                "thread_id": thread, "offset":{"type":"integer","minimum":0}, "limit":limit
+            }),
+            &["thread_id"][..],
+        ),
+        "thread_launch" => (
+            json!({
+                "workspace":{"type":"integer","minimum":1},
+                "folder":{"type":"string"},
+                "remote":{"type":"string","description":"workspace_list の computers にある ID"},
+                "location":{"oneOf":[
+                    {"type":"object","properties":{"type":{"const":"native"}},"required":["type"]},
+                    {"type":"object","properties":{"type":{"const":"wsl"},"distro":{"type":"string"}},"required":["type","distro"]}
+                ]},
+                "provider":{"type":"string"}, "model":{"type":"string"}, "effort":{"type":"string"},
+                "permission_mode":{"enum":["supervised","auto_edits","auto","full_access"]},
+                "prompt":{"type":"string","minLength":1}
+            }),
+            &["provider", "prompt"][..],
+        ),
+        "thread_send" => (
+            json!({"thread_id":thread, "prompt":{"type":"string","minLength":1}}),
+            &["thread_id", "prompt"][..],
+        ),
+        "thread_wait" => (
+            json!({
+                "thread_id":thread, "after_seq":{"type":"integer","minimum":0},
+                "timeout_ms":{"type":"integer","minimum":0,"maximum":30000}
+            }),
+            &["thread_id"][..],
+        ),
+        "thread_stop" => (json!({"thread_id":thread}), &["thread_id"][..]),
+        "approval_respond" => (
+            json!({
+                "thread_id":thread, "approval_id":{"type":"string"},
+                "decision":{"enum":["accept","accept_for_session","decline","cancel"]},
+                "answers":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}}
+            }),
+            &["thread_id", "approval_id"][..],
+        ),
+        "providers_list" => (
+            json!({"remote":{"type":"string","description":"workspace_list の computers にある ID"}}),
+            &[][..],
+        ),
+        _ => (json!({}), &[][..]),
+    };
+    json!({"type":"object","properties":properties,"required":required})
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+pub(crate) fn rpc(
+    supervisor: Option<&Supervisor>,
+    home: &Path,
+    scope: Scope,
+    body: &[u8],
+    remotes: Option<&RemoteCall>,
+    headers: Option<(Option<&str>, Option<&str>, Option<&str>)>,
+    active: impl Fn() -> bool,
+) -> Option<(u16, Value)> {
+    let request = match serde_json::from_slice::<Value>(body) {
+        Ok(request) => request,
+        Err(_) => return Some((400, rpc_error(Value::Null, -32700, "Parse error"))),
+    };
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let valid_id = request.get("id").is_none() || id.is_string() || id.is_i64() || id.is_u64();
+    let Some(method) = request.get("method").and_then(Value::as_str).filter(|_| {
+        request["jsonrpc"] == "2.0"
+            && valid_id
+            && request.get("params").is_none_or(Value::is_object)
+    }) else {
+        return Some((400, rpc_error(Value::Null, -32600, "Invalid Request")));
+    };
+    let params = &request["params"];
+    let meta = &params["_meta"];
+    let envelope = meta["io.modelcontextprotocol/protocolVersion"].as_str();
+    let header_version = headers.and_then(|headers| headers.0);
+    if let Some(requested) = header_version
+        .or(envelope)
+        .filter(|value| !supports_version(value))
+    {
+        let mut error = rpc_error(id, -32022, "Unsupported protocol version");
+        error["error"]["data"] = json!({"supported":VERSIONS,"requested":requested});
+        return Some((400, error));
+    }
+    let modern =
+        method == "server/discover" || envelope == Some(CURRENT) || header_version == Some(CURRENT);
+    if modern {
+        if let Some((version, header_method, header_name)) = headers {
+            let name = match method {
+                "tools/call" | "prompts/get" => params["name"].as_str(),
+                "resources/read" => params["uri"].as_str(),
+                _ => None,
+            };
+            if version != Some(CURRENT)
+                || envelope != version
+                || header_method != Some(method)
+                || header_name != name
+            {
+                return Some((
+                    400,
+                    rpc_error(id, -32020, "MCP HTTP headers do not match the request"),
+                ));
+            }
+        }
+        if !meta["io.modelcontextprotocol/clientCapabilities"].is_object() {
+            return Some((400, rpc_error(id, -32602, "Missing client capabilities")));
+        }
+    }
+    if request.get("id").is_none() {
+        return None;
+    }
+    let server_info = json!({"name":"hisyocode","version":env!("CARGO_PKG_VERSION")});
+    let mut result = match method {
+        "server/discover" => json!({
+            "supportedVersions":VERSIONS, "capabilities":{"tools":{"listChanged":false}},
+            "ttlMs":0,"cacheScope":"private"
+        }),
+        "initialize" if !modern => json!({
+            "protocolVersion": params["protocolVersion"].as_str().filter(|v| *v != CURRENT && supports_version(v)).unwrap_or(VERSION),
+            "serverInfo": server_info,
+            "capabilities": {"tools":{"listChanged":false}}
+        }),
+        "ping" if !modern => json!({}),
+        "tools/list" => {
+            json!({"tools":TOOLS.iter().filter(|tool| scope >= tool.scope).map(|tool| json!({
+            "name":format!("hisyocode_{}",tool.name), "description":tool.description, "inputSchema":schema(tool.name),
+            "annotations":{"readOnlyHint":tool.scope == Scope::Read}
+        })).collect::<Vec<_>>()})
+        }
+        "tools/call" => {
+            let tool = params["name"]
+                .as_str()
+                .and_then(|name| name.strip_prefix("hisyocode_"))
+                .and_then(|name| TOOLS.iter().find(|tool| tool.name == name));
+            let Some(tool) = tool else {
+                return Some((200, rpc_error(id, -32602, "Unknown tool")));
+            };
+            if modern && scope < tool.scope {
+                let mut error = rpc_error(id, -32000, "この操作を行う権限がありません");
+                error["error"]["data"] = json!({"requiredScope":tool.scope.as_str()});
+                return Some((403, error));
+            }
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let started = Instant::now();
+            let output = if scope < tool.scope || !active() {
+                Err("この操作を行う権限がありません".into())
+            } else if !args.is_object() {
+                Err("引数を確認してください".into())
+            } else if let Some(supervisor) = supervisor {
+                call_external(supervisor, home, scope, tool.name, args, remotes, active)
+            } else {
+                Err("スレッドに接続できません".into())
+            };
+            hisyocode_core::dlog::kv(
+                "mcp.tool",
+                &[
+                    ("tool", tool.name),
+                    ("scope", scope.as_str()),
+                    ("ok", if output.is_ok() { "true" } else { "false" }),
+                    ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ],
+            );
+            match output {
+                Ok(value) => {
+                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":false})
+                }
+                Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
+            }
+        }
+        _ => {
+            return Some((
+                if modern { 404 } else { 200 },
+                rpc_error(id, -32601, "Method not found"),
+            ))
+        }
+    };
+    if modern {
+        result["resultType"] = json!("complete");
+        if method == "tools/list" {
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+        }
+        result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info});
+    }
+    Some((200, json!({"jsonrpc":"2.0","id":id,"result":result})))
+}
+
+#[derive(Deserialize)]
+struct List {
+    workspace: Option<u64>,
+    state: Option<State>,
+    limit: Option<usize>,
+    workspace_folder: Option<String>,
+    workspace_location: Option<Location>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+enum State {
+    #[serde(rename = "実行中")]
+    Running,
+    #[serde(rename = "要対応")]
+    Action,
+    #[serde(rename = "完了")]
+    Done,
+}
+
+impl State {
+    fn from_status(status: SessionStatus) -> Self {
+        match status {
+            SessionStatus::Running => Self::Running,
+            SessionStatus::WaitingApproval => Self::Action,
+            SessionStatus::Idle | SessionStatus::Exited { .. } => Self::Done,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Launch {
+    workspace: Option<u64>,
+    folder: Option<PathBuf>,
+    location: Option<Location>,
+    provider: String,
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: Option<LaunchPermission>,
+    prompt: String,
+    #[serde(default)]
+    additional_folders: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LaunchPermission {
+    Supervised,
+    AutoEdits,
+    Auto,
+    FullAccess,
+}
+
+#[derive(Deserialize)]
+struct Read {
+    thread_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+#[derive(Deserialize)]
+struct SendPrompt {
+    thread_id: String,
+    prompt: String,
+}
+#[derive(Deserialize)]
+struct Wait {
+    thread_id: String,
+    after_seq: Option<u64>,
+    timeout_ms: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Thread {
+    thread_id: String,
+}
+#[derive(Deserialize)]
+struct Respond {
+    thread_id: String,
+    approval_id: String,
+    decision: Option<ApprovalDecision>,
+    answers: Option<std::collections::BTreeMap<String, Vec<String>>>,
+}
+
+fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|_| "引数を確認してください".into())
+}
+
+#[derive(Deserialize)]
+struct LinkedCall {
+    scope: Scope,
+    tool: String,
+    arguments: Value,
+}
+
+pub(crate) fn call_linked(
+    supervisor: &Supervisor,
+    home: &Path,
+    request: Value,
+    active: impl Fn() -> bool,
+) -> Result<Value, String> {
+    let request: LinkedCall = parse(request)?;
+    let tool = TOOLS
+        .iter()
+        .find(|tool| tool.name == request.tool)
+        .ok_or("ツールが見つかりません")?;
+    if request.scope < tool.scope || !active() {
+        return Err("この操作を行う権限がありません".into());
+    }
+    call(
+        supervisor,
+        home,
+        request.scope,
+        tool.name,
+        request.arguments,
+        active,
     )
 }
 
-pub fn tool_name(method: &str) -> String {
-    method.replace('.', "_")
-}
-
-pub fn method_of(name: &str) -> Option<&'static str> {
-    RPC_METHODS
-        .iter()
-        .copied()
-        .find(|method| tool_name(method) == name)
-}
-
-/// JSON-RPC の単発または batch。通知だけのときは `None`（HTTP なら 202）。
-pub fn rpc<B: Backend>(
-    loopback: &mut Loopback<B>,
-    scope: TokenScope,
-    body: &str,
-) -> Option<(u16, Vec<u8>)> {
-    let v: Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => {
-            return Some((
-                200,
-                to_vec(&json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": "JSON が読めない" },
-                })),
-            ));
-        }
+fn call_external(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    name: &str,
+    mut args: Value,
+    remotes: Option<&RemoteCall>,
+    active: impl Fn() -> bool,
+) -> Result<Value, String> {
+    let explicit_remote = args["remote"].as_str().map(str::to_owned);
+    let remote_thread = args["thread_id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix('@'))
+        .and_then(|id| id.rsplit_once(':'))
+        .map(|(remote, id)| (remote.to_owned(), id.to_owned()));
+    let explicit_workspace = args["workspace"]
+        .as_u64()
+        .filter(|_| matches!(name, "thread_launch" | "thread_list"));
+    let remote_workspace = if let Some(id) = explicit_workspace {
+        Workspaces::load(home)?
+            .get(id)
+            .filter(|w| w.remote.is_some())
+            .cloned()
+    } else {
+        None
     };
-    if let Some(batch) = v.as_array() {
-        let out: Vec<Value> = batch
-            .iter()
-            .filter_map(|item| one(loopback, scope, item))
-            .collect();
-        if out.is_empty() {
-            return None;
+    if let Some(object) = args.as_object_mut() {
+        for key in [
+            "additional_folders",
+            "workspace_folder",
+            "workspace_location",
+        ] {
+            object.remove(key);
         }
-        return Some((200, to_vec(&Value::Array(out))));
     }
-    one(loopback, scope, &v).map(|r| (200, to_vec(&r)))
+    let remote = remote_thread
+        .as_ref()
+        .map(|(remote, _)| remote.as_str())
+        .or_else(|| remote_workspace.as_ref().and_then(|w| w.remote.as_deref()))
+        .or(explicit_remote.as_deref());
+    if let Some(remote_id) = remote {
+        let forward = remotes.ok_or("つないだ PC が見つかりません")?;
+        if let Some((_, id)) = &remote_thread {
+            args["thread_id"] = json!(id);
+        }
+        if let Some(ws) = &remote_workspace {
+            let object = args.as_object_mut().ok_or("引数を確認してください")?;
+            object.remove("workspace");
+            match name {
+                "thread_launch" => {
+                    if object.contains_key("folder") {
+                        return Err("workspace または folder を指定してください".into());
+                    }
+                    object.insert("folder".into(), json!(ws.folder));
+                    object.insert("location".into(), json!(ws.location));
+                    object.insert("additional_folders".into(), json!(ws.additional_folders));
+                }
+                "thread_list" => {
+                    object.insert("workspace_folder".into(), json!(ws.folder));
+                    object.insert("workspace_location".into(), json!(ws.location));
+                }
+                _ => {}
+            }
+        } else if explicit_workspace.is_some() {
+            return Err("ワークスペースの場所を確認してください".into());
+        }
+        let mut result = forward(remote_id, scope, name, args)?;
+        let add_origin = |row: &mut Value| {
+            if let Some(id) = row["thread_id"].as_str() {
+                row["thread_id"] = json!(format!("@{remote_id}:{id}"));
+                row["remote"] = json!(remote_id);
+            }
+        };
+        if let Some(rows) = result.get_mut("threads").and_then(Value::as_array_mut) {
+            for row in rows {
+                add_origin(row);
+                if let Some(ws) = &remote_workspace {
+                    row["workspace"] = json!(ws.id);
+                }
+            }
+        } else {
+            add_origin(&mut result);
+        }
+        return Ok(result);
+    }
+    let mut result = call(supervisor, home, scope, name, args, active)?;
+    if name == "workspace_list" {
+        let computers = if remotes.is_some() {
+            hisyocode_core::links::remotes()?
+                .into_iter()
+                .map(|remote| json!({"id":remote.id,"name":remote.name}))
+                .collect()
+        } else {
+            Vec::<Value>::new()
+        };
+        result["computers"] = json!(computers);
+    }
+    Ok(result)
 }
 
-/// 改行区切りの JSON-RPC。埋め込み改行は持たない（MCP stdio）。
-pub fn serve_stdio<B, R, W>(
-    loopback: &mut Loopback<B>,
-    scope: TokenScope,
-    input: R,
-    mut output: W,
-) -> Result<(), &'static str>
-where
-    B: Backend,
-    R: BufRead,
-    W: Write,
-{
-    for line in input.lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => return Err("io"),
-        };
-        if line.trim().is_empty() {
-            continue;
+fn call(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    name: &str,
+    args: Value,
+    active: impl Fn() -> bool,
+) -> Result<Value, String> {
+    match name {
+        "workspace_list" => Ok(json!({"workspaces": Workspaces::load(home)?.workspaces})),
+        "thread_list" => list(supervisor, home, parse(args)?),
+        "thread_read" => read(supervisor, home, parse(args)?),
+        "thread_launch" => launch(supervisor, home, scope, parse(args)?),
+        "thread_send" => {
+            let SendPrompt { thread_id, prompt } = parse(args)?;
+            let thread_id = ThreadId(thread_id);
+            if prompt.trim().is_empty() {
+                return Err("メッセージを入力してください".into());
+            }
+            let info = live_thread(supervisor, &thread_id);
+            let meta = supervisor.start_meta(&thread_id);
+            if info.as_ref().is_none_or(|info| info.status.is_exited()) {
+                let saved = session(supervisor, home, &thread_id, info.as_ref())?.session;
+                let provider = event_replay::load_meta(home, &thread_id.0)
+                    .map(|meta| ProviderId(meta.agent))
+                    .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
+                    .ok_or("プロバイダーが見つかりません")?;
+                require_approvals(supervisor, &provider)?;
+                ensure_visible(home, &saved)?;
+                let (params, seq) = event_replay::owned_start_params(
+                    home,
+                    &thread_id,
+                    &saved,
+                    PermissionMode::Supervised,
+                    &Default::default(),
+                    true,
+                )?;
+                supervisor
+                    .resume_owned(&provider, params, thread_id.clone(), seq)
+                    .map_err(|e| e.to_string())?;
+            } else if let Some((provider, params, _)) = meta {
+                if scope == Scope::Supervised {
+                    require_approvals(supervisor, &provider)?;
+                    if params.permission_mode != PermissionMode::Supervised {
+                        return Err("監督の権限では、監督モードのスレッドに送信できます".into());
+                    }
+                }
+            }
+            let after = supervisor
+                .events_since(&thread_id, 0)
+                .map_err(|e| e.to_string())?
+                .events
+                .last()
+                .map_or(0, |event| event.seq);
+            send_prompt(supervisor, &thread_id, scope, &prompt)?;
+            Ok(json!({"thread_id":thread_id,"after_seq":after}))
         }
-        if let Some((_, body)) = rpc(loopback, scope, &line) {
-            output.write_all(&body).map_err(|_| "io")?;
-            output.write_all(b"\n").map_err(|_| "io")?;
-            output.flush().map_err(|_| "io")?;
+        "thread_wait" => wait(supervisor, home, parse(args)?, active),
+        "thread_stop" => {
+            let Thread { thread_id } = parse(args)?;
+            supervisor
+                .stop(&ThreadId(thread_id))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok":true}))
         }
+        "approval_respond" => {
+            let Respond {
+                thread_id,
+                approval_id,
+                decision,
+                answers,
+            } = parse(args)?;
+            let thread_id = ThreadId(thread_id);
+            match (decision, answers) {
+                (Some(decision), None) => supervisor.approve(&thread_id, &approval_id, decision),
+                (None, Some(answers)) => {
+                    supervisor.answer_input(&thread_id, &approval_id, &answers)
+                }
+                _ => return Err("decision または answers を指定してください".into()),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(json!({"ok":true}))
+        }
+        "providers_list" => {
+            use hisyocode_core::{
+                agent::location::{list_location_choices, HostOs},
+                model_catalog,
+            };
+            #[cfg(not(test))]
+            model_catalog::request_refresh(false);
+            let catalog = model_catalog::snapshot(None).unwrap_or_default();
+            Ok(json!({"providers":supervisor.providers(),
+                "locations":list_location_choices(HostOs::current()), "models":catalog.entries,
+                "refreshing":catalog.refreshing}))
+        }
+        _ => Err("ツールが見つかりません".into()),
+    }
+}
+
+fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
+    let (provider, params, _) = supervisor.start_meta(&info.thread_id)?;
+    Some(ThreadMeta {
+        thread_id: info.thread_id.0.clone(),
+        agent: provider.0,
+        cwd: Some(params.cwd.to_string_lossy().into_owned()),
+        location: Some(params.location),
+        title: info.prompt_title.clone(),
+        native_session_id: info.native_session_id.clone(),
+        model: params.model,
+        parent: None,
+    })
+}
+
+struct ThreadHistory {
+    session: Session,
+    pending: Vec<ApprovalRequest>,
+}
+
+fn session(
+    supervisor: &Supervisor,
+    home: &Path,
+    id: &ThreadId,
+    info: Option<&ThreadInfo>,
+) -> Result<ThreadHistory, String> {
+    let live = info.and_then(|info| live_meta(supervisor, info));
+    if live.is_none() && !event_replay::list_thread_ids(home).contains(&id.0) {
+        return Err("スレッドが見つかりません".into());
+    }
+    let saved_meta = event_replay::load_meta(home, &id.0);
+    let mut events = hisyocode_core::events::load(home, &id.0).map_err(str::to_owned)?;
+    if let Some(info) = info {
+        let since = events.last().map_or(0, |event| event.seq);
+        events.extend(
+            supervisor
+                .events_since(&info.thread_id, since)
+                .map_err(|e| e.to_string())?
+                .events,
+        );
+    }
+    let session =
+        event_replay::session_from_events(&id.0, live.as_ref().or(saved_meta.as_ref()), &events);
+    let mut pending = supervisor.pending_ids(id).unwrap_or_default();
+    let pending = events
+        .into_iter()
+        .rev()
+        .filter_map(|entry| match entry.event {
+            AgentEvent::Approval { request } if pending.remove(&request.id) => Some(request),
+            _ => None,
+        })
+        .collect();
+    Ok(ThreadHistory { session, pending })
+}
+
+fn display_status(info: &ThreadInfo) -> SessionStatus {
+    if info.pending_approvals_count > 0 {
+        SessionStatus::WaitingApproval
+    } else {
+        info.status
+    }
+}
+
+fn live_thread(supervisor: &Supervisor, id: &ThreadId) -> Option<ThreadInfo> {
+    supervisor
+        .list()
+        .into_iter()
+        .find(|info| info.thread_id == *id)
+}
+
+fn list(supervisor: &Supervisor, home: &Path, args: List) -> Result<Value, String> {
+    let override_workspace =
+        args.workspace_folder
+            .as_ref()
+            .map(|folder| hisyocode_core::workspaces::Workspace {
+                id: 1,
+                folder: folder.clone(),
+                location: args.workspace_location.clone().unwrap_or_default(),
+                ..Default::default()
+            });
+    let workspaces = if let Some(workspace) = override_workspace {
+        Workspaces {
+            workspaces: vec![workspace],
+            ..Default::default()
+        }
+    } else {
+        Workspaces::load(home)?
+    };
+    let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
+    let mut live = supervisor.list();
+    live.sort_by_key(|info| std::cmp::Reverse(info.started_at_ms));
+    let mut rows = Vec::new();
+    let limit = args.limit.unwrap_or(50).clamp(1, 200);
+    let mut append = |meta: ThreadMeta, status: SessionStatus| {
+        let state = State::from_status(status);
+        let key = event_replay::session_from_events(&meta.thread_id, Some(&meta), &[]);
+        if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(&key))) {
+            return false;
+        }
+        let workspace = workspaces
+            .membership(
+                &ThreadKey::of(&key),
+                key.cwd.as_deref(),
+                &key.location.clone().unwrap_or_default(),
+                None,
+            )
+            .map(|ws| ws.id);
+        if (args.workspace_folder.is_none() || workspace.is_some())
+            && args.workspace.is_none_or(|id| Some(id) == workspace)
+            && args.state.is_none_or(|s| s == state)
+        {
+            rows.push(json!({
+                "thread_id":meta.thread_id,"provider":meta.agent,"title":meta.title,"folder":meta.cwd,
+                "location":meta.location,"workspace":workspace,"state":state,"status":status
+            }));
+        }
+        rows.len() >= limit
+    };
+    for (meta, status) in live
+        .iter()
+        .filter_map(|info| live_meta(supervisor, info).map(|meta| (meta, display_status(info))))
+        .chain(
+            event_replay::list_thread_ids(home)
+                .into_iter()
+                .filter(|id| !live.iter().any(|i| &i.thread_id.0 == id))
+                .filter_map(|id| {
+                    event_replay::load_meta(home, &id)
+                        .map(|meta| (meta, SessionStatus::Exited { code: None }))
+                }),
+        )
+    {
+        if append(meta, status) {
+            break;
+        }
+    }
+    Ok(json!({"threads":rows}))
+}
+
+fn read(supervisor: &Supervisor, home: &Path, args: Read) -> Result<Value, String> {
+    let id = ThreadId(args.thread_id);
+    let info = live_thread(supervisor, &id);
+    let ThreadHistory { session, pending } = session(supervisor, home, &id, info.as_ref())?;
+    ensure_visible(home, &session)?;
+    let total = session.turns.len();
+    let limit = args.limit.unwrap_or(20).clamp(1, 200);
+    let offset = args
+        .offset
+        .unwrap_or_else(|| total.saturating_sub(limit))
+        .min(total);
+    let end = (offset + limit).min(total);
+    let status = info
+        .as_ref()
+        .map_or(SessionStatus::Exited { code: None }, display_status);
+    Ok(json!({
+        "thread_id":id,"title":session.title,"folder":session.cwd,"model":session.model,
+        "status":status,"state":State::from_status(status),"pending_approvals":pending,
+        "turns":&session.turns[offset..end],"offset":offset,"total":total,"next_offset":(end < total).then_some(end)
+    }))
+}
+
+fn launch(
+    supervisor: &Supervisor,
+    home: &Path,
+    scope: Scope,
+    args: Launch,
+) -> Result<Value, String> {
+    let permission = match args.permission_mode.unwrap_or(LaunchPermission::Supervised) {
+        LaunchPermission::Supervised => PermissionMode::Supervised,
+        LaunchPermission::AutoEdits => PermissionMode::AutoEdits,
+        LaunchPermission::Auto => PermissionMode::Auto,
+        LaunchPermission::FullAccess => PermissionMode::FullAccess,
+    };
+    if scope < Scope::Full && permission != PermissionMode::Supervised {
+        return Err("選んだ許可モードには全権が必要です".into());
+    }
+    let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
+        (Some(id), None) => {
+            let workspaces = Workspaces::load(home)?;
+            let ws = workspaces.get(id).ok_or("ワークスペースが見つかりません")?;
+            if ws.remote.is_some() {
+                return Err("そのワークスペースがある PC の MCP に接続してください".into());
+            }
+            (
+                PathBuf::from(&ws.folder),
+                ws.location.clone(),
+                ws.additional_folders.clone(),
+            )
+        }
+        (None, Some(cwd)) => (
+            cwd,
+            args.location.unwrap_or_default(),
+            args.additional_folders,
+        ),
+        _ => return Err("workspace または folder を指定してください".into()),
+    };
+    if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
+        return Err("フォルダとメッセージを入力してください".into());
+    }
+    let provider = ProviderId(args.provider);
+    if permission == PermissionMode::Supervised {
+        require_approvals(supervisor, &provider)?;
+    }
+    let additional_folders = if hisyocode_core::workspaces::supports_additional_folders(&provider.0)
+    {
+        additional_folders
+    } else {
+        Vec::new()
+    };
+    let supervised = permission == PermissionMode::Supervised;
+    let id = supervisor
+        .start(
+            &provider,
+            StartParams {
+                cwd,
+                location,
+                additional_folders,
+                model: args.model,
+                effort: args.effort,
+                permission_mode: permission,
+                initial_prompt: (!supervised).then(|| args.prompt.clone()),
+                resume_native_id: None,
+                fork_from_native_id: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    if supervised {
+        if let Err(error) = send_prompt(supervisor, &id, Scope::Supervised, &args.prompt) {
+            if supervisor.stop(&id).is_err() {
+                hisyocode_core::dlog::kv("mcp.launch_cleanup", &[("status", "stop_failed")]);
+            }
+            return Err(error);
+        }
+    }
+    Ok(json!({"thread_id":id,"after_seq":0}))
+}
+
+fn send_prompt(
+    supervisor: &Supervisor,
+    thread: &ThreadId,
+    scope: Scope,
+    prompt: &str,
+) -> Result<(), String> {
+    let explicit_mode = scope == Scope::Supervised
+        && supervisor
+            .start_meta(thread)
+            .is_some_and(|(provider, _, _)| matches!(provider.as_str(), "claude" | "codex"));
+    if explicit_mode {
+        supervisor.send_prompt_with_options(
+            thread,
+            &[hisyocode_core::agent::PromptPart::Text(prompt.into())],
+            &hisyocode_core::agent::TurnOptions {
+                permission_mode: Some(PermissionMode::Supervised),
+                ..Default::default()
+            },
+        )
+    } else {
+        supervisor.send(thread, prompt)
+    }
+    .map_err(|error| error.to_string())
+}
+
+fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(), String> {
+    if supervisor
+        .provider_capabilities(provider)
+        .is_some_and(|caps| caps.approvals)
+    {
+        Ok(())
+    } else {
+        Err("このプロバイダーは承認付きの実行に対応していません".into())
+    }
+}
+
+fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
+    let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
+    if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(session))) {
+        return Err("スレッドが見つかりません".into());
     }
     Ok(())
 }
 
-fn one<B: Backend>(loopback: &mut Loopback<B>, scope: TokenScope, req: &Value) -> Option<Value> {
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    if method.starts_with("notifications/") {
-        return None;
-    }
-    let id = req.get("id").cloned()?;
-    let result = match method {
-        "initialize" => json!({
-            "protocolVersion": req
-                .pointer("/params/protocolVersion")
-                .and_then(|v| v.as_str())
-                .unwrap_or(PROTOCOL_VERSION),
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "hisyocode", "version": env!("CARGO_PKG_VERSION") },
-        }),
-        "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools() }),
-        "tools/call" => return Some(tool_call(loopback, scope, id, req.get("params"))),
-        _ => {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("{method} はない") },
-            }));
+fn wait(
+    supervisor: &Supervisor,
+    home: &Path,
+    args: Wait,
+    active: impl Fn() -> bool,
+) -> Result<Value, String> {
+    let id = ThreadId(args.thread_id);
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let target = id.clone();
+    let subscription = supervisor.subscribe(Arc::new(move |event| {
+        if event.thread_id == target {
+            let _ = sender.try_send(());
         }
-    };
-    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
-}
-
-fn tool_call<B: Backend>(
-    loopback: &mut Loopback<B>,
-    scope: TokenScope,
-    id: Value,
-    params: Option<&Value>,
-) -> Value {
-    let name = params
-        .and_then(|p| p.get("name"))
-        .and_then(|n| n.as_str())
-        .unwrap_or("");
-    let args = params
-        .and_then(|p| p.get("arguments"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let Some(method) = method_of(name) else {
-        return tool_result(id, true, "unknown tool");
-    };
-    if write_method(method) && !scope.allows_write() {
-        return tool_result(id, true, READ_ONLY);
-    }
-    let body = if args.is_null() { json!({}) } else { args };
-    let response = loopback.call(RpcRequest {
-        id: "mcp".into(),
-        method: method.to_string(),
-        body,
-    });
-    match response {
-        RpcResponse { error: Some(error), .. } => tool_result(id, true, &error),
-        RpcResponse { body, .. } => {
-            let text = match body {
-                Some(value) => value.to_string(),
-                None => "{}".to_string(),
-            };
-            tool_result(id, false, &text)
+    }));
+    let deadline =
+        Instant::now() + Duration::from_millis(args.timeout_ms.unwrap_or(20_000).min(30_000));
+    let result = (|| loop {
+        if !active() {
+            return Err("接続が終了しました".into());
         }
-    }
-}
-
-fn tool_result(id: Value, is_error: bool, text: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "content": [{ "type": "text", "text": text }],
-            "isError": is_error,
-        },
-    })
-}
-
-fn tools() -> Value {
-    Value::Array(RPC_METHODS.iter().map(|method| tool(*method)).collect())
-}
-
-fn tool(method: &str) -> Value {
-    let mut schema = json!({
-        "type": "object",
-        "properties": properties(method),
-    });
-    if let Some(required) = required(method) {
-        schema["required"] = json!(required);
-    }
-    json!({
-        "name": tool_name(method),
-        "description": description(method),
-        "inputSchema": schema,
-    })
-}
-
-fn description(method: &str) -> String {
-    let kind = if write_method(method) {
-        "書き込み"
-    } else {
-        "読み取り"
-    };
-    format!("{kind}。server RPC `{method}` と同じ引数。")
-}
-
-fn properties(method: &str) -> Value {
-    match method {
-        "agent.models" => json!({
-            "after": { "type": ["integer", "null"] },
-            "refresh": { "type": "boolean" },
-        }),
-        "send" => json!({
-            "runtime": { "type": "string" },
-            "sessionId": { "type": "string" },
-            "cwd": { "type": "string" },
-            "text": { "type": "string" },
-            "mode": { "type": "string" },
-            "clientId": { "type": "string" },
-        }),
-        "permit.decide" => json!({
-            "runtime": { "type": "string" },
-            "sessionId": { "type": "string" },
-            "cwd": { "type": "string" },
-            "action": { "type": "string" },
-            "callId": { "type": "string" },
-        }),
-        "threads.rename" => json!({
-            "key": { "type": "string" },
-            "title": { "type": "string" },
-        }),
-        "threads.snooze" => json!({
-            "key": { "type": "string" },
-            "until": { "type": "number" },
-        }),
-        "threads.autoSettle" => json!({
-            "key": { "type": "string" },
-            "mode": { "type": "string" },
-        }),
-        "threads.undo" => json!({
-            "key": { "type": "string" },
-            "previous": {},
-        }),
-        "search" => json!({
-            "q": { "type": "string" },
-        }),
-        "queue.enqueue" => json!({
-            "key": { "type": "string" },
-            "text": { "type": "string" },
-        }),
-        "queue.edit" => json!({
-            "id": { "type": "string" },
-            "text": { "type": "string" },
-        }),
-        "queue.remove" | "queue.moveUp" | "queue.moveDown" | "queue.sendNow" => json!({
-            "id": { "type": "string" },
-        }),
-        "queue.list" | "queue.hold" | "queue.resume" => json!({
-            "key": { "type": "string" },
-        }),
-        "agent.start" => json!({
-            "provider": { "type": "string" },
-            "cwd": { "type": "string" },
-            "model": { "type": "string" },
-            "permissionMode": { "type": "string" },
-            "initialPrompt": { "type": "string" },
-            "resumeNativeId": { "type": "string" },
-            "forkFromNativeId": { "type": "string" },
-            "effort": { "type": "string" },
-            "location": { "type": "object" },
-        }),
-        "agent.delegate" => json!({
-            "parentThreadId": {"type":"string"}, "provider": {"type":"string"},
-            "task": {"type":"string"}, "model": {"type":"string"},
-            "location": {"type":"object"}, "cwd": {"type":"string"},
-            "worktree": {"type":"boolean"}, "branch": {"type":"string"}
-        }),
-        "agent.resume" => json!({
-            "provider": { "type": "string" },
-            "resumeNativeId": { "type": "string" },
-            "cwd": { "type": "string" },
-            "model": { "type": "string" },
-            "permissionMode": { "type": "string" },
-            "initialPrompt": { "type": "string" },
-            "effort": { "type": "string" },
-            "location": { "type": "object" },
-        }),
-        "agent.send" => json!({
-            "threadId": { "type": "string" },
-            "text": { "type": "string" },
-        }),
-        "agent.sendPrompt" => json!({
-            "threadId": { "type": "string" },
-            "parts": { "type": "array", "items": { "oneOf": [
+        let expired = Instant::now() >= deadline;
+        let Some(info) = live_thread(supervisor, &id) else {
+            session(supervisor, home, &id, None)?;
+            return Ok(
+                json!({"reason":"exited","events":[],"next_seq":args.after_seq.unwrap_or(0)}),
+            );
+        };
+        let after = args.after_seq.unwrap_or(0);
+        let window = supervisor
+            .events_since(&id, after)
+            .map_err(|e| e.to_string())?;
+        let events = &window.events;
+        let reason = if info.status.is_exited() {
+            Some("exited")
+        } else if info.pending_approvals_count > 0 {
+            let pending = session(supervisor, home, &id, Some(&info))?.pending;
+            Some(
+                if pending
+                    .iter()
+                    .any(|req| matches!(req.kind, ApprovalKind::UserInput { .. }))
                 {
-                    "type": "object",
-                    "properties": {
-                        "type": { "const": "text" },
-                        "text": { "type": "string" },
-                    },
-                    "required": ["type", "text"],
+                    "question"
+                } else {
+                    "approval"
                 },
-                {
-                    "type": "object",
-                    "properties": {
-                        "type": { "const": "image" },
-                        "name": { "type": "string" },
-                        "dataBase64": { "type": "string" },
-                    },
-                    "required": ["type", "name", "dataBase64"],
-                },
-            ] } },
-        }),
-        "agent.answerInput" => json!({
-            "threadId": { "type": "string" },
-            "approvalId": { "type": "string" },
-            "answers": {
-                "type": "object",
-                "additionalProperties": { "type": "array", "items": { "type": "string" } },
-            },
-        }),
-        "agent.setGoal" => json!({
-            "threadId": { "type": "string" },
-            "objective": { "type": "string" },
-        }),
-        "agent.revert" => json!({
-            "threadId": { "type": "string" },
-            "beforeTurnId": { "type": "string" },
-        }),
-        "agent.setName" => json!({
-            "threadId": { "type": "string" },
-            "name": { "type": "string" },
-        }),
-        "agent.approve" => json!({
-            "threadId": { "type": "string" },
-            "approvalId": { "type": "string" },
-            "decision": { "type": "string" },
-        }),
-        "agent.stop" | "agent.interrupt" | "agent.compact" | "agent.clear" => json!({
-            "threadId": { "type": "string" },
-        }),
-        "agent.events" | "threads.events" => json!({
-            "threadId": { "type": "string" },
-            "sinceSeq": { "type": "number" },
-        }),
-        "pending.enqueue" => json!({
-            "op": { "type": "object" },
-        }),
-        "threads.handoff" => json!({
-            "key": { "type": "string" },
-            "provider": { "type": "string" },
-            "maxBytes": { "type": "number" },
-            "fork": { "type": "boolean" },
-        }),
-        "workspace.worktree" => json!({
-            "repo": { "type": "string" },
-            "branch": { "type": "string" },
-        }),
-        "workspace.scratch" => json!({
-            "id": { "type": "string" },
-        }),
-        "workspace.remove" => json!({
-            "path": { "type": "string" },
-        }),
-        _ => json!({}),
-    }
-}
-
-fn required(method: &str) -> Option<Vec<&'static str>> {
-    match method {
-        "send" => Some(vec!["runtime", "sessionId", "cwd", "text"]),
-        "permit.decide" => Some(vec!["runtime", "sessionId", "cwd", "action"]),
-        "threads.rename" => Some(vec!["key", "title"]),
-        "threads.snooze" => Some(vec!["key", "until"]),
-        "threads.autoSettle" => Some(vec!["key", "mode"]),
-        "search" => Some(vec!["q"]),
-        "queue.enqueue" => Some(vec!["key", "text"]),
-        "queue.edit" => Some(vec!["id", "text"]),
-        "queue.remove" | "queue.moveUp" | "queue.moveDown" | "queue.sendNow" => Some(vec!["id"]),
-        "queue.hold" | "queue.resume" => Some(vec!["key"]),
-        "agent.start" => Some(vec!["provider", "cwd"]),
-        "agent.delegate" => Some(vec!["parentThreadId", "provider", "task"]),
-        "agent.resume" => Some(vec!["provider", "cwd", "resumeNativeId"]),
-        "agent.send" => Some(vec!["threadId", "text"]),
-        "agent.sendPrompt" => Some(vec!["threadId", "parts"]),
-        "agent.answerInput" => Some(vec!["threadId", "approvalId", "answers"]),
-        "agent.setGoal" => Some(vec!["threadId", "objective"]),
-        "agent.revert" => Some(vec!["threadId", "beforeTurnId"]),
-        "agent.setName" => Some(vec!["threadId", "name"]),
-        "agent.approve" => Some(vec!["threadId", "approvalId", "decision"]),
-        "agent.stop" | "agent.interrupt" | "agent.compact" | "agent.clear"
-        | "agent.events" | "threads.events" => Some(vec!["threadId"]),
-        "pending.enqueue" => Some(vec!["op"]),
-        "threads.handoff" => Some(vec!["key", "provider"]),
-        "workspace.worktree" => Some(vec!["repo", "branch"]),
-        "workspace.scratch" => Some(vec!["id"]),
-        "workspace.remove" => Some(vec!["path"]),
-        m if m.starts_with("threads.") && m != "threads.list" && m != "threads.undo" && m != "threads.events" && m != "threads.handoff" => {
-            Some(vec!["key"])
+            )
+        } else if info.status == SessionStatus::Idle
+            && (args.after_seq.is_none()
+                || events
+                    .iter()
+                    .any(|event| matches!(event.event, AgentEvent::TurnCompleted { .. })))
+        {
+            Some("turn_end")
+        } else if expired {
+            Some("timeout")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let page = &events[..events.len().min(200)];
+            return Ok(
+                json!({"reason":reason, "status":display_status(&info), "events":page,
+                "next_seq":page.last().map_or(after, |event| event.seq),
+                "has_more":page.len() < events.len(), "truncated":window.truncated}),
+            );
         }
-        _ => None,
-    }
-}
-
-fn to_vec(value: &Value) -> Vec<u8> {
-    serde_json::to_vec(value).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::{fixture_session, MemoryBackend};
-    use hisyocode_core::session::AgentKind;
-    use std::io::Cursor;
-
-    fn loopback() -> Loopback<MemoryBackend> {
-        let mut backend = MemoryBackend::new();
-        backend.insert_session(fixture_session("s1", "fix typo", AgentKind::Codex));
-        Loopback::new(backend)
-    }
-
-    fn names() -> Vec<String> {
-        RPC_METHODS.iter().map(|method| tool_name(method)).collect()
-    }
-
-    #[test]
-    fn tools_cover_every_rpc_method() {
-        let mut loopback = loopback();
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Read,
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        let got: Vec<String> = v["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_string())
-            .collect();
-        let expected = names();
-        assert_eq!(got, expected);
-        assert!(got.iter().any(|name| name == "sessions_list"));
-        assert!(got.iter().any(|name| name == "agent_start"));
-        assert!(got.iter().any(|name| name == "queue_enqueue"));
-        assert!(got.iter().any(|name| name == "search"));
-        assert_eq!(got.len(), RPC_METHODS.len());
-    }
-
-    #[test]
-    fn read_scope_lists_and_rejects_write() {
-        let mut loopback = loopback();
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Read,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sessions_list","arguments":{}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["result"]["isError"], false);
-        assert!(v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("s1"));
-
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Read,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send","arguments":{"runtime":"codex","sessionId":"s1","cwd":"/tmp/example","text":"hi"}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["result"]["isError"], true);
-        assert_eq!(v["result"]["content"][0]["text"], READ_ONLY);
-        assert!(loopback.backend().recorded_sends().is_empty());
-    }
-
-    #[test]
-    fn write_scope_sends() {
-        let mut loopback = loopback();
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Write,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send","arguments":{"runtime":"codex","sessionId":"s1","cwd":"/tmp/example","text":"hi","mode":"queue"}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["result"]["isError"], false, "{v:?}");
-        assert_eq!(loopback.backend().recorded_sends().len(), 1);
-        assert_eq!(loopback.backend().recorded_sends()[0].text, "hi");
-    }
-
-    #[test]
-    fn search_and_queue_tools() {
-        let mut loopback = loopback();
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Read,
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search","arguments":{"q":"typo"}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["result"]["isError"], false, "{v:?}");
-        assert!(v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("s1"));
-
-        let (_, denied) = rpc(
-            &mut loopback,
-            TokenScope::Read,
-            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"queue_enqueue","arguments":{"key":"codex/s1","text":"later"}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&denied).unwrap();
-        assert_eq!(v["result"]["content"][0]["text"], READ_ONLY);
-
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Write,
-            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"queue_enqueue","arguments":{"key":"codex/s1","text":"later"}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["result"]["isError"], false, "{v:?}");
-        assert!(v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("q0"));
-    }
-
-    #[test]
-    fn stdio_round_trip() {
-        let mut loopback = loopback();
-        let input = Cursor::new(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-"#,
+        let _ = receiver.recv_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200)),
         );
-        let mut output = Vec::new();
-        serve_stdio(&mut loopback, TokenScope::Read, input, &mut output).unwrap();
-        let text = String::from_utf8(output).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        let init: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(init["result"]["serverInfo"]["name"], "hisyocode");
-        let listed: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(
-            listed["result"]["tools"].as_array().unwrap().len(),
-            RPC_METHODS.len()
-        );
-    }
-
-    #[test]
-    fn unknown_tool_is_error() {
-        let mut loopback = loopback();
-        let (_, body) = rpc(
-            &mut loopback,
-            TokenScope::Write,
-            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
-        )
-        .unwrap();
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["result"]["isError"], true);
-    }
+    })();
+    supervisor.unsubscribe(subscription);
+    result
 }

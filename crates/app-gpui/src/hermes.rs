@@ -21,6 +21,7 @@ pub(crate) struct HermesPanel {
     pub(super) host: String,
     pub(super) profile: String,
     expanded: bool,
+    collapsed: bool,
     sending: bool,
     creating: bool,
     approval: Option<ApprovalRequest>,
@@ -540,40 +541,37 @@ impl RootView {
     pub(super) fn render_hermes_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let (visible, collapsed) = hermes::sidebar_rows(&self.hermes.rows);
+        let open = !self.hermes.collapsed;
         div()
             .id("hermes-group")
             .debug_selector(|| "hermes-group".into())
-            .flex()
-            .flex_col()
-            .w_full()
-            .flex_shrink_0()
-            .pb_2()
-            .border_b_1()
-            .border_color(rgb(theme.line))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .min_h(px(32.))
-                    .px_2()
-                    .child(
-                        div()
-                            .text_color(rgb(theme.fg[0]))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Hermes"),
-                    )
-                    .when(self.hermes.caps.create && !self.hermes.creating, |bar| {
-                        bar.child(button(
-                            cx,
-                            "hermes-new",
-                            "新規",
-                            theme.bg[2],
-                            theme.fg[0],
-                            "hermes.create",
-                        ))
-                    }),
-            )
+            .flex().flex_col().w_full().flex_shrink_0()
+            .child(div().id("hermes-group-header").group("hermes-header")
+                .flex().items_center().gap_1().min_w_0().px_1()
+                .child(div().id("hermes-group-name").flex().flex_1().min_w_0()
+                    .items_center().gap_1().px_1().py_1().cursor_pointer()
+                    .rounded(crate::theme::R_SM).hover(|style| style.bg(rgb(theme.bg[2])))
+                    .child(div().text_color(rgb(theme.fg[1])).child(if open { "▾" } else { "▸" }))
+                    .child("Hermes")
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.hermes.collapsed = !root.hermes.collapsed;
+                        cx.notify();
+                    })))
+                .when(self.hermes.caps.create && !self.hermes.creating, |row| {
+                    row.child(div().id("hermes-new").debug_selector(|| "hermes-new".into())
+                        .size(px(20.)).flex().items_center().justify_center()
+                        .rounded(crate::theme::R_SM).cursor_pointer().invisible()
+                        .group_hover("hermes-header", |style| style.visible())
+                        .hover(|style| style.bg(rgb(theme.bg[2])))
+                        .tooltip(crate::theme::tooltip("Hermes で新規スレッド")).child("+")
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.dispatch("hermes.create").err();
+                            cx.notify();
+                        })))
+                })
+                .child(div().px_1().text_size(crate::theme::TEXT_MICRO)
+                    .text_color(rgb(theme.fg[1])).child(self.hermes.rows.len().to_string())))
+            .when(open, |group| group
             .when(
                 !matches!(self.hermes.status, Some(Status::Connected(_))),
                 |group| {
@@ -633,6 +631,7 @@ impl RootView {
                         )
                     })
             })
+            )
             .into_any_element()
     }
 

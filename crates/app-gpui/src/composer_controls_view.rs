@@ -144,7 +144,7 @@ impl RootView {
         let theme = Theme::current();
         let ready = (!self.composer.draft.trim().is_empty()
             || !self.composer.attachments.is_empty())
-            && (!self.new_thread.open
+            && (!self.new_composer()
                 || (!self.fresh_starting
                     && !self.new_thread.cwd.trim().is_empty()
                     && self.composer_provider().is_some()));
@@ -181,7 +181,7 @@ impl RootView {
         let permission_display = footer_permission_display(
             width - base_width - model_width,
             label_width,
-            self.new_thread.open || !self.can_change_permission(),
+            self.new_composer() || !self.can_change_permission(),
         );
         div()
             .id("composer-bar")
@@ -458,7 +458,10 @@ impl RootView {
             })
     }
 
-    fn render_model_picker(&self, max_height: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_model_picker(&self, max_height: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.picker.location_open {
+            return self.render_location_picker(cx).into_any_element();
+        }
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
         let prefs = model_prefs::load();
@@ -478,15 +481,16 @@ impl RootView {
             .composer_remote()
             .is_some_and(|remote| remote.models.revision == 0);
         let status = match entry.map(|entry| entry.state) {
-            Some(ModelState::Loading) => Some("読み込み中…"),
-            Some(ModelState::Unavailable) => Some("モデルを取得できない"),
-            None if catalog.refreshing || remote_loading => Some("読み込み中…"),
-            None => Some("モデルを取得できない"),
+            Some(ModelState::Loading) => Some("読み込み中…".to_owned()),
+            Some(ModelState::Unavailable) => Some(entry.and_then(|entry| entry.failure_label())
+                .unwrap_or_else(|| "モデル一覧の取得に失敗".into())),
+            None if catalog.refreshing || remote_loading => Some("読み込み中…".into()),
+            None if tab.is_some() => Some("モデル情報がありません".into()),
             _ => None,
         };
         let active = self.composer_provider();
         let active_model = self.current_model_id();
-        let show_switch = self.new_thread.open || self.live_model_options_supported();
+        let show_switch = self.new_composer() || self.live_model_options_supported();
         let highlight = self.picker.highlight;
         let jump_labels: BTreeMap<_, _> = (1..=9)
             .filter_map(|index| {
@@ -545,20 +549,23 @@ impl RootView {
                                 .id("picker-providers")
                                 .flex()
                                 .flex_col()
-                                .w(px(116.))
+                                .w(px(144.))
                                 .flex_shrink_0()
                                 .border_r_1()
                                 .border_color(rgb(theme.line))
                                 .p_1()
                                 .gap_1()
                                 .overflow_y_scroll()
-                                .child(
-                                    div().px_2().py_1().child(
-                                        crate::theme::single_line(self.composer_location_label())
-                                            .text_color(rgb(theme.fg[2]))
-                                            .text_size(crate::theme::TEXT_MICRO),
-                                    ),
-                                )
+                                .child({
+                                    let label = format!("{} ▾", self.composer_location_label());
+                                    let hint = if self.new_composer() { "場所を選ぶ" } else { "新規スレッドの場所を選ぶ" };
+                                    toolbar_button("model-picker-place", &label, hint, theme)
+                                        .w_full().min_w_0()
+                                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                            root.picker.location_open = true;
+                                            cx.notify();
+                                        }))
+                                })
                                 .child(
                                     menu_row("picker-favorites", theme)
                                         .text_size(crate::theme::TEXT_XS)
@@ -576,16 +583,21 @@ impl RootView {
                                 .child(div().h(px(1.)).flex_shrink_0().bg(rgb(theme.line)))
                                 .children(tabs.into_iter().map(|entry| {
                                     let id = entry.id;
-                                    let selected =
-                                        !self.picker.favorites && tab.as_ref() == Some(&id);
+                                    let selected = entry.disabled.is_none()
+                                        && !self.picker.favorites && tab.as_ref() == Some(&id);
                                     let label = crate::live::provider_label(id.as_str());
                                     menu_row(SharedString::from(format!("picker-{}", id.0)), theme)
                                         .justify_between()
                                         .text_size(crate::theme::TEXT_XS)
                                         .tooltip(crate::theme::tooltip(
-                                            entry.disabled.unwrap_or(label).to_string(),
+                                            entry.disabled.as_deref().unwrap_or(label).to_string(),
                                         ))
-                                        .child(crate::theme::single_line(label.to_owned()))
+                                        .child(div().flex().flex_col().min_w_0()
+                                            .child(crate::theme::single_line(label.to_owned()))
+                                            .when(entry.missing, |col| {
+                                                col.child(subdued(entry.disabled.clone().unwrap_or_default(), theme))
+                                            }))
+                                        .when(entry.missing, |row| row.min_h(px(34.)))
                                         .when(selected, |row| {
                                             row.bg(rgb(theme.bg[2])).child(
                                                 div()
@@ -646,6 +658,7 @@ impl RootView {
                         .child(self.render_permission_section(false, cx)),
                 )
             })
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1044,34 +1057,17 @@ impl RootView {
 
     pub(in crate::root) fn render_location_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let mut locations: Vec<_> = self.live.locations.iter().cloned().enumerate()
-            .map(|(index, location)| {
-                (None, index, crate::live::location_label(&location), true, location)
-            }).collect();
-        if locations.is_empty() {
-            locations.push((None, 0, "この PC".into(), true, Location::Native));
-        }
+        let mut locations: Vec<_> = self.live.locations.iter().cloned().map(|location| {
+            (None, crate::live::location_label(&location), true, location)
+        }).collect();
+        if locations.is_empty() { locations.push((None, "この PC".into(), true, Location::Native)); }
         for remote in &self.remotes {
             if remote.panel.locations.is_empty() {
-                locations.push((
-                    Some(remote.remote.id.clone()),
-                    0,
-                    remote.remote.name.clone(),
-                    false,
-                    Location::Native,
-                ));
+                locations.push((Some(remote.remote.id.clone()), remote.remote.name.clone(), false, Location::Native));
             } else {
-                locations.extend(remote.panel.locations.iter().enumerate().map(
-                    |(index, location)| {
-                        (
-                            Some(remote.remote.id.clone()),
-                            index,
-                            remote.location_label(location),
-                            remote.connected(),
-                            location.clone(),
-                        )
-                    },
-                ));
+                locations.extend(remote.panel.locations.iter().map(|location| (
+                    Some(remote.remote.id.clone()), remote.location_label(location), remote.connected(), location.clone(),
+                )));
             }
         }
         popup_surface("location-picker-popup", theme)
@@ -1080,9 +1076,10 @@ impl RootView {
             .overflow_y_scroll()
             .p_2()
             .children(locations.into_iter().enumerate().map(
-                |(row, (remote, index, label, connected, location))| {
+                |(row, (remote, label, connected, location))| {
                     let selected = self.workspace_editor.as_ref().map_or_else(
-                        || self.new_thread.remote == remote && self.new_thread.location == index,
+                        || self.composer_remote().map(|pc| &pc.remote.id) == remote.as_ref()
+                            && self.composer_location() == location,
                         |editor| editor.draft.remote == remote && editor.draft.location == location,
                     );
                     menu_row(("fresh-location", row), theme)
@@ -1104,7 +1101,7 @@ impl RootView {
                                         }
                                         root.focus_composer();
                                     } else {
-                                        root.set_fresh_location(remote.clone(), index);
+                                        root.set_fresh_location(remote.clone(), location.clone());
                                     }
                                     cx.notify();
                                 },
@@ -1122,17 +1119,8 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current();
-        let folder = self.new_thread.cwd.trim();
-        let folder_display = if folder.is_empty() {
-            "フォルダを選ぶ".into()
-        } else {
-            project_label_path(folder)
-        };
-        let location = self.composer_location_label();
         let terminal_open = self.project_terminal_open();
         let file_open = self.file_view.is_some();
-        let folder_anchor = self.folder_anchor.clone();
-        let folder_open = self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Folder);
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
             .text_size(px(26.)).child(self.current_workspace()
@@ -1188,83 +1176,91 @@ impl RootView {
                         cx,
                     ))
                     .child(self.render_branch_bar(cx))
+                    .child(self.render_fresh_context(window, cx)),
+            )
+    }
+
+    pub(in crate::root) fn render_fresh_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let folder = self.new_thread.cwd.trim();
+        let folder_display = if folder.is_empty() { "フォルダを選ぶ".into() } else { project_label_path(folder) };
+        let location = self.composer_location_label();
+        let folder_anchor = self.folder_anchor.clone();
+        let folder_open = self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Folder);
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .relative()
+                    .min_w_0()
+                    .flex_shrink()
+                    .on_children_prepainted(move |bounds, window, _| {
+                        let bounds = bounds.first().copied();
+                        if folder_anchor.replace(bounds) != bounds && folder_open {
+                            window.refresh();
+                        }
+                    })
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .w_full()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .relative()
-                                    .min_w_0()
-                                    .flex_shrink()
-                                    .on_children_prepainted(move |bounds, window, _| {
-                                        let bounds = bounds.first().copied();
-                                        if folder_anchor.replace(bounds) != bounds && folder_open {
-                                            window.refresh();
-                                        }
-                                    })
-                                    .child(
-                                        toolbar_button(
-                                            "fresh-folder",
-                                            &format!("▱  {folder_display}  ▾"),
-                                            if folder.is_empty() {
-                                                "フォルダを選ぶ"
-                                            } else {
-                                                folder
-                                            },
-                                            theme,
-                                        )
-                                        .debug_selector(|| "fresh-folder".into())
-                                        .min_w_0().w(px(320.)).max_w_full()
-                                        .on_click(
-                                            cx.listener(|root, _: &ClickEvent, _, cx| {
-                                                root.open_folder_picker();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .when(folder_open, |trigger| {
-                                        trigger.child(self.render_folder_picker(window, cx))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .min_w_0()
-                                    .flex_shrink()
-                                    .child(
-                                        toolbar_button(
-                                            "fresh-place",
-                                            &format!("{location}  ▾"),
-                                            "場所を選ぶ",
-                                            theme,
-                                        )
-                                        .min_w_0()
-                                        .max_w(px(144.))
-                                        .on_click(
-                                            cx.listener(|root, _: &ClickEvent, _, cx| {
-                                                root.toggle_composer_menu(ComposerMenu::Location);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .when(
-                                        self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
-                                        |trigger| {
-                                            trigger.child(popup(self.render_location_picker(cx)))
-                                        },
-                                    ),
-                            )
-                            .child(div().flex_1())
-                            .child(self.render_permission_trigger(
-                                crate::composer::permission_label(&self.current_permission()),
-                                ComposerMenu::Approval,
-                                cx,
-                            )),
+                        toolbar_button(
+                            "fresh-folder",
+                            &format!("▱  {folder_display}  ▾"),
+                            if folder.is_empty() {
+                                "フォルダを選ぶ"
+                            } else {
+                                folder
+                            },
+                            theme,
+                        )
+                        .debug_selector(|| "fresh-folder".into())
+                        .min_w_0().w(px(320.)).max_w_full()
+                        .on_click(
+                            cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.open_folder_picker();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(folder_open, |trigger| {
+                        trigger.child(self.render_folder_picker(window, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .min_w_0()
+                    .flex_shrink()
+                    .child(
+                        toolbar_button(
+                            "fresh-place",
+                            &format!("{location}  ▾"),
+                            "場所を選ぶ",
+                            theme,
+                        )
+                        .min_w_0()
+                        .max_w(px(144.))
+                        .on_click(
+                            cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.toggle_composer_menu(ComposerMenu::Location);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(
+                        self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
+                        |trigger| {
+                            trigger.child(popup(self.render_location_picker(cx)))
+                        },
                     ),
             )
+            .child(div().flex_1())
+            .child(self.render_permission_trigger(
+                crate::composer::permission_label(&self.current_permission()),
+                ComposerMenu::Approval,
+                cx,
+            ))
     }
 }

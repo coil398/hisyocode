@@ -147,9 +147,6 @@ impl RootView {
             "instance.upsert" => self.upsert_instance(),
             "instance.remove" => self.remove_instance(),
             "file.openEditor" => self.open_in_editor(),
-            "mcp.requestWrite" => self.request_mcp_write(),
-            "mcp.approve" => self.decide_mcp(true),
-            "mcp.deny" => self.decide_mcp(false),
             "job.add" => self.add_job(),
             "job.assign" => self.assign_job(),
             "job.done" => self.done_job(),
@@ -688,54 +685,6 @@ impl RootView {
         };
         let text = hisyocode_core::file_view::open_in_editor(&path)?;
         self.fill.note(text);
-        Ok(())
-    }
-
-    fn request_mcp_write(&mut self) -> Result<(), String> {
-        let raw = query(self);
-        let (id, label) = raw.split_once(' ').unwrap_or(("mcp-write", raw.as_str()));
-        let pending = hisyocode_core::mcp_confirm::request(
-            &home(),
-            if id.trim().is_empty() { "mcp-write" } else { id.trim() },
-            if label.trim().is_empty() { "MCP" } else { label.trim() },
-            hisyocode_core::mcp_confirm::Scope::Write,
-        )?;
-        let text = pending
-            .last()
-            .map(hisyocode_core::mcp_confirm::confirm_text)
-            .unwrap_or_else(|| "承認待ちを足した".into());
-        self.pending_confirm = Some(crate::root::PendingConfirm {
-            command: "mcp.approve".into(),
-            title: "MCP の書き込み".into(),
-            detail: text.clone(),
-        });
-        self.fill.note(text);
-        Ok(())
-    }
-
-    fn decide_mcp(&mut self, approve: bool) -> Result<(), String> {
-        let id = {
-            let q = query(self);
-            if q.trim().is_empty() {
-                hisyocode_core::mcp_confirm::pending(&home())
-                    .into_iter()
-                    .next()
-                    .map(|item| item.id)
-                    .ok_or("承認待ちが無い")?
-            } else {
-                q.trim().to_string()
-            }
-        };
-        let scope = hisyocode_core::mcp_confirm::decide(&home(), &id, approve)?;
-        self.pending_confirm = None;
-        self.fill.note(if approve {
-            format!(
-                "許可した: {}",
-                scope.map(|s| s.label()).unwrap_or("なし")
-            )
-        } else {
-            "拒否した".into()
-        });
         Ok(())
     }
 

@@ -46,6 +46,7 @@ impl Write for ListenWriter {
 /// 設定パネル。接続サーバーの実行スレッドを持つ。チケットはデバッグ表示しない。
 pub struct Settings {
     pub open: bool,
+    pub(crate) mcp: crate::mcp_settings::McpSettings,
     page: Page,
     pub(crate) return_focus: Focus,
     pub(crate) focus_nav: bool,
@@ -118,6 +119,7 @@ impl Settings {
     pub fn with_pairing_file(pairing_file: PathBuf) -> Self {
         Self {
             open: false,
+            mcp: crate::mcp_settings::McpSettings::new(),
             page: Page::General,
             return_focus: Focus::Composer,
             focus_nav: false,
@@ -303,9 +305,12 @@ impl Settings {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel();
+        let mcp_auth = self.mcp.auth.clone();
         let thread = std::thread::spawn(move || {
             let mut out = ListenWriter { sender: tx, pending: Vec::new() };
-            let _ = launch::run(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle()), &thread_stop, &mut out, |_| {});
+            let _ = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
+                    .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
+                &thread_stop, &mut out, |_| {}, mcp_auth);
         });
         let addr = match rx.recv_timeout(LISTEN_WAIT) {
             Ok(line) => line.strip_prefix("listening ").filter(|addr| !addr.is_empty()).map(str::to_string),
@@ -362,6 +367,9 @@ impl Settings {
             stop.store(true, Ordering::SeqCst);
             let _ = thread.join();
         }
+        self.mcp.auth.clear_pending();
+        self.mcp.pending = None;
+        self.mcp.issued = None;
         self.share_url = None;
         self.link_url = None;
         self.ticket = None;
@@ -559,15 +567,16 @@ pub(crate) enum Page {
     Permissions,
     Keys,
     Connection,
+    Sharing,
     Data,
     Project,
     About,
 }
 
 impl Page {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General, Self::Providers, Self::Permissions, Self::Keys,
-        Self::Connection, Self::Data, Self::Project, Self::About,
+        Self::Connection, Self::Sharing, Self::Data, Self::Project, Self::About,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -577,6 +586,7 @@ impl Page {
             Self::Permissions => "permissions",
             Self::Keys => "keys",
             Self::Connection => "connection",
+            Self::Sharing => "sharing",
             Self::Data => "data",
             Self::Project => "project",
             Self::About => "about",
@@ -590,6 +600,7 @@ impl Page {
             Self::Permissions => "権限",
             Self::Keys => "キー",
             Self::Connection => "接続",
+            Self::Sharing => "共有とアクセス",
             Self::Data => "データ",
             Self::Project => "プロジェクト",
             Self::About => "情報",
@@ -603,6 +614,7 @@ impl Page {
             Self::Permissions => "新しいスレッドで使う承認方法。",
             Self::Keys => "ショートカットを確認・変更。",
             Self::Connection => "接続サーバーの起動と、ほかの端末との接続。",
+            Self::Sharing => "外部アプリに hisyocode のスレッドを共有する。",
             Self::Data => "このアプリで記録した会話履歴と使用量。",
             Self::Project => "",
             Self::About => "hisyocode の版と診断ログ。",
@@ -667,6 +679,7 @@ impl Page {
                     Row("linked-pcs", "つないだ PC", "接続状態とこの PC への接続を管理"),
                 ]),
             ],
+            Self::Sharing => &[Group("", &[Row("mcp", "外部アプリ（MCP）", "接続、権限の確認、トークン発行")])],
             Self::Data => &[
                 Group("会話履歴", &[
                     Row("history", "会話の記録", "保存件数を確認し、古い記録を消す"),
@@ -719,6 +732,7 @@ impl Settings {
     }
 
     pub(crate) fn select_page(&mut self, page: Page) {
+        if page != Page::Sharing { self.mcp.issued = None; }
         self.page = page;
         self.query.clear();
         self.search_focused = false;
@@ -933,6 +947,7 @@ fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::{event_replay, settings_layers::Layer, sys};
     let Row(id, label, description) = row;
+    if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "hermes" { return root.render_hermes_settings(theme, cx); }
     let settings = &root.settings;
     let frame = root.frame_data();
@@ -1593,6 +1608,7 @@ mod tests {
                     provider: "Codex".into(),
                     location,
                     state: ModelState::Ready,
+                    failure: None,
                     fetched_at_ms: None,
                     models: (0..21).map(|index| Model {
                         id: format!("model-{index}"),
@@ -1672,6 +1688,7 @@ mod tests {
             (Page::Connection, &[
                 "server", "listen-scope", "listen-address", "share-qr", "login-startup", "link-url", "linked-pcs",
             ]),
+            (Page::Sharing, &["mcp"]),
             (Page::Data, &["history", "thread.export", "usage"]),
             (Page::Project, &["project.identity", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
             (Page::About, &["version", "log-path", "diagnostics.export"]),

@@ -976,11 +976,8 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         assert_eq!(model.focus, hisyocode::root::Focus::List);
         model.dispatch("detail.cards").unwrap();
         assert!(model.fill.detail_cards.as_deref().unwrap().contains("サーバーポート"));
-        model.palette.query = "mcp1 stdio".into();
-        model.dispatch("mcp.requestWrite").unwrap();
-        model.palette.query = "mcp1".into();
-        model.dispatch("mcp.approve").unwrap();
-        assert!(model.fill.status.as_deref().unwrap().contains("許可した"));
+        model.dispatch("mcp.sharing").unwrap();
+        assert!(model.settings.open);
     });
     let _ = home;
 }

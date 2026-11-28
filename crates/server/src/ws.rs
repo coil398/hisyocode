@@ -29,9 +29,7 @@ const PAIR_PATH: &str = "/pair";
 const PAIR_HEADER: &str = "x-hisyocode-pairing-code";
 const SCOPE_HEADER: &str = "x-hisyocode-token-scope";
 const LINK_NAME_HEADER: &str = "x-hisyocode-link-name";
-const MCP_PATH: &str = "/mcp";
 const ACCESS_TTL: Duration = Duration::from_secs(12 * 60 * 60);
-const METHOD_NOT_ALLOWED: &str = "method not allowed";
 const JSON: &str = "application/json";
 
 /// Rejected `/pair` redeems per source address.
@@ -99,6 +97,7 @@ struct Shared<I, B> {
     loopback: Loopback<B>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     pair_fails: PairFails,
+    mcp_auth: crate::mcp_auth::Authorization,
 }
 
 /// Loopback or LAN WebSocket transport. The upgrade ticket is the
@@ -146,6 +145,16 @@ where
         backend: B,
         clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     ) -> Result<Self, &'static str> {
+        Self::bind_with_mcp(addr, issuer, backend, clock, crate::mcp_auth::Authorization::memory())
+    }
+
+    pub fn bind_with_mcp(
+        addr: SocketAddr,
+        issuer: I,
+        backend: B,
+        clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+        mcp_auth: crate::mcp_auth::Authorization,
+    ) -> Result<Self, &'static str> {
         if !address_allowed(addr) {
             return Err(REFUSED_ADDRESS);
         }
@@ -163,6 +172,7 @@ where
             loopback: Loopback::new(backend),
             clock,
             pair_fails: PairFails::default(),
+            mcp_auth,
         }));
         let conns = Arc::new(Mutex::new(Vec::new()));
         let accept = thread::spawn({
@@ -253,8 +263,11 @@ fn accept_loop<I, B>(
                 }
                 let shared = Arc::clone(&shared);
                 let peer = peer.ip();
-                let handle = thread::spawn(move || session(stream, peer, shared));
-                lock(&conns).push(handle);
+                let stop = Arc::clone(&stop);
+                let handle = thread::spawn(move || session(stream, peer, shared, &stop));
+                let mut running = lock(&conns);
+                running.retain(|conn| !conn.is_finished());
+                running.push(handle);
             }
             Err(err) => match err.kind() {
                 ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => continue,
@@ -264,7 +277,7 @@ fn accept_loop<I, B>(
     }
 }
 
-fn session<I, B>(stream: TcpStream, peer: IpAddr, shared: Arc<Mutex<Shared<I, B>>>)
+fn session<I, B>(stream: TcpStream, peer: IpAddr, shared: Arc<Mutex<Shared<I, B>>>, stop: &AtomicBool)
 where
     I: Issuer,
     B: Backend,
@@ -274,8 +287,19 @@ where
         Ok(request) => request,
         Err(_) => return,
     };
+    if crate::mcp_http::handles(&request.path) {
+        let (auth, supervisor, remotes, clock) = {
+            let shared = lock(&shared);
+            (shared.mcp_auth.clone(),
+                shared.loopback.backend.supervisor().map(|supervisor| supervisor.handle()),
+                shared.loopback.backend.mcp_remotes(), Arc::clone(&shared.clock))
+        };
+        crate::mcp_http::serve(&mut stream, &request, peer, &auth,
+            supervisor.as_ref(), remotes.as_ref(), || clock(), || !stop.load(Ordering::Relaxed));
+        return;
+    }
     if !request.is_websocket_upgrade() {
-        handle_plain_http(&mut stream, peer, &shared, &request);
+        handle_plain_http(&mut stream, peer, &shared, &request, stop);
         return;
     }
     let shared_for_auth = Arc::clone(&shared);
@@ -357,6 +381,7 @@ fn handle_plain_http<I, B>(
     peer: IpAddr,
     shared: &Mutex<Shared<I, B>>,
     request: &HttpRequest,
+    stop: &AtomicBool,
 ) where
     I: Issuer,
     B: Backend,
@@ -366,16 +391,7 @@ fn handle_plain_http<I, B>(
         return;
     }
     match (request.method.as_str(), request.path.as_str()) {
-        ("POST", MCP_PATH) => handle_mcp(stream, shared, request),
-        ("GET", MCP_PATH) => {
-            let _ = http::write_response(
-                stream,
-                405,
-                METHOD_NOT_ALLOWED,
-                JSON,
-                br#"{"error":"method not allowed"}"#,
-            );
-        }
+        ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
         ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request),
         _ => {
             let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
@@ -463,51 +479,41 @@ fn handle_http_pair<I, B>(
     }
 }
 
-fn handle_mcp<I, B>(
-    stream: &mut TcpStream,
-    shared: &Mutex<Shared<I, B>>,
-    request: &HttpRequest,
-) where
-    I: Issuer,
-    B: Backend,
-{
-    let Some(presented) = bearer_http(request) else {
+
+
+/// The paired-PC transport uses its own credential and RPC endpoint.
+fn handle_http_rpc<I: Issuer, B: Backend>(
+    stream: &mut TcpStream, shared: &Mutex<Shared<I, B>>, request: &HttpRequest, stop: &AtomicBool,
+) {
+    let Some(token) = request.header("authorization").and_then(|header| header.strip_prefix("Bearer ")) else {
         let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     };
-    let mut shared = lock(shared);
-    let now = (shared.clock)();
-    let scope = match shared.pairing.inspect_ticket(presented, now) {
-        Ok(scope) => scope,
-        Err(_) if hisyocode_core::links::verify(presented).ok().flatten().is_some() => TokenScope::Write,
-        Err(_) => {
-            let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
-            return;
-        }
-    };
-    let body = match std::str::from_utf8(&request.body) {
-        Ok(body) => body,
-        Err(_) => {
-            let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
-            return;
-        }
-    };
-    match crate::mcp::rpc(&mut shared.loopback, scope, body) {
-        Some((200, payload)) => {
-            let _ = http::write_response(stream, 200, "ok", JSON, &payload);
-        }
-        None => {
-            let _ = http::write_response(stream, 202, "accepted", JSON, b"");
-        }
-        Some(_) => {
-            let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
-        }
+    if hisyocode_core::links::verify(token).ok().flatten().is_none() {
+        let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+        return;
     }
-}
-
-fn bearer_http(request: &HttpRequest) -> Option<&str> {
-    let value = request.header("authorization")?;
-    value.strip_prefix("Bearer ")
+    let Ok(request) = serde_json::from_slice::<RpcRequest>(&request.body) else {
+        let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
+        return;
+    };
+    let response = if request.method == "mcp.call" {
+        let supervisor = lock(shared).loopback.backend.supervisor().map(|supervisor| supervisor.handle());
+        let output = match supervisor.as_ref() {
+            Some(supervisor) => crate::mcp::call_linked(supervisor, &hisyocode_core::sys::home_dir(), request.body,
+                || !stop.load(Ordering::Relaxed) && hisyocode_core::links::verify(token).ok().flatten().is_some()),
+            None => Err("スレッドに接続できません".into()),
+        };
+        match output {
+            Ok(body) => crate::json_ok(request.id, body),
+            Err(error) => crate::fail(request.id, error),
+        }
+    } else {
+        lock(shared).loopback.call(request)
+    };
+    if let Ok(body) = serde_json::to_vec(&response) {
+        let _ = http::write_response(stream, 200, "OK", JSON, &body);
+    }
 }
 
 fn authorize<'req, I: Issuer, B>(
@@ -596,6 +602,54 @@ fn reject(status: StatusCode, body: &'static str) -> ErrorResponse {
     response
 }
 
+fn write_method(method: &str) -> bool {
+    matches!(
+        method,
+        "send"
+            | "permit.decide"
+            | "threads.pin"
+            | "threads.unpin"
+            | "threads.rename"
+            | "threads.settle"
+            | "threads.unsettle"
+            | "threads.snooze"
+            | "threads.wake"
+            | "threads.archive"
+            | "threads.unarchive"
+            | "threads.delete"
+            | "threads.autoSettle"
+            | "threads.undo"
+            | "agent.start"
+            | "agent.delegate"
+            | "agent.resume"
+            | "agent.send"
+            | "agent.sendPrompt"
+            | "agent.answerInput"
+            | "agent.setGoal"
+            | "agent.compact"
+            | "agent.revert"
+            | "agent.setName"
+            | "agent.clear"
+            | "agent.approve"
+            | "agent.stop"
+            | "agent.interrupt"
+            | "queue.enqueue"
+            | "queue.edit"
+            | "queue.remove"
+            | "queue.moveUp"
+            | "queue.moveDown"
+            | "queue.sendNow"
+            | "queue.hold"
+            | "queue.resume"
+            | "queue.holdAll"
+            | "pending.enqueue"
+            | "pending.flush"
+            | "workspace.worktree"
+            | "workspace.scratch"
+            | "workspace.remove"
+    )
+}
+
 fn on_text<I, B: Backend>(
     text: &str,
     shared: &Mutex<Shared<I, B>>,
@@ -605,7 +659,7 @@ fn on_text<I, B: Backend>(
         Ok(request) => request,
         Err(_) => return crate::invalid_request(),
     };
-    if crate::mcp::write_method(&request.method) && !scope.allows_write() {
+    if write_method(&request.method) && !scope.allows_write() {
         return RpcResponse {
             id: request.id,
             body: None,
@@ -1449,7 +1503,7 @@ mod tests {
 
     fn http_mcp(port: u16, ticket: &str, rpc: &str) -> (u16, serde_json::Value) {
         let raw = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {ticket}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rpc}",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {ticket}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rpc}",
             rpc.len()
         );
         let (status, body) = http_exchange(port, &raw);
@@ -1479,62 +1533,19 @@ mod tests {
 
     #[test]
     fn http_mcp_read_token_lists_and_rejects_write() {
+        use crate::mcp_auth::Scope;
         let (server, _) = started();
         let port = server.local_addr().port();
-        let code = server.issue_code(Duration::from_secs(120));
-        let (status, pair) = http_pair(port, &code, "read");
-        assert_eq!(status, 200, "{pair:?}");
-        assert_eq!(pair["scope"], "read");
-        let ticket = pair["ticket"].as_str().expect("ticket").to_string();
-        assert!(!ticket.is_empty());
-
-        let (status, listed) = http_mcp(
-            port,
-            &ticket,
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-        );
+        let shared = lock(&server.shared);
+        let ticket = shared.mcp_auth.issue_bearer("test", Scope::Read, (shared.clock)()).unwrap();
+        drop(shared);
+        let (status, listed) = http_mcp(port, &ticket, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert_eq!(status, 200);
-        assert!(listed["result"]["tools"].as_array().unwrap().len() >= 1);
-
-        let (status, denied) = http_mcp(
-            port,
-            &ticket,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send","arguments":{"runtime":"codex","sessionId":"s1","cwd":"/tmp/example","text":"hi"}}}"#,
-        );
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 5);
+        let (status, denied) = http_mcp(port, &ticket,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hisyocode_thread_send","arguments":{}}}"#);
         assert_eq!(status, 200);
         assert_eq!(denied["result"]["isError"], true);
-        assert_eq!(denied["result"]["content"][0]["text"], "read only");
-    }
-
-    #[test]
-    fn http_mcp_write_token_sends() {
-        let (server, _) = started();
-        let port = server.local_addr().port();
-        let code = server.issue_code(Duration::from_secs(120));
-        let (status, pair) = http_pair(port, &code, "write");
-        assert_eq!(status, 200);
-        assert_eq!(pair["scope"], "write");
-        let ticket = pair["ticket"].as_str().expect("ticket").to_string();
-
-        let (status, called) = http_mcp(
-            port,
-            &ticket,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sessions_list","arguments":{}}}"#,
-        );
-        assert_eq!(status, 200);
-        assert_eq!(called["result"]["isError"], false);
-
-        let (status, sent) = http_mcp(
-            port,
-            &ticket,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send","arguments":{"runtime":"codex","sessionId":"s1","cwd":"/tmp/example","text":"hi","mode":"queue"}}}"#,
-        );
-        assert_eq!(status, 200, "{sent:?}");
-        assert_eq!(sent["result"]["isError"], false);
-        server.with_backend(|backend| {
-            assert_eq!(backend.recorded_sends().len(), 1);
-            assert_eq!(backend.recorded_sends()[0].text, "hi");
-        });
     }
 
     #[test]
@@ -1565,12 +1576,14 @@ mod tests {
     fn http_mcp_rejects_query_and_get() {
         let (server, _) = started();
         let port = server.local_addr().port();
-        let (status, body) = http_exchange(port, "GET /mcp?k=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        assert_eq!(status, 400);
-        assert_eq!(body, br#"{"error":"bad request"}"#);
-        let (status, body) = http_exchange(port, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        assert_eq!(status, 405);
-        assert_eq!(body, br#"{"error":"method not allowed"}"#);
+        let shared = lock(&server.shared);
+        let token = shared.mcp_auth.issue_bearer("test", crate::mcp_auth::Scope::Read, (shared.clock)()).unwrap();
+        drop(shared);
+        let get = |path| http_exchange(port, &format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )).0;
+        assert_eq!(get("/mcp?k=1"), 400);
+        assert_eq!(get("/mcp"), 405);
     }
 
     #[test]
@@ -1582,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn http_link_token_survives_server_restart_and_revoke() {
+    fn http_link_token_survives_server_restart_and_revoke_on_rpc() {
         let _home = crate::backend::IsolatedHome::new();
         let supervisor = hisyocode_core::agent::Supervisor::new(vec![Arc::new(hisyocode_core::agent::FakeAdapter::new(hisyocode_core::agent::FakeScript::new("remote-link-test")))]);
         let (server, _) = started_with(MemoryBackend::with_supervisor(supervisor));
@@ -1599,12 +1612,32 @@ mod tests {
 
         let supervisor = hisyocode_core::agent::Supervisor::new(vec![Arc::new(hisyocode_core::agent::FakeAdapter::new(hisyocode_core::agent::FakeScript::new("remote-link-test")))]);
         let (restarted, _) = started_with(MemoryBackend::with_supervisor(supervisor));
-        let (status, listed) = http_mcp(restarted.local_addr().port(), &token, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agent_list","arguments":{}}}"#);
+        let port = restarted.local_addr().port();
+        let rpc = r#"{"id":"1","method":"agent.list","body":{}}"#;
+        let call = |path| http_exchange(port, &format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{rpc}",
+            rpc.len()
+        ));
+        let (status, listed) = call("/rpc");
         assert_eq!(status, 200);
-        assert_eq!(listed["result"]["isError"], false);
+        let response: RpcResponse = serde_json::from_slice(&listed).unwrap();
+        assert_eq!(response.body, Some(serde_json::json!([])));
+        let relay_tool = |scope: &str| {
+            let body = serde_json::json!({"id":"2","method":"mcp.call","body":{"scope":scope,
+                "tool":"thread_launch","arguments":{"folder":hisyocode_core::sys::home_dir(),
+                "provider":"fake","prompt":"fake QA action"}}}).to_string();
+            let (status, response) = http_exchange(port, &format!(
+                "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            ));
+            assert_eq!(status, 200);
+            serde_json::from_slice::<RpcResponse>(&response).unwrap()
+        };
+        assert!(relay_tool("read").error.is_some());
+        let started = relay_tool("supervised").body.unwrap();
+        assert!(started["thread_id"].as_str().unwrap().starts_with("h-"));
+        assert_eq!(call("/mcp").0, 401);
         let link = hisyocode_core::links::list().unwrap().into_iter().find(|row| row.name == "laptop A").unwrap();
         hisyocode_core::links::revoke(&link.id).unwrap();
-        let (status, _) = http_mcp(restarted.local_addr().port(), &token, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"agent_list","arguments":{}}}"#);
-        assert_eq!(status, 401);
+        assert_eq!(call("/rpc").0, 401);
     }
 }

@@ -173,6 +173,25 @@ where
     W: Write,
     F: Fn() -> B + Send + Sync,
 {
+    run_with_mcp(launch, issuer, backend, stop, out, on_listen,
+        crate::mcp_auth::Authorization::persisted(&hisyocode_core::sys::home_dir()))
+}
+
+pub fn run_with_mcp<I, B, W, F>(
+    launch: Launch,
+    issuer: I,
+    backend: F,
+    stop: &AtomicBool,
+    out: &mut W,
+    on_listen: impl FnOnce(&ws::Server<I, B>),
+    mcp_auth: crate::mcp_auth::Authorization,
+) -> Result<(), &'static str>
+where
+    I: Issuer + Send + 'static,
+    B: Backend + 'static,
+    W: Write,
+    F: Fn() -> B + Send + Sync,
+{
     let Launch {
         addr,
         pairing_file,
@@ -180,7 +199,7 @@ where
         e2e_base,
     } = launch;
     let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
-    let mut server = ws::Server::bind(addr, issuer, backend(), clock)?;
+    let mut server = ws::Server::bind_with_mcp(addr, issuer, backend(), clock, mcp_auth)?;
     let code = server.issue_code(CODE_TTL);
     write_pairing_file(&pairing_file, code.as_bytes())?;
     thread::scope(|scope| {

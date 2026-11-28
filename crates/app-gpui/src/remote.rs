@@ -1,4 +1,4 @@
-//! `/mcp` 経由で別 PC の agent を操作するクライアント。
+//! `/rpc` 経由で別 PC の agent を操作するクライアント。
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -190,25 +190,23 @@ impl RemoteAgent {
         timeout: Duration,
     ) -> Result<T, String> {
         let (authority, mut stream) = connect(&self.origin, timeout)?;
-        let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":method.replace('.',"_"),"arguments":args}})).map_err(|e| e.to_string())?;
-        write!(stream, "POST /mcp HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len()).and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(&hisyocode_server::RpcRequest { id: "1".into(), method: method.into(), body: args })
+            .map_err(|e| e.to_string())?;
+        write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
+            .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
         let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません")?;
-        if let Some(error) = payload.pointer("/error/message").and_then(Value::as_str) {
-            return Err(error.into());
-        }
-        if payload.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
-            return Err(payload
-                .pointer("/result/content/0/text")
-                .and_then(Value::as_str)
-                .unwrap_or("接続先で失敗しました")
-                .into());
-        }
-        let text = payload
-            .pointer("/result/content/0/text")
-            .and_then(Value::as_str)
-            .ok_or("応答を読めません")?;
-        serde_json::from_str(text).map_err(|e| e.to_string())
+        let response: hisyocode_server::RpcResponse = serde_json::from_value(payload).map_err(|e| e.to_string())?;
+        if let Some(error) = response.error { return Err(error); }
+        serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())
     }
+
+    pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
+        let remote = hisyocode_core::links::remotes()?.into_iter().find(|remote| remote.id == id)
+            .ok_or("つないだ PC が見つかりません")?;
+        let agent = Self::new(remote.origin, remote.token);
+        agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
+    }
+
     pub fn host_and_locations(&self) -> Result<(String, Vec<Location>), String> {
         let value: Value = self.call("agent.locations", json!({}))?;
         let host = value

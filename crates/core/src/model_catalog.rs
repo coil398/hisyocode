@@ -88,8 +88,31 @@ pub struct ModelList {
     pub provider: String,
     pub location: Location,
     pub state: ModelState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     pub fetched_at_ms: Option<u64>,
     pub models: Vec<Model>,
+}
+
+impl ModelList {
+    pub fn failure_label(&self) -> Option<String> {
+        self.failure.as_deref().map(|reason| match reason {
+            "not_installed" => return match &self.location {
+                Location::Native => "この PC には未導入".into(),
+                Location::Wsl { distro } => format!("{distro} には未導入"),
+            },
+            "spawn" => "CLI を起動できない",
+            "location" => "実行場所に接続できない",
+            "timeout" => "応答がタイムアウト",
+            "initialize" => "CLI の初期化に失敗",
+            "model_list_response" => "モデル一覧の形式が不明",
+            "empty_catalog" => "モデル一覧が空",
+            "auth_required" => "CLI にログインが必要",
+            "cli_exit" => "CLI が異常終了",
+            "stdout" => "CLI の出力を読めない",
+            _ => "モデル一覧の取得に失敗",
+        }.into())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +211,7 @@ fn refresh(first: bool) {
                         provider: provider.into(),
                         location: location.clone(),
                         state: ModelState::Loading,
+                        failure: None,
                         fetched_at_ms: None,
                         models: Vec::new(),
                     });
@@ -212,12 +236,18 @@ fn refresh(first: bool) {
                     let reason = match result {
                         Ok(models) => {
                             entry.state = ModelState::Ready;
+                            entry.failure = None;
                             entry.fetched_at_ms = Some(epoch_ms());
                             entry.models = models;
                             "ok"
                         }
                         Err(reason) => {
                             entry.state = ModelState::Unavailable;
+                            entry.failure = Some(reason.into());
+                            if reason == "not_installed" {
+                                entry.fetched_at_ms = None;
+                                entry.models.clear();
+                            }
                             reason
                         }
                     };
@@ -272,6 +302,7 @@ fn save_cache(home: &Path, entries: &[ModelList]) -> io::Result<()> {
         .filter(|entry| entry.fetched_at_ms.is_some())
         .map(|entry| ModelList {
             state: ModelState::Ready,
+            failure: None,
             ..entry.clone()
         })
         .collect();
@@ -342,17 +373,27 @@ fn fetch(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
             Some(sys::home_dir().to_string_lossy().into_owned()),
         ),
         Location::Wsl { distro } => {
-            if let Some(path) = location::wsl_login_path(distro) {
-                env.push(("PATH".into(), path));
-            }
+            let path = location::wsl_login_path(distro);
+            let mut probe = location::which_launch(distro, cli.official_name, path.as_deref()).map_err(|_| "location")?;
+            probe.args.last_mut().ok_or("location")?.push_str(" || true");
+            let found = location::capture_wsl(&probe.args).map_err(|_| "location")?;
+            if location::parse_command_v(&found).is_none() { return Err("not_installed"); }
+            if let Some(path) = path { env.push(("PATH".into(), path)); }
             (cli.official_name.into(), location::wsl_home(distro).ok())
         }
     };
+    let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+    #[cfg(windows)]
+    let (program, args) = if matches!(location, Location::Native) {
+        let (path, mut prefix) = provider_login::native_cli(&program).ok_or("spawn")?;
+        prefix.extend(args);
+        (path.to_string_lossy().into_owned(), prefix)
+    } else { (program, args) };
     let mut launch = location::build_launch(
         location,
         &CommandSpec {
             program,
-            args: args.iter().map(|arg| (*arg).into()).collect(),
+            args,
             cwd,
             env,
         },
@@ -562,7 +603,11 @@ fn cli_output(launch: &LaunchSpec) -> ProbeResult<String> {
             }
             ProcLine::Oversize { .. } => return Err("model_list_response"),
             ProcLine::Closed { code: Some(0) } => return Ok(output),
-            ProcLine::Closed { .. } => return Err("cli_exit"),
+            ProcLine::Closed { .. } => {
+                let lower = output.to_ascii_lowercase();
+                return Err(if ["not logged in", "not authenticated", "login required", "unauthorized"]
+                    .iter().any(|needle| lower.contains(needle)) { "auth_required" } else { "cli_exit" });
+            }
         }
     }
 }
@@ -935,6 +980,7 @@ mod tests {
             provider: "Claude".into(),
             location: Location::Native,
             state: ModelState::Ready,
+            failure: None,
             fetched_at_ms: Some(123),
             models: vec![model],
         };
@@ -943,12 +989,14 @@ mod tests {
                 distro: "Ubuntu".into(),
             },
             state: ModelState::Unavailable,
+            failure: None,
             fetched_at_ms: Some(45),
             ..native.clone()
         };
         let unavailable = ModelList {
             provider: "Grok".into(),
             state: ModelState::Unavailable,
+            failure: None,
             fetched_at_ms: None,
             models: Vec::new(),
             ..native.clone()

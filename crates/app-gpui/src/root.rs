@@ -746,6 +746,12 @@ impl RootView {
                 self.close_settings();
                 Ok(())
             }
+            "mcp.sharing" => {
+                self.open_settings();
+                self.settings.select_page(crate::settings::Page::Sharing);
+                self.remember_settings_page();
+                Ok(())
+            }
             "settings.start" => {
                 if !self.settings.open {
                     self.open_settings();
@@ -1070,6 +1076,7 @@ impl RootView {
 
     fn close_settings(&mut self) {
         self.hermes.editing = None;
+        self.settings.mcp.issued = None;
         if self.settings.open {
             self.settings.open = false;
             self.settings.select_page(self.settings.page());
@@ -1607,6 +1614,10 @@ impl RootView {
     }
 
     fn send_composer(&mut self) -> Result<(), String> {
+        if self.empty_composer() {
+            self.composer.message()?;
+            self.open_new_thread()?;
+        }
         if self.new_thread.open {
             return self.send_fresh_thread(false);
         }
@@ -1623,6 +1634,10 @@ impl RootView {
     }
 
     fn send_and_new(&mut self) -> Result<(), String> {
+        if self.empty_composer() {
+            self.composer.message()?;
+            self.open_new_thread()?;
+        }
         if self.new_thread.open {
             return self.send_fresh_thread(true);
         }
@@ -2450,8 +2465,7 @@ impl RootView {
             )
             // 見出しの行を詰めないよう、更新は下の行に出す。
             .when_some(self.sidebar_update(theme, cx), |sidebar, button| sidebar.child(
-                div().flex().px(crate::theme::SP_2).pt(crate::theme::SP_2).child(button)))
-            .child(self.workspace_sidebar_heading(theme, cx));
+                div().flex().px(crate::theme::SP_2).pt(crate::theme::SP_2).child(button)));
         let mut list = div()
             .id("sidebar-list")
             .flex()
@@ -2464,8 +2478,9 @@ impl RootView {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
         if self.hermes.enabled() { list = list.child(self.render_hermes_group(cx)); }
+        list = list.child(self.workspace_sidebar_heading(theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = usize::from(self.hermes.enabled());
+        let mut item_index = 1 + usize::from(self.hermes.enabled());
         let mut list_loading = self.initial_list_pending();
         if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.hermes.enabled()
             && (!self.workspace_grouped() || section_list.is_empty()) && !list_loading
@@ -4205,7 +4220,7 @@ impl RootView {
 
     fn open_fresh_local_folder(&mut self, cwd: String) -> Result<(), String> {
         self.open_new_thread()?;
-        self.set_fresh_location(None, self.live.selected_location);
+        self.set_fresh_location(None, self.live.selected_location());
         self.set_fresh_folder(cwd);
         Ok(())
     }
@@ -5251,12 +5266,16 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
+        if self.settings.open && self.settings.page() == crate::settings::Page::Sharing {
+            crate::mcp_settings::check_tailnet(self, cx);
+        }
         if self.settings.open && self.settings.page() == crate::settings::Page::Providers
             && self.settings.provider_status_loading == 0
             && (!self.settings.provider_status_loaded
                 || self.settings.provider_checked.is_some_and(|checked| checked.elapsed() >= provider_updates::CHECK_INTERVAL)) {
             self.refresh_provider_status(cx);
         }
+        self.sync_empty_composer();
         self.sidebar.sync_clock();
         self.refresh_detail(cx);
         Theme::set_light(self.settings.light);
@@ -5425,7 +5444,8 @@ impl Render for RootView {
                                         self.composer_supports_images(),
                                         cx,
                                     )))
-                                    .when(!self.displaying_hermes(), |chat| chat.child(self.render_branch_bar(cx)))),
+                                    .when(!self.displaying_hermes(), |chat| chat.child(self.render_branch_bar(cx)))
+                                    .when(self.empty_composer(), |chat| chat.child(self.render_fresh_context(window, cx)))),
                         ))
                         .when_some(self.sidebar.visible_toast().map(|toast| toast.message.clone()), |parent, message| {
                             parent.child(
@@ -5498,6 +5518,7 @@ impl Render for RootView {
                                 self.last_error.as_deref(), cx))),
                 )
             })
+            .child(crate::mcp_settings::approval(self, theme, cx))
     }
 }
 
@@ -5663,6 +5684,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.drive_hermes(cx);
+                if root.settings.is_running() {
+                    root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
+                }
                 root.refresh_remote_price(cx);
                 root.poll_terminals_background(cx);
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));

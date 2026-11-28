@@ -129,57 +129,6 @@ def logs():
     print("\n".join(lines) if lines else "(ない)")
 
 
-def mcp_stdio():
-    # MCP クライアントから登録される stdio ブリッジ。
-    # stdin の JSON-RPC を1行ずつ loopback の /mcp へ POST して応答を返す。
-    # token/port は実行時に bridge.json から読むので設定ファイルに秘密を書かない。
-    import urllib.request
-
-    def fail(mid, msg):
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": msg}}), flush=True)
-
-    token = ""
-    try:
-        c = json.loads((Path.home() / ".hisyocode/bridge.json").read_text())
-        token = c["token"]
-        url = f"http://127.0.0.1:{c['port']}/mcp"
-    except Exception as e:
-        url = ""
-        err = f"~/.hisyocode/bridge.json が読めない: {e}"
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            mid = json.loads(line).get("id")
-        except Exception:
-            mid = None
-        if not url:
-            fail(mid, err)
-            continue
-        req = urllib.request.Request(
-            url,
-            data=line.encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                body = r.read()
-        except Exception as e:
-            fail(mid, f"hisyocode mcp: {e}")
-            continue
-        # 応答は要求に id があるときだけ返す(notification には返さない)
-        if mid is not None and body:
-            sys.stdout.write(body.decode(errors="replace"))
-            if not body.endswith(b"\n"):
-                sys.stdout.write("\n")
-            sys.stdout.flush()
-
-
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     args = sys.argv[2:]
@@ -213,8 +162,6 @@ def main():
         inbox({"op": "bug", "id": args[0], "text": " ".join(args[1:])})
     elif cmd == "logs":
         logs()
-    elif cmd == "mcp":
-        mcp_stdio()
     elif cmd == "sql" and len(args) >= 2:
         db = args[0]
         sql = " ".join(args[1:])

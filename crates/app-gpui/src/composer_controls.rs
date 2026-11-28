@@ -34,9 +34,10 @@ pub(super) struct FreshThread {
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
     provider: Option<ProviderId>,
-    location: usize,
+    location: Location,
     pub(super) remote: Option<String>,
     previous_composer: Option<Composer>,
+    empty_initialized: bool,
     pub(super) worktree: Option<bool>,
     pub(super) worktree_base: Option<String>,
     pub(super) worktree_branch: Option<String>,
@@ -46,7 +47,8 @@ pub(super) struct FreshThread {
 #[derive(Clone)]
 struct ProviderTab {
     id: ProviderId,
-    disabled: Option<&'static str>,
+    disabled: Option<String>,
+    missing: bool,
 }
 
 #[derive(Clone)]
@@ -75,6 +77,7 @@ enum PickerFocus {
 pub(super) struct Picker {
     tab: Option<ProviderId>,
     favorites: bool,
+    location_open: bool,
     pub(super) query: String,
     pub(super) selected_all: bool,
     highlight: Option<usize>,
@@ -211,13 +214,28 @@ fn adjacent_provider(
 }
 
 impl RootView {
+    pub(super) fn empty_composer(&self) -> bool {
+        !self.new_thread.open && !self.displaying_hermes() && self.displayed_key().is_none()
+            && self.live.selected_thread().is_none()
+    }
+
+    fn new_composer(&self) -> bool { self.new_thread.open || self.empty_composer() }
+
+    pub(super) fn sync_empty_composer(&mut self) {
+        if self.empty_composer() {
+            if !self.new_thread.empty_initialized { self.prepare_fresh_context(false); }
+        } else {
+            self.new_thread.empty_initialized = false;
+        }
+    }
+
     fn fresh_remote(&self) -> Option<&RemotePanel> {
         let id = self.new_thread.remote.as_deref()?;
         self.remotes.iter().find(|remote| remote.remote.id == id)
     }
 
     pub(super) fn composer_remote(&self) -> Option<&RemotePanel> {
-        if self.new_thread.open {
+        if self.new_composer() {
             self.fresh_remote()
         } else {
             self.selected_remote().map(|(remote, _)| remote)
@@ -254,18 +272,11 @@ impl RootView {
     }
 
     pub(super) fn composer_location(&self) -> Location {
-        if self.new_thread.open {
+        if self.new_composer() {
             if let Some(workspace) = self.current_workspace() {
                 return workspace.location.clone();
             }
-            let panel = self
-                .fresh_remote()
-                .map_or(&self.live, |remote| &remote.panel);
-            return panel
-                .locations
-                .get(self.new_thread.location)
-                .cloned()
-                .unwrap_or(Location::Native);
+            return self.new_thread.location.clone();
         }
         self.thread_provider_location()
             .map_or(Location::Native, |(_, location)| location)
@@ -282,7 +293,7 @@ impl RootView {
     fn composer_provider_tabs(&self) -> Vec<ProviderTab> {
         let remote = self.composer_remote();
         let panel = remote.map_or(&self.live, |remote| &remote.panel);
-        let lock = (!self.new_thread.open)
+        let lock = (!self.new_composer())
             .then(|| self.thread_provider_location())
             .flatten()
             .map(|(provider, _)| provider);
@@ -311,17 +322,31 @@ impl RootView {
         let mut tabs: Vec<_> = ids
             .into_iter()
             .map(|id| {
-                let available = remote.is_none_or(RemotePanel::connected)
-                    && panel.providers.iter().any(|provider| {
-                        provider.id == id
-                            && matches!(provider.availability, Availability::Ready { .. })
-                    });
-                let enabled = !self.new_thread.open
+                let location = self.composer_location();
+                let catalog = self.composer_catalog().get(id.as_str(), &location);
+                let missing = catalog.is_some_and(|entry| entry.failure.as_deref() == Some("not_installed"));
+                let available = remote.is_none_or(RemotePanel::connected) && !missing && (
+                    catalog.is_some_and(|entry| entry.state != model_catalog::ModelState::Loading
+                        && entry.failure.as_deref() != Some("location"))
+                    || panel.providers.iter().any(|provider| {
+                        if provider.id != id { return false; }
+                        let Availability::Ready { version } = &provider.availability else { return false; };
+                        match &location {
+                            Location::Native => !version.starts_with("wsl:"),
+                            Location::Wsl { distro } => version.strip_prefix("wsl:") == Some(distro),
+                        }
+                    })
+                );
+                let enabled = !self.new_composer()
                     || remote.is_some()
                     || project.is_empty()
                     || self.providers.is_enabled(&project, id.as_str());
-                let disabled = provider_disabled(available, enabled, lock.as_ref(), &id);
-                ProviderTab { id, disabled }
+                let disabled = if missing {
+                    catalog.and_then(|entry| entry.failure_label())
+                } else {
+                    provider_disabled(available, enabled, lock.as_ref(), &id).map(str::to_owned)
+                };
+                ProviderTab { id, disabled, missing }
             })
             .collect();
         if lock.is_some() {
@@ -331,7 +356,7 @@ impl RootView {
     }
 
     pub(super) fn composer_provider(&self) -> Option<ProviderId> {
-        if !self.new_thread.open {
+        if !self.new_composer() {
             return self
                 .thread_provider_location()
                 .map(|(provider, _)| provider);
@@ -351,7 +376,7 @@ impl RootView {
     pub(crate) fn composer_supports_images(&self) -> bool {
         if self.displaying_hermes() { return false; }
         let panel = self.composer_remote().map_or(&self.live, |remote| &remote.panel);
-        if !self.new_thread.open {
+        if !self.new_composer() {
             let thread = if let Some((_, id)) = self.selected_remote() {
                 panel.thread_info(id.as_str())
             } else if let Some(session) = self.list.selected_session() {
@@ -398,7 +423,7 @@ impl RootView {
     }
 
     pub(crate) fn current_model_id(&self) -> Option<String> {
-        if self.new_thread.open {
+        if self.new_composer() {
             return self.composer.model.clone();
         }
         self.composer_turn_options().model.or_else(|| {
@@ -444,7 +469,7 @@ impl RootView {
         {
             return variant.effort.clone();
         }
-        if self.new_thread.open {
+        if self.new_composer() {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
         let options = self.composer_turn_options();
@@ -491,9 +516,10 @@ impl RootView {
     }
 
     fn set_variant_id(&mut self, id: String) {
-        if self.new_thread.open {
+        if self.new_composer() {
             self.composer.set_model(Some(id));
             self.composer.effort = None;
+            self.remember_fresh_choice();
         } else if let Some(key) = self.displayed_key() {
             let options = self.turn_options.entry(key).or_default();
             options.model = Some(id);
@@ -502,7 +528,7 @@ impl RootView {
     }
 
     pub fn current_permission(&self) -> PermissionMode {
-        if self.new_thread.open || self.displayed_key().is_none() {
+        if self.new_composer() || self.displayed_key().is_none() {
             return self.composer.permission.clone();
         }
         self.composer_turn_options()
@@ -528,15 +554,16 @@ impl RootView {
     }
 
     fn can_change_permission(&self) -> bool {
-        self.new_thread.open
+        self.new_composer()
             || self
                 .thread_provider_location()
                 .is_some_and(|(id, _)| matches!(id.as_str(), "codex" | "claude"))
     }
 
     pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
-        if self.new_thread.open {
+        if self.new_composer() {
             self.composer.permission = mode;
+            self.remember_fresh_choice();
         } else if self.can_change_permission() {
             if let Some(key) = self.displayed_key() {
                 self.turn_options.entry(key).or_default().permission_mode = Some(mode);
@@ -545,7 +572,7 @@ impl RootView {
     }
 
     fn set_effort(&mut self, effort: String) {
-        if !self.new_thread.open && !self.live_model_options_supported() {
+        if !self.new_composer() && !self.live_model_options_supported() {
             return;
         }
         if let Some(model) = self.current_model().filter(|model| !model.variants.is_empty()) {
@@ -556,8 +583,9 @@ impl RootView {
             }
             return;
         }
-        if self.new_thread.open {
+        if self.new_composer() {
             self.composer.effort = Some(parse_reasoning_effort(effort));
+            self.remember_fresh_choice();
         } else if let Some(key) = self.displayed_key() {
             self.turn_options.entry(key).or_default().effort = Some(effort);
         }
@@ -675,7 +703,7 @@ impl RootView {
         self.picker = Picker::default();
         if menu == ComposerMenu::Model {
             self.picker.tab = self.composer_provider();
-            if self.new_thread.open {
+            if self.new_composer() {
                 let prefs = model_prefs::load();
                 self.picker.favorites = !prefs.favorites.is_empty()
                     && self.composer_provider_tabs().iter().any(|tab| {
@@ -753,7 +781,7 @@ impl RootView {
                         .map_or_else(|| row.model.id.clone(), |variant| variant.id.clone())
                 };
                 let effort = if grouped { None } else { effort };
-                if self.new_thread.open {
+                if self.new_composer() {
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
                     if !same {
@@ -764,6 +792,7 @@ impl RootView {
                         self.composer.permission = permissions.first().cloned()
                             .unwrap_or(PermissionMode::Supervised);
                     }
+                    self.remember_fresh_choice();
                 } else if !same {
                     if !self.live_model_options_supported() {
                         return false;
@@ -815,7 +844,7 @@ impl RootView {
     }
 
     fn pick_model_effort(&mut self, row_index: usize, row: &ModelRow, effort_index: usize) {
-        if !self.new_thread.open && !self.live_model_options_supported() {
+        if !self.new_composer() && !self.live_model_options_supported() {
             return;
         }
         let Some(effort) = row.model.efforts.get(effort_index) else { return };
@@ -827,7 +856,7 @@ impl RootView {
     }
 
     fn pick_model_fast(&mut self, row_index: usize, row: &ModelRow, id: String) {
-        if (self.new_thread.open || self.live_model_options_supported())
+        if (self.new_composer() || self.live_model_options_supported())
             && self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
             self.set_variant_id(id);
         }
@@ -856,9 +885,14 @@ impl RootView {
             return false;
         };
         if key == "escape" {
+            if self.picker.location_open {
+                self.picker.location_open = false;
+                return true;
+            }
             self.focus_composer();
             return true;
         }
+        if self.picker.location_open { return true; }
         if matches!(
             key,
             "ctrl-enter" | "cmd-enter" | "ctrl-shift-enter" | "cmd-shift-enter"
@@ -925,9 +959,9 @@ impl RootView {
                 "enter" | "up" | "down" | "left" | "right" | "backspace"
             );
         }
-        let forward = matches!(key, "ctrl-shift-down" | "cmd-shift-down")
+        let forward = matches!(key, "ctrl-down" | "cmd-down" | "ctrl-shift-down" | "cmd-shift-down")
             || (key == "down" && self.picker.focus == PickerFocus::Providers);
-        let backward = matches!(key, "ctrl-shift-up" | "cmd-shift-up")
+        let backward = matches!(key, "ctrl-up" | "cmd-up" | "ctrl-shift-up" | "cmd-shift-up")
             || (key == "up" && self.picker.focus == PickerFocus::Providers);
         if forward || backward {
             let next = adjacent_provider(
@@ -1040,85 +1074,89 @@ impl RootView {
         }
         self.close_overlays();
         self.find.close();
-        let remote = self.selected_remote();
-        let mut remote_id = remote.map(|(remote, _)| remote.remote.id.clone());
-        let target = self.thread_provider_location();
-        let panel = remote.map_or(&self.live, |(remote, _)| &remote.panel);
-        let mut location = target
-            .as_ref()
-            .and_then(|(_, location)| panel.locations.iter().position(|item| item == location))
-            .unwrap_or(panel.selected_location);
-        let provider = target
-            .map(|(provider, _)| provider)
-            .or_else(|| panel.selected_provider_id());
-        let mut cwd = if let Some((remote, id)) = remote {
-            remote
-                .session(id)
-                .and_then(|session| session.cwd.as_ref())
-                .map(|path| path.display().to_string())
-                .unwrap_or_default()
+        if self.empty_composer() {
+            self.sync_empty_composer();
+            self.new_thread.open = true;
         } else {
-            self.list
-                .selected_session()
-                .and_then(|session| session.cwd.as_ref())
-                .map_or_else(|| self.live.cwd.clone(), |path| path.display().to_string())
-        };
-        if let Some(last) = &self.fill.prefs.last_folder {
-            let panel = match &last.remote {
-                Some(id) => self.remotes.iter().find(|remote| remote.remote.id == *id && remote.connected())
-                    .map(|remote| &remote.panel),
-                None => Some(&self.live),
-            };
-            if let Some(index) = panel.and_then(|panel| panel.locations.iter().position(|place| place == &last.location)) {
-                location = index;
-                remote_id = last.remote.clone();
-                cwd.clone_from(&last.cwd);
-            }
+            self.prepare_fresh_context(true);
         }
-        let old_model = self.current_model_id();
-        let old_effort = self.chosen_effort();
-        let permission = hisyocode_core::defaults::load(&hisyocode_core::sys::home_dir()).permission_mode();
-        let previous_composer = self.composer.clone();
-        self.composer.set_draft("");
-        self.composer.attachments.clear();
-        self.new_thread = FreshThread {
-            open: true,
-            cwd,
-            provider: provider.clone(),
-            location,
-            remote: remote_id,
-            previous_composer: Some(previous_composer),
-            ..FreshThread::default()
-        };
-        let same_provider = self.composer_provider() == provider;
-        self.composer
-            .set_model(if same_provider { old_model } else { None });
-        self.composer.effort = if same_provider {
-            old_effort.map(parse_reasoning_effort)
-        } else {
-            None
-        };
-        self.composer.permission = if self.composer_permissions().contains(&permission) {
-            permission
-        } else {
-            PermissionMode::Supervised
-        };
         self.repo_message = None;
         self.focus_composer();
         Ok(())
     }
 
+    fn prepare_fresh_context(&mut self, open: bool) {
+        let remote = self.selected_remote();
+        let target = self.thread_provider_location();
+        let previous_composer = self.composer.clone();
+        let old_model = self.current_model_id();
+        let old_effort = self.chosen_effort();
+        let mut remote_id = remote.map(|(remote, _)| remote.remote.id.clone());
+        let panel = remote.map_or(&self.live, |(remote, _)| &remote.panel);
+        let mut location = target.as_ref().map_or_else(|| panel.selected_location(), |(_, place)| place.clone());
+        let mut provider = target.map(|(provider, _)| provider).or_else(|| panel.selected_provider_id());
+        let mut cwd = if let Some((remote, id)) = remote {
+            remote.session(id).and_then(|session| session.cwd.as_ref())
+                .map(|path| path.display().to_string()).unwrap_or_default()
+        } else {
+            self.list.selected_session().and_then(|session| session.cwd.as_ref())
+                .map_or_else(|| self.live.cwd.clone(), |path| path.display().to_string())
+        };
+        let prefs = &self.fill.prefs;
+        let saved = prefs.new_thread.as_ref();
+        let last_place = saved.map(|last| (last.remote.as_deref(), &last.location))
+            .or_else(|| prefs.last_folder.as_ref().map(|last| (last.remote.as_deref(), &last.location)));
+        let mut use_saved_model = false;
+        if let Some((host, place)) = last_place {
+            if host.is_none_or(|id| self.remotes.iter().any(|remote| remote.remote.id == id)) {
+                if remote_id.as_deref() != host || &location != place { cwd.clear(); }
+                location = place.clone();
+                remote_id = host.map(str::to_owned);
+                use_saved_model = saved.is_some();
+                if let Some(last) = prefs.last_folder.as_ref().filter(|last| last.remote.as_deref() == host && &last.location == place) {
+                    cwd.clone_from(&last.cwd);
+                }
+            }
+        }
+        let (model, effort, permission) = if let Some(saved) = saved.filter(|_| use_saved_model) {
+            provider = saved.provider.clone();
+            (saved.model.clone(), saved.effort.clone(), saved.permission.clone())
+        } else {
+            (old_model, old_effort, hisyocode_core::defaults::load(&hisyocode_core::sys::home_dir()).permission_mode())
+        };
+        if open {
+            self.composer.set_draft("");
+            self.composer.attachments.clear();
+        }
+        self.new_thread = FreshThread {
+            open, cwd, provider: provider.clone(), location, remote: remote_id,
+            previous_composer: open.then_some(previous_composer), empty_initialized: !open,
+            ..FreshThread::default()
+        };
+        self.composer.set_model(model);
+        self.composer.effort = effort.map(parse_reasoning_effort);
+        self.composer.permission = permission;
+    }
+
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
         let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
-        let panel = match &workspace.remote {
-            Some(id) => &self.remotes.iter().find(|remote| remote.remote.id == *id)
-                .ok_or("つないだ PC が見つかりません")?.panel,
-            None => &self.live,
-        };
-        let location = panel.locations.iter().position(|location| *location == workspace.location).unwrap_or(0);
+        if workspace.remote.as_ref().is_some_and(|id| !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
+            return Err("つないだ PC が見つかりません".into());
+        }
         self.open_new_thread()?;
-        self.set_fresh_location(workspace.remote, location);
+        let saved = self.fill.prefs.new_thread.clone();
+        self.set_fresh_target(workspace.remote, workspace.location);
         self.set_fresh_folder(workspace.folder);
+        if let Some(saved) = saved {
+            let usable = saved.provider.as_ref().is_some_and(|id| self.composer_provider_tabs().iter()
+                .any(|tab| &tab.id == id && tab.disabled.is_none()));
+            if usable || saved.remote == self.new_thread.remote && saved.location == self.composer_location() {
+                self.new_thread.provider = saved.provider;
+                self.composer.set_model(saved.model.filter(|id| self.current_model_exists(id)));
+                self.composer.effort = saved.effort.map(parse_reasoning_effort);
+                self.composer.permission = saved.permission;
+            }
+        }
         self.new_thread.workspace = Some(id);
         self.remember_fresh_folder();
         Ok(())
@@ -1168,22 +1206,77 @@ impl RootView {
         }
     }
 
-    pub(super) fn set_fresh_location(&mut self, remote: Option<String>, location: usize) {
+    pub(super) fn set_fresh_location(&mut self, remote: Option<String>, location: Location) {
+        let from_model = self.composer_menu == Some(ComposerMenu::Model);
+        if from_model && !self.new_composer() {
+            if let Err(error) = self.open_new_thread() {
+                self.last_error = Some(error);
+                return;
+            }
+            self.toggle_composer_menu(ComposerMenu::Model);
+        }
+        self.set_fresh_target(remote, location);
+        self.remember_fresh_choice();
+        if from_model {
+            self.picker.location_open = false;
+            self.browse_provider(self.composer_provider());
+            self.picker.favorites = false;
+            self.picker.expanded.clear();
+        } else {
+            self.focus_composer();
+        }
+    }
+
+    fn current_model_exists(&self, id: &str) -> bool {
+        self.new_thread.provider.as_ref().and_then(|provider| self.composer_catalog().get(provider.as_str(), &self.composer_location()))
+            .is_none_or(|entry| entry.state == model_catalog::ModelState::Loading
+                || entry.models.iter().any(|model| model.matches_id(id)))
+    }
+
+    fn remember_fresh_choice(&mut self) {
+        let choice = hisyocode_core::ui_prefs::NewThreadChoice {
+            location: self.composer_location(),
+            remote: self.new_thread.remote.clone(),
+            provider: self.composer_provider().or_else(|| self.new_thread.provider.clone()),
+            model: self.composer.model.clone(),
+            effort: self.composer.effort.as_ref().map(reasoning_effort_id),
+            permission: self.composer.permission.clone(),
+        };
+        if self.fill.prefs.new_thread.as_ref() == Some(&choice) { return; }
+        self.fill.prefs.new_thread = Some(choice);
+        if self.desktop_services {
+            if let Err(error) = hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs) {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    fn set_fresh_target(&mut self, remote: Option<String>, location: Location) {
         if self.new_thread.remote != remote || self.new_thread.location != location {
-            let provider = self.composer_provider();
+            let provider = self.composer_provider().or_else(|| self.new_thread.provider.clone());
             self.new_thread.workspace = None;
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
-            self.new_thread.cwd.clear();
+            let target = self.composer_location();
+            let recent = self.fill.prefs.last_folder.as_ref()
+                .filter(|last| last.remote == self.new_thread.remote && last.location == target);
+            self.new_thread.cwd = recent.map(|last| last.cwd.clone()).unwrap_or_default();
             self.new_thread.worktree = None;
             self.new_thread.worktree_base = None;
             self.new_thread.worktree_branch = None;
             self.new_thread.prepared_worktree = None;
-            self.composer.set_model(None);
-            self.composer.effort = None;
+            if self.composer_provider().as_ref() != self.new_thread.provider.as_ref()
+                || self.composer.model.as_deref().is_some_and(|id| !self.current_model_exists(id)) {
+                self.composer.set_model(None);
+                self.composer.effort = None;
+            }
+            if let Some(remote) = self.remotes.iter_mut().find(|r| Some(&r.remote.id) == self.new_thread.remote.as_ref()) {
+                remote.refresh_models();
+            } else {
+                model_catalog::request_refresh(false);
+            }
         }
-        self.focus_composer();
     }
 
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
@@ -1209,7 +1302,7 @@ impl RootView {
             additional_folders: self.current_workspace()
                 .filter(|_| hisyocode_core::workspaces::supports_additional_folders(&provider.0))
                 .map(|workspace| workspace.additional_folders.clone()).unwrap_or_default(),
-            model: self.composer.model.clone(),
+            model: self.composer.model.clone().filter(|id| self.current_model_exists(id)),
             permission_mode: permission,
             initial_prompt: None,
             resume_native_id: None,
@@ -1233,6 +1326,7 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         let (provider, mut params) = self.fresh_start_params()?;
+        self.remember_fresh_choice();
         let workspace = self.new_thread.workspace;
         let draft = self.composer.draft.clone();
         let text = self.composer.prompt_text();
@@ -1294,7 +1388,7 @@ impl RootView {
         self.live.cwd = params.cwd.display().to_string();
         self.live.model = params.model.clone().unwrap_or_default();
         self.live.permission = params.permission_mode;
-        self.live.selected_location = self.new_thread.location;
+        self.live.selected_location = self.live.locations.iter().position(|place| *place == params.location).unwrap_or(0);
         if let Some(index) = self
             .live
             .providers
@@ -1436,6 +1530,7 @@ mod tests {
             location,
             models,
             state: ModelState::Ready,
+            failure: None,
             fetched_at_ms: None,
         });
     }
@@ -1486,14 +1581,17 @@ mod tests {
             ProviderTab {
                 id: codex.clone(),
                 disabled: None,
+                missing: false,
             },
             ProviderTab {
                 id: devin,
-                disabled: Some("利用できない"),
+                disabled: Some("利用できない".into()),
+                missing: false,
             },
             ProviderTab {
                 id: opencode.clone(),
                 disabled: None,
+                missing: false,
             },
         ];
         assert_eq!(
@@ -1684,6 +1782,25 @@ mod tests {
     }
 
     #[test]
+    fn uninstalled_provider_cannot_select_cached_models_at_that_location() {
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live = fake_live();
+        catalog(&mut root, "codex", Location::Native, vec![model("available-model", "Available", true)]);
+        root.open_new_thread().unwrap();
+        let entry = root.models.entries.iter_mut().find(|entry| entry.provider.eq_ignore_ascii_case("codex")).unwrap();
+        entry.state = model_catalog::ModelState::Unavailable;
+        entry.failure = Some("not_installed".into());
+        root.toggle_composer_menu(ComposerMenu::Model);
+        let tabs = root.composer_provider_tabs();
+        let codex = tabs.iter().find(|tab| tab.id.as_str() == "codex").unwrap();
+        assert_eq!(codex.disabled.as_deref(), Some("この PC には未導入"));
+        assert!(root.visible_models(codex, &ModelPrefs::default()).is_empty());
+        assert_ne!(adjacent_provider(&tabs, None, true), Some(codex.id.clone()));
+        assert!(root.composer_menu_key("ctrl-1"));
+        assert_ne!(root.composer_provider(), Some(codex.id.clone()));
+    }
+
+    #[test]
     fn new_thread_restores_the_last_folder_and_distro_after_reload() {
         let scratch = hisyocode_core::sys::home_dir();
         let home = scratch.join(format!("folder-choice-{}", std::process::id()));
@@ -1691,17 +1808,27 @@ mod tests {
         let mut root = RootView::with_sessions(Vec::new());
         root.live.locations = vec![Location::Native, location.clone()];
         root.open_new_thread().unwrap();
-        root.set_fresh_location(None, 1);
+        root.set_fresh_location(None, location.clone());
         root.set_fresh_folder("/home/user/project".into());
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        root.composer.set_model(Some("saved-model".into()));
+        root.composer.effort = Some(parse_reasoning_effort("high".into()));
+        root.set_composer_permission(PermissionMode::AutoEdits);
         hisyocode_core::ui_prefs::save(&home, &root.fill.prefs).unwrap();
 
         let mut reopened = RootView::with_sessions(Vec::new());
         reopened.fill.prefs = hisyocode_core::ui_prefs::load(&home);
         // Location indexes may change between launches.
         reopened.live.locations = vec![location.clone(), Location::Native];
+        reopened.sync_empty_composer();
+        assert_eq!(reopened.current_model_id().as_deref(), Some("saved-model"));
+        assert_eq!(reopened.chosen_effort().as_deref(), Some("high"));
+        assert_eq!(reopened.current_permission(), PermissionMode::AutoEdits);
         reopened.open_new_thread().unwrap();
         assert_eq!(reopened.new_thread.cwd, "/home/user/project");
         assert_eq!(reopened.composer_location(), location);
+        assert_eq!(reopened.new_thread.provider, Some(ProviderId("codex".into())));
+        assert_eq!(reopened.current_model_id().as_deref(), Some("saved-model"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1751,15 +1878,14 @@ mod tests {
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
                 let request: Value = serde_json::from_slice(&bytes).unwrap();
-                let body =
-                    json!({"result": {"content": [{"text": response.to_string()}]}}).to_string();
+                let body = json!({"id":"1","body":response,"error":null}).to_string();
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
-                request["params"].clone()
+                request
             };
             [
                 exchange(json!({"threadId": "remote-id"})),
@@ -1777,7 +1903,7 @@ mod tests {
         remote.panel = fake_live();
         root.remotes.push(remote);
         root.open_new_thread().unwrap();
-        root.set_fresh_location(Some("pc".into()), 0);
+        root.set_fresh_location(Some("pc".into()), Location::Native);
         root.set_fresh_folder("/remote/project".into());
         assert!(root.remote_job.is_none());
         root.type_text("接続先へ送る");
@@ -1787,12 +1913,12 @@ mod tests {
         let job = root.remote_job.take().unwrap();
         job().unwrap()(&mut root).unwrap();
         let [start, send] = server.join().unwrap();
-        assert_eq!(start["name"], "agent_start");
-        assert_eq!(start["arguments"]["cwd"], "/remote/project");
-        assert_eq!(start["arguments"]["provider"], "codex");
-        assert_eq!(send["name"], "agent_sendPrompt");
-        assert_eq!(send["arguments"]["threadId"], "remote-id");
-        assert_eq!(send["arguments"]["parts"][0]["text"], "接続先へ送る");
+        assert_eq!(start["method"], "agent.start");
+        assert_eq!(start["body"]["cwd"], "/remote/project");
+        assert_eq!(start["body"]["provider"], "codex");
+        assert_eq!(send["method"], "agent.sendPrompt");
+        assert_eq!(send["body"]["threadId"], "remote-id");
+        assert_eq!(send["body"]["parts"][0]["text"], "接続先へ送る");
         assert_eq!(
             root.remote_selected,
             Some(("pc".into(), ThreadId("remote-id".into())))

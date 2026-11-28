@@ -12,6 +12,16 @@ pub struct FolderChoice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewThreadChoice {
+    pub location: crate::agent::location::Location,
+    pub remote: Option<String>,
+    pub provider: Option<crate::agent::ProviderId>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: crate::session::PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
     /// 実行中の見出しを出す。
     #[serde(default = "show_working_by_default")]
@@ -24,6 +34,8 @@ pub struct UiPrefs {
     pub settings_page: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_folder: Option<FolderChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_thread: Option<NewThreadChoice>,
 }
 
 impl Default for UiPrefs {
@@ -33,6 +45,7 @@ impl Default for UiPrefs {
             prefer_steer: false,
             settings_page: String::new(),
             last_folder: None,
+            new_thread: None,
         }
     }
 }
