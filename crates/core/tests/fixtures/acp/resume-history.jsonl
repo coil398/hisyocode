@@ -1,0 +1,4 @@
+{"threadId":"h-acp-resume","seq":1,"atMs":1000,"event":{"type":"started","native_session_id":"sess-resume","model":"default-model"}}
+{"threadId":"h-acp-resume","seq":2,"atMs":1000,"event":{"type":"turn_started","turn_id":"turn-1"}}
+{"threadId":"h-acp-resume","seq":3,"atMs":1000,"event":{"type":"item","turn_id":"turn-1","item_id":"history-prompt","phase":"completed","kind":{"type":"user_message"},"text":"previous prompt"}}
+{"threadId":"h-acp-resume","seq":4,"atMs":2000,"event":{"type":"turn_completed","turn_id":"turn-1","outcome":{"type":"completed"}}}

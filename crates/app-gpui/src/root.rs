@@ -332,7 +332,7 @@ pub struct RootView {
     pub last_service: Option<hisyocode_core::resident::Status>,
     pub suggestions: Vec<String>,
     pub expanded_tools: BTreeSet<(u32, usize)>,
-    expanded_tool_groups: BTreeSet<(u32, usize)>,
+    work_log_expansion: BTreeMap<(u32, usize), session_list::WorkLogExpansion>,
     expanded_reasoning: BTreeSet<(u32, usize, bool)>,
     tool_expansion_thread: Option<ThreadKey>,
     pub pending_confirm: Option<PendingConfirm>,
@@ -585,7 +585,7 @@ impl RootView {
             last_service: None,
             suggestions: Vec::new(),
             expanded_tools: BTreeSet::new(),
-            expanded_tool_groups: BTreeSet::new(),
+            work_log_expansion: BTreeMap::new(),
             expanded_reasoning: BTreeSet::new(),
             tool_expansion_thread: None,
             pending_confirm: None,
@@ -996,7 +996,8 @@ impl RootView {
                 self.reset_tool_expansion_for_thread();
                 self.expand_all_tools = !self.expand_all_tools;
                 self.expanded_tools.clear();
-                self.expanded_tool_groups.clear();
+                self.work_log_expansion.clear();
+                self.expanded_reasoning.clear();
                 self.detail_follow.keep_offset();
                 Ok(())
             }
@@ -3979,7 +3980,7 @@ impl RootView {
             self.tool_expansion_thread = thread;
             self.thread_actions_open = false;
             self.expanded_tools.clear();
-            self.expanded_tool_groups.clear();
+            self.work_log_expansion.clear();
             self.expanded_reasoning.clear();
         }
     }
@@ -3993,11 +3994,16 @@ impl RootView {
         self.detail_follow.keep_offset();
     }
 
-    pub(crate) fn toggle_tool_group(&mut self, key: (u32, usize)) {
+    pub(crate) fn toggle_work_log(&mut self, key: (u32, usize), default_open: bool) {
         self.reset_tool_expansion_for_thread();
-        if !self.expanded_tool_groups.remove(&key) {
-            self.expanded_tool_groups.insert(key);
-        }
+        let state = self.work_log_expansion.entry(key).or_default();
+        state.open = Some(!state.open.unwrap_or(default_open));
+        self.detail_follow.keep_offset();
+    }
+
+    pub(crate) fn show_all_work_log_entries(&mut self, key: (u32, usize)) {
+        self.reset_tool_expansion_for_thread();
+        self.work_log_expansion.entry(key).or_default().show_all = true;
         self.detail_follow.keep_offset();
     }
 
@@ -4804,7 +4810,7 @@ impl RootView {
         let key = self.displayed_key();
         let hit = self.transcript_hit();
         let rows = self.transcript_session().map_or_else(Vec::new, |session| {
-            session_list::transcript_rows(session, self.expand_all_tools, hit, &self.expanded_tool_groups)
+            session_list::transcript_rows(session, self.expand_all_tools, hit, &self.work_log_expansion)
         });
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .track_focus(&self.transcript_focus(cx)).tab_group()
@@ -4831,10 +4837,12 @@ impl RootView {
                 }
             } else if rows != *self.detail_rows {
                 let old = &self.detail_rows;
-                let prefix = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
-                let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
-                    .take_while(|(a, b)| a == b).count();
-                self.detail_list.splice(prefix + 1..old.len() - suffix + 1, rows.len() - prefix - suffix);
+                let prefix = old.iter().zip(&rows).take_while(|(a, b)| a.same_slot(b)).count();
+                if prefix < old.len() || prefix < rows.len() {
+                    let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
+                        .take_while(|(a, b)| a.same_slot(b)).count();
+                    self.detail_list.splice(prefix + 1..old.len() - suffix + 1, rows.len() - prefix - suffix);
+                }
             }
             if rows != *self.detail_rows {
                 self.detail_rows = std::rc::Rc::new(rows);
@@ -4858,8 +4866,8 @@ impl RootView {
                     root.update(cx, |root, cx| {
                         div().w_full().flex().justify_center().px(crate::theme::SP_4)
                             .child(div().w_full().min_w_0().max_w(crate::theme::CHAT_W)
-                                .when(index == 0, |row| row.pt_3())
-                                .pb(crate::theme::SP_4)
+                                .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before() })
+                                .when(index == rows.len(), |row| row.pb(crate::theme::SP_4))
                                 .child(if index == 0 {
                                     root.render_transcript_header(cx).into_any_element()
                                 } else {
@@ -6515,6 +6523,8 @@ mod tests {
             root.list.selected_session_mut().unwrap().turns[0].status = TurnStatus::Completed;
             cx.notify();
         });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(transcript_rows_height(cx), cx.debug_bounds("work-log").unwrap().size.height);
         view.read_with(cx, |root, _| {
             assert!(root.progress_turn().is_none());
             assert_eq!(root.expanded_reasoning.iter().map(|key| key.2).collect::<Vec<_>>(), [true]);
@@ -6522,7 +6532,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn conversation_tool_group_and_row_open_by_click_and_enter(cx: &mut gpui::TestAppContext) {
+    fn conversation_work_log_and_tool_row_open_by_click_and_enter(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("disclosure", "ツール", TurnStatus::Completed);
             row.turns[0].items.extend([
@@ -6540,11 +6550,11 @@ mod tests {
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("tool-group").is_some());
+        assert!(cx.debug_bounds("work-log").is_some());
         assert!(cx.debug_bounds("tool-row").is_none());
         cx.simulate_keystrokes("tab enter");
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(view.read_with(cx, |root, _| root.expanded_tool_groups.len()), 1);
+        assert_eq!(view.read_with(cx, |root, _| root.work_log_expansion.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();
         assert!(cx.debug_bounds("transcript-code").is_none());
 
@@ -6555,6 +6565,173 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(view.read_with(cx, |root, _| root.expanded_tools.is_empty()));
+    }
+
+    #[gpui::test]
+    fn active_work_log_keeps_its_toggle_during_streaming_and_reveals_older_entries(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("active-work", "作業", TurnStatus::Running);
+            row.turns[0].items.extend([
+                TurnItem::UserMessage { text: "確認して".into() },
+                TurnItem::Reasoning { text: "古い検索対象".into() },
+            ]);
+            row.turns[0].items.extend((0..4).map(|index| TurnItem::OtherTool { name: format!("tool {index}") }));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("work-log-more").is_some());
+        assert!(cx.debug_bounds("reasoning-block").is_none());
+        let preview_height = transcript_rows_height(cx);
+        let header = cx.debug_bounds("work-log").unwrap();
+        cx.simulate_click(header.center(), gpui::Modifiers::default());
+        view.update(cx, |root, cx| {
+            let turn = &mut root.list.selected_session_mut().unwrap().turns[0];
+            turn.items.push(TurnItem::OtherTool { name: "latest tool".into() });
+            assert_eq!(root.work_log_expansion.get(&(turn.index, 1)).unwrap().open, Some(false));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let collapsed_height = transcript_rows_height(cx);
+        assert!(collapsed_height < preview_height);
+
+        view.update(cx, |root, cx| {
+            root.handle_key("ctrl-f").unwrap();
+            root.type_text("古い検索対象");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("reasoning-text").is_some());
+        assert!(transcript_rows_height(cx) > preview_height);
+
+        view.update(cx, |root, cx| {
+            root.handle_key("escape").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(transcript_rows_height(cx), collapsed_height);
+        let header = cx.debug_bounds("work-log").unwrap();
+        cx.simulate_click(header.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let more = cx.debug_bounds("work-log-more").unwrap();
+        let preview_height = transcript_rows_height(cx);
+        cx.simulate_click(more.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(transcript_rows_height(cx) > preview_height);
+        assert!(cx.debug_bounds("reasoning-block").is_some());
+
+        view.update(cx, |root, cx| {
+            root.dispatch("detail.cycleTools").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("reasoning-text").is_some());
+        assert!(cx.debug_bounds("transcript-code").is_some());
+    }
+
+    fn transcript_rows_height(cx: &mut gpui::VisualTestContext) -> gpui::Pixels {
+        cx.debug_bounds("transcript-rows").unwrap().size.height
+    }
+
+    #[gpui::test]
+    fn virtual_work_log_remeasures_disclosures_and_follows_the_bottom(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("virtual-work", "作業", TurnStatus::Running);
+            row.turns[0].items.extend((0..40).map(|index| TurnItem::AssistantMessage {
+                text: format!("発言 {index}"),
+            }));
+            row.turns[0].items.push(TurnItem::Reasoning { text: "古い検索対象".into() });
+            row.turns[0].items.extend((0..4).map(|index| TurnItem::Command {
+                command: format!("echo {index}"),
+                exit_code: Some(0),
+                output: Some("結果\n".repeat(4)),
+                end: hisyocode_core::session::CommandEnd::Finished,
+            }));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let offset = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            (root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count())
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        assert_eq!(offset(cx), (47, 47));
+        let header = cx.debug_bounds("work-log").unwrap();
+        let tool = cx.debug_bounds("tool-row").unwrap();
+        assert!(cx.debug_bounds("work-log-more").is_some());
+        assert!(cx.debug_bounds("reasoning-block").is_none());
+
+        cx.simulate_click(tool.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-code").is_some());
+        assert!(cx.debug_bounds("work-log").unwrap().top() < header.top());
+        assert_eq!(offset(cx), (47, 47));
+        let tool = cx.debug_bounds("tool-row").unwrap();
+        cx.simulate_click(tool.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(cx.debug_bounds("work-log"), Some(header));
+
+        cx.simulate_click(header.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert_eq!(offset(cx), (42, 42));
+        view.update(cx, |root, cx| {
+            root.handle_key("ctrl-f").unwrap();
+            root.type_text("古い検索対象");
+            cx.notify();
+        });
+        draw(cx);
+        let reason = cx.debug_bounds("reasoning-text").unwrap();
+        assert!(reason.top() >= cx.debug_bounds("detail").unwrap().top());
+        assert_eq!(offset(cx).1, 47);
+
+        view.update(cx, |root, cx| {
+            root.handle_key("escape").unwrap();
+            root.list.selected_session_mut().unwrap().turns[0].items.push(TurnItem::AssistantMessage {
+                text: "最新の発言".into(),
+            });
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(offset(cx), (43, 43));
+    }
+
+    #[gpui::test]
+    fn streaming_work_log_keeps_the_reader_on_an_older_entry(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("long-work", "作業", TurnStatus::Running);
+            row.turns[0].items.extend((0..40).map(|index| TurnItem::OtherTool {
+                name: format!("tool {index}"),
+            }));
+            let key = (row.turns[0].index, 0);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.show_all_work_log_entries(key);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            assert_eq!(root.detail_list.item_count(), 42);
+            root.detail_list.scroll_to(gpui::ListOffset { item_ix: 9, offset_in_item: px(3.) });
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().turns[0].items.push(TurnItem::OtherTool {
+                name: "latest tool".into(),
+            });
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            let top = root.detail_list.logical_scroll_top();
+            assert_eq!((top.item_ix, top.offset_in_item), (9, px(3.)));
+            assert_eq!(root.detail_list.item_count(), 43);
+        });
+        assert!(cx.debug_bounds("transcript-latest").is_some());
     }
 
     #[gpui::test]
@@ -6597,7 +6774,7 @@ mod tests {
         });
         cx.simulate_resize(size(px(960.), px(720.)));
         cx.update(|window, cx| window.draw(cx).clear());
-        let newest = cx.debug_bounds("tool-group").unwrap();
+        let newest = cx.debug_bounds("work-log").unwrap();
         let progress = cx.debug_bounds("turn-progress").unwrap();
         let detail = cx.debug_bounds("detail").unwrap();
         assert!(newest.top() >= detail.top() && newest.bottom() <= progress.top(),
