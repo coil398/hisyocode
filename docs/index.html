@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hisyocode</title>
+<meta name="description" content="Claude Code や Codex などのコーディングエージェントを、一つの窓で動かすデスクトップアプリ。">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+:root { --bg:#f6f7fb; --card:#ffffff; --fg:#151826; --sub:#5a6075; --line:#e2e5ef; --accent:#4358a6; --accent-fg:#ffffff; --mint:#2f9e77; }
+@media (prefers-color-scheme: dark) { :root { --bg:#12141c; --card:#1b1e29; --fg:#e8eaf2; --sub:#9aa0b6; --line:#2a2e3d; --accent:#8fa3ff; --accent-fg:#12141c; --mint:#a6f4d1; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font-family:"Hiragino Sans","Noto Sans JP","Yu Gothic UI",system-ui,sans-serif; line-height:1.7; }
+main { max-width:880px; margin:0 auto; padding:56px 16px 72px; }
+header { display:flex; align-items:center; gap:16px; }
+header img { width:64px; height:64px; }
+h1 { margin:0; font-size:32px; letter-spacing:.02em; }
+.lead { margin:20px 0 32px; font-size:18px; color:var(--sub); }
+.dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; display:flex; flex-direction:column; gap:10px; }
+.card h2 { margin:0; font-size:17px; }
+.card p { margin:0; color:var(--sub); font-size:14px; }
+.btn { display:inline-block; text-align:center; padding:10px 14px; border-radius:10px; background:var(--accent); color:var(--accent-fg); text-decoration:none; font-weight:600; margin-top:auto; }
+.btn.off { background:transparent; color:var(--sub); border:1px dashed var(--line); cursor:default; }
+section { margin-top:48px; }
+section h2 { font-size:20px; margin:0 0 12px; }
+ul { margin:0; padding-left:1.2em; }
+li { margin:4px 0; }
+code { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:1px 6px; font-size:.92em; }
+.small { color:var(--sub); font-size:14px; }
+a { color:var(--accent); }
+footer { margin-top:56px; color:var(--sub); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="logo.svg" alt="">
+    <h1>hisyocode</h1>
+  </header>
+  <p class="lead">Claude Code・Codex・OpenCode・Antigravity などのコーディングエージェントを、一つの窓で動かすデスクトップアプリ。スレッドを並べて、会話を読み、承認し、続きを送る。</p>
+
+  <div class="dl">
+    <div class="card">
+      <h2>Windows</h2>
+      <p>Windows 10 / 11（x86_64）。WSL2 のエージェントも動かせる。</p>
+      <a class="btn" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">ダウンロード（.zip）</a>
+    </div>
+    <div class="card">
+      <h2>Linux</h2>
+      <p>x86_64。X11 と <code>libxkbcommon-x11</code> が必要。</p>
+      <a class="btn" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">ダウンロード（.tar.gz）</a>
+    </div>
+    <div class="card">
+      <h2>macOS</h2>
+      <p>Apple Silicon（arm64）。</p>
+      <span class="btn off">準備中</span>
+    </div>
+  </div>
+  <p class="small">ハッシュは <a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a>。過去の版は <a href="https://github.com/coil398/hisyocode/releases">リリース一覧</a>。</p>
+
+  <section>
+    <h2>できること</h2>
+    <ul>
+      <li>プロバイダーとモデルを選んで新しいスレッドを始める。この PC・WSL・つないだ PC のどこでも動かせる。</li>
+      <li>実行中・要対応・完了でスレッドを並べ、承認や質問にその場で答える。</li>
+      <li>プロジェクトごとのターミナル、ファイル一覧、差分、ブランチと worktree。</li>
+      <li>画像の貼り付け、フォーク、巻き戻し、PR の作成。</li>
+      <li>各プロバイダーのログインと CLI の更新をアプリ内で。</li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>使い始める</h2>
+    <ul>
+      <li>使いたいエージェントの CLI（<code>claude</code>・<code>codex</code> など）を入れてログインしておく。アプリの設定からもログインできる。</li>
+      <li>Windows は zip を展開して <code>hisyocode.exe</code> を起動。Linux は展開して <code>./hisyocode</code>。</li>
+      <li>左上の ＋（Ctrl+N）でフォルダとモデルを選び、メッセージを送るとスレッドができる。</li>
+    </ul>
+  </section>
+
+  <footer>
+    MIT License · <a href="https://github.com/coil398/hisyocode">ソースコード</a>
+  </footer>
+</main>
+</body>
+</html>
