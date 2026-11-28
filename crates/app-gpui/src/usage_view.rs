@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{div, px, relative, rgb, ClickEvent, Context, Div, FontWeight, ScrollHandle};
-use hisyocode_core::agent::{location::Location, RateWindow, UsageState};
+use hisyocode_core::agent::{location::Location, Availability, LocatedLimit, RateWindow, UsageState};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_tokens, format_usd};
@@ -15,7 +15,7 @@ use hisyocode_core::usage_history::{
 use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
 
 use super::{command_button, Focus, RootView};
-use crate::live::provider_label;
+use crate::live::{location_label, provider_label, LivePanel};
 use crate::session_list::{display_title, runtime_name};
 use crate::theme::{self, Theme};
 
@@ -31,6 +31,9 @@ pub(super) struct UsagePage {
     data: Option<PageData>,
     busy: bool,
     next_refresh: Option<Instant>,
+    limits: Option<Vec<LocatedLimit>>,
+    limits_busy: bool,
+    next_limit_probe: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -204,6 +207,7 @@ impl RootView {
     }
 
     pub(super) fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        self.refresh_limit_probes(cx);
         let page = &mut self.usage_page;
         if !page.open || self.settings.open || page.busy {
             return;
@@ -292,6 +296,36 @@ impl RootView {
                 root.usage_page.busy = false;
                 root.usage_page.data = Some(data);
                 root.usage_page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_limit_probes(&mut self, cx: &mut Context<Self>) {
+        let page = &mut self.usage_page;
+        if !self.desktop_services
+            || !page.open
+            || page.tab != Tab::Limits
+            || page.limits_busy
+            || page.next_limit_probe.is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        let Some(supervisor) = self.live.supervisor_handle() else {
+            return;
+        };
+        page.limits_busy = true;
+        cx.spawn(async move |root, cx| {
+            let limits = cx
+                .background_executor()
+                .spawn(async move { supervisor.probe_limits() })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                let page = &mut root.usage_page;
+                page.limits = Some(limits);
+                page.limits_busy = false;
+                page.next_limit_probe = Some(Instant::now() + Duration::from_secs(60));
                 cx.notify();
             });
         })
@@ -485,6 +519,7 @@ fn choice(
         .child(label)
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             change(&mut root.usage_page);
+            root.refresh_limit_probes(cx);
             cx.notify();
         }))
 }
@@ -1023,77 +1058,163 @@ fn cell(text: impl Into<gpui::SharedString>, width: f32) -> Div {
 
 impl RootView {
     fn render_limits(&self, theme: Theme) -> Div {
-        let mut accounts = BTreeMap::new();
-        let local = self
-            .usage_page
+        let page = &self.usage_page;
+        let local = page
             .data
             .as_ref()
             .into_iter()
             .flat_map(|data| data.local.threads.iter())
-            .map(|source| (source.provider.as_str(), source.usage.limits.as_ref()));
-        collect_limits(&mut accounts, None, "この PC", &self.live, local);
+            .filter_map(|source| {
+                Some((
+                    &source.location,
+                    source.provider.as_str(),
+                    source.title.as_str(),
+                    source.usage.limits.as_ref()?,
+                ))
+            });
+        let render = |row: LimitCard<'_>| {
+            limit_card(
+                row.place, row.provider, row.source, row.state, self.sidebar.now_ms, theme,
+            )
+        };
+        let mut cards: Vec<_> = collect_limits(page.limits.as_deref().unwrap_or_default(), local, None)
+            .into_iter()
+            .map(render)
+            .collect();
         for remote in &self.remotes {
             let histories: Vec<_> = remote
                 .panel
                 .threads
                 .iter()
                 .filter_map(|thread| {
-                    Some((&thread.provider.0, remote.usage_history(&thread.thread_id)?))
+                    let session = remote.session(&thread.thread_id)?;
+                    Some((
+                        thread,
+                        display_title(session),
+                        remote.usage_history(&thread.thread_id)?,
+                    ))
                 })
                 .collect();
-            collect_limits(
-                &mut accounts,
-                Some(&remote.remote.id),
-                &remote.remote.name,
-                &remote.panel,
-                histories
-                    .iter()
-                    .map(|(provider, usage)| (provider.as_str(), usage.limits.as_ref())),
+            let probes = remote_limit_probes(&remote.panel);
+            let histories = histories.iter().filter_map(|(thread, title, usage)| {
+                Some((
+                    &thread.location,
+                    thread.provider.as_str(),
+                    *title,
+                    usage.limits.as_ref()?,
+                ))
+            });
+            cards.extend(
+                collect_limits(&probes, histories, Some(&remote.remote.name))
+                    .into_iter()
+                    .map(render),
             );
         }
-        let mut accounts: Vec<_> = accounts.into_values().collect();
-        accounts.sort_by_key(|(_, _, state)| matches!(state, UsageState::Unknown));
-        let empty = accounts.is_empty();
+        let empty = cards.is_empty();
         div()
             .flex()
             .flex_wrap()
             .gap_3()
             .items_start()
-            .children(accounts.into_iter().map(|(place, provider, state)| {
-                limit_card(place, provider, &state, self.sidebar.now_ms, theme)
-            }))
+            .children(cards)
             .when(empty, |list| {
-                list.child(card(theme).p_4().child("リミットは不明"))
+                let message = if page.limits_busy || page.busy {
+                    "リミットを読み込み中"
+                } else {
+                    "リミットは不明"
+                };
+                list.child(card(theme).p_4().child(message))
             })
     }
 }
 
-fn collect_limits<'a>(
-    accounts: &mut BTreeMap<(Option<String>, String), (String, String, UsageState)>,
-    host: Option<&str>,
-    place: &str,
-    live: &'a crate::live::LivePanel,
-    histories: impl Iterator<Item = (&'a str, Option<&'a UsageState>)>,
-) {
-    let providers = live
-        .providers
-        .iter()
-        .map(|provider| (provider.id.as_str(), None));
-    let current = live
-        .usage
-        .iter()
-        .map(|(id, state)| (id.as_str(), Some(state)));
-    for (provider, state) in providers.chain(histories).chain(current) {
-        let row = accounts
-            .entry((host.map(str::to_owned), provider.into()))
-            .or_insert_with(|| (place.into(), provider.into(), UsageState::Unknown));
-        if let Some(state) = state {
-            usage_history::merge_limit(&mut row.2, state);
-        }
+struct LimitCard<'a> {
+    place: String,
+    provider: &'a str,
+    source: Option<&'a str>,
+    state: &'a UsageState,
+}
+
+fn distro_key(location: &Location) -> Option<String> {
+    match location {
+        Location::Native => None,
+        Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
     }
 }
 
-fn limit_card(place: String, provider: String, state: &UsageState, now: u64, theme: Theme) -> Div {
+fn collect_limits<'a>(
+    probes: &'a [LocatedLimit],
+    histories: impl Iterator<Item = (&'a Location, &'a str, &'a str, &'a UsageState)>,
+    host: Option<&str>,
+) -> Vec<LimitCard<'a>> {
+    let mut installed: BTreeMap<_, _> = probes
+        .iter()
+        .map(|probe| {
+            let key = (distro_key(&probe.location), probe.provider.as_str());
+            (key, (probe, Vec::new()))
+        })
+        .collect();
+    for (location, provider, title, state) in histories {
+        if let Some((_, rows)) = installed.get_mut(&(distro_key(location), provider)) {
+            rows.push((title, state));
+        }
+    }
+    let mut cards = Vec::new();
+    for ((_, provider), (probe, mut rows)) in installed {
+        let place = match (host, &probe.location) {
+            (Some(host), Location::Native) => host.to_owned(),
+            (Some(host), location) => format!("{host} · {}", location_label(location)),
+            (None, location) => location_label(location),
+        };
+        let is_new_snapshot = matches!(probe.state, UsageState::Known { .. })
+            && !rows.iter().any(|(_, state)| *state == &probe.state);
+        if is_new_snapshot || rows.is_empty() {
+            rows.insert(0, ("現在の利用枠", &probe.state));
+        }
+        // A plan name alone cannot identify the account behind a thread's snapshot.
+        let multiple = rows.len() > 1;
+        cards.extend(rows.into_iter().map(|(title, state)| LimitCard {
+            place: place.clone(),
+            provider,
+            source: multiple.then_some(title),
+            state,
+        }));
+    }
+    cards
+}
+
+fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
+    let native_only = live.locations.iter().all(|place| *place == Location::Native)
+        && live.threads.iter().all(|thread| thread.location == Location::Native);
+    live.providers
+        .iter()
+        .filter_map(|provider| {
+            let location = match &provider.availability {
+                Availability::Ready { version } => version.strip_prefix("wsl:")
+                    .map_or(Location::Native, |distro| Location::Wsl { distro: distro.to_owned() }),
+                Availability::Broken { .. } => Location::Native,
+                Availability::Missing => return None,
+            };
+            // The remote aggregate has no location; only use it when its origin is unambiguous.
+            let state = if native_only && location == Location::Native {
+                live.usage.iter().find(|(id, _)| *id == provider.id)
+                    .map_or(UsageState::Unknown, |(_, state)| state.clone())
+            } else {
+                UsageState::Unknown
+            };
+            Some(LocatedLimit { location, provider: provider.id.clone(), state })
+        })
+        .collect()
+}
+
+fn limit_card(
+    place: String,
+    provider: &str,
+    source: Option<&str>,
+    state: &UsageState,
+    now: u64,
+    theme: Theme,
+) -> Div {
     let plan = match state {
         UsageState::Known { snapshot, .. } => snapshot.plan.as_deref(),
         UsageState::Unknown => None,
@@ -1113,11 +1234,11 @@ fn limit_card(place: String, provider: String, state: &UsageState, now: u64, the
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(theme::dot(provider_color(&provider, theme)))
+                .child(theme::dot(provider_color(provider, theme)))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(provider_label(&provider).to_owned()),
+                        .child(provider_label(provider).to_owned()),
                 )
                 .child(
                     theme::single_line(caption)
@@ -1125,7 +1246,14 @@ fn limit_card(place: String, provider: String, state: &UsageState, now: u64, the
                         .text_color(rgb(theme.fg[1]))
                         .text_size(theme::TEXT_XS),
                 ),
-        );
+        )
+        .when_some(source, |card, source| {
+            card.child(
+                theme::single_line(source.to_owned())
+                    .text_color(rgb(theme.fg[1]))
+                    .text_size(theme::TEXT_XS),
+            )
+        });
     if let UsageState::Known { snapshot, .. } = state {
         if !snapshot.windows.is_empty() {
             return card.children(
@@ -1194,4 +1322,62 @@ fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
                 .text_size(theme::TEXT_XS)
                 .child(display.reset),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::{ProviderId, ThreadEvent};
+    use hisyocode_core::event_replay::ThreadMeta;
+
+    #[test]
+    fn limit_cards_keep_thread_locations_and_hide_uninstalled_providers() {
+        let mut meta: ThreadMeta = serde_json::from_str(include_str!(
+            "../../core/tests/fixtures/usage/h-usage-codex.meta.json"
+        )).unwrap();
+        let records: Vec<ThreadEvent> = include_str!("../../core/tests/fixtures/usage/h-usage-codex.jsonl")
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
+        let debian = Location::Wsl { distro: "Debian".into() };
+        let mut local = LocalUsage::default();
+        for (id, location, percent) in [
+            ("native", None, 20.),
+            ("ubuntu-first", Some(ubuntu.clone()), 45.),
+            ("ubuntu-second", Some(ubuntu.clone()), 60.),
+            ("debian", Some(debian.clone()), 80.),
+        ] {
+            meta.location = location;
+            meta.title = Some(id.into());
+            let mut records = records.clone();
+            for record in &mut records {
+                if let hisyocode_core::agent::AgentEvent::RateLimits { snapshot } = &mut record.event {
+                    snapshot.windows[0].used_percent = percent;
+                }
+            }
+            let (session, usage) = usage_history::from_events(id, Some(&meta), &records, 0);
+            local.threads.push(Source::from_session(&session, ThreadKey(id.into()), Arc::new(usage)));
+        }
+        let probes = [
+            LocatedLimit { location: Location::Native, provider: ProviderId("codex".into()), state: UsageState::Unknown },
+            LocatedLimit { location: ubuntu.clone(), provider: ProviderId("codex".into()), state: UsageState::Unknown },
+            LocatedLimit { location: debian, provider: ProviderId("claude".into()), state: UsageState::Unknown },
+        ];
+        let histories = local.threads.iter().filter_map(|source| {
+            Some((&source.location, source.provider.as_str(), source.title.as_str(), source.usage.limits.as_ref()?))
+        });
+        let cards = collect_limits(&probes, histories, None);
+        let rows: Vec<_> = cards.iter().map(|card| {
+            let percent = match card.state {
+                UsageState::Known { snapshot, .. } => Some(snapshot.windows[0].used_percent),
+                UsageState::Unknown => None,
+            };
+            (card.place.as_str(), card.provider, card.source, percent)
+        }).collect();
+        assert_eq!(rows, [
+            ("この PC", "codex", None, Some(20.)),
+            ("WSL2 Debian", "claude", None, None),
+            ("WSL2 Ubuntu", "codex", Some("ubuntu-first"), Some(45.)),
+            ("WSL2 Ubuntu", "codex", Some("ubuntu-second"), Some(60.)),
+        ]);
+    }
 }

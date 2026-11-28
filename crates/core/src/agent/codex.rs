@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::location::{build_launch, CommandSpec, HostOs, Location};
+use super::location::{build_launch, CommandSpec, HostOs, LaunchSpec, Location};
 use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
 use super::{
     prompt::PromptPart,
@@ -368,6 +368,49 @@ impl CodexLive {
         state.native_id.clone().ok_or(AgentError::NotRunning)
     }
 }
+fn app_server_launch(
+    location: &Location,
+    cwd: Option<String>,
+    host: HostOs,
+) -> Result<LaunchSpec, AgentError> {
+    let env = match location {
+        Location::Wsl { distro } => super::location::wsl_login_path(distro)
+            .map(|path| vec![("PATH".to_string(), path)])
+            .unwrap_or_default(),
+        Location::Native => Vec::new(),
+    };
+    let (program, args) = if matches!(location, Location::Native) {
+        native_codex_command(vec!["app-server".into()])
+    } else {
+        ("codex".into(), vec!["app-server".into()])
+    };
+    build_launch(
+        location,
+        &CommandSpec {
+            program,
+            args,
+            cwd,
+            env,
+        },
+        host,
+    )
+    .map_err(|err| AgentError::Io {
+        message: err.to_string(),
+    })
+}
+
+pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitSnapshot>, AgentError> {
+    // Use an existing directory and account RPCs only. No thread or turn is created.
+    let cwd = match location {
+        Location::Native => None,
+        Location::Wsl { .. } => Some("/".into()),
+    };
+    let launch = app_server_launch(location, cwd, HostOs::current())?;
+    let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
+    handshake(&rpc)?;
+    request_rate_limits(&rpc)
+}
+
 fn start_live(
     params: StartParams,
     events: Sender<AgentEvent>,
@@ -381,30 +424,7 @@ fn start_live(
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let env = match &params.location {
-        Location::Wsl { distro } => super::location::wsl_login_path(distro)
-            .map(|path| vec![("PATH".to_string(), path)])
-            .unwrap_or_default(),
-        Location::Native => Vec::new(),
-    };
-    let (program, args) = if matches!(params.location, Location::Native) {
-        native_codex_command(vec!["app-server".into()])
-    } else {
-        ("codex".into(), vec!["app-server".into()])
-    };
-    let launch = build_launch(
-        &params.location,
-        &CommandSpec {
-            program,
-            args,
-            cwd: Some(cwd.clone()),
-            env,
-        },
-        HostOs::current(),
-    )
-    .map_err(|err| AgentError::Io {
-        message: err.to_string(),
-    })?;
+    let launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current())?;
     let rpc = Arc::new(RpcClient::spawn(&launch, WireStyle::Lite)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
@@ -642,14 +662,15 @@ fn turn_steer_params(
     Ok(params)
 }
 
+fn request_rate_limits(rpc: &RpcClient) -> Result<Option<RateLimitSnapshot>, AgentError> {
+    rpc.request("account/rateLimits/read", json!({}), RATE_TIMEOUT)
+        .map(|value| rate_limits_from_value(&value))
+        .map_err(map_rpc)
+}
+
 fn read_rate_limits(rpc: Arc<RpcClient>, events: Sender<AgentEvent>) {
-    match rpc.request("account/rateLimits/read", json!({}), RATE_TIMEOUT) {
-        Ok(value) => {
-            if let Some(snapshot) = rate_limits_from_value(&value) {
-                let _ = events.send(AgentEvent::RateLimits { snapshot });
-            }
-        }
-        Err(_) => {}
+    if let Ok(Some(snapshot)) = request_rate_limits(&rpc) {
+        let _ = events.send(AgentEvent::RateLimits { snapshot });
     }
 }
 fn pump(
@@ -1561,6 +1582,19 @@ mod tests {
             fork_from_native_id: None,
             effort: None,
             location: Default::default(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rate_limit_probe_uses_the_selected_wsl_launch() {
+        for distro in ["Ubuntu", "Debian"] {
+            let location = Location::Wsl { distro: distro.into() };
+            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows).unwrap();
+            assert_eq!(launch.program, "wsl.exe");
+            assert_eq!(&launch.args[..4], ["-d", distro, "--cd", "/"]);
+            assert!(launch.args.ends_with(&["codex".into(), "app-server".into()]));
+            assert_eq!(launch.cwd, None);
         }
     }
 

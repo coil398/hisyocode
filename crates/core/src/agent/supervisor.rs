@@ -10,13 +10,14 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::location::{self, HostOs, Location};
 use super::{
     Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities, Live, ProviderId, SessionStatus,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
+use crate::provider_login::{self, ProviderLogin};
 use crate::session::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,13 @@ pub struct ProviderInfo {
     pub id: ProviderId,
     pub capabilities: Capabilities,
     pub availability: Availability,
+}
+
+/// A provider installed at this location, with the result of its account probe.
+pub struct LocatedLimit {
+    pub location: Location,
+    pub provider: ProviderId,
+    pub state: UsageState,
 }
 
 #[derive(Clone)]
@@ -729,6 +737,28 @@ impl Supervisor {
         self.lock().usage.clone()
     }
 
+    /// Probe each installed CLI independently. Session-only limits arrive via RateLimits events.
+    pub fn probe_limits(&self) -> Vec<LocatedLimit> {
+        let started = Instant::now();
+        let locations = location::list_location_choices(HostOs::current());
+        let limits = collect_probed_limits(
+            &locations,
+            self.registered.iter().map(|reg| &reg.id),
+            probe_limit_at,
+        );
+        let known = limits
+            .iter()
+            .filter(|limit| matches!(limit.state, UsageState::Known { .. }))
+            .count();
+        crate::dlog::kv("agent.usage.probe", &[
+            ("locations", &locations.len().to_string()),
+            ("installed", &limits.len().to_string()),
+            ("known", &known.to_string()),
+            ("ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        limits
+    }
+
     pub fn shutdown(&self) {
         let (lives, handles) = {
             let mut guard = self.lock();
@@ -796,6 +826,67 @@ impl Drop for Supervisor {
 
 fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a SessionRec> {
     sessions.iter().find(|session| &session.thread_id == thread_id)
+}
+
+fn collect_probed_limits<'a>(
+    locations: &[Location],
+    providers: impl Iterator<Item = &'a ProviderId> + Clone,
+    mut probe: impl FnMut(&Location, &ProviderId) -> Option<UsageState>,
+) -> Vec<LocatedLimit> {
+    let mut limits = Vec::new();
+    for location in locations {
+        for provider in providers.clone() {
+            if let Some(state) = probe(location, provider) {
+                limits.push(LocatedLimit {
+                    location: location.clone(),
+                    provider: provider.clone(),
+                    state,
+                });
+            }
+        }
+    }
+    limits
+}
+
+fn probe_limit_at(location: &Location, provider: &ProviderId) -> Option<UsageState> {
+    let kind = provider_login::from_name(provider.as_str())?;
+    let command = provider_login::login_cmd(kind);
+    let installed = match location {
+        Location::Native => crate::sys::has_bin(command.official_name)
+            || (command.program != command.official_name && crate::sys::has_bin(&command.program)),
+        Location::Wsl { distro } => match location::program_in_distro(distro, command.official_name) {
+            Ok(path) => path.is_some(),
+            Err(_) => {
+                crate::dlog::kv(
+                    "agent.usage.install_probe_failed",
+                    &[("distro", distro), ("provider", provider.as_str())],
+                );
+                false
+            }
+        },
+    };
+    if !installed {
+        return None;
+    }
+    if kind == ProviderLogin::Codex {
+        match super::codex::probe_rate_limits(location) {
+            Ok(Some(snapshot)) if !snapshot.windows.is_empty() => {
+                return Some(UsageState::Known { snapshot, at_ms: now_ms() });
+            }
+            Err(_) => {
+                let distro = match location {
+                    Location::Native => "native",
+                    Location::Wsl { distro } => distro,
+                };
+                crate::dlog::kv(
+                    "agent.usage.rate_probe_failed",
+                    &[("location", distro), ("provider", provider.as_str())],
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+    Some(UsageState::Unknown)
 }
 
 pub(super) fn now_ms() -> Timestamp {
@@ -1391,6 +1482,51 @@ mod tests {
             && snapshot.windows[0].used_percent == 40.0));
         assert!(matches!(after[1].1, UsageState::Unknown));
         assert_eq!(after[1].0, ProviderId("other".to_string()));
+    }
+
+    #[test]
+    fn probes_each_location_and_omits_missing_installations() {
+        let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
+        let debian = Location::Wsl { distro: "Debian".into() };
+        let locations = [Location::Native, ubuntu.clone(), debian.clone()];
+        let providers = [ProviderId("codex".into()), ProviderId("claude".into())];
+        let mut attempts = Vec::new();
+        let limits = collect_probed_limits(&locations, providers.iter(), |location, provider| {
+            attempts.push((location.clone(), provider.clone()));
+            if provider == &providers[1] {
+                return (location == &debian).then_some(UsageState::Unknown);
+            }
+            let used_percent = match location {
+                Location::Native => 15.,
+                Location::Wsl { distro } if distro == "Ubuntu" => 42.,
+                _ => return None,
+            };
+            Some(UsageState::Known {
+                at_ms: 1,
+                snapshot: crate::agent::RateLimitSnapshot {
+                    plan: Some("plus".into()),
+                    windows: vec![crate::agent::RateWindow {
+                        label: "Weekly".into(),
+                        used_percent,
+                        window_minutes: Some(10080),
+                        resets_at_ms: None,
+                    }],
+                },
+            })
+        });
+        assert_eq!(attempts.len(), locations.len() * providers.len());
+        let rows: Vec<_> = limits.iter().map(|limit| {
+            let percent = match &limit.state {
+                UsageState::Known { snapshot, .. } => Some(snapshot.windows[0].used_percent),
+                UsageState::Unknown => None,
+            };
+            (&limit.location, limit.provider.as_str(), percent)
+        }).collect();
+        assert_eq!(rows, [
+            (&Location::Native, "codex", Some(15.)),
+            (&ubuntu, "codex", Some(42.)),
+            (&debian, "claude", None),
+        ]);
     }
 
     #[test]

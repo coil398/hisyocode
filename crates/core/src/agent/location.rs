@@ -50,7 +50,7 @@
 //!   Converting、Exporting、Compacting。書式の改行は `\n` で、取り込みには CRLF もある。
 //!   両方を受ける。
 //!
-//! `list_distros`、`wsl_home`、`find_program_in_wsl` だけが `wsl.exe` を起動する。
+//! ディストロ一覧、ホーム、PATH、実行ファイルの照会は `capture_wsl` を使う。
 //! Unix ホストでは一覧は空、ホーム取得は `Unsupported`、WSL 内の探索は `None`。
 //! アダプタは子プロセスを `build_launch` の `LaunchSpec` だけから作る。プログラム名は
 //! 引数であり、シェル文字列に混ぜない。
@@ -793,6 +793,19 @@ impl WslProgram {
     pub fn availability_version(&self) -> String {
         format!("wsl:{}", self.distro)
     }
+}
+
+/// 指定したディストロの PATH にある実行ファイルを返す。
+pub(crate) fn program_in_distro(distro: &str, program: &str) -> Result<Option<String>, LocationError> {
+    validate_distro(distro)?;
+    validate_program(program)?;
+    let login_path = wsl_login_path(distro);
+    let mut spec = which_launch(distro, program, login_path.as_deref())?;
+    // command -v の「見つからない」と WSL の起動失敗を区別する。
+    if let Some(script) = spec.args.last_mut() {
+        script.push_str("; status=$?; case \"$status\" in 1|127) exit 0;; *) exit \"$status\";; esac");
+    }
+    capture_wsl(&spec.args).map(|out| parse_command_v(&out))
 }
 
 /// Windows では `wsl.exe -l -q` のあと、各ディストロで `command -v` する。
