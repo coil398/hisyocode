@@ -148,13 +148,6 @@ fn find_repo() -> Option<PathBuf> {
             cands.push(p.to_path_buf());
         }
     }
-    if let Some(m) = option_env!("CARGO_MANIFEST_DIR") {
-        let p = PathBuf::from(m);
-        if let Some(parent) = p.parent() {
-            cands.push(parent.to_path_buf());
-        }
-        cands.push(p);
-    }
     if let Some(home) = &home {
         for rel in [
             "hisyocode",

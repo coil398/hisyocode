@@ -4,6 +4,10 @@
 
 バージョンの正本は `Cargo.toml` の `[workspace.package] version`。
 
+## 0.8.44 — 2026-11-28
+
+- 配布用のビルドに手元のパスを残さない。`scripts/dist-linux.sh` を足した。
+
 ## 0.8.43 — 2026-11-28
 
 - Claude、Cursor、Devin、Grok に画像を送信。WSL の Codex へも画像が届く。
