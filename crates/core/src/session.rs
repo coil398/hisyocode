@@ -92,6 +92,8 @@ pub struct ToolUpdate {
     pub(crate) finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operation: Option<ToolOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<crate::agent::ItemOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -554,6 +554,7 @@ pub(crate) fn replay_events(
                             order: index,
                             finished: *phase == ItemPhase::Completed || outcome.is_some(),
                             operation,
+                            outcome: *outcome,
                         });
                     }
                 }
@@ -642,6 +643,7 @@ pub(crate) fn replay_events(
                         order: index,
                         finished: false,
                         operation: None,
+                        outcome: None,
                     });
                     if !update.finished {
                         update.order = index;

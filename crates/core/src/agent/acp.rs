@@ -32,7 +32,7 @@ use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
 use super::{
     prompt::{encode_image, PromptPart},
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
-    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemPhase,
+    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemOutcome, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RunStatus, StartParams, TurnOutcome,
 };
 
@@ -697,8 +697,9 @@ impl AcpLive {
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": blocks }),
         ).map_err(map_rpc)?;
-        if let Some(turn) = &mut state.turn {
+        let turn_id = if let Some(turn) = &mut state.turn {
             turn.requests.push(request);
+            turn.id.clone()
         } else {
             let n = state.turn_seq.fetch_add(1, Ordering::Relaxed);
             let turn_id = format!("turn-{n}");
@@ -708,7 +709,25 @@ impl AcpLive {
                 requests: vec![request],
                 outcome: None,
             });
-            let _ = self.events.send(AgentEvent::TurnStarted { turn_id });
+            let _ = self.events.send(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            turn_id
+        };
+        let text = blocks.iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>().join("\n");
+        if !text.is_empty() {
+            let _ = self.events.send(AgentEvent::Item {
+                turn_id,
+                item_id: format!("prompt-{request}"),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::UserMessage,
+                text: bound(&text, ITEM_TEXT_MAX_BYTES),
+                exit_code: None,
+                outcome: None,
+            });
+        }
+        if !is_steer {
             let _ = self.events.send(AgentEvent::Status { status: RunStatus::Running });
         }
         Ok(())
@@ -895,24 +914,19 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
         .and_then(Value::as_str)
         .unwrap_or("");
     match kind {
-        "user_message_chunk" => emit_chunk(
-            &session_id,
-            update,
-            ItemKind::UserMessage,
-            DeltaStream::UserMessage,
-            events,
-        ),
+        // The submitted prompt is already recorded locally, even when the agent does not echo it.
+        "user_message_chunk" => {}
         "agent_message_chunk" => emit_chunk(
             &session_id,
             update,
-            ItemKind::AgentMessage,
+            "message",
             DeltaStream::Message,
             events,
         ),
         "agent_thought_chunk" => emit_chunk(
             &session_id,
             update,
-            ItemKind::Reasoning,
+            "thought",
             DeltaStream::Reasoning,
             events,
         ),
@@ -976,7 +990,7 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
 fn emit_chunk(
     turn_id: &str,
     update: &Value,
-    kind: ItemKind,
+    fallback_id: &str,
     stream: DeltaStream,
     events: &Sender<AgentEvent>,
 ) {
@@ -987,13 +1001,8 @@ fn emit_chunk(
     let item_id = update
         .get("messageId")
         .and_then(Value::as_str)
-        .unwrap_or(match kind {
-            ItemKind::Reasoning => "thought",
-            ItemKind::UserMessage => "user",
-            _ => "message",
-        })
+        .unwrap_or(fallback_id)
         .to_string();
-    let _ = kind;
     let _ = events.send(AgentEvent::Delta {
         turn_id: turn_id.to_string(),
         item_id,
@@ -1044,9 +1053,9 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
         phase,
         kind,
         text: bound(&text, ITEM_TEXT_MAX_BYTES),
-                    exit_code: None,
-                    outcome: None,
-                });
+        exit_code: None,
+        outcome: (status == "failed").then_some(ItemOutcome::Failed),
+    });
 }
 
 fn emit_plan(turn_id: &str, update: &Value, events: &Sender<AgentEvent>) {
@@ -1428,14 +1437,17 @@ mod tests {
     }
 
     #[test]
-    fn acp_chunks_keep_user_text_out_of_the_assistant_bubble_and_separate_turns() {
+    fn replay_keeps_legacy_acp_user_chunks_in_their_own_turns() {
         let mut events = vec![AgentEvent::Started { native_session_id: "acp".into(), model: "model".into() }];
         for turn_id in ["turn-1", "turn-2"] {
             events.push(AgentEvent::TurnStarted { turn_id: turn_id.into() });
-            for (kind, text) in [("user_message_chunk", "question"),
-                ("agent_message_chunk", "part "), ("agent_message_chunk", turn_id)] {
+            events.push(AgentEvent::Delta {
+                turn_id: "acp".into(), item_id: "user".into(),
+                stream: DeltaStream::UserMessage, text: "question".into(),
+            });
+            for text in ["part ", turn_id] {
                 events.extend(map_session_update_for_test(&json!({
-                    "sessionId":"acp","update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
+                    "sessionId":"acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}
                 })));
             }
         }
@@ -1727,6 +1739,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mock_acp_loads_without_duplicating_history_then_can_send_and_cancel() {
+        use crate::agent::{ThreadEvent, ThreadId};
+        use crate::session::{TurnItem, TurnStatus};
+
+        let mut records: Vec<ThreadEvent> = include_str!("../../tests/fixtures/acp/resume-history.jsonl")
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let base = tempfile::tempdir().unwrap();
+        let thread = ThreadId("h-acp-resume".into());
         let (tx, rx) = mpsc::channel();
         let mut params = sample_start("/tmp/example");
         params.resume_native_id = Some("sess-resume".into());
@@ -1738,16 +1757,39 @@ mod tests {
             tx,
         )
         .unwrap();
-        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        let started = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        match &started {
             AgentEvent::Started {
                 native_session_id, ..
             } => assert_eq!(native_session_id, "sess-resume"),
             other => panic!("{other:?}"),
         }
-        live.send("hello").unwrap();
-        recv_until(&rx, Duration::from_secs(5), |e| {
-            matches!(e, AgentEvent::Approval { .. })
+        let mut record = |event| records.push(ThreadEvent {
+            thread_id: thread.clone(), seq: records.len() as u64 + 1, at_ms: 3000, event,
         });
+        record(started);
+        live.send("hello").unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let waiting = matches!(event, AgentEvent::Approval { .. });
+            record(event);
+            if waiting {
+                break;
+            }
+        }
+        let live_session = crate::event_replay::session_from_events(&thread.0, None, &records);
+        assert_eq!(live_session.turns.len(), 2);
+        assert_eq!(live_session.turns[0].status, TurnStatus::Completed);
+        assert_eq!(live_session.turns[0].items, [TurnItem::UserMessage { text: "previous prompt".into() }]);
+        let turn = &live_session.turns[1];
+        assert_eq!(turn.status, TurnStatus::WaitingApproval);
+        assert_eq!(turn.items.first(), Some(&TurnItem::UserMessage { text: "hello".into() }));
+        assert_eq!(turn.items.iter().filter(|item| matches!(item, TurnItem::UserMessage { .. })).count(), 1);
+        for event in &records {
+            crate::event_replay::append(base.path(), event).unwrap();
+        }
+        let replay = crate::events::load(base.path(), &thread.0).unwrap();
+        assert_eq!(crate::event_replay::session_from_events(&thread.0, None, &replay), live_session);
         live.interrupt().unwrap();
         recv_until(&rx, Duration::from_secs(5), |e| {
             matches!(
@@ -1856,7 +1898,8 @@ mod tests {
         let session = crate::event_replay::session_from_events("h-test", None, &records);
         assert_eq!(session.turns[0].status, TurnStatus::Failed(ErrorClass::UsageLimit));
         assert!(matches!(session.turns[0].items.as_slice(),
-            [TurnItem::Error { message, .. }] if message == "Upstream request failed: 429 rate limit; upstream timeout"));
+            [TurnItem::UserMessage { text }, TurnItem::Error { message, .. }]
+                if text == "provider error" && message == "Upstream request failed: 429 rate limit; upstream timeout"));
         live.send("next queued prompt").unwrap();
         recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
         live.interrupt().unwrap();
@@ -1872,15 +1915,18 @@ mod tests {
         recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
         live.steer("steer error").unwrap();
         let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "steer error"));
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(event, AgentEvent::Error { message, fatal: false } if message.contains("Provider rejected steering")));
         live.steer("change direction").unwrap();
         let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(event, AgentEvent::Delta { stream: DeltaStream::UserMessage, text, .. } if text == "change direction"));
+        assert!(matches!(event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "change direction"));
         assert!(live.send("ordinary prompt").is_err());
         live.respond("perm-1", ApprovalDecision::Accept).unwrap();
         loop {
             match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 AgentEvent::Delta { stream: DeltaStream::Message, text, .. } if text == " after steering" => break,
+                AgentEvent::Delta { stream: DeltaStream::UserMessage, .. } => panic!("steering prompt was echoed"),
                 AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. } => panic!("steering changed the turn"),
                 _ => {}
             }

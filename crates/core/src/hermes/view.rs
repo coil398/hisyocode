@@ -679,7 +679,7 @@ impl Detail {
                     live.tools.insert(tool_id, index);
                     live.turn.items.push(TurnItem::Command { command: target.into(), output, end, exit_code: None });
                     live.turn.tool_updates.insert(index, ToolUpdate {
-                        order: live.tool_order, finished, operation: Some(operation),
+                        order: live.tool_order, finished, operation: Some(operation), outcome: None,
                     });
                     live.reasoning_streamed = false;
                     index
