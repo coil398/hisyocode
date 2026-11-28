@@ -1,0 +1,6 @@
+{"threadId":"h-usage-claude","seq":1,"atMs":1795780800000,"event":{"type":"started","native_session_id":"fixture-claude","model":"claude-fixture"}}
+{"threadId":"h-usage-claude","seq":2,"atMs":1795780801000,"event":{"type":"turn_started","turn_id":"review"}}
+{"threadId":"h-usage-claude","seq":3,"atMs":1795780802000,"event":{"type":"reported_usage","records":[{"request":["message-fixture","request-fixture"],"model":"claude-fixture","usage":{"input":200000,"cached_input":400000,"cache_write":70000,"output":40000,"reasoning":0},"cost_usd":2.1}]}}
+{"threadId":"h-usage-claude","seq":4,"atMs":1795780803000,"event":{"type":"usage","usage":{"input":230000,"cached_input":410000,"cache_write":70000,"output":48000,"reasoning":0}}}
+{"threadId":"h-usage-claude","seq":5,"atMs":1795780804000,"event":{"type":"turn_completed","turn_id":"review","outcome":{"type":"completed"}}}
+{"threadId":"h-usage-claude","seq":6,"atMs":1795953580000,"event":{"type":"rate_limits","snapshot":{"plan":null,"windows":[{"label":"5h","usedPercent":88,"windowMinutes":300,"resetsAtMs":1795956720000},{"label":"7d","usedPercent":51,"windowMinutes":10080,"resetsAtMs":1796242200000}]}}}

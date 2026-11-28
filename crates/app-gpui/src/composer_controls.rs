@@ -1064,6 +1064,7 @@ impl RootView {
     }
 
     pub(crate) fn open_new_thread(&mut self) -> Result<(), String> {
+        self.usage_page.open = false;
         if self.fresh_starting {
             return Err("スレッドを開始中".into());
         }

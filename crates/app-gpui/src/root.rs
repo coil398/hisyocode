@@ -35,6 +35,8 @@ use refresh::RefreshState;
 mod app_update;
 #[path = "workspaces.rs"]
 mod workspaces;
+#[path = "usage_view.rs"]
+mod usage_view;
 
 #[path = "composer_controls.rs"]
 mod composer_controls;
@@ -216,6 +218,7 @@ pub struct RootView {
     term_base: Option<std::path::PathBuf>,
     new_thread: FreshThread,
     pub settings: Settings,
+    usage_page: usage_view::UsagePage,
     pub fanout_models: String,
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
@@ -442,6 +445,7 @@ impl RootView {
             term_base: None,
             new_thread: FreshThread::default(),
             settings: Settings::new(),
+            usage_page: Default::default(),
             fanout_models: String::new(),
             export_dest: None,
             last_export: None,
@@ -512,6 +516,16 @@ impl RootView {
         let normalized = keys::normalize(keystroke);
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
             return self.dispatch("settings.close");
+        }
+        if self.usage_page.open && !self.settings.open && !self.palette.open {
+            let command = if normalized == "escape" {
+                Some("usage.close".to_string())
+            } else {
+                keys::lookup_for(keystroke, self.focus.name()).filter(|command| matches!(
+                    command.as_str(), "palette.open" | "settings.open" | "thread.new" | "sidebar.toggle"
+                ))
+            };
+            return self.dispatch(&command.ok_or("unbound")?);
         }
         if self.terminal_input_focused() {
             if let Some(command) = keys::lookup_for(keystroke, self.focus.name())
@@ -729,6 +743,8 @@ impl RootView {
                     self.settings.focus_nav = self.settings.open;
                 } else if self.settings.open {
                     self.close_settings();
+                } else if self.usage_page.open {
+                    return self.dispatch_inner("usage.close");
                 } else if self.new_thread.open {
                     return self.dispatch_inner("thread.newClose");
                 } else if self.find.open {
@@ -739,6 +755,14 @@ impl RootView {
                 } else {
                     self.sidebar.dismiss_toast();
                 }
+                Ok(())
+            }
+            "usage.open" => {
+                self.open_usage();
+                Ok(())
+            }
+            "usage.close" => {
+                self.close_usage();
                 Ok(())
             }
             "settings.open" => {
@@ -1242,6 +1266,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        self.usage_page.open = false;
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -1278,6 +1303,9 @@ impl RootView {
         let stroke = keystroke_label(&event.keystroke);
         if self.workspace_editor_key(&stroke, cx) {
             return true;
+        }
+        if self.usage_page.open && !self.settings.open && !self.palette.open {
+            return self.handle_key(&stroke).is_ok();
         }
         if self.focus == Focus::Terminal && self.terminal_input_focused() {
             match stroke.as_str() {
@@ -1994,7 +2022,7 @@ impl RootView {
             return Ok(());
         }
         self.palette.close();
-        if command == "settings.open" {
+        if matches!(command.as_str(), "settings.open" | "usage.open") {
             return self.dispatch_inner(&command);
         }
         self.close_settings();
@@ -2453,23 +2481,6 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        div()
-                            .id("settings")
-                            .h(crate::theme::CONTROL_H)
-                            .px(crate::theme::SP_2_5)
-                            .rounded(crate::theme::R_SM)
-                            .text_size(crate::theme::TEXT_XS)
-                            .text_color(rgb(theme.fg[1]))
-                            .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-                            .flex()
-                            .items_center()
-                            .child(SharedString::from("設定"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let _ = this.dispatch("settings.open");
-                                cx.notify();
-                            })),
-                    )
             )
             // 見出しの行を詰めないよう、更新は下の行に出す。
             .when_some(self.sidebar_update(theme, cx), |sidebar, button| sidebar.child(
@@ -2734,7 +2745,7 @@ impl RootView {
             list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
                 .child(list_loading_indicator(theme)));
         }
-        sidebar.relative().child(list)
+        sidebar.relative().child(list).child(self.usage_footer(false, theme, cx))
             .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
                 .absolute().top_0().bottom_0().right_0().w(px(5.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -2763,20 +2774,16 @@ impl RootView {
         let theme = Theme::current();
         let selected_key = self.displayed_key();
         let mut rail = div()
-            .id("sidebar")
+            .id("sidebar-rail-list")
             .flex()
             .flex_col()
             .items_center()
             .gap_1()
-            .w(crate::theme::SP_12)
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
             .py(crate::theme::SP_2)
-            .bg(rgb(theme.bg[0]))
-            .border_r_1()
-            .border_color(rgb(theme.line))
-            .text_color(rgb(theme.fg[0]))
             .child(command_button_with_tooltip(cx, "sidebar.toggle", "›", "サイドバーを開く", theme))
             .child(
                 div()
@@ -2844,7 +2851,10 @@ impl RootView {
                 rail = rail.child(tile);
             }
         }
-        rail
+        div().id("sidebar").flex().flex_col().flex_shrink_0()
+            .w(crate::theme::SP_12).h_full().bg(rgb(theme.bg[0]))
+            .border_r_1().border_color(rgb(theme.line)).text_color(rgb(theme.fg[0]))
+            .child(rail).child(self.usage_footer(true, theme, cx))
     }
 
 
@@ -5291,6 +5301,7 @@ impl Render for RootView {
         }
         self.sync_empty_composer();
         self.sidebar.sync_clock();
+        self.refresh_usage(cx);
         self.refresh_detail(cx);
         Theme::set_light(self.settings.light);
         self.open_pending_folder(cx);
@@ -5422,8 +5433,11 @@ impl Render for RootView {
                 cx.notify();
             }))
             .when(self.settings.open, |view| view.child(crate::settings::element(self, cx)))
-            .when(!self.settings.open, |view| view
-                .child(self.render_list(sidebar_width, sections, &parents, &children, cx))
+            .when(!self.settings.open, |view| {
+                view.child(self.render_list(sidebar_width, sections, &parents, &children, cx))
+            })
+            .when(!self.settings.open && self.usage_page.open, |view| view.child(self.render_usage(cx)))
+            .when(!self.settings.open && !self.usage_page.open, |view| view
                 .child(
                     div()
                         .flex()
@@ -5699,6 +5713,10 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_detail(cx);
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
+                if root.usage_page.open && !root.settings.open && ticks % 2 == 0 {
+                    root.refresh_usage(cx);
+                    cx.notify();
+                }
                 root.drive_hermes(cx);
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
@@ -6577,6 +6595,32 @@ mod tests {
         root.dispatch("confirm").unwrap();
         assert!(!root.settings.open);
         assert!(!root.palette.open);
+    }
+
+    #[test]
+    fn usage_palette_settings_and_escape_preserve_the_fresh_draft() {
+        let mut root = RootView::with_sessions(vec![session("s", "one", TurnStatus::Completed)]);
+        root.dispatch("thread.new").unwrap();
+        root.type_text("draft");
+        root.dispatch("palette.open").unwrap();
+        root.type_text("usage.open");
+        root.handle_key("enter").unwrap();
+        assert!(root.usage_page.open && root.new_thread.open);
+        assert!(root.input_target().is_none());
+
+        root.handle_key("ctrl-,").unwrap();
+        assert!(root.settings.open);
+        root.handle_key("escape").unwrap();
+        assert!(!root.settings.open && root.usage_page.open);
+        root.handle_key("escape").unwrap();
+        assert!(!root.usage_page.open && root.new_thread.open);
+        assert_eq!(root.focus, Focus::Composer);
+
+        root.dispatch("usage.open").unwrap();
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.select_key(&key);
+        assert!(!root.usage_page.open && !root.new_thread.open);
+        assert_eq!(root.selected_key(), Some(key));
     }
 
     #[test]

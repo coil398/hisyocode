@@ -1208,7 +1208,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             if !root.list.sessions.is_empty() {
                 details = details.child(hint(root.usage_by_model_text(), theme));
             }
-            long_value(crate::root::usage_summary(&root.list.sessions), theme).into_any_element()
+            details = details.child(hint(crate::root::usage_summary(&root.list.sessions), theme));
+            crate::root::command_button(cx, "usage.open", "使用量を開く", theme).into_any_element()
         }
         "version" => {
             details = details.child(hint(format!("{} · {}", env!("CARGO_PKG_VERSION"), root.app_update_label()), theme));

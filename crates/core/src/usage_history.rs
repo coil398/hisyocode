@@ -1,0 +1,301 @@
+//! 日別の使用量。ターンの累積スナップショットは、再生後の値を一度だけ集計する。
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::agent::{AgentEvent, RateWindow, ThreadEvent, UsageState};
+use crate::event_replay::{self, ThreadMeta};
+use crate::model_prefs::ModelPrefs;
+use crate::session::{Session, Timestamp, TokenUsage};
+use crate::threads::ThreadKey;
+use crate::usage::{self, PriceSource, UsageQuote};
+
+const DAY_MS: u64 = 86_400_000;
+
+pub struct UsageRecord {
+    at_ms: Timestamp,
+    model: Option<String>,
+    usage: TokenUsage,
+    cost_basis: Option<TokenUsage>,
+    reported: Option<f64>,
+}
+
+#[derive(Default)]
+pub struct ThreadUsage {
+    pub records: Vec<UsageRecord>,
+    pub limits: Option<UsageState>,
+}
+
+pub fn from_events(
+    id: &str,
+    meta: Option<&ThreadMeta>,
+    events: &[ThreadEvent],
+    inherited: usize,
+) -> (Session, ThreadUsage) {
+    let mut stamps = Vec::new();
+    let session = event_replay::replay_events(id, meta, events, Some(&mut stamps));
+    let mut records = Vec::new();
+    for (turn, stamp) in session.turns.iter().zip(stamps) {
+        let Some(stamp) = stamp.filter(|stamp| stamp.event_index >= inherited) else {
+            continue;
+        };
+        let mut remaining = turn.usage.clone();
+        for (model, usage, reported) in usage::turn_usage_parts(turn, stamp.model.as_deref()) {
+            // ターン合計と個別リクエストの値が食い違う場合も、ヘッダーの合計に合わせる。
+            let counted = if let Some(remaining) = &mut remaining {
+                let next = remaining.saturating_sub(&usage);
+                let counted = remaining.saturating_sub(&next);
+                *remaining = next;
+                counted
+            } else {
+                usage.clone()
+            };
+            records.push(UsageRecord {
+                at_ms: stamp.at_ms,
+                model: model.map(str::to_owned),
+                cost_basis: (counted != usage).then_some(usage),
+                usage: counted,
+                reported,
+            });
+        }
+    }
+    let limits = events
+        .iter()
+        .filter_map(|record| match &record.event {
+            AgentEvent::RateLimits { snapshot } => Some((record.at_ms, snapshot)),
+            _ => None,
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(at_ms, snapshot)| UsageState::Known {
+            snapshot: snapshot.clone(),
+            at_ms,
+        });
+    (session, ThreadUsage { records, limits })
+}
+
+/// フォークにコピーされた履歴は、元のログと一致する先頭部分で判別する。
+pub fn inherited_prefix(events: &[ThreadEvent], parent: &[ThreadEvent]) -> usize {
+    events
+        .iter()
+        .zip(parent.iter().filter(|record| {
+            !matches!(
+                record.event,
+                AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }
+            )
+        }))
+        .take_while(|(copy, source)| copy.at_ms == source.at_ms && copy.event == source.event)
+        .count()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Totals {
+    pub tokens: TokenUsage,
+    pub cost: Option<f64>,
+    pub estimated: bool,
+    pub unpriced: bool,
+}
+
+impl Totals {
+    fn add(&mut self, tokens: &TokenUsage, quote: Option<UsageQuote>) {
+        self.tokens.add(tokens);
+        if let Some(quote) = quote {
+            self.cost = Some(self.cost.unwrap_or_default() + quote.usd);
+            self.estimated |= quote.source != PriceSource::Reported;
+        } else {
+            self.unpriced = true;
+        }
+    }
+
+    pub fn cached(&self) -> u64 {
+        self.tokens
+            .cached_input
+            .saturating_add(self.tokens.cache_write)
+    }
+
+    pub fn token_count(&self) -> u64 {
+        self.tokens
+            .input
+            .saturating_add(self.cached())
+            .saturating_add(self.tokens.output)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Project {
+    pub key: String,
+    pub name: String,
+    pub detail: Option<String>,
+}
+
+pub struct UsageThread<'a> {
+    pub key: &'a ThreadKey,
+    pub provider: &'a str,
+    pub project: &'a Project,
+    pub title: &'a str,
+    pub tier: Option<&'a str>,
+    pub usage: &'a ThreadUsage,
+}
+
+#[derive(Default)]
+pub struct Day {
+    pub index: u64,
+    pub total: Totals,
+    pub providers: BTreeMap<String, Totals>,
+}
+
+#[derive(Default)]
+pub struct UsageReport {
+    pub total: Totals,
+    pub days: Vec<Day>,
+    pub providers: BTreeMap<String, Totals>,
+    pub models: BTreeMap<(String, String), Totals>,
+    pub projects: BTreeMap<Project, Totals>,
+    pub threads: BTreeMap<ThreadKey, (String, Totals)>,
+}
+
+impl UsageReport {
+    pub fn collect<'a>(
+        threads: impl IntoIterator<Item = UsageThread<'a>>,
+        days: u64,
+        now_ms: Timestamp,
+        prefs: &ModelPrefs,
+        rates: Option<&Value>,
+    ) -> Self {
+        let end = now_ms / DAY_MS + 1;
+        let start = end.saturating_sub(days);
+        let mut report = Self {
+            days: (start..end)
+                .map(|index| Day {
+                    index,
+                    ..Day::default()
+                })
+                .collect(),
+            ..Self::default()
+        };
+        for thread in threads {
+            for record in &thread.usage.records {
+                let day = record.at_ms / DAY_MS;
+                if day < start || record.at_ms > now_ms {
+                    continue;
+                }
+                let model = record.model.as_deref().unwrap_or("不明");
+                let quote = usage::quote_usage(
+                    rates,
+                    model,
+                    record.cost_basis.as_ref().unwrap_or(&record.usage),
+                    thread.tier,
+                    prefs,
+                    record.reported,
+                );
+                let day = &mut report.days[(day - start) as usize];
+                day.total.add(&record.usage, quote);
+                day.providers
+                    .entry(thread.provider.into())
+                    .or_default()
+                    .add(&record.usage, quote);
+                report.total.add(&record.usage, quote);
+                report
+                    .providers
+                    .entry(thread.provider.into())
+                    .or_default()
+                    .add(&record.usage, quote);
+                report
+                    .models
+                    .entry((thread.provider.into(), model.into()))
+                    .or_default()
+                    .add(&record.usage, quote);
+                report
+                    .projects
+                    .entry(thread.project.clone())
+                    .or_default()
+                    .add(&record.usage, quote);
+                report
+                    .threads
+                    .entry(thread.key.clone())
+                    .or_insert_with(|| (thread.title.into(), Totals::default()))
+                    .1
+                    .add(&record.usage, quote);
+            }
+        }
+        report
+    }
+}
+
+/// UTC の表示用に、UNIX epoch からの日数を月日にする。
+pub fn day_label(index: u64) -> String {
+    let mut year = 1970 + 400 * (index / 146_097);
+    let mut day = index % 146_097;
+    let leap = |year| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    loop {
+        let days_in_year = 365 + u64::from(leap(year));
+        if day < days_in_year {
+            break;
+        }
+        day -= days_in_year;
+        year += 1;
+    }
+    let months = [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    for (month, days) in months.into_iter().enumerate() {
+        if day < days {
+            return format!("{}/{}", month + 1, day + 1);
+        }
+        day -= days;
+    }
+    unreachable!("day of year is within the calendar")
+}
+
+pub struct LimitDisplay {
+    pub used_percent: f32,
+    pub percent: String,
+    pub reset: String,
+}
+
+pub fn limit_display(window: &RateWindow, now_ms: Timestamp) -> LimitDisplay {
+    let used_percent = window.used_percent.max(0.);
+    let reset = match window.resets_at_ms {
+        None => "リセット不明".to_string(),
+        Some(at) if at <= now_ms => "更新待ち".to_string(),
+        Some(at) => {
+            let minutes = (at - now_ms).div_ceil(60_000);
+            let hours = minutes / 60;
+            let remaining = if hours >= 24 {
+                format!("{}日 {}時間", hours / 24, hours % 24)
+            } else if hours > 0 {
+                format!("{hours}時間 {}分", minutes % 60)
+            } else if at - now_ms < 60_000 {
+                "1分未満".to_string()
+            } else {
+                format!("{minutes}分")
+            };
+            format!("あと {remaining}")
+        }
+    };
+    LimitDisplay {
+        used_percent,
+        percent: usage::format_percent(f64::from(used_percent) / 100.0, 1),
+        reset,
+    }
+}
+
+/// 現在のプロセスと保存済み履歴のうち、新しい観測だけを採用する。
+pub fn merge_limit(current: &mut UsageState, next: &UsageState) {
+    if let UsageState::Known { at_ms, .. } = next {
+        if !matches!(current, UsageState::Known { at_ms: since, .. } if *since > *at_ms) {
+            *current = next.clone();
+        }
+    }
+}

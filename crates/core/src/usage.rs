@@ -333,6 +333,30 @@ pub fn price_usage(
     prefs: &ModelPrefs,
     reported_cost_usd: Option<f64>,
 ) -> Option<f64> {
+    quote_usage(document, model, usage, tier, prefs, reported_cost_usd).map(|quote| quote.usd)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UsageQuote {
+    pub usd: f64,
+    pub source: PriceSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceSource {
+    Custom,
+    Reported,
+    Table,
+}
+
+pub fn quote_usage(
+    document: Option<&Value>,
+    model: &str,
+    usage: &TokenUsage,
+    tier: Option<&str>,
+    prefs: &ModelPrefs,
+    reported_cost_usd: Option<f64>,
+) -> Option<UsageQuote> {
     if let Some(price) = prefs.prices.get(model.trim()) {
         let rate = |amount: &str| amount.parse::<f64>().ok()
             .filter(|amount| amount.is_finite() && *amount >= 0.0)
@@ -340,17 +364,39 @@ pub fn price_usage(
         if let (Some(input), Some(output)) = (rate(&price.input), rate(&price.output)) {
             let cache_read = price.cache_read.as_deref().and_then(rate).unwrap_or(input);
             let cache_write = price.cache_write.as_deref().and_then(rate).unwrap_or(input);
-            return Some(
-                usage.input as f64 * input
+            return Some(UsageQuote {
+                usd: usage.input as f64 * input
                     + usage.cached_input as f64 * cache_read
                     + usage.cache_write as f64 * cache_write
                     + usage.output as f64 * output,
-            );
+                source: PriceSource::Custom,
+            });
         }
     }
     reported_cost_usd
         .filter(|cost| cost.is_finite())
-        .or_else(|| price_litellm_tier(document?, model, usage, tier))
+        .map(|usd| UsageQuote { usd, source: PriceSource::Reported })
+        .or_else(|| {
+            let usd = price_litellm_tier(document?, model, usage, tier)?;
+            Some(UsageQuote { usd, source: PriceSource::Table })
+        })
+}
+
+/// 料金を報告したリクエストと、ターン合計に残る使用量を一度ずつ渡す。
+pub fn turn_usage_parts<'a>(
+    turn: &'a crate::session::Turn,
+    model: Option<&'a str>,
+) -> impl Iterator<Item = (Option<&'a str>, TokenUsage, Option<f64>)> + 'a {
+    let mut remaining = turn.usage.clone().unwrap_or_default();
+    for request in &turn.reported_usage {
+        remaining = remaining.saturating_sub(&request.usage);
+    }
+    let residual = (turn.usage.is_some()
+        && (turn.reported_usage.is_empty() || remaining != TokenUsage::default()))
+        .then_some((model, remaining, None));
+    turn.reported_usage.iter()
+        .map(|request| (Some(request.model.as_str()), request.usage.clone(), request.cost_usd.as_f64()))
+        .chain(residual)
 }
 
 pub fn price_litellm(document: &serde_json::Value, model: &str, usage: &crate::session::TokenUsage) -> Option<f64> {

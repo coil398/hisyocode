@@ -42,7 +42,7 @@ struct Quote {
 
 impl PriceMemo {
     pub fn get(&mut self, session: &Session, prefs: ModelPrefs) -> Option<f64> {
-        let rates = RATES.lock().unwrap_or_else(|error| error.into_inner()).clone();
+        let rates = rates();
         let model = &session.model.model;
         let tier = &session.model.service_tier;
         if let Some(last) = &self.last {
@@ -70,24 +70,20 @@ impl PriceMemo {
     }
 }
 
+pub(crate) fn rates() -> Option<Arc<Value>> {
+    RATES.lock().unwrap_or_else(|error| error.into_inner()).clone()
+}
+
 fn price(session: &Session, prefs: &ModelPrefs, rates: Option<&Value>) -> Option<f64> {
+    use hisyocode_core::usage::{price_usage, turn_usage_parts};
     let model = session.model.model.as_deref();
     let tier = session.model.service_tier.as_deref();
     let mut total = 0.0;
     let mut found = false;
-    let mut price_usage = |model, usage: &TokenUsage, reported| {
-        total += hisyocode_core::usage::price_usage(rates, model, usage, tier, prefs, reported)?;
-        found = true;
-        Some(())
-    };
     for turn in &session.turns {
-        let mut remaining = turn.usage.clone().unwrap_or_default();
-        for request in &turn.reported_usage {
-            remaining = remaining.saturating_sub(&request.usage);
-            price_usage(&request.model, &request.usage, request.cost_usd.as_f64())?;
-        }
-        if turn.usage.is_some() && (turn.reported_usage.is_empty() || remaining != TokenUsage::default()) {
-            price_usage(model?, &remaining, None)?;
+        for (model, usage, reported) in turn_usage_parts(turn, model) {
+            total += price_usage(rates, model?, &usage, tier, prefs, reported)?;
+            found = true;
         }
     }
     found.then_some(total)

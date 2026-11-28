@@ -194,7 +194,7 @@ impl RootView {
             } else {
                 self.hermes.editing
             }
-        } else if self.displaying_hermes() && !self.hermes.can_compose() {
+        } else if self.usage_page.open || (self.displaying_hermes() && !self.hermes.can_compose()) {
             None
         } else if self.composer_menu.is_some() {
             self.picker_input_field()

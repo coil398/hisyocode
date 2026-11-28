@@ -1,0 +1,4 @@
+{"threadId":"h-usage-opencode","seq":1,"atMs":1795867200000,"event":{"type":"started","native_session_id":"fixture-opencode","model":"unlisted-fixture-model"}}
+{"threadId":"h-usage-opencode","seq":2,"atMs":1795867201000,"event":{"type":"turn_started","turn_id":"docs"}}
+{"threadId":"h-usage-opencode","seq":3,"atMs":1795867202000,"event":{"type":"usage","usage":{"input":30000,"cached_input":2000,"cache_write":0,"output":6000,"reasoning":0}}}
+{"threadId":"h-usage-opencode","seq":4,"atMs":1795867203000,"event":{"type":"turn_completed","turn_id":"docs","outcome":{"type":"completed"}}}

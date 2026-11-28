@@ -1,0 +1,7 @@
+{
+  "threadId": "h-usage-codex",
+  "agent": "codex",
+  "cwd": "/projects/northwind/api",
+  "title": "Northwind API のマイグレーション",
+  "model": "gpt-fixture-next"
+}
