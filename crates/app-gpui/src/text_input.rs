@@ -367,7 +367,11 @@ impl RootView {
             InputField::SettingsFilter => self.settings.set_filter_text(text),
             InputField::HermesHost => self.hermes.host = text,
             InputField::HermesProfile => self.hermes.profile = text,
-            InputField::Find => self.find.set_query(text, self.list.selected_session()),
+            InputField::Find => {
+                self.find.query = text;
+                self.find.index = 0;
+                self.refresh_find();
+            }
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,

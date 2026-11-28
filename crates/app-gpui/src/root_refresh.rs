@@ -129,7 +129,7 @@ impl RootView {
                 }
             }
         }
-        self.find.refresh(self.list.selected_session());
+        self.refresh_find();
         if first && self.term_base.is_some() {
             self.start_meta_hooks(cx);
         }
@@ -220,7 +220,7 @@ impl RootView {
                     root.refresh.detail = Some((key, revision));
                     root.refresh.price = price;
                     root.refresh.compact_threshold = threshold;
-                    root.find.refresh(root.list.selected_session());
+                    root.refresh_find();
                     root.refresh_suggestions();
                     if revision > 0 {
                         root.flush_queue_background(cx);

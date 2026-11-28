@@ -4,7 +4,8 @@ use std::path::Path;
 use gpui::prelude::*;
 use gpui::{
     div, img, list, px, rgb, uniform_list, AnyElement, ClickEvent, Context, HighlightStyle,
-    ListAlignment, ListHorizontalSizingBehavior, ListState, ObjectFit, StyledText,
+    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, ObjectFit,
+    ScrollStrategy, StyledText, UniformListScrollHandle,
 };
 use hisyocode_core::file_view::{self, Kind};
 
@@ -16,6 +17,8 @@ pub(super) struct PreviewLines {
     prose: ListState,
     fenced: Vec<bool>,
     revision: u64,
+    code_scroll: UniformListScrollHandle,
+    target: Option<usize>,
 }
 
 impl Default for PreviewLines {
@@ -26,6 +29,8 @@ impl Default for PreviewLines {
             prose: ListState::new(0, ListAlignment::Top, px(200.)),
             fenced: Vec::new(),
             revision: 0,
+            code_scroll: UniformListScrollHandle::default(),
+            target: None,
         }
     }
 }
@@ -78,11 +83,41 @@ impl PreviewLines {
 
 impl RootView {
     pub(super) fn load_file_view(&mut self, path: &Path) -> Result<(), String> {
+        self.load_file_view_at(path, None)
+    }
+
+    pub(crate) fn open_transcript_file(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        cwd: Option<&Path>,
+        location: &super::Location,
+    ) -> Result<(), String> {
+        if self.remote_selected.is_some() {
+            return Err("別の PC のファイルは開けない".into());
+        }
+        let path = crate::transcript_link::resolve_file(
+            path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
+            Some(&hisyocode_core::sys::home_dir()), std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
+        )?;
+        self.load_file_view_at(&path, line)
+    }
+
+    fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
         let mut file = file_view::load(path)?;
         if file.kind == Kind::Pdf {
             file.text = file_view::open_external(path)?;
         }
         self.file_lines.set_text(&file.text, markdown_path(path));
+        self.file_lines.code_scroll = UniformListScrollHandle::default();
+        self.file_lines.target = line.map(|line| line.saturating_sub(1).min(self.file_lines.ranges.len() - 1));
+        if let Some(index) = self.file_lines.target {
+            if is_prose(&file) {
+                self.file_lines.prose.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+            } else {
+                self.file_lines.code_scroll.scroll_to_item_strict(index, ScrollStrategy::Center);
+            }
+        }
         self.file_view = Some(file);
         self.project_files.opened_project = None;
         Ok(())
@@ -118,6 +153,8 @@ impl RootView {
                         return div().into_any_element();
                     };
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
+                        .when(root.file_lines.target == Some(index), |row| row
+                            .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
                         .child(div().text_right().text_color(rgb(theme.fg[2]))
                             .w(px((digits as f32 + 1.5) * 8.)).flex_shrink_0()
                             .child((index + 1).to_string()))
@@ -165,6 +202,8 @@ impl RootView {
                                         .gap_3()
                                         .pr_3()
                                         .h(px(19.))
+                                        .when(this.file_lines.target == Some(index), |row| row
+                                            .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
                                         .child(
                                             div()
                                                 .text_right()
@@ -181,6 +220,7 @@ impl RootView {
                             .collect()
                     }),
                 )
+                .track_scroll(self.file_lines.code_scroll.clone())
                 .with_width_from_item(Some(self.file_lines.widest))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .font_family(crate::theme::font_mono())
@@ -213,7 +253,9 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(
-                        crate::theme::single_line(name)
+                        crate::theme::single_line(self.file_lines.target.map_or_else(
+                            || name.clone(), |index| format!("{name}:{}", index + 1),
+                        ))
                             .id("file-preview-name")
                             .tooltip(crate::theme::tooltip(path))
                             .flex_1()

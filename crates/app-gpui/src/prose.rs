@@ -1,12 +1,17 @@
 //! Measured soft wrapping for prose. Ranges refer to the original UTF-8 text.
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
     point, px, size, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    HighlightStyle, InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString,
-    Style, TextRun, TextStyle, WhiteSpace, Window,
+    div, fill, rgb, AnyElement, ClickEvent, CursorStyle, DispatchPhase, FontStyle, FontWeight,
+    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ShapedLine, SharedString, StatefulInteractiveElement, StrikethroughStyle, Style, Styled,
+    TextRun, TextStyle, UnderlineStyle, WhiteSpace, Window,
 };
+
+use crate::{theme::Theme, transcript_link::Target, transcript_markdown::Line};
 
 const NO_START: &str =
     "、。，．・：；？！ー」』）】〕〉》ゝゞぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ";
@@ -177,22 +182,128 @@ fn shape(
         .collect()
 }
 
+#[derive(Default)]
+pub(crate) struct Selection {
+    current: Option<SelectedText>,
+}
+
+struct SelectedText {
+    text: Arc<str>,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+}
+
+impl SelectedText {
+    fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+}
+
+impl Selection {
+    pub(crate) fn clear(&mut self) -> bool {
+        self.current.take().is_some()
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if let Some(selection) = self.current.as_mut() {
+            selection.dragging = false;
+        }
+    }
+
+    pub(crate) fn copied_text(&self) -> Option<String> {
+        let selection = self.current.as_ref()?;
+        let range = selection.range();
+        (!range.is_empty()).then(|| selection.text[range].to_owned())
+    }
+}
+
+pub(crate) type SelectionHandle = Rc<RefCell<Selection>>;
+pub(crate) type OpenLink = Rc<dyn Fn(&Target, &mut Window, &mut App)>;
+
+pub(crate) struct RichText {
+    pub line: Arc<Line>,
+    pub document: Arc<str>,
+    pub selection: SelectionHandle,
+    pub open: OpenLink,
+    pub mono: SharedString,
+    pub theme: Theme,
+}
+
 pub(crate) struct Prose {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
+    rich: Option<RichText>,
 }
 
 impl Prose {
     pub(crate) fn new(text: &str, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
-        Self {
-            text: if text.is_empty() {
-                " ".into()
-            } else {
-                text.to_owned().into()
-            },
-            highlights,
-        }
+        Self { text: if text.is_empty() { " ".into() } else { text.to_owned().into() }, highlights, rich: None }
     }
+
+    pub(crate) fn rich(rich: RichText, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
+        let mut prose = Self::new(&rich.line.text, highlights);
+        prose.rich = Some(rich);
+        prose
+    }
+
+    fn runs(&self, base: &TextStyle) -> Vec<TextRun> {
+        let Some(rich) = &self.rich else {
+            return styled_runs(&self.text, base, &self.highlights);
+        };
+        let mut styles = rich.line.styles.iter().peekable();
+        let mut links = rich.line.links.iter().peekable();
+        let mut finds = self.highlights.iter().peekable();
+        let mut start = 0;
+        let mut runs = Vec::new();
+        while start < self.text.len() {
+            while styles.peek().is_some_and(|(range, _)| range.end <= start) { styles.next(); }
+            while links.peek().is_some_and(|(range, _)| range.end <= start) { links.next(); }
+            while finds.peek().is_some_and(|(range, _)| range.end <= start) { finds.next(); }
+            let mut end = self.text.len();
+            let mut style = base.clone();
+            if let Some((range, markdown)) = styles.peek() {
+                if range.contains(&start) {
+                    end = end.min(range.end);
+                    if markdown.bold { style.font_weight = FontWeight::BOLD; }
+                    if markdown.italic { style.font_style = FontStyle::Italic; }
+                    if markdown.strike {
+                        style.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None });
+                    }
+                    if markdown.code {
+                        style.font_family = rich.mono.clone();
+                    }
+                } else {
+                    end = end.min(range.start);
+                }
+            }
+            if let Some((range, _)) = links.peek() {
+                if range.contains(&start) {
+                    end = end.min(range.end);
+                    style.color = rgb(rich.theme.accent).into();
+                    style.underline = Some(UnderlineStyle { thickness: px(1.), ..Default::default() });
+                } else {
+                    end = end.min(range.start);
+                }
+            }
+            if let Some((range, highlight)) = finds.peek() {
+                if range.contains(&start) {
+                    end = end.min(range.end);
+                    style.background_color = highlight.background_color;
+                } else {
+                    end = end.min(range.start);
+                }
+            }
+            runs.push(style.to_run(end - start));
+            start = end;
+        }
+        runs
+    }
+}
+
+pub(crate) struct ProseInteraction {
+    hitbox: Hitbox,
+    links: Vec<AnyElement>,
 }
 
 impl IntoElement for Prose {
@@ -205,7 +316,7 @@ impl IntoElement for Prose {
 
 impl Element for Prose {
     type RequestLayoutState = (Rc<RefCell<Vec<ShapedLine>>>, Pixels);
-    type PrepaintState = ();
+    type PrepaintState = Option<ProseInteraction>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -227,7 +338,7 @@ impl Element for Prose {
         let height = style
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
-        let runs = styled_runs(&self.text, &style, &self.highlights);
+        let runs = self.runs(&style);
         let text = self.text.clone();
         let lines = Rc::new(RefCell::new(Vec::new()));
         let measured = lines.clone();
@@ -261,11 +372,53 @@ impl Element for Prose {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        _: &mut Window,
-        _: &mut App,
-    ) {
+        bounds: Bounds<Pixels>,
+        (lines, height): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let rich = self.rich.as_ref()?;
+        let clip = window.content_mask().bounds;
+        if rich.line.text.is_empty() || !clip.intersects(&bounds) {
+            return None;
+        }
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let mut links = Vec::new();
+        let mut link_ranges = rich.line.links.iter().enumerate().peekable();
+        let mut start = 0;
+        for (index, line) in lines.borrow().iter().enumerate() {
+            let end = start + line.len();
+            let y = bounds.origin.y + *height * index as f32;
+            while let Some((link_index, (range, target))) = link_ranges.peek() {
+                if range.start >= end { break; }
+                let x = line.x_for_index(range.start.saturating_sub(start));
+                let right = line.x_for_index(range.end.min(end) - start);
+                let link_bounds = Bounds::new(point(bounds.origin.x + x, y), size(right - x, *height));
+                if clip.intersects(&link_bounds) {
+                    let target = target.clone();
+                    let open = rich.open.clone();
+                    let selection = rich.selection.clone();
+                    let mut overlay = div().id(SharedString::from(format!("inline-link-{link_index}-{index}")))
+                        .size_full().cursor_pointer().debug_selector(|| "transcript-link".into())
+                        .tooltip(crate::theme::tooltip(target.tooltip()))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            if selection.borrow().current.as_ref().is_none_or(|s| s.range().is_empty()) {
+                                open(&target, window, cx);
+                                cx.stop_propagation();
+                            }
+                        })
+                        .into_any_element();
+                    overlay.prepaint_as_root(link_bounds.origin,
+                        size(AvailableSpace::Definite(link_bounds.size.width), AvailableSpace::Definite(*height)),
+                        window, cx);
+                    links.push(overlay);
+                }
+                if range.end > end { break; }
+                link_ranges.next();
+            }
+            start = end;
+        }
+        Some(ProseInteraction { hitbox, links })
     }
 
     fn paint(
@@ -274,20 +427,114 @@ impl Element for Prose {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (lines, height): &mut Self::RequestLayoutState,
-        _: &mut (),
+        interaction: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let selected = self.rich.as_ref().and_then(|rich| {
+            let selection = rich.selection.borrow();
+            let s = selection.current.as_ref()?;
+            if !Arc::ptr_eq(&s.text, &rich.document) { return None; }
+            let range = s.range();
+            Some((
+                range.start.saturating_sub(rich.line.offset),
+                range.end.saturating_sub(rich.line.offset),
+                Theme::tint(rich.theme.accent),
+            ))
+        });
+        let mut code = self.rich.as_ref().map(|rich| {
+            (rich.line.styles.iter().filter(|(_, style)| style.code).peekable(), rich.theme.bg[2])
+        });
+        let mut start = 0;
         for (index, line) in lines.borrow().iter().enumerate() {
             let origin = bounds.origin + point(px(0.), *height * index as f32);
-            if let Err(error) = line
-                .paint_background(origin, *height, window, cx)
-                .and_then(|()| line.paint(origin, *height, window, cx))
-            {
+            let end = start + line.len();
+            if let Some((spans, color)) = &mut code {
+                while let Some((range, _)) = spans.peek() {
+                    if range.start >= end { break; }
+                    let x = line.x_for_index(range.start.saturating_sub(start));
+                    let right = line.x_for_index(range.end.min(end) - start);
+                    let chip = Bounds::new(
+                        origin + point(x, px(2.)), size(right - x, *height - px(4.)),
+                    );
+                    window.paint_quad(fill(chip, rgb(*color)).corner_radii(px(3.)));
+                    if range.end > end { break; }
+                    spans.next();
+                }
+            }
+            if let Err(error) = line.paint_background(origin, *height, window, cx) {
                 hisyocode_core::dlog::err("prose.paint", &error.to_string());
+            }
+            if let Some((from, to, color)) = selected {
+                let from = from.max(start);
+                let to = to.min(end);
+                if from < to {
+                    let x = line.x_for_index(from - start);
+                    let right = line.x_for_index(to - start);
+                    let selection = Bounds::new(origin + point(x, px(0.)), size(right - x, *height));
+                    window.paint_quad(fill(selection, color));
+                }
+            }
+            if let Err(error) = line.paint(origin, *height, window, cx) {
+                hisyocode_core::dlog::err("prose.paint", &error.to_string());
+            }
+            start = end;
+        }
+        if let Some(interaction) = interaction {
+            let rich = self.rich.as_ref().unwrap();
+            window.set_cursor_style(CursorStyle::IBeam, &interaction.hitbox);
+            register_selection(rich, lines.clone(), *height, bounds.origin, &interaction.hitbox, window);
+            for overlay in &mut interaction.links {
+                overlay.paint(window, cx);
             }
         }
     }
+}
+
+fn register_selection(
+    rich: &RichText,
+    lines: Rc<RefCell<Vec<ShapedLine>>>,
+    height: Pixels,
+    origin: Point<Pixels>,
+    hitbox: &Hitbox,
+    window: &mut Window,
+) {
+    let state = rich.selection.clone();
+    let text = rich.document.clone();
+    let offset = rich.line.offset;
+    let index = move |position: Point<Pixels>| {
+        let lines = lines.borrow();
+        let row = (((position.y - origin.y) / height).floor() as usize).min(lines.len() - 1);
+        let line = &lines[row];
+        let ix = line.closest_index_for_x(position.x - origin.x);
+        offset + lines[..row].iter().map(ShapedLine::len).sum::<usize>() + ix
+    };
+    let down_index = index.clone();
+    let down_hitbox = hitbox.clone();
+    let down_state = state.clone();
+    let down_text = text.clone();
+    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && down_hitbox.is_hovered(window) {
+            let anchor = down_index(event.position);
+            down_state.borrow_mut().current = Some(SelectedText { text: down_text.clone(), anchor, head: anchor, dragging: true });
+            window.refresh();
+        }
+    });
+    let hitbox = hitbox.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+        if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left)
+            && hitbox.is_hovered(window)
+        {
+            let mut selection = state.borrow_mut();
+            if let Some(s) = selection.current.as_mut().filter(|s| s.dragging && Arc::ptr_eq(&s.text, &text)) {
+                let head = index(event.position);
+                if head != s.head {
+                    s.head = head;
+                    window.refresh();
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

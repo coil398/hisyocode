@@ -1,7 +1,10 @@
 //! 選択中スレッド内の検索。
 
-use hisyocode_core::search::{hits_in_session, Query, SessionHit};
-use hisyocode_core::session::Session;
+use hisyocode_core::search::{hits_in_session, snippet, Query, SessionHit, Term};
+use hisyocode_core::session::{Session, TurnItem};
+use hisyocode_core::threads::ThreadKey;
+
+use crate::transcript_cache::MarkdownCache;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FindBar {
@@ -40,12 +43,41 @@ impl FindBar {
     }
 
     pub fn refresh(&mut self, session: Option<&Session>) {
+        self.refresh_with_cache(session, None);
+    }
+
+    pub(crate) fn refresh_with_cache(
+        &mut self, session: Option<&Session>, cache: Option<&MarkdownCache>,
+    ) {
+        let query = Query::parse(&self.query);
         self.hits = match session {
-            Some(session) if !self.query.trim().is_empty() => {
-                hits_in_session(session, &Query::parse(&self.query))
-            }
+            Some(session) if !query.terms.is_empty() => hits_in_session(session, &query),
             _ => Vec::new(),
         };
+        if let Some((session, cache)) = session.zip(cache).filter(|_| !query.terms.is_empty()) {
+            let thread = ThreadKey::of(session);
+            for turn in &session.turns {
+                for (item, entry) in turn.items.iter().enumerate() {
+                    let (TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text }) = entry else {
+                        continue;
+                    };
+                    let key = (turn.index, item);
+                    let Some(display) = cache.display_text(&thread, key, text) else { continue };
+                    let lower = display.to_lowercase();
+                    if query.terms.iter().all(|term| match term {
+                        Term::Word(term) | Term::Phrase(term) => lower.contains(term),
+                    }) {
+                        let hit = SessionHit { turn: turn.index, item, snippet: snippet(display, &query, 80) };
+                        if let Some(existing) = self.hits.iter_mut().find(|hit| (hit.turn, hit.item) == key) {
+                            *existing = hit;
+                        } else {
+                            self.hits.push(hit);
+                        }
+                    }
+                }
+            }
+            self.hits.sort_by_key(|hit| (hit.turn, hit.item));
+        }
         if self.hits.is_empty() {
             self.index = 0;
         } else if self.index >= self.hits.len() {
@@ -130,6 +162,25 @@ mod tests {
             context_updated_at: None,
             started_at: None,
             updated_at: None,
+        }
+    }
+
+    #[test]
+    fn searches_displayed_markdown_and_short_file_labels() {
+        let mut session = session();
+        let source = "a **bold** word in [source](file:///project/a.rs#L42)";
+        session.turns[0].items.push(TurnItem::AssistantMessage { text: source.into() });
+        let mut cache = MarkdownCache::default();
+        let mut frame = cache.begin(ThreadKey::of(&session));
+        cache.document(&mut frame, (0, 2), source).unwrap();
+
+        let mut bar = FindBar::default();
+        for query in [r#""a bold word""#, "a.rs:42"] {
+            bar.query = query.into();
+            bar.refresh_with_cache(Some(&session), Some(&cache));
+            let hit = bar.current().unwrap();
+            assert_eq!(hit.item, 2);
+            assert!(hit.snippet.contains("a bold word in a.rs:42"));
         }
     }
 

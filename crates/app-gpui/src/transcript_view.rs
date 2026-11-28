@@ -1,0 +1,337 @@
+use std::{rc::Rc, sync::Arc};
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    div, px, rgb, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled,
+};
+use hisyocode_core::agent::location::{unc_linux, Location};
+use hisyocode_core::session::Session;
+use pulldown_cmark::Alignment;
+
+use crate::{
+    prose::{OpenLink, Prose, RichText, SelectionHandle},
+    root::RootView,
+    theme::{self, Theme},
+    transcript_link::Target,
+    transcript_markdown::{Block, Document, Item, Line},
+};
+
+pub(crate) struct MarkdownView<'a> {
+    theme: Theme,
+    find_query: Option<&'a str>,
+    selection: SelectionHandle,
+    open: OpenLink,
+    mono: SharedString,
+}
+
+impl<'a> MarkdownView<'a> {
+    pub(crate) fn new(
+        session: &Session,
+        theme: Theme,
+        find_query: Option<&'a str>,
+        selection: SelectionHandle,
+        mono: SharedString,
+        cx: &Context<RootView>,
+    ) -> Self {
+        let entity = cx.entity().downgrade();
+        let cwd = session.cwd.clone();
+        let location = session
+            .location
+            .clone()
+            .or_else(|| {
+                let (distro, _) = unc_linux(&cwd.as_ref()?.to_string_lossy())?;
+                Some(Location::Wsl { distro })
+            })
+            .unwrap_or_default();
+        let open = Rc::new(
+            move |target: &Target, _: &mut gpui::Window, cx: &mut gpui::App| {
+                let _ = entity.update(cx, |root, cx| {
+                    root.last_error = match target {
+                        Target::Web(url) => hisyocode_core::sys::open_url(url),
+                        Target::File { path, line } => {
+                            root.open_transcript_file(path, *line, cwd.as_deref(), &location)
+                        }
+                    }
+                    .err();
+                    cx.notify();
+                });
+            },
+        );
+        Self {
+            theme,
+            find_query,
+            selection,
+            open,
+            mono,
+        }
+    }
+
+    pub(crate) fn render(&self, doc: &Document, key: (u32, usize), short: bool) -> Div {
+        let mut blocks = self.blocks(&doc.blocks, &doc.plain, &mut 0);
+        if short {
+            blocks = blocks.w_auto();
+        }
+        div()
+            .w_full()
+            .min_w_0()
+            .when(short, |row| row.w_auto())
+            .child(
+                div()
+                    .id(SharedString::from(format!("markdown-{}-{}", key.0, key.1)))
+                    .child(blocks),
+            )
+    }
+
+    fn blocks(&self, blocks: &[Block], plain: &Arc<str>, next: &mut usize) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(theme::SP_2)
+            .children(blocks.iter().map(|block| self.block(block, plain, next)))
+    }
+
+    fn block(&self, block: &Block, plain: &Arc<str>, next: &mut usize) -> Div {
+        let id = *next;
+        *next += 1;
+        let theme = self.theme;
+        let content = match block {
+            Block::Text { heading, lines } => div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .when(*heading > 0, |block| {
+                    block
+                        .mt_1()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(match heading {
+                            1 => theme::TEXT_XL,
+                            2 => theme::TEXT_LG,
+                            _ => theme::TEXT_BASE,
+                        })
+                })
+                .children(
+                    lines
+                        .iter()
+                        .enumerate()
+                        .map(|(i, line)| self.line(i, line, plain)),
+                ),
+            Block::Quote(blocks) => div()
+                .border_l_2()
+                .border_color(rgb(theme.fg[2]))
+                .pl_3()
+                .text_color(rgb(theme.fg[1]))
+                .child(self.blocks(blocks, plain, next)),
+            Block::List(items) => self.list(items, plain, next),
+            Block::Code {
+                language,
+                text,
+                lines,
+            } => self.code(language.as_deref(), text, lines, plain),
+            Block::Math(text) => crate::session_list::display_math(text, theme),
+            Block::Table {
+                align,
+                rows,
+                widths,
+            } => self.table(align, rows, widths, plain),
+            Block::Rule => div().my_2().h(px(1.)).bg(rgb(theme.line)),
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .child(div().id(("md-block", id)).child(content))
+    }
+
+    fn line(&self, id: usize, line: &Arc<Line>, plain: &Arc<str>) -> gpui::Stateful<Div> {
+        let theme = self.theme;
+        div().id(("md-line", id)).min_w_0().child(Prose::rich(
+            RichText {
+                line: line.clone(),
+                document: plain.clone(),
+                open: self.open.clone(),
+                selection: self.selection.clone(),
+                mono: self.mono.clone(),
+                theme,
+            },
+            crate::session_list::text_highlights(&line.text, theme, self.find_query),
+        ))
+    }
+
+    fn list(&self, items: &[Item], plain: &Arc<str>, next: &mut usize) -> Div {
+        let theme = self.theme;
+        let digits = items
+            .last()
+            .map_or(1, |item| item.marker.len().saturating_sub(1).max(1));
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .children(items.iter().map(|item| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(9. * digits as f32 + 7.))
+                            .text_right()
+                            .text_color(rgb(match item.checked {
+                                Some(true) => theme.accent,
+                                Some(false) => theme.fg[2],
+                                None => theme.fg[1],
+                            }))
+                            .child(item.checked.map_or_else(
+                                || item.marker.clone(),
+                                |checked| {
+                                    if checked {
+                                        "☑".into()
+                                    } else {
+                                        "☐".into()
+                                    }
+                                },
+                            )),
+                    )
+                    .child(self.blocks(&item.blocks, plain, next).flex_1())
+            }))
+    }
+
+    fn code(
+        &self,
+        language: Option<&str>,
+        text: &Arc<str>,
+        lines: &[Arc<Line>],
+        plain: &Arc<str>,
+    ) -> Div {
+        let theme = self.theme;
+        let copied = text.clone();
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(theme.line))
+            .text_size(theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[2]))
+            .child(language.unwrap_or("コード").to_owned())
+            .child(
+                div()
+                    .id("copy-code")
+                    .px_2()
+                    .rounded(theme::R_SM)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+                    .child("コピー")
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
+                    }),
+            );
+        let mut scroll = div()
+            .id("code-scroll")
+            .debug_selector(|| "transcript-code".into())
+            .flex()
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll();
+        scroll.style().restrict_scroll_to_axis = Some(true);
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .border_1()
+            .border_color(rgb(theme.line))
+            .rounded(theme::R_MD)
+            .bg(rgb(theme.log))
+            .child(toolbar)
+            .child(
+                scroll.child(
+                    div()
+                        .id("code-text")
+                        .debug_selector(|| "transcript-code-text".into())
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .min_w(gpui::relative(1.))
+                        .px_3()
+                        .py_2()
+                        .font_family(self.mono.clone())
+                        .text_size(theme::TEXT_XS)
+                        .whitespace_nowrap()
+                        .children(
+                            lines
+                                .iter()
+                                .enumerate()
+                                .map(|(i, line)| self.line(i, line, plain)),
+                        ),
+                ),
+            )
+    }
+
+    fn table(
+        &self,
+        align: &[Alignment],
+        rows: &[Vec<Arc<Line>>],
+        widths: &[f32],
+        plain: &Arc<str>,
+    ) -> Div {
+        let theme = self.theme;
+        let mut scroll = div()
+            .id("table-scroll")
+            .debug_selector(|| "transcript-table".into())
+            .flex()
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll();
+        scroll.style().restrict_scroll_to_axis = Some(true);
+        div().w_full().min_w_0().child(
+            scroll.child(
+                div()
+                    .id("table-grid")
+                    .debug_selector(|| "transcript-table-grid".into())
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .rounded(theme::R_MD)
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .children(rows.iter().enumerate().map(|(i, row)| {
+                        div()
+                            .flex()
+                            .when(i == 0, |header| {
+                                header.bg(rgb(theme.bg[2])).font_weight(FontWeight::BOLD)
+                            })
+                            .when(i > 0, |row| row.border_t_1().border_color(rgb(theme.line)))
+                            .children(row.iter().zip(align.iter().zip(widths)).enumerate().map(
+                                |(j, (cell, (alignment, width)))| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .w(px(*width))
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_1()
+                                        .when(j > 0, |cell| {
+                                            cell.border_l_1().border_color(rgb(theme.line))
+                                        })
+                                        .when(*alignment == Alignment::Right, |cell| {
+                                            cell.justify_end()
+                                        })
+                                        .when(*alignment == Alignment::Center, |cell| {
+                                            cell.justify_center()
+                                        })
+                                        .child(self.line(i * align.len() + j, cell, plain))
+                                },
+                            ))
+                    })),
+            ),
+        )
+    }
+}
