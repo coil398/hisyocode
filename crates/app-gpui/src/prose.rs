@@ -180,6 +180,7 @@ fn shape(
 pub(crate) struct Prose {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
+    transcript: Option<crate::root::TranscriptSpan>,
 }
 
 impl Prose {
@@ -191,7 +192,13 @@ impl Prose {
                 text.to_owned().into()
             },
             highlights,
+            transcript: None,
         }
+    }
+
+    pub(crate) fn selectable(mut self, span: crate::root::TranscriptSpan) -> Self {
+        self.transcript = Some(span);
+        self
     }
 }
 
@@ -278,7 +285,8 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) {
-        for (index, line) in lines.borrow().iter().enumerate() {
+        let lines = lines.borrow();
+        for (index, line) in lines.iter().enumerate() {
             let origin = bounds.origin + point(px(0.), *height * index as f32);
             if let Err(error) = line
                 .paint_background(origin, *height, window, cx)
@@ -286,6 +294,9 @@ impl Element for Prose {
             {
                 hisyocode_core::dlog::err("prose.paint", &error.to_string());
             }
+        }
+        if let Some(span) = &self.transcript {
+            span.paint_prose(bounds, &lines, *height, window, cx);
         }
     }
 }

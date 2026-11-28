@@ -3,6 +3,7 @@ use std::path::Path;
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, FontWeight, SharedString, Styled, Window, div, px, rgb};
+use crate::root::{TranscriptMessage, TranscriptText};
 use hisyocode_core::event_replay;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::tool_view::CommandStatus;
@@ -133,6 +134,7 @@ pub(crate) fn session_detail(
     expanded_groups: &BTreeSet<(u32, usize)>,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
+    let thread = ThreadKey::of(session);
     let theme = crate::theme::Theme::current();
     let mut body = div()
         .id("session-detail")
@@ -169,7 +171,7 @@ pub(crate) fn session_detail(
             let key = (turn.index, index);
             let hit = find_hit == Some(key);
             if !tool_context_item(item) {
-                body = append_turn_item(body, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), cx);
+                body = append_turn_item(body, &thread, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), cx);
                 continue;
             }
 
@@ -214,7 +216,7 @@ pub(crate) fn session_detail(
                         hit, find_query, theme, cx,
                     ))
                 } else {
-                    append_turn_item(group, turn.index, index, item, theme, hit, find_query, expanded, false, cx)
+                    append_turn_item(group, &thread, turn.index, index, item, theme, hit, find_query, expanded, false, cx)
                 };
             }
             body = body.child(group);
@@ -234,6 +236,7 @@ fn interrupted_message_index(turn: &hisyocode_core::session::Turn) -> Option<usi
 
 fn append_turn_item<E: ParentElement>(
     body: E,
+    thread: &ThreadKey,
     turn: u32,
     item_index: usize,
     item: &TurnItem,
@@ -269,11 +272,13 @@ fn append_turn_item<E: ParentElement>(
             } else {
                 "アシスタント"
             };
+            let selection = TranscriptText::new(TranscriptMessage(thread.clone(), turn, item_index), cx);
+            let content = message_content(&text, key, theme, find_query, &selection);
             body.child(message_bubble(
                 mine,
                 is_short_message(&text),
                 speaker_row(speaker, &text, turn, item_index, mine, theme, cx),
-                mark_hit(message_content(&text, key, theme, find_query), hit, theme),
+                mark_hit(selection.wrap(content, cx), hit, theme),
                 theme,
             ))
         }
@@ -314,12 +319,13 @@ fn message_content(
     key: (u32, usize),
     theme: crate::theme::Theme,
     find_query: Option<&str>,
+    selection: &TranscriptText,
 ) -> gpui::Div {
     if is_short_message(text) {
-        prose_line(text.trim(), theme, find_query)
+        selectable_prose(text.trim(), theme, find_query, Some(selection))
             .w_auto()
     } else {
-        markdown_blocks(text, key, theme, find_query)
+        markdown_blocks(text, key, theme, find_query, selection)
     }
 }
 
@@ -422,9 +428,9 @@ fn tool_row(
             move |root| root.toggle_tool(turn, index),
         ));
     if open {
-        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &title, theme, find_query));
+        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &title, theme, find_query, None));
         if let Some(output) = output.filter(|output| !output.is_empty()) {
-            row = row.child(code_block(format!("tool-output-{turn}-{index}"), None, output, theme, find_query));
+            row = row.child(code_block(format!("tool-output-{turn}-{index}"), None, output, theme, find_query, None));
         }
     }
     mark_hit(row, hit, theme)
@@ -547,16 +553,29 @@ fn highlight_line(
     line: &str,
     theme: crate::theme::Theme,
     find_query: Option<&str>,
+    selection: Option<&TranscriptText>,
 ) -> gpui::Div {
-    div().w_full().min_w_0().whitespace_normal().child(
-        gpui::StyledText::new(if line.is_empty() { " ".to_owned() } else { line.to_owned() })
-            .with_highlights(text_highlights(line, theme, find_query)),
-    )
+    let text = gpui::StyledText::new(if line.is_empty() { " ".to_owned() } else { line.to_owned() })
+        .with_highlights(text_highlights(line, theme, find_query));
+    let layout = text.layout().clone();
+    div().relative().w_full().min_w_0().whitespace_normal().child(text)
+        .when_some(selection, |row, selection| row.child(selection.span(line).styled(layout)))
 }
 
 pub(crate) fn prose_line(line: &str, theme: crate::theme::Theme, find_query: Option<&str>) -> gpui::Div {
-    div().w_full().min_w_0().whitespace_normal()
-        .child(crate::prose::Prose::new(line, text_highlights(line, theme, find_query)))
+    selectable_prose(line, theme, find_query, None)
+}
+
+fn selectable_prose(
+    line: &str, theme: crate::theme::Theme, find_query: Option<&str>, selection: Option<&TranscriptText>,
+) -> gpui::Div {
+    let prose = crate::prose::Prose::new(line, text_highlights(line, theme, find_query));
+    let prose = if let Some(selection) = selection {
+        prose.selectable(selection.span(line))
+    } else {
+        prose
+    };
+    div().w_full().min_w_0().whitespace_normal().child(prose)
 }
 
 fn text_highlights(
@@ -576,12 +595,23 @@ fn text_highlights(
 }
 
 pub(crate) fn stacked_text(text: &str, theme: crate::theme::Theme, find_query: Option<&str>) -> gpui::Div {
+    selectable_stacked(text, theme, find_query, None)
+}
+
+fn selectable_stacked(
+    text: &str, theme: crate::theme::Theme, find_query: Option<&str>, selection: Option<&TranscriptText>,
+) -> gpui::Div {
     div()
         .flex()
         .flex_col()
         .w_full()
         .min_w(px(0.))
-        .children(text.split('\n').map(|line| prose_line(line, theme, find_query)))
+        .children(text.split('\n').enumerate().map(|(index, line)| {
+            if let Some(selection) = selection.filter(|_| index > 0) {
+                selection.separator("\n");
+            }
+            selectable_prose(line, theme, find_query, selection)
+        }))
 }
 
 fn markdown_blocks(
@@ -589,6 +619,7 @@ fn markdown_blocks(
     (turn, item): (u32, usize),
     theme: crate::theme::Theme,
     find_query: Option<&str>,
+    selection: &TranscriptText,
 ) -> gpui::Div {
     use hisyocode_core::markdown::Block;
     div()
@@ -598,18 +629,23 @@ fn markdown_blocks(
         .min_w_0()
         .gap(crate::theme::SP_2)
         .children(hisyocode_core::markdown::parse(text).into_iter().enumerate().map(
-            move |(index, block)| match block {
-                Block::Heading { level, text } => math_paragraph(&text, theme, find_query)
-                    .mt_1()
-                    .text_size(if level <= 2 { crate::theme::TEXT_LG } else { crate::theme::TEXT_BASE })
-                    .font_weight(FontWeight::BOLD),
-                Block::Paragraph(text) => math_paragraph(&text, theme, find_query),
-                Block::List(items) => markdown_list(items.into_iter().map(|item| ("•".into(), item)), theme, find_query),
-                Block::OrderedList(items) => markdown_list(items, theme, find_query),
-                Block::Code { lang, text } => {
-                    code_block(format!("code-{turn}-{item}-{index}"), lang, &text, theme, find_query)
+            |(index, block)| {
+                if index > 0 {
+                    selection.separator("\n\n");
                 }
-                Block::Math { text, .. } => display_math(&text, theme),
+                match block {
+                    Block::Heading { level, text } => math_paragraph(&text, theme, find_query, selection)
+                        .mt_1()
+                        .text_size(if level <= 2 { crate::theme::TEXT_LG } else { crate::theme::TEXT_BASE })
+                        .font_weight(FontWeight::BOLD),
+                    Block::Paragraph(text) => math_paragraph(&text, theme, find_query, selection),
+                    Block::List(items) => markdown_list(items.into_iter().map(|item| ("•".into(), item)), theme, find_query, selection),
+                    Block::OrderedList(items) => markdown_list(items, theme, find_query, selection),
+                    Block::Code { lang, text } => {
+                        code_block(format!("code-{turn}-{item}-{index}"), lang, &text, theme, find_query, Some(selection))
+                    }
+                    Block::Math { text, .. } => selection.span(&text).atom(display_math(&text, theme)),
+                }
             },
         ))
 }
@@ -618,12 +654,18 @@ fn markdown_list(
     items: impl IntoIterator<Item = (String, String)>,
     theme: crate::theme::Theme,
     find_query: Option<&str>,
+    selection: &TranscriptText,
 ) -> gpui::Div {
     div().flex().flex_col().w_full().min_w_0().gap_1().pl_2()
-        .children(items.into_iter().map(|(marker, item)| {
+        .children(items.into_iter().enumerate().map(|(index, (marker, item))| {
+            if index > 0 {
+                selection.separator("\n");
+            }
+            let marker_span = selection.span(&marker);
+            selection.separator(" ");
             div().flex().items_start().gap_2().w_full().min_w_0()
-                .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(marker))
-                .child(math_paragraph(&item, theme, find_query).flex_1())
+                .child(marker_span.atom(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(marker)))
+                .child(math_paragraph(&item, theme, find_query, selection).flex_1())
         }))
 }
 
@@ -633,6 +675,7 @@ fn code_block(
     text: &str,
     theme: crate::theme::Theme,
     find_query: Option<&str>,
+    selection: Option<&TranscriptText>,
 ) -> gpui::Div {
     let mut block = div()
         .flex().flex_col().w_full().min_w_0()
@@ -651,8 +694,11 @@ fn code_block(
     block.child(scroll.child(
         div().id("code-text").debug_selector(|| "transcript-code-text".into())
             .flex().flex_col().flex_shrink_0().min_w(gpui::relative(1.)).px_3().py_2()
-            .children(text.split('\n').map(|line| {
-                highlight_line(line, theme, find_query).whitespace_nowrap().w_auto()
+            .children(text.split('\n').enumerate().map(|(index, line)| {
+                if let Some(selection) = selection.filter(|_| index > 0) {
+                    selection.separator("\n");
+                }
+                highlight_line(line, theme, find_query, selection).whitespace_nowrap().w_auto()
             })),
     ))
 }
@@ -705,7 +751,7 @@ fn file_change_text(path: &Path, additions: Option<u32>, deletions: Option<u32>)
 }
 
 
-fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&str>) -> gpui::Div {
+fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&str>, selection: &TranscriptText) -> gpui::Div {
     use hisyocode_core::markdown::MathPart;
     let parts = hisyocode_core::markdown::math_parts(text);
     if !parts.iter().any(|part| matches!(part, MathPart::Math { .. })) {
@@ -716,7 +762,7 @@ fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&st
                 MathPart::Math { text, .. } => text,
             })
             .collect();
-        return stacked_text(&text, theme, find_query);
+        return selectable_stacked(&text, theme, find_query, Some(selection));
     }
     let mut col = div().flex().flex_col().w_full().min_w(px(0.));
     let mut inline: Option<gpui::Div> = None;
@@ -726,6 +772,7 @@ fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&st
             MathPart::Text(body) => {
                 for (line_i, line) in body.split('\n').enumerate() {
                     if line_i > 0 {
+                        selection.separator("\n");
                         col = flush_math_inline(col, &mut inline);
                     }
                     if !line.is_empty() {
@@ -734,7 +781,7 @@ fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&st
                             div()
                                 .id(SharedString::from(format!("math-text-{index}-{line_i}")))
                                 .max_w_full().min_w(px(0.))
-                                .child(prose_line(line, theme, find_query)),
+                                .child(selectable_prose(line, theme, find_query, Some(selection))),
                         ));
                     }
                 }
@@ -743,8 +790,12 @@ fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&st
                 if body.is_empty() {
                     continue;
                 }
-                let expr = math_view(&hisyocode_core::math::parse_tex(&body), theme);
                 if display {
+                    selection.separator("\n");
+                }
+                let expr = selection.span(&body).atom(math_view(&hisyocode_core::math::parse_tex(&body), theme));
+                if display {
+                    selection.separator("\n");
                     col = flush_math_inline(col, &mut inline);
                     col = col.child(
                         div()

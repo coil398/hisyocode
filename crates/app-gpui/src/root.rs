@@ -69,7 +69,7 @@ use file_preview::PreviewLines;
 
 #[path = "text_input.rs"]
 mod text_input;
-pub(crate) use text_input::{InputField, TextInput, input_field};
+pub(crate) use text_input::{InputField, TextInput, TranscriptMessage, TranscriptSpan, TranscriptText, input_field, settings_filter_field};
 
 struct QueueEdit {
     key: ThreadKey,
@@ -1294,9 +1294,9 @@ impl RootView {
         self.find.refresh(self.list.selected_session());
     }
 
-    fn on_window_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    fn on_window_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
         let stroke = keystroke_label(&event.keystroke);
-        if self.workspace_editor_key(&stroke, cx) {
+        if self.on_text_edit_key(&stroke, window, cx) || self.workspace_editor_key(&stroke) {
             return true;
         }
         if self.focus == Focus::Terminal && self.terminal_input_focused() {
@@ -1316,40 +1316,11 @@ impl RootView {
                 _ => {}
             }
         }
-        if (matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch) || self.composer_menu.is_some()
-            || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile))
-            || (self.focus == Focus::LoginTerminal && self.terminal_input_focused()))
-            && matches!(stroke.as_str(), "ctrl-v" | "cmd-v") {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.type_text(&text);
-            }
-            return true;
-        }
-        if self.pending_confirm.is_none() && self.input_target() == Some(InputField::Composer)
+        if self.focus == Focus::LoginTerminal && self.terminal_input_focused()
             && matches!(stroke.as_str(), "ctrl-v" | "cmd-v")
         {
-            #[cfg(windows)]
-            let item = crate::windows_clipboard::read_image().or_else(|| cx.read_from_clipboard());
-            #[cfg(not(windows))]
-            let item = cx.read_from_clipboard();
-            if let Some(item) = item {
-                let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-                let images_supported = self.composer_supports_images();
-                if !images_supported {
-                    if let Some(text) = item.text() {
-                        self.type_text(&text);
-                        return true;
-                    }
-                }
-                match self.composer.attach_clipboard(&home, &item, images_supported) {
-                    Ok(false) => {
-                        if let Some(text) = item.text() {
-                            self.type_text(&text);
-                        }
-                    }
-                    Ok(true) => self.last_error = None,
-                    Err(error) => self.last_error = Some(error),
-                }
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.type_text(&text);
             }
             return true;
         }
@@ -4360,7 +4331,7 @@ impl RootView {
         self.focus = Focus::Composer;
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_detail(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         {
             let key = self.displayed_key().map(|key| key.0);
             let offset: f32 = self.detail_scroll.offset().y.into();
@@ -4372,6 +4343,7 @@ impl RootView {
         let mut detail = div()
             .id("detail")
             .debug_selector(|| "detail".into())
+            .track_focus(&self.transcript_focus(cx))
             .tab_group()
             .flex().flex_col().flex_1().items_center()
             .w_full().min_w_0().min_h_0().overflow_x_hidden().overflow_y_scroll()
@@ -5558,7 +5530,7 @@ impl Render for RootView {
                 }
                 let submit = event.keystroke.key == "enter" && this.palette.open;
                 let copy_ref = submit && this.palette.selected_item().is_some_and(|item| item.id == "thread.copyRef");
-                if this.on_window_key(event, cx) {
+                if this.on_window_key(event, window, cx) {
                     cx.stop_propagation();
                 }
                 if submit && !this.palette.open && this.last_error.is_none() {
@@ -5663,6 +5635,8 @@ impl Render for RootView {
                 )
             })
             .child(crate::mcp_settings::approval(self, theme, cx))
+            .child(self.text_mouse_capture(cx))
+            .children(self.render_text_edit_menu(cx))
     }
 }
 

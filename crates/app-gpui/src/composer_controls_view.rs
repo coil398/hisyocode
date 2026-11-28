@@ -894,10 +894,7 @@ impl RootView {
                     InputField::Model
                 } else {
                     InputField::Folder
-                }, query, placeholder, cx)
-                .when(!query.is_empty() && self.picker.selected_all && !self.is_composing(), |text| {
-                    text.bg(rgb(theme.bg[2]))
-                }),
+                }, query, placeholder, cx),
             )
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 root.picker.focus = PickerFocus::Search;

@@ -21,7 +21,6 @@ pub(super) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
 pub(super) struct WorkspaceEditor {
     pub(super) draft: Workspace,
     pub(super) picking_extra: bool,
-    pub(super) selected_name: bool,
     error: Option<String>,
 }
 
@@ -343,7 +342,7 @@ impl RootView {
         Ok(())
     }
 
-    pub(super) fn workspace_editor_key(&mut self, stroke: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn workspace_editor_key(&mut self, stroke: &str) -> bool {
         if self.workspace_editor.is_none() || self.composer_menu.is_some() {
             return false;
         }
@@ -354,22 +353,6 @@ impl RootView {
                     if let Some(editor) = &mut self.workspace_editor {
                         editor.error = Some(error);
                     }
-                }
-            }
-            "ctrl-v" | "cmd-v" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.type_text(&text);
-                }
-            }
-            "ctrl-a" | "cmd-a" => {
-                self.workspace_editor.as_mut().unwrap().selected_name = true;
-            }
-            "backspace" => {
-                let editor = self.workspace_editor.as_mut().unwrap();
-                if std::mem::take(&mut editor.selected_name) {
-                    editor.draft.name.clear();
-                } else {
-                    editor.draft.name.pop();
                 }
             }
             _ => return false,
@@ -450,8 +433,7 @@ impl RootView {
                 .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" }))
                 .child(div().flex_shrink_0().px_2().py_1().rounded(crate::theme::R_SM).border_1().border_color(rgb(theme.line))
-                    .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)
-                        .when(editor.selected_name, |text| text.bg(rgb(theme.bg[2])))))
+                    .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)))
                 .child(div().relative().flex_shrink_0()
                     .child(toolbar_button("workspace-location", &format!("{location} ▾"), "場所を選ぶ", theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {

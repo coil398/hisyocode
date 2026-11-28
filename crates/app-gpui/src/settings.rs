@@ -19,7 +19,7 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, Context, SharedString};
 
 use crate::qr;
-use crate::root::{input_field, Focus, InputField, RootView};
+use crate::root::{input_field, settings_filter_field, Focus, InputField, RootView};
 use crate::theme::Theme;
 
 const DEFAULT_PORT: u16 = 17_475;
@@ -1345,14 +1345,7 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
     div().id(SharedString::from(selector.clone())).debug_selector(move || selector.clone()).h(px(34.)).px_2()
         .flex().items_center().cursor_text().border_1().rounded(crate::theme::R_SM)
         .border_color(rgb(if active { theme.ring } else { theme.line }))
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, _, window, cx| {
-            root.settings.search_focused = false;
-            root.settings.focused_filter = Some(id.clone());
-            root.focus = Focus::Settings;
-            root.ensure_focus(cx).focus(window);
-            cx.notify();
-        }))
-        .child(input_field(&root.text_input, InputField::SettingsFilter, query, "モデルを絞り込む", cx))
+        .child(settings_filter_field(&root.text_input, &id, query, cx))
 }
 
 fn model_visibility_groups(
