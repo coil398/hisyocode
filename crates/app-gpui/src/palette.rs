@@ -546,6 +546,7 @@ mod tests {
                     text: text.to_string(),
                 }],
                 usage: None,
+                tool_updates: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             }],

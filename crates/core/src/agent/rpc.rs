@@ -54,11 +54,19 @@ impl std::error::Error for RpcError {}
 pub enum Incoming {
     Notification { method: String, params: Option<Value> },
     Request { id: Value, method: String, params: Option<Value> },
+    Response { id: u64, result: Result<Value, RpcError> },
     Closed { code: Option<i32>, stderr_tail: String },
 }
 
+type Reply = Result<Value, RpcError>;
+
+enum ReplyTo {
+    Waiter(Sender<Reply>),
+    Incoming,
+}
+
 struct Pending {
-    map: HashMap<u64, Sender<Result<Value, RpcError>>>,
+    map: HashMap<u64, ReplyTo>,
     cancelled: HashSet<u64>,
 }
 
@@ -121,29 +129,8 @@ impl RpcClient {
     }
 
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, RpcError> {
-        if method.contains('\n') {
-            return Err(RpcError::Protocol { message: "method contains newline".into() });
-        }
-        if self.shared.closed.load(Ordering::Acquire) {
-            return Err(RpcError::Closed);
-        }
-        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let line = encode(&OutReq {
-            jsonrpc: jsonrpc_field(self.shared.style),
-            id,
-            method,
-            params: &params,
-        })?;
         let (tx, rx) = mpsc::channel();
-        {
-            let mut pending = lock(&self.shared.pending);
-            pending.map.insert(id, tx);
-        }
-        if let Err(err) = self.send_raw(&line) {
-            let mut pending = lock(&self.shared.pending);
-            pending.map.remove(&id);
-            return Err(err);
-        }
+        let id = self.send_request(method, params, ReplyTo::Waiter(tx))?;
         match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
@@ -155,6 +142,43 @@ impl RpcClient {
             }
             Err(RecvTimeoutError::Disconnected) => Err(RpcError::Closed),
         }
+    }
+
+    pub fn request_until_closed(&self, method: &str, params: Value) -> Reply {
+        let (tx, rx) = mpsc::channel();
+        self.send_request(method, params, ReplyTo::Waiter(tx))?;
+        rx.recv().unwrap_or(Err(RpcError::Closed))
+    }
+
+    /// Deliver the reply in wire order with notifications and requests.
+    pub fn request_stream(&self, method: &str, params: Value) -> Result<u64, RpcError> {
+        self.send_request(method, params, ReplyTo::Incoming)
+    }
+
+    fn send_request(&self, method: &str, params: Value, reply: ReplyTo) -> Result<u64, RpcError> {
+        if method.contains('\n') {
+            return Err(RpcError::Protocol { message: "method contains newline".into() });
+        }
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let line = encode(&OutReq {
+            jsonrpc: jsonrpc_field(self.shared.style),
+            id,
+            method,
+            params: &params,
+        })?;
+        {
+            let mut pending = lock(&self.shared.pending);
+            if self.shared.closed.load(Ordering::Acquire) {
+                return Err(RpcError::Closed);
+            }
+            pending.map.insert(id, reply);
+        }
+        if let Err(err) = self.send_raw(&line) {
+            let mut pending = lock(&self.shared.pending);
+            pending.map.remove(&id);
+            return Err(err);
+        }
+        Ok(id)
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<(), RpcError> {
@@ -330,7 +354,12 @@ fn dispatch_loop(lines: Receiver<ProcLine>, shared: Arc<RpcShared>, proc: Arc<Ch
                 finish_closed(&shared, &proc, code);
                 break;
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(code) = proc.reaped_code() {
+                    finish_closed(&shared, &proc, code);
+                    break;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 let code = proc.reaped_code().unwrap_or(None);
                 finish_closed(&shared, &proc, code);
@@ -370,8 +399,12 @@ fn complete(shared: &RpcShared, id: u64, body: Result<Value, RpcError>) {
             None
         }
     };
-    if let Some(tx) = tx {
-        let _ = tx.send(body);
+    match tx {
+        Some(ReplyTo::Waiter(tx)) => { let _ = tx.send(body); }
+        Some(ReplyTo::Incoming) => {
+            let _ = shared.incoming_tx.send(Incoming::Response { id, result: body });
+        }
+        None => {}
     }
 }
 
@@ -384,8 +417,10 @@ fn finish_closed(shared: &RpcShared, proc: &ChildProc, code: Option<i32>) {
         pending.cancelled.clear();
         pending.map.drain().map(|(_, tx)| tx).collect()
     };
-    for tx in waiters {
-        let _ = tx.send(Err(RpcError::Closed));
+    for reply in waiters {
+        if let ReplyTo::Waiter(tx) = reply {
+            let _ = tx.send(Err(RpcError::Closed));
+        }
     }
     let tail = proc.stderr_tail();
     let _ = shared.incoming_tx.send(Incoming::Closed { code, stderr_tail: tail });
@@ -644,7 +679,7 @@ done
                     closed += 1;
                     break;
                 }
-                Incoming::Notification { .. } | Incoming::Request { .. } => {}
+                Incoming::Notification { .. } | Incoming::Request { .. } | Incoming::Response { .. } => {}
             }
         }
         assert!(matches!(worker.join().unwrap().unwrap_err(), RpcError::Closed));

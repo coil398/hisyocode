@@ -345,6 +345,7 @@ fn fixture_session_with_items(
             completed_at: None,
             items,
             usage: None,
+            tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         }],

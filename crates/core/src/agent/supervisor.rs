@@ -537,6 +537,20 @@ impl Supervisor {
         live.steer(text)
     }
 
+    pub fn steer_prompt(&self, thread_id: &ThreadId, parts: &[super::PromptPart]) -> Result<(), AgentError> {
+        let (provider, live) = self.running_with_provider(thread_id)?;
+        if !self.caps(&provider)?.steer {
+            return Err(AgentError::Unsupported { op: "steer".into() });
+        }
+        live.steer_prompt(parts)?;
+        for part in parts {
+            if let super::PromptPart::LocalImage { path } = part {
+                deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
+            }
+        }
+        Ok(())
+    }
+
     pub fn interrupt(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
         let (provider, live) = self.running_with_provider(thread_id)?;
         if !self.caps(&provider)?.interrupt {
@@ -640,6 +654,10 @@ impl Supervisor {
         let guard = self.lock();
         find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
             .map(|session| session.pending.clone())
+    }
+
+    pub fn status(&self, thread_id: &ThreadId) -> Option<SessionStatus> {
+        find(&self.lock().sessions, thread_id).map(|session| session.status)
     }
 
     pub(crate) fn subscribe_to_history(&self, base: std::path::PathBuf) {
@@ -883,6 +901,9 @@ fn apply(session: &mut SessionRec, event: &AgentEvent) {
         AgentEvent::Status { status } if !session.status.is_exited() => {
             session.status = SessionStatus::from_run(*status);
         }
+        AgentEvent::TurnStarted { .. } if !session.status.is_exited() => {
+            session.status = SessionStatus::Running;
+        }
         AgentEvent::Approval { request } => {
             session.pending.insert(request.id.clone());
         }
@@ -891,6 +912,9 @@ fn apply(session: &mut SessionRec, event: &AgentEvent) {
         }
         AgentEvent::TurnCompleted { .. } => {
             session.pending.clear();
+            if !session.status.is_exited() {
+                session.status = SessionStatus::Idle;
+            }
         }
         AgentEvent::Exited { code } => {
             session.status = SessionStatus::Exited { code: *code };
@@ -1053,7 +1077,7 @@ mod tests {
         assert_eq!(info.len(), 1);
         assert_eq!(info[0].native_session_id.as_deref(), Some("native-1"));
         assert_eq!(info[0].provider, provider());
-        assert_eq!(info[0].status, SessionStatus::Running);
+        assert_eq!(info[0].status, SessionStatus::Idle);
         let window = sup.events_since(&id, 1).unwrap();
         assert!(!window.truncated);
         assert_eq!(window.events[0].seq, 2);

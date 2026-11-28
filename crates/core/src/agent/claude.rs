@@ -721,7 +721,17 @@ fn pump(
     state: Arc<Mutex<LiveState>>,
     events: Sender<AgentEvent>,
 ) {
-    for item in incoming {
+    loop {
+        let item = match incoming.recv_timeout(Duration::from_millis(250)) {
+            Ok(item) => item,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let Some(code) = proc.reaped_code() else { continue };
+                ProcLine::Closed { code }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                ProcLine::Closed { code: proc.reaped_code().flatten() }
+            }
+        };
         match item {
             ProcLine::Line(line) => match serde_json::from_str::<Value>(&line) {
                 Ok(value) => handle_line(&value, &proc, &state, &events),
@@ -1208,7 +1218,7 @@ fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sende
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.clone(),
             item_id,
-            phase: ItemPhase::Completed,
+            phase: ItemPhase::Started,
             kind,
             text: bound(&text, ITEM_TEXT_MAX_BYTES),
                     exit_code: None,
@@ -1224,6 +1234,10 @@ fn tool_item(name: &str, input: &Value) -> (ItemKind, String) {
             .and_then(Value::as_str)
             .unwrap_or(name);
         return (ItemKind::Command, cmd.to_string());
+    }
+    if name == "Read" {
+        let path = input["file_path"].as_str().unwrap_or(name);
+        return (ItemKind::FileRead, path.to_string());
     }
     if matches!(
         name,
@@ -1251,65 +1265,52 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
     let Some(Value::Array(blocks)) = message.get("content") else {
         return Mapped::None;
     };
-    let mut texts = Vec::new();
-    let mut item_id = value
-        .get("uuid")
-        .and_then(Value::as_str)
-        .unwrap_or("tool-result")
-        .to_string();
-    let mut any = false;
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-            continue;
-        }
-        any = true;
-        if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
-            item_id = id.to_string();
-        }
-        if let Some(t) = block.get("content").and_then(Value::as_str) {
-            texts.push(t.to_string());
-        } else if let Some(Value::Array(parts)) = block.get("content") {
-            for part in parts {
-                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    texts.push(t.to_string());
-                }
-            }
-        }
-    }
-    if !any {
-        return Mapped::None;
-    }
-    let summary = bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES);
-    let event = AgentEvent::Item {
-        turn_id: turn_id_of(value, state),
-        item_id: item_id.clone(),
-        phase: ItemPhase::Completed,
-        kind: ItemKind::Other { name: "tool_result".into() },
-        text: summary.clone(),
-        exit_code: None,
-        outcome: None,
-    };
+    let turn_id = turn_id_of(value, state);
     let mut state = lock(state);
     let result = value.get("tool_use_result").or_else(|| value.get("toolUseResult"));
-    if state.agent_tools.contains_key(&item_id) {
-        if let Some(result) = result.filter(|result| result["isAsync"] == true) {
-            state.agent_tools.insert(item_id.clone(), false);
-            if let Some(task) = result["agentId"].as_str() {
-                state.task_ids.insert(task.into(), item_id);
+    let mut events = Vec::new();
+    for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
+        let item_id = block["tool_use_id"].as_str()
+            .or_else(|| value["uuid"].as_str()).unwrap_or("tool-result").to_owned();
+        let content = &block["content"];
+        let text = content.as_str().map(str::to_owned).unwrap_or_else(|| {
+            content.as_array().into_iter().flatten()
+                .filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n")
+        });
+        let summary = bound(&text, ITEM_TEXT_MAX_BYTES);
+        let failed = block["is_error"] == true;
+        events.push(AgentEvent::Item {
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::Other { name: "tool_result".into() },
+            text: summary.clone(),
+            exit_code: None,
+            outcome: failed.then_some(super::ItemOutcome::Failed),
+        });
+        if state.agent_tools.contains_key(&item_id) {
+            if let Some(result) = result.filter(|result| result["isAsync"] == true) {
+                state.agent_tools.insert(item_id.clone(), false);
+                if let Some(task) = result["agentId"].as_str() {
+                    state.task_ids.insert(task.into(), item_id);
+                }
+                continue;
             }
-            return Mapped::Event(event);
+        }
+        if state.agent_tools.get(&item_id) == Some(&true)
+            && !state.task_ids.values().any(|id| id == &item_id)
+        {
+            let status = if failed { crate::subagents::Status::Attention } else { crate::subagents::Status::Completed };
+            events.push(AgentEvent::Subagent {
+                id: item_id, title: None, status, summary, started: false,
+            });
         }
     }
-    if state.agent_tools.get(&item_id) == Some(&true)
-        && !state.task_ids.values().any(|id| id == &item_id)
-    {
-        let failed = blocks.iter().any(|block| block["tool_use_id"] == item_id && block["is_error"] == true);
-        let status = if failed { crate::subagents::Status::Attention } else { crate::subagents::Status::Completed };
-        return Mapped::Events(vec![event, AgentEvent::Subagent {
-            id: item_id, title: None, status, summary, started: false,
-        }]);
+    match events.len() {
+        0 => Mapped::None,
+        1 => Mapped::Event(events.remove(0)),
+        _ => Mapped::Events(events),
     }
-    Mapped::Event(event)
 }
 
 fn handle_stream(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {

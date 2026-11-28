@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::scan::{
@@ -76,10 +77,37 @@ pub struct Turn {
     pub started_at: Option<Timestamp>,
     pub completed_at: Option<Timestamp>,
     pub items: Vec<TurnItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_updates: BTreeMap<usize, ToolUpdate>,
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reported_usage: Vec<ReportedUsage>,
     pub checkpoint: Option<CheckpointRef>,
+}
+
+/// The last lifecycle event per tool, indexed by its position in `Turn::items`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUpdate {
+    pub(crate) order: usize,
+    pub(crate) finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operation: Option<ToolOperation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ToolOperation {
+    Command,
+    Edit,
+    Read,
+    Tool,
+}
+
+impl Turn {
+    pub(crate) fn prepend_user_message(&mut self, text: String) {
+        self.items.insert(0, TurnItem::UserMessage { text });
+        self.tool_updates = std::mem::take(&mut self.tool_updates).into_iter()
+            .map(|(index, update)| (index + 1, update)).collect();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +118,12 @@ pub enum TurnStatus {
     Failed(ErrorClass),
     WaitingApproval,
     Unknown,
+}
+
+impl TurnStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::WaitingApproval)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +811,7 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 completed_at,
                 items,
                 usage,
+                tool_updates: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             }
@@ -942,6 +977,7 @@ fn turn_from_group(
         completed_at,
         items,
         usage: None,
+        tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }
@@ -1012,6 +1048,7 @@ fn synthetic_turn(index: u32, at: u64, items: Vec<TurnItem>) -> Turn {
         completed_at: None,
         items,
         usage: None,
+        tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }

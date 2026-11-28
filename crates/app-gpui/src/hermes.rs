@@ -93,6 +93,14 @@ impl HermesPanel {
         self.row(id).map_or("Hermes", |row| row.title.as_str())
     }
 
+    pub(super) fn transcript(&self) -> Option<&Session> {
+        self.transcript.as_ref()
+    }
+
+    pub(super) fn can_interrupt(&self) -> bool {
+        self.caps.interrupt && matches!(self.status, Some(Status::Connected(_)))
+    }
+
     fn refresh_detail(&mut self) {
         self.transcript = self
             .detail
@@ -651,6 +659,10 @@ impl RootView {
         } else {
             crate::session_list::RowStatus::Completed
         };
+        let activity = self.hermes.transcript().filter(|session| session.id.0 == id)
+            .and_then(crate::session_list::session_activity)
+            .map(|activity| activity.label(true))
+            .or_else(|| row.tool_activity.clone());
         div()
             .id(SharedString::from(format!("hermes-row-{id}")))
             .flex()
@@ -677,12 +689,12 @@ impl RootView {
                     .text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.fg[1]))
                     .child(crate::theme::dot(theme.status_bar(tone.tone())))
-                    .child(crate::theme::single_line(format!(
+                    .child(crate::theme::single_line(activity.unwrap_or_else(|| format!(
                         "{} · {} · {}",
                         row.source_label(),
                         row.status_label(),
                         activity_label(row.activity)
-                    ))),
+                    )))),
             )
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.last_error = root.select_hermes(id.clone(), true).err();
@@ -728,7 +740,8 @@ impl RootView {
                     }),
             )
             .when(
-                self.hermes.caps.interrupt && row.is_some_and(|row| row.running || row.waiting),
+                self.progress_turn().is_none() && self.hermes.can_interrupt()
+                    && row.is_some_and(|row| row.running || row.waiting),
                 |bar| {
                     bar.child(button(
                         cx,
@@ -805,6 +818,7 @@ impl RootView {
                 None,
                 &self.expanded_tools,
                 &self.expanded_tool_groups,
+                &self.expanded_reasoning,
                 cx,
             ))
             .into_any_element()

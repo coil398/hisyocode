@@ -1,6 +1,135 @@
 //! ツール呼び出しの要約と、実行中の出力表示。
 
-use crate::session::{CommandEnd, TurnItem};
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use crate::session::{CommandEnd, ToolOperation as Operation, Turn, TurnItem};
+
+pub fn is_tool(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Command { .. } | TurnItem::FileChange { .. }
+        | TurnItem::McpCall { .. } | TurnItem::OtherTool { .. })
+}
+
+pub struct Activity<'a> {
+    pub(crate) operation: Operation,
+    pub(crate) target: std::borrow::Cow<'a, str>,
+    pub(crate) running: bool,
+}
+
+impl Activity<'_> {
+    pub fn label(&self, short: bool) -> String {
+        let action = match (self.operation, self.running) {
+            (Operation::Command, true) => "実行中",
+            (Operation::Command, false) => "実行した",
+            (Operation::Edit, true) => "編集中",
+            (Operation::Edit, false) => "編集した",
+            (Operation::Read, true) => "読んでいる",
+            (Operation::Read, false) => "読んだ",
+            (Operation::Tool, true) => "使用中",
+            (Operation::Tool, false) => "使った",
+        };
+        let target = self.target.lines().next().unwrap_or("").trim();
+        let target = if short && matches!(self.operation, Operation::Edit | Operation::Read) {
+            target.rsplit(['/', '\\']).next().unwrap_or(target)
+        } else {
+            target
+        };
+        if target.is_empty() {
+            action.to_owned()
+        } else if short {
+            format!("{action} {target}")
+        } else {
+            format!("{action}: {target}")
+        }
+    }
+}
+
+/// Prefer a tool still in flight, then the last completed one, by update order.
+pub fn current_activity(turn: &Turn, range: Range<usize>) -> Option<Activity<'_>> {
+    let mut latest: Option<(_, &TurnItem, _)> = None;
+    for (offset, item) in turn.items.get(range.clone())?.iter().enumerate() {
+        let index = range.start + offset;
+        if !is_tool(item) {
+            continue;
+        }
+        let update = turn.tool_updates.get(&index);
+        let finished = update.map_or_else(|| {
+            !matches!(item, TurnItem::Command { exit_code, end, .. }
+                if command_status(*exit_code, *end) == CommandStatus::Running)
+        }, |update| update.finished);
+        let running = !finished && turn.status.is_active();
+        if !running && !finished {
+            continue;
+        }
+        let rank = (running, update.is_some(), update.map_or(index, |update| update.order), index);
+        if latest.as_ref().is_none_or(|(previous, ..)| rank > *previous) {
+            latest = Some((rank, item, update.and_then(|update| update.operation)));
+        }
+    }
+    let (rank, item, operation_override) = latest?;
+    let (operation, target) = match item {
+        TurnItem::Command { command, .. } => (Operation::Command, command.as_str().into()),
+        TurnItem::FileChange { path, .. } => (Operation::Edit, path.to_string_lossy()),
+        TurnItem::McpCall { server, tool } => (Operation::Tool, format!("{server} / {tool}").into()),
+        TurnItem::OtherTool { name } => {
+            // Older ACP logs stored the read location as an untyped tool title.
+            let is_path = name.starts_with(['/', '\\']) || name.starts_with("<home>/")
+                || name.as_bytes().get(1..3).is_some_and(|prefix| matches!(prefix, b":\\" | b":/"));
+            (if is_path { Operation::Read } else { Operation::Tool }, name.as_str().into())
+        }
+        _ => return None,
+    };
+    Some(Activity { operation: operation_override.unwrap_or(operation), target, running: rank.0 })
+}
+
+pub fn activity_counts(turn: &Turn) -> (usize, usize) {
+    let mut paths = BTreeSet::new();
+    let mut commands = 0;
+    for (index, item) in turn.items.iter().enumerate() {
+        let update = turn.tool_updates.get(&index);
+        let edited = update.is_none_or(|update| update.finished);
+        match item {
+            TurnItem::FileChange { path, .. } if edited && !path.as_os_str().is_empty() => {
+                paths.insert(path.as_path());
+            }
+            TurnItem::Command { command, .. } => match update.and_then(|update| update.operation) {
+                Some(Operation::Edit) if edited && !command.is_empty() => {
+                    paths.insert(std::path::Path::new(command));
+                }
+                None | Some(Operation::Command) => commands += 1,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (paths.len(), commands)
+}
+
+pub fn elapsed_text(started_at: u64, now: u64) -> String {
+    let secs = now.saturating_sub(started_at) / 1_000;
+    let hours = secs / 3600;
+    let minutes = secs / 60 % 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+pub fn reasoning_preview(text: &str) -> &str {
+    let line = text.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let mut start = 0;
+    for (index, ch) in line.char_indices() {
+        let rest = &line[index + ch.len_utf8()..];
+        let boundary = matches!(ch, '。' | '！' | '？')
+            || (matches!(ch, '.' | '!' | '?') && rest.starts_with(char::is_whitespace));
+        if boundary && !rest.trim().is_empty() {
+            start = index + ch.len_utf8();
+        }
+    }
+    line[start..].trim_start()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandView {
@@ -128,6 +257,43 @@ pub fn item_is_command(item: &TurnItem) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_tool_prefers_running_then_latest_completion() {
+        use crate::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, ThreadId};
+        let tool = |seq, id: &str, kind, phase, text: &str| ThreadEvent {
+            seq, at_ms: 1000 + seq, thread_id: ThreadId("h-1".into()),
+            event: AgentEvent::Item {
+                turn_id: "t".into(), item_id: id.into(), phase, kind, text: text.into(), exit_code: None, outcome: None,
+            },
+        };
+        let events = [
+            tool(1, "edit", ItemKind::FileChange, ItemPhase::Started, "crates/app/src/live.rs"),
+            tool(2, "cmd", ItemKind::Command, ItemPhase::Started, "git status"),
+            tool(3, "edit", ItemKind::FileChange, ItemPhase::Updated, "crates/app/src/live.rs"),
+            tool(4, "cmd", ItemKind::Command, ItemPhase::Completed, "git status"),
+            tool(5, "edit", ItemKind::FileChange, ItemPhase::Completed, "crates/app/src/live.rs"),
+        ];
+        let label = |end, short| {
+            let session = crate::event_replay::session_from_events("h-1", None, &events[..end]);
+            let turn = &session.turns[0];
+            current_activity(turn, 0..turn.items.len()).unwrap().label(short)
+        };
+        assert_eq!(label(2, false), "実行中: git status");
+        assert_eq!(label(3, false), "編集中: crates/app/src/live.rs");
+        assert_eq!(label(4, true), "編集中 live.rs");
+        assert_eq!(label(5, false), "編集した: crates/app/src/live.rs");
+    }
+
+    #[test]
+    fn elapsed_and_reasoning_preview_are_compact() {
+        assert_eq!(elapsed_text(2_000, 1_000), "0:00");
+        assert_eq!(elapsed_text(1_000, 10_999), "0:09");
+        assert_eq!(elapsed_text(1_000, 61_000), "1:00");
+        assert_eq!(elapsed_text(1_000, 3_662_000), "1:01:01");
+        assert_eq!(reasoning_preview("First. Checking live.rs now.\n\n"), "Checking live.rs now.");
+        assert_eq!(reasoning_preview("最初の文。次の文を"), "次の文を");
+    }
 
     #[test]
     fn live_streams_output_and_completed_collapses() {

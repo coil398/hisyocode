@@ -368,12 +368,9 @@ fn stdout_loop(shared: Arc<ProcShared>, stdout: ChildStdout, tx: std::sync::mpsc
             Ok(ReadItem::Eof) | Err(_) => break,
         }
     }
-    let code = loop {
-        if let Some(code) = shared.try_reap() {
-            break code;
-        }
-        thread::sleep(Duration::from_millis(15));
-    };
+    // A provider can close stdout without exiting. Allow an exit already in flight
+    // to publish its code, then report the broken stream independently.
+    let code = shared.wait_reaped(Duration::from_millis(50)).flatten();
     let _ = tx.send(ProcLine::Closed { code });
 }
 

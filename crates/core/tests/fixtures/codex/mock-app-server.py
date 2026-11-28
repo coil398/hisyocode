@@ -114,6 +114,14 @@ send({
     },
 })
 ans = read()
+if ans.get("method") == "turn/steer":
+    assert ans["params"] == {
+        "threadId": thread_id,
+        "expectedTurnId": "turn-1",
+        "input": [{"type": "text", "text": "change direction"}],
+    }
+    send({"id": ans["id"], "result": {"turnId": "turn-1"}})
+    ans = read()
 record(ans)
 send({
     "method": "item/completed",

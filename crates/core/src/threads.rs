@@ -789,6 +789,7 @@ mod tests {
             completed_at: None,
             items: Vec::new(),
             usage: None,
+            tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });

@@ -194,6 +194,7 @@ pub enum ItemKind {
     Reasoning,
     Command,
     FileChange,
+    FileRead,
     ToolCall,
     Plan,
     Other { name: String },
@@ -543,6 +544,12 @@ pub trait Live: Send + Sync {
         Err(AgentError::Unsupported { op: "answer_input".into() })
     }
     fn steer(&self, text: &str) -> Result<(), AgentError>;
+    fn steer_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
+        match parts {
+            [PromptPart::Text(text)] => self.steer(text),
+            _ => Err(AgentError::Unsupported { op: "steer".into() }),
+        }
+    }
     fn interrupt(&self) -> Result<(), AgentError>;
     fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError>;
     /// 正常終了を試し、残っていれば止める。繰り返しても結果は同じ。

@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, FontWeight, SharedString, Styled, Window, div, px, rgb};
 use hisyocode_core::event_replay;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::tool_view::CommandStatus;
+use hisyocode_core::tool_view::{self, CommandStatus};
 use hisyocode_core::session::{
     AgentKind, ApprovalKind, ErrorClass, PlanStep, Session,
-    TurnItem, TurnStatus,
+    Turn, TurnItem, TurnStatus,
 };
 
 pub fn load_sessions() -> Vec<Session> {
@@ -20,12 +21,23 @@ pub fn load_list() -> SessionList {
 }
 
 pub(crate) fn load_owned(home: &Path, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> SessionList {
-    SessionList::new(event_replay::list_thread_ids(home).iter()
-        .filter_map(|id| load_thread(home, id, supervisor))
-        .collect())
+    let mut list = SessionList::new(Vec::new());
+    for id in event_replay::list_thread_ids(home) {
+        if let Some((session, reconnectable)) = load_owned_thread(home, &id, supervisor) {
+            if reconnectable {
+                list.reconnectable.insert(ThreadKey::of(&session));
+            }
+            list.sessions.push(session);
+        }
+    }
+    list
 }
 
 pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<Session> {
+    load_owned_thread(home, id, supervisor).map(|(session, _)| session)
+}
+
+fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<(Session, bool)> {
     let mut session = event_replay::replay_with_supervisor(home, id, supervisor).ok()?;
     if session.title.is_none() {
         session.title = hisyocode_core::titles::suggest(&session);
@@ -48,13 +60,16 @@ pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_c
             }
         }
     }
+    let reconnectable = session.id.0 != id && session.cwd.is_some()
+        && matches!(runtime_name(&session.agent), "agy" | "opencode" | "grok" | "cursor" | "devin");
     session.id.0 = id.to_owned();
-    Some(session)
+    Some((session, reconnectable))
 }
 
 pub struct SessionList {
     pub sessions: Vec<Session>,
     pub selected: Option<usize>,
+    pub(crate) reconnectable: BTreeSet<ThreadKey>,
     detail: Option<(usize, Session)>,
 }
 
@@ -72,7 +87,7 @@ impl DetailRequest {
 
 impl SessionList {
     pub fn new(sessions: Vec<Session>) -> Self {
-        Self { sessions, selected: None, detail: None }
+        Self { sessions, selected: None, reconnectable: BTreeSet::new(), detail: None }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -131,6 +146,7 @@ pub(crate) fn session_detail(
     find_query: Option<&str>,
     expanded: &BTreeSet<(u32, usize)>,
     expanded_groups: &BTreeSet<(u32, usize)>,
+    expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
     let theme = crate::theme::Theme::current();
@@ -162,62 +178,56 @@ pub(crate) fn session_detail(
     }
     for turn in &session.turns {
         let interrupted = interrupted_message_index(turn);
-        let mut items = turn.items.iter().enumerate()
-            .filter(|(_, item)| shows_in_detail(item))
-            .peekable();
-        while let Some((index, item)) = items.next() {
-            let key = (turn.index, index);
-            let hit = find_hit == Some(key);
-            if !tool_context_item(item) {
-                body = append_turn_item(body, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), cx);
-                continue;
-            }
-
-            let mut context = vec![(index, item)];
-            while let Some(entry) = items.next_if(|(_, item)| tool_context_item(item)) {
-                context.push(entry);
-            }
-            let tool_count = context.iter().filter(|(_, item)| tool_kind(item).is_some()).count();
-            let mut group = div().flex().flex_col().gap_1().w_full().min_w_0();
-            if tool_count > 1 {
-                let hit = find_hit.is_some_and(|(t, i)| t == turn.index
-                    && context.iter().any(|(index, _)| *index == i));
-                let open = hit || (expand_all ^ expanded_groups.contains(&key));
-                let failed = context.iter()
-                    .filter(|(_, item)| matches!(command_status_in_turn(item, &turn.status),
-                        Some(CommandStatus::Failed(_) | CommandStatus::Rejected)))
-                    .count();
-                let summary = if failed == 0 { String::new() } else { format!("失敗 {failed} 件") };
-                body = body.child(disclosure(
-                    format!("tool-group-{}-{index}", turn.index),
-                    open,
-                    ">_",
-                    format!("ツール {tool_count} 件"),
-                    summary,
-                    if failed > 0 { theme.danger } else { theme.fg[1] },
-                    theme,
-                    cx,
-                    move |root| root.toggle_tool_group(key),
-                ));
-                if !open {
-                    continue;
+        for segment in timeline_segments(&turn.items) {
+            match segment {
+                TimelineSegment::Item(index) => {
+                    let item = &turn.items[index];
+                    let key = (turn.index, index);
+                    let hit = find_hit == Some(key);
+                    if let TurnItem::Reasoning { text } = item {
+                        body = body.child(reasoning_block(turn, index, text, hit, find_query, expanded_reasoning, theme, cx));
+                    } else {
+                        body = append_turn_item(body, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), cx);
+                    }
                 }
-                group = group.pl_3();
+                TimelineSegment::Tools(range) => {
+                    let key = (turn.index, range.start);
+                    let tools = range.clone().filter(|&index| tool_view::is_tool(&turn.items[index]));
+                    let tool_count = tools.clone().count();
+                    let hit = find_hit.is_some_and(|(t, i)| t == turn.index && range.contains(&i));
+                    let open = hit || (expand_all ^ expanded_groups.contains(&key));
+                    let failed = tools.clone()
+                        .filter(|&index| matches!(command_status_in_turn(&turn.items[index], &turn.status),
+                            Some(CommandStatus::Failed(_) | CommandStatus::Rejected)))
+                        .count();
+                    let mut title = format!("ツール {tool_count} 件");
+                    if let Some(activity) = tool_view::current_activity(turn, range) {
+                        title.push_str(" · ");
+                        title.push_str(&activity.label(false));
+                    }
+                    let summary = if failed == 0 { String::new() } else { format!("失敗 {failed} 件") };
+                    body = body.child(disclosure(
+                        format!("tool-group-{}-{}", turn.index, key.1),
+                        open,
+                        ">_",
+                        title,
+                        summary,
+                        if failed > 0 { theme.danger } else { theme.fg[1] },
+                        theme,
+                        cx,
+                        move |root| root.toggle_tool_group(key),
+                    ));
+                    if open {
+                        body = body.child(div().flex().flex_col().gap_1().w_full().min_w_0().pl_3()
+                            .children(tools.map(|index| {
+                                let key = (turn.index, index);
+                                let hit = find_hit == Some(key);
+                                tool_row(key, &turn.items[index], &turn.status,
+                                    hit || (expand_all ^ expanded.contains(&key)), hit, find_query, theme, cx)
+                            })));
+                    }
+                }
             }
-            for (index, item) in context {
-                let key = (turn.index, index);
-                let hit = find_hit == Some(key);
-                group = if tool_kind(item).is_some() {
-                    group.child(tool_row(
-                        key, item, &turn.status,
-                        hit || (expand_all ^ expanded.contains(&key)),
-                        hit, find_query, theme, cx,
-                    ))
-                } else {
-                    append_turn_item(group, turn.index, index, item, theme, hit, find_query, expanded, false, cx)
-                };
-            }
-            body = body.child(group);
         }
     }
     body
@@ -228,7 +238,8 @@ fn interrupted_message_index(turn: &hisyocode_core::session::Turn) -> Option<usi
         return None;
     }
     let (index, item) = turn.items.iter().enumerate().rev()
-        .find(|(_, item)| shows_in_detail(item) && !matches!(item, TurnItem::Error { .. }))?;
+        .find(|(_, item)| shows_in_detail(item) && !tool_view::is_tool(item)
+            && !matches!(item, TurnItem::Error { .. } | TurnItem::Reasoning { .. }))?;
     matches!(item, TurnItem::AssistantMessage { .. }).then_some(index)
 }
 
@@ -360,8 +371,67 @@ fn message_bubble(
         .child(bubble)
 }
 
-fn tool_context_item(item: &TurnItem) -> bool {
-    tool_kind(item).is_some() || matches!(item, TurnItem::Reasoning { .. })
+#[derive(Debug, PartialEq, Eq)]
+enum TimelineSegment {
+    Item(usize),
+    Tools(Range<usize>),
+}
+
+fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment> + '_ {
+    let mut items = items.iter().enumerate().filter(|(_, item)| shows_in_detail(item)).peekable();
+    std::iter::from_fn(move || {
+        let (first, item) = items.next()?;
+        if !tool_view::is_tool(item) {
+            return Some(TimelineSegment::Item(first));
+        }
+        let mut last = first;
+        while let Some((index, _)) = items.next_if(|(_, item)| tool_view::is_tool(item)) {
+            last = index;
+        }
+        Some(TimelineSegment::Tools(first..last + 1))
+    })
+}
+
+fn reasoning_block(
+    turn: &Turn,
+    index: usize,
+    text: &str,
+    hit: bool,
+    find_query: Option<&str>,
+    expanded: &BTreeSet<(u32, usize, bool)>,
+    theme: crate::theme::Theme,
+    cx: &mut Context<crate::root::RootView>,
+) -> gpui::Div {
+    let active = turn.status.is_active();
+    let key = (turn.index, index, active);
+    let open = hit || expanded.contains(&key);
+    let mut title = if active { "考え中" } else { "考えた内容" }.to_owned();
+    if !open {
+        title.push_str(" · ");
+        title.push_str(tool_view::reasoning_preview(text));
+    }
+    div().w_full().min_w_0()
+        .child(disclosure(
+            format!("reasoning-{}-{index}", turn.index), open, "", title, String::new(),
+            theme.fg[1], theme, cx, move |root| root.toggle_reasoning(key),
+        ))
+        .when(open, |block| block.child(
+            div().id(SharedString::from(format!("reasoning-text-{}-{index}", turn.index)))
+                .debug_selector(|| "reasoning-text".into())
+                .w_full().min_w_0().pl_4()
+                .child(mark_hit(
+                    div().w_full().min_w_0()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1]))
+                        .child(stacked_text(text, theme, find_query)),
+                    hit, theme,
+                )),
+        ))
+}
+
+pub(crate) fn session_activity(session: &Session) -> Option<tool_view::Activity<'_>> {
+    let turn = session.turns.last().filter(|turn| turn.status.is_active())?;
+    tool_view::current_activity(turn, 0..turn.items.len())
 }
 
 fn tool_kind(item: &TurnItem) -> Option<(&'static str, &'static str)> {
@@ -378,7 +448,7 @@ fn command_status_in_turn(item: &TurnItem, turn_status: &TurnStatus) -> Option<C
     let TurnItem::Command { exit_code, end, .. } = item else { return None };
     let status = hisyocode_core::tool_view::command_status(*exit_code, *end);
     Some(match status {
-        CommandStatus::Running if !matches!(turn_status, TurnStatus::Running) => CommandStatus::Unknown,
+        CommandStatus::Running if !turn_status.is_active() => CommandStatus::Unknown,
         status => status,
     })
 }
@@ -441,9 +511,11 @@ fn disclosure(
     cx: &mut Context<crate::root::RootView>,
     toggle: impl Fn(&mut crate::root::RootView) + Copy + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let group = id.starts_with("tool-group-");
+    let selector = if id.starts_with("tool-group-") { "tool-group" }
+        else if id.starts_with("reasoning-") { "reasoning-block" }
+        else if icon.is_empty() { "system-note" } else { "tool-row" };
     div().id(SharedString::from(id))
-        .debug_selector(move || if group { "tool-group" } else if icon.is_empty() { "system-note" } else { "tool-row" }.into())
+        .debug_selector(move || selector.into())
         .key_context("tool-disclosure")
         .tab_index(0)
         .cursor_pointer()
@@ -659,7 +731,11 @@ fn code_block(
 
 /// 会話の本文に出すか。計画は計画カード側だけに出す（本文と二重にしない）。
 pub fn shows_in_detail(item: &TurnItem) -> bool {
-    !matches!(item, TurnItem::Plan { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. })
+    match item {
+        TurnItem::Reasoning { text } => !text.trim().is_empty(),
+        TurnItem::Plan { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } => false,
+        _ => true,
+    }
 }
 
 pub fn item_text(item: &TurnItem) -> Option<String> {
@@ -1282,6 +1358,17 @@ mod tool_filter_tests {
         turn.status = TurnStatus::Interrupted;
         turn.items.pop();
         assert_eq!(interrupted_message_index(turn), None);
+    }
+
+    #[test]
+    fn timeline_separates_tools_at_reasoning_boundaries() {
+        let reasoning = || TurnItem::Reasoning { text: "確認する。".into() };
+        let tool = || TurnItem::OtherTool { name: "読込".into() };
+        let items = [reasoning(), tool(), tool(), reasoning(), tool()];
+        assert_eq!(timeline_segments(&items).collect::<Vec<_>>(), [
+            TimelineSegment::Item(0), TimelineSegment::Tools(1..3),
+            TimelineSegment::Item(3), TimelineSegment::Tools(4..5),
+        ]);
     }
 
     #[test]

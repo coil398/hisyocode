@@ -9,6 +9,8 @@ pub(super) struct RefreshState {
     owned_watcher: Option<OwnedWatcher>,
     first_list_paint: Option<std::time::Instant>,
     pub revision: u64,
+    pub(super) reconnecting: BTreeSet<ThreadKey>,
+    last_connection_selection: Option<ThreadKey>,
     home: Option<PathBuf>,
     detail_busy: bool,
     detail_available: bool,
@@ -32,6 +34,15 @@ pub(super) struct RefreshState {
 }
 
 type Thresholds = BTreeMap<(Option<PathBuf>, String), Option<u64>>;
+
+fn acp_lost_turn(session: &Session) -> bool {
+    session.turns.last().is_some_and(|turn| {
+        (turn.status == TurnStatus::Interrupted && turn.completed_at.is_none())
+            || matches!(turn.status, TurnStatus::Failed(_)) && turn.items.iter().any(|item| {
+                matches!(item, TurnItem::Error { message, .. } if message == "timeout")
+            })
+    })
+}
 
 struct OwnedWatcher {
     _watcher: hisyocode_core::watch::OwnedEventWatcher,
@@ -130,9 +141,94 @@ impl RootView {
             }
         }
         self.find.refresh(self.list.selected_session());
+        if first {
+            let lost: Vec<_> = self.list.sessions.iter()
+                .filter(|session| acp_lost_turn(session))
+                .map(ThreadKey::of)
+                .collect();
+            for key in lost {
+                self.reconnect_acp(&key, cx);
+            }
+        }
         if first && self.term_base.is_some() {
             self.start_meta_hooks(cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn can_reconnect_acp(&self, key: &ThreadKey) -> bool {
+        self.list.reconnectable.contains(key)
+            && !self.refresh.reconnecting.contains(key)
+            && !threads::is_deleted(self.sidebar.store.threads.get(key))
+            && self.list.index_of(key).is_some_and(|index| {
+                self.live.thread_info(&self.list.sessions[index].id.0)
+                    .is_none_or(|thread| thread.status.is_exited())
+            })
+    }
+
+    pub(super) fn reconnect_selected_acp(&mut self, cx: &mut Context<Self>) {
+        let key = self.selected_key().filter(|_| self.remote_selected.is_none() && !self.displaying_hermes());
+        if self.refresh.last_connection_selection == key {
+            return;
+        }
+        self.refresh.last_connection_selection = key.clone();
+        if let Some(key) = key.filter(|_| self.list.selected_session().is_some_and(|session| {
+            acp_lost_turn(session)
+                || session.turns.last().is_some_and(|turn| turn.status == TurnStatus::Interrupted)
+        })) {
+            self.reconnect_acp(&key, cx);
+        }
+    }
+
+    pub(super) fn reconnect_acp(&mut self, key: &ThreadKey, cx: &mut Context<Self>) {
+        if !self.can_reconnect_acp(key) {
+            return;
+        }
+        let (Some(index), Some(supervisor), Some(home)) = (
+            self.list.index_of(key), self.live.supervisor_handle(), self.refresh.home.clone(),
+        ) else { return };
+        let session = self.list.sessions[index].clone();
+        let id = ThreadId(session.id.0.clone());
+        if supervisor.pending_ids(&id).is_some() {
+            return;
+        }
+        self.refresh.reconnecting.insert(key.clone());
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let started = std::time::Instant::now();
+                let provider = ProviderId(session_list::runtime_name(&session.agent).into());
+                let previous = supervisor.start_meta(&id);
+                let permission = previous.as_ref().map(|(_, params, _)| params.permission_mode.clone())
+                    .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
+                let result = (|| {
+                    let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
+                        &home, &id, &session, permission, &TurnOptions::default(), true,
+                    )?;
+                    if let Some((_, previous, _)) = previous {
+                        params.additional_folders = previous.additional_folders;
+                    }
+                    supervisor.resume_owned(&provider, params, id.clone(), seq).map_err(|error| error.to_string())
+                })();
+                hisyocode_core::dlog::kv("agent.acp.reconnect", &[
+                    ("thread", &id.0), ("provider", &provider.0),
+                    ("result", if result.is_ok() { "connected" } else { "failed" }),
+                    ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ]);
+                result
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.reconnecting.remove(&key);
+                match result {
+                    Ok(_) => root.live.refresh(),
+                    Err(error) if root.selected_key().as_ref() == Some(&key) => {
+                        root.last_error = Some(error);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
@@ -222,9 +318,6 @@ impl RootView {
                     root.refresh.compact_threshold = threshold;
                     root.find.refresh(root.list.selected_session());
                     root.refresh_suggestions();
-                    if revision > 0 {
-                        root.flush_queue_background(cx);
-                    }
                 }
                 cx.notify();
             });
@@ -801,69 +894,96 @@ impl RootView {
         .detach();
     }
 
-    fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
-        if self.new_thread.open || self.refresh.queue_sending || self.is_selected_busy() || self.remote_selected.is_some() {
+    pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
+        use hisyocode_core::agent::SessionStatus;
+        if self.refresh.queue_sending || self.project_git.switching || self.queue.threads.is_empty() {
             return;
         }
-        let Some(key) = self.selected_key() else {
+        let Some(supervisor) = self.live.supervisor_handle() else { return };
+        let selected = self.selected_key().filter(|key| {
+            !self.new_thread.open && !self.displaying_hermes() && self.remote_selected.is_none()
+                && !self.refresh.reconnecting.contains(key)
+        });
+        let mut keys = selected.iter().cloned().collect::<Vec<_>>();
+        keys.extend(self.queue.threads.keys().filter(|key| Some(*key) != selected.as_ref()).cloned());
+        let target = keys.into_iter().find_map(|key| {
+            if self.refresh.reconnecting.contains(&key)
+                || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+                return None;
+            }
+            let session = self.list.sessions.get(self.list.index_of(&key)?)?;
+            let thread = ThreadId(session.id.0.clone());
+            let status = supervisor.status(&thread);
+            let active = status.is_some_and(|status| !status.is_exited());
+            let busy = matches!(status, Some(SessionStatus::Running | SessionStatus::WaitingApproval));
+            if !active && (selected.as_ref() != Some(&key) || self.is_selected_busy()) {
+                return None;
+            }
+            let state = if busy { ThreadState::Busy } else { ThreadState::Idle };
+            self.queue.next_to_send(&key, state).map(|item| (item, thread, active, state))
+        });
+        let Some((item, thread, active, state)) = target else { return };
+        self.refresh.queue_sending = true;
+        if state == ThreadState::Busy {
+            cx.spawn(async move |this, cx| {
+                let (item, result) = cx.background_executor().spawn(async move {
+                    let result = force_queued_prompt(&supervisor, &thread, &item);
+                    (item, result)
+                }).await;
+                let _ = this.update(cx, |root, cx| {
+                    root.refresh.queue_sending = false;
+                    root.finish_forced_queue_send(&item, result);
+                    cx.notify();
+                });
+            }).detach();
             return;
+        }
+
+        let options = self.turn_options.get(&item.thread).cloned().unwrap_or_default();
+        let target = if active {
+            Ok((thread, false))
+        } else {
+            self.prepare_local_send(&item.text, &options)
         };
-        let Some(next) = self.queue.next_to_send(&key, ThreadState::Idle) else {
-            return;
-        };
-        let options = self.composer_turn_options();
-        let (thread, options_applied_on_resume) = match self.prepare_local_send(&next.text, &options) {
+        let (thread, options_applied_on_resume) = match target {
             Ok(target) => target,
             Err(error) => {
-                self.queue.hold(&key);
+                self.refresh.queue_sending = false;
+                self.queue.hold(&item.thread);
                 self.persist_queue();
                 self.fill.announce(hisyocode_core::announce::error(&error));
+                self.last_error = Some(error);
                 cx.notify();
                 return;
             }
         };
-        let Some(item) = self.queue.take_next(&key, ThreadState::Idle) else {
-            return;
-        };
-        self.composer.set_draft(item.text.clone());
+        let _ = self.queue.remove(&item.id);
         let saved = self.queue_writer.as_ref().map(|writer| {
             let (done, saved) = mpsc::channel();
             writer.save(self.queue.clone(), Some(done));
             saved
         });
         let client = self.live.client();
-        let text = self.composer.draft.clone();
-        let images = self.composer.image_paths();
-        self.refresh.queue_sending = true;
-        let draft = self.composer.draft.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(saved) = saved {
-                        let _ = saved.recv();
-                    }
-                    let options = if options_applied_on_resume { TurnOptions::default() } else { options };
-                    LivePanel::send_input_with_options(client.as_ref(), &thread, &text, &images, &options)
-                })
-                .await;
+            let (item, result) = cx.background_executor().spawn(async move {
+                if let Some(saved) = saved {
+                    let _ = saved.recv();
+                }
+                let options = if options_applied_on_resume { TurnOptions::default() } else { options };
+                let result = LivePanel::send_input_with_options(client.as_ref(), &thread, &item.text, &item.images, &options);
+                (item, result)
+            }).await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.queue_sending = false;
-                match result {
-                    Ok(()) if !root.new_thread.open && root.composer.draft == draft => {
-                        let _ = root.composer.take_sent();
-                    }
-                    Ok(()) => {}
-                    Err(error) => {
-                        root.queue.requeue_front(item);
-                        root.persist_queue();
-                        root.last_error = Some(error);
-                    }
+                if let Err(error) = result {
+                    root.queue.requeue_front(item);
+                    root.persist_queue();
+                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    root.last_error = Some(error);
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }).detach();
     }
 }
 
