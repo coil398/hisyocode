@@ -362,6 +362,8 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
     let mut last_started = None;
     let mut revert_index = BTreeMap::new();
     let mut legacy_claude_turn = None;
+    let mut subagent_items = BTreeMap::new();
+    let mut pending_details = Vec::new();
 
     for (index, ev) in events.iter().enumerate() {
         updated_at = Some(ev.at_ms);
@@ -496,17 +498,64 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                         items.insert(item_id.clone(), slot);
                     }
                 }
-                upsert_item(
-                    &mut turns[pos],
-                    &mut items,
-                    item_id,
-                    pos,
-                    kind,
-                    text,
-                    *phase,
-                    *exit_code,
-                    *outcome,
-                );
+                let (first, remaining) = if matches!(kind, ItemKind::FileChange) {
+                    text.split_once('\n').unwrap_or((text, ""))
+                } else {
+                    (text.as_str(), "")
+                };
+                for (index, text) in std::iter::once(first).chain(remaining.lines()).enumerate() {
+                    let indexed;
+                    let item_id = if index == 0 {
+                        item_id.as_str()
+                    } else {
+                        indexed = format!("{item_id}/file/{index}");
+                        &indexed
+                    };
+                    upsert_item(&mut turns[pos], &mut items, item_id, pos, kind, text,
+                        *phase, *exit_code, *outcome);
+                }
+            }
+            AgentEvent::Subagent { id, title, status, summary, started } => {
+                use crate::session::TurnItem::ProviderSubagent;
+                use crate::subagents::{Report, Status};
+                let slot = subagent_items.get(id).copied().and_then(|(turn, item): (usize, usize)| {
+                    turns.get_mut(turn)?.items.get_mut(item)
+                });
+                if let Some(ProviderSubagent(report)) = slot {
+                    if title.is_some() {
+                        report.title.clone_from(title);
+                    }
+                    if report.status != *status || *status == Status::Running {
+                        report.updated_at = ev.at_ms;
+                    }
+                    report.status = *status;
+                    if !summary.is_empty() {
+                        report.summary.clone_from(summary);
+                    }
+                } else if *started {
+                    let item = ProviderSubagent(Report {
+                        id: id.clone(),
+                        title: title.clone(),
+                        status: *status,
+                        summary: summary.clone(),
+                        started_at: (*status == Status::Running).then_some(ev.at_ms),
+                        updated_at: ev.at_ms,
+                    });
+                    if let Some(pos) = turns.len().checked_sub(1) {
+                        subagent_items.insert(id.clone(), (pos, turns[pos].items.len()));
+                        turns[pos].items.push(item);
+                    } else {
+                        pending_details.push(item);
+                    }
+                }
+            }
+            AgentEvent::Attachment { path } => {
+                let item = TurnItem::Attachment { path: path.clone() };
+                if let Some(turn) = turns.last_mut() {
+                    turn.items.push(item);
+                } else {
+                    pending_details.push(item);
+                }
             }
             AgentEvent::Delta {
                 turn_id,
@@ -609,6 +658,16 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                 close_open_turns(&mut turns, Some(ev.at_ms));
             }
             _ => {}
+        }
+        if !pending_details.is_empty() {
+            if let Some(turn) = turns.first_mut() {
+                for item in pending_details.drain(..) {
+                    if let TurnItem::ProviderSubagent(report) = &item {
+                        subagent_items.insert(report.id.clone(), (0, turn.items.len()));
+                    }
+                    turn.items.push(item);
+                }
+            }
         }
     }
 
@@ -774,7 +833,10 @@ fn update_item(
                 *dest = text.to_string();
             }
         }
-        TurnItem::Command { command, exit_code, end, .. } => {
+        TurnItem::Command { command, exit_code, end, output } => {
+            if matches!(kind, ItemKind::Other { name } if name == "tool_result") && !text.is_empty() {
+                *output = Some(text.to_owned());
+            }
             if matches!(kind, ItemKind::Command) && !text.is_empty() {
                 *command = text.to_string();
             }
@@ -788,7 +850,7 @@ fn update_item(
             }
         }
         TurnItem::FileChange { path, .. } => {
-            if !text.is_empty() {
+            if matches!(kind, ItemKind::FileChange) && !text.is_empty() {
                 *path = PathBuf::from(text.lines().next().unwrap_or(text));
             }
         }
@@ -1475,6 +1537,41 @@ mod tests {
             at_ms: 1000 + seq,
             event,
         }
+    }
+
+    #[test]
+    fn replays_attachment_and_each_changed_path_and_updates_the_same_subagent() {
+        use crate::subagents::Status::{Completed, Running};
+        use crate::thread_details::{artifacts, ArtifactSource};
+        let files = AgentEvent::Item {
+            turn_id: "one".into(), item_id: "patch".into(), phase: ItemPhase::Completed,
+            kind: ItemKind::FileChange, text: "a.txt\nb.txt".into(), exit_code: None, outcome: None,
+        };
+        let subagent = |status, started: bool, summary: &str| AgentEvent::Subagent {
+            id: "child".into(), title: started.then(|| "Inspect".to_owned()),
+            status, summary: summary.into(), started,
+        };
+        let events = [
+            ev(1, AgentEvent::Attachment { path: "/tmp/input.png".into() }),
+            ev(2, AgentEvent::TurnStarted { turn_id: "one".into() }),
+            ev(3, files),
+            ev(4, subagent(Running, true, "Working")),
+            ev(5, AgentEvent::TurnCompleted { turn_id: "one".into(), outcome: TurnOutcome::Completed }),
+            ev(6, AgentEvent::TurnStarted { turn_id: "two".into() }),
+            ev(7, subagent(Completed, false, "Review done")),
+        ];
+        let session = session_from_events("parent", None, &events);
+        assert_eq!(artifacts(&session), BTreeMap::from([
+            ("a.txt".into(), ArtifactSource::Change),
+            ("b.txt".into(), ArtifactSource::Change),
+            ("/tmp/input.png".into(), ArtifactSource::Attachment),
+        ]));
+        let reports: Vec<_> = crate::subagents::reports(&session).collect();
+        assert_eq!(reports.len(), 1);
+        let report = reports[0];
+        assert_eq!((report.status, report.started_at, report.updated_at), (Completed, Some(1004), 1007));
+        assert_eq!(report.title.as_deref(), Some("Inspect"));
+        assert_eq!(report.summary, "Review done");
     }
 
     #[test]

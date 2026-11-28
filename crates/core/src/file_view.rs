@@ -21,6 +21,15 @@ pub struct TextFile {
     pub kind: Kind,
 }
 
+pub fn is_image(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| is_image_extension(&ext.to_ascii_lowercase()))
+}
+
+fn is_image_extension(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico")
+}
+
 pub fn load(path: &Path) -> Result<TextFile, String> {
     load_limited(path, MAX_BYTES)
 }
@@ -48,7 +57,7 @@ pub fn load_limited(path: &Path, max_bytes: u64) -> Result<TextFile, String> {
             kind: Kind::Pdf,
         });
     }
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico") {
+    if is_image_extension(&ext) {
         return Ok(TextFile { path: path.to_path_buf(), text: String::new(), kind: Kind::Image });
     }
     let bytes = fs::read(path).map_err(|_| "ファイルが読めない".to_string())?;

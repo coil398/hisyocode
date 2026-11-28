@@ -7,34 +7,34 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     anchored, div, px, rgb, uniform_list, AnyElement, ClickEvent, ClipboardItem, Context, Corner,
-    CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ScrollStrategy,
+    MouseButton, MouseMoveEvent, Pixels, ScrollStrategy,
     UniformListScrollHandle, Window,
 };
 use hisyocode_core::project_files::{self, Entry, GitFiles, GitStatus, SearchIndex};
 use hisyocode_core::watch::ProjectWatcher;
 use serde::{Deserialize, Serialize};
 
-use super::{input_field, Focus, InputField, RootView, Theme};
+use super::{input_field, right_panel::PanelTab, Focus, InputField, RootView, Theme};
 
 const REMOTE: &str = "つないだ PC のファイルは未対応";
-const MIN_WIDTH: f32 = 172.;
-const DEFAULT_WIDTH: f32 = 268.;
+pub(super) const MIN_WIDTH: f32 = 248.;
+const DEFAULT_WIDTH: f32 = 360.;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Preferences {
     #[serde(skip)]
     open: bool,
+    #[serde(skip)]
+    tab: PanelTab,
     width: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    diff_width: Option<f32>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             open: false,
+            tab: PanelTab::Files,
             width: DEFAULT_WIDTH,
-            diff_width: None,
         }
     }
 }
@@ -42,10 +42,9 @@ impl Default for Preferences {
 #[derive(Default)]
 pub(super) struct ProjectFiles {
     preferences: BTreeMap<String, Preferences>,
-    remote: Preferences,
     active: Option<Tree>,
     revision: u64,
-    drag: Option<(Option<String>, Pixels, f32, bool)>,
+    drag: Option<(String, Pixels, f32)>,
     pub(super) opened_project: Option<String>,
 }
 
@@ -186,28 +185,21 @@ fn max_width(chat_width: f32) -> f32 {
     (chat_width - 320.).max(MIN_WIDTH)
 }
 
-fn clamp_diff_width(width: f32, available: f32) -> f32 {
-    width.clamp(248., max_width(available).max(248.))
-}
-
 impl RootView {
-    fn file_panel_preferences(&self) -> Option<(Option<String>, Preferences)> {
-        if self.terminal_remote() {
-            return self
-                .project_files
-                .remote
-                .open
-                .then_some((None, self.project_files.remote));
-        }
-        let key = self.terminal_project().ok()?.key();
-        let prefs = *self.project_files.preferences.get(&key)?;
-        prefs.open.then_some((Some(key), prefs))
+    fn right_panel_key(&self) -> String {
+        self.terminal_project().map(|project| project.key())
+            .unwrap_or_else(|_| self.selected_remote().map_or_else(String::new, |(remote, _)| remote.section()))
     }
 
-    pub(super) fn file_panel_width(&self, chat_width: f32) -> f32 {
-        self.file_panel_preferences().map_or(0., |(_, prefs)| {
-            prefs.width.clamp(MIN_WIDTH, max_width(chat_width))
-        })
+    pub(super) fn panel_tab(&self) -> Option<PanelTab> {
+        let prefs = self.project_files.preferences.get(&self.right_panel_key())?;
+        prefs.open.then_some(prefs.tab)
+    }
+
+    pub(super) fn right_panel_width(&self, chat_width: f32) -> f32 {
+        self.project_files.preferences.get(&self.right_panel_key())
+            .filter(|prefs| prefs.open)
+            .map_or(0., |prefs| prefs.width.clamp(MIN_WIDTH, max_width(chat_width)))
     }
 
     fn save_project_files(&self) -> Result<(), String> {
@@ -217,23 +209,37 @@ impl RootView {
         Ok(())
     }
 
-    pub(super) fn toggle_project_files(&mut self) -> Result<(), String> {
-        let remote = self.terminal_remote();
-        let diff_was_open = self.close_diff();
-        let prefs = if remote {
-            &mut self.project_files.remote
-        } else {
-            self.project_files
-                .preferences
-                .entry(self.terminal_project()?.key())
-                .or_default()
-        };
-        prefs.open = diff_was_open || !prefs.open;
-        if !prefs.open || remote {
-            self.focus_composer();
-        } else {
+    pub(super) fn show_panel_tab(&mut self, tab: PanelTab) {
+        let key = self.right_panel_key();
+        let prefs = self.project_files.preferences.entry(key).or_default();
+        prefs.open = true;
+        prefs.tab = tab;
+        if tab == PanelTab::Files && self.terminal_project().is_ok() {
             self.composer_menu = None;
             self.focus = Focus::Files;
+        } else {
+            self.focus_composer();
+        }
+    }
+
+    pub(super) fn toggle_right_panel(&mut self) {
+        let key = self.right_panel_key();
+        let tab = self.project_files.preferences.entry(key.clone()).or_default().tab;
+        if self.panel_tab().is_some() {
+            self.project_files.preferences.get_mut(&key).unwrap().open = false;
+            if matches!(self.focus, Focus::Files | Focus::FileFilter | Focus::BrowserAddress) {
+                self.focus_composer();
+            }
+        } else {
+            self.show_panel_tab(tab);
+        }
+    }
+
+    pub(super) fn toggle_panel_tab(&mut self, tab: PanelTab) -> Result<(), String> {
+        if self.panel_tab() == Some(tab) {
+            self.toggle_right_panel();
+        } else {
+            self.show_panel_tab(tab);
         }
         Ok(())
     }
@@ -253,7 +259,7 @@ impl RootView {
             self.project_files
                 .preferences
                 .get(key)
-                .is_some_and(|prefs| prefs.open)
+                .is_some_and(|prefs| prefs.open && prefs.tab == PanelTab::Files)
         });
         let Some((project, key)) = open_project else {
             self.project_files.active = None;
@@ -585,82 +591,38 @@ impl RootView {
         self.insert_chip(&project_files::relative_label(path));
     }
 
-    pub(super) fn render_files_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::current();
-        let label = format!("ファイル  {}", crate::keys::plus_shift("E"));
-        super::toolbar_button("project-files-toggle", "ファイル", &label, theme)
-            .when(self.file_panel_preferences().is_some(), |button| {
-                button.text_color(rgb(theme.accent))
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                let _ = this.dispatch("files.toggle");
-                this.ensure_focus(cx).focus(window);
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
-    pub(super) fn saved_diff_width(&self, key: &str, available: f32) -> f32 {
-        let width = self.project_files.preferences.get(key).and_then(|prefs| prefs.diff_width)
-            .unwrap_or_else(|| (available * 0.47).min(600.));
-        clamp_diff_width(width, available)
-    }
-
-    pub(super) fn begin_diff_drag(&mut self, position: Pixels, width: f32) {
-        if let Ok(project) = self.terminal_project() {
-            self.project_files.drag = Some((Some(project.key()), position, width, true));
-        }
+    pub(super) fn begin_right_panel_drag(&mut self, position: Pixels, width: f32) {
+        self.project_files.drag = Some((self.right_panel_key(), position, width));
     }
 
     pub(super) fn drag_project_files(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
-        let Some((key, start, width, diff)) = &self.project_files.drag else {
+        let Some((key, start, width)) = &self.project_files.drag else {
             return false;
         };
         if !event.dragging() {
             self.finish_project_files_drag();
             return false;
         }
-        let sidebar = if self.sidebar.collapsed {
-            48.
-        } else {
-            self.fill.sidebar.width as f32
-        };
-        let available = f32::from(window.viewport_size().width) - sidebar;
+        let viewport = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
+        let available = viewport - self.sidebar_width(viewport);
         let next = width + f32::from(*start - event.position.x);
-        if let Some(key) = key {
-            let prefs = self.project_files.preferences.entry(key.clone()).or_default();
-            if *diff {
-                prefs.diff_width = Some(clamp_diff_width(next, available));
-            } else {
-                prefs.width = next.clamp(MIN_WIDTH, max_width(available));
-            }
-        } else {
-            let next = next.clamp(MIN_WIDTH, max_width(available));
-            self.project_files.remote.width = next;
-        }
+        self.project_files.preferences.entry(key.clone()).or_default().width =
+            next.clamp(MIN_WIDTH, max_width(available));
         true
     }
 
     pub(super) fn finish_project_files_drag(&mut self) {
-        if self
-            .project_files
-            .drag
-            .take()
-            .is_some_and(|(key, _, _, _)| key.is_some())
-        {
+        if self.project_files.drag.take().is_some() {
             if let Err(err) = self.save_project_files() {
                 self.last_error = Some(err);
             }
         }
     }
 
-    pub(super) fn render_project_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, _)) = self.file_panel_preferences() else {
-            return div().into_any_element();
-        };
+    pub(super) fn render_project_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let mut contents = div().flex().flex_col().flex_1().min_w_0().min_h_0();
-        if key.is_none() {
+        if self.terminal_remote() {
             contents = contents.child(div().p_3().text_color(rgb(theme.fg[1])).child(REMOTE));
         } else if let Some(tree) = &self.project_files.active {
             let rows = tree.rows.clone();
@@ -772,33 +734,11 @@ impl RootView {
                     },
                 );
         }
-        div()
-            .id("project-files")
-            .flex()
-            .flex_row()
-            .h_full()
-            .w(px(width))
-            .flex_shrink_0()
-            .bg(rgb(theme.card))
-            .child(
-                div()
-                    .id("project-files-resize")
-                    .w(px(5.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .border_l_1()
-                    .border_color(rgb(theme.line_strong))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|bar| bar.bg(rgb(theme.accent)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                            this.project_files.drag = Some((key.clone(), event.position.x, width, false));
-                        }),
-                    ),
-            )
-            .child(contents)
-            .into_any_element()
+        if self.terminal_project().is_err() && !self.terminal_remote() {
+            contents = contents.child(div().p_3().child("作業フォルダがない"));
+        }
+        div().id("project-files").flex().flex_col().flex_1().min_h_0().min_w_0()
+            .child(contents).into_any_element()
     }
 
     fn render_project_file_row(
@@ -997,27 +937,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_file_open_is_ignored_and_panel_widths_survive_restart() {
+    fn legacy_file_open_is_ignored_and_panel_width_survives_restart() {
         let home = super::super::tests::temp_home("right-panel-prefs");
         let path = home.join(".hisyocode/project-files.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, r#"{"project":{"open":true,"width":321.0}}"#).unwrap();
+        std::fs::write(&path, r#"{"":{"open":true,"width":321.0,"diff_width":380.0}}"#).unwrap();
 
-        let mut files = ProjectFiles::load(&home);
-        let prefs = files.preferences.get_mut("project").unwrap();
-        assert!(!prefs.open);
-        assert_eq!(prefs.width, 321.);
-        prefs.open = true;
-        prefs.diff_width = Some(380.);
-        files.save(&home).unwrap();
-
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved, serde_json::json!({"project": {"width": 321.0, "diff_width": 380.0}}));
         let mut root = RootView::with_sessions(Vec::new());
         root.project_files = ProjectFiles::load(&home);
-        assert!(!root.project_files.preferences["project"].open);
-        assert_eq!(root.saved_diff_width("project", 1000.), 380.);
-        assert_eq!(root.project_files.preferences["project"].width, 321.);
+        assert_eq!(root.panel_tab(), None);
+        root.show_panel_tab(PanelTab::Diff);
+        assert_eq!(root.right_panel_width(1000.), 321.);
+        root.show_panel_tab(PanelTab::Browser);
+        assert_eq!(root.right_panel_width(1000.), 321.);
+        assert_eq!(root.right_panel_width(450.), MIN_WIDTH);
+        root.project_files.preferences.get_mut("").unwrap().width = 440.;
+        root.project_files.save(&home).unwrap();
+        root.project_files = ProjectFiles::load(&home);
+        assert_eq!(root.panel_tab(), None);
+        root.show_panel_tab(PanelTab::Files);
+        assert_eq!(root.right_panel_width(1000.), 440.);
         std::fs::remove_dir_all(home).unwrap();
     }
 

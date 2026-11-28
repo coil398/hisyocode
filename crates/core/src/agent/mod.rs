@@ -337,6 +337,16 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outcome: Option<ItemOutcome>,
     },
+    Subagent {
+        id: String,
+        title: Option<String>,
+        status: crate::subagents::Status,
+        summary: String,
+        started: bool,
+    },
+    Attachment {
+        path: std::path::PathBuf,
+    },
     Delta {
         turn_id: String,
         item_id: String,

@@ -10,7 +10,7 @@ use hisyocode_core::project_git::{self, Branches, FileDiff};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
-use super::{RootView, Theme, file_preview::Syntax, toolbar_button};
+use super::{RootView, Theme, file_preview::Syntax, right_panel::PanelTab, toolbar_button};
 
 #[derive(Default)]
 pub(super) struct ProjectGit {
@@ -22,8 +22,7 @@ pub(super) struct ProjectGit {
     dirty: bool,
     pub(super) switching: bool,
     pub(super) picker: bool,
-    open_projects: HashSet<String>,
-    files: Option<Result<Vec<FileDiff>, String>>,
+    pub(super) files: Option<Result<Vec<FileDiff>, String>>,
     watcher: Option<ProjectWatcher>,
     collapsed: HashSet<PathBuf>,
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
@@ -32,6 +31,7 @@ pub(super) struct ProjectGit {
 impl RootView {
     pub(super) fn sync_project_git(&mut self, cx: &mut Context<Self>) {
         let project = self.terminal_project().ok();
+        let diff_open = matches!(self.panel_tab(), Some(PanelTab::Diff | PanelTab::Artifacts));
         let state = &mut self.project_git;
         if state.project != project {
             state.project = project.clone();
@@ -48,7 +48,10 @@ impl RootView {
         if state.reading || state.switching {
             return;
         }
-        let diff_open = state.open_projects.contains(&project.key());
+        if !diff_open {
+            state.files = None;
+            state.watcher = None;
+        }
         let timed = state.last_read.is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
         let wanted = diff_open && (state.files.is_none() || state.dirty);
         if !timed && !wanted && !state.dirty {
@@ -57,7 +60,6 @@ impl RootView {
         state.dirty = false;
         state.reading = true;
         let revision = state.revision;
-        let key = project.key();
         let previous = state.branches.as_ref().map(|b| (b.current.clone(), b.changed, b.has_head));
         let mut watcher = state.watcher.take();
         cx.spawn(async move |view, cx| {
@@ -98,6 +100,7 @@ impl RootView {
                 (branches.ok().flatten(), files, watcher)
             }).await;
             let _ = view.update(cx, |root, cx| {
+                let diff_open = matches!(root.panel_tab(), Some(PanelTab::Diff | PanelTab::Artifacts));
                 let state = &mut root.project_git;
                 if state.revision != revision {
                     return;
@@ -105,7 +108,7 @@ impl RootView {
                 state.reading = false;
                 state.last_read = Some(Instant::now());
                 state.branches = branches;
-                if state.open_projects.contains(&key) {
+                if diff_open {
                     if let Some(files) = files {
                         state.files = Some(files);
                     }
@@ -124,54 +127,6 @@ impl RootView {
         } else {
             false
         }
-    }
-
-    pub(super) fn toggle_diff(&mut self) -> Result<(), String> {
-        let key = self.terminal_project()?.key();
-        let state = &mut self.project_git;
-        if !state.open_projects.remove(&key) {
-            state.open_projects.insert(key);
-        }
-        state.files = None;
-        state.watcher = None;
-        state.picker = false;
-        self.focus_composer();
-        Ok(())
-    }
-
-    pub(super) fn close_diff(&mut self) -> bool {
-        let Ok(project) = self.terminal_project() else { return false };
-        if self.project_git.open_projects.remove(&project.key()) {
-            self.project_git.files = None;
-            self.project_git.watcher = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn diff_panel_width(&self, available: f32) -> f32 {
-        self.open_diff_project().map_or(0., |key| self.saved_diff_width(&key, available))
-    }
-
-    fn open_diff_project(&self) -> Option<String> {
-        self.project_git.branches.as_ref()?;
-        let key = self.terminal_project().ok()?.key();
-        self.project_git.open_projects.contains(&key).then_some(key)
-    }
-
-    pub(super) fn render_diff_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.project_git.branches.is_none() {
-            return div().into_any_element();
-        }
-        let theme = Theme::current();
-        toolbar_button("project-diff-toggle", "差分", "作業中の差分", theme)
-            .when(self.open_diff_project().is_some(), |button| button.text_color(rgb(theme.accent)))
-            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                let _ = root.dispatch("diff.toggle");
-                cx.notify();
-            }))
-            .into_any_element()
     }
 
     pub(super) fn fresh_worktree(&self) -> bool {
@@ -301,35 +256,33 @@ impl RootView {
             .into_any_element()
     }
 
-    pub(super) fn render_diff_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let body = match &self.project_git.files {
-            None => div().p_3().child("読み込み中").into_any_element(),
+            None => {
+                let label = if self.terminal_remote() {
+                    "つないだ PC の差分は未対応"
+                } else if self.terminal_project().is_err() {
+                    "作業フォルダがない"
+                } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
+                    "Git リポジトリがない"
+                } else {
+                    "読み込み中"
+                };
+                div().p_3().child(label).into_any_element()
+            }
             Some(Err(error)) => div().p_3().text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
             Some(Ok(files)) if files.is_empty() => div().p_3().child("差分なし").into_any_element(),
             Some(Ok(files)) => div().id("diff-scroll").flex_1().min_h_0().overflow_y_scroll()
                 .children(files.iter().enumerate().map(|(index, file)| self.render_file_diff(index, file, cx)))
                 .into_any_element(),
         };
-        div().id("diff-panel").relative().w(px(width)).h_full().flex().flex_col().flex_shrink_0()
-            .bg(rgb(theme.card)).border_l_1().border_color(rgb(theme.line))
-            .child(div().flex().items_center().justify_between().h(px(42.)).px_3().flex_shrink_0()
-                .border_b_1().border_color(rgb(theme.line)).child("差分")
-                .child(toolbar_button("close-diff", "×", "差分を閉じる", theme)
-                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        let _ = root.dispatch("diff.toggle");
-                        cx.notify();
-                    }))))
+        div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
             .child(div().flex().flex_wrap().gap_1().px_2().py_1().flex_shrink_0()
                 .child(super::command_button(cx, "diff.turn", "ターンの差分", theme))
                 .child(super::command_button(cx, "git.compare", "ブランチを比較", theme))
                 .child(super::command_button(cx, "review.guide", "レビュー案内", theme)))
             .child(body)
-            .child(div().id("diff-resize").absolute().top_0().bottom_0().left_0().w(px(6.))
-                .cursor(gpui::CursorStyle::ResizeLeftRight)
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(
-                    move |root, event: &gpui::MouseDownEvent, _, _| root.begin_diff_drag(event.position.x, width),
-                )))
             .into_any_element()
     }
 
@@ -394,7 +347,7 @@ impl RootView {
             .into_any_element()
     }
 
-    fn open_diff_file(&mut self, path: &Path) -> Result<(), String> {
+    pub(super) fn open_diff_file(&mut self, path: &Path) -> Result<(), String> {
         let project = self.terminal_project()?;
         let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリが無い")?.root;
         let repo = ProjectDirectory::new(repo, project.location.clone())?;
@@ -445,17 +398,17 @@ mod tests {
         let sessions = vec![session("one", "/project/one"), session("same", "/project/one"), session("two", "/project/two")];
         let mut root = RootView::with_sessions(sessions.clone());
         root.list.select(0);
-        let first = root.terminal_project().unwrap().key();
-        root.toggle_diff().unwrap();
+        root.show_panel_tab(PanelTab::Diff);
         root.list.select(1);
-        assert!(root.project_git.open_projects.contains(&root.terminal_project().unwrap().key()));
+        assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
         root.list.select(2);
-        assert!(!root.close_diff());
-        assert!(root.project_git.open_projects.contains(&first));
+        assert_eq!(root.panel_tab(), None);
         root.list.select(0);
-        assert!(root.close_diff());
-        assert!(!root.project_git.open_projects.contains(&first));
-        root.toggle_diff().unwrap();
-        assert!(RootView::with_sessions(sessions).project_git.open_projects.is_empty());
+        assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
+        root.toggle_right_panel();
+        assert_eq!(root.panel_tab(), None);
+        root.toggle_right_panel();
+        assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
+        assert_eq!(RootView::with_sessions(sessions).panel_tab(), None);
     }
 }

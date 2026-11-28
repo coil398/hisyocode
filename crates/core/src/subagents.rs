@@ -1,6 +1,32 @@
 //! サブエージェント（子セッション）と、同じ cwd のサイドチャット。
 
-use crate::session::{ApprovalRequest, Session, SessionId, TurnItem};
+use crate::session::{ApprovalRequest, Session, SessionId, Timestamp, TurnItem};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Running,
+    Attention,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: Status,
+    pub summary: String,
+    pub started_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
+}
+
+pub fn reports(session: &Session) -> impl Iterator<Item = &Report> {
+    session.turns.iter().flat_map(|turn| &turn.items).filter_map(|item| match item {
+        TurnItem::ProviderSubagent(report) => Some(report),
+        _ => None,
+    })
+}
 
 pub fn children<'a>(sessions: &'a [Session], parent: &Session) -> Vec<&'a Session> {
     let mut children: Vec<_> = sessions.iter()

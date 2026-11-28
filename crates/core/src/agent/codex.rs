@@ -856,11 +856,54 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         exit_code,
         outcome,
     };
-    if typ == "contextCompaction" && phase == ItemPhase::Completed {
+    if typ == "collabAgentToolCall" {
+        let mut report = collab_events(item);
+        report.insert(0, event);
+        Mapped::Events(report)
+    } else if typ == "commandExecution" && phase == ItemPhase::Completed
+        && item["aggregatedOutput"].as_str().is_some_and(|text| !text.is_empty())
+    {
+        let output = AgentEvent::Item {
+            turn_id: params["turnId"].as_str().unwrap_or("").into(),
+            item_id: item["id"].as_str().unwrap_or("").into(),
+            phase,
+            kind: ItemKind::Other { name: "tool_result".into() },
+            text: bound(item["aggregatedOutput"].as_str().unwrap_or(""), ITEM_TEXT_MAX_BYTES),
+            exit_code,
+            outcome,
+        };
+        Mapped::Events(vec![event, output])
+    } else if typ == "contextCompaction" && phase == ItemPhase::Completed {
         Mapped::Events(vec![event, AgentEvent::ContextCompacted { context: None }])
     } else {
         Mapped::Event(event)
     }
+}
+
+fn collab_events(item: &Value) -> Vec<AgentEvent> {
+    use crate::subagents::Status;
+    let spawn = item["tool"] == "spawnAgent";
+    let receivers = item["receiverThreadIds"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let states = item["agentsStates"].as_object().into_iter().flat_map(|states| states.keys().map(String::as_str));
+    let ids: std::collections::BTreeSet<_> = receivers.chain(states).collect();
+    ids.into_iter().filter_map(|id| {
+        let state = &item["agentsStates"][id];
+        let status = match state["status"].as_str() {
+            Some("pendingInit" | "running") => Status::Running,
+            Some("completed" | "shutdown") => Status::Completed,
+            Some("interrupted" | "errored" | "notFound") => Status::Attention,
+            None if spawn => Status::Running,
+            _ => return None,
+        };
+        let prompt = spawn.then(|| item["prompt"].as_str()).flatten();
+        Some(AgentEvent::Subagent {
+            id: id.into(),
+            title: prompt.and_then(|text| crate::titles::from_prompt(text)),
+            status,
+            summary: bound(state["message"].as_str().or(prompt).unwrap_or(""), ITEM_TEXT_MAX_BYTES),
+            started: spawn,
+        })
+    }).collect()
 }
 
 fn item_result(typ: &str, item: &Value) -> (Option<i32>, Option<ItemOutcome>) {
@@ -904,6 +947,9 @@ fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
             item.get("command").and_then(Value::as_str).unwrap_or("").into(),
         ),
         "fileChange" => (ItemKind::FileChange, file_change_text(item)),
+        "imageGeneration" if item["savedPath"].is_string() => (
+            ItemKind::FileChange, item["savedPath"].as_str().unwrap_or("").into(),
+        ),
         "mcpToolCall" | "dynamicToolCall" => {
             let name = item
                 .get("tool")
@@ -1449,6 +1495,26 @@ mod tests {
             effort: None,
             location: Default::default(),
         }
+    }
+
+    #[test]
+    fn codex_collaboration_events_report_spawned_children_and_later_states() {
+        let payload = |tool, states| json!({
+            "turnId": "t",
+            "item": {"id": "tool", "type": "collabAgentToolCall", "tool": tool,
+                "receiverThreadIds": ["child"], "prompt": "Inspect files", "agentsStates": states}
+        });
+        let spawn = payload("spawnAgent", json!({"child":{"status":"running"}}));
+        let wait = payload("wait", json!({"child":{"status":"completed","message":"Reviewed"}}));
+        let Mapped::Events(started) = map_notification("item/completed", &spawn) else { panic!() };
+        let Mapped::Events(completed) = map_notification("item/completed", &wait) else { panic!() };
+        use crate::subagents::Status::{Completed, Running};
+        assert!(matches!(&started[1], AgentEvent::Subagent {
+            id, title: Some(title), status: Running, started: true, ..
+        } if id == "child" && title == "Inspect files"));
+        assert!(matches!(&completed[1], AgentEvent::Subagent {
+            id, summary, status: Completed, started: false, ..
+        } if id == "child" && summary == "Reviewed"));
     }
 
     #[test]

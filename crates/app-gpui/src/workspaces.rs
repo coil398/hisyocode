@@ -25,10 +25,6 @@ pub(super) struct WorkspaceEditor {
     error: Option<String>,
 }
 
-fn group_key(id: Option<u64>) -> String {
-    id.map_or_else(|| "workspace:other".into(), |id| format!("workspace:{id}"))
-}
-
 fn workspace_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
@@ -149,31 +145,32 @@ impl RootView {
             grouped.entry(id).or_default()[priority].push(key);
         }
         let mut result = Vec::new();
-        for (id, name) in self
-            .workspaces
-            .workspaces
-            .iter()
-            .map(|workspace| (Some(workspace.id), workspace.name.as_str()))
-            .chain(std::iter::once((None, "その他")))
-        {
-            let states = grouped.remove(&id);
-            if id.is_none() && states.is_none() {
-                continue;
-            }
-            let group = group_key(id);
-            result.push((group.clone(), name.into(), Vec::new()));
-            let [waiting, working, done] = states.unwrap_or_default();
-            for (status, label, keys) in [
-                ("working", "実行中", working),
-                ("active", "要対応", waiting),
-                ("settled", "完了", done),
-            ] {
-                if !keys.is_empty() {
-                    result.push((format!("{group}/{status}"), label.into(), keys));
-                }
-            }
+        for workspace in &self.workspaces.workspaces {
+            let group = format!("workspace:{}", workspace.id);
+            result.push((group.clone(), workspace.name.clone(), Vec::new()));
+            append_status_sections(&mut result, Some(&group), grouped.remove(&Some(workspace.id)).unwrap_or_default());
         }
+        append_status_sections(&mut result, None, grouped.remove(&None).unwrap_or_default());
         result
+    }
+
+    pub(super) fn workspace_section_open(&self, section: &str) -> bool {
+        let group = section.split('/').next().unwrap_or(section);
+        group.strip_prefix("workspace:")
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_none_or(|id| !self.workspaces.all_collapsed && !self.workspaces.collapsed.contains(&id))
+    }
+
+    fn toggle_all_workspaces(&mut self) -> Result<(), String> {
+        self.change_workspaces(|workspaces| workspaces.all_collapsed = !workspaces.all_collapsed)
+    }
+
+    fn toggle_workspace(&mut self, id: u64) -> Result<(), String> {
+        self.change_workspaces(|workspaces| {
+            if !workspaces.collapsed.remove(&id) {
+                workspaces.collapsed.insert(id);
+            }
+        })
     }
 
     pub(super) fn workspace_sidebar_heading(
@@ -191,13 +188,25 @@ impl RootView {
             .flex_shrink_0()
             .child(div().text_size(crate::theme::TEXT_MICRO)
                 .text_color(rgb(theme.fg[1])).child("ワークスペース"))
-            .child(
-                workspace_button("workspace-create", "+", "ワークスペースを追加", theme)
+            .child(div().flex().items_center().flex_shrink_0().gap_1()
+                .when(self.workspace_grouped() && !self.workspaces.workspaces.is_empty(), |actions| {
+                    let (icon, label) = if self.workspaces.all_collapsed {
+                        ("▸", "すべてのワークスペースを開く")
+                    } else {
+                        ("▾", "すべてのワークスペースを折りたたむ")
+                    };
+                    actions.child(workspace_button("workspace-collapse-all", icon, label, theme)
+                        .debug_selector(|| "workspace-collapse-all".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.toggle_all_workspaces().err();
+                            cx.notify();
+                        })))
+                })
+                .child(workspace_button("workspace-create", "+", "ワークスペースを追加", theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.edit_workspace(None);
                         cx.notify();
-                    })),
-            )
+                    }))))
     }
 
     pub(super) fn workspace_group_header(
@@ -244,8 +253,9 @@ impl RootView {
                     }))
                     .child(crate::theme::single_line(name))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.open_sections
-                            .insert(group.clone(), !root.section_open(&group));
+                        if let Some(id) = id {
+                            root.last_error = root.toggle_workspace(id).err();
+                        }
                         cx.notify();
                     })),
             )
@@ -313,11 +323,12 @@ impl RootView {
             draft.name = folder_name(&draft.folder);
         }
         let id = draft.id;
-        self.change_workspaces(|workspaces| workspaces.put(draft.clone()))?;
+        self.change_workspaces(|workspaces| {
+            workspaces.put(draft.clone());
+            workspaces.collapsed.remove(&id);
+        })?;
         if id == 0 {
             self.record_recent_folder(&draft.location, draft.remote.as_deref(), &draft.folder);
-        } else {
-            self.open_sections.insert(group_key(Some(id)), true);
         }
         self.workspace_editor = None;
         Ok(())
@@ -325,7 +336,6 @@ impl RootView {
 
     fn remove_workspace(&mut self, id: u64) -> Result<(), String> {
         self.change_workspaces(|workspaces| workspaces.remove(id))?;
-        self.open_sections.remove(&group_key(Some(id)));
         if self.new_thread.workspace == Some(id) {
             self.new_thread.workspace = None;
         }
@@ -507,6 +517,20 @@ impl RootView {
                             cx.notify();
                         })))))
             .into_any_element()
+    }
+}
+
+fn append_status_sections(result: &mut Sections, group: Option<&str>, states: [Vec<ThreadKey>; 3]) {
+    let [waiting, working, done] = states;
+    for (status, label, keys) in [
+        ("working", "実行中", working),
+        ("active", "要対応", waiting),
+        ("settled", "完了", done),
+    ] {
+        if !keys.is_empty() {
+            let id = group.map_or_else(|| status.to_owned(), |group| format!("{group}/{status}"));
+            result.push((id, label.into(), keys));
+        }
     }
 }
 

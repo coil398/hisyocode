@@ -659,7 +659,7 @@ fn code_block(
 
 /// 会話の本文に出すか。計画は計画カード側だけに出す（本文と二重にしない）。
 pub fn shows_in_detail(item: &TurnItem) -> bool {
-    !matches!(item, TurnItem::Plan { .. })
+    !matches!(item, TurnItem::Plan { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. })
 }
 
 pub fn item_text(item: &TurnItem) -> Option<String> {
@@ -683,7 +683,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         TurnItem::Error { class, message } => Some(error_text(class, message)),
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
-        TurnItem::Subagent { .. } => None,
+        TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } => None,
     }
 }
 

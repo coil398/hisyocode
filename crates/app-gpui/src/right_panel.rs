@@ -1,0 +1,795 @@
+//! One project panel for files, diffs and thread details.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{
+    div, img, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, CursorStyle, MouseButton,
+    MouseDownEvent,
+};
+use hisyocode_core::{
+    file_view, project_files, project_ports,
+    session::{Session, Timestamp},
+    subagents,
+    terminal::ProjectDirectory,
+    thread_details::{self, ArtifactSource},
+    threads::ThreadKey,
+};
+
+use super::{input_field, toolbar_button, Focus, InputField, RootView, Theme};
+use crate::{session_list, theme::single_line};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PanelTab {
+    #[default]
+    Files,
+    Diff,
+    Browser,
+    Artifacts,
+    Subagents,
+}
+
+impl PanelTab {
+    const TABS: [(Self, &'static str); 5] = [
+        (Self::Files, "ファイル"),
+        (Self::Diff, "差分"),
+        (Self::Browser, "ブラウザ"),
+        (Self::Artifacts, "アーティファクト"),
+        (Self::Subagents, "サブエージェント"),
+    ];
+}
+
+#[derive(Default)]
+pub(super) struct RightPanel {
+    pub(super) address: String,
+    port_project: Option<ProjectDirectory>,
+    port_read_at: Option<Instant>,
+    ports: Option<Result<BTreeSet<u16>, String>>,
+    port_reading: bool,
+    expanded: BTreeSet<(ThreadKey, String)>,
+}
+
+impl RootView {
+    pub(super) fn render_right_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current();
+        let open = self.panel_tab().is_some();
+        let label = if open {
+            "右パネルを閉じる"
+        } else {
+            "右パネルを開く"
+        };
+        toolbar_button("right-panel-toggle", "右パネル", label, theme)
+            .debug_selector(|| "right-panel-toggle".into())
+            .when(open, |button| button.text_color(rgb(theme.accent)))
+            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                root.toggle_right_panel();
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn render_right_panel(
+        &self,
+        tab: PanelTab,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::current();
+        let tabs = PanelTab::TABS
+            .into_iter()
+            .enumerate()
+            .map(|(index, (item, label))| {
+                toolbar_button(("right-panel-tab", index), label, label, theme)
+                    .debug_selector(move || format!("right-panel-tab-{index}"))
+                    .text_size(crate::theme::TEXT_XS)
+                    .min_w_0()
+                    .px_1()
+                    .when(item == tab, |button| {
+                        button.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
+                    })
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        if root.panel_tab() != Some(item) {
+                            root.show_panel_tab(item);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let body = match tab {
+            PanelTab::Files => self.render_project_files(cx),
+            PanelTab::Diff => self.render_diff_panel(cx),
+            PanelTab::Browser => self.render_browser_tab(theme, cx),
+            PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
+            PanelTab::Subagents => self.render_subagents_tab(theme, cx),
+        };
+        div()
+            .id("right-panel")
+            .debug_selector(|| "right-panel".into())
+            .relative()
+            .w(px(width))
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .bg(rgb(theme.card))
+            .border_l_1()
+            .border_color(rgb(theme.line))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .pl_2()
+                    .pr_1()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(theme.line))
+                    .children(tabs),
+            )
+            .child(body)
+            .child(
+                div()
+                    .id("right-panel-resize")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(5.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|edge| edge.bg(rgb(theme.accent)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, _, _| {
+                            root.begin_right_panel_drag(event.position.x, width)
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn panel_session(&self) -> Option<&Session> {
+        if self.new_thread.open {
+            return None;
+        }
+        if let Some((remote, thread)) = self.selected_remote() {
+            remote.session(thread)
+        } else {
+            self.list.selected_session()
+        }
+    }
+
+    pub(super) fn sync_browser_ports(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tab() != Some(PanelTab::Browser) {
+            if self.focus == Focus::BrowserAddress {
+                self.focus_composer();
+            }
+            return;
+        }
+        let project = self.terminal_project().ok();
+        if self.right_panel.port_project != project {
+            self.right_panel.port_project = project.clone();
+            self.right_panel.port_read_at = None;
+            self.right_panel.ports = None;
+        }
+        let Some(project) = project else { return };
+        if self.right_panel.port_reading
+            || self
+                .right_panel
+                .port_read_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.right_panel.port_reading = true;
+        let pids: Vec<_> = self
+            .running_actions
+            .iter()
+            .filter(|((cwd, _), _)| cwd.as_deref() == Some(project.cwd.as_path()))
+            .map(|(_, child)| child.id())
+            .collect();
+        cx.spawn(async move |view, cx| {
+            let queried = project.clone();
+            let ports = cx
+                .background_executor()
+                .spawn(async move { project_ports::listening(&queried, &pids) })
+                .await;
+            let _ = view.update(cx, |root, cx| {
+                let state = &mut root.right_panel;
+                state.port_reading = false;
+                if state.port_project.as_ref() == Some(&project) {
+                    if let Err(error) = &ports {
+                        if state.ports.as_ref() != Some(&ports) {
+                            hisyocode_core::dlog::err("project_ports.listen", error);
+                        }
+                    }
+                    state.port_read_at = Some(Instant::now());
+                    state.ports = Some(ports);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_browser_address(&self) -> Result<(), String> {
+        let url = thread_details::browser_url(&self.right_panel.address)
+            .ok_or("http または https の URL を入力")?;
+        hisyocode_core::sys::open_url(&url)
+    }
+
+    pub(super) fn browser_address_key(&mut self, stroke: &str) -> Option<Result<(), String>> {
+        if self.focus != Focus::BrowserAddress
+            || self.palette.open
+            || self.settings.open
+            || self.pending_confirm.is_some()
+        {
+            return None;
+        }
+        match stroke {
+            "enter" => Some(self.open_browser_address()),
+            "backspace" => {
+                self.right_panel.address.pop();
+                Some(Ok(()))
+            }
+            "escape" => {
+                self.focus_composer();
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
+    fn render_browser_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let urls = self
+            .panel_session()
+            .map(thread_details::thread_urls)
+            .unwrap_or_default();
+        let mut rows = panel_scroll("browser-links").child(panel_heading("会話のリンク", theme));
+        if urls.is_empty() {
+            rows = rows.child(panel_message("リンクなし", theme));
+        }
+        rows = rows
+            .children(
+                urls.into_iter()
+                    .enumerate()
+                    .map(|(index, url)| browser_link(("thread-url", index), url, theme, cx))
+                    .collect::<Vec<_>>(),
+            )
+            .child(panel_heading("開発サーバー", theme));
+        if self.terminal_remote() {
+            rows = rows.child(panel_message("この PC の作業フォルダで探します", theme));
+        } else if self.right_panel.port_project.is_none() {
+            rows = rows.child(panel_message("作業フォルダがない", theme));
+        } else {
+            match &self.right_panel.ports {
+                None => rows = rows.child(panel_message("確認中…", theme)),
+                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できない", theme)),
+                Some(Ok(ports)) if ports.is_empty() => {
+                    rows = rows.child(panel_message("待ち受けポートなし", theme))
+                }
+                Some(Ok(ports)) => {
+                    rows = rows.children(
+                        ports
+                            .iter()
+                            .map(|port| {
+                                browser_link(
+                                    ("local-port", usize::from(*port)),
+                                    format!("http://localhost:{port}"),
+                                    theme,
+                                    cx,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(panel_message("ページはシステムブラウザで開きます", theme))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .mx_2()
+                    .mb_2()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("browser-address")
+                            .min_w_0()
+                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(crate::theme::R_SM)
+                            .border_1()
+                            .bg(rgb(theme.bg[1]))
+                            .border_color(rgb(if self.focus == Focus::BrowserAddress {
+                                theme.ring
+                            } else {
+                                theme.line
+                            }))
+                            .cursor_text()
+                            .child(input_field(
+                                &self.text_input,
+                                InputField::BrowserAddress,
+                                &self.right_panel.address,
+                                "URL を入力",
+                                cx,
+                            ))
+                            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                root.focus = Focus::BrowserAddress;
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        toolbar_button("browser-open-address", "開く", "URL を開く", theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_browser_address().err();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(rows)
+            .into_any_element()
+    }
+
+    fn panel_artifact_path(&self, session: &Session, path: &Path) -> Result<PathBuf, String> {
+        let location = self.live.session_location(session);
+        let path = if path.has_root() {
+            path.to_path_buf()
+        } else {
+            session.cwd.as_ref().ok_or("作業フォルダがない")?.join(path)
+        };
+        if path.is_absolute() && path.is_file() {
+            return Ok(path);
+        }
+        ProjectDirectory::new(&path, location)
+            .and_then(|project| project_files::filesystem_root(&project))
+    }
+
+    fn render_artifacts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = panel_scroll("thread-artifacts");
+        let mut listed = BTreeSet::new();
+        let artifacts = self
+            .panel_session()
+            .map(thread_details::artifacts)
+            .unwrap_or_default();
+        if self.terminal_remote() {
+            rows = rows.child(panel_message("つないだ PC のファイルは未対応", theme));
+        }
+        let has_thread_artifacts = !artifacts.is_empty();
+        if has_thread_artifacts {
+            rows = rows.child(panel_heading("スレッドの成果物", theme));
+        }
+        for (index, (path, source)) in artifacts.into_iter().enumerate() {
+            let full = (!self.terminal_remote())
+                .then(|| {
+                    self.panel_session()
+                        .and_then(|session| self.panel_artifact_path(session, &path).ok())
+                })
+                .flatten();
+            if let Some(full) = &full {
+                listed.insert(full.clone());
+            }
+            let detail = path.display().to_string();
+            let label = if path.has_root() {
+                path.file_name().map_or_else(
+                    || detail.clone(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            } else {
+                project_files::relative_label(&path)
+            };
+            let kind = match source {
+                ArtifactSource::Change if !file_view::is_image(&path) => "ファイル",
+                ArtifactSource::Change | ArtifactSource::Image => "画像",
+                ArtifactSource::Attachment => "添付",
+            };
+            let thumb = full
+                .as_ref()
+                .filter(|path| file_view::is_image(path) && path.is_file())
+                .cloned();
+            let mut row = artifact_row(("thread-artifact", index), label, detail, kind, theme)
+                .when_some(thumb, |row, path| {
+                    row.child(
+                        img(path)
+                            .w_full()
+                            .h(px(96.))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                });
+            if let Some(path) = full {
+                row = row
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(theme.bg[2])))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.load_file_view(&path).err();
+                        if root.last_error.is_none() {
+                            root.project_files.opened_project =
+                                root.terminal_project().ok().map(|project| project.key());
+                        }
+                        cx.notify();
+                    }));
+            }
+            rows = rows.child(row);
+        }
+
+        let mut git_count = 0;
+        if let Some(Ok(files)) = &self.project_git.files {
+            if let Some(root) = self
+                .project_git
+                .branches
+                .as_ref()
+                .and_then(|branches| {
+                    self.terminal_project().ok().and_then(|project| {
+                        ProjectDirectory::new(&branches.root, project.location).ok()
+                    })
+                })
+                .and_then(|project| project_files::filesystem_root(&project).ok())
+            {
+                for (index, file) in files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| !listed.contains(&root.join(&file.path)))
+                {
+                    if git_count == 0 {
+                        rows = rows.child(panel_heading("作業ツリーの変更", theme));
+                    }
+                    git_count += 1;
+                    let label = project_files::relative_label(&file.path);
+                    let path = file.path.clone();
+                    let mut row = artifact_row(
+                        ("git-artifact", index),
+                        label.clone(),
+                        label,
+                        if file.deleted { "削除" } else { "Git" },
+                        theme,
+                    );
+                    if !file.deleted {
+                        row = row
+                            .cursor_pointer()
+                            .hover(|row| row.bg(rgb(theme.bg[2])))
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_diff_file(&path).err();
+                                cx.notify();
+                            }));
+                    }
+                    rows = rows.child(row);
+                }
+            }
+        }
+        if git_count == 0 && !has_thread_artifacts && !self.terminal_remote() {
+            let label = if self.project_git.files.is_none() && self.project_git.branches.is_some() {
+                "確認中…"
+            } else {
+                "成果物なし"
+            };
+            rows = rows.child(panel_message(label, theme));
+        }
+        rows.into_any_element()
+    }
+
+    fn render_subagents_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        use session_list::{AttentionReason, RowStatus};
+
+        let mut rows = panel_scroll("thread-subagents");
+        let Some(parent) = self.panel_session() else {
+            return rows
+                .child(panel_message("スレッドを選ぶ", theme))
+                .into_any_element();
+        };
+        let mut children = BTreeMap::new();
+        if let Some((remote, _)) = self.selected_remote() {
+            for thread in &remote.panel.threads {
+                if let Some(child) = remote
+                    .session(&thread.thread_id)
+                    .filter(|session| session.parent.as_ref() == Some(&parent.id))
+                {
+                    children.insert(
+                        child.id.0.as_str(),
+                        (
+                            child,
+                            remote.key(&thread.thread_id),
+                            remote.thread_status(&thread.thread_id),
+                        ),
+                    );
+                }
+            }
+        } else {
+            for child in subagents::children(&self.list.sessions, parent) {
+                if hisyocode_core::threads::is_deleted(
+                    self.sidebar.store.threads.get(&ThreadKey::of(child)),
+                ) {
+                    continue;
+                }
+                children.insert(
+                    child.id.0.as_str(),
+                    (child, ThreadKey::of(child), self.local_row_status(child)),
+                );
+            }
+        }
+        let reports: Vec<_> = subagents::reports(parent)
+            .filter(|report| {
+                !children.contains_key(report.id.as_str())
+                    && !children.values().any(|(child, _, _)| {
+                        let panel = self
+                            .selected_remote()
+                            .map_or(&self.live, |(remote, _)| &remote.panel);
+                        panel
+                            .thread_info(&child.id.0)
+                            .and_then(|info| info.native_session_id.as_deref())
+                            == Some(report.id.as_str())
+                    })
+            })
+            .collect();
+        if children.is_empty() && reports.is_empty() {
+            return rows
+                .child(panel_message("サブエージェントなし", theme))
+                .into_any_element();
+        }
+
+        let elapsed = |status: RowStatus, start: Option<Timestamp>, end: Option<Timestamp>| {
+            let end = if status == RowStatus::Running {
+                Some(self.sidebar.now_ms)
+            } else {
+                end
+            };
+            elapsed_time(start, end)
+        };
+        let mut children: Vec<_> = children.into_values().collect();
+        children.sort_by_key(|(child, _, status)| {
+            (status.priority(), std::cmp::Reverse(child.updated_at))
+        });
+        for (index, (child, key, status)) in children.into_iter().enumerate() {
+            let latest = child.turns.last();
+            let activity = latest
+                .into_iter()
+                .flat_map(|turn| turn.items.iter().rev())
+                .find_map(session_list::item_text)
+                .unwrap_or_default();
+            rows = rows.child(
+                subagent_row(
+                    ("child-thread", index),
+                    self.presented_title(child),
+                    &session_list::agent_label(&child.agent),
+                    status,
+                    elapsed(
+                        status,
+                        child.started_at,
+                        latest
+                            .and_then(|turn| turn.completed_at)
+                            .or(child.updated_at),
+                    ),
+                    &activity,
+                    theme,
+                )
+                .debug_selector(move || format!("child-thread-{index}"))
+                .cursor_pointer()
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.select_key(&key);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let parent_key = ThreadKey::of(parent);
+        for (index, report) in reports.into_iter().enumerate() {
+            let status = match report.status {
+                subagents::Status::Running => RowStatus::Running,
+                subagents::Status::Attention => RowStatus::Attention(AttentionReason::Failure),
+                subagents::Status::Completed => RowStatus::Completed,
+            };
+            let key = (parent_key.clone(), report.id.clone());
+            let expanded = self.right_panel.expanded.contains(&key);
+            let title = report.title.as_deref().unwrap_or(&report.id);
+            rows = rows.child(
+                subagent_row(
+                    ("provider-child", index),
+                    title,
+                    &session_list::agent_label(&parent.agent),
+                    status,
+                    elapsed(status, report.started_at, Some(report.updated_at)),
+                    &report.summary,
+                    theme,
+                )
+                .debug_selector(move || format!("provider-child-{index}"))
+                .when(expanded, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(move || format!("provider-child-summary-{index}"))
+                            .w_full()
+                            .min_w_0()
+                            .text_color(rgb(theme.fg[1]))
+                            .child(if report.summary.is_empty() {
+                                "詳細なし".into()
+                            } else {
+                                report.summary.clone()
+                            }),
+                    )
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    if !root.right_panel.expanded.remove(&key) {
+                        root.right_panel.expanded.insert(key.clone());
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        rows.into_any_element()
+    }
+}
+
+fn panel_scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
+        .px_2()
+        .pb_2()
+}
+
+fn panel_message(text: &'static str, theme: Theme) -> gpui::Div {
+    div()
+        .px_2()
+        .py_2()
+        .text_size(crate::theme::TEXT_XS)
+        .text_color(rgb(theme.fg[1]))
+        .child(text)
+}
+
+fn panel_heading(text: &'static str, theme: Theme) -> gpui::Div {
+    panel_message(text, theme).font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+fn browser_link(
+    id: impl Into<gpui::ElementId>,
+    url: String,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> gpui::Stateful<gpui::Div> {
+    let open = url.clone();
+    let copy = url.clone();
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(crate::theme::R_SM)
+        .hover(|style| style.bg(rgb(theme.bg[2])))
+        .child(
+            single_line(url.clone())
+                .flex_1()
+                .text_color(rgb(theme.accent))
+                .id("browser-link-url")
+                .tooltip(crate::theme::tooltip(url)),
+        )
+        .child(
+            toolbar_button("browser-open", "開く", "システムブラウザで開く", theme).on_click(
+                cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.last_error = hisyocode_core::sys::open_url(&open).err();
+                    cx.notify();
+                }),
+            ),
+        )
+        .child(
+            toolbar_button("browser-copy", "コピー", "URL をコピー", theme).on_click(
+                move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                },
+            ),
+        )
+}
+
+fn artifact_row(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    detail: String,
+    kind: &'static str,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(crate::theme::R_SM)
+        .tooltip(crate::theme::tooltip(detail))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(single_line(label).flex_1())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1]))
+                        .child(kind),
+                ),
+        )
+}
+
+fn subagent_row(
+    id: impl Into<gpui::ElementId>,
+    title: &str,
+    provider: &str,
+    status: session_list::RowStatus,
+    elapsed: String,
+    activity: &str,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let activity = activity
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("活動の記録なし");
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_2()
+        .rounded(crate::theme::R_SM)
+        .hover(|row| row.bg(rgb(theme.bg[2])))
+        .child(single_line(title.to_owned()).font_weight(gpui::FontWeight::SEMIBOLD))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    single_line(format!("{provider} · {elapsed}"))
+                        .flex_1()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1])),
+                )
+                .child(session_list::status_badge(status, theme)),
+        )
+        .child(
+            single_line(activity.to_owned())
+                .text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1])),
+        )
+}
+
+fn elapsed_time(start: Option<Timestamp>, end: Option<Timestamp>) -> String {
+    let Some(seconds) = start
+        .zip(end)
+        .map(|(start, end)| end.saturating_sub(start) / 1000)
+    else {
+        return "経過不明".into();
+    };
+    if seconds < 60 {
+        format!("{seconds}秒")
+    } else if seconds < 3600 {
+        format!("{}分{}秒", seconds / 60, seconds % 60)
+    } else {
+        format!("{}時間{}分", seconds / 3600, (seconds / 60) % 60)
+    }
+}

@@ -45,6 +45,10 @@ pub(crate) mod provider_updates;
 mod project_terminal;
 use project_terminal::ProjectTerminals;
 
+#[path = "right_panel.rs"]
+mod right_panel;
+use right_panel::{PanelTab, RightPanel};
+
 #[path = "project_files.rs"]
 mod project_files;
 use project_files::ProjectFiles;
@@ -71,6 +75,7 @@ pub enum Focus {
     Terminal,
     Files,
     FileFilter,
+    BrowserAddress,
     LoginTerminal,
     Settings,
     Find,
@@ -83,7 +88,7 @@ impl Focus {
             Self::Composer => "composer",
             Self::Palette => "palette",
             Self::Terminal | Self::LoginTerminal => "terminal",
-            Self::Files | Self::FileFilter => "files",
+            Self::Files | Self::FileFilter | Self::BrowserAddress => "files",
             Self::Settings => "settings",
             Self::Find => "find",
         }
@@ -158,6 +163,7 @@ pub struct RootView {
     /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
     detail_scroll: gpui::ScrollHandle,
     sidebar_scroll: gpui::ScrollHandle,
+    sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
     open_sections: BTreeMap<String, bool>,
     detail_follow: DetailFollow,
@@ -198,6 +204,7 @@ pub struct RootView {
     active_login_terminal: Option<String>,
     project_terminals: ProjectTerminals,
     project_files: ProjectFiles,
+    right_panel: RightPanel,
     slash_skills: Vec<(String, String)>,
     term_base: Option<std::path::PathBuf>,
     new_thread: FreshThread,
@@ -421,6 +428,7 @@ impl RootView {
             active_login_terminal: None,
             project_terminals: ProjectTerminals::default(),
             project_files: ProjectFiles::default(),
+            right_panel: RightPanel::default(),
             slash_skills: Vec::new(),
             term_base: None,
             new_thread: FreshThread::default(),
@@ -433,6 +441,7 @@ impl RootView {
             provisional_owned: BTreeMap::new(),
             detail_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll: gpui::ScrollHandle::new(),
+            sidebar_drag: None,
             reveal_sidebar_selection: std::cell::Cell::new(false),
             open_sections: BTreeMap::new(),
             detail_follow: DetailFollow::default(),
@@ -509,6 +518,9 @@ impl RootView {
         }
         if self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
             return self.handle_settings_key(&normalized);
+        }
+        if let Some(result) = self.browser_address_key(&normalized) {
+            return result;
         }
         if let Some(result) = self.project_files_key(&normalized) {
             return result;
@@ -850,7 +862,7 @@ impl RootView {
             "titles.setInstructions" => self.set_title_instructions(),
             "git.login" => self.login_git_host(),
             "folder.open" => self.open_folder_from_palette(),
-            "files.toggle" => self.toggle_project_files(),
+            "files.toggle" => self.toggle_panel_tab(PanelTab::Files),
             "file.open" => self.open_file_from_palette(),
             "file.close" => {
                 self.close_file_view();
@@ -866,7 +878,7 @@ impl RootView {
             "project.addRepo" => self.add_project_repo(),
             "project.removeRepo" => self.remove_project_repo(),
             "project.addExclude" => self.add_project_exclude(),
-            "diff.toggle" => self.toggle_diff(),
+            "diff.toggle" => self.toggle_panel_tab(PanelTab::Diff),
             "git.createBranch" => self.create_branch(),
             "diff.comment" => self.add_diff_comment(),
             "diff.deleteComment" => self.delete_diff_comment(),
@@ -997,7 +1009,7 @@ impl RootView {
             "focus.prev" => {
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress => Focus::Composer,
                 };
                 Ok(())
             }
@@ -1238,7 +1250,7 @@ impl RootView {
                 _ => {}
             }
         }
-        if (self.focus == Focus::FileFilter || self.composer_menu.is_some()
+        if (matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress) || self.composer_menu.is_some()
             || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter))
             || (self.focus == Focus::LoginTerminal && self.terminal_input_focused()))
             && matches!(stroke.as_str(), "ctrl-v" | "cmd-v") {
@@ -2253,8 +2265,44 @@ impl RootView {
             .clone()
     }
 
+    pub(crate) fn drag_sidebar(&mut self, event: &gpui::MouseMoveEvent) -> bool {
+        let Some((start, width)) = self.sidebar_drag else { return false };
+        if !event.dragging() {
+            self.finish_sidebar_drag();
+            return false;
+        }
+        let next = (width as f32 + f32::from(event.position.x - start)).round() as u32;
+        self.fill.sidebar.width = hisyocode_core::sidebar_layout::clamp_width(next);
+        true
+    }
+
+    pub(crate) fn finish_sidebar_drag(&mut self) {
+        if let Some((_, original)) = self.sidebar_drag.take() {
+            if original != self.fill.sidebar.width {
+                self.last_error = self.save_sidebar_width().err();
+            }
+        }
+    }
+
+    pub(crate) fn save_sidebar_width(&mut self) -> Result<(), String> {
+        self.fill.sidebar.collapsed = self.sidebar.collapsed;
+        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        hisyocode_core::sidebar_layout::save(&base, &self.fill.sidebar)
+    }
+
+    fn sidebar_width(&self, available: f32) -> f32 {
+        if self.sidebar.collapsed {
+            48.
+        } else if self.panel_tab().is_some() {
+            (self.fill.sidebar.width as f32).min(available - project_files::MIN_WIDTH - 220.)
+        } else {
+            self.fill.sidebar.width as f32
+        }
+    }
+
     fn render_list(
         &self,
+        width: f32,
         section_list: Vec<(String, String, Vec<ThreadKey>)>,
         parents: &BTreeMap<ThreadKey, ThreadKey>,
         children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
@@ -2269,7 +2317,7 @@ impl RootView {
             .id("sidebar")
             .flex()
             .flex_col()
-            .w(px(if self.sidebar.collapsed { 48. } else { self.fill.sidebar.width as f32 }))
+            .w(px(width))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(theme.bg[0]))
@@ -2291,7 +2339,7 @@ impl RootView {
                     .px(crate::theme::SP_3)
                     .border_b_1()
                     .border_color(rgb(theme.line))
-                    .when(self.fill.sidebar.width >= if self.app_update_available() { 340 } else { 240 }, |bar| {
+                    .when(width >= if self.app_update_available() { 340. } else { 240. }, |bar| {
                         bar.child(div().flex().items_center().flex_shrink_0().gap_1()
                             .child(gpui::img(crate::theme::logo()).size(px(16.)))
                             .child(div().text_size(crate::theme::TEXT_XS).font_weight(gpui::FontWeight::MEDIUM)
@@ -2405,6 +2453,9 @@ impl RootView {
                 let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
                 if workspace_section {
+                    if self.workspaces.all_collapsed {
+                        continue;
+                    }
                     if !name.contains('/') {
                         let count = workspace_counts.get(&name).copied().unwrap_or(0);
                         let show_empty = count == 0 && self.section_open(&name);
@@ -2610,7 +2661,21 @@ impl RootView {
             list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
                 .child(list_loading_indicator(theme)));
         }
-        sidebar.child(list)
+        sidebar.relative().child(list)
+            .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
+                .absolute().top_0().bottom_0().right_0().w(px(5.))
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                .hover(|edge| edge.bg(rgb(theme.accent)))
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                    if event.click_count == 2 {
+                        root.sidebar_drag = None;
+                        root.fill.sidebar.width = hisyocode_core::sidebar_layout::DEFAULT_WIDTH;
+                        root.last_error = root.save_sidebar_width().err();
+                    } else {
+                        root.sidebar_drag = Some((event.position.x, width.round() as u32));
+                    }
+                    cx.notify();
+                })))
             .into_any_element()
     }
 
@@ -3843,9 +3908,7 @@ impl RootView {
     }
 
     fn section_open(&self, name: &str) -> bool {
-        let group_open = name.strip_prefix("workspace:").and_then(|rest| rest.split_once('/'))
-            .is_none_or(|(id, _)| self.open_sections.get(&format!("workspace:{id}")).copied().unwrap_or(true));
-        group_open && self.open_sections.get(name).copied().unwrap_or(true)
+        self.workspace_section_open(name) && self.open_sections.get(name).copied().unwrap_or(true)
     }
 
     fn section_rows(
@@ -4227,8 +4290,7 @@ impl RootView {
                     .when(remote.is_none(), |header| header.child(
                         command_button(cx, "find.open", "検索", theme)))
                     .child(self.render_terminal_toggle(cx))
-                    .child(self.render_files_toggle(cx))
-                    .child(self.render_diff_toggle(cx))
+                    .child(self.render_right_panel_toggle(cx))
                     .when(can_interrupt, |header| header
                         .child(button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt")))
                     .when(can_stop, |header| header
@@ -5136,6 +5198,7 @@ impl Render for RootView {
         self.open_pending_folder(cx);
         self.sync_project_files(cx);
         self.sync_project_git(cx);
+        self.sync_browser_ports(cx);
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
         crate::theme::hide_hover_tooltips(cx, self.settings.open || self.palette.open
@@ -5156,11 +5219,11 @@ impl Render for RootView {
         }
         self.sync_text_input(window, cx);
         let viewport_height = window.viewport_size().height;
-        let sidebar_width = if self.sidebar.collapsed { 48. } else { self.fill.sidebar.width as f32 };
-        let chat_width = f32::from(window.viewport_size().width) - sidebar_width;
-        let diff_width = self.diff_panel_width(chat_width);
-        let files_width = if diff_width > 0. { 0. } else { self.file_panel_width(chat_width) };
-        let conversation_width = chat_width - files_width - diff_width;
+        let available = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
+        let sidebar_width = self.sidebar_width(available);
+        let chat_width = available - sidebar_width;
+        let panel_width = self.right_panel_width(chat_width);
+        let conversation_width = chat_width - panel_width;
         let composer_width = (conversation_width - 32.).min(f32::from(crate::theme::CHAT_W));
         self.resize_project_terminal(window, conversation_width);
         let (sections, parents, children) = self.sidebar_layout();
@@ -5177,11 +5240,12 @@ impl Render for RootView {
             .text_size(crate::theme::TEXT_SM)
             .when_some(crate::theme::font_sans(), |root, font| root.font_family(font))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
-                if this.drag_terminal(event, window) || this.drag_project_files(event, window) {
+                if this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) {
                     cx.notify();
                 }
             }))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.finish_sidebar_drag();
                 this.finish_terminal_drag();
                 this.finish_project_files_drag();
                 cx.notify();
@@ -5257,7 +5321,7 @@ impl Render for RootView {
             }))
             .when(self.settings.open, |view| view.child(crate::settings::element(self, cx)))
             .when(!self.settings.open, |view| view
-                .child(self.render_list(sections, &parents, &children, cx))
+                .child(self.render_list(sidebar_width, sections, &parents, &children, cx))
                 .child(
                     div()
                         .flex()
@@ -5317,8 +5381,7 @@ impl Render for RootView {
                             )
                         }),
                 )
-                .when(files_width > 0., |root| root.child(self.render_project_files(files_width, cx)))
-                .when(diff_width > 0., |root| root.child(self.render_diff_panel(diff_width, cx)))
+                .when_some(self.panel_tab(), |root, tab| root.child(self.render_right_panel(tab, panel_width, cx)))
                 .when(self.project_git.picker, |root| root.child(
                     div().id("branch-picker-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -5534,6 +5597,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
                 root.refresh_git_background(cx);
                 root.sync_project_git(cx);
+                root.sync_browser_ports(cx);
                 root.refresh_schedule_background(cx);
                 root.refresh_pr_watches(ticks, cx);
                 if ticks % 2 == 1 || root.settings.open {
@@ -5793,6 +5857,112 @@ mod tests {
         session
     }
 
+    #[gpui::test]
+    fn sidebar_drag_clamps_persists_and_resets_on_double_click(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::sidebar_layout::{load, DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH};
+        let home = temp_home("sidebar-resize");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.fill.sidebar.width = DEFAULT_WIDTH;
+            root.term_base = Some(home.clone());
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1200.), px(720.)));
+        draw(cx);
+        for (x, expected) in [(px(850.), MAX_WIDTH), (px(50.), MIN_WIDTH)] {
+            let start = cx.debug_bounds("sidebar-resize").unwrap().center();
+            let end = gpui::point(x, start.y);
+            cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position: end, pressed_button: Some(gpui::MouseButton::Left), ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent { position: end, click_count: 1, ..Default::default() });
+            draw(cx);
+            assert_eq!(load(&home).width, expected);
+            assert_eq!(view.read_with(cx, |root, _| root.fill.sidebar.width), expected);
+        }
+        let edge = cx.debug_bounds("sidebar-resize").unwrap().center();
+        cx.simulate_event(gpui::MouseDownEvent { position: edge, click_count: 2, ..Default::default() });
+        assert_eq!(load(&home).width, DEFAULT_WIDTH);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn collapse_all_restores_each_workspace_and_leaves_outside_threads_visible(cx: &mut gpui::TestAppContext) {
+        let home = temp_home("workspace-collapse");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions([("main", "/projects/main"), ("docs", "/projects/docs"), ("outside", "/other")]
+                .into_iter().map(|(id, cwd)| {
+                    let mut row = session(id, id, TurnStatus::Completed);
+                    row.cwd = Some(cwd.into());
+                    row
+                }).collect());
+            root.term_base = Some(home.clone());
+            for (name, folder) in [("Main", "/projects/main"), ("Docs", "/projects/docs")] {
+                root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                    name: name.into(), folder: folder.into(), ..Default::default()
+                });
+            }
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        let docs = cx.debug_bounds("section-workspace:2").unwrap();
+        let point = gpui::point(docs.left() + px(12.), docs.center().y);
+        cx.simulate_event(gpui::MouseMoveEvent { position: point, ..Default::default() });
+        cx.simulate_click(point, gpui::Modifiers::default());
+        draw(cx);
+        let visible = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            root.visible_sidebar_keys().into_iter().map(|key| key.0.rsplit('/').next().unwrap().to_owned()).collect::<Vec<_>>()
+        });
+        assert_eq!(visible(cx), ["main", "outside"]);
+
+        for all_collapsed in [true, false] {
+            let toggle = cx.debug_bounds("workspace-collapse-all").unwrap().center();
+            cx.simulate_event(gpui::MouseMoveEvent { position: toggle, ..Default::default() });
+            cx.simulate_click(toggle, gpui::Modifiers::default());
+            draw(cx);
+            let expected: &[&str] = if all_collapsed { &["outside"] } else { &["main", "outside"] };
+            assert_eq!(visible(cx), expected);
+            let saved = hisyocode_core::workspaces::Workspaces::load(&home).unwrap();
+            assert_eq!(saved.collapsed, BTreeSet::from([2]));
+            assert_eq!(saved.all_collapsed, all_collapsed);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn subagent_tab_selects_child_threads_and_expands_provider_reports(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::subagents::{Report, Status};
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("parent", "Parent", TurnStatus::Completed);
+            let mut child = session("child", "Child", TurnStatus::Running);
+            child.parent = Some(parent.id.clone());
+            parent.turns[0].items.push(TurnItem::ProviderSubagent(Report {
+                id: "provider-id".into(), title: Some("Provider task".into()),
+                status: Status::Completed, summary: "Review done".into(),
+                started_at: Some(1000), updated_at: 5000,
+            }));
+            let mut root = RootView::with_sessions(vec![parent, child]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Subagents);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1200.), px(720.)));
+        draw(cx);
+        assert!(cx.debug_bounds("provider-child-summary-0").is_none());
+        let report = cx.debug_bounds("provider-child-0").unwrap().center();
+        cx.simulate_click(report, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("provider-child-summary-0").is_some());
+        let child = cx.debug_bounds("child-thread-0").unwrap().center();
+        cx.simulate_click(child, gpui::Modifiers::default());
+        assert_eq!(view.read_with(cx, |root, _| root.list.selected_session().unwrap().id.0.clone()), "child");
+    }
+
     #[test]
     fn sidebar_groups_threads_by_workspace_and_status_only_when_enabled() {
         use hisyocode_core::workspaces::Workspace;
@@ -5817,8 +5987,8 @@ mod tests {
         check(&root, "workspace:1/working", &["running"]);
         check(&root, "workspace:1/active", &["waiting"]);
         check(&root, "workspace:2/settled", &["done"]);
-        check(&root, "workspace:other/settled", &["other"]);
-        root.open_sections.insert("workspace:1".into(), false);
+        check(&root, "settled", &["other"]);
+        root.workspaces.collapsed.insert(1);
         let visible = root.visible_sidebar_keys();
         assert_eq!(visible.len(), 2);
         root.workspaces.grouped = Some(false);

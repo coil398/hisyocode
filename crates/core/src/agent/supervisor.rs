@@ -274,7 +274,7 @@ impl Supervisor {
             for record in history {
                 // The inherited Started records delimit processes during replay. The
                 // provider's new Started record follows the snapshot.
-                if !matches!(record.event, AgentEvent::RateLimits { .. }) {
+                if !matches!(record.event, AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }) {
                     deliver_at(&self.inner, &id, provider, record.event, record.at_ms);
                 }
             }
@@ -321,6 +321,15 @@ impl Supervisor {
             _ => None,
         }) {
             self.record_prompt_title(thread_id, text);
+        }
+        let provider = self.lock().sessions.iter().find(|session| &session.thread_id == thread_id)
+            .map(|session| session.provider.clone());
+        if let Some(provider) = provider {
+            for part in parts {
+                if let super::PromptPart::LocalImage { path } = part {
+                    deliver(&self.inner, thread_id, &provider, AgentEvent::Attachment { path: path.clone() });
+                }
+            }
         }
         Ok(())
     }
@@ -1459,6 +1468,10 @@ mod tests {
             AgentEvent::Item {
                 turn_id: "turn-1".into(), item_id: "answer".into(), phase: ItemPhase::Completed,
                 kind: ItemKind::AgentMessage, text: "前の返事".into(), exit_code: None, outcome: None,
+            },
+            AgentEvent::Subagent {
+                id: "source-child".into(), title: None, status: crate::subagents::Status::Running,
+                summary: String::new(), started: true,
             },
             AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed },
             AgentEvent::Exited { code: Some(0) },

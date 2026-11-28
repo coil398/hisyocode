@@ -1,6 +1,6 @@
 //! ワークスペースと、そこから開始したスレッドの所属。
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -29,6 +29,8 @@ pub struct Workspaces {
     pub workspaces: Vec<Workspace>,
     pub grouped: Option<bool>,
     pub threads: BTreeMap<ThreadKey, u64>,
+    pub collapsed: BTreeSet<u64>,
+    pub all_collapsed: bool,
 }
 
 impl Workspaces {
@@ -70,6 +72,7 @@ impl Workspaces {
     pub fn remove(&mut self, id: u64) {
         self.workspaces.retain(|workspace| workspace.id != id);
         self.threads.retain(|_, workspace| *workspace != id);
+        self.collapsed.remove(&id);
     }
 
     pub fn membership(

@@ -811,8 +811,7 @@ impl RootView {
     fn resize_sidebar(&mut self, delta: i32) -> Result<(), String> {
         let width = (self.fill.sidebar.width as i32 + delta).max(0) as u32;
         self.fill.sidebar.width = hisyocode_core::sidebar_layout::clamp_width(width);
-        self.fill.sidebar.collapsed = self.sidebar.collapsed;
-        hisyocode_core::sidebar_layout::save(&home(), &self.fill.sidebar)?;
+        self.save_sidebar_width()?;
         self.fill.note(format!("サイドバー幅 {}", self.fill.sidebar.width));
         Ok(())
     }

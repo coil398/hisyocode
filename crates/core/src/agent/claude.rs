@@ -136,6 +136,8 @@ struct LiveState {
     turn: Option<(String, String)>,
     queued_turns: VecDeque<(String, String)>,
     stream_messages: HashMap<Option<String>, String>,
+    task_ids: HashMap<String, String>,
+    agent_tools: HashMap<String, bool>,
 }
 
 impl LiveState {
@@ -532,6 +534,8 @@ fn start_live(
         turn: None,
         queued_turns: VecDeque::new(),
         stream_messages: HashMap::new(),
+        task_ids: HashMap::new(),
+        agent_tools: HashMap::new(),
     }));
     if let Some(title) = branch_title {
         match materialize_branch(&proc, &incoming, title) {
@@ -806,6 +810,11 @@ fn emit_mapped(mapped: Mapped, state: &Arc<Mutex<LiveState>>, events: &Sender<Ag
         Mapped::Event(event) => {
             let _ = events.send(event);
         }
+        Mapped::Events(mapped) => {
+            for event in mapped {
+                let _ = events.send(event);
+            }
+        }
         Mapped::Ignore => {
             lock(state).unknown.fetch_add(1, Ordering::Relaxed);
         }
@@ -816,8 +825,48 @@ fn emit_mapped(mapped: Mapped, state: &Arc<Mutex<LiveState>>, events: &Sender<Ag
 #[derive(Debug)]
 enum Mapped {
     Event(AgentEvent),
+    Events(Vec<AgentEvent>),
     Ignore,
     None,
+}
+
+fn task_event(value: &Value, subtype: &str, state: &mut LiveState) -> Option<AgentEvent> {
+    use crate::subagents::Status;
+    let task = value["task_id"].as_str()?;
+    if value["ambient"] == true || value["parent_task_id"].is_string()
+        || value["spawn_depth"].as_u64().is_some_and(|depth| depth > 1)
+    {
+        return None;
+    }
+    let tool_id = value["tool_use_id"].as_str();
+    let agent = match value["task_type"].as_str() {
+        Some("local_agent" | "remote_agent") => true,
+        Some(_) => return None,
+        None => tool_id.is_some_and(|id| state.agent_tools.contains_key(id)),
+    };
+    if subtype == "task_started" && agent {
+        let id = tool_id.filter(|id| state.agent_tools.contains_key(*id)).unwrap_or(task);
+        state.task_ids.insert(task.into(), id.into());
+    }
+    let status = if subtype == "task_notification" {
+        match value["status"].as_str()? {
+            "completed" => Status::Completed,
+            "failed" | "stopped" => Status::Attention,
+            _ => return None,
+        }
+    } else {
+        Status::Running
+    };
+    Some(AgentEvent::Subagent {
+        id: state.task_ids.get(task).cloned().unwrap_or_else(|| task.into()),
+        title: (subtype == "task_started").then(|| value["description"].as_str()).flatten()
+            .map(|text| bound(text, DETAIL_MAX_BYTES)),
+        status,
+        summary: bound(value["summary"].as_str()
+            .or_else(|| value["last_tool_name"].as_str())
+            .or_else(|| value["description"].as_str()).unwrap_or(""), ITEM_TEXT_MAX_BYTES),
+        started: subtype == "task_started" && agent,
+    })
 }
 
 fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
@@ -862,6 +911,11 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                 let _ = events.send(AgentEvent::Status {
                     status: RunStatus::Running,
                 });
+            }
+        }
+        "task_started" | "task_progress" | "task_notification" => {
+            if let Some(event) = task_event(value, subtype, &mut lock(state)) {
+                let _ = events.send(event);
             }
         }
         "compact_boundary" => {
@@ -1106,6 +1160,22 @@ fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sende
                     .to_string();
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                 let input = block.get("input").cloned().unwrap_or(Value::Null);
+                if matches!(name, "Agent" | "Task")
+                    && value.get("parent_tool_use_id").is_none_or(Value::is_null)
+                    && value["isReplay"] != true
+                {
+                    let foreground = input["run_in_background"] != true;
+                    let mut state = lock(state);
+                    let already_reported = state.agent_tools.insert(id.clone(), foreground).is_some();
+                    if !already_reported {
+                        let title = input["description"].as_str().map(|text| bound(text, DETAIL_MAX_BYTES));
+                        let summary = bound(input["prompt"].as_str().unwrap_or(""), ITEM_TEXT_MAX_BYTES);
+                        let _ = events.send(AgentEvent::Subagent {
+                            id: id.clone(), title, status: crate::subagents::Status::Running,
+                            summary, started: true,
+                        });
+                    }
+                }
                 let (kind, text) = tool_item(name, &input);
                 items.push((id, kind, text));
             }
@@ -1209,17 +1279,37 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
     if !any {
         return Mapped::None;
     }
-    Mapped::Event(AgentEvent::Item {
+    let summary = bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES);
+    let event = AgentEvent::Item {
         turn_id: turn_id_of(value, state),
-        item_id,
+        item_id: item_id.clone(),
         phase: ItemPhase::Completed,
-        kind: ItemKind::Other {
-            name: "tool_result".into(),
-        },
-        text: bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES),
+        kind: ItemKind::Other { name: "tool_result".into() },
+        text: summary.clone(),
         exit_code: None,
         outcome: None,
-    })
+    };
+    let mut state = lock(state);
+    let result = value.get("tool_use_result").or_else(|| value.get("toolUseResult"));
+    if state.agent_tools.contains_key(&item_id) {
+        if let Some(result) = result.filter(|result| result["isAsync"] == true) {
+            state.agent_tools.insert(item_id.clone(), false);
+            if let Some(task) = result["agentId"].as_str() {
+                state.task_ids.insert(task.into(), item_id);
+            }
+            return Mapped::Event(event);
+        }
+    }
+    if state.agent_tools.get(&item_id) == Some(&true)
+        && !state.task_ids.values().any(|id| id == &item_id)
+    {
+        let failed = blocks.iter().any(|block| block["tool_use_id"] == item_id && block["is_error"] == true);
+        let status = if failed { crate::subagents::Status::Attention } else { crate::subagents::Status::Completed };
+        return Mapped::Events(vec![event, AgentEvent::Subagent {
+            id: item_id, title: None, status, summary, started: false,
+        }]);
+    }
+    Mapped::Event(event)
 }
 
 fn handle_stream(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
@@ -1645,6 +1735,8 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         turn: None,
         queued_turns: VecDeque::new(),
         stream_messages: HashMap::new(),
+        task_ids: HashMap::new(),
+        agent_tools: HashMap::new(),
     }));
     for line in lines.lines().filter(|l| !l.is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -1705,6 +1797,29 @@ mod tests {
             effort: None,
             location: Default::default(),
         }
+    }
+
+    #[test]
+    fn maps_claude_agent_tasks_but_ignores_bash_tasks() {
+        let lines = r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-sonnet"}
+{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"agent-call","name":"Agent","input":{"description":"Inspect UI","prompt":"inspect"}}]}}
+{"type":"system","subtype":"task_started","task_id":"shell","task_type":"local_bash","description":"run a command"}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"agent-call","content":"Async agent launched successfully."}]},"tool_use_result":{"isAsync":true,"agentId":"child"}}
+{"type":"system","subtype":"task_started","task_id":"child","tool_use_id":"agent-call","task_type":"local_agent","description":"Inspect UI"}
+{"type":"system","subtype":"task_progress","task_id":"child","last_tool_name":"Read"}
+{"type":"system","subtype":"task_notification","task_id":"child","status":"completed","summary":"Checked the layout"}"#;
+        let (mapped, _) = replay(lines);
+        let reports: Vec<_> = mapped.iter().filter_map(|event| match event {
+            AgentEvent::Subagent { id, status, summary, .. } => Some((id.as_str(), *status, summary.as_str())),
+            _ => None,
+        }).collect();
+        use crate::subagents::Status::{Completed, Running};
+        assert_eq!(reports, [
+            ("agent-call", Running, "inspect"),
+            ("agent-call", Running, "Inspect UI"),
+            ("agent-call", Running, "Read"),
+            ("agent-call", Completed, "Checked the layout"),
+        ]);
     }
 
     #[test]

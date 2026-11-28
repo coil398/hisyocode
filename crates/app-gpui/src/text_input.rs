@@ -25,6 +25,7 @@ pub(crate) enum InputField {
     Folder,
     WorkspaceName,
     FileFilter,
+    BrowserAddress,
     Terminal,
 }
 
@@ -196,6 +197,8 @@ impl RootView {
             Some(InputField::WorkspaceName)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
+        } else if self.focus == Focus::BrowserAddress {
+            Some(InputField::BrowserAddress)
         } else if self.focus == Focus::FileFilter {
             Some(InputField::FileFilter)
         } else if self.focus == Focus::Files {
@@ -279,6 +282,7 @@ impl RootView {
             InputField::SettingsFilter => self.settings.filter_text(),
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
+            InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
             InputField::Terminal => "",
@@ -353,6 +357,7 @@ impl RootView {
             InputField::SettingsFilter => self.settings.set_filter_text(text),
             InputField::Find => self.find.set_query(text, self.list.selected_session()),
             InputField::FileFilter => self.set_project_file_query(text),
+            InputField::BrowserAddress => self.right_panel.address = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {

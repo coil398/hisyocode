@@ -114,6 +114,8 @@ pub enum TurnItem {
     OtherTool { name: String },
     Plan { steps: Vec<PlanStep> },
     Subagent { child: SessionId },
+    ProviderSubagent(crate::subagents::Report),
+    Attachment { path: PathBuf },
     Error { class: ErrorClass, message: String },
 }
 

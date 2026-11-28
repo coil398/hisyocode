@@ -1152,8 +1152,7 @@ impl RootView {
                 .when(file_open, |header| header.w_full().px_4().py_2().flex_shrink_0())
                 .when(!file_open, |header| header.absolute().top(px(14.)).right(crate::theme::SP_4))
                 .child(self.render_terminal_toggle(cx))
-                .child(self.render_files_toggle(cx))
-                .child(self.render_diff_toggle(cx)))
+                .child(self.render_right_panel_toggle(cx)))
             .when(file_open, |chat| chat.child(self.render_file_view(cx)))
             .when(!file_open && terminal_open, |chat| chat.child(
                 div().flex().flex_col().min_h_0().justify_center().items_center().flex_1().child(heading()),
