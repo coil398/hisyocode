@@ -67,14 +67,7 @@ impl ProjectDirectory {
             }
         }
         let choices = list_shells_on(host, &[]);
-        let choice = match host {
-            HostOs::Unix => choices.into_iter().next(),
-            HostOs::Windows => choices
-                .into_iter()
-                .rev()
-                .find(|choice| matches!(choice.id.as_str(), "pwsh" | "powershell")),
-        };
-        choice.ok_or_else(|| "シェルが無い".into())
+        choices.into_iter().next().ok_or_else(|| "シェルが無い".into())
     }
 }
 

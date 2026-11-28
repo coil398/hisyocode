@@ -1072,6 +1072,7 @@ impl RootView {
             self.focus_composer();
             return Ok(());
         }
+        self.cancel_queue_edit();
         self.close_overlays();
         self.find.close();
         if self.empty_composer() {

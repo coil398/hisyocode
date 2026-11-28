@@ -462,6 +462,7 @@ impl Composer {
             .debug_selector(|| "composer".into())
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .w_full()
             .min_w(px(0.))

@@ -35,7 +35,8 @@ pub trait Sink {
 }
 
 pub fn os_enabled() -> bool {
-    std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
+    !cfg!(windows)
+        && std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
 /// 実 OS。テストでは使わない。

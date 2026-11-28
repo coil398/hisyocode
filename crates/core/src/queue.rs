@@ -87,11 +87,22 @@ impl QueueStore {
     }
 
     pub fn edit(&mut self, id: &str, text: &str) -> Result<(), &'static str> {
+        self.edit_item(id, text, None)
+    }
+
+    pub fn edit_prompt(&mut self, id: &str, text: &str, images: Vec<PathBuf>) -> Result<(), &'static str> {
+        self.edit_item(id, text, Some(images))
+    }
+
+    fn edit_item(&mut self, id: &str, text: &str, images: Option<Vec<PathBuf>>) -> Result<(), &'static str> {
         let (key, idx) = self.locate(id).ok_or("unknown item")?;
         let Some(item) = self.threads.get_mut(&key).and_then(|queue| queue.items.get_mut(idx)) else {
             return Err("unknown item");
         };
-        item.text = normalize_text(text, !item.images.is_empty())?;
+        item.text = normalize_text(text, !images.as_ref().unwrap_or(&item.images).is_empty())?;
+        if let Some(images) = images {
+            item.images = images;
+        }
         Ok(())
     }
 
@@ -322,20 +333,6 @@ fn open_private(path: &Path) -> Result<File, &'static str> {
     Ok(file)
 }
 
-#[cfg(unix)]
-fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    fs::rename(tmp, dest).map_err(|_| IO)
-}
-
-/// Windows の rename は既存ファイルを置き換えない。
-#[cfg(not(unix))]
-fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|_| IO)?;
-    }
-    fs::rename(tmp, dest).map_err(|_| IO)
-}
-
 fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let tmp = dir.join(tmp_name());
     let result = (|| {
@@ -343,7 +340,7 @@ fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str
         file.write_all(bytes).map_err(|_| IO)?;
         file.sync_all().map_err(|_| IO)?;
         drop(file);
-        publish(&tmp, dest)
+        fs::rename(&tmp, dest).map_err(|_| IO)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

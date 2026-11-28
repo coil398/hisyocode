@@ -15,7 +15,7 @@ use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ShellChoice, Terminal};
 use hisyocode_core::threads::{self, ThreadKey};
 
-use crate::composer::Composer;
+use crate::composer::{Attachment, Composer, PromptStash};
 use crate::find::FindBar;
 use crate::keys;
 use crate::live::{AgentClient, LivePanel};
@@ -70,6 +70,12 @@ use file_preview::PreviewLines;
 #[path = "text_input.rs"]
 mod text_input;
 pub(crate) use text_input::{InputField, TextInput, input_field};
+
+struct QueueEdit {
+    key: ThreadKey,
+    id: String,
+    previous: PromptStash,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -231,9 +237,10 @@ pub struct RootView {
     expand_all_tools: bool,
     pub queue: QueueStore,
     pub queue_selected: Option<String>,
-    pub queue_editing: Option<String>,
+    queue_editing: Option<QueueEdit>,
     pub last_copied: Option<String>,
     queue_writer: Option<refresh::QueueWriter>,
+    thread_controls: BTreeMap<(String, bool), std::sync::mpsc::Receiver<Result<(), String>>>,
     pub providers: hisyocode_core::project_providers::ProjectProviders,
     providers_dir: Option<std::path::PathBuf>,
     pub git_status: Option<GitStatusView>,
@@ -465,6 +472,7 @@ impl RootView {
             queue_editing: None,
             last_copied: None,
             queue_writer: None,
+            thread_controls: BTreeMap::new(),
             providers: hisyocode_core::project_providers::ProjectProviders::default(),
             providers_dir: None,
             git_status: None,
@@ -592,8 +600,16 @@ impl RootView {
             self.palette_scroll.scroll_to_item(self.palette.selected);
             return Ok(());
         }
+        if normalized == "escape" && self.input_target() == Some(InputField::Composer) && self.queue_editing.is_some() {
+            self.cancel_queue_edit();
+            return Ok(());
+        }
         if let Some(command) = keys::lookup_for(keystroke, self.focus.name()) {
             return self.dispatch(&command);
+        }
+        if normalized == "shift-enter" && self.input_target() == Some(InputField::Composer) {
+            self.type_text("\n");
+            return Ok(());
         }
         if matches!(self.focus, Focus::Files | Focus::FileFilter) {
             return Err("unbound".into());
@@ -653,6 +669,7 @@ impl RootView {
     }
 
     pub fn dispatch(&mut self, command: &str) -> Result<(), String> {
+        let editing_queue = self.queue_editing.is_some();
         self.thread_context = None;
         self.thread_submenu = None;
         if command != "detail.actions" {
@@ -672,7 +689,7 @@ impl RootView {
         match &result {
             Ok(()) => {
                 self.last_error = None;
-                if self.remote_selected.is_none() && !self.displaying_hermes() && matches!(command, "composer.send" | "composer.sendAndNew") {
+                if !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes() && matches!(command, "composer.send" | "composer.sendAndNew") {
                     self.fill.announce(hisyocode_core::announce::sent());
                 }
             }
@@ -1242,6 +1259,9 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        if self.queue_key().as_ref() != Some(key) {
+            self.cancel_queue_edit();
+        }
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -1622,6 +1642,9 @@ impl RootView {
     }
 
     fn send_composer(&mut self) -> Result<(), String> {
+        if self.queue_editing.is_some() {
+            return self.queue_apply_edit();
+        }
         if self.empty_composer() {
             self.composer.message()?;
             self.open_new_thread()?;
@@ -1642,6 +1665,9 @@ impl RootView {
     }
 
     fn send_and_new(&mut self) -> Result<(), String> {
+        if self.queue_editing.is_some() {
+            return self.queue_apply_edit();
+        }
         if self.empty_composer() {
             self.composer.message()?;
             self.open_new_thread()?;
@@ -1733,7 +1759,7 @@ impl RootView {
     }
 
     fn enqueue_draft(&mut self, text: &str, images: Vec<std::path::PathBuf>) -> Result<(), String> {
-        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
         let now = self.sidebar.now_ms;
         let item = self
             .queue
@@ -1747,31 +1773,34 @@ impl RootView {
 
     fn persist_queue(&self) {
         if let Some(writer) = &self.queue_writer {
-            writer.save(self.queue.clone(), None);
+            writer.save(self.queue.clone());
         }
     }
 
-    fn queue_items(&self) -> Vec<hisyocode_core::queue::QueueItem> {
-        let Some(key) = self.selected_key() else {
-            return Vec::new();
-        };
-        self.queue.list(&key)
+    fn queue_key(&self) -> Option<ThreadKey> {
+        if self.new_thread.open || self.remote_selected.is_some() || self.displaying_hermes() {
+            return None;
+        }
+        self.selected_key()
+    }
+
+    fn queue_items(&self) -> &[hisyocode_core::queue::QueueItem] {
+        self.queue_key().and_then(|key| self.queue.threads.get(&key))
+            .map_or(&[], |queue| queue.items.as_slice())
     }
 
     fn selected_queue_id(&self) -> Result<String, String> {
-        if let Some(id) = &self.queue_selected {
-            if self.queue_items().iter().any(|item| item.id == *id) {
-                return Ok(id.clone());
-            }
+        let items = self.queue_items();
+        let item = self.queue_selected.as_ref().and_then(|id| items.iter().find(|item| &item.id == id))
+            .or_else(|| items.first()).ok_or("キューが空")?;
+        if self.refresh.queue_sending.as_deref() == Some(item.id.as_str()) {
+            return Err("送信中です".into());
         }
-        self.queue_items()
-            .first()
-            .map(|item| item.id.clone())
-            .ok_or_else(|| "キューが空".to_string())
+        Ok(item.id.clone())
     }
 
     fn queue_hold(&mut self, held: bool) -> Result<(), String> {
-        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
+        let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
         if held {
             self.queue.hold(&key);
         } else {
@@ -1787,8 +1816,8 @@ impl RootView {
     fn queue_remove(&mut self) -> Result<(), String> {
         let id = self.selected_queue_id()?;
         let _ = self.queue.remove(&id).map_err(|err| err.to_string())?;
-        if self.queue_editing.as_deref() == Some(id.as_str()) {
-            self.queue_editing = None;
+        if self.queue_editing.as_ref().is_some_and(|edit| edit.id == id) {
+            self.cancel_queue_edit();
         }
         self.queue_selected = None;
         self.persist_queue();
@@ -1810,26 +1839,48 @@ impl RootView {
         let id = self.selected_queue_id()?;
         let item = self
             .queue_items()
-            .into_iter()
+            .iter()
             .find(|item| item.id == id)
+            .cloned()
             .ok_or_else(|| "キューが空".to_string())?;
+        if self.queue_editing.as_ref().is_some_and(|edit| edit.id == id) {
+            self.focus_composer();
+            return Ok(());
+        }
+        self.cancel_queue_edit();
+        let previous = PromptStash {
+            draft: std::mem::take(&mut self.composer.draft),
+            attachments: std::mem::take(&mut self.composer.attachments),
+        };
         self.composer.set_draft(item.text);
-        self.queue_editing = Some(id);
-        self.focus = Focus::Composer;
+        self.composer.attachments = item.images.into_iter().map(|path| Attachment {
+            bytes: path.metadata().map_or(0, |meta| meta.len()),
+            path,
+        }).collect();
+        self.queue_editing = Some(QueueEdit { key: item.thread, id, previous });
+        self.focus_composer();
         Ok(())
     }
 
+    fn cancel_queue_edit(&mut self) {
+        if let Some(edit) = self.queue_editing.take() {
+            self.composer.set_draft(edit.previous.draft);
+            self.composer.attachments = edit.previous.attachments;
+        }
+    }
+
     fn queue_apply_edit(&mut self) -> Result<(), String> {
-        let id = self
-            .queue_editing
-            .clone()
-            .ok_or_else(|| "編集中の項目が無い".to_string())?;
-        let text = self.composer.draft.clone();
+        let edit = self.queue_editing.as_ref().ok_or("編集中の項目が無い")?;
+        if self.queue_key().as_ref() != Some(&edit.key) {
+            self.cancel_queue_edit();
+            return Err("編集中のスレッドを選んでください".into());
+        }
+        let id = edit.id.clone();
+        let text = self.composer.prompt_text();
         self.queue
-            .edit(&id, &text)
+            .edit_prompt(&id, &text, self.composer.image_paths())
             .map_err(|err| err.to_string())?;
-        self.composer.set_draft("");
-        self.queue_editing = None;
+        self.cancel_queue_edit();
         self.queue_selected = Some(id);
         self.persist_queue();
         Ok(())
@@ -1839,30 +1890,26 @@ impl RootView {
         let id = self.selected_queue_id()?;
         self.queue.send_now(&id).map_err(|err| err.to_string())?;
         self.queue_selected = Some(id.clone());
-        self.persist_queue();
         if self.is_selected_busy() {
+            self.persist_queue();
             return Ok(());
         }
-        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
-        let item = self
-            .queue
-            .take_next(&key, ThreadState::Idle)
-            .ok_or_else(|| "キューが空".to_string())?;
-        self.send_queued_prompt(item)
+        let item = self.queue.remove(&id).map_err(|err| err.to_string())?;
+        let result = self.send_queued_prompt(item);
+        if result.is_ok() && self.queue_editing.as_ref().is_some_and(|edit| edit.id == id) {
+            self.cancel_queue_edit();
+        }
+        result
     }
 
     fn flush_queue(&mut self) {
-        if self.new_thread.open || self.is_selected_busy() {
+        if self.refresh.queue_sending.is_some() || self.is_selected_busy() {
             return;
         }
-        let Some(key) = self.selected_key() else {
+        let Some(key) = self.queue_key() else {
             return;
         };
-        if self.queue.list(&key).is_empty() {
-            return;
-        }
-        // held queues do not yield
-        if self.queue.next_to_send(&key, ThreadState::Idle).is_none() {
+        if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
             return;
         }
         let Some(item) = self.queue.take_next(&key, ThreadState::Idle) else {
@@ -1924,7 +1971,7 @@ impl RootView {
     }
 
     fn queue_is_held(&self) -> bool {
-        let Some(key) = self.selected_key() else {
+        let Some(key) = self.queue_key() else {
             return false;
         };
         self.queue
@@ -2059,6 +2106,7 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.cancel_queue_edit();
         self.leave_hermes();
         if self.new_thread.open {
             self.close_new_thread();
@@ -2128,7 +2176,26 @@ impl RootView {
         if self.displaying_hermes() { return self.interrupt_hermes(); }
         let Some((remote, thread)) = self.selected_remote() else {
             self.select_local_control_target()?;
-            return if stop { self.live.stop() } else { self.live.interrupt() };
+            let thread = self.live.selected_thread().ok_or("未選択")?.thread_id.clone();
+            let key = (thread.0.clone(), stop);
+            if self.thread_controls.contains_key(&key) {
+                return Ok(());
+            }
+            let client = self.live.client();
+            let (done, result) = std::sync::mpsc::channel();
+            let action = if stop { "stop" } else { "interrupt" };
+            std::thread::Builder::new().name(format!("thread-{action}")).spawn(move || {
+                let started = std::time::Instant::now();
+                let outcome = if stop { client.stop(&thread) } else { client.interrupt(&thread) };
+                hisyocode_core::dlog::kv("thread.control", &[
+                    ("thread", &thread.0), ("action", action),
+                    ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                    ("result", outcome.as_ref().map_or_else(|error| error.as_str(), |_| "ok")),
+                ]);
+                let _ = done.send(outcome);
+            }).map_err(|error| error.to_string())?;
+            self.thread_controls.insert(key, result);
+            return Ok(());
         };
         let agent = remote.agent();
         let thread = thread.clone();
@@ -2140,6 +2207,28 @@ impl RootView {
             }
             Ok(Box::new(|_| Ok(())))
         })
+    }
+
+    fn finish_thread_controls(&mut self) -> bool {
+        let mut error = None;
+        self.thread_controls.retain(|_, result| match result.try_recv() {
+            Ok(Ok(())) => false,
+            Ok(Err(message)) => {
+                error = Some(message);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                error = Some("スレッドの操作結果を受け取れませんでした".into());
+                false
+            }
+        });
+        if let Some(error) = error {
+            self.fill.announce(hisyocode_core::announce::error(&error));
+            self.last_error = Some(error);
+            return true;
+        }
+        false
     }
 
     fn queue_remote(&mut self, job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static) -> Result<(), String> {
@@ -4785,6 +4874,33 @@ impl RootView {
         out
     }
 
+    fn render_composer_notices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        div().flex().flex_col().min_w_0()
+            .when_some(self.sidebar.visible_toast().map(|toast| toast.message.clone()), |parent, message| {
+                parent.child(
+                    div()
+                        .id("undo-toast")
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(theme.bg[2]))
+                        .flex().items_center().justify_between()
+                        .child(SharedString::from(message))
+                        .child(command_button(cx, "thread.undo", "取り消す", theme)),
+                )
+            })
+            .when_some(self.last_error.as_ref(), |parent, error| {
+                let (message, detail) = error.split_once('\n').unwrap_or((error, error));
+                parent.child(
+                    div().id("conversation-error")
+                        .px(crate::theme::SP_4)
+                        .text_color(rgb(theme.danger))
+                        .child(SharedString::from(message.to_owned()))
+                        .tooltip(crate::theme::tooltip(detail.to_owned())),
+                )
+            })
+    }
+
     fn render_queue(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let items = self.queue_items();
@@ -4792,9 +4908,11 @@ impl RootView {
             return div().id("queue-empty").into_any();
         }
         let held = self.queue_is_held();
-        let selected = self.queue_selected.clone();
+        let selected = self.queue_selected.as_deref();
+        let key = self.queue_key().expect("visible queue has a thread");
         let mut panel = div()
             .id("queue-panel")
+            .debug_selector(|| "queue-panel".into())
             .flex()
             .flex_col()
             .gap_1()
@@ -4821,19 +4939,13 @@ impl RootView {
                                 let _ = this.dispatch(cmd);
                                 cx.notify();
                             })),
-                    )
-                    .child(queue_chip(cx, "queue-up", "上へ", "queue.moveUp"))
-                    .child(queue_chip(cx, "queue-down", "下へ", "queue.moveDown"))
-                    .child(queue_chip(cx, "queue-edit", "編集", "queue.edit"))
-                    .when(self.queue_editing.is_some(), |row| {
-                        row.child(queue_chip(cx, "queue-apply", "反映", "queue.applyEdit"))
-                    })
-                    .child(queue_chip(cx, "queue-send-now", "今すぐ送る", "queue.sendNow"))
-                    .child(queue_chip(cx, "queue-remove", "削除", "queue.remove")),
+                    ),
             );
         for item in items {
-            let id = item.id.clone();
-            let is_sel = selected.as_deref() == Some(id.as_str());
+            let id = &item.id;
+            let editing = self.queue_editing.as_ref().is_some_and(|edit| &edit.id == id);
+            let sending = self.refresh.queue_sending.as_ref() == Some(id);
+            let is_sel = selected == Some(id.as_str()) || editing;
             let preview = if item.images.is_empty() {
                 Self::one_line(&item.text, 80)
             } else {
@@ -4844,6 +4956,7 @@ impl RootView {
                 div()
                     .id(SharedString::from(format!("queue-{id}")))
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .w_full()
@@ -4859,6 +4972,16 @@ impl RootView {
                             .truncate()
                             .child(SharedString::from(preview)),
                     )
+                    .when(sending, |row| row.child("送信中…"))
+                    .when(!sending, |row| {
+                        let chip = |cx: &mut Context<Self>, label, command| queue_chip(cx, &key, id, label, command);
+                        row.child(div().flex().flex_wrap().items_center().gap_1().text_size(crate::theme::TEXT_XS)
+                            .child(chip(cx, "上へ", "queue.moveUp"))
+                            .child(chip(cx, "下へ", "queue.moveDown"))
+                            .child(if editing { chip(cx, "反映", "queue.applyEdit") } else { chip(cx, "編集", "queue.edit") })
+                            .child(chip(cx, "今すぐ送る", "queue.sendNow"))
+                            .child(chip(cx, "削除", "queue.remove")))
+                    })
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _: &ClickEvent, _, cx| {
@@ -5050,18 +5173,30 @@ impl RootView {
 
 fn queue_chip(
     cx: &mut Context<RootView>,
-    id: &'static str,
+    key: &ThreadKey,
+    id: &str,
     label: &'static str,
     command: &'static str,
 ) -> impl IntoElement {
+    let key = key.clone();
+    let id = id.to_owned();
+    let selector = format!("{command}-{id}");
     div()
-        .id(id)
+        .id(command)
+        .debug_selector(move || selector.clone())
         .px_2()
         .rounded(crate::theme::R_SM)
         .bg(rgb(Theme::current().bg[2]))
         .child(SharedString::from(label))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            let _ = this.dispatch(command);
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if this.queue_key().as_ref() == Some(&key) && this.queue_items().iter().any(|item| item.id == id) {
+                this.queue_selected = Some(id.clone());
+                let _ = this.dispatch(command);
+                if command == "queue.edit" {
+                    this.ensure_focus(cx).focus(window);
+                }
+                cx.stop_propagation();
+            }
             cx.notify();
         }))
 }
@@ -5278,6 +5413,9 @@ fn project_label_path(path: &str) -> String {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.queue_editing.as_ref().is_some_and(|edit| self.queue_key().as_ref() != Some(&edit.key)) {
+            self.cancel_queue_edit();
+        }
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
         if self.settings.open && self.settings.page() == crate::settings::Page::Sharing {
@@ -5351,8 +5489,20 @@ impl Render for RootView {
                 this.finish_project_files_drag();
                 cx.notify();
             }))
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
+                if event.keystroke.key == "enter" {
+                    this.ime_key_up();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.reset_text_caret();
+                if this.ime_commit_key(&event.keystroke.key, cx)
+                    || (event.is_held && event.keystroke.key == "enter" && this.input_target() == Some(InputField::Composer))
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.is_composing() {
                     // XKB can return a composed character through the platform's key-to-text path.
                     if event.keystroke.key_char.as_deref().is_none_or(|text| text.chars().any(char::is_control)) {
@@ -5449,7 +5599,10 @@ impl Render for RootView {
                                         .child(self.render_suggestions(cx))
                                         .child(self.render_queue(cx))
                                         .child(self.render_context_chips(cx))
-                                        .child(self.render_fill_panel())))
+                                        .child(self.render_fill_panel())
+                                        .child(self.render_branch_bar(cx))
+                                        .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
+                                    .child(self.render_composer_notices(cx))
                                     .child(self.render_approval_dock(cx))
                                     .when(!self.displaying_hermes() || self.hermes.can_compose(), |chat| chat.child(self.composer.element(
                                         &self.text_input,
@@ -5458,32 +5611,8 @@ impl Render for RootView {
                                         self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
                                         self.composer_supports_images(),
                                         cx,
-                                    )))
-                                    .when(!self.displaying_hermes(), |chat| chat.child(self.render_branch_bar(cx)))
-                                    .when(self.empty_composer(), |chat| chat.child(self.render_fresh_context(window, cx)))),
+                                    )))),
                         ))
-                        .when_some(self.sidebar.visible_toast().map(|toast| toast.message.clone()), |parent, message| {
-                            parent.child(
-                                div()
-                                    .id("undo-toast")
-                                    .px_4()
-                                    .py_2()
-                                    .bg(rgb(theme.bg[2]))
-                                    .flex().items_center().justify_between()
-                                    .child(SharedString::from(message))
-                                    .child(command_button(cx, "thread.undo", "取り消す", theme)),
-                            )
-                        })
-                        .when_some(self.last_error.as_ref(), |parent, error| {
-                            let (message, detail) = error.split_once('\n').unwrap_or((error, error));
-                            parent.child(
-                                div().id("conversation-error")
-                                    .px(crate::theme::SP_4)
-                                    .text_color(rgb(theme.danger))
-                                    .child(SharedString::from(message.to_owned()))
-                                    .tooltip(crate::theme::tooltip(detail.to_owned())),
-                            )
-                        }),
                 )
                 .when_some(self.panel_tab(), |root, tab| root.child(self.render_right_panel(tab, panel_width, cx)))
                 .when(self.project_git.picker, |root| root.child(
@@ -5649,9 +5778,17 @@ pub fn open(cx: &mut App) {
                 root.term_base = Some(home.clone());
                 root.load_workspaces(&home);
                 root.start_hermes(&home, cx);
-                root.queue = QueueStore::load(&home).unwrap_or_default();
+                match QueueStore::load(&home) {
+                    Ok(queue) => {
+                        root.queue = queue;
+                        root.start_queue_writer(home.clone());
+                    }
+                    Err(error) => {
+                        hisyocode_core::dlog::err("queue.load", error);
+                        root.last_error = Some("キューを読み込めませんでした".into());
+                    }
+                }
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
-                root.start_queue_writer(home.clone());
                 root.providers = hisyocode_core::project_providers::ProjectProviders::load(&home);
                 root.providers_dir = Some(home);
                 root.settings.restore_page(&root.fill.prefs.settings_page);
@@ -5697,6 +5834,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.sidebar.sync_clock();
                 root.poll_owned_list(cx);
                 root.refresh_detail(cx);
+                if root.finish_thread_controls() {
+                    cx.notify();
+                }
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.drive_hermes(cx);
@@ -6527,7 +6667,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn fresh_heading_and_composer_are_centered_together(cx: &mut gpui::TestAppContext) {
+    fn fresh_heading_is_above_the_bottom_anchored_composer(cx: &mut gpui::TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.open_new_thread().unwrap();
@@ -6538,8 +6678,197 @@ mod tests {
         let chat = cx.debug_bounds("fresh-chat").unwrap();
         let heading = cx.debug_bounds("fresh-heading").unwrap();
         let composer = cx.debug_bounds("composer").unwrap();
-        let between = (heading.top() + composer.bottom()) / 2.;
-        assert!((f32::from(between - chat.center().y)).abs() < 36.);
+        assert!(heading.bottom() < composer.top());
+        assert_eq!(chat.bottom() - composer.bottom(), crate::theme::SP_4);
+    }
+
+    #[gpui::test]
+    fn composer_stays_fixed_as_transcript_queue_and_errors_change(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("layout", "Layout", TurnStatus::Running)]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        let composer = cx.debug_bounds("composer").unwrap();
+        for count in [0, 1, 3] {
+            view.update(cx, |root, cx| {
+                root.queue = QueueStore::default();
+                let key = root.queue_key().unwrap();
+                for _ in 0..count {
+                    root.queue.enqueue(key.clone(), "queued follow-up", 1).unwrap();
+                }
+                root.list.selected_session_mut().unwrap().turns[0].items = vec![TurnItem::AssistantMessage {
+                    text: "Transcript\n".repeat(if count == 3 { 120 } else { 1 }),
+                }];
+                root.last_error = (count == 3).then(|| "通知の表示".into());
+                cx.notify();
+            });
+            cx.simulate_keystrokes("enter enter enter");
+            draw(cx);
+            assert_eq!(cx.debug_bounds("composer").unwrap(), composer);
+            if count > 0 {
+                let queue = cx.debug_bounds("queue-panel").unwrap();
+                assert!(cx.debug_bounds("detail").unwrap().bottom() <= queue.top());
+                assert!(queue.top() < composer.top());
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn queue_row_edit_targets_its_item_and_escape_restores_draft(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let first = session("first", "First", TurnStatus::Running);
+            let second = session("second", "Second", TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![first, second]);
+            root.list.select(0);
+            let key = root.queue_key().unwrap();
+            root.queue.enqueue(key.clone(), "first prompt", 0).unwrap();
+            root.queue.enqueue(key, "second prompt", 0).unwrap();
+            root.queue.enqueue(ThreadKey::of(&root.list.sessions[1]), "other thread", 0).unwrap();
+            root.queue_selected = Some("q0".into());
+            root.composer.set_draft("unsent draft");
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let edit = cx.debug_bounds("queue.edit-q1").unwrap().center();
+        cx.simulate_click(edit, gpui::Modifiers::default());
+        cx.simulate_keystrokes("a enter");
+        view.read_with(cx, |root, _| {
+            let items = root.queue_items();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].text, "first prompt");
+            assert_eq!(items[1].id, "q1");
+            assert_eq!(items[1].text, "second prompta");
+            assert_eq!(root.composer.draft, "unsent draft");
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let edit = cx.debug_bounds("queue.edit-q1").unwrap().center();
+        cx.simulate_click(edit, gpui::Modifiers::default());
+        cx.simulate_keystrokes("b escape");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.queue_items()[1].text, "second prompta");
+            assert_eq!(root.composer.draft, "unsent draft");
+            assert_eq!(root.queue.list(&ThreadKey::of(&root.list.sessions[1]))[0].text, "other thread");
+        });
+    }
+
+    #[test]
+    fn held_queue_send_now_uses_the_selected_item_and_preserves_other_queues() {
+        let mut live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("provider-native-id"));
+        live.cwd = "/tmp/example".into();
+        let thread = live.start().unwrap();
+        let mut root = RootView::with_sessions(vec![session(&thread.0, "Selected", TurnStatus::Completed)]);
+        root.live = live;
+        root.list.select(0);
+        let key = root.queue_key().unwrap();
+        let other = ThreadKey("codex/other".into());
+        let first = root.queue.enqueue(key.clone(), "leave queued", 1).unwrap();
+        let chosen = root.queue.enqueue(key.clone(), "send this", 2).unwrap();
+        let foreign = root.queue.enqueue(other.clone(), "other thread", 3).unwrap();
+        root.queue.hold(&key);
+        root.queue_selected = Some(chosen.id);
+        root.dispatch("queue.sendNow").unwrap();
+        assert!(root.queue_is_held());
+        assert_eq!(root.queue_items(), [first]);
+        assert_eq!(root.queue.list(&other), [foreign]);
+    }
+
+    #[test]
+    fn queue_writer_restores_items_and_hold_by_thread() {
+        let home = temp_home("queue-writer");
+        let sessions = vec![session("one", "One", TurnStatus::Running), session("two", "Two", TurnStatus::Running)];
+        let mut root = RootView::with_sessions(sessions.clone());
+        root.start_queue_writer(home.clone());
+        root.list.select(0);
+        root.composer.set_draft("first");
+        root.dispatch("composer.send").unwrap();
+        root.dispatch("queue.hold").unwrap();
+        root.list.select(1);
+        root.composer.set_draft("second");
+        root.dispatch("composer.send").unwrap();
+        drop(root);
+
+        let mut restored = RootView::with_sessions(sessions);
+        restored.queue = QueueStore::load(&home).unwrap();
+        for (index, (text, held)) in [("first", true), ("second", false)].into_iter().enumerate() {
+            restored.list.select(index);
+            assert_eq!(restored.queue_items()[0].text, text);
+            assert_eq!(restored.queue_is_held(), held);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn thread_control_returns_before_slow_provider_and_refreshes_on_exit() {
+        use hisyocode_core::agent::{Adapter, AgentError, AgentEvent, Availability, FakeAdapter, FakeScript, Live, SessionStatus, StartParams};
+        use std::sync::{Arc, mpsc::Sender};
+        use std::time::{Duration, Instant};
+
+        struct SlowAdapter(FakeAdapter);
+        struct SlowLive(Box<dyn Live>);
+        const DELAY: Duration = Duration::from_millis(400);
+
+        impl Adapter for SlowAdapter {
+            fn id(&self) -> ProviderId { self.0.id() }
+            fn capabilities(&self) -> Capabilities { self.0.capabilities() }
+            fn probe(&self) -> Availability { self.0.probe() }
+            fn start(&self, params: StartParams, events: Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                self.0.start(params, events).map(|live| Box::new(SlowLive(live)) as Box<dyn Live>)
+            }
+        }
+
+        impl Live for SlowLive {
+            fn native_session_id(&self) -> Option<String> { self.0.native_session_id() }
+            fn send(&self, text: &str) -> Result<(), AgentError> { self.0.send(text) }
+            fn steer(&self, text: &str) -> Result<(), AgentError> { self.0.steer(text) }
+            fn respond(&self, id: &str, decision: ApprovalDecision) -> Result<(), AgentError> { self.0.respond(id, decision) }
+            fn interrupt(&self) -> Result<(), AgentError> {
+                std::thread::sleep(DELAY);
+                self.0.interrupt()
+            }
+            fn stop(&self) -> Result<(), AgentError> {
+                std::thread::sleep(DELAY);
+                self.0.stop()
+            }
+        }
+
+        let adapter = SlowAdapter(FakeAdapter::new(FakeScript::new("slow-provider")));
+        let client = crate::live::LocalAgent::new(vec![Arc::new(adapter)]);
+        let mut root = RootView::with_sessions(Vec::new());
+        root.live = LivePanel::new(Box::new(client));
+        root.live.cwd = "/tmp/example".into();
+        let thread = root.live.start().unwrap();
+        root.list = SessionList::new(vec![session(&thread.0, "Slow provider", TurnStatus::Running)]);
+        root.list.select(0);
+        for command in ["thread.interrupt", "thread.stop"] {
+            let start = Instant::now();
+            root.dispatch(command).unwrap();
+            let elapsed = start.elapsed();
+            eprintln!("{command} returned in {:.3} ms", elapsed.as_secs_f64() * 1000.);
+            assert!(elapsed < DELAY / 2, "{command} took {elapsed:?}");
+            assert!(!root.live.thread_info(&thread.0).unwrap().status.is_exited());
+            let deadline = start + Duration::from_secs(3);
+            while !root.thread_controls.is_empty() {
+                assert!(Instant::now() < deadline, "{command} completion missing");
+                root.finish_thread_controls();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(start.elapsed() >= DELAY);
+            assert!(root.last_error.is_none());
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            root.live.refresh();
+            if matches!(root.live.thread_info(&thread.0).unwrap().status, SessionStatus::Exited { .. }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "provider exit missing");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -6842,13 +7171,14 @@ mod tests {
         assert!(root.queue_is_held());
         root.dispatch("queue.edit").unwrap();
         assert_eq!(root.composer.draft, "あとで見る");
-        assert_eq!(root.queue_editing.as_deref(), Some(items[1].id.as_str()));
+        assert_eq!(root.queue_editing.as_ref().map(|edit| &edit.id), Some(&items[1].id));
         assert_eq!(root.queue.list(&key).len(), 2);
         root.composer.set_draft("あとで見る（改）");
-        root.dispatch("queue.applyEdit").unwrap();
+        root.handle_key("enter").unwrap();
         assert!(root.queue_editing.is_none());
         assert!(root.composer.draft.is_empty());
         let items = root.queue.list(&key);
+        assert_eq!(items.len(), 2);
         assert_eq!(items[1].text, "あとで見る（改）");
     }
 

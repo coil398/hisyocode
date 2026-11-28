@@ -13,6 +13,8 @@ use gpui::{
 use super::{Focus, RootView, Theme};
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
+#[cfg(any(windows, test))]
+const IME_ENTER_GRACE: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputField {
@@ -79,6 +81,8 @@ impl CaretBlink {
 #[derive(Default)]
 pub(crate) struct TextInput {
     composition: Option<Composition>,
+    #[cfg(any(windows, test))]
+    composition_ended: Option<(InputField, std::time::Instant)>,
     painted: Option<PaintedInput>,
     caret: CaretBlink,
     caret_timer: Option<Task<()>>,
@@ -274,6 +278,40 @@ impl RootView {
         self.composition_for(self.input_target()).is_some()
     }
 
+    pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            // GPUI maps VK_PROCESSKEY to the original key. The commit callback can
+            // clear the marked range before that key reaches the window listener.
+            let target = self.input_target();
+            self.text_input.composition_ended.take().is_some_and(|(field, at)| {
+                key == "enter" && target == Some(field)
+                    && cx.background_executor().now().saturating_duration_since(at) < IME_ENTER_GRACE
+            })
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            let _ = (key, cx);
+            false
+        }
+    }
+
+    pub(super) fn ime_key_up(&mut self) {
+        #[cfg(any(windows, test))]
+        {
+            self.text_input.composition_ended = None;
+        }
+    }
+
+    fn note_composition_end(&mut self, field: InputField, cx: &Context<Self>) {
+        #[cfg(any(windows, test))]
+        {
+            self.text_input.composition_ended = Some((field, cx.background_executor().now()));
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = (field, cx);
+    }
+
     fn composition_for(&self, field: Option<InputField>) -> Option<&Composition> {
         self.text_input
             .composition
@@ -430,6 +468,7 @@ impl EntityInputHandler for RootView {
             .take()
             .filter(|value| Some(value.field) == target)
         {
+            self.note_composition_end(value.field, cx);
             self.commit_input(value.field, value.text);
             cx.notify();
         }
@@ -447,6 +486,9 @@ impl EntityInputHandler for RootView {
             // A platform can clear preedit with an empty replacement.
             if range.is_none() && text.is_empty() && composition.is_none() {
                 return;
+            }
+            if composition.is_some() {
+                self.note_composition_end(field, cx);
             }
             let (value, _) = self.edit_input(field, range, text);
             self.commit_input(field, value);
@@ -467,6 +509,9 @@ impl EntityInputHandler for RootView {
         };
         self.reset_text_caret();
         if text.is_empty() {
+            if self.composition_for(Some(field)).is_some() {
+                self.note_composition_end(field, cx);
+            }
             self.text_input.composition = None;
         } else {
             let (value, start) = self.edit_input(field, range, text);
@@ -620,7 +665,9 @@ mod tests {
     #[gpui::test]
     fn ime_marks_updates_and_commits_without_sending(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(Vec::new());
+            let session = super::super::tests::session("ime", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
             root.composer.set_draft("🙂 ");
             root.focus = Focus::Composer;
             root
@@ -669,10 +716,23 @@ mod tests {
             input.replace_text_in_range(None, "日本語", window, cx);
             assert_eq!(input.marked_text_range(window, cx), None);
         });
+        cx.simulate_keystrokes("enter");
         assert_eq!(
             view.read_with(cx, |root, _| root.composer.draft.clone()),
             "🙂 日本語"
         );
+        view.read_with(cx, |root, _| {
+            assert!(!root.is_fresh_thread());
+            assert!(root.last_error.is_none());
+            assert!(root.queue.threads.is_empty());
+        });
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(view.read_with(cx, |root, _| root.composer.draft.clone()), "🙂 日本語\n");
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.queue_items().len(), 1);
+            assert_eq!(root.queue_items()[0].text, "🙂 日本語");
+        });
     }
 
     #[gpui::test]

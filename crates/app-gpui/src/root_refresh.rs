@@ -28,7 +28,7 @@ pub(super) struct RefreshState {
     git_busy: bool,
     pr_busy: BTreeSet<(PathBuf, u64)>,
     terminals_saving: bool,
-    queue_sending: bool,
+    pub(super) queue_sending: Option<String>,
 }
 
 type Thresholds = BTreeMap<(Option<PathBuf>, String), Option<u64>>;
@@ -222,9 +222,6 @@ impl RootView {
                     root.refresh.compact_threshold = threshold;
                     root.find.refresh(root.list.selected_session());
                     root.refresh_suggestions();
-                    if revision > 0 {
-                        root.flush_queue_background(cx);
-                    }
                 }
                 cx.notify();
             });
@@ -354,6 +351,7 @@ impl RootView {
                 if root.sync_announce() || root.live.pending != before || root.live.usage != usage || root.live.threads != threads || provisional {
                     cx.notify();
                 }
+                root.flush_queue_background(cx);
             });
         })
         .detach();
@@ -586,14 +584,14 @@ impl RefreshState {
 }
 
 pub(super) struct QueueWriter {
-    sender: Option<mpsc::Sender<(QueueStore, Option<mpsc::Sender<()>>)>>,
+    sender: Option<mpsc::Sender<QueueStore>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl QueueWriter {
-    pub fn save(&self, queue: QueueStore, done: Option<mpsc::Sender<()>>) {
+    pub fn save(&self, queue: QueueStore) {
         if let Some(sender) = &self.sender {
-            let _ = sender.send((queue, done));
+            let _ = sender.send(queue);
         }
     }
 }
@@ -609,14 +607,11 @@ impl Drop for QueueWriter {
 
 impl RootView {
     pub(super) fn start_queue_writer(&mut self, home: PathBuf) {
-        let (sender, snapshots) = mpsc::channel::<(QueueStore, Option<mpsc::Sender<()>>)>();
+        let (sender, snapshots) = mpsc::channel::<QueueStore>();
         let worker = std::thread::spawn(move || {
-            while let Ok((queue, done)) = snapshots.recv() {
+            while let Ok(queue) = snapshots.recv() {
                 if let Err(error) = queue.save(&home) {
                     hisyocode_core::dlog::err("queue.save", error);
-                }
-                if let Some(done) = done {
-                    let _ = done.send(());
                 }
             }
         });
@@ -802,64 +797,51 @@ impl RootView {
     }
 
     fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
-        if self.new_thread.open || self.refresh.queue_sending || self.is_selected_busy() || self.remote_selected.is_some() {
+        if self.refresh.queue_sending.is_some() || self.project_git.switching {
             return;
         }
-        let Some(key) = self.selected_key() else {
+        let Some(key) = self.queue_key() else {
             return;
         };
-        let Some(next) = self.queue.next_to_send(&key, ThreadState::Idle) else {
+        if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
+            return;
+        }
+        let Some(item) = self.queue.next_to_send(&key, ThreadState::Idle) else {
             return;
         };
+        let Some(session) = self.list.selected_session() else { return };
+        let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| {
+            thread.status == hisyocode_core::agent::SessionStatus::Idle
+                && !self.thread_controls.keys().any(|(id, _)| id == &thread.thread_id.0)
+        }) else { return };
+        if hisyocode_core::threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+            return;
+        }
+        let thread = thread.thread_id.clone();
         let options = self.composer_turn_options();
-        let (thread, options_applied_on_resume) = match self.prepare_local_send(&next.text, &options) {
-            Ok(target) => target,
-            Err(error) => {
-                self.queue.hold(&key);
-                self.persist_queue();
-                self.fill.announce(hisyocode_core::announce::error(&error));
-                cx.notify();
-                return;
-            }
-        };
-        let Some(item) = self.queue.take_next(&key, ThreadState::Idle) else {
-            return;
-        };
-        self.composer.set_draft(item.text.clone());
-        let saved = self.queue_writer.as_ref().map(|writer| {
-            let (done, saved) = mpsc::channel();
-            writer.save(self.queue.clone(), Some(done));
-            saved
-        });
         let client = self.live.client();
-        let text = self.composer.draft.clone();
-        let images = self.composer.image_paths();
-        self.refresh.queue_sending = true;
-        let draft = self.composer.draft.clone();
+        self.refresh.queue_sending = Some(item.id.clone());
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (item, result) = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(saved) = saved {
-                        let _ = saved.recv();
-                    }
-                    let options = if options_applied_on_resume { TurnOptions::default() } else { options };
-                    LivePanel::send_input_with_options(client.as_ref(), &thread, &text, &images, &options)
+                    let result = LivePanel::send_input_with_options(client.as_ref(), &thread, &item.text, &item.images, &options);
+                    (item, result)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.refresh.queue_sending = false;
+                root.refresh.queue_sending = None;
                 match result {
-                    Ok(()) if !root.new_thread.open && root.composer.draft == draft => {
-                        let _ = root.composer.take_sent();
+                    Ok(()) => {
+                        let _ = root.queue.remove(&item.id);
                     }
-                    Ok(()) => {}
                     Err(error) => {
                         root.queue.requeue_front(item);
-                        root.persist_queue();
                         root.last_error = Some(error);
                     }
                 }
+                root.persist_queue();
                 cx.notify();
             });
         })

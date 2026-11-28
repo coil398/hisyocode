@@ -1131,7 +1131,6 @@ impl RootView {
             .flex_col()
             .items_center()
             .relative()
-            .when(!terminal_open && !file_open, |chat| chat.justify_center())
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1142,8 +1141,12 @@ impl RootView {
                 .child(self.render_terminal_toggle(cx))
                 .child(self.render_right_panel_toggle(cx)))
             .when(file_open, |chat| chat.child(self.render_file_view(cx)))
-            .when(!file_open && terminal_open, |chat| chat.child(
-                div().flex().flex_col().min_h_0().justify_center().items_center().flex_1().child(heading()),
+            .when(!file_open, |chat| chat.child(
+                div().id("fresh-hero").flex().flex_col().min_h_0().w_full().justify_center().items_center().flex_1()
+                    .overflow_hidden().child(heading().text_center())
+                    .when(!terminal_open && self.composer_remote().is_none(), |group| group.child(div().flex().justify_center().gap_2().pb_2()
+                        .child(super::command_button(cx, "repo.clone", "リポジトリを複製", theme))
+                        .child(super::command_button(cx, "repo.init", "リポジトリを新規作成", theme)))),
             ))
             .when(terminal_open, |chat| chat.child(self.render_project_terminal(window, cx)))
             .when_some(self.repo_message.as_ref(), |hero, message| {
@@ -1161,22 +1164,18 @@ impl RootView {
                     .w_full()
                     .min_w_0()
                     .px(crate::theme::SP_4)
-                    .when(terminal_open || file_open, |composer| composer.flex_shrink_0().pb_2())
+                    .flex_shrink_0()
                     .max_w(crate::theme::CHAT_W)
-                    .when(!file_open && !terminal_open, |group| group.flex_shrink_0()
-                        .child(heading().text_center())
-                        .when(self.composer_remote().is_none(), |group| group.child(div().flex().justify_center().gap_2().pb_2()
-                            .child(super::command_button(cx, "repo.clone", "リポジトリを複製", theme))
-                            .child(super::command_button(cx, "repo.init", "リポジトリを新規作成", theme)))))
+                    .child(self.render_branch_bar(cx))
+                    .child(self.render_fresh_context(window, cx))
+                    .child(self.render_composer_notices(cx))
                     .child(self.composer.element(
                         &self.text_input,
                         self.render_composer_bar(width, window, cx),
                         focused && self.composer_menu.is_none(),
                         self.composer_supports_images(),
                         cx,
-                    ))
-                    .child(self.render_branch_bar(cx))
-                    .child(self.render_fresh_context(window, cx)),
+                    )),
             )
     }
 

@@ -2,7 +2,9 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 
 /// 子プロセス生成は必ずこれを通す。
 /// Windows の GUI サブシステム exe からコンソール系子プロセスをそのまま spawn すると
@@ -261,16 +263,40 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
 
 #[cfg(target_os = "windows")]
 pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{}'; if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}",
-        prompt.replace('\'', "''")
-    );
-    let out = cmd("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok(if s.is_empty() { None } else { Some(s) })
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::{BROWSEINFOW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, SHBrowseForFolderW, SHGetPathFromIDListEx};
+
+    let title: Vec<_> = prompt.encode_utf16().chain([0]).collect();
+    let mut name = [0; 260];
+    let mut path = [0; 32768];
+    let browse = BROWSEINFOW {
+        lpszTitle: title.as_ptr(),
+        pszDisplayName: name.as_mut_ptr(),
+        ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
+        ..Default::default()
+    };
+    // The dialog requires an STA. The title and output buffers live through the call.
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        if hr < 0 {
+            return Err(format!("フォルダ選択を開けません ({hr:#x})"));
+        }
+        let folder = SHBrowseForFolderW(&browse);
+        let result = if folder.is_null() {
+            Ok(None)
+        } else {
+            let found = SHGetPathFromIDListEx(folder, path.as_mut_ptr(), path.len() as u32, 0);
+            CoTaskMemFree(folder.cast());
+            if found == 0 {
+                Err("フォルダの場所を取得できません".into())
+            } else {
+                let len = path.iter().position(|&unit| unit == 0).unwrap_or(path.len());
+                Ok(Some(String::from_utf16_lossy(&path[..len])))
+            }
+        };
+        CoUninitialize();
+        result
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -404,20 +430,7 @@ pub fn banner(_kind: &str, subtitle: &str, body: &str) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn banner(_kind: &str, subtitle: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "''");
-    let ps = format!(
-        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'{}','{}','Info'); Start-Sleep -Seconds 4; $n.Dispose()",
-        esc(subtitle),
-        esc(body)
-    );
-    let _ = cmd("powershell")
-        .args(["-NoProfile", "-Command", &ps])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
+pub fn banner(_kind: &str, _subtitle: &str, _body: &str) {}
 
 #[cfg(target_os = "macos")]
 fn pick_voice() -> String {
@@ -761,6 +774,7 @@ fn crate_processes_use_the_shared_constructor() {
                 let lower = compact.to_ascii_lowercase();
                 for launcher in [
                     "wt.exe",
+                    "powershell",
                     "x-terminal-emulator",
                     "gnome-terminal",
                     "Start-Process",
