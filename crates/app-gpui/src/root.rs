@@ -177,8 +177,8 @@ pub struct RootView {
     pub list: SessionList,
     pub live: LivePanel,
     pub(crate) remotes: Vec<RemotePanel>,
-    remote_selected: Option<(String, ThreadId)>,
-    hermes: hermes::HermesPanel,
+    pub(crate) remote_selected: Option<(String, ThreadId)>,
+    pub(crate) hermes: hermes::HermesPanel,
     remote_job: Option<RemoteJob>,
     remote_busy: bool,
     pub composer: Composer,
@@ -277,10 +277,14 @@ impl RootView {
         for remote in self.remotes.iter_mut().filter(|remote| remote.connected()) {
             remote.refresh_models();
         }
-        self.extend_provider_status(cx);
+        self.extend_provider_status_inner(true, cx);
     }
 
     fn extend_provider_status(&mut self, cx: &mut Context<Self>) {
+        self.extend_provider_status_inner(false, cx);
+    }
+
+    fn extend_provider_status_inner(&mut self, fresh: bool, cx: &mut Context<Self>) {
         use hisyocode_core::{agent::location::Location, provider_status};
         let locations = if self.live.locations.is_empty() { vec![Location::Native] } else { self.live.locations.clone() };
         for location in locations {
@@ -306,7 +310,7 @@ impl RootView {
                     });
                     let latest = match installed {
                         Some(installed) => cx.background_executor().spawn(async move {
-                            provider_updates::latest_version(kind, &place, &installed)
+                            provider_updates::latest_version_fresh(kind, &place, &installed, fresh)
                         }).await,
                         None => None,
                     };
@@ -397,6 +401,11 @@ impl RootView {
     }
 
     pub fn with_sessions(sessions: Vec<Session>) -> Self {
+        let fill = crate::fill::FillState::load();
+        let mut composer = Composer::new();
+        if fill.prefs.prefer_steer {
+            composer.send_mode = "steer".into();
+        }
         Self {
             title: hisyocode_core::app_name().into(),
             version: hisyocode_core::version().into(),
@@ -407,7 +416,7 @@ impl RootView {
             hermes: hermes::HermesPanel::new(),
             remote_job: None,
             remote_busy: false,
-            composer: Composer::new(),
+            composer,
             composer_menu: None,
             picker: Picker::default(),
             model_anchor: Default::default(),
@@ -496,7 +505,7 @@ impl RootView {
             auto_compacted: BTreeSet::new(),
             last_rollback: None,
             last_compact: None,
-            fill: crate::fill::FillState::load(),
+            fill,
         }
     }
 
@@ -554,7 +563,11 @@ impl RootView {
             self.close_new_thread();
             return Ok(());
         }
-        if self.find.open && (self.focus == Focus::Find || !self.palette.open) {
+        if self.find.open
+            && self.focus == Focus::Find
+            && !self.palette.open
+            && self.pending_confirm.is_none()
+        {
             let session = self.list.selected_session().cloned();
             if normalized == "backspace" {
                 self.find.backspace(session.as_ref());
@@ -609,17 +622,19 @@ impl RootView {
     }
 
     fn handle_settings_key(&mut self, key: &str) -> Result<(), String> {
-        if let Some(field) = self.hermes.editing {
-            match key {
-                "enter" => return self.dispatch("hermes.save"),
-                "backspace" => {
-                    match field {
-                        InputField::HermesHost => self.hermes.host.pop(),
-                        _ => self.hermes.profile.pop(),
-                    };
-                    return Ok(());
+        if self.settings.focused_filter.is_none() && !self.settings.search_focused {
+            if let Some(field) = self.hermes.editing {
+                match key {
+                    "enter" => return self.dispatch("hermes.save"),
+                    "backspace" => {
+                        match field {
+                            InputField::HermesHost => self.hermes.host.pop(),
+                            _ => self.hermes.profile.pop(),
+                        };
+                        return Ok(());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         match key {
@@ -816,9 +831,11 @@ impl RootView {
             }
             "composer.sendAndNew" => self.send_and_new(),
             "find.open" => {
+                if self.remote_selected.is_some() || self.displaying_hermes() || self.new_thread.open {
+                    return Err("この画面では検索できない".into());
+                }
                 self.palette.close();
                 self.settings.open = false;
-                self.close_new_thread();
                 let session = self.list.selected_session().cloned();
                 self.find.open(session.as_ref());
                 self.focus = Focus::Find;
@@ -951,6 +968,7 @@ impl RootView {
             "storage.prune" => self.prune_storage(),
             "sidebar.toggle" => {
                 self.sidebar.collapsed = !self.sidebar.collapsed;
+                let _ = self.save_sidebar_width();
                 Ok(())
             }
             "service.install" => self.install_service(),
@@ -1296,8 +1314,20 @@ impl RootView {
                 _ => {}
             }
         }
-        if (matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch) || self.composer_menu.is_some()
-            || matches!(self.input_target(), Some(InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile))
+        if ((matches!(self.focus, Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch)
+            && self.input_target().is_some())
+            || self.composer_menu.is_some()
+            || matches!(
+                self.input_target(),
+                Some(
+                    InputField::Palette
+                        | InputField::Find
+                        | InputField::SettingsSearch
+                        | InputField::SettingsFilter
+                        | InputField::HermesHost
+                        | InputField::HermesProfile
+                )
+            )
             || (self.focus == Focus::LoginTerminal && self.terminal_input_focused()))
             && matches!(stroke.as_str(), "ctrl-v" | "cmd-v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
@@ -1368,6 +1398,30 @@ impl RootView {
             || event.keystroke.key_char.as_deref().is_some_and(|text| text.chars().any(char::is_control))
     }
 
+    fn session_permission(&self, session: &Session) -> hisyocode_core::session::PermissionMode {
+        use hisyocode_core::{mode_filter, session::PermissionMode};
+        let provider = crate::session_list::runtime_name(&session.agent);
+        let declared = mode_filter::declared_for(provider);
+        let allowed = mode_filter::allowed(declared.as_deref());
+        let key = ThreadKey::of(session);
+        let raw = self
+            .turn_options
+            .get(&key)
+            .and_then(|options| options.permission_mode.clone())
+            .or_else(|| {
+                let id = ThreadId(session.id.0.clone());
+                self.live
+                    .supervisor_handle()
+                    .and_then(|supervisor| supervisor.start_meta(&id))
+                    .map(|(_, params, _)| params.permission_mode)
+            })
+            .unwrap_or(PermissionMode::Supervised);
+        allowed
+            .into_iter()
+            .find(|mode| *mode == raw)
+            .unwrap_or(PermissionMode::Supervised)
+    }
+
     fn restart_thread(&mut self) -> Result<(), String> {
         if let Some((remote, thread)) = self.selected_remote() {
             let agent = remote.agent();
@@ -1379,7 +1433,8 @@ impl RootView {
         }
         if let Some(session) = self.list.selected_session().cloned() {
             let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-            return self.live.restart_session(&home, &session);
+            let permission = self.session_permission(&session);
+            return self.live.restart_session(&home, &session, permission);
         }
         self.select_local_control_target()?;
         self.live.clear()
@@ -1400,23 +1455,24 @@ impl RootView {
     }
 
     pub(crate) fn edit_from_turn(&mut self, turn: u32) -> Result<(), String> {
+        if self.remote_selected.is_some() || self.displaying_hermes() {
+            return Err("このスレッドはここから編集できない".into());
+        }
+        let provider = self
+            .list
+            .selected_session()
+            .map(|session| crate::session_list::runtime_name(&session.agent).to_string())
+            .ok_or_else(|| "未選択".to_string())?;
         let caps = self
             .live
             .providers
-            .get(self.live.selected_provider)
+            .iter()
+            .find(|row| row.id.0 == provider)
             .map(|row| row.capabilities)
             .unwrap_or_else(Capabilities::none);
-        let provider = self
-            .live
-            .providers
-            .get(self.live.selected_provider)
-            .map(|row| row.id.0.clone())
-            .unwrap_or_else(|| "unknown".into());
-        let index = self.list.selected.ok_or_else(|| "未選択".to_string())?;
         let session = self
             .list
-            .sessions
-            .get_mut(index)
+            .selected_session_mut()
             .ok_or_else(|| "未選択".to_string())?;
         let got = hisyocode_core::edit::from_turn(session, turn, caps, &provider)?;
         self.composer.set_draft(got.text);
@@ -1700,12 +1756,14 @@ impl RootView {
             return Err("この操作は起動中のプロバイダーにだけ送れる".into());
         }
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        self.live.resume_session_with_options(&home, &session, options).map(|id| (id, true))
+        let permission = self.session_permission(&session);
+        self.live.resume_session_with_options(&home, &session, options, permission).map(|id| (id, true))
     }
 
     pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        self.live.resume_session(&home, session)
+        let permission = self.session_permission(session);
+        self.live.resume_session_with_options(&home, session, &Default::default(), permission)
     }
 
     fn is_selected_busy(&self) -> bool {
@@ -1981,7 +2039,11 @@ impl RootView {
             self.palette.close();
             self.clear_diff_comment_target();
             if matches!(id, "provider.login" | "repo.clone" | "repo.init") {
+                let keep_login = id == "provider.login" && self.active_login_terminal_ref().is_some();
                 self.close_settings();
+                if keep_login {
+                    self.focus = Focus::LoginTerminal;
+                }
             } else if self.focus == Focus::Palette {
                 self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
                 self.settings.focus_nav = self.settings.open;
@@ -2079,7 +2141,7 @@ impl RootView {
         Some((remote, thread))
     }
 
-    fn displayed_key(&self) -> Option<ThreadKey> {
+    pub(crate) fn displayed_key(&self) -> Option<ThreadKey> {
         if self.new_thread.open {
             return None;
         }
@@ -2930,12 +2992,14 @@ impl RootView {
     pub fn active_cwd(&self) -> Option<std::path::PathBuf> {
         let raw = if self.new_thread.open {
             Some(self.new_thread.cwd.trim().to_string())
+        } else if self.remote_selected.is_some() || self.displaying_hermes() {
+            None
+        } else if let Some(session) = self.list.selected_session() {
+            session.cwd.as_ref().map(|path| path.display().to_string())
         } else if !self.live.cwd.trim().is_empty() {
             Some(self.live.cwd.trim().to_string())
         } else {
-            self.list
-                .selected_session()
-                .and_then(|session| session.cwd.as_ref().map(|path| path.display().to_string()))
+            None
         };
         raw.filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
     }
@@ -3551,9 +3615,10 @@ impl RootView {
             .last()
             .cloned()
             .ok_or_else(|| "巻き戻すターンが無い".to_string())?;
+        let permission = self.session_permission(&self.list.sessions[index]);
         let thread_id = match self.live.thread_info(&session_id) {
             Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
-            _ => self.live.resume_session(&home, &self.list.sessions[index])?,
+            _ => self.live.resume_session_with_options(&home, &self.list.sessions[index], &Default::default(), permission)?,
         };
         self.live.revert_thread(&thread_id, &before)?;
         let detail = session_list::load_thread(&home, &session_id, self.live.supervisor_handle().as_ref())
@@ -4930,7 +4995,7 @@ impl RootView {
 
     /// 直前の操作の結果と、選択中スレッドのカードを、出す順に返す（id と本文）。
     pub fn fill_panel_items(&self) -> Vec<(&'static str, String)> {
-        let selected = self.list.selected_session().map(|s| s.id.0.clone());
+        let selected = self.displayed_key().map(|key| key.0);
         let cards_here = self.fill.cards_for.is_some() && self.fill.cards_for == selected;
         let status = self.fill.status.clone();
         let mut items = Vec::new();
@@ -5643,6 +5708,7 @@ pub fn open(cx: &mut App) {
                     Err(error) => root.last_error = Some(error),
                 }
                 root.sidebar = Sidebar::load_from_home();
+                root.sidebar.collapsed = root.fill.sidebar.collapsed;
                 let home = hisyocode_core::sys::home_dir();
                 root.project_terminals = ProjectTerminals::load(&home);
                 root.project_files = ProjectFiles::load(&home);
@@ -6713,7 +6779,9 @@ mod tests {
 
     #[test]
     fn edit_from_here_fills_draft_and_reports_refused_rollback() {
-        let mut root = RootView::with_sessions(vec![session_with_user("s", "fix typo")]);
+        let mut s = session_with_user("s", "fix typo");
+        s.agent = AgentKind::Claude;
+        let mut root = RootView::with_sessions(vec![s]);
         assert_eq!(root.dispatch("composer.editFrom"), Err("未選択".into()));
         root.list.select(0);
         let err = root.dispatch("composer.editFrom").unwrap_err();

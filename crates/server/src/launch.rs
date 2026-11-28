@@ -202,11 +202,12 @@ where
     let mut server = ws::Server::bind_with_mcp(addr, issuer, backend(), clock, mcp_auth)?;
     let code = server.issue_code(CODE_TTL);
     write_pairing_file(&pairing_file, code.as_bytes())?;
+    let claimer = server.relay_claimer();
     thread::scope(|scope| {
         // Unwind in `on_listen` still has to release the relay thread.
         let _stop_on_exit = StopOnDrop(stop);
         if let Some(join) = relay {
-            scope.spawn(move || drive_relay(join, e2e_base, code, &backend, stop));
+            scope.spawn(move || drive_relay(join, e2e_base, code, claimer, &backend, stop));
         }
         let _ = writeln!(out, "listening {}", server.local_addr());
         let _ = out.flush();
@@ -244,20 +245,22 @@ fn resolve_relay(
     Ok(RelayJoin { addr, room, token })
 }
 
-fn drive_relay<B, F>(
+fn drive_relay<I, B, F>(
     join: RelayJoin,
     base: PathBuf,
     code: crate::pairing::PairingCode,
+    claimer: crate::ws::RelayClaimer<I, B>,
     backend: &F,
     stop: &AtomicBool,
 ) where
+    I: Issuer,
     B: Backend,
     F: Fn() -> B,
 {
     let mut delay = RELAY_BACKOFF_INITIAL;
     while !stop.load(Ordering::SeqCst) {
         let started = Instant::now();
-        let (served, result) = open_and_serve(&join, &base, &code, backend, stop);
+        let (served, result) = open_and_serve(&join, &base, &code, &claimer, backend, stop);
         if let Err(label) = result {
             eprintln!("relay link: {label}");
         }
@@ -284,14 +287,16 @@ fn drive_relay<B, F>(
 }
 
 /// `true` in the first slot means the link was established before it ended.
-fn open_and_serve<B, F>(
+fn open_and_serve<I, B, F>(
     join: &RelayJoin,
     base: &Path,
     code: &crate::pairing::PairingCode,
+    claimer: &crate::ws::RelayClaimer<I, B>,
     backend: &F,
     stop: &AtomicBool,
 ) -> (bool, Result<(), &'static str>)
 where
+    I: Issuer,
     B: Backend,
     F: Fn() -> B,
 {
@@ -301,8 +306,8 @@ where
     };
     let mut pins = FilePins::new(base);
     let mode_holds_pin = pins.get(&join.room).is_some();
-    let linked = if mode_holds_pin {
-        RelayLink::connect(
+    let link = if mode_holds_pin {
+        match RelayLink::connect(
             join.addr,
             &join.room,
             &join.token,
@@ -310,9 +315,15 @@ where
             &identity,
             &mut pins,
             PairMode::Reconnect,
-        )
+        ) {
+            Ok(link) => link,
+            Err(err) => return (false, Err(err.as_str())),
+        }
     } else {
-        RelayLink::connect(
+        if claimer.check_open(code).is_err() {
+            return (false, Err("code"));
+        }
+        let link = match RelayLink::connect(
             join.addr,
             &join.room,
             &join.token,
@@ -320,11 +331,15 @@ where
             &identity,
             &mut pins,
             PairMode::Pair(code),
-        )
-    };
-    let link = match linked {
-        Ok(link) => link,
-        Err(err) => return (false, Err(err.as_str())),
+        ) {
+            Ok(link) => link,
+            Err(err) => return (false, Err(err.as_str())),
+        };
+        if claimer.claim(code).is_err() {
+            let _ = pins.remove(&join.room);
+            return (false, Err("code"));
+        }
+        link
     };
     match serve_relay(link, backend(), stop) {
         Ok(()) => (true, Ok(())),

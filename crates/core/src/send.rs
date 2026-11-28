@@ -294,7 +294,7 @@ pub fn send(req: SendReq) -> Result<String, String> {
         return Ok("queued".into());
     }
     let rid = if req.client_id.is_empty() {
-        format!("s-{}", now_ms())
+        next_id("s")
     } else {
         req.client_id.clone()
     };
@@ -302,11 +302,17 @@ pub fn send(req: SendReq) -> Result<String, String> {
     Ok("sent".into())
 }
 
+fn next_id(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", now_ms())
+}
+
 fn enqueue(req: &SendReq, text: &str) -> Result<(), String> {
     let _g = outbox_lock();
     let mut items = load_outbox();
     items.push(Pending {
-        id: format!("p-{}", now_ms()),
+        id: next_id("p"),
         runtime: req.runtime.clone(),
         session_id: req.session_id.clone(),
         cwd: req.cwd.clone(),
@@ -380,20 +386,70 @@ fn fire(runtime: &str, session_id: &str, cwd: &str, text: &str, rid: &str) -> Re
     } else {
         PathBuf::from(cwd)
     };
-    let cmd = match runtime {
-        "codex" => codex_cmd(session_id, text, &model, &effort),
-        "claude" => claude_cmd(session_id, text, &model),
-        "opencode" => opencode_cmd(session_id, text),
-        "devin" => {
-            devin_acp_send(session_id, &dir, text, rid)?;
-            mark(runtime, session_id, cwd, text);
-            return Ok(());
+    if runtime == "devin" {
+        devin_acp_send(session_id, &dir, text, rid)?;
+        mark(runtime, session_id, cwd, text);
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let args = runtime_args(runtime, session_id, text, &model, &effort)?;
+        spawn_tracked_native(runtime, &args, &dir, rid)?;
+        mark(runtime, session_id, cwd, text);
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let cmd = match runtime {
+            "codex" => codex_cmd(session_id, text, &model, &effort),
+            "claude" => claude_cmd(session_id, text, &model),
+            "opencode" => opencode_cmd(session_id, text),
+            _ => return Err("このランタイムは送信未対応".into()),
+        };
+        spawn_tracked(&cmd, &dir, rid)?;
+        mark(runtime, session_id, cwd, text);
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn runtime_args(
+    runtime: &str,
+    id: &str,
+    text: &str,
+    model: &str,
+    effort: &str,
+) -> Result<Vec<String>, String> {
+    let mut args = match runtime {
+        "codex" => {
+            let mut a = vec!["exec".into(), "resume".into(), id.into()];
+            if !effort.is_empty() {
+                a.extend(["--effort".into(), effort.into()]);
+            }
+            if !model.is_empty() {
+                a.extend(["--model".into(), model.into()]);
+            }
+            a
         }
+        "claude" => {
+            let mut a = vec![
+                "-p".into(),
+                "--output-format".into(),
+                "text".into(),
+                "--resume".into(),
+                id.into(),
+            ];
+            if !model.is_empty() {
+                a.extend(["--model".into(), model.into()]);
+            }
+            a
+        }
+        "opencode" => vec!["run".into(), "--session".into(), id.into()],
         _ => return Err("このランタイムは送信未対応".into()),
     };
-    spawn_tracked(&cmd, &dir, rid)?;
-    mark(runtime, session_id, cwd, text);
-    Ok(())
+    args.push("--".into());
+    args.push(text.into());
+    Ok(args)
 }
 
 // Devin は resume/send の CLI が無いので `devin acp` の
@@ -415,9 +471,14 @@ fn devin_acp_send(session_id: &str, dir: &Path, text: &str, rid: &str) -> Result
         .spawn()
         .map_err(|e| format!("devin acp 起動失敗: {e}"))?;
     let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err("devin acp stdin 取得失敗".into());
     };
     let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
         return Err("devin acp stdout 取得失敗".into());
     };
     let acp_pid = child.id();
@@ -429,6 +490,8 @@ fn devin_acp_send(session_id: &str, dir: &Path, text: &str, rid: &str) -> Result
         s.insert(rid.clone());
     });
     let err_rid = rid.clone();
+    let child_guard = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let child_in_thread = std::sync::Arc::clone(&child_guard);
     let spawned = std::thread::Builder::new()
         .name("hisyocode-acp".into())
         .spawn(move || {
@@ -510,13 +573,19 @@ fn devin_acp_send(session_id: &str, dir: &Path, text: &str, rid: &str) -> Result
                 Ok(()) => record(&rid, "ok", ""),
                 Err(e) => record(&rid, "err", &e),
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(mut c) = child_in_thread.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
             waiters(|s| {
                 s.remove(&rid);
             });
         });
     if let Err(e) = spawned {
+        if let Some(mut c) = child_guard.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         waiters(|s| {
             s.remove(&err_rid);
         });
@@ -537,7 +606,7 @@ fn codex_cmd(id: &str, text: &str, model: &str, effort: &str) -> String {
         s.push_str(" --model ");
         s.push_str(&sh_quote(model));
     }
-    s.push(' ');
+    s.push_str(" -- ");
     s.push_str(&sh_quote(text));
     s
 }
@@ -550,23 +619,16 @@ fn claude_cmd(id: &str, text: &str, model: &str) -> String {
         s.push_str(" --model ");
         s.push_str(&sh_quote(model));
     }
-    s.push(' ');
+    s.push_str(" -- ");
     s.push_str(&sh_quote(text));
     s
 }
 
 fn opencode_cmd(id: &str, text: &str) -> String {
-    format!("opencode run --session {} {}", sh_quote(id), sh_quote(text))
+    format!("opencode run --session {} -- {}", sh_quote(id), sh_quote(text))
 }
 
-// 子プロセスの終了を待って send-results に成否を書く。
-// stderr はファイルに逃がし、失敗時は末尾を理由にする。
-fn spawn_tracked(cmd: &str, cwd: &Path, rid: &str) -> Result<(), String> {
-    let dir = if cwd.is_dir() {
-        cwd.to_path_buf()
-    } else {
-        home()
-    };
+fn prepare_err_log(rid: &str) -> Result<(PathBuf, fs::File), String> {
     let err_dir = home().join(".hisyocode/send-err");
     let _ = fs::create_dir_all(&err_dir);
     let safe: String = rid
@@ -575,13 +637,14 @@ fn spawn_tracked(cmd: &str, cwd: &Path, rid: &str) -> Result<(), String> {
         .collect();
     let err_path = err_dir.join(format!("{safe}.log"));
     let err_file = fs::File::create(&err_path).map_err(|e| e.to_string())?;
-    let mut c = crate::sys::login_shell();
-    c.arg(cmd)
-        .current_dir(&dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::from(err_file));
-    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    Ok((err_path, err_file))
+}
+
+fn watch_tracked_child(
+    child: std::process::Child,
+    err_path: PathBuf,
+    rid: &str,
+) -> Result<(), String> {
     let pid = child.id();
     let id = rid.to_string();
     // fired を見せる前に waiter を入れる。入れた後の results() は
@@ -591,9 +654,12 @@ fn spawn_tracked(cmd: &str, cwd: &Path, rid: &str) -> Result<(), String> {
     });
     record_pid(rid, "fired", "", Some(pid));
     let err_id = id.clone();
+    let child_for_wait = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let child_in_thread = std::sync::Arc::clone(&child_for_wait);
     let spawned = std::thread::Builder::new()
         .name("hisyocode-send-wait".into())
         .spawn(move || {
+            let mut child = child_in_thread.lock().unwrap().take().unwrap();
             match child.wait() {
                 Ok(s) if s.success() => {
                     let _ = fs::remove_file(&err_path);
@@ -622,12 +688,61 @@ fn spawn_tracked(cmd: &str, cwd: &Path, rid: &str) -> Result<(), String> {
             });
         });
     if let Err(e) = spawned {
+        if let Some(mut c) = child_for_wait.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         waiters(|s| {
             s.remove(&err_id);
         });
         return Err(e.to_string());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_tracked_native(
+    runtime: &str,
+    args: &[String],
+    cwd: &Path,
+    rid: &str,
+) -> Result<(), String> {
+    let dir = if cwd.is_dir() { cwd.to_path_buf() } else { home() };
+    let (err_path, err_file) = prepare_err_log(rid)?;
+    let (program, full_args): (PathBuf, Vec<String>) =
+        if let Some((path, mut prefix)) = crate::provider_login::native_cli(runtime) {
+            prefix.extend(args.iter().cloned());
+            (path, prefix)
+        } else {
+            (PathBuf::from(runtime), args.to_vec())
+        };
+    let mut c = crate::sys::cmd(program);
+    c.args(&full_args)
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(err_file));
+    let child = c.spawn().map_err(|e| e.to_string())?;
+    watch_tracked_child(child, err_path, rid)
+}
+
+// 子プロセスの終了を待って send-results に成否を書く。
+// stderr はファイルに逃がし、失敗時は末尾を理由にする。
+fn spawn_tracked(cmd: &str, cwd: &Path, rid: &str) -> Result<(), String> {
+    let dir = if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        home()
+    };
+    let (err_path, err_file) = prepare_err_log(rid)?;
+    let mut c = crate::sys::login_shell();
+    c.arg(cmd)
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(err_file));
+    let child = c.spawn().map_err(|e| e.to_string())?;
+    watch_tracked_child(child, err_path, rid)
 }
 
 fn sh_quote(s: &str) -> String {

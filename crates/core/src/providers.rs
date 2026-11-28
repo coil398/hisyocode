@@ -97,29 +97,47 @@ fn cli(bin: &str, model: &str, prompt: &str) -> Result<String, String> {
     if !has(exe) {
         return Err(format!("{exe} がない"));
     }
-    let mut s = match bin {
-        "claude" => String::from("claude -p --output-format text"),
-        "codex" => String::from("codex exec --skip-git-repo-check"),
-        "grok" => String::from("grok -p"),
-        "cursor" => String::from("cursor-agent -p"),
-        "opencode" => String::from("opencode run"),
+    let mut args: Vec<String> = match bin {
+        "claude" => vec!["-p".into(), "--output-format".into(), "text".into()],
+        "codex" => vec!["exec".into(), "--skip-git-repo-check".into()],
+        "grok" | "cursor" => vec!["-p".into()],
+        "opencode" => vec!["run".into()],
         _ => return Err("不明".into()),
     };
     if !model.trim().is_empty() {
-        s.push_str(" --model ");
-        s.push_str(&sh(model));
+        args.push("--model".into());
+        args.push(model.into());
     }
-    s.push(' ');
-    s.push_str(&sh(prompt));
-    let stdout = crate::sys::shell(&s, Some(&crate::secretary::home_dir()))?;
+    args.push("--".into());
+    args.push(prompt.into());
+    #[cfg(windows)]
+    let (program, full_args) =
+        if let Some((path, mut prefix)) = crate::provider_login::native_cli(exe) {
+            prefix.extend(args);
+            (path.to_string_lossy().into_owned(), prefix)
+        } else {
+            (exe.into(), args)
+        };
+    #[cfg(not(windows))]
+    let (program, full_args) = (exe.to_string(), args);
+    let out = crate::sys::cmd(program)
+        .args(full_args)
+        .current_dir(crate::secretary::home_dir())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("{bin} 失敗 ({})", out.status)
+        } else {
+            err
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if stdout.is_empty() {
         return Err(format!("{bin} が空"));
     }
     Ok(stdout)
-}
-
-fn sh(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]

@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::fs;
 #[cfg(unix)]
 use std::io::Read;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use subtle::ConstantTimeEq;
 
@@ -39,24 +38,9 @@ fn read_rows<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, String
 
 fn write_rows<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), String> {
     let parent = path.parent().ok_or("保存先がありません")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
+    crate::events::ensure_dir(parent).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(rows).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(&bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    }
-    fs::rename(tmp, path).map_err(|e| e.to_string())
+    crate::events::save_atomic(parent, path, &bytes).map_err(|e| e.to_string())
 }
 
 fn token() -> Result<String, String> {

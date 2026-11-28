@@ -492,19 +492,25 @@ impl LivePanel {
 
     /// 保存済みの会話を同じスレッドで再開する。
     pub fn resume_session(&mut self, home: &std::path::Path, session: &hisyocode_core::session::Session) -> Result<ThreadId, String> {
-        self.resume_session_with_options(home, session, &hisyocode_core::agent::TurnOptions::default())
+        self.resume_session_with_options(
+            home,
+            session,
+            &hisyocode_core::agent::TurnOptions::default(),
+            PermissionMode::Supervised,
+        )
     }
 
     pub(crate) fn resume_session_with_options(
         &mut self, home: &std::path::Path, session: &hisyocode_core::session::Session,
         options: &hisyocode_core::agent::TurnOptions,
+        permission: PermissionMode,
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
         if self.thread_info(&id.0).is_some_and(|thread| !thread.status.is_exited()) {
             return self.fail("すでに起動している");
         }
         let (params, seq) = hisyocode_core::event_replay::owned_start_params(
-            home, &id, session, self.permission.clone(), options, true,
+            home, &id, session, permission, options, true,
         )?;
         let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
         let supervisor = self.client.supervisor_handle().ok_or("スレッドを再開できない")?;
@@ -513,7 +519,12 @@ impl LivePanel {
         Ok(id)
     }
 
-    pub(crate) fn restart_session(&mut self, home: &std::path::Path, session: &hisyocode_core::session::Session) -> Result<(), String> {
+    pub(crate) fn restart_session(
+        &mut self,
+        home: &std::path::Path,
+        session: &hisyocode_core::session::Session,
+        permission: PermissionMode,
+    ) -> Result<(), String> {
         let id = self.find_thread(&session.id.0).unwrap_or_else(|| ThreadId(session.id.0.clone()));
         let supervisor = self.client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
         if supervisor.start_meta(&id).is_some() {
@@ -524,7 +535,7 @@ impl LivePanel {
             }
             let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
             let (params, seq) = hisyocode_core::event_replay::owned_start_params(
-                home, &id, session, self.permission.clone(), &Default::default(), false,
+                home, &id, session, permission, &Default::default(), false,
             )?;
             supervisor.resume_owned(&provider, params, id, seq).map_err(|error| error.to_string())?;
         }

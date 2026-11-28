@@ -101,11 +101,11 @@ function paintList() {
   const el = document.getElementById("list");
   const mains = seats.filter(isMain);
   el.innerHTML = mains.map((a) => `
-    <li data-id="${a.id}">
+    <li data-id="${esc(a.id)}">
       <div class="row">
         <span class="dot ${DOT[a.status] || ""}"></span>
         <span class="name">${esc(a.name)}</span>
-        <span class="meta">${ST[a.status] || a.status}</span>
+        <span class="meta">${esc(ST[a.status] || a.status)}</span>
       </div>
       <div class="task">${esc(a.task || "—")}</div>
       ${a.goal ? `<div class="goal">ゴール ${esc(a.goal)}</div>` : ""}
@@ -122,7 +122,7 @@ async function openSeat(id) {
   document.getElementById("dmeta").textContent = (cur.runtime || "") + " · " + (ST[cur.status] || "");
   document.getElementById("dbody").innerHTML = "<p class='hint'>読み込み</p>";
   try {
-    const d = await api("/api/seat?id=" + encodeURIComponent(id));
+    const d = await api("/api/agent?id=" + encodeURIComponent(id));
     if (d) cur = d;
   } catch (e) {
     document.getElementById("dbody").innerHTML = `<p class="hint">${esc(String(e))}</p>`;

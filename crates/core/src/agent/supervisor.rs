@@ -281,16 +281,19 @@ impl Supervisor {
             }
             deliver(&self.inner, &id, provider, AgentEvent::Title { title });
         }
+        if replayed {
+            let mut guard = self.lock();
+            if let Some(session) = guard.sessions.iter_mut().find(|session| session.thread_id == id) {
+                session.status = SessionStatus::Idle;
+                session.pending.clear();
+            }
+        }
         // Publish the adapter's queued start events before callers can send the first turn.
         for event in rx.try_iter().take(EVENT_RING) {
             deliver(&self.inner, &id, provider, event);
         }
         let mut guard = self.lock();
         if let Some(session) = guard.sessions.iter_mut().find(|session| session.thread_id == id) {
-            if replayed {
-                session.status = SessionStatus::Idle;
-                session.pending.clear();
-            }
             let inner = Arc::clone(&self.inner);
             let pump_id = id.clone();
             let provider = provider.clone();
@@ -365,6 +368,9 @@ impl Supervisor {
     pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
         let (provider, params, native_id, title, old_live) = {
             let guard = self.lock();
+            if guard.closed {
+                return Err(AgentError::NotRunning);
+            }
             let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
                 what: thread_id.0.clone(),
             })?;
@@ -389,6 +395,11 @@ impl Supervisor {
             }
             {
                 let mut guard = self.lock();
+                if guard.closed {
+                    drop(guard);
+                    let _ = live.stop();
+                    return Err(AgentError::NotRunning);
+                }
                 let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id)
                     .ok_or_else(|| AgentError::NotFound { what: thread_id.0.clone() })?;
                 session.live = Arc::from(live);

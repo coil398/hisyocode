@@ -592,6 +592,7 @@ pub(crate) fn approval(
                                                 if !root.settings.open && allow {
                                                     let _ = root.dispatch("mcp.sharing");
                                                 } else if root.settings.open && allow {
+                                                    root.hermes.editing = None;
                                                     root.settings.select_page(Page::Sharing);
                                                 }
                                                 cx.notify();

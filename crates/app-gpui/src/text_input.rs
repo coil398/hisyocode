@@ -194,15 +194,13 @@ impl RootView {
             } else {
                 self.hermes.editing
             }
-        } else if self.displaying_hermes() && !self.hermes.can_compose() {
-            None
         } else if self.composer_menu.is_some() {
             self.picker_input_field()
         } else if self.workspace_editor.is_some() {
             Some(InputField::WorkspaceName)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
-        } else if self.focus == Focus::IssueSearch {
+        } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
             Some(InputField::IssueSearch)
         } else if self.focus == Focus::BrowserAddress {
             Some(InputField::BrowserAddress)
@@ -213,6 +211,8 @@ impl RootView {
         } else if (self.focus == Focus::Terminal && self.project_terminal_open())
             || (self.focus == Focus::LoginTerminal && self.active_login_terminal_ref().is_some()) {
             Some(InputField::Terminal)
+        } else if self.displaying_hermes() && !self.hermes.can_compose() {
+            None
         } else {
             Some(InputField::Composer)
         }

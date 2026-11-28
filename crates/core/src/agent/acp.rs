@@ -20,13 +20,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::provider_login;
+use crate::{dlog, model_catalog::Model, provider_login};
 
-use super::location::{build_launch, location_cwd, CommandSpec, HostOs, LaunchSpec, Location};
+use super::acp_config::{Selector, SessionConfig};
+use super::location::{self, build_launch, location_cwd, CommandSpec, HostOs, LaunchSpec, Location};
 use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
 use super::{
     prompt::{encode_image, PromptPart},
@@ -152,49 +153,178 @@ impl Adapter for AcpAdapter {
         let cwd = location_cwd(&raw, &params.location, HostOs::current()).map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-        let args = (self.profile.args)(&params);
+        let spec = self.launch(&params, &cwd)?;
+        start_live(spec, params, cwd, self.profile.clone(), events)
+    }
+}
+
+impl AcpAdapter {
+    fn launch(&self, params: &StartParams, cwd: &str) -> Result<LaunchSpec, AgentError> {
+        let converted;
+        let effective = if matches!(params.location, Location::Wsl { .. })
+            && !params.additional_folders.is_empty()
+        {
+            converted = StartParams {
+                additional_folders: params
+                    .additional_folders
+                    .iter()
+                    .map(|dir| {
+                        location_cwd(dir, &params.location, HostOs::current())
+                            .unwrap_or_else(|_| dir.clone())
+                    })
+                    .collect(),
+                ..params.clone()
+            };
+            &converted
+        } else {
+            params
+        };
+        let args = (self.profile.args)(effective);
         let (program, args) = if matches!(params.location, Location::Native) {
             native_command(self.native_program(), args)?
         } else {
             (self.profile.program.into(), args)
         };
         let env = match &params.location {
-            Location::Wsl { distro } => super::location::wsl_login_path(distro)
+            Location::Wsl { distro } => location::wsl_login_path(distro)
                 .map(|path| vec![("PATH".to_string(), path)])
                 .unwrap_or_default(),
             Location::Native => Vec::new(),
         };
-        let spec = build_launch(
+        build_launch(
             &params.location,
             &CommandSpec {
                 program,
                 args,
-                cwd: Some(cwd.clone()),
+                cwd: Some(cwd.to_owned()),
                 env,
             },
             HostOs::current(),
         )
-        .map_err(|err| AgentError::Io {
-            message: err.to_string(),
-        })?;
-        start_live(spec, params, cwd, self.profile.clone(), events)
+        .map_err(|err| AgentError::Io { message: err.to_string() })
+    }
+
+    pub(crate) fn discover_models(&self, location: &Location) -> Result<Vec<Model>, &'static str> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("hisyocode-acp-");
+        let workspace = match location {
+            Location::Native => {
+                if provider_login::program_path(&self.native_program()).is_none() {
+                    return Err("not_installed");
+                }
+                builder.tempdir()
+            }
+            Location::Wsl { distro } => {
+                let path = location::wsl_login_path(distro);
+                let mut probe = location::which_launch(distro, self.profile.program, path.as_deref())
+                    .map_err(|_| "location")?;
+                probe.args.last_mut().ok_or("location")?.push_str(" || true");
+                let found = location::capture_wsl(&probe.args).map_err(|_| "location")?;
+                if location::parse_command_v(&found).is_none() {
+                    return Err("not_installed");
+                }
+                let tmp = location::wsl_unc("/tmp", distro).map_err(|_| "location")?;
+                builder.tempdir_in(tmp)
+            }
+        }
+        .map_err(|_| "location")?;
+        let cwd = location_cwd(&workspace.path().to_string_lossy(), location, HostOs::current())
+            .map_err(|_| "location")?;
+        let params = StartParams {
+            cwd: workspace.path().to_owned(),
+            additional_folders: Vec::new(),
+            model: None,
+            permission_mode: crate::session::PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: location.clone(),
+        };
+        let spec = self.launch(&params, &cwd).map_err(|_| "spawn")?;
+        let rpc = RpcClient::spawn(&spec, WireStyle::JsonRpc2).map_err(|_| "spawn")?;
+        let caps = initialize(&rpc).map_err(|error| catalog_error(error, "initialize"))?;
+        let opened = open_session(&rpc, &cwd, None).map_err(|error| catalog_error(error, "model_list_response"))?;
+        let session_id = opened_session_id(&opened, None).map_err(|_| "model_list_response")?;
+        let mut config = SessionConfig::default();
+        config.update(&opened);
+        let models = discover_efforts(&rpc, &session_id, config, self.profile.id);
+        if can_close(&caps) {
+            let _ = rpc.request("session/close", json!({ "sessionId": session_id }), STOP_GRACE);
+        }
+        let _ = rpc.stop(STOP_GRACE);
+        Ok(models)
     }
 }
 
+fn catalog_error(error: RpcError, protocol: &'static str) -> &'static str {
+    match error {
+        RpcError::Remote { code: AUTH_REQUIRED, .. } => "auth_required",
+        RpcError::Timeout => "timeout",
+        RpcError::Closed => "cli_exit",
+        _ => protocol,
+    }
+}
+
+fn discover_efforts(
+    rpc: &RpcClient,
+    session_id: &str,
+    mut config: SessionConfig,
+    provider: &str,
+) -> Vec<Model> {
+    let mut models = config.models();
+    if let Some(current) = models.iter_mut().find(|model| model.is_default) {
+        config.fill_effort(current);
+    }
+    let deadline = Instant::now() + SESSION_TIMEOUT;
+    let mut failed = 0;
+    for model in models.iter_mut().filter(|model| !model.is_default) {
+        let Ok(Some(request)) = config.request(session_id, Selector::Model, &model.id) else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            failed += 1;
+            break;
+        }
+        match request.send(rpc, remaining) {
+            Ok(response) => {
+                config.apply(&request, &response);
+                // The replacement config state describes the newly selected model.
+                if response["configOptions"].is_array() {
+                    config.fill_effort(model);
+                }
+            }
+            Err(RpcError::Timeout | RpcError::Closed | RpcError::Remote { code: -32601, .. }) => {
+                failed += 1;
+                break;
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    if failed > 0 {
+        dlog::kv("acp-model-options-incomplete", &[
+            ("provider", provider),
+            ("rejected_or_interrupted", &failed.to_string()),
+        ]);
+    }
+    models
+}
+
 struct PendingApproval {
+    id: Value,
     options: Vec<Value>,
 }
 
 struct LiveState {
     native_id: Option<String>,
-    model: String,
     pending: HashMap<String, PendingApproval>,
     unknown: AtomicU64,
     stopped: bool,
     turn_seq: AtomicU64,
-    prompt_active: bool,
+    active_prompts: usize,
     can_close: bool,
-    config_options: Vec<Value>,
+    config: SessionConfig,
     commands: Vec<String>,
     images: bool,
     builtin_compact: bool,
@@ -255,21 +385,30 @@ impl Live for AcpLive {
     }
 
     fn interrupt(&self) -> Result<(), AgentError> {
-        let (session_id, pending_ids) = {
+        let (session_id, pending) = {
             let mut state = lock(&self.state);
             if state.stopped {
                 return Err(AgentError::NotRunning);
             }
             let id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
-            let ids: Vec<String> = state.pending.keys().cloned().collect();
-            state.pending.clear();
-            (id, ids)
+            let pending: Vec<(String, Value)> = state
+                .pending
+                .drain()
+                .map(|(key, item)| (key, item.id))
+                .collect();
+            (id, pending)
         };
-        for approval_id in pending_ids {
-            let _ = self.rpc.respond(
-                &json!(approval_id),
-                json!({ "outcome": { "outcome": "cancelled" } }),
-            );
+        for (approval_id, rpc_id) in pending {
+            if self
+                .rpc
+                .respond(&rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
+                .is_ok()
+            {
+                let _ = self.events.send(AgentEvent::ApprovalResolved {
+                    approval_id,
+                    decision: Some(ApprovalDecision::Cancel),
+                });
+            }
         }
         self.rpc
             .notify("session/cancel", json!({ "sessionId": session_id }))
@@ -287,8 +426,17 @@ impl Live for AcpLive {
                 })?
         };
         let result = permission_result(&pending.options, decision)?;
-        let id = parse_rpc_id(approval_id);
-        self.rpc.respond(&id, result).map_err(map_rpc)
+        self.rpc.respond(&pending.id, result).map_err(map_rpc)?;
+        let _ = self.events.send(AgentEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: Some(decision),
+        });
+        if lock(&self.state).pending.is_empty() {
+            let _ = self.events.send(AgentEvent::Status {
+                status: RunStatus::Running,
+            });
+        }
+        Ok(())
     }
 
     fn stop(&self) -> Result<(), AgentError> {
@@ -338,14 +486,13 @@ fn start_live(
     };
     let state = Arc::new(Mutex::new(LiveState {
         native_id: None,
-        model: params.model.clone().unwrap_or_default(),
         pending: HashMap::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
         turn_seq: AtomicU64::new(1),
-        prompt_active: false,
+        active_prompts: 0,
         can_close: false,
-        config_options: Vec::new(),
+        config: SessionConfig::default(),
         commands: Vec::new(),
         images: false,
         builtin_compact: profile.id == "opencode",
@@ -375,6 +522,46 @@ fn start_live(
     Ok(Box::new(live))
 }
 
+fn initialize(rpc: &RpcClient) -> Result<Value, RpcError> {
+    let init = rpc.request(
+        "initialize",
+        json!({
+            "protocolVersion": ACP_VERSION,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
+            },
+            "clientInfo": {
+                "name": "hisyocode",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }),
+        INIT_TIMEOUT,
+    )?;
+    let version = init["protocolVersion"].as_u64();
+    if version != Some(ACP_VERSION) {
+        return Err(RpcError::Protocol {
+            message: format!("unsupported ACP protocolVersion: {version:?}"),
+        });
+    }
+    Ok(init["agentCapabilities"].clone())
+}
+
+fn can_close(caps: &Value) -> bool {
+    caps.pointer("/sessionCapabilities/close").is_some_and(|value| !value.is_null())
+}
+
+fn open_session(rpc: &RpcClient, cwd: &str, resume: Option<(&str, &str)>) -> Result<Value, RpcError> {
+    let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+    let method = if let Some((id, method)) = resume {
+        params["sessionId"] = json!(id);
+        method
+    } else {
+        "session/new"
+    };
+    rpc.request(method, params, SESSION_TIMEOUT)
+}
+
 fn handshake(
     rpc: &RpcClient,
     state: &Arc<Mutex<LiveState>>,
@@ -383,89 +570,29 @@ fn handshake(
     profile: &AcpProfile,
     events: &Sender<AgentEvent>,
 ) -> Result<(), AgentError> {
-    let init = rpc
-        .request(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_VERSION,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false
-                },
-                "clientInfo": {
-                    "name": "hisyocode",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-            INIT_TIMEOUT,
-        )
-        .map_err(map_rpc)?;
-    let version = init.get("protocolVersion").and_then(Value::as_u64);
-    if version != Some(ACP_VERSION) {
-        return Err(AgentError::Protocol {
-            message: format!("unsupported ACP protocolVersion: {version:?}"),
-        });
-    }
-    let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);
-    let can_close = caps
-        .pointer("/sessionCapabilities/close")
-        .is_some_and(|v| !v.is_null());
+    let caps = initialize(rpc).map_err(map_rpc)?;
     {
         let mut st = lock(state);
-        st.can_close = can_close;
+        st.can_close = can_close(&caps);
         // Grok accepts image blocks in session/prompt even though initialize omits image support.
         st.images = profile.id == "grok" || caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
     }
 
-    let opened = if let (Some(id), Some(method)) = (&params.resume_native_id, profile.resume_method) {
-        rpc.request(
-            method,
-            json!({
-                "sessionId": id,
-                "cwd": cwd,
-                "mcpServers": []
-            }),
-            SESSION_TIMEOUT,
-        )
-        .map_err(map_rpc)?
-    } else {
-        rpc.request(
-            "session/new",
-            json!({
-                "cwd": cwd,
-                "mcpServers": []
-            }),
-            SESSION_TIMEOUT,
-        )
-        .map_err(map_rpc)?
-    };
+    let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
+    let opened = open_session(rpc, cwd, resume).map_err(map_rpc)?;
     let session_id = opened_session_id(&opened, params.resume_native_id.as_deref())?;
-    let config_options = opened
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     {
         let mut st = lock(state);
         st.native_id = Some(session_id.clone());
-        st.config_options = config_options.clone();
+        st.config.update(&opened);
     }
+    apply_session_options(rpc, state, &session_id, params.model.as_deref(), params.effort.as_deref())?;
 
-    apply_config_options(rpc, &session_id, params, &config_options, &mut lock(state).model);
-    if let Some(current) = opened.pointer("/models/currentModelId").and_then(Value::as_str) {
-        let mut st = lock(state);
-        if st.model.is_empty() {
-            st.model = current.to_string();
-        }
-    }
-
-    let model = lock(state).model.clone();
-    let _ = events.send(AgentEvent::Started {
-        native_session_id: session_id,
-        model,
-    });
+    let model = lock(state).config.current_model().unwrap_or_default().to_owned();
+    let _ = events.send(AgentEvent::Started { native_session_id: session_id, model });
     Ok(())
 }
+
 /// ACP v1 の session/resume と session/load の応答は sessionId を返さない（新規の session/new だけが返す）。
 /// 再開のときは要求した id をそのまま使う。
 fn opened_session_id(opened: &Value, resumed: Option<&str>) -> Result<String, AgentError> {
@@ -496,27 +623,9 @@ impl AcpLive {
         if options.permission_mode.is_some() {
             return Err(AgentError::Unsupported { op: "permission mode".into() });
         }
-        for (value, category, names) in [
-            (options.model.as_ref(), "model", &["model"][..]),
-            (options.effort.as_ref(), "thought_level", &["effort", "thinking", "thinking level"][..]),
-        ] {
-            let Some(value) = value else { continue };
-            let id = config_id_for(&lock(&self.state).config_options, category, names)
-                .ok_or_else(|| AgentError::Unsupported { op: category.to_string() })?;
-            let response = self.rpc.request(
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": id, "value": value }),
-                SESSION_TIMEOUT,
-            ).map_err(map_rpc)?;
-            let mut state = lock(&self.state);
-            if let Some(updated) = response.get("configOptions").and_then(Value::as_array) {
-                state.config_options = updated.clone();
-            }
-            if category == "model" {
-                state.model = value.clone();
-            }
-        }
-        Ok(())
+        apply_session_options(
+            &self.rpc, &self.state, session_id, options.model.as_deref(), options.effort.as_deref(),
+        )
     }
 
     fn submit_blocks(&self, blocks: &[Value], is_steer: bool) -> Result<(), AgentError> {
@@ -532,17 +641,18 @@ impl AcpLive {
                 return Err(AgentError::NotRunning);
             }
             let session_id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
-            if state.prompt_active && !is_steer {
+            if state.active_prompts > 0 && !is_steer {
                 return Err(AgentError::Rejected {
                     message: "a prompt is already active".into(),
                 });
             }
-            state.prompt_active = true;
+            state.active_prompts += 1;
             let n = state.turn_seq.fetch_add(1, Ordering::Relaxed);
             (session_id, format!("turn-{n}"))
         };
         if let Err(error) = self.apply_turn_options(&session_id, options) {
-            lock(&self.state).prompt_active = false;
+            let mut st = lock(&self.state);
+            st.active_prompts = st.active_prompts.saturating_sub(1);
             return Err(error);
         }
         let _ = self.events.send(AgentEvent::TurnStarted {
@@ -566,7 +676,11 @@ impl AcpLive {
                     }),
                     PROMPT_TIMEOUT,
                 );
-                lock(&state).prompt_active = false;
+                let still_active = {
+                    let mut st = lock(&state);
+                    st.active_prompts = st.active_prompts.saturating_sub(1);
+                    st.active_prompts > 0
+                };
                 match result {
                     Ok(value) => {
                         let reason = value
@@ -583,9 +697,8 @@ impl AcpLive {
                                 ),
                             },
                         };
-                        let idle = matches!(outcome, TurnOutcome::Completed | TurnOutcome::Interrupted);
                         let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
-                        if idle {
+                        if !still_active {
                             let _ = events.send(AgentEvent::Status {
                                 status: RunStatus::Idle,
                             });
@@ -602,6 +715,11 @@ impl AcpLive {
                                 message: bound(&message, ITEM_TEXT_MAX_BYTES),
                             },
                         });
+                        if !still_active {
+                            let _ = events.send(AgentEvent::Status {
+                                status: RunStatus::Idle,
+                            });
+                        }
                     }
                     Err(RpcError::Closed) => {} // The pump emits Exited and closes the unfinished turn.
                     Err(err) => {
@@ -611,6 +729,11 @@ impl AcpLive {
                                 message: bound(&err.to_string(), ITEM_TEXT_MAX_BYTES),
                             },
                         });
+                        if !still_active {
+                            let _ = events.send(AgentEvent::Status {
+                                status: RunStatus::Idle,
+                            });
+                        }
                     }
                 }
             });
@@ -618,53 +741,22 @@ impl AcpLive {
     }
 }
 
-fn apply_config_options(
+fn apply_session_options(
     rpc: &RpcClient,
+    state: &Arc<Mutex<LiveState>>,
     session_id: &str,
-    params: &StartParams,
-    options: &[Value],
-    model_out: &mut String,
-) {
-    if let Some(model) = params.model.as_deref() {
-        if let Some(id) = config_id_for(options, "model", &["model"]) {
-            let _ = rpc.request(
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": id, "value": model }),
-                SESSION_TIMEOUT,
-            );
-            *model_out = model.to_string();
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(), AgentError> {
+    for (selector, value) in [(Selector::Model, model), (Selector::Effort, effort)] {
+        let Some(value) = value else { continue };
+        let request = lock(state).config.request(session_id, selector, value)?;
+        if let Some(request) = request {
+            let response = request.send(rpc, SESSION_TIMEOUT).map_err(map_rpc)?;
+            lock(state).config.apply(&request, &response);
         }
     }
-    if let Some(effort) = params.effort.as_deref() {
-        if let Some(id) = config_id_for(options, "thought_level", &["effort", "thinking", "thinking level"]) {
-            let _ = rpc.request(
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": id, "value": effort }),
-                SESSION_TIMEOUT,
-            );
-        }
-    }
-}
-
-/// 応答に含まれた options からだけ選ぶ。ID は推測で埋めない。
-/// `category` または名前（大小無視）が候補に一致したものを使う。
-fn config_id_for(options: &[Value], category: &str, names: &[&str]) -> Option<String> {
-    for opt in options {
-        let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
-        let name = opt.get("name").and_then(Value::as_str).unwrap_or("");
-        let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
-        if id.is_empty() {
-            continue;
-        }
-        if cat == category {
-            return Some(id.to_string());
-        }
-        let lowered = name.to_ascii_lowercase();
-        if names.iter().any(|n| lowered == *n || id == *n) {
-            return Some(id.to_string());
-        }
-    }
-    None
+    Ok(())
 }
 
 fn acp_blocks(parts: &[PromptPart], images: bool) -> Result<Vec<Value>, AgentError> {
@@ -812,8 +904,13 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
                 .collect::<Vec<_>>();
             lock(state).commands = names;
         }
+        "config_option_update" => {
+            let mut st = lock(state);
+            if st.native_id.as_ref().is_none_or(|active| active == &session_id) {
+                st.config.update(update);
+            }
+        }
         "current_mode_update"
-        | "config_option_update"
         | "usage_update"
         | "notice"
         | "compaction_update"
@@ -950,7 +1047,7 @@ fn handle_permission(
     {
         let mut st = lock(state);
         st.pending
-            .insert(approval_id.clone(), PendingApproval { options });
+            .insert(approval_id.clone(), PendingApproval { id, options });
     }
     let _ = events.send(AgentEvent::Status {
         status: RunStatus::WaitingApproval,
@@ -1083,13 +1180,6 @@ fn render_id(id: &Value) -> String {
     }
 }
 
-fn parse_rpc_id(id: &str) -> Value {
-    if let Ok(n) = id.parse::<i64>() {
-        return json!(n);
-    }
-    json!(id)
-}
-
 fn map_rpc(err: RpcError) -> AgentError {
     match err {
         RpcError::Remote { code, message, .. } if code == AUTH_REQUIRED => AgentError::Rejected {
@@ -1157,14 +1247,13 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some("sess-1".into()),
-        model: String::new(),
         pending: HashMap::new(),
         unknown: AtomicU64::new(0),
         stopped: false,
         turn_seq: AtomicU64::new(1),
-        prompt_active: false,
+        active_prompts: 0,
         can_close: false,
-        config_options: Vec::new(),
+        config: SessionConfig::default(),
         commands: Vec::new(),
         images: false,
         builtin_compact: false,
@@ -1174,10 +1263,6 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
     rx.iter().collect()
 }
 
-#[cfg(test)]
-fn config_id_for_test(options: &[Value], category: &str, names: &[&str]) -> Option<String> {
-    config_id_for(options, category, names)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,20 +1501,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn config_option_id_comes_from_advertised_list_only() {
-        let options = vec![
-            json!({"id": "model", "name": "Model", "category": "model"}),
-            json!({"id": "effort", "name": "Thinking level", "category": "thought_level"}),
-        ];
-        assert_eq!(config_id_for_test(&options, "model", &["model"]).as_deref(), Some("model"));
-        assert_eq!(
-            config_id_for_test(&options, "thought_level", &["effort", "thinking level"]).as_deref(),
-            Some("effort")
-        );
-        assert_eq!(config_id_for_test(&[], "model", &["model"]), None);
-    }
-
     #[cfg(unix)]
     fn launch_mock(one_prompt: bool, log: Option<&Path>) -> LaunchSpec {
         let script = concat!(
@@ -1528,6 +1599,72 @@ mod tests {
         live.stop().unwrap();
         live.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_catalog_probes_effort_per_model_without_prompting() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rpc.jsonl");
+        let rpc = RpcClient::spawn(&launch_mock(false, Some(&log)), WireStyle::JsonRpc2).unwrap();
+        initialize(&rpc).unwrap();
+        let opened = open_session(&rpc, dir.path().to_str().unwrap(), None).unwrap();
+        let mut config = SessionConfig::default();
+        config.update(&opened);
+
+        let models = discover_efforts(&rpc, "sess-1", config, "mock");
+        rpc.stop(STOP_GRACE).unwrap();
+        assert_eq!(models.len(), 3);
+        assert!(models[0].is_default);
+        assert_eq!(models[0].efforts, ["low", "high"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+        assert_eq!(models[1].efforts, ["budget=200", "budget=600"]);
+        assert_eq!(models[1].effort_label("budget=600"), "Long");
+        assert_eq!(models[1].default_effort.as_deref(), Some("budget=200"));
+        assert!(models[2].efforts.is_empty());
+        let log = fs::read_to_string(log).unwrap();
+        assert!(!log.contains("session/prompt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_new_resume_and_turn_apply_model_before_effort() {
+        for resume in [None, Some("sess-resume")] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("rpc.jsonl");
+            let (tx, rx) = mpsc::channel();
+            let cwd = dir.path().to_str().unwrap();
+            let mut params = sample_start(cwd);
+            params.resume_native_id = resume.map(str::to_owned);
+            params.model = Some("reasoning-model".into());
+            params.effort = Some("budget=600".into());
+            let live = start_live_for_test(
+                launch_mock(false, Some(&log)), params, cwd.into(), test_profile(false), tx,
+            ).unwrap();
+            assert_eq!(rx.recv().unwrap(), AgentEvent::Started {
+                native_session_id: resume.unwrap_or("sess-1").into(),
+                model: "reasoning-model".into(),
+            });
+            live.send_prompt_with_options(&[PromptPart::Text("hello".into())], &super::super::TurnOptions {
+                model: Some("default-model".into()), effort: Some("high".into()),
+                ..super::super::TurnOptions::default()
+            }).unwrap();
+            let approval = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+            if let AgentEvent::Approval { request } = approval {
+                live.respond(&request.id, ApprovalDecision::Accept).unwrap();
+            }
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+            live.stop().unwrap();
+            let rows: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let sent: Vec<_> = rows.iter().filter(|row| row["method"] == "session/set_config_option")
+                .map(|row| (row["params"]["configId"].as_str().unwrap(), row["params"]["value"].as_str().unwrap()))
+                .collect();
+            assert_eq!(sent, [
+                ("model", "reasoning-model"), ("budget", "budget=600"),
+                ("model", "default-model"), ("effort", "high"),
+            ]);
+        }
     }
 
     #[cfg(unix)]

@@ -1,0 +1,59 @@
+{
+  "configOptions": [
+    {
+      "category": "model",
+      "currentValue": "openai/gpt-6.2-astra-healthcare",
+      "id": "model",
+      "name": "Model",
+      "options": [
+        {
+          "name": "anthropic/Claude Fable 5",
+          "value": "anthropic/claude-fable-5"
+        },
+        {
+          "name": "anthropic/Claude Fable 5.1",
+          "value": "anthropic/claude-fable-5-1"
+        },
+        {
+          "name": "openai/GPT-6.2 Astra Healthcare",
+          "value": "openai/gpt-6.2-astra-healthcare"
+        }
+      ],
+      "type": "select"
+    },
+    {
+      "category": "thought_level",
+      "currentValue": "default",
+      "id": "effort",
+      "name": "Effort",
+      "options": [
+        {
+          "name": "Low",
+          "value": "low"
+        },
+        {
+          "name": "Medium",
+          "value": "medium"
+        },
+        {
+          "name": "High",
+          "value": "high"
+        },
+        {
+          "name": "Xhigh",
+          "value": "xhigh"
+        },
+        {
+          "name": "Max",
+          "value": "max"
+        },
+        {
+          "name": "Default",
+          "value": "default"
+        }
+      ],
+      "type": "select"
+    }
+  ],
+  "sessionId": "fixture-session"
+}

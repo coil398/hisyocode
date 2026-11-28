@@ -218,12 +218,11 @@ pub fn open_external(path: &Path) -> Result<String, String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .spawn()
     {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("外部ビューアが無い".into()),
         Err(err) => Err(err.to_string()),
-        Ok(status) if status.success() => Ok(opened),
-        Ok(_) => Err("外部ビューアで開けない".into()),
+        Ok(_) => Ok(opened),
     }
 }
 

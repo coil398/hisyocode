@@ -91,36 +91,67 @@ fn resolve(program: &str) -> Option<PathBuf> {
         let path = PathBuf::from(program);
         return path.exists().then_some(path);
     }
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    #[cfg(windows)]
+    {
+        return crate::provider_login::program_path(program);
     }
-    None
+    #[cfg(not(windows))]
+    {
+        let paths = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
+    let mut text = String::new();
+    if let Some(mut pipe) = pipe {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+    }
+    text
 }
 
 fn version_of(path: &Path) -> Option<String> {
-    let mut child = crate::sys::cmd(path).arg("--version").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().ok()?;
+    let mut child = crate::sys::cmd(path)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || read_pipe(stdout));
+    let err_reader = std::thread::spawn(move || read_pipe(stderr));
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if start.elapsed() > Duration::from_secs(2) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return None,
         }
-    }
-    let out = child.wait_with_output().ok()?;
-    let text = if out.status.success() {
-        String::from_utf8_lossy(&out.stdout)
+    };
+    let stdout_text = out_reader.join().ok()?;
+    let stderr_text = err_reader.join().ok()?;
+    let text = if status.success() {
+        stdout_text
     } else {
-        String::from_utf8_lossy(&out.stderr)
+        stderr_text
     };
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     let mut s = line.to_string();

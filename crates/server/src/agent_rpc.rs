@@ -643,7 +643,7 @@ mod tests {
                 (after != Some(self.0.revision)).then(|| self.0.clone())
             }
         }
-        let model = Model { id: "opus".into(), name: "Claude Opus".into(), is_default: true, resolved_id: None, efforts: vec![], default_effort: None, variants: vec![] };
+        let model = Model { id: "opus".into(), name: "Claude Opus".into(), is_default: true, resolved_id: None, efforts: vec![], default_effort: None, ..Model::default() };
         let native = ModelList {
             provider: "Claude".into(), location: Location::Native, state: ModelState::Ready,
             failure: None,

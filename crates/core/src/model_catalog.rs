@@ -1,6 +1,6 @@
 //! プロバイダーが報告したモデルを、実行場所ごとに保持する。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,13 +18,16 @@ use crate::provider_login::{self, ProviderLogin};
 use crate::{dlog, provider_status, sys};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
-const CACHE: &str = "models-cache.json";
+const CACHE: &str = "model-catalog.json";
+const CLI_CACHE: &str = "models-cache.json";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub is_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_id: Option<String>,
@@ -32,35 +35,17 @@ pub struct Model {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub variants: Vec<ModelVariant>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelVariant {
-    pub id: String,
-    pub effort: Option<String>,
-    pub fast: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effort_labels: BTreeMap<String, String>,
 }
 
 impl Model {
     pub fn matches_id(&self, id: &str) -> bool {
         self.id == id || self.resolved_id.as_deref() == Some(id)
-            || self.variants.iter().any(|variant| variant.id == id)
     }
 
-    pub fn variant(&self, id: &str) -> Option<&ModelVariant> {
-        self.variants.iter().find(|variant| variant.id == id)
-    }
-
-    pub fn variant_for(&self, effort: Option<&str>, fast: bool) -> Option<&ModelVariant> {
-        let mut options = self.variants.iter().filter(|variant| variant.effort.as_deref() == effort);
-        options.clone().find(|variant| variant.fast == fast).or_else(|| options.next())
-    }
-
-    pub fn variant_ids(&self) -> impl Iterator<Item = &str> {
-        self.variants.is_empty().then_some(self.id.as_str()).into_iter()
-            .chain(self.variants.iter().map(|variant| variant.id.as_str()))
+    pub fn effort_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.effort_labels.get(id).map_or(id, String::as_str)
     }
 
     pub fn display_name(&self) -> &str {
@@ -292,8 +277,20 @@ fn epoch_ms() -> u64 {
 }
 
 fn load_cache(home: &Path) -> io::Result<Vec<ModelList>> {
-    let raw = fs::read(home.join(".hisyocode").join(CACHE))?;
-    serde_json::from_slice(&raw).map_err(io::Error::other)
+    let dir = home.join(".hisyocode");
+    match fs::read(dir.join(CACHE)) {
+        Ok(raw) => serde_json::from_slice(&raw).map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let raw = fs::read(dir.join(CLI_CACHE))?;
+            let mut entries: Vec<ModelList> = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+            entries.retain(|entry| matches!(
+                provider_login::from_name(&entry.provider),
+                Some(ProviderLogin::Claude | ProviderLogin::Codex)
+            ));
+            Ok(entries)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn save_cache(home: &Path, entries: &[ModelList]) -> io::Result<()> {
@@ -320,6 +317,21 @@ fn save_cache(home: &Path, entries: &[ModelList]) -> io::Result<()> {
 type ProbeResult<T> = Result<T, &'static str>;
 
 fn fetch(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
+    use ProviderLogin::*;
+    use crate::agent::{acp::AcpAdapter, agy, grok, opencode};
+
+    let acp = match kind {
+        Agy => AcpAdapter::new(agy::profile()),
+        Cursor => AcpAdapter::cursor(),
+        Devin => AcpAdapter::devin(),
+        Grok => AcpAdapter::new(grok::profile()),
+        OpenCode => AcpAdapter::new(opencode::profile()),
+        Claude | Codex => return finish_catalog(fetch_non_acp(kind, location)?),
+    };
+    finish_catalog(acp.discover_models(location)?)
+}
+
+fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
     use ProviderLogin::*;
     let cli = provider_login::login_cmd(kind);
     if matches!(location, Location::Native) && !provider_login::available(&cli) {
@@ -363,9 +375,7 @@ fn fetch(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
                 "user",
             ]
         }
-        Devin => &["models", "list", "--format", "json"],
-        OpenCode => &["api", "model.list"],
-        Agy | Cursor | Grok => &["models"],
+        _ => unreachable!("ACP catalogs use the ACP adapter"),
     };
     let (program, cwd) = match location {
         Location::Native => (
@@ -389,7 +399,7 @@ fn fetch(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
         prefix.extend(args);
         (path.to_string_lossy().into_owned(), prefix)
     } else { (program, args) };
-    let mut launch = location::build_launch(
+    let launch = location::build_launch(
         location,
         &CommandSpec {
             program,
@@ -401,23 +411,14 @@ fn fetch(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Model>> {
     )
     .map_err(|_| "location")?;
 
-    let mut models = match kind {
-        Codex => codex_models(&launch)?,
-        Claude => claude_models(&launch)?,
-        OpenCode => match cli_output(&launch).and_then(|output| parse_opencode_models(&output)) {
-            Ok(models) if !models.is_empty() => models,
-            // The v1 CLI has the models subcommand but not the v2 API command.
-            _ => {
-                let count = launch.args.len();
-                launch.args.splice(count - 2.., ["models".into()]);
-                parse_cli(kind, &cli_output(&launch)?)?
-            }
-        },
-        _ => {
-            let output = cli_output(&launch)?;
-            parse_cli(kind, &output)?
-        }
-    };
+    match kind {
+        Codex => codex_models(&launch),
+        Claude => claude_models(&launch),
+        _ => unreachable!("ACP catalogs use the ACP adapter"),
+    }
+}
+
+fn finish_catalog(mut models: Vec<Model>) -> ProbeResult<Vec<Model>> {
     let mut seen = HashSet::new();
     models.retain(|model| !model.id.is_empty() && seen.insert(model.id.clone()));
     if models.is_empty() {
@@ -468,7 +469,7 @@ fn parse_codex_models(response: Value) -> ProbeResult<(Vec<Model>, Option<String
                 .map(|choice| choice.reasoning_effort)
                 .collect(),
             default_effort: row.default_reasoning_effort,
-            variants: Vec::new(),
+            ..Model::default()
         })
         .collect();
     Ok((models, page.next_cursor))
@@ -559,7 +560,7 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
                     Vec::new()
                 },
                 default_effort: None,
-                variants: Vec::new(),
+                ..Model::default()
             }
         })
         .collect())
@@ -588,241 +589,6 @@ fn read_line(
         std::sync::mpsc::RecvTimeoutError::Timeout => "timeout",
         std::sync::mpsc::RecvTimeoutError::Disconnected => "stdout",
     })
-}
-
-fn cli_output(launch: &LaunchSpec) -> ProbeResult<String> {
-    let child = ChildProc::spawn(launch).map_err(|_| "spawn")?;
-    let lines = child.take_lines().ok_or("stdout")?;
-    let mut output = String::new();
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match read_line(&lines, deadline)? {
-            ProcLine::Line(line) => {
-                output.push_str(&line);
-                output.push('\n');
-            }
-            ProcLine::Oversize { .. } => return Err("model_list_response"),
-            ProcLine::Closed { code: Some(0) } => return Ok(output),
-            ProcLine::Closed { .. } => {
-                let lower = output.to_ascii_lowercase();
-                return Err(if ["not logged in", "not authenticated", "login required", "unauthorized"]
-                    .iter().any(|needle| lower.contains(needle)) { "auth_required" } else { "cli_exit" });
-            }
-        }
-    }
-}
-
-fn parse_cli(kind: ProviderLogin, output: &str) -> ProbeResult<Vec<Model>> {
-    use ProviderLogin::*;
-    if kind == Devin {
-        let catalog: DevinCatalog =
-            serde_json::from_str(output).map_err(|_| "model_list_response")?;
-        return Ok(catalog.families.into_iter().flat_map(|family| {
-            group_variants(family.variants.into_iter().map(move |variant| {
-                let name = variant.label;
-                let (base, parsed_effort, parsed_fast) = variant_label(&name);
-                let effort = variant.effort.as_deref().or(parsed_effort);
-                let fast = variant.fast.unwrap_or(parsed_fast);
-                let base = if base == name && (effort.is_some() || fast) {
-                    family.family_label.as_deref().unwrap_or(base)
-                } else {
-                    base
-                };
-                let group = (effort.is_some() || fast || family.family_label.as_deref() == Some(&name))
-                    .then(|| base.to_owned());
-                let effort = effort.map(str::to_ascii_lowercase);
-                (variant.model_uid, name, group, effort, fast)
-            }))
-        }).collect());
-    }
-    if kind == Agy {
-        return Ok(group_variants(output.lines().filter_map(|line| {
-            // Antigravity separates the wire ID and picker label with a tab.
-            let (id, name) = line.trim().split_once('\t')?;
-            let (base, effort, fast) = variant_label(name);
-            let group = (effort.is_some() || fast).then(|| base.to_owned());
-            Some((id.into(), name.into(), group, effort.map(str::to_owned), fast))
-        })));
-    }
-    Ok(output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (id, name, is_default) = match kind {
-                OpenCode => {
-                    let (provider, model) = line.split_once('/')?;
-                    if provider.is_empty() || model.is_empty() || line.contains(char::is_whitespace)
-                    {
-                        return None;
-                    }
-                    (line, line, false)
-                }
-                Cursor => {
-                    let (id, name) = line.split_once(" - ")?;
-                    let name = name.trim();
-                    let suffix = " (default)";
-                    (
-                        id.trim(),
-                        name.strip_suffix(suffix).unwrap_or(name),
-                        name.ends_with(suffix),
-                    )
-                }
-                Grok => {
-                    let item = line
-                        .strip_prefix("* ")
-                        .or_else(|| line.strip_prefix("- "))?;
-                    let id = item.split_whitespace().next()?;
-                    (id, id, item.to_ascii_lowercase().ends_with("(default)"))
-                }
-                _ => return None,
-            };
-            Some(Model {
-                id: id.into(),
-                name: if kind == Grok {
-                    name.replace("grok-", "Grok ").replace('-', " ")
-                } else {
-                    name.into()
-                },
-                is_default,
-                resolved_id: None,
-                efforts: Vec::new(),
-                default_effort: None,
-                variants: Vec::new(),
-            })
-        })
-        .collect())
-}
-
-const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-fn variant_label(label: &str) -> (&str, Option<&'static str>, bool) {
-    if let Some((base, suffix)) = label.strip_suffix(')').and_then(|label| label.rsplit_once(" (")) {
-        let (rest, effort, fast) = effort_suffix(suffix);
-        if rest.is_empty() && (effort.is_some() || fast) {
-            return (base, effort, fast);
-        }
-    }
-    effort_suffix(label)
-}
-
-fn effort_suffix(label: &str) -> (&str, Option<&'static str>, bool) {
-    let fast = label == "Fast" || label.ends_with(" Fast");
-    let normal = label.strip_suffix(" Fast").unwrap_or(if fast { "" } else { label });
-    let thinking = normal.strip_suffix(" Thinking").unwrap_or(normal);
-    let (base, last) = thinking.rsplit_once(' ').unwrap_or(("", thinking));
-    let effort = if last == "No" && normal != thinking {
-        Some("none")
-    } else {
-        EFFORTS.iter().copied().find(|effort| last.eq_ignore_ascii_case(effort))
-    };
-    if effort.is_some() {
-        (base, effort, fast)
-    } else {
-        (normal, None, fast)
-    }
-}
-
-fn group_variants(
-    rows: impl IntoIterator<Item = (String, String, Option<String>, Option<String>, bool)>,
-) -> Vec<Model> {
-    let mut models: Vec<Model> = Vec::new();
-    let mut groups = std::collections::HashMap::new();
-    for (id, label, base, effort, fast) in rows {
-        if let Some(base) = base {
-            let index = *groups.entry(base.clone()).or_insert_with(|| {
-                let index = models.len();
-                models.push(Model {
-                    id: id.clone(), name: base, is_default: false, resolved_id: None,
-                    efforts: Vec::new(), default_effort: None, variants: Vec::new(),
-                });
-                index
-            });
-            let group = &mut models[index];
-            if !group.variants.iter().any(|variant| variant.effort == effort && variant.fast == fast) {
-                if let Some(effort) = effort.as_ref().filter(|effort| !group.efforts.contains(effort)) {
-                    group.efforts.push(effort.clone());
-                }
-                group.variants.push(ModelVariant { id, effort, fast });
-                continue;
-            }
-        }
-        models.push(Model {
-            id, name: label, is_default: false, resolved_id: None, efforts: Vec::new(),
-            default_effort: None, variants: Vec::new(),
-        });
-    }
-    for model in &mut models {
-        if model.variants.len() == 1 && model.variants[0].effort.is_none() && !model.variants[0].fast {
-            model.variants.clear();
-            continue;
-        }
-        model.default_effort = model.variants.iter().find_map(|variant| variant.effort.clone());
-        model.efforts.sort_by_key(|effort| EFFORTS.iter().position(|level| level == effort).unwrap_or(EFFORTS.len()));
-    }
-    models
-}
-
-fn parse_opencode_models(output: &str) -> ProbeResult<Vec<Model>> {
-    let catalog: OpenCodeCatalog =
-        serde_json::from_str(output).map_err(|_| "model_list_response")?;
-    Ok(catalog
-        .data
-        .into_iter()
-        .map(|model| Model {
-            id: format!("{}/{}", model.provider_id, model.id),
-            name: model.name,
-            is_default: false,
-            resolved_id: None,
-            efforts: model
-                .variants
-                .into_iter()
-                .map(|variant| variant.id)
-                .collect(),
-            default_effort: None,
-            variants: Vec::new(),
-        })
-        .collect())
-}
-
-#[derive(Deserialize)]
-struct OpenCodeCatalog {
-    data: Vec<OpenCodeModel>,
-}
-
-#[derive(Deserialize)]
-struct OpenCodeModel {
-    id: String,
-    name: String,
-    #[serde(rename = "providerID")]
-    provider_id: String,
-    #[serde(default)]
-    variants: Vec<OpenCodeVariant>,
-}
-
-#[derive(Deserialize)]
-struct OpenCodeVariant {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct DevinCatalog {
-    families: Vec<DevinFamily>,
-}
-
-#[derive(Deserialize)]
-struct DevinFamily {
-    family_label: Option<String>,
-    variants: Vec<DevinModel>,
-}
-
-#[derive(Deserialize)]
-struct DevinModel {
-    model_uid: String,
-    label: String,
-    #[serde(alias = "reasoning_effort")]
-    effort: Option<String>,
-    #[serde(alias = "is_fast")]
-    fast: Option<bool>,
 }
 
 #[cfg(test)]
@@ -859,109 +625,55 @@ mod tests {
         assert!(!models[1].is_default);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn opencode_api_keeps_provider_and_variant_ids() {
-        let models =
-            parse_opencode_models(include_str!("../tests/fixtures/models/opencode-api.json"))
-                .unwrap();
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "opencode/seaglass-alpha-free");
-        assert_eq!(models[0].name, "Seaglass Alpha Free");
-        assert!(models[0].efforts.contains(&"minimal".into()));
-    }
-
-    #[test]
-    fn parses_model_cli_outputs() {
-        use ProviderLogin::*;
-        for (kind, source, count, first, name, is_default) in [
-            (
-                Agy,
-                include_str!("../tests/fixtures/models/agy.txt"),
-                3,
-                "gemini-4-neon-high",
-                "Gemini 4 Neon",
-                false,
-            ),
-            (
-                OpenCode,
-                include_str!("../tests/fixtures/models/opencode.txt"),
-                3,
-                "anthropic/claude-fable-5",
-                "anthropic/claude-fable-5",
-                false,
-            ),
-            (
-                Cursor,
-                include_str!("../tests/fixtures/models/cursor.txt"),
-                2,
-                "auto",
-                "Auto",
-                true,
-            ),
-            (
-                Grok,
-                include_str!("../tests/fixtures/models/grok.txt"),
-                2,
-                "grok-sample-2",
-                "Grok sample 2",
-                true,
-            ),
-            (
-                Devin,
-                include_str!("../tests/fixtures/models/devin.json"),
-                7,
-                "adaptive",
-                "Adaptive",
-                false,
-            ),
-        ] {
-            let models = parse_cli(kind, source).unwrap();
-            assert_eq!(models.len(), count, "{kind:?}");
-            assert_eq!(models[0].id, first);
-            assert_eq!(models[0].name, name);
-            assert_eq!(models[0].is_default, is_default);
+    #[ignore = "requires installed ACP providers"]
+    fn installed_acp_catalogs() {
+        for provider in [ProviderLogin::Agy, ProviderLogin::Cursor, ProviderLogin::Devin,
+            ProviderLogin::Grok, ProviderLogin::OpenCode] {
+            let start = Instant::now();
+            match fetch(provider, &Location::Native) {
+                Ok(models) => {
+                    let with_effort = models.iter().filter(|model| !model.efforts.is_empty()).count();
+                    println!("{provider:?} models={} with_effort={with_effort} elapsed_ms={}",
+                        models.len(), start.elapsed().as_millis());
+                    for model in models.iter().filter(|model| model.is_default)
+                        .chain(models.iter().filter(|model| !model.is_default)).take(4) {
+                        let efforts: Vec<_> = model.efforts.iter()
+                            .map(|id| (id.as_str(), model.effort_label(id))).collect();
+                        println!("  {} {efforts:?} default_effort={:?}", model.id, model.default_effort);
+                    }
+                }
+                Err(reason) => println!("{provider:?} result={reason} elapsed_ms={}", start.elapsed().as_millis()),
+            }
         }
-        assert!(parse_cli(
-            Cursor,
-            include_str!("../tests/fixtures/models/cursor-unauthenticated.txt")
-        )
-        .unwrap()
-        .is_empty());
     }
 
     #[test]
-    fn real_antigravity_and_devin_variants_preserve_effort_and_fast_wire_ids() {
-        let agy = parse_cli(ProviderLogin::Agy, include_str!("../tests/fixtures/models/agy.txt")).unwrap();
-        let neon = &agy[0];
-        assert_eq!(neon.efforts, ["low", "medium", "high", "xhigh"]);
-        assert_eq!(neon.default_effort.as_deref(), Some("high"));
-        assert_eq!(neon.variant_for(Some("xhigh"), false).unwrap().id, "gemini-4-neon-xhigh");
-        assert!(neon.matches_id("gemini-4-neon-low"));
-        assert_eq!(agy[2].name, "Orchestrator (Neon)");
-        assert_eq!(variant_label("Fusion (Claude Fable 5.2 High + SWE-2.1 Medium)"),
-            ("Fusion (Claude Fable 5.2 High + SWE-2.1 Medium)", None, false));
+    fn existing_cli_cache_is_reused_for_claude_and_codex() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".hisyocode");
+        fs::create_dir(&dir).unwrap();
+        let former: Vec<_> = ["Claude", "Codex", "Antigravity", "Cursor", "Devin", "Grok", "OpenCode"]
+            .into_iter()
+            .map(|provider| ModelList {
+                provider: provider.into(),
+                location: Location::Native,
+                state: ModelState::Ready,
+                failure: None,
+                fetched_at_ms: Some(123),
+                models: vec![Model { id: "cli-model".into(), ..Model::default() }],
+            })
+            .collect();
+        fs::write(dir.join(CLI_CACHE), serde_json::to_vec(&former).unwrap()).unwrap();
+        assert_eq!(load_cache(home.path()).unwrap(), former[..2]);
 
-        let devin = parse_cli(ProviderLogin::Devin, include_str!("../tests/fixtures/models/devin.json")).unwrap();
-        let fable = devin.iter().find(|model| model.name == "Claude Fable 5.2").unwrap();
-        assert_eq!(fable.efforts, ["low", "medium", "high", "xhigh", "max"]);
-        assert_eq!(fable.variant_for(Some("max"), true).unwrap().id, "claude-fable-5-2-max-fast");
-        let astra = devin.iter().find(|model| model.name == "GPT-6.2 Astra").unwrap();
-        assert_eq!(astra.variant_for(Some("low"), true).unwrap().id, "gpt-6-2-astra-low-priority");
-        assert!(devin.iter().any(|model| model.name == "Claude Opus 4.6 Thinking 1M"));
-    }
-
-    #[test]
-    fn explicit_devin_effort_and_fast_override_the_label() {
-        let models = parse_cli(ProviderLogin::Devin, r#"{
-            "families": [{"family_label": "Example", "variants": [
-                {"model_uid": "wire-a", "label": "Example High", "effort": "Minimal", "fast": true},
-                {"model_uid": "wire-b", "label": "Example", "effort": "Minimal", "fast": false}
-            ]}]
-        }"#).unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].efforts, ["minimal"]);
-        assert_eq!(models[0].variant_for(Some("minimal"), true).unwrap().id, "wire-a");
-        assert_eq!(models[0].variant_for(Some("minimal"), false).unwrap().id, "wire-b");
+        let acp = ModelList {
+            models: vec![Model { id: "acp-model".into(), ..Model::default() }],
+            ..former[2].clone()
+        };
+        save_cache(home.path(), std::slice::from_ref(&acp)).unwrap();
+        assert_eq!(load_cache(home.path()).unwrap(), [acp]);
     }
 
     #[test]
@@ -974,7 +686,7 @@ mod tests {
             resolved_id: Some("claude-opus-5-5".into()),
             efforts: vec!["high".into()],
             default_effort: Some("high".into()),
-            variants: Vec::new(),
+            ..Model::default()
         };
         let native = ModelList {
             provider: "Claude".into(),

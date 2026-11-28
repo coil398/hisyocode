@@ -59,6 +59,26 @@ pub(crate) fn create_worktree_from(
     let name = repo_name(repo)?;
     let dest = worktree_path(hisyocode_base, &name, branch)?;
     if dest.exists() {
+        let matches = dest.join(".git").exists()
+            && git(&dest, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .is_some_and(|head| head == branch)
+            && git(&dest, &["rev-parse", "--git-common-dir"])
+                .ok()
+                .and_then(|dest_common| {
+                    git(repo, &["rev-parse", "--git-common-dir"])
+                        .ok()
+                        .map(|repo_common| {
+                            resolve_git_path(&dest, &dest_common) == resolve_git_path(repo, &repo_common)
+                        })
+                })
+                .unwrap_or(false);
+        if !matches {
+            return Err(WorkspaceError::Io(format!(
+                "worktree 作成先が既存かつブランチ {branch} と一致しない: {}",
+                dest.display()
+            )));
+        }
         return Ok(dest);
     }
     if let Some(parent) = dest.parent() {
@@ -88,15 +108,33 @@ pub fn create_scratch(hisyocode_base: &Path, id: &str) -> Result<PathBuf, Worksp
 pub fn remove_managed(hisyocode_base: &Path, path: &Path) -> Result<(), WorkspaceError> {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let base = fs::canonicalize(hisyocode_base).unwrap_or_else(|_| hisyocode_base.to_path_buf());
-    if !is_under(&path, &base.join("worktrees")) && !is_under(&path, &base.join("scratch")) {
+    let worktrees_root = base.join("worktrees");
+    let scratch_root = base.join("scratch");
+    let is_worktree = path
+        .strip_prefix(&worktrees_root)
+        .ok()
+        .is_some_and(|rel| rel.components().count() == 2);
+    let is_scratch = path
+        .strip_prefix(&scratch_root)
+        .ok()
+        .is_some_and(|rel| rel.components().count() == 1);
+    if !is_worktree && !is_scratch {
         return Err(WorkspaceError::EscapesRoot);
     }
-    if is_under(&path, &base.join("worktrees")) {
+    if is_worktree {
         let repo = git(&path, &["rev-parse", "--git-common-dir"]).map(PathBuf::from);
         if let Ok(common) = repo {
-            let common = Path::new(&common);
-            let repo_root = common.parent().unwrap_or(common);
-            git(repo_root, &["worktree", "remove", "--force", &path.to_string_lossy()])?;
+            let common_abs = if common.is_absolute() {
+                common
+            } else {
+                path.join(&common)
+            };
+            let common_abs = crate::checkpoint::strip_verbatim(
+                fs::canonicalize(&common_abs).unwrap_or(common_abs),
+            );
+            let repo_root = common_abs.parent().unwrap_or(&common_abs);
+            let target = crate::checkpoint::strip_verbatim(path.clone());
+            git(repo_root, &["worktree", "remove", "--force", &target.to_string_lossy()])?;
         }
         if path.exists() {
             fs::remove_dir_all(&path).map_err(|err| WorkspaceError::Io(err.to_string()))?;
@@ -105,6 +143,12 @@ pub fn remove_managed(hisyocode_base: &Path, path: &Path) -> Result<(), Workspac
     }
     fs::remove_dir_all(&path).map_err(|err| WorkspaceError::Io(err.to_string()))?;
     Ok(())
+}
+
+fn resolve_git_path(cwd: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    crate::checkpoint::strip_verbatim(fs::canonicalize(&abs).unwrap_or(abs))
 }
 
 fn component(name: &str) -> Result<&str, WorkspaceError> {
@@ -120,14 +164,14 @@ fn branch_component(name: &str) -> Result<String, WorkspaceError> {
         return Err(WorkspaceError::InvalidName);
     }
     let parts: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.is_empty() || parts.iter().any(|part| *part == "." || *part == "..") {
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| *part == "." || *part == ".." || part.starts_with('-'))
+    {
         return Err(WorkspaceError::InvalidName);
     }
     Ok(parts.join("-"))
-}
-
-fn is_under(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
@@ -231,6 +275,19 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         assert!(matches!(
             remove_managed(&base.0, &outside),
+            Err(WorkspaceError::EscapesRoot)
+        ));
+    }
+
+    #[test]
+    fn rejects_leading_dash_branch_and_shallow_worktree_parent() {
+        let base = Tmp::new("leading-dash");
+        assert!(worktree_path(&base.0, "example-repo", "-evil").is_err());
+        assert!(worktree_path(&base.0, "example-repo", "a/-b").is_err());
+        let shallow = base.0.join("worktrees").join("example-repo");
+        fs::create_dir_all(&shallow).unwrap();
+        assert!(matches!(
+            remove_managed(&base.0, &shallow),
             Err(WorkspaceError::EscapesRoot)
         ));
     }

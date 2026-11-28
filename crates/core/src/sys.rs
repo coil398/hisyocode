@@ -63,13 +63,20 @@ fn executable(p: &Path) -> bool {
 
 /// PATH 上に実行可能なコマンドがあるか。
 pub fn has_bin(bin: &str) -> bool {
-    if bin.contains('/') || bin.contains('\\') {
-        return executable(Path::new(bin));
+    #[cfg(windows)]
+    {
+        return crate::provider_login::program_path(bin).is_some();
     }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|d| executable(&d.join(bin)))
+    #[cfg(not(windows))]
+    {
+        if bin.contains('/') || bin.contains('\\') {
+            return executable(Path::new(bin));
+        }
+        let Some(paths) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&paths).any(|d| executable(&d.join(bin)))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -393,19 +400,19 @@ pub fn banner(kind: &str, subtitle: &str, body: &str) {
         esc(subtitle),
         sound
     );
-    let _ = cmd("osascript").args(["-e", &script]).status();
+    let _ = cmd("osascript").args(["-e", &script]).spawn();
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn banner(_kind: &str, subtitle: &str, body: &str) {
     if has_bin("notify-send") {
-        let _ = cmd("notify-send").args([subtitle, body]).status();
+        let _ = cmd("notify-send").args(["--", subtitle, body]).spawn();
     }
 }
 
 #[cfg(target_os = "windows")]
 pub fn banner(_kind: &str, subtitle: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "''");
+    let esc = |s: &str| s.replace('\'', "''").replace(['\r', '\n'], " ");
     let ps = format!(
         "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; $n.ShowBalloonTip(4000,'{}','{}','Info'); Start-Sleep -Seconds 4; $n.Dispose()",
         esc(subtitle),
@@ -675,6 +682,9 @@ pub fn keychain_password(_service: &str) -> Option<String> {
 /// pid が生きているか。送信プロセスの追跡スレッドがアプリ再起動で
 /// 死んだとき、結果を "fired" のまま放置しないために使う。
 pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
         if Path::new(&format!("/proc/{pid}")).exists() {

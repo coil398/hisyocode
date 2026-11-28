@@ -1,0 +1,13 @@
+{
+  "configOptions": [
+    {
+      "category": "model",
+      "currentValue": "swe-1-6-fast",
+      "id": "model",
+      "name": "Model",
+      "options": [],
+      "type": "select"
+    }
+  ],
+  "sessionId": "fixture-session"
+}

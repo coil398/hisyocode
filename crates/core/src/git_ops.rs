@@ -53,10 +53,13 @@ pub fn clone(url: &str, dest: &Path) -> Result<PathBuf, String> {
 pub fn add_remote(path: &Path, name: &str, url: &str) -> Result<(), String> {
     reject_empty(url, "URL")?;
     let name = if name.trim().is_empty() { "origin" } else { name.trim() };
-    if git(Some(path), &["remote", "get-url", name]).is_ok() {
-        git(Some(path), &["remote", "set-url", name, url])?;
+    if name.starts_with('-') {
+        return Err("remote 名が不正".into());
+    }
+    if git(Some(path), &["remote", "get-url", "--", name]).is_ok() {
+        git(Some(path), &["remote", "set-url", "--", name, url])?;
     } else {
-        git(Some(path), &["remote", "add", name, url])?;
+        git(Some(path), &["remote", "add", "--", name, url])?;
     }
     Ok(())
 }

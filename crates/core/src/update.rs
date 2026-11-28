@@ -49,10 +49,15 @@ pub fn install() -> Result<UpdateResult, String> {
     let local = git(&root, &["rev-parse", "HEAD"])?;
     let pull = git_timeout(&root, &["pull", "--ff-only", "origin", "main"], 45_000)
         .or_else(|_| git_timeout(&root, &["pull", "--ff-only"], 45_000));
-    if stashed {
-        let _ = git_timeout(&root, &["stash", "pop"], 8_000);
-    }
+    let pop = if stashed {
+        Some(git_timeout(&root, &["stash", "pop"], 8_000))
+    } else {
+        None
+    };
     pull?;
+    if let Some(Err(e)) = pop {
+        return Err(format!("stash pop に失敗: {e}"));
+    }
     let now = git(&root, &["rev-parse", "HEAD"])?;
     let pulled = now != local;
     Ok(UpdateResult {
@@ -166,6 +171,14 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     git_timeout(root, args, 4000)
 }
 
+fn read_pipe(pipe: Option<impl std::io::Read>) -> String {
+    let mut text = String::new();
+    if let Some(mut pipe) = pipe {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+    }
+    text
+}
+
 fn git_timeout(root: &Path, args: &[&str], ms: u64) -> Result<String, String> {
     let mut child = crate::sys::cmd("git")
         .args(args)
@@ -176,30 +189,33 @@ fn git_timeout(root: &Path, args: &[&str], ms: u64) -> Result<String, String> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || read_pipe(stdout));
+    let err_reader = std::thread::spawn(move || read_pipe(stderr));
     let start = std::time::Instant::now();
-    loop {
+    let st = loop {
         match child.try_wait() {
-            Ok(Some(st)) => {
-                let mut stdout = String::new();
-                let mut stderr = String::new();
-                if let Some(mut o) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_string(&mut o, &mut stdout);
-                }
-                if let Some(mut o) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut o, &mut stderr);
-                }
-                if !st.success() {
-                    return Err(stderr.trim().to_string());
-                }
-                return Ok(stdout.trim().to_string());
-            }
+            Ok(Some(st)) => break st,
             Ok(None) if start.elapsed().as_millis() as u64 > ms => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
                 return Err("timeout".into());
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(30)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
+    };
+    let stdout_text = out_reader.join().unwrap_or_default();
+    let stderr_text = err_reader.join().unwrap_or_default();
+    if !st.success() {
+        return Err(stderr_text.trim().to_string());
     }
+    Ok(stdout_text.trim().to_string())
 }

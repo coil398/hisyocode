@@ -73,13 +73,17 @@ fn load_file() -> FileCfg {
 }
 
 fn save_file(c: &FileCfg) -> Result<(), String> {
-    if let Some(d) = cfg_path().parent() {
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    fs::write(cfg_path(), serde_json::to_string_pretty(c).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let path = cfg_path();
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
+    crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
 }
 
 fn new_token() -> String {
+    if let Some(hex) = random_hex(24) {
+        return hex;
+    }
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -301,11 +305,21 @@ fn handle(mut stream: TcpStream) {
         .peer_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
-    let Some(req) = read_request(&mut stream) else {
-        return;
+    let req = match read_request(&mut stream) {
+        ReadReq::Ok(req) => req,
+        ReadReq::TooLarge => {
+            reply(
+                &mut stream,
+                413,
+                "application/json",
+                br#"{"error":"body too large"}"#,
+            );
+            return;
+        }
+        ReadReq::Closed => return,
     };
     let raw = String::from_utf8_lossy(&req);
-    let Some(head) = raw.split("\r\n\r\n").next() else {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
         return;
     };
     let mut lines = head.lines();
@@ -327,7 +341,13 @@ fn handle(mut stream: TcpStream) {
             }
         }
     }
-    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+    // loopback は「公開」OFF でも常に通す(token は必須)。
+    // コアをAPIとしてローカルのプログラム・デバッグから使えるようにするため。
+    // LAN 側は従来どおり ON が要る
+    if !ON.load(Ordering::Relaxed) && !peer_local {
+        reply(&mut stream, 503, "application/json", br#"{"error":"off"}"#);
+        return;
+    }
     if method == "OPTIONS" {
         reply(&mut stream, 204, "text/plain", b"");
         return;
@@ -351,11 +371,8 @@ fn handle(mut stream: TcpStream) {
         reply(&mut stream, 200, "application/manifest+json", man.as_bytes());
         return;
     }
-    // loopback は「公開」OFF でも常に通す(token は必須)。
-    // コアをAPIとしてローカルのプログラム・デバッグから使えるようにするため。
-    // LAN 側は従来どおり ON が要る
-    if !ON.load(Ordering::Relaxed) && !peer_local {
-        reply(&mut stream, 503, "application/json", br#"{"error":"off"}"#);
+    if let Some((status, err_body)) = check_csrf(method, path, head) {
+        reply(&mut stream, status, "application/json", err_body);
         return;
     }
     let token = load_file().token;
@@ -570,22 +587,45 @@ fn handle(mut stream: TcpStream) {
     }
 }
 
+const MAX_REQ_BYTES: usize = 1024 * 1024;
+
+enum ReadReq {
+    Ok(Vec<u8>),
+    TooLarge,
+    Closed,
+}
+
 // ヘッダと Content-Length 分のボディを読み切る。1 回の read で来るとは限らない
-fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
+fn read_request(stream: &mut TcpStream) -> ReadReq {
     let mut buf = Vec::with_capacity(16 * 1024);
     let mut chunk = [0u8; 8192];
+    let mut expected_len: Option<usize> = None;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
+            Ok(0) | Err(_) => return ReadReq::Closed,
             Ok(m) => {
                 buf.extend_from_slice(&chunk[..m]);
-                if buf.len() > 1024 * 1024 {
-                    return None;
+                if expected_len.is_none() {
+                    if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let cl = match content_length(&buf[..head_end]) {
+                            Ok(len) => len,
+                            Err(err) => return err,
+                        };
+                        if cl > MAX_REQ_BYTES {
+                            return ReadReq::TooLarge;
+                        }
+                        expected_len = Some(head_end + 4 + cl);
+                    } else if buf.len() > 64 * 1024 {
+                        return ReadReq::TooLarge;
+                    }
                 }
-                if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let want = head_end + 4 + content_length(&buf[..head_end]);
+                if let Some(want) = expected_len {
+                    if buf.len() > want.max(MAX_REQ_BYTES + 64 * 1024) {
+                        return ReadReq::TooLarge;
+                    }
                     if buf.len() >= want {
-                        return Some(buf);
+                        buf.truncate(want);
+                        return ReadReq::Ok(buf);
                     }
                 }
             }
@@ -593,16 +633,63 @@ fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
     }
 }
 
-fn content_length(head: &[u8]) -> usize {
+fn content_length(head: &[u8]) -> Result<usize, ReadReq> {
     let head = String::from_utf8_lossy(head);
+    let mut found: Option<usize> = None;
     for line in head.lines() {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                return v.trim().parse().unwrap_or(0).min(1024 * 1024);
+                let parsed = v.trim().parse::<usize>().map_err(|_| ReadReq::Closed)?;
+                if found.is_some() {
+                    return Err(ReadReq::Closed);
+                }
+                found = Some(parsed);
             }
         }
     }
-    0
+    Ok(found.unwrap_or(0))
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn origin_authority(origin: &str) -> Option<&str> {
+    let (_, rest) = origin.trim().split_once("://")?;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    if auth.is_empty() { None } else { Some(auth) }
+}
+
+fn check_csrf(method: &str, path: &str, head: &str) -> Option<(u16, &'static [u8])> {
+    if method != "POST" {
+        return None;
+    }
+    if let Some(origin) = header_value(head, "origin") {
+        let Some(origin_auth) = origin_authority(origin) else {
+            return Some((403, br#"{"error":"origin"}"#));
+        };
+        let Some(host) = header_value(head, "host") else {
+            return Some((403, br#"{"error":"origin"}"#));
+        };
+        if !origin_auth.eq_ignore_ascii_case(host) {
+            return Some((403, br#"{"error":"origin"}"#));
+        }
+    }
+    if path.starts_with("/api/") {
+        let ct = header_value(head, "content-type").unwrap_or("");
+        let media = ct.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return Some((415, br#"{"error":"content-type"}"#));
+        }
+    }
+    None
 }
 
 fn send_from(body: &str) -> crate::send::SendReq {
@@ -733,11 +820,23 @@ fn open_session(
     secure: bool,
     now: SystemTime,
 ) -> SessionOutcome {
+    const MAX_SESSIONS: usize = 64;
     if token.len() < 16 || !token_eq(bearer.as_bytes(), token.as_bytes()) {
         return SessionOutcome::Unauthorized;
     }
     sync_tag(gate, token);
     gate.sessions.retain(|_, exp| *exp > now);
+    while gate.sessions.len() >= MAX_SESSIONS {
+        let Some(oldest) = gate
+            .sessions
+            .iter()
+            .min_by_key(|(_, exp)| **exp)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        gate.sessions.remove(&oldest);
+    }
     let Some(id) = random_id() else {
         return SessionOutcome::Unavailable;
     };
@@ -831,8 +930,8 @@ fn session_cookie(id: &str, secure: bool) -> String {
     line
 }
 
-fn random_id() -> Option<String> {
-    let mut bytes = [0u8; 16];
+fn random_hex(len: usize) -> Option<String> {
+    let mut bytes = vec![0u8; len];
     read_entropy(&mut bytes)?;
     let mut out = String::with_capacity(bytes.len() * 2);
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -843,7 +942,11 @@ fn random_id() -> Option<String> {
     Some(out)
 }
 
-fn read_entropy(buf: &mut [u8]) -> Option<()> {
+fn random_id() -> Option<String> {
+    random_hex(16)
+}
+
+pub(crate) fn read_entropy(buf: &mut [u8]) -> Option<()> {
     #[cfg(unix)]
     {
         let mut file = std::fs::File::open("/dev/urandom").ok()?;
@@ -948,7 +1051,10 @@ fn reply_headers(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], se
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         503 => "Off",
         _ => "Error",
     };
@@ -959,7 +1065,7 @@ fn reply_headers(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], se
         _ => String::new(),
     };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{cookie}Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{cookie}Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -1125,5 +1231,95 @@ mod tests {
         let id = cookie_id(&rotated.set_cookie.expect("cookie"));
         assert!(!super::session_allows(&mut gate, &id, OTHER, now()));
         assert!(gate.sessions.is_empty());
+    }
+
+    #[test]
+    fn check_csrf_blocks_cross_origin_and_non_json_api() {
+        let cross_session =
+            "POST /session HTTP/1.1\r\nHost: 127.0.0.1:8480\r\nOrigin: https://evil.example\r\n";
+        assert!(matches!(
+            super::check_csrf("POST", "/session", cross_session),
+            Some((403, _))
+        ));
+        let cross_api = "POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:8480\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n";
+        assert!(matches!(
+            super::check_csrf("POST", "/api/send", cross_api),
+            Some((403, _))
+        ));
+        let same_session =
+            "POST /session HTTP/1.1\r\nHost: 127.0.0.1:8480\r\nOrigin: http://127.0.0.1:8480\r\n";
+        assert_eq!(super::check_csrf("POST", "/session", same_session), None);
+        let bad_ct = "POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:8480\r\nOrigin: http://127.0.0.1:8480\r\nContent-Type: text/plain\r\n";
+        assert!(matches!(
+            super::check_csrf("POST", "/api/send", bad_ct),
+            Some((415, _))
+        ));
+        let ok_ct = "POST /api/send HTTP/1.1\r\nHost: 127.0.0.1:8480\r\nOrigin: http://127.0.0.1:8480\r\nContent-Type: application/json; charset=utf-8\r\n";
+        assert_eq!(super::check_csrf("POST", "/api/send", ok_ct), None);
+    }
+
+    #[test]
+    fn open_session_evicts_oldest_over_cap() {
+        let mut gate = super::SessionGate::default();
+        let base = now();
+        let mut first_id = String::new();
+        let mut last_id = String::new();
+        for i in 0..65u64 {
+            let outcome = super::open_session(
+                &mut gate,
+                TOKEN,
+                TOKEN,
+                false,
+                base + std::time::Duration::from_secs(i),
+            );
+            let super::SessionOutcome::Issued(cookie) = outcome else {
+                panic!("unexpected outcome at {i}");
+            };
+            let id = cookie_id(&cookie);
+            if i == 0 {
+                first_id = id.clone();
+            }
+            if i == 64 {
+                last_id = id;
+            }
+        }
+        assert_eq!(gate.sessions.len(), 64);
+        assert!(!gate.sessions.contains_key(&first_id));
+        assert!(gate.sessions.contains_key(&last_id));
+    }
+
+    #[test]
+    fn new_token_is_48_hex_and_unique() {
+        let a = super::new_token();
+        let b = super::new_token();
+        assert_eq!(a.len(), 48);
+        assert_eq!(b.len(), 48);
+        assert!(a
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn read_request_returns_too_large_over_limit() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /api/send HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                super::MAX_REQ_BYTES + 1
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            client.flush().unwrap();
+            let mut buf = [0u8; 1];
+            let _ = client.read(&mut buf);
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let got = super::read_request(&mut server);
+        drop(server);
+        writer.join().unwrap();
+        assert!(matches!(got, super::ReadReq::TooLarge));
     }
 }

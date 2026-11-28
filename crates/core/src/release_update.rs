@@ -315,7 +315,8 @@ fn replace(
                 source.display()
             ));
         }
-        if backup_path(dest).exists() {
+        let backup = backup_path(dest);
+        if backup.exists() && fs::remove_file(&backup).is_err() {
             return Err(format!(
                 "前の更新のバックアップを確認してください（{}）",
                 dest.display()

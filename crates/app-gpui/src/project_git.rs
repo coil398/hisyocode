@@ -53,7 +53,9 @@ impl RootView {
             state.watcher = None;
         }
         let timed = state.last_read.is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
-        let wanted = diff_open && (state.files.is_none() || state.dirty);
+        let wanted = diff_open
+            && (state.dirty
+                || (state.files.is_none() && (state.last_read.is_none() || state.branches.is_some())));
         if !timed && !wanted && !state.dirty {
             return;
         }

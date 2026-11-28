@@ -96,6 +96,13 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn probe(&self) -> Availability {
+        #[cfg(windows)]
+        if let Some((path, prefix)) = crate::provider_login::native_cli("claude") {
+            return match version_of_args(&path, &prefix) {
+                Ok(version) => Availability::Ready { version },
+                Err(reason) => Availability::Broken { reason },
+            };
+        }
         match find_in_path("claude") {
             Some(path) => match version_of(&path) {
                 Ok(version) => Availability::Ready { version },
@@ -209,11 +216,17 @@ struct ClaudeLive {
 
 impl ClaudeLive {
     fn submit(&self, message: Value, text: &str) -> Result<(), AgentError> {
+        {
+            let state = lock(&self.state);
+            if state.stopped {
+                return Err(AgentError::NotRunning);
+            }
+        }
+        write_json(&self.proc, &message)?;
         let mut state = lock(&self.state);
         if state.stopped {
             return Err(AgentError::NotRunning);
         }
-        write_json(&self.proc, &message)?;
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = (format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()), text.into());
         if state.turn.is_some() {
@@ -309,11 +322,13 @@ impl Live for ClaudeLive {
 
     fn interrupt(&self) -> Result<(), AgentError> {
         let id = next_control_id(&self.state);
-        let mut state = lock(&self.state);
-        if state.stopped {
-            return Err(AgentError::NotRunning);
+        {
+            if lock(&self.state).stopped {
+                return Err(AgentError::NotRunning);
+            }
         }
         write_json(&self.proc, &interrupt_request(&id))?;
+        let mut state = lock(&self.state);
         state.queued_turns.clear();
         state.interrupt_requested = true;
         Ok(())
@@ -329,7 +344,17 @@ impl Live for ClaudeLive {
                     what: approval_id.to_string(),
                 })?
         };
-        write_json(&self.proc, &control_response(&pending, decision))
+        write_json(&self.proc, &control_response(&pending, decision))?;
+        let _ = self.events.send(AgentEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: Some(decision),
+        });
+        if lock(&self.state).pending.is_empty() {
+            let _ = self.events.send(AgentEvent::Status {
+                status: RunStatus::Running,
+            });
+        }
+        Ok(())
     }
 
     fn stop(&self) -> Result<(), AgentError> {
@@ -573,7 +598,23 @@ fn launch_spec(params: &StartParams, resume_at: Option<&str>) -> Result<super::l
     launch_with_args(params, branch_args(params, resume_at))
 }
 
-fn launch_with_args(params: &StartParams, args: Vec<String>) -> Result<super::location::LaunchSpec, AgentError> {
+fn launch_with_args(params: &StartParams, mut args: Vec<String>) -> Result<super::location::LaunchSpec, AgentError> {
+    if matches!(params.location, Location::Wsl { .. }) {
+        let mut idx = 0;
+        while idx + 1 < args.len() {
+            if args[idx] == "--add-dir" {
+                args[idx + 1] = super::location::location_cwd(
+                    &args[idx + 1],
+                    &params.location,
+                    HostOs::current(),
+                )
+                .unwrap_or_else(|_| args[idx + 1].clone());
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+        }
+    }
     let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, HostOs::current())
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
@@ -584,10 +625,15 @@ fn launch_with_args(params: &StartParams, args: Vec<String>) -> Result<super::lo
             .unwrap_or_default(),
         Location::Native => Vec::new(),
     };
+    let (program, args) = if matches!(params.location, Location::Native) {
+        native_claude_command(args)
+    } else {
+        ("claude".into(), args)
+    };
     build_launch(
         &params.location,
         &CommandSpec {
-            program: "claude".into(),
+            program,
             args,
             cwd: Some(cwd),
             env,
@@ -597,6 +643,15 @@ fn launch_with_args(params: &StartParams, args: Vec<String>) -> Result<super::lo
     .map_err(|err| AgentError::Io {
         message: err.to_string(),
     })
+}
+
+fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    if let Some((path, mut prefix)) = crate::provider_login::native_cli("claude") {
+        prefix.extend(args);
+        return (path.to_string_lossy().into_owned(), prefix);
+    }
+    ("claude".into(), args)
 }
 
 /// Supervised はフラグを付けない（`--help` に `default` が無い）。
@@ -1251,21 +1306,29 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
     let Some(Value::Array(blocks)) = message.get("content") else {
         return Mapped::None;
     };
-    let mut texts = Vec::new();
-    let mut item_id = value
+    let turn_id = turn_id_of(value, state);
+    let fallback_id = value
         .get("uuid")
         .and_then(Value::as_str)
-        .unwrap_or("tool-result")
-        .to_string();
-    let mut any = false;
-    for block in blocks {
+        .unwrap_or("tool-result");
+    let result = value.get("tool_use_result").or_else(|| value.get("toolUseResult"));
+    let mut events = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
         }
-        any = true;
-        if let Some(id) = block.get("tool_use_id").and_then(Value::as_str) {
-            item_id = id.to_string();
-        }
+        let item_id = block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if idx == 0 {
+                    fallback_id.to_string()
+                } else {
+                    format!("{fallback_id}-{idx}")
+                }
+            });
+        let mut texts = Vec::new();
         if let Some(t) = block.get("content").and_then(Value::as_str) {
             texts.push(t.to_string());
         } else if let Some(Value::Array(parts)) = block.get("content") {
@@ -1275,41 +1338,49 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
                 }
             }
         }
-    }
-    if !any {
-        return Mapped::None;
-    }
-    let summary = bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES);
-    let event = AgentEvent::Item {
-        turn_id: turn_id_of(value, state),
-        item_id: item_id.clone(),
-        phase: ItemPhase::Completed,
-        kind: ItemKind::Other { name: "tool_result".into() },
-        text: summary.clone(),
-        exit_code: None,
-        outcome: None,
-    };
-    let mut state = lock(state);
-    let result = value.get("tool_use_result").or_else(|| value.get("toolUseResult"));
-    if state.agent_tools.contains_key(&item_id) {
-        if let Some(result) = result.filter(|result| result["isAsync"] == true) {
-            state.agent_tools.insert(item_id.clone(), false);
-            if let Some(task) = result["agentId"].as_str() {
-                state.task_ids.insert(task.into(), item_id);
+        let summary = bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES);
+        events.push(AgentEvent::Item {
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::Other { name: "tool_result".into() },
+            text: summary.clone(),
+            exit_code: None,
+            outcome: None,
+        });
+        let mut st = lock(state);
+        if st.agent_tools.contains_key(&item_id) {
+            if let Some(res) = result.filter(|res| res["isAsync"] == true) {
+                st.agent_tools.insert(item_id.clone(), false);
+                if let Some(task) = res["agentId"].as_str() {
+                    st.task_ids.insert(task.into(), item_id.clone());
+                }
+                continue;
             }
-            return Mapped::Event(event);
+        }
+        if st.agent_tools.get(&item_id) == Some(&true)
+            && !st.task_ids.values().any(|id| id == &item_id)
+        {
+            let failed = block["is_error"] == true;
+            let status = if failed {
+                crate::subagents::Status::Attention
+            } else {
+                crate::subagents::Status::Completed
+            };
+            events.push(AgentEvent::Subagent {
+                id: item_id,
+                title: None,
+                status,
+                summary,
+                started: false,
+            });
         }
     }
-    if state.agent_tools.get(&item_id) == Some(&true)
-        && !state.task_ids.values().any(|id| id == &item_id)
-    {
-        let failed = blocks.iter().any(|block| block["tool_use_id"] == item_id && block["is_error"] == true);
-        let status = if failed { crate::subagents::Status::Attention } else { crate::subagents::Status::Completed };
-        return Mapped::Events(vec![event, AgentEvent::Subagent {
-            id: item_id, title: None, status, summary, started: false,
-        }]);
+    if events.is_empty() {
+        Mapped::None
+    } else {
+        Mapped::Events(events)
     }
-    Mapped::Event(event)
 }
 
 fn handle_stream(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
@@ -1538,6 +1609,9 @@ fn handle_control_request(
     }
     let kind = approval_kind(tool, &input);
     let detail = summarize_input(&input);
+    let _ = events.send(AgentEvent::Status {
+        status: RunStatus::WaitingApproval,
+    });
     let _ = events.send(AgentEvent::Approval {
         request: ApprovalRequest {
             id: approval_id,
@@ -1669,7 +1743,12 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn version_of(path: &std::path::Path) -> Result<String, String> {
+    version_of_args(path, &[])
+}
+
+fn version_of_args(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {
     let out = crate::sys::cmd(path)
+        .args(prefix)
         .arg("--version")
         .output()
         .map_err(|err| err.to_string())?;

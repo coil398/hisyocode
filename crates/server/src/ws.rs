@@ -208,6 +208,38 @@ where
         let now = (shared.clock)();
         shared.pairing.claim_for_relay(code, now)
     }
+
+    pub fn relay_claimer(&self) -> RelayClaimer<I, B> {
+        RelayClaimer {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+pub struct RelayClaimer<I, B> {
+    shared: Arc<Mutex<Shared<I, B>>>,
+}
+
+impl<I, B> Clone for RelayClaimer<I, B> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<I: Issuer, B> RelayClaimer<I, B> {
+    pub fn check_open(&self, code: &PairingCode) -> Result<(), RedeemError> {
+        let shared = lock(&self.shared);
+        let now = (shared.clock)();
+        shared.pairing.check_open(code, now)
+    }
+
+    pub fn claim(&self, code: &PairingCode) -> Result<(), RedeemError> {
+        let mut shared = lock(&self.shared);
+        let now = (shared.clock)();
+        shared.pairing.claim_for_relay(code, now)
+    }
 }
 
 impl<I, B> Drop for Server<I, B> {
@@ -320,6 +352,9 @@ where
         return;
     }
     loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let scope = token_scope.borrow().unwrap_or(TokenScope::Read);
@@ -332,11 +367,20 @@ where
                     break;
                 }
             }
+            Ok(Message::Pong(_)) => {}
             Ok(Message::Close(_)) => break,
             Ok(_) => {
                 if !send_response(&mut socket, &crate::invalid_request()) {
                     break;
                 }
+            }
+            Err(tungstenite::Error::Io(ref err))
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
             }
             Err(_) => break,
         }

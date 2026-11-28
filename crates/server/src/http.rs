@@ -69,30 +69,37 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, &'static str>
     let head = raw[..split].to_vec();
     let mut rest = raw[split + 4..].to_vec();
     let (method, path, query, headers) = parse_head(&head)?;
-    let length = content_length(&headers)?;
+    let (length, chunked) = body_framing(&headers)?;
     let max_body = if method == "POST" && path == "/rpc" {
         MAX_RPC_BODY
     } else {
         MAX_BODY
     };
-    if length > max_body {
-        return Err("bad request");
-    }
-    while rest.len() < length {
-        let n = stream.read(&mut buf).map_err(|_| "bad request")?;
-        if n == 0 {
+    let (body, raw_rest) = if chunked {
+        let (decoded, consumed) = read_chunked_body(stream, &rest, max_body)?;
+        let raw_slice = &consumed[..];
+        (decoded, raw_slice.to_vec())
+    } else {
+        if length > max_body {
             return Err("bad request");
         }
-        rest.extend_from_slice(&buf[..n]);
-        if rest.len() > max_body {
-            return Err("bad request");
+        while rest.len() < length {
+            let n = stream.read(&mut buf).map_err(|_| "bad request")?;
+            if n == 0 {
+                return Err("bad request");
+            }
+            rest.extend_from_slice(&buf[..n]);
+            if rest.len() > max_body {
+                return Err("bad request");
+            }
         }
-    }
-    let body = rest[..length].to_vec();
+        let body = rest[..length].to_vec();
+        (body, rest)
+    };
     // 余分に読んだ分は raw に含めず、Replay では Content-Length どおりにする。
     // 余剰バイトはほぼ無い想定（WS は body なし）。あったら raw の後ろに残す。
     let mut raw_out = raw[..split + 4].to_vec();
-    raw_out.extend_from_slice(&rest);
+    raw_out.extend_from_slice(&raw_rest);
     Ok(HttpRequest {
         method,
         path,
@@ -163,11 +170,105 @@ fn parse_head(head: &[u8]) -> Result<(String, String, Option<String>, Vec<(Strin
     Ok((method, path, query, headers))
 }
 
-fn content_length(headers: &[(String, String)]) -> Result<usize, &'static str> {
-    let Some((_, value)) = headers.iter().find(|(name, _)| name == "content-length") else {
-        return Ok(0);
+fn body_framing(headers: &[(String, String)]) -> Result<(usize, bool), &'static str> {
+    let mut cl_values = headers
+        .iter()
+        .filter(|(name, _)| name == "content-length")
+        .map(|(_, value)| value.as_str());
+    let cl = match (cl_values.next(), cl_values.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => return Err("bad request"),
+        (Some(value), None) => {
+            if !value.bytes().all(|b| b.is_ascii_digit()) || value.is_empty() {
+                return Err("bad request");
+            }
+            Some(value.parse::<usize>().map_err(|_| "bad request")?)
+        }
     };
-    value.parse().map_err(|_| "bad request")
+    let mut te_values = headers
+        .iter()
+        .filter(|(name, _)| name == "transfer-encoding")
+        .map(|(_, value)| value.as_str());
+    let chunked = match (te_values.next(), te_values.next()) {
+        (None, _) => false,
+        (Some(_), Some(_)) => return Err("bad request"),
+        (Some(value), None) => {
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err("bad request");
+            }
+            true
+        }
+    };
+    if cl.is_some() && chunked {
+        return Err("bad request");
+    }
+    Ok((cl.unwrap_or(0), chunked))
+}
+
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    max_body: usize,
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let mut raw = initial.to_vec();
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    let ensure_line = |raw: &mut Vec<u8>, cursor: usize, stream: &mut TcpStream, buf: &mut [u8]| -> Result<usize, &'static str> {
+        loop {
+            if let Some(pos) = raw[cursor..].windows(2).position(|w| w == b"\r\n") {
+                return Ok(cursor + pos);
+            }
+            if raw.len() - cursor > MAX_HEAD {
+                return Err("bad request");
+            }
+            let n = stream.read(buf).map_err(|_| "bad request")?;
+            if n == 0 {
+                return Err("bad request");
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+    };
+    loop {
+        let line_end = ensure_line(&mut raw, cursor, stream, &mut buf)?;
+        let size_line = std::str::from_utf8(&raw[cursor..line_end]).map_err(|_| "bad request")?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad request");
+        }
+        let size = usize::from_str_radix(hex_part, 16).map_err(|_| "bad request")?;
+        cursor = line_end + 2;
+        if size == 0 {
+            loop {
+                let trailer_end = ensure_line(&mut raw, cursor, stream, &mut buf)?;
+                if trailer_end == cursor {
+                    cursor += 2;
+                    break;
+                }
+                cursor = trailer_end + 2;
+            }
+            return Ok((out, raw[cursor..].to_vec()));
+        }
+        if out.len().saturating_add(size) > max_body {
+            return Err("bad request");
+        }
+        let need = cursor + size + 2;
+        while raw.len() < need {
+            let n = stream.read(&mut buf).map_err(|_| "bad request")?;
+            if n == 0 {
+                return Err("bad request");
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.len() > max_body + MAX_HEAD {
+                return Err("bad request");
+            }
+        }
+        if &raw[cursor + size..cursor + size + 2] != b"\r\n" {
+            return Err("bad request");
+        }
+        out.extend_from_slice(&raw[cursor..cursor + size]);
+        cursor += size + 2;
+    }
 }
 
 #[cfg(test)]
@@ -184,5 +285,38 @@ mod tests {
         assert_eq!(headers[0], ("x-hisyocode-token-scope".into(), "read".into()));
         let (_, _, has_query, _) = parse_head(b"GET /mcp?k=1 HTTP/1.1\r\n").unwrap();
         assert_eq!(has_query.as_deref(), Some("k=1"));
+    }
+
+    #[test]
+    fn body_framing_rejects_smuggling_and_chunked_decodes() {
+        assert!(body_framing(&[
+            ("content-length".into(), "5".into()),
+            ("content-length".into(), "5".into()),
+        ])
+        .is_err());
+        assert!(body_framing(&[
+            ("content-length".into(), "5".into()),
+            ("transfer-encoding".into(), "chunked".into()),
+        ])
+        .is_err());
+        assert_eq!(
+            body_framing(&[("transfer-encoding".into(), "chunked".into())]).unwrap(),
+            (0, true)
+        );
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            client
+                .write_all(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+                .unwrap();
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let (decoded, rest) = read_chunked_body(&mut server, b"", 1024).unwrap();
+        writer.join().unwrap();
+        assert_eq!(decoded, b"hello world");
+        assert!(rest.is_empty());
     }
 }

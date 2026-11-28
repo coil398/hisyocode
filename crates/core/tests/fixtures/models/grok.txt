@@ -1,7 +1,0 @@
-You are logged in with grok.com.
-
-Default model: grok-sample-2
-
-Available models:
-  * grok-sample-2 (default)
-  - grok-sample-1

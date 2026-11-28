@@ -467,7 +467,7 @@ impl RootView {
         let prefs = model_prefs::load();
         let rows = self.picker_rows(&tabs, &prefs);
         let effort_column = self.picker_effort_model(&rows)
-            .filter(|(_, row)| !row.model.efforts.is_empty() || row.model.variants.iter().any(|variant| variant.fast))
+            .filter(|(_, row)| !row.model.efforts.is_empty())
             .map(|(index, row)| self.render_effort_column(index, row, theme, cx));
         let query = &self.picker.query;
         let searching = !query.trim().is_empty();
@@ -782,16 +782,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let chosen = self.chosen_effort();
-        let variant = self.model_variant(row);
-        let selected = variant.map_or_else(|| row.model.effort_or_default(chosen.as_deref()),
-            |variant| variant.effort.as_deref());
-        let fast = variant.or_else(|| row.model.variant_for(selected, false))
-            .is_some_and(|variant| variant.fast);
-        let alternate = row.model.variant_for(selected, !fast)
-            .filter(|variant| variant.fast != fast);
-        let show_fast = row.model.variants.iter().any(|variant| variant.fast);
+        let selected = row.model.effort_or_default(chosen.as_deref());
         let levels = &row.model.efforts;
-        let can_edit = self.new_thread.open || self.live_model_options_supported();
+        let can_edit = self.new_composer() || self.live_model_options_supported();
         div()
             .id("model-picker-effort")
             .w(px(146.))
@@ -819,7 +812,7 @@ impl RootView {
                 let default = row.model.default_effort.as_ref() == Some(level);
                 menu_row(("effort-level", index), theme)
                     .child(effort_glyph(level, levels, theme))
-                    .child(div().flex_1().child(level.clone()))
+                    .child(div().flex_1().child(row.model.effort_label(level).to_owned()))
                     .when(default, |row| row.child(subdued("既定", theme)))
                     .when(current, |row| row.text_color(rgb(theme.accent)).child("✓"))
                     .when(
@@ -842,21 +835,6 @@ impl RootView {
                         ))
                     })
             }))
-            .when(show_fast, |column| {
-                let switch = crate::settings::toggle_switch("model-picker-fast", "Fast", fast, theme);
-                column.child(div().flex().justify_between().items_center().gap_1()
-                    .child(subdued("Fast", theme))
-                    .child(if let Some(variant) = alternate.filter(|_| can_edit) {
-                        let row = row.clone();
-                        let id = variant.id.clone();
-                        switch.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                            root.pick_model_fast(row_index, &row, id.clone());
-                            cx.notify();
-                        }))
-                    } else {
-                        switch.tab_stop(false).opacity(0.48)
-                    }))
-            })
     }
 
     fn render_picker_field(

@@ -57,7 +57,7 @@ impl ModelPrefs {
     pub fn is_catalog_model_hidden(
         &self, model: &crate::model_catalog::Model, target: impl Fn(&str) -> FavoriteModel,
     ) -> bool {
-        model.variant_ids().all(|id| self.is_scoped_hidden(&target(id), model.resolved_id.as_deref()))
+        self.is_scoped_hidden(&target(&model.id), model.resolved_id.as_deref())
     }
 
     pub fn visible<'a>(&self, models: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -85,14 +85,11 @@ pub fn load_from(home: &Path) -> ModelPrefs {
 }
 
 pub fn save_to(home: &Path, prefs: &ModelPrefs) -> Result<(), String> {
-    if let Some(dir) = path(home).parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(
-        path(home),
-        serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    let dest = path(home);
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
+    crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
 }
 
 pub fn toggle_favorite(home: &Path, target: FavoriteModel) -> Result<(), String> {

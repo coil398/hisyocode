@@ -65,14 +65,10 @@ pub fn load(home: &Path) -> UiPrefs {
 
 pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
     let dest = path(home);
-    if let Some(dir) = dest.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(
-        dest,
-        serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
+    crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

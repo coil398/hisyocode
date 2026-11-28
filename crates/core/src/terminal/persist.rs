@@ -23,16 +23,34 @@ pub struct SavedTerminal {
     pub truncated: bool,
 }
 
+fn sanitize_part(part: &str) -> String {
+    part.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 pub fn persist_path(base: &Path, session_id: &str) -> PathBuf {
-    let mut path = base.join(".hisyocode").join("terminals");
-    for part in session_id.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            continue;
-        }
-        path.push(part.replace('\\', "_"));
+    let mut dir = base.join(".hisyocode").join("terminals");
+    let mut parts: Vec<String> = session_id
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .map(sanitize_part)
+        .filter(|part| !part.is_empty() && part != "." && part != "..")
+        .collect();
+    if parts.is_empty() {
+        parts.push("default".to_string());
     }
-    path.set_extension("json");
-    path
+    let last = parts.pop().unwrap();
+    for part in parts {
+        dir.push(part);
+    }
+    dir.join(format!("{last}.json"))
 }
 
 pub fn load(base: &Path, session_id: &str) -> Result<Option<SavedTerminal>, &'static str> {
@@ -159,5 +177,28 @@ mod tests {
         assert!(loaded.snapshot().lines.is_empty());
         let _ = std::fs::remove_dir_all(&base);
         let _ = MAX_LINES;
+    }
+
+    #[test]
+    fn persist_path_sanitizes_separators_colons_and_keeps_dots() {
+        let base = std::path::Path::new("/tmp");
+        assert_eq!(
+            persist_path(base, "foo.bar")
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("foo.bar.json")
+        );
+        let special = persist_path(base, "a:b/c*d");
+        let rendered = special.to_string_lossy();
+        assert!(!rendered.contains(':'), "{rendered}");
+        assert!(!rendered.contains('*'), "{rendered}");
+        for fallback in ["", "../.."] {
+            assert_eq!(
+                persist_path(base, fallback)
+                    .file_name()
+                    .and_then(|n| n.to_str()),
+                Some("default.json")
+            );
+        }
     }
 }

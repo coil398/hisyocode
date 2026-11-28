@@ -825,17 +825,15 @@ impl RootView {
         let Some(item) = self.queue.take_next(&key, ThreadState::Idle) else {
             return;
         };
-        self.composer.set_draft(item.text.clone());
         let saved = self.queue_writer.as_ref().map(|writer| {
             let (done, saved) = mpsc::channel();
             writer.save(self.queue.clone(), Some(done));
             saved
         });
         let client = self.live.client();
-        let text = self.composer.draft.clone();
-        let images = self.composer.image_paths();
+        let text = item.text.clone();
+        let images = item.images.clone();
         self.refresh.queue_sending = true;
-        let draft = self.composer.draft.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -850,9 +848,6 @@ impl RootView {
             let _ = this.update(cx, |root, cx| {
                 root.refresh.queue_sending = false;
                 match result {
-                    Ok(()) if !root.new_thread.open && root.composer.draft == draft => {
-                        let _ = root.composer.take_sent();
-                    }
                     Ok(()) => {}
                     Err(error) => {
                         root.queue.requeue_front(item);

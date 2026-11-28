@@ -236,8 +236,7 @@ impl ChildProc {
             }
         }
 
-        {
-            let mut stdin = lock(&self.shared.stdin);
+        if let Ok(mut stdin) = self.shared.stdin.try_lock() {
             stdin.take();
         }
 

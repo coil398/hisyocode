@@ -57,9 +57,9 @@ fn locate(place: &Location, program: &str) -> Option<(String, String)> {
     match place {
         Location::Native => {
             let path = provider_login::program_path(program)?;
-            let resolved = std::fs::canonicalize(&path).ok()?;
+            let resolved = crate::checkpoint::strip_verbatim(std::fs::canonicalize(&path).ok()?);
             Some((
-                path.to_string_lossy().into_owned(),
+                crate::checkpoint::strip_verbatim(path).to_string_lossy().into_owned(),
                 resolved.to_string_lossy().into_owned(),
             ))
         }

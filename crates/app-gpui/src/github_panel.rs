@@ -175,9 +175,17 @@ impl RootView {
             state.shown = None;
         }
         let force = opening || std::mem::take(&mut state.refresh_now);
+        let clear_issue_focus = tab != Some(PanelTab::Issue)
+            || source.is_none()
+            || state.repo().is_none()
+            || state.visible_detail(PanelTab::Issue).is_some();
+        if clear_issue_focus && self.focus == Focus::IssueSearch {
+            self.focus_composer();
+        }
         let Some(source) = source.filter(|_| tab.is_some() || header) else {
             return;
         };
+        let state = &mut self.github;
         let now = Instant::now();
         if state.discovery.begin(now, REPOSITORY_INTERVAL, force) {
             let generation = state.generation;

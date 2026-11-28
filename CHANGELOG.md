@@ -4,6 +4,11 @@
 
 バージョンの正本は `Cargo.toml` の `[workspace.package] version`。
 
+## 0.8.54 — 2026-11-29
+
+- Antigravity・Cursor・Devin・Grok・OpenCode のモデルと思考量を ACP から取得し、選んだ値をスレッドに反映。
+- エージェント実行・スキャン・履歴再生・ワークツリー・端末・Git 差分・HTTP/OAuth/リレー・UI の不具合と安全性を修正。
+
 ## 0.8.53 — 2026-11-29
 
 - 右パネルに Issue・PR・Actions を足した。今のブランチの PR を会話の上に出す。

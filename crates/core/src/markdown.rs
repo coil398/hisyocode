@@ -267,14 +267,23 @@ fn code_span_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 fn find_inline_dollar(chars: &[char], start: usize) -> Option<usize> {
+    if start >= chars.len() || chars[start].is_whitespace() || chars[start] == '$' || chars[start] == '\n' {
+        return None;
+    }
     let mut j = start;
     while j < chars.len() {
-        if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == '$' {
+        if chars[j] == '\n' {
+            return None;
+        }
+        if chars[j] == '\\' && j + 1 < chars.len() && (chars[j + 1] == '$' || chars[j + 1] == '\\') {
             j += 2;
             continue;
         }
         if chars[j] == '$' {
-            return Some(j);
+            if j > start && !chars[j - 1].is_whitespace() {
+                return Some(j);
+            }
+            return None;
         }
         j += 1;
     }
@@ -412,5 +421,18 @@ mod tests {
                 text: r"a \$ b".into()
             }]
         );
+    }
+
+    #[test]
+    fn inline_dollar_rejects_newline_and_padded_currency() {
+        for sample in ["$a\nb$", "$ 10 and $ 20", "price $10 and $20"] {
+            assert!(
+                math_parts(sample)
+                    .iter()
+                    .all(|part| !matches!(part, MathPart::Math { .. })),
+                "unexpected math part for {sample:?}: {:?}",
+                math_parts(sample)
+            );
+        }
     }
 }

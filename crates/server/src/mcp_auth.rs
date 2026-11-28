@@ -624,11 +624,16 @@ impl Inner {
                         Err(_) => return Err(STORAGE),
                     }
                 }
-                Connection::open(path)
+                let conn = Connection::open(path).map_err(db_error)?;
+                conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;")
+                    .map_err(db_error)?;
+                conn
             } else {
-                Connection::open_in_memory()
-            }
-            .map_err(db_error)?;
+                let conn = Connection::open_in_memory().map_err(db_error)?;
+                conn.busy_timeout(std::time::Duration::from_millis(5000))
+                    .map_err(db_error)?;
+                conn
+            };
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS clients (
                    id TEXT PRIMARY KEY, name TEXT NOT NULL, redirects TEXT NOT NULL, issuer TEXT NOT NULL

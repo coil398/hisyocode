@@ -34,7 +34,7 @@ pub(super) struct FreshThread {
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
     provider: Option<ProviderId>,
-    location: Location,
+    pub(super) location: Location,
     pub(super) remote: Option<String>,
     previous_composer: Option<Composer>,
     empty_initialized: bool,
@@ -110,10 +110,13 @@ fn model_matches(model: &Model, id: &str) -> bool {
     model.matches_id(id)
 }
 
-fn model_group(row: &ModelRow) -> Option<&str> {
-    (row.provider.as_str() == "opencode")
-        .then(|| row.model.id.split_once('/').map(|(group, _)| group))
-        .flatten()
+fn model_group<'a>(model: &'a Model, provider: &ProviderId) -> Option<&'a str> {
+    model.group.as_deref().or_else(|| {
+        if provider.as_str() == "opencode" {
+            return model.id.split_once('/').map(|(group, _)| group);
+        }
+        None
+    })
 }
 
 // 検索語ごとに、名前・バックエンド・プロバイダー・ID のどれかに当たるかで点を付ける。
@@ -123,7 +126,7 @@ fn search_score(row: &ModelRow, query: &str) -> Option<i32> {
         return Some(-1000);
     }
     let provider = row.provider.as_str();
-    let backend = model_group(row);
+    let backend = model_group(&row.model, &row.provider);
     let mut fields = vec![name.clone()];
     fields.extend(backend.map(str::to_lowercase));
     fields.extend([
@@ -133,7 +136,6 @@ fn search_score(row: &ModelRow, query: &str) -> Option<i32> {
         row.model.id.to_lowercase(),
     ]);
     fields.extend(row.model.resolved_id.as_deref().map(str::to_lowercase));
-    fields.extend(row.model.variants.iter().map(|variant| variant.id.to_lowercase()));
     let mut total = 1;
     for word in query.split_whitespace() {
         let score = fields
@@ -234,7 +236,7 @@ impl RootView {
         self.remotes.iter().find(|remote| remote.remote.id == id)
     }
 
-    pub(super) fn composer_remote(&self) -> Option<&RemotePanel> {
+    pub(crate) fn composer_remote(&self) -> Option<&RemotePanel> {
         if self.new_composer() {
             self.fresh_remote()
         } else {
@@ -355,7 +357,7 @@ impl RootView {
         tabs
     }
 
-    pub(super) fn composer_provider(&self) -> Option<ProviderId> {
+    pub(crate) fn composer_provider(&self) -> Option<ProviderId> {
         if !self.new_composer() {
             return self
                 .thread_provider_location()
@@ -410,7 +412,7 @@ impl RootView {
         self.thread_provider_location().is_some_and(|(id, _)| {
             matches!(
                 id.as_str(),
-                "codex" | "claude" | "opencode" | "agy" | "grok"
+                "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin"
             )
         })
     }
@@ -464,11 +466,6 @@ impl RootView {
     }
 
     fn chosen_effort(&self) -> Option<String> {
-        if let Some(variant) = self.current_model().zip(self.current_model_id())
-            .and_then(|(model, id)| model.variant(&id))
-        {
-            return variant.effort.clone();
-        }
         if self.new_composer() {
             return self.composer.effort.as_ref().map(reasoning_effort_id);
         }
@@ -498,33 +495,7 @@ impl RootView {
 
     fn current_effort(&self) -> Option<String> {
         let model = self.current_model()?;
-        if let Some(variant) = self.current_model_id().as_deref().and_then(|id| model.variant(id)) {
-            return variant.effort.clone();
-        }
         model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned)
-    }
-
-    fn model_variant(&self, row: &ModelRow) -> Option<&hisyocode_core::model_catalog::ModelVariant> {
-        if self.composer_provider().as_ref() != Some(&row.provider) {
-            return None;
-        }
-        let model = self.current_model()?;
-        if model.id != row.model.id {
-            return None;
-        }
-        model.variant(&self.current_model_id()?)
-    }
-
-    fn set_variant_id(&mut self, id: String) {
-        if self.new_composer() {
-            self.composer.set_model(Some(id));
-            self.composer.effort = None;
-            self.remember_fresh_choice();
-        } else if let Some(key) = self.displayed_key() {
-            let options = self.turn_options.entry(key).or_default();
-            options.model = Some(id);
-            options.effort = None;
-        }
     }
 
     pub fn current_permission(&self) -> PermissionMode {
@@ -573,14 +544,6 @@ impl RootView {
 
     fn set_effort(&mut self, effort: String) {
         if !self.new_composer() && !self.live_model_options_supported() {
-            return;
-        }
-        if let Some(model) = self.current_model().filter(|model| !model.variants.is_empty()) {
-            let fast = self.current_model_id().as_deref()
-                .and_then(|id| model.variant(id)).is_some_and(|variant| variant.fast);
-            if let Some(variant) = model.variant_for(Some(&effort), fast) {
-                self.set_variant_id(variant.id.clone());
-            }
             return;
         }
         if self.new_composer() {
@@ -665,7 +628,7 @@ impl RootView {
         let mut groups: Vec<(String, Vec<ModelRow>)> = Vec::new();
         let mut ungrouped = Vec::new();
         for row in rows {
-            if let Some(group) = model_group(&row).filter(|_| !row.favorite) {
+            if let Some(group) = model_group(&row.model, &row.provider).filter(|_| !row.favorite) {
                 if let Some((_, models)) = groups.iter_mut().find(|(name, _)| name == group) {
                     models.push(row);
                 } else {
@@ -711,11 +674,12 @@ impl RootView {
                             .iter()
                             .any(|row| row.favorite)
                     });
+                if self.picker.favorites {
+                    self.picker.tab = None;
+                }
             }
-            if let Some((group, _)) = self
-                .current_model_id()
-                .as_deref()
-                .and_then(|id| id.split_once('/'))
+            if let Some(group) = self.current_model().zip(self.composer_provider())
+                .and_then(|(model, provider)| model_group(model, &provider))
             {
                 self.picker.expanded.insert(group.to_string());
             }
@@ -773,14 +737,7 @@ impl RootView {
                     .model
                     .effort_or_default(self.chosen_effort().as_deref())
                     .map(str::to_owned);
-                let grouped = !row.model.variants.is_empty();
-                let model_id = if grouped && same {
-                    self.current_model_id().unwrap_or(row.model.id)
-                } else {
-                    row.model.variant_for(effort.as_deref(), false)
-                        .map_or_else(|| row.model.id.clone(), |variant| variant.id.clone())
-                };
-                let effort = if grouped { None } else { effort };
+                let model_id = row.model.id;
                 if self.new_composer() {
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
@@ -834,9 +791,7 @@ impl RootView {
             return;
         }
         let chosen = self.chosen_effort();
-        let variant = self.model_variant(row);
-        let selected = variant.map_or_else(|| row.model.effort_or_default(chosen.as_deref()),
-            |variant| variant.effort.as_deref());
+        let selected = row.model.effort_or_default(chosen.as_deref());
         self.picker.effort_highlight = row.model.efforts.iter()
             .position(|level| Some(level.as_str()) == selected)
             .unwrap_or(0);
@@ -852,13 +807,6 @@ impl RootView {
             self.set_effort(effort.clone());
             self.picker.focus = PickerFocus::Effort;
             self.picker.effort_highlight = effort_index;
-        }
-    }
-
-    fn pick_model_fast(&mut self, row_index: usize, row: &ModelRow, id: String) {
-        if (self.new_composer() || self.live_model_options_supported())
-            && self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
-            self.set_variant_id(id);
         }
     }
 
@@ -1227,7 +1175,7 @@ impl RootView {
         }
     }
 
-    fn current_model_exists(&self, id: &str) -> bool {
+    pub(super) fn current_model_exists(&self, id: &str) -> bool {
         self.new_thread.provider.as_ref().and_then(|provider| self.composer_catalog().get(provider.as_str(), &self.composer_location()))
             .is_none_or(|entry| entry.state == model_catalog::ModelState::Loading
                 || entry.models.iter().any(|model| model.matches_id(id)))
@@ -1252,7 +1200,10 @@ impl RootView {
     }
 
     fn set_fresh_target(&mut self, remote: Option<String>, location: Location) {
-        if self.new_thread.remote != remote || self.new_thread.location != location {
+        if self.new_thread.remote != remote
+            || self.new_thread.location != location
+            || self.composer_location() != location
+        {
             let provider = self.composer_provider().or_else(|| self.new_thread.provider.clone());
             self.new_thread.workspace = None;
             self.new_thread.remote = remote;
@@ -1309,7 +1260,7 @@ impl RootView {
             fork_from_native_id: None,
             effort: self.chosen_effort().filter(|effort| {
                 self.current_model().is_some_and(|model| {
-                    model.variants.is_empty() && model.efforts.contains(effort)
+                    model.efforts.contains(effort)
                 })
             }),
             location: self.composer_location(),
@@ -1498,7 +1449,7 @@ mod tests {
             resolved_id: None,
             efforts: vec!["low".into(), "high".into()],
             default_effort: None,
-            variants: Vec::new(),
+            ..Model::default()
         }
     }
 
@@ -1517,7 +1468,7 @@ mod tests {
             id: "sol".into(), resolved_id: Some("gpt-6.2-sol".into()), name: "GPT-6.2-Sol".into(),
             is_default: false, efforts: Vec::new(),
             default_effort: None,
-            variants: Vec::new(),
+            ..Model::default()
         }]);
         assert_eq!(root.current_model_label().as_deref(), Some("GPT-6.2-Sol"));
         root.list.sessions[0].model.model = Some("unknown-model".into());
@@ -1687,7 +1638,6 @@ mod tests {
         let fixture = |id, levels: &[&str], default: Option<&str>| Model {
             efforts: levels.iter().map(|level| (*level).into()).collect(),
             default_effort: default.map(str::to_owned),
-            variants: Vec::new(),
             ..model(id, id, false)
         };
         catalog(&mut root, "codex", Location::Native, vec![
@@ -1959,36 +1909,28 @@ mod tests {
     }
 
     #[test]
-    fn variant_selection_sends_the_exact_wire_id_instead_of_a_separate_effort() {
-        use hisyocode_core::model_catalog::ModelVariant;
+    fn acp_picker_keeps_the_model_and_effort_wire_values() {
         let mut root = RootView::with_sessions(vec![]);
         root.live = fake_live();
-        let devin = ProviderId("devin".into());
+        let provider = ProviderId("devin".into());
         root.live.providers.push(hisyocode_core::agent::ProviderInfo {
-            id: devin.clone(), ..root.live.providers[0].clone()
+            id: provider.clone(), ..root.live.providers[0].clone()
         });
-        let grouped = Model {
-            variants: [("low", false, "regular-low"), ("high", false, "regular-high"),
-                ("low", true, "priority-low"), ("high", true, "priority-high")]
-                .into_iter().map(|(effort, fast, id)| ModelVariant {
-                    id: id.into(), effort: Some(effort.into()), fast,
-                }).collect(),
-            default_effort: Some("low".into()),
-            ..model("regular-low", "Grouped", false)
+        let model = Model {
+            efforts: vec!["budget:3000".into()],
+            effort_labels: [("budget:3000".into(), "Deep thinking".into())].into(),
+            ..model("wire/model", "Example", false)
         };
-        catalog(&mut root, "devin", Location::Native, vec![grouped.clone()]);
+        catalog(&mut root, "devin", Location::Native, vec![model.clone()]);
         root.open_new_thread().unwrap();
         root.set_fresh_folder(std::env::temp_dir().display().to_string());
-        let row = ModelRow { provider: devin.clone(), model: grouped, favorite: false };
-        root.pick_model_effort(0, &row, 1);
-        assert_eq!(root.current_model_id().as_deref(), Some("regular-high"));
-        root.pick_model_fast(0, &row, "priority-high".into());
+        let row = ModelRow { provider: provider.clone(), model, favorite: false };
         root.pick_model_effort(0, &row, 0);
-        assert_eq!(root.current_effort().as_deref(), Some("low"));
-        let (provider, params) = root.fresh_start_params().unwrap();
-        assert_eq!(provider, devin);
-        assert_eq!(params.model.as_deref(), Some("priority-low"));
-        assert_eq!(params.effort, None);
+        let (selected_provider, params) = root.fresh_start_params().unwrap();
+        assert_eq!(selected_provider, provider);
+        assert_eq!(params.model.as_deref(), Some("wire/model"));
+        assert_eq!(params.effort.as_deref(), Some("budget:3000"));
+        assert_eq!(row.model.effort_label("budget:3000"), "Deep thinking");
     }
 
     #[test]

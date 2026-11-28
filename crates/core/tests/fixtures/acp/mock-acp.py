@@ -44,6 +44,38 @@ def notify_update(session_id, update):
     })
 
 
+def config_options(model, effort=None):
+    thinking_id, levels = {
+        "default-model": ("effort", [("low", "Light"), ("high", "Deep")]),
+        "reasoning-model": ("budget", [("budget=200", "Short"), ("budget=600", "Long")]),
+        "plain-model": (None, []),
+    }[model]
+    options = [{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": model,
+        "options": [
+            {"value": "default-model", "name": "Default"},
+            {"value": "reasoning-model", "name": "Reasoning"},
+            {"value": "plain-model", "name": "Plain"},
+        ],
+    }]
+    if thinking_id is not None:
+        options.append({
+            "id": thinking_id,
+            "name": "Thinking level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": effort or levels[0][0],
+            "options": [{"value": value, "name": name} for value, name in levels],
+        })
+    return options
+
+
+model = "default-model"
+effort = None
 prompt_active = None
 session_id = "sess-1"
 
@@ -79,38 +111,29 @@ while True:
             err(msg, -32602, "mcpServers is required")
             continue
         session_id = "sess-1"
-        ok(msg, {
-            "sessionId": session_id,
-            "configOptions": [
-                {
-                    "id": "model",
-                    "name": "Model",
-                    "category": "model",
-                    "type": "select",
-                    "currentValue": "default-model",
-                    "options": [{"value": "default-model", "name": "Default"}],
-                },
-                {
-                    "id": "effort",
-                    "name": "Thinking level",
-                    "category": "thought_level",
-                    "type": "select",
-                    "currentValue": "default",
-                    "options": [{"value": "high", "name": "High"}],
-                },
-            ],
-        })
+        ok(msg, {"sessionId": session_id, "configOptions": config_options(model, effort)})
     elif method == "session/resume":
         session_id = params.get("sessionId") or "sess-1"
         cwd = params.get("cwd")
         if not cwd or not str(cwd).startswith("/"):
             err(msg, -32602, "cwd must be an absolute path")
             continue
-        ok(msg, {"sessionId": session_id})
+        ok(msg, {"configOptions": config_options(model, effort)})
     elif method == "session/load":
         err(msg, -32601, "use session/resume in this mock")
     elif method == "session/set_config_option":
-        ok(msg, {})
+        config_id = params.get("configId")
+        value = params.get("value")
+        current = config_options(model, effort)
+        selected = next((option for option in current if option["id"] == config_id), None)
+        if selected is None or not any(choice["value"] == value for choice in selected["options"]):
+            err(msg, -32602, "option not advertised for current model")
+            continue
+        if config_id == "model":
+            model, effort = value, None
+        else:
+            effort = value
+        ok(msg, {"configOptions": config_options(model, effort)})
     elif method == "session/set_mode":
         ok(msg, {})
     elif method == "session/prompt":

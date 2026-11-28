@@ -1269,17 +1269,23 @@ fn collect_root(root: &ScanRoot, now: u128, budget: &mut usize) -> ScannedRoot {
 }
 
 pub fn detail(id: &str) -> Option<Agent> {
-    {
+    let chained = {
         let c = cache().lock().ok()?;
         // 連鎖が畳み込まれたエージェントは一覧側にある。先にそっちを見る
         if let Some(s) = c.last.iter().find(|s| s.id == id) {
             if s.chain.len() > 1 {
-                return merge_detail(s);
-            }
-            if s.path.starts_with("http") || (s.runtime == "agy" && s.path.ends_with(".db")) {
+                Some(s.clone())
+            } else if s.path.starts_with("http") || (s.runtime == "agy" && s.path.ends_with(".db")) {
                 return Some(s.clone());
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
+    if let Some(s) = chained {
+        return merge_detail(&s);
     }
     let (path, runtime, mtime, listed) = {
         let c = cache().lock().ok()?;
@@ -1352,6 +1358,15 @@ fn merge_detail(s: &Agent) -> Option<Agent> {
     out.logs.clear();
     out.files.clear();
     out.token_stats = TokenUse::default();
+    out.codex = CodexTrace {
+        non_interactive: parts.iter().all(|p| p.codex.non_interactive),
+        ..CodexTrace::default()
+    };
+    out.claude = ClaudeTrace {
+        non_interactive: parts.iter().all(|p| p.claude.non_interactive),
+        ..ClaudeTrace::default()
+    };
+    out.grok = GrokTrace::default();
     for p in &parts {
         out.turns.extend(p.turns.iter().cloned());
         out.logs.extend(p.logs.iter().cloned());
@@ -1365,7 +1380,44 @@ fn merge_detail(s: &Agent) -> Option<Agent> {
                 None => out.files.push(f.clone()),
             }
         }
+        if p.codex.agent_role.is_some() {
+            out.codex.agent_role.clone_from(&p.codex.agent_role);
+        }
+        if p.codex.effort.is_some() {
+            out.codex.effort = p.codex.effort.clone();
+        }
+        out.codex.context_max = out.codex.context_max.max(p.codex.context_max);
+        out.codex.saw_window |= p.codex.saw_window;
+        if p.codex.context_used.is_some() && p.codex.context_at >= out.codex.context_at {
+            out.codex.context_used = p.codex.context_used;
+            out.codex.context_at = p.codex.context_at;
+        }
+        out.codex.markers.extend(p.codex.markers.iter().cloned());
+        out.codex.extras.extend(p.codex.extras.iter().cloned());
+        out.codex.usages.extend(p.codex.usages.iter().cloned());
+
+        if p.claude.agent_type.is_some() {
+            out.claude.agent_type.clone_from(&p.claude.agent_type);
+        }
+        if p.claude.effort.is_some() {
+            out.claude.effort = p.claude.effort.clone();
+        }
+        if p.claude.context_used.is_some() && p.claude.context_at >= out.claude.context_at {
+            out.claude.context_used = p.claude.context_used;
+            out.claude.context_at = p.claude.context_at;
+        }
+        out.claude.markers.extend(p.claude.markers.iter().cloned());
+
+        out.grok.markers.extend(p.grok.markers.iter().cloned());
+        if p.grok.context_used > 0 {
+            out.grok.context_used = p.grok.context_used;
+        }
     }
+    out.codex.markers.sort_by_key(|m| m.at);
+    out.codex.extras.sort_by_key(|(at, _)| *at);
+    out.codex.usages.sort_by_key(|(at, _)| *at);
+    out.claude.markers.sort_by_key(|m| m.started_at);
+    out.grok.markers.sort_by_key(|m| m.started_at);
     out.turns.sort_by_key(|t| t.at);
     out.logs.sort_by_key(|l| l.at);
     if out.turns.len() > 500 {
@@ -2523,6 +2575,7 @@ fn scan_sqlite_walk(
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let mtime = c.mtime.max(wal_mtime);
+        let mut stale_hit: Option<Vec<Agent>> = None;
         if let Ok(cache) = cache().lock() {
             if let Some(hit) = cache.dbs.get(&key) {
                 if hit.mtime == mtime && hit.len == c.len {
@@ -2532,9 +2585,16 @@ fn scan_sqlite_walk(
                     }
                     continue;
                 }
+                stale_hit = Some(hit.agents.clone());
             }
         }
         if *budget == 0 {
+            if let Some(agents) = stale_hit {
+                for mut s in agents {
+                    touch_status(&mut s, now);
+                    out.push(s);
+                }
+            }
             continue;
         }
         *budget = budget.saturating_sub(1);
@@ -3430,7 +3490,7 @@ fn scan_devin_wsl(distro: &str, linux_db: &str, db_path: &Path, now: u128) -> Op
         .args([
             "-d",
             distro,
-            "--",
+            "--exec",
             "sqlite3",
             "-readonly",
             "-json",
@@ -3850,48 +3910,80 @@ fn opencode_message_usage(message: &Value) -> Option<TokenUsage> {
 
 /// Fill usage omitted by ACP from messages for a single owned OpenCode session.
 pub fn read_opencode_usage(path: &Path, session: &mut crate::session::Session) -> rusqlite::Result<()> {
-    use rusqlite::{Connection, OpenFlags};
-
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    opencode_usage_from(&conn, session)
+    let db = open_scan_db(path)?;
+    opencode_usage_from(&db.conn, session)
 }
 
 fn opencode_usage_from(conn: &rusqlite::Connection, session: &mut crate::session::Session) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "SELECT time_created, data FROM message WHERE session_id = ?1
-         AND time_created BETWEEN ?2 AND ?3 ORDER BY time_created",
+         AND (?2 IS NULL OR time_created >= ?2)
+         AND (?3 IS NULL OR time_created <= ?3)
+         ORDER BY time_created",
     )?;
-    let mut rows = stmt.query(rusqlite::params![session.id.0, session.started_at, session.updated_at])?;
-    let mut timeline = Vec::new();
+    let mut rows = stmt.query(rusqlite::params![
+        session.id.0,
+        session.started_at.map(|v| v as i64),
+        session.updated_at.map(|v| v as i64),
+    ])?;
+    let mut timeline: Vec<(u64, Option<TokenUsage>)> = Vec::new();
     while let Some(row) = rows.next()? {
-        let at: u64 = row.get(0)?;
+        let at: i64 = row.get(0)?;
+        let at = at.max(0) as u64;
         let data: String = row.get(1)?;
         if let Ok(message) = serde_json::from_str::<Value>(&data) {
-            if message.get("role").and_then(Value::as_str) == Some("assistant") {
+            let role = message.get("role").and_then(Value::as_str);
+            if role == Some("assistant") {
                 if let Some(usage) = opencode_message_usage(&message) {
-                    timeline.push((at, usage));
+                    timeline.push((at, Some(usage)));
                 }
+            } else if role == Some("user") {
+                timeline.push((at, None));
             }
         }
     }
     let mut last_context = None;
-    let mut turns = session.turns.iter_mut().peekable();
     let mut messages = timeline.into_iter().peekable();
-    while let Some(turn) = turns.next() {
-        let Some(start) = turn.started_at else { continue };
-        let end = turns.peek().and_then(|next| next.started_at);
+    let turn_count = session.turns.len();
+    for idx in 0..turn_count {
+        let Some(start) = session.turns[idx].started_at else {
+            continue;
+        };
+        let next_start = session.turns[idx + 1..]
+            .iter()
+            .find_map(|next| next.started_at);
+        let completed = session.turns[idx].completed_at;
         let mut usage: Option<TokenUsage> = None;
-        while let Some((at, next)) = messages.next_if(|(at, _)| end.is_none_or(|end| *at < end)) {
-            if at >= start && turn.completed_at.is_none_or(|end| at <= end) {
-                last_context = Some((at, next.input.saturating_add(next.cached_input).saturating_add(next.cache_write)));
+        while let Some(&(at, _)) = messages.peek() {
+            if next_start.is_some_and(|next| at >= next) {
+                break;
+            }
+            if completed.is_some_and(|end| at > end) {
+                break;
+            }
+            if at < start {
+                messages.next();
+                continue;
+            }
+            let is_user = messages.peek().is_some_and(|(_, u)| u.is_none());
+            if is_user && usage.is_some() {
+                break;
+            }
+            if let Some((at, Some(next))) = messages.next() {
+                last_context = Some((
+                    at,
+                    next.input
+                        .saturating_add(next.cached_input)
+                        .saturating_add(next.cache_write),
+                ));
                 usage.get_or_insert_with(TokenUsage::default).add(&next);
             }
         }
-        if turn.usage.is_none() {
+        if session.turns[idx].usage.is_none() {
             if let Some(usage) = &usage {
                 session.usage.add(usage);
             }
-            turn.usage = usage;
+            session.turns[idx].usage = usage;
         }
     }
     if let Some((at, used)) = last_context.filter(|_| session.context.is_none()) {
@@ -6750,7 +6842,7 @@ fn human_text(raw: &str) -> String {
                 .unwrap_or("");
             return human_text(inner);
         }
-        return String::new();
+        return t.to_string();
     }
     t.to_string()
 }
@@ -7029,7 +7121,7 @@ fn parse_time(v: Option<&Value>) -> Option<u64> {
 
 pub(crate) fn datetime_ms(s: &str) -> Option<u64> {
     let s = s.trim();
-    if s.len() < 19 {
+    if s.len() < 19 || !s.is_ascii() {
         return None;
     }
     let year: i64 = s.get(0..4)?.parse().ok()?;
@@ -7045,14 +7137,55 @@ pub(crate) fn datetime_ms(s: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    let millis = s.get(19..).and_then(|suffix| suffix.strip_prefix('.')).map_or(0, |fraction| {
-        fraction.bytes().take(3).zip([100, 10, 1])
-            .take_while(|(digit, _)| digit.is_ascii_digit())
+    let tail = s.get(19..).unwrap_or("");
+    let (millis, tz) = if let Some(after_dot) = tail.strip_prefix('.') {
+        let digits = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let fraction = &after_dot[..digits];
+        let ms = fraction
+            .bytes()
+            .take(3)
+            .zip([100, 10, 1])
             .map(|(digit, weight)| u64::from(digit - b'0') * weight)
-            .sum::<u64>()
-    });
-    let seconds = u64::try_from(days * 86400 + hour * 3600 + min * 60 + sec).ok()?;
+            .sum::<u64>();
+        (ms, &after_dot[digits..])
+    } else {
+        (0, tail)
+    };
+    let offset_secs = parse_tz_offset_secs(tz)?;
+    let utc_secs = days * 86400 + hour * 3600 + min * 60 + sec - offset_secs;
+    let seconds = u64::try_from(utc_secs).ok()?;
     seconds.checked_mul(1000)?.checked_add(millis)
+}
+
+fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
+    let tz = tz.trim();
+    if tz.is_empty() || tz.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let sign = if tz.starts_with('+') {
+        1i64
+    } else if tz.starts_with('-') {
+        -1i64
+    } else {
+        return None;
+    };
+    let rest = &tz[1..];
+    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+        (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+    } else if rest.len() == 4 {
+        (rest[0..2].parse::<i64>().ok()?, rest[2..4].parse::<i64>().ok()?)
+    } else if rest.len() == 2 {
+        (rest.parse::<i64>().ok()?, 0)
+    } else {
+        return None;
+    };
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
 }
 
 pub(crate) fn now_ms() -> u128 {
@@ -8918,6 +9051,19 @@ mod tests {
         assert_eq!(urlencoding_decode("a%20b"), "a b");
         // user_query の閉じタグが先に来る壊れた入力でも落ちない
         let _ = strip_wrapper("</user_query>先に来る<user_query>中身");
+    }
+
+    #[test]
+    fn datetime_ms_applies_timezone_offset_and_human_text_keeps_non_json_braces() {
+        assert_eq!(
+            datetime_ms("2026-01-02T09:00:00+09:00"),
+            datetime_ms("2026-01-02T00:00:00Z")
+        );
+        assert_eq!(
+            datetime_ms("2026-01-02T00:00:00-05:00"),
+            datetime_ms("2026-01-02T05:00:00Z")
+        );
+        assert_eq!(human_text("{not json} hello"), "{not json} hello");
     }
 }
 

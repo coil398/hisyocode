@@ -9,9 +9,9 @@ mod launch;
 pub use launch::{parse_launch, start, Launch, Running};
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -419,7 +419,18 @@ fn socket_config(max_frame_bytes: usize) -> WebSocketConfig {
         .max_frame_size(Some(max_frame_bytes))
 }
 
+const MAX_REJECT_THREADS: usize = 16;
+
+struct RejectGuard(Arc<AtomicUsize>);
+
+impl Drop for RejectGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn accept_loop(listener: TcpListener, inner: Arc<Inner>, conns: Arc<Mutex<Vec<JoinHandle<()>>>>) {
+    let rejecting = Arc::new(AtomicUsize::new(0));
     loop {
         if inner.stop.load(Ordering::SeqCst) {
             break;
@@ -430,12 +441,16 @@ fn accept_loop(listener: TcpListener, inner: Arc<Inner>, conns: Arc<Mutex<Vec<Jo
                 if inner.stop.load(Ordering::SeqCst) {
                     break;
                 }
+                let peer_ip = peer.ip();
+                let Some(permit) = try_permit(&inner, peer_ip) else {
+                    spawn_too_many(stream, &rejecting, &conns, inner.config.socket_timeout);
+                    continue;
+                };
                 if !prepare_socket(&stream, inner.config.socket_timeout) {
                     continue;
                 }
                 let inner = Arc::clone(&inner);
-                let peer = peer.ip();
-                let handle = thread::spawn(move || session(stream, peer, inner));
+                let handle = thread::spawn(move || session(stream, permit, inner));
                 lock(&conns).push(handle);
             }
             Err(err) => match err.kind() {
@@ -444,6 +459,54 @@ fn accept_loop(listener: TcpListener, inner: Arc<Inner>, conns: Arc<Mutex<Vec<Jo
             },
         }
     }
+}
+
+fn spawn_too_many(
+    mut stream: TcpStream,
+    rejecting: &Arc<AtomicUsize>,
+    conns: &Mutex<Vec<JoinHandle<()>>>,
+    socket_timeout: Duration,
+) {
+    if rejecting
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_REJECT_THREADS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let guard = RejectGuard(Arc::clone(rejecting));
+    let timeout = socket_timeout.min(Duration::from_millis(500));
+    let handle = thread::spawn(move || {
+        let _guard = guard;
+        if !prepare_socket(&stream, timeout) {
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        let mut filled = 0;
+        let deadline = Instant::now() + timeout;
+        while filled < buf.len() && Instant::now() < deadline {
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    filled += n;
+                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let res = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            TOO_MANY.len(),
+            TOO_MANY
+        );
+        let _ = stream.write_all(res.as_bytes());
+        let _ = stream.shutdown(Shutdown::Both);
+    });
+    lock(conns).push(handle);
 }
 
 fn prepare_socket(stream: &TcpStream, timeout: Duration) -> bool {
@@ -465,24 +528,21 @@ fn reap(conns: &Mutex<Vec<JoinHandle<()>>>) {
     lock(conns).extend(alive);
 }
 
-fn session(stream: TcpStream, peer: IpAddr, inner: Arc<Inner>) {
+fn session(stream: TcpStream, _permit: IpPermit, inner: Arc<Inner>) {
     let slot = Arc::new(Mutex::new(None));
-    let permit_slot = Arc::new(Mutex::new(None));
     let handshake = {
         let slot = Arc::clone(&slot);
-        let permit_slot = Arc::clone(&permit_slot);
         let inner = Arc::clone(&inner);
         let config = socket_config(inner.config.max_frame_bytes);
         accept_hdr_with_config(
             stream,
             move |request: &Request, response: Response| {
-                decide(&inner, &slot, peer, &permit_slot, request, response)
+                decide(&inner, &slot, request, response)
             },
             Some(config),
         )
     };
     let joined = lock(&slot).take();
-    let _permit = lock(&permit_slot).take();
     let socket = match handshake {
         Ok(socket) => socket,
         Err(_) => return,
@@ -511,15 +571,9 @@ fn try_permit(inner: &Arc<Inner>, ip: IpAddr) -> Option<IpPermit> {
 fn decide(
     inner: &Arc<Inner>,
     slot: &Mutex<Option<Joined>>,
-    peer: IpAddr,
-    permit_slot: &Mutex<Option<IpPermit>>,
     request: &Request,
     response: Response,
 ) -> Result<Response, ErrorResponse> {
-    match try_permit(inner, peer) {
-        Some(permit) => *lock(permit_slot) = Some(permit),
-        None => return Err(reject(StatusCode::TOO_MANY_REQUESTS, TOO_MANY)),
-    }
     let (room, role) = match classify(request) {
         Some(parsed) => parsed,
         None => return Err(reject(StatusCode::BAD_REQUEST, BAD_REQUEST)),

@@ -738,6 +738,7 @@ impl Settings {
         self.search_focused = false;
         self.focused_filter = None;
         self.jump_to = None;
+        self.error = None;
     }
 
     pub(crate) fn move_page(&mut self, delta: isize) {
@@ -833,6 +834,7 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
         nav = nav.children(Page::ALL.into_iter().map(|entry| {
             nav_item(format!("settings-nav-{}", entry.id()), entry.title(), entry == page, theme)
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                    root.hermes.editing = None;
                     root.settings.select_page(entry);
                     root.remember_settings_page();
                     root.focus = Focus::Settings;
@@ -847,6 +849,7 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
                 nav_item(format!("settings-result-{}", row.0), row.1, index == settings.search_index, theme)
                     .child(hint(page.title(), theme))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                        root.hermes.editing = None;
                         root.settings.jump(page, row.0);
                         root.remember_settings_page();
                         root.ensure_focus(cx).focus(window);
@@ -887,6 +890,7 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
                 .rounded(crate::theme::R_SM).border_1().bg(rgb(theme.bg[1]))
                 .border_color(rgb(if settings.search_focused { theme.ring } else { theme.line }))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, window, cx| {
+                    root.hermes.editing = None;
                     root.settings.focused_filter = None;
                     root.settings.search_focused = true;
                     root.focus = Focus::Settings;
@@ -919,9 +923,14 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
                         let _ = root.dispatch("settings.close");
                         cx.notify();
                     }))))
-            .when_some(root.last_error.as_ref(), |panel, error| {
-                panel.child(div().px_6().py_1().text_color(rgb(theme.danger)).child(error.clone()))
-            })
+            .when_some(
+                root.last_error
+                    .as_ref()
+                    .or_else(|| (page != Page::Sharing).then_some(root.settings.error.as_ref()).flatten()),
+                |panel, error| {
+                    panel.child(div().px_6().py_1().text_color(rgb(theme.danger)).child(error.clone()))
+                },
+            )
             .when_some(root.fill.status.as_deref(), |panel, status| {
                 panel.child(div().id("settings-command-result").px_6().py_1().max_h(px(100.)).overflow_y_scroll()
                     .child(crate::session_list::stacked_text(status, theme, None)))
@@ -1328,6 +1337,7 @@ fn collapsible_group(
             .debug_selector(move || selector.clone())
             .w_full().my_1()
             .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                root.hermes.editing = None;
                 if !root.settings.expanded_groups.remove(&id) {
                     root.settings.expanded_groups.insert(id.clone());
                 }
@@ -1346,6 +1356,7 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
         .flex().items_center().cursor_text().border_1().rounded(crate::theme::R_SM)
         .border_color(rgb(if active { theme.ring } else { theme.line }))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, _, window, cx| {
+            root.hermes.editing = None;
             root.settings.search_focused = false;
             root.settings.focused_filter = Some(id.clone());
             root.focus = Focus::Settings;
@@ -1379,7 +1390,7 @@ fn model_visibility_groups(
                 provider: ProviderId(provider.clone()),
                 model: model.to_owned(),
             };
-            let targets: Vec<_> = models.values().flat_map(|model| model.variant_ids().map(&target)).collect();
+            let targets: Vec<_> = models.keys().map(|id| target(id)).collect();
             let actions = div().flex().gap_2().my_1()
                 .children([(true, "すべて表示"), (false, "すべて隠す")].into_iter().map(|(visible, label)| {
                     let targets = targets.clone();
@@ -1398,10 +1409,10 @@ fn model_visibility_groups(
             };
             group = group.children(models.into_iter().filter(|(_, model)| {
                 model.name.to_lowercase().contains(&query)
-                    || model.variant_ids().any(|id| id.to_lowercase().contains(&query))
+                    || model.id.to_lowercase().contains(&query)
             }).map(|(key, model)| {
-                let targets: Vec<_> = model.variant_ids().map(&target).collect();
-                let hidden = prefs.is_catalog_model_hidden(model, &target);
+                let targets = [target(key)];
+                let hidden = prefs.is_catalog_model_hidden(model, target);
                 let name = model.display_name();
                 setting_row(name.to_owned(), "",
                     toggle_switch(format!("{id}-{key}"), name, !hidden, theme)
@@ -1617,7 +1628,7 @@ mod tests {
                         is_default: index == 0,
                         efforts: vec![],
                         default_effort: None,
-                        variants: Vec::new(),
+                        ..Model::default()
                     }).collect(),
                 }).collect();
             root

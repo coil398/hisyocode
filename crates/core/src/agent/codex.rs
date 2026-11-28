@@ -95,6 +95,13 @@ impl Adapter for CodexAdapter {
     }
 
     fn probe(&self) -> Availability {
+        #[cfg(windows)]
+        if let Some((path, prefix)) = crate::provider_login::native_cli("codex") {
+            return match version_of_args(&path, &prefix) {
+                Ok(version) => Availability::Ready { version },
+                Err(reason) => Availability::Broken { reason },
+            };
+        }
         match find_in_path("codex") {
             Some(path) => match version_of(&path) {
                 Ok(version) => Availability::Ready { version },
@@ -138,6 +145,7 @@ struct CodexLive {
     state: Arc<Mutex<LiveState>>,
     effort: Option<String>,
     location: Location,
+    events: Sender<AgentEvent>,
 }
 
 impl Live for CodexLive {
@@ -246,7 +254,17 @@ impl Live for CodexLive {
             pending
         };
         let result = decision_payload(&pending.method, decision, &pending.params);
-        self.rpc.respond(&pending.id, result).map_err(map_rpc)
+        self.rpc.respond(&pending.id, result).map_err(map_rpc)?;
+        let _ = self.events.send(AgentEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: Some(decision),
+        });
+        if lock(&self.state).pending.is_empty() {
+            let _ = self.events.send(AgentEvent::Status {
+                status: RunStatus::Running,
+            });
+        }
+        Ok(())
     }
 
     fn answer_input(
@@ -272,7 +290,17 @@ impl Live for CodexLive {
         }
         self.rpc
             .respond(&pending.id, user_input_response(answers))
-            .map_err(map_rpc)
+            .map_err(map_rpc)?;
+        let _ = self.events.send(AgentEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: Some(ApprovalDecision::Accept),
+        });
+        if lock(&self.state).pending.is_empty() {
+            let _ = self.events.send(AgentEvent::Status {
+                status: RunStatus::Running,
+            });
+        }
+        Ok(())
     }
 
     fn stop(&self) -> Result<(), AgentError> {
@@ -368,11 +396,16 @@ fn start_live(
             .unwrap_or_default(),
         Location::Native => Vec::new(),
     };
+    let (program, args) = if matches!(params.location, Location::Native) {
+        native_codex_command(vec!["app-server".into()])
+    } else {
+        ("codex".into(), vec!["app-server".into()])
+    };
     let launch = build_launch(
         &params.location,
         &CommandSpec {
-            program: "codex".into(),
-            args: vec!["app-server".into()],
+            program,
+            args,
             cwd: Some(cwd.clone()),
             env,
         },
@@ -428,7 +461,13 @@ fn start_live(
         .name("codex-rate".into())
         .spawn(move || read_rate_limits(rate_rpc, rate_events));
 
-    let live = CodexLive { rpc, state, effort: params.effort.clone(), location: params.location.clone() };
+    let live = CodexLive {
+        rpc,
+        state,
+        effort: params.effort.clone(),
+        location: params.location.clone(),
+        events,
+    };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.start_turn(prompt) {
             let _ = live.stop();
@@ -507,8 +546,20 @@ fn thread_open_params(params: &StartParams, cwd: &str) -> (&'static str, Value) 
         "sandbox": sandbox,
     });
     if !params.additional_folders.is_empty() {
+        let folders: Vec<String> = if matches!(params.location, Location::Wsl { .. }) {
+            params
+                .additional_folders
+                .iter()
+                .map(|dir| {
+                    super::location::location_cwd(dir, &params.location, HostOs::current())
+                        .unwrap_or_else(|_| dir.clone())
+                })
+                .collect()
+        } else {
+            params.additional_folders.clone()
+        };
         body["config"] = json!({
-            "sandbox_workspace_write": { "writable_roots": params.additional_folders }
+            "sandbox_workspace_write": { "writable_roots": folders }
         });
     }
     if let Some(model) = &params.model {
@@ -650,6 +701,9 @@ fn pump(
                         approval_id,
                         PendingApproval { id, method, params },
                     );
+                    let _ = events.send(AgentEvent::Status {
+                        status: RunStatus::WaitingApproval,
+                    });
                     let _ = events.send(AgentEvent::Approval { request });
                 } else {
                     let _ = rpc.respond_error(&id, -32601, "unsupported");
@@ -1036,9 +1090,27 @@ fn map_thread_status(params: &Value) -> Mapped {
         Some("idle") | Some("systemError") => Mapped::Event(AgentEvent::Status {
             status: RunStatus::Idle,
         }),
-        Some("active") => Mapped::Event(AgentEvent::Status {
-            status: RunStatus::Running,
-        }),
+        Some("active") => {
+            let waiting = params
+                .pointer("/status/activeFlags")
+                .or_else(|| params.get("activeFlags"))
+                .and_then(Value::as_array)
+                .is_some_and(|flags| {
+                    flags.iter().any(|flag| {
+                        matches!(
+                            flag.as_str(),
+                            Some("waitingOnApproval") | Some("waitingOnUserInput")
+                        )
+                    })
+                });
+            Mapped::Event(AgentEvent::Status {
+                status: if waiting {
+                    RunStatus::WaitingApproval
+                } else {
+                    RunStatus::Running
+                },
+            })
+        }
         _ => Mapped::Ignore,
     }
 }
@@ -1423,8 +1495,22 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn version_of(path: &PathBuf) -> Result<String, String> {
+fn native_codex_command(args: Vec<String>) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    if let Some((path, mut prefix)) = crate::provider_login::native_cli("codex") {
+        prefix.extend(args);
+        return (path.to_string_lossy().into_owned(), prefix);
+    }
+    ("codex".into(), args)
+}
+
+fn version_of(path: &std::path::Path) -> Result<String, String> {
+    version_of_args(path, &[])
+}
+
+fn version_of_args(path: &std::path::Path, prefix: &[String]) -> Result<String, String> {
     let output = crate::sys::cmd(path)
+        .args(prefix)
         .arg("--version")
         .output()
         .map_err(|err| err.to_string())?;
@@ -2119,7 +2205,13 @@ mod tests {
         let pump_state = Arc::clone(&state);
         let pump_tx = tx.clone();
         thread::spawn(move || pump(incoming, pump_rpc, pump_state, pump_tx));
-        let live = CodexLive { rpc, state, effort: None, location: Location::Native };
+        let live = CodexLive {
+            rpc,
+            state,
+            effort: None,
+            location: Location::Native,
+            events: tx,
+        };
         live.send("hello").unwrap();
         let approval = recv_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, AgentEvent::Approval { request } if request.id == "99")

@@ -123,18 +123,22 @@ fn bin(env_name: &str, fallback: &str) -> String {
 }
 
 pub(crate) fn program_path(program: &str) -> Option<std::path::PathBuf> {
-    let names = vec![program.to_string()];
     #[cfg(windows)]
     let names = if Path::new(program).extension().is_none() {
-        let mut names = names;
         let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
-        names.extend(extensions.split(';').chain([".PS1"])
+        let mut names: Vec<String> = extensions
+            .split(';')
+            .chain([".PS1"])
             .filter(|ext| ext.starts_with('.') && ext[1..].bytes().all(|c| c.is_ascii_alphanumeric()))
-            .map(|ext| format!("{program}{ext}")));
+            .map(|ext| format!("{program}{ext}"))
+            .collect();
+        names.push(program.to_string());
         names
     } else {
-        names
+        vec![program.to_string()]
     };
+    #[cfg(not(windows))]
+    let names = vec![program.to_string()];
     if Path::new(program).is_absolute() || program.contains('/') || program.contains('\\') {
         return names.into_iter().map(std::path::PathBuf::from).find(|path| path.is_file());
     }
@@ -205,7 +209,7 @@ mod tests {
         );
         assert_eq!(
             spec.args[4..],
-            ["--", "bash", "-lc", "'claude' 'auth' 'login'"]
+            ["--exec", "bash", "-lc", "'claude' 'auth' 'login'"]
         );
     }
 }
@@ -216,11 +220,12 @@ pub(crate) fn native_cli(program: &str) -> Option<(std::path::PathBuf, Vec<Strin
     let path = program_path(program)?;
     if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("exe")) {
         let name = path.file_stem()?.to_str()?;
-        if name.eq_ignore_ascii_case("cursor-agent") || name.eq_ignore_ascii_case("agent") {
+        let lower = name.to_ascii_lowercase();
+        if lower == "cursor-agent" || lower == "agent" {
             return cursor_native_target(&path);
         }
         let modules = path.parent()?.join("node_modules");
-        let package = match name {
+        let package = match lower.as_str() {
             "codex" => "@openai/codex",
             "claude" => "@anthropic-ai/claude-code",
             "opencode" if modules.join("@opencode/cli").is_dir() => "@opencode/cli",
@@ -231,7 +236,10 @@ pub(crate) fn native_cli(program: &str) -> Option<(std::path::PathBuf, Vec<Strin
         let manifest: serde_json::Value = serde_json::from_slice(
             &std::fs::read(package.join("package.json")).ok()?,
         ).ok()?;
-        let entry = manifest["bin"].as_str().or_else(|| manifest["bin"][name].as_str())?;
+        let entry = manifest["bin"]
+            .as_str()
+            .or_else(|| manifest["bin"][lower.as_str()].as_str())
+            .or_else(|| manifest["bin"][name].as_str())?;
         let script = package.join(entry);
         let node = program_path("node.exe")?;
         return script.is_file().then(|| (node, vec![script.to_string_lossy().into_owned()]));

@@ -36,7 +36,7 @@ pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_c
         use hisyocode_core::agent::location::Location;
         let data_home = match session.location.as_ref() {
             Some(Location::Wsl { distro }) => hisyocode_core::agent::location::wsl_home(distro).ok().map(|home| {
-                std::path::PathBuf::from(format!(r"\wsl.localhost\{}", distro))
+                std::path::PathBuf::from(format!(r"\\wsl.localhost\{}", distro))
                     .join(home.trim_start_matches('/')).join(".local/share")
             }),
             _ => Some(std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty())
@@ -162,6 +162,7 @@ pub(crate) fn session_detail(
     }
     for turn in &session.turns {
         let interrupted = interrupted_message_index(turn);
+        let editable = !session.id.0.starts_with('@');
         let mut items = turn.items.iter().enumerate()
             .filter(|(_, item)| shows_in_detail(item))
             .peekable();
@@ -169,7 +170,7 @@ pub(crate) fn session_detail(
             let key = (turn.index, index);
             let hit = find_hit == Some(key);
             if !tool_context_item(item) {
-                body = append_turn_item(body, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), cx);
+                body = append_turn_item(body, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), editable, cx);
                 continue;
             }
 
@@ -214,7 +215,7 @@ pub(crate) fn session_detail(
                         hit, find_query, theme, cx,
                     ))
                 } else {
-                    append_turn_item(group, turn.index, index, item, theme, hit, find_query, expanded, false, cx)
+                    append_turn_item(group, turn.index, index, item, theme, hit, find_query, expanded, false, editable, cx)
                 };
             }
             body = body.child(group);
@@ -242,6 +243,7 @@ fn append_turn_item<E: ParentElement>(
     find_query: Option<&str>,
     expanded: &BTreeSet<(u32, usize)>,
     interrupted: bool,
+    editable: bool,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -272,7 +274,7 @@ fn append_turn_item<E: ParentElement>(
             body.child(message_bubble(
                 mine,
                 is_short_message(&text),
-                speaker_row(speaker, &text, turn, item_index, mine, theme, cx),
+                speaker_row(speaker, &text, turn, item_index, mine && editable, theme, cx),
                 mark_hit(message_content(&text, key, theme, find_query), hit, theme),
                 theme,
             ))

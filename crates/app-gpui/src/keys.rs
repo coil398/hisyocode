@@ -80,12 +80,37 @@ pub fn lookup_for(keys: &str, focus: &str) -> Option<String> {
 }
 
 
-pub fn normalize(keys: &str) -> String {
-    let mut parts: Vec<String> = keys
+fn split_normalized_parts(keys: &str) -> Vec<String> {
+    let trimmed = keys.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed == "-" || trimmed == "+" {
+        return vec![trimmed.to_string()];
+    }
+    let (prefix, trailing_key) = if trimmed.ends_with(['-', '+']) {
+        let head = &trimmed[..trimmed.len() - 1];
+        if head.ends_with(['+', '-', ' ']) {
+            (head, Some(&trimmed[trimmed.len() - 1..]))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+    let mut parts: Vec<String> = prefix
         .split(['+', '-', ' '])
         .filter(|part| !part.is_empty())
         .map(|part| alias(&part.to_ascii_lowercase()))
         .collect();
+    if let Some(key) = trailing_key {
+        parts.push(key.to_string());
+    }
+    parts
+}
+
+pub fn normalize(keys: &str) -> String {
+    let mut parts = split_normalized_parts(keys);
     if parts.len() > 1 {
         let key = parts.pop().unwrap();
         parts.sort();
@@ -180,10 +205,11 @@ pub fn lookup_in_for(home: &Path, keys: &str, focus: &str) -> Option<String> {
 
 fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) -> Option<&'a str> {
     let normalized = normalize(keys);
-    if let Some(binding) = user.bindings.iter().find(|binding| normalize(&binding.keys) == normalized) {
-        if !focus.is_empty() && !hisyocode_core::keybindings::when_matches(binding.when.as_deref(), focus) {
-            return lookup_default(keys);
-        }
+    if let Some(binding) = user.bindings.iter().find(|binding| {
+        normalize(&binding.keys) == normalized
+            && (focus.is_empty()
+                || hisyocode_core::keybindings::when_matches(binding.when.as_deref(), focus))
+    }) {
         return (!binding.command.trim().is_empty()).then_some(binding.command.as_str());
     }
     if user.unassign.iter().any(|item| normalize(item) == normalized) {
@@ -194,8 +220,8 @@ fn assigned_command<'a>(user: &'a UserKeys, keys: &str, focus: &str) -> Option<&
 
 fn display_key(keys: &str) -> String {
     let normalized = normalize(keys);
-    let parts: Vec<String> = normalized.split('-').map(|part| {
-        match part {
+    let parts: Vec<String> = split_normalized_parts(&normalized).into_iter().map(|part| {
+        match part.as_str() {
             "cmd" => "⌘".into(),
             "ctrl" => "Ctrl".into(),
             "shift" if cfg!(target_os = "macos") => "⇧".into(),

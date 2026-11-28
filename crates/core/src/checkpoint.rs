@@ -55,11 +55,15 @@ fn save_at(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRe
 pub fn save_safety(repo: &Path, session: &SessionId) -> Result<CheckpointRef, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     let git_ref = format!(
-        "refs/hisyocode/checkpoints/{}/safety-{n}",
+        "refs/hisyocode/checkpoints/{}/safety-{millis}-{n}",
         sanitize_segment(&session.0)
     );
-    save_at(repo, git_ref, format!("hisyocode safety {n}"))
+    save_at(repo, git_ref, format!("hisyocode safety {millis}-{n}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,14 +77,21 @@ pub fn is_linked_worktree(cwd: &Path) -> bool {
     let git_dir = git(cwd, &["rev-parse", "--git-dir"]).ok();
     let common = git(cwd, &["rev-parse", "--git-common-dir"]).ok();
     match (git_dir, common) {
-        (Some(git_dir), Some(common)) => normalize_git_path(&git_dir) != normalize_git_path(&common),
+        (Some(git_dir), Some(common)) => {
+            normalize_git_path(cwd, &git_dir) != normalize_git_path(cwd, &common)
+        }
         _ => false,
     }
 }
 
-fn normalize_git_path(raw: &str) -> String {
-    let path = Path::new(raw);
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn normalize_git_path(cwd: &Path, raw: &str) -> String {
+    let raw_path = Path::new(raw);
+    let path = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
     let text = strip_verbatim(canonical).to_string_lossy().replace("\\", "/");
     if cfg!(windows) {
         text.to_ascii_lowercase()
@@ -152,12 +163,20 @@ pub fn diff(repo: &Path, from: &CheckpointRef, to: &CheckpointRef) -> Result<Vec
         if path.is_empty() {
             return Err(format!("numstat: {line}"));
         }
-        let additions = additions
-            .parse()
-            .map_err(|_| format!("numstat additions: {line}"))?;
-        let deletions = deletions
-            .parse()
-            .map_err(|_| format!("numstat deletions: {line}"))?;
+        let additions = if additions == "-" {
+            0
+        } else {
+            additions
+                .parse()
+                .map_err(|_| format!("numstat additions: {line}"))?
+        };
+        let deletions = if deletions == "-" {
+            0
+        } else {
+            deletions
+                .parse()
+                .map_err(|_| format!("numstat deletions: {line}"))?
+        };
         stats.push(DiffStat {
             path: PathBuf::from(path),
             additions,
@@ -259,7 +278,7 @@ impl Drop for TempIndex {
 
 
 /// Git に渡すパスから Windows の verbatim 接頭辞（`\\?\`）を外す。
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -926,5 +945,21 @@ mod tests {
         );
         assert_eq!(sh(repo, &["rev-parse", "HEAD"]), head);
         assert!(ahead_behind(repo).is_none());
+    }
+
+    #[test]
+    fn diff_handles_binary_numstat_without_error() {
+        let tmp = repo_on_main("binary-diff");
+        let repo = tmp.path();
+        let sid = SessionId("bin-s1".into());
+        let from = save(repo, &sid, 0).unwrap();
+        fs::write(repo.join("blob.bin"), [0u8, 1, 2, 0, 255]).unwrap();
+        let to = save(repo, &sid, 1).unwrap();
+        let stats = diff(repo, &from, &to).unwrap();
+        let blob = stats
+            .iter()
+            .find(|s| s.path == Path::new("blob.bin"))
+            .expect("binary entry missing");
+        assert_eq!((blob.additions, blob.deletions), (0, 0));
     }
 }

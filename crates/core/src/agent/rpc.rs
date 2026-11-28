@@ -60,6 +60,7 @@ pub enum Incoming {
 struct Pending {
     map: HashMap<u64, Sender<Result<Value, RpcError>>>,
     cancelled: HashSet<u64>,
+    closed: bool,
 }
 
 struct RpcShared {
@@ -90,7 +91,7 @@ impl RpcClient {
         let shared = Arc::new(RpcShared {
             style,
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(Pending { map: HashMap::new(), cancelled: HashSet::new() }),
+            pending: Mutex::new(Pending { map: HashMap::new(), cancelled: HashSet::new(), closed: false }),
             malformed: AtomicU64::new(0),
             unknown: AtomicU64::new(0),
             incoming_tx,
@@ -124,9 +125,6 @@ impl RpcClient {
         if method.contains('\n') {
             return Err(RpcError::Protocol { message: "method contains newline".into() });
         }
-        if self.shared.closed.load(Ordering::Acquire) {
-            return Err(RpcError::Closed);
-        }
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let line = encode(&OutReq {
             jsonrpc: jsonrpc_field(self.shared.style),
@@ -137,6 +135,9 @@ impl RpcClient {
         let (tx, rx) = mpsc::channel();
         {
             let mut pending = lock(&self.shared.pending);
+            if pending.closed {
+                return Err(RpcError::Closed);
+            }
             pending.map.insert(id, tx);
         }
         if let Err(err) = self.send_raw(&line) {
@@ -376,11 +377,13 @@ fn complete(shared: &RpcShared, id: u64, body: Result<Value, RpcError>) {
 }
 
 fn finish_closed(shared: &RpcShared, proc: &ChildProc, code: Option<i32>) {
-    if shared.closed.swap(true, Ordering::SeqCst) {
-        return;
-    }
     let waiters: Vec<_> = {
         let mut pending = lock(&shared.pending);
+        if pending.closed {
+            return;
+        }
+        pending.closed = true;
+        shared.closed.store(true, Ordering::SeqCst);
         pending.cancelled.clear();
         pending.map.drain().map(|(_, tx)| tx).collect()
     };

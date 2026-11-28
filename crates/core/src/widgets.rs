@@ -1077,21 +1077,39 @@ fn rss_link(cap: &str) -> String {
     if direct.starts_with("http") {
         return direct;
     }
-    for key in ["href=\"", "href='"] {
-        if let Some(i) = cap.find("<link") {
-            let end = cap.floor_char_boundary(cap.len().min(i + 400));
-            let slice = &cap[i..end];
-            if let Some(j) = slice.find(key) {
-                let rest = &slice[j + key.len()..];
-                let end = rest.find(|c| c == '"' || c == '\'' || c == ' ' || c == '>').unwrap_or(rest.len());
-                let u = rest[..end].trim();
+    let mut search = cap;
+    while let Some(i) = search.find("<link") {
+        let after = &search[i + "<link".len()..];
+        let next_ch = after.chars().next();
+        if !matches!(next_ch, Some(' ' | '\t' | '\r' | '\n' | '>' | '/')) {
+            search = after;
+            continue;
+        }
+        let tag_end = after.find('>').unwrap_or(after.len().min(400));
+        let tag = &after[..tag_end];
+        for key in ["href=\"", "href='"] {
+            if let Some(j) = tag.find(key) {
+                let quote = &key[key.len() - 1..];
+                let rest = &tag[j + key.len()..];
+                let end = rest.find(quote).unwrap_or(rest.len());
+                let u = decode_xml_entities(rest[..end].trim());
                 if u.starts_with("http") {
-                    return u.replace("&", "&");
+                    return u;
                 }
             }
         }
+        search = &after[tag_end..];
     }
     String::new()
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
@@ -1107,19 +1125,15 @@ fn between(s: &str, a: &str, b: &str) -> String {
         return String::new();
     };
     let rest = &s[i + a.len()..];
-    let rest = rest
-        .strip_prefix("<![CDATA[")
-        .and_then(|r| r.strip_suffix("]]>").or(Some(r)))
-        .unwrap_or(rest);
     let end = rest
         .find(b)
         .unwrap_or_else(|| rest.floor_char_boundary(rest.len().min(240)));
-    rest[..end]
-        .replace("&", "&")
-        .replace("<", "<")
-        .replace(">", ">")
-        .trim()
-        .into()
+    let inner = rest[..end].trim();
+    let inner = inner
+        .strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>").or(Some(r)))
+        .unwrap_or(inner);
+    decode_xml_entities(inner).trim().into()
 }
 
 fn calendar() -> Vec<CalItem> {
@@ -1649,18 +1663,20 @@ pub fn google_login() -> Result<String, String> {
         return Ok("このMacのカレンダーとメールでつなぎました".into());
     }
     let (verifier, challenge) = crate::oauth::pkce();
+    let state = crate::oauth::random_state();
     let port = crate::oauth::GOOGLE_PORT;
     let redirect = crate::oauth::GOOGLE_REDIRECT;
     let scope = "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email";
     let url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&code_challenge={}&code_challenge_method=S256&state={}",
         crate::oauth::urlenc(&cid),
         crate::oauth::urlenc(redirect),
         crate::oauth::urlenc(scope),
-        crate::oauth::urlenc(&challenge)
+        crate::oauth::urlenc(&challenge),
+        crate::oauth::urlenc(&state)
     );
     crate::oauth::open_url(&url);
-    let code = crate::oauth::listen_code(port, Duration::from_secs(180))?;
+    let code = crate::oauth::listen_code_with_state(port, Duration::from_secs(180), Some(&state))?;
     let mut body = format!(
         "code={}&client_id={}&redirect_uri={}&grant_type=authorization_code&code_verifier={}",
         code,
@@ -1720,15 +1736,17 @@ pub fn notion_login() -> Result<String, String> {
         }
         return Err("NEED_NOTION_OAUTH".into());
     }
+    let state = crate::oauth::random_state();
     let port = crate::oauth::NOTION_PORT;
     let redirect = crate::oauth::NOTION_REDIRECT;
     let url = format!(
-        "https://api.notion.com/v1/oauth/authorize?client_id={}&response_type=code&owner=user&redirect_uri={}",
+        "https://api.notion.com/v1/oauth/authorize?client_id={}&response_type=code&owner=user&redirect_uri={}&state={}",
         crate::oauth::urlenc(&cid),
-        crate::oauth::urlenc(redirect)
+        crate::oauth::urlenc(redirect),
+        crate::oauth::urlenc(&state)
     );
     crate::oauth::open_url(&url);
-    let code = crate::oauth::listen_code(port, Duration::from_secs(180))?;
+    let code = crate::oauth::listen_code_with_state(port, Duration::from_secs(180), Some(&state))?;
     let body = format!(
         r#"{{"grant_type":"authorization_code","code":"{}","redirect_uri":"{}"}}"#,
         code, redirect
@@ -1823,17 +1841,19 @@ pub fn slack_login() -> Result<String, String> {
         }
         return Err("NEED_SLACK_OAUTH".into());
     }
+    let state = crate::oauth::random_state();
     let port = crate::oauth::SLACK_PORT;
     let redirect = crate::oauth::SLACK_REDIRECT;
     let scope = "search:read,im:read,im:history,mpim:read,mpim:history,users:read";
     let url = format!(
-        "https://slack.com/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}",
+        "https://slack.com/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
         crate::oauth::urlenc(&cid),
         crate::oauth::urlenc(scope),
-        crate::oauth::urlenc(redirect)
+        crate::oauth::urlenc(redirect),
+        crate::oauth::urlenc(&state)
     );
     crate::oauth::open_url(&url);
-    let code = crate::oauth::listen_code(port, Duration::from_secs(180))?;
+    let code = crate::oauth::listen_code_with_state(port, Duration::from_secs(180), Some(&state))?;
     let body = format!(
         "client_id={}&client_secret={}&code={}&redirect_uri={}",
         crate::oauth::urlenc(&cid),
@@ -2148,5 +2168,27 @@ mod tests {
             }]
         });
         assert_eq!(spark_closes(&it), vec![100.0, 102.5, 99.0]);
+    }
+
+    #[test]
+    fn rss_link_and_between_decode_entities_and_cdata() {
+        assert_eq!(
+            between("<title><![CDATA[A &amp; B]]></title>", "<title>", "</title>"),
+            "A & B"
+        );
+        assert_eq!(
+            between(
+                "<title>1 &lt; 2 &amp; &quot;3&quot; &#39;x&#39;</title>",
+                "<title>",
+                "</title>"
+            ),
+            "1 < 2 & \"3\" 'x'"
+        );
+        assert_eq!(
+            rss_link(
+                "<item><link rel=\"alternate\" href=\"https://example.com/a?x=1&amp;y=2\"/></item>"
+            ),
+            "https://example.com/a?x=1&y=2"
+        );
     }
 }

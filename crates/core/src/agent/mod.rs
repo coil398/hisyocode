@@ -13,6 +13,7 @@ mod supervisor;
 pub mod codex;
 pub mod claude;
 pub mod acp;
+mod acp_config;
 pub mod opencode;
 pub mod agy;
 pub mod grok;

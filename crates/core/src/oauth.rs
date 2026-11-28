@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 
 /// Google Cloud SDK の公開クライアント。Gmail/Calendar ではブロックされる。
 const GOOGLE_GCLOUD: &str = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com";
@@ -65,15 +66,16 @@ fn oauth_path() -> PathBuf {
 }
 
 pub fn load_file() -> OAuthFile {
-    let raw = fs::read_to_string(oauth_path()).unwrap_or_default();
+    let raw = std::fs::read_to_string(oauth_path()).unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
 fn save_file(f: &OAuthFile) -> Result<(), String> {
-    if let Some(d) = oauth_path().parent() {
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    fs::write(oauth_path(), serde_json::to_string_pretty(f).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let path = oauth_path();
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
+    crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(f).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
 }
 
 fn env_first(runtime: &str, baked: Option<&str>) -> String {
@@ -303,36 +305,28 @@ fn take_token(s: &str, prefixes: &[&str]) -> Option<String> {
 }
 
 pub fn pkce() -> (String, String) {
-    let raw = crate::sys::cmd("openssl")
-        .args(["rand", "-base64", "32"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| format!("{}", now_bits()));
-    let verifier = b64url(raw.as_bytes());
-    let hash = crate::sys::cmd("openssl")
-        .args(["dgst", "-binary", "-sha256"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()
-        .and_then(|mut c| {
-            if let Some(mut i) = c.stdin.take() {
-                let _ = i.write_all(verifier.as_bytes());
-            }
-            c.wait_with_output().ok()
-        });
-    let challenge = hash
-        .map(|o| b64url(&o.stdout))
-        .unwrap_or_else(|| verifier.clone());
+    let mut raw = [0u8; 32];
+    if crate::bridge::read_entropy(&mut raw).is_none() {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        raw[..16].copy_from_slice(a.as_bytes());
+        raw[16..].copy_from_slice(b.as_bytes());
+    }
+    let verifier = b64url(&raw);
+    let hash = Sha256::digest(verifier.as_bytes());
+    let challenge = b64url(&hash);
     (verifier, challenge)
 }
 
-fn now_bits() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
+pub fn random_state() -> String {
+    let mut raw = [0u8; 24];
+    if crate::bridge::read_entropy(&mut raw).is_none() {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        raw[..16].copy_from_slice(a.as_bytes());
+        raw[16..].copy_from_slice(&b.as_bytes()[..8]);
+    }
+    b64url(&raw)
 }
 
 fn b64url(b: &[u8]) -> String {
@@ -363,6 +357,14 @@ pub fn open_url(url: &str) {
 }
 
 pub fn listen_code(port: u16, timeout: Duration) -> Result<String, String> {
+    listen_code_with_state(port, timeout, None)
+}
+
+pub fn listen_code_with_state(
+    port: u16,
+    timeout: Duration,
+    expected_state: Option<&str>,
+) -> Result<String, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             "前のログインが残っています。やめるを押してから、もう一度。".into()
@@ -392,11 +394,25 @@ pub fn listen_code(port: u16, timeout: Duration) -> Result<String, String> {
     let req = String::from_utf8_lossy(&buf[..n]);
     let first = req.lines().next().unwrap_or("");
     let qs = first.split(' ').nth(1).unwrap_or("").split('?').nth(1).unwrap_or("");
-    let code = qs
-        .split('&')
-        .find_map(|p| p.strip_prefix("code="))
-        .unwrap_or("")
-        .to_string();
+    let mut code = String::new();
+    let mut state_param = String::new();
+    for p in qs.split('&') {
+        if let Some(v) = p.strip_prefix("code=") {
+            code = v.to_string();
+        } else if let Some(v) = p.strip_prefix("state=") {
+            state_param = v.to_string();
+        }
+    }
+    if let Some(expected) = expected_state {
+        let got = urldec(&state_param);
+        let matched = got.len() == expected.len()
+            && bool::from(got.as_bytes().ct_eq(expected.as_bytes()));
+        if !matched {
+            let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n状態が一致しません。もう一度やり直してください。";
+            let _ = stream.write_all(html.as_bytes());
+            return Err("状態が一致しません（やり直してください）".into());
+        }
+    }
     let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、HISYOCODE に戻ってください。";
     let _ = stream.write_all(html.as_bytes());
     if code.is_empty() {
@@ -445,17 +461,22 @@ pub fn urlenc(s: &str) -> String {
 }
 
 pub fn curl_post(url: &str, headers: &[(&str, &str)], body: &str) -> Result<String, String> {
-    let mut cmd = crate::sys::cmd("curl");
-    cmd.args(["-sSL", "--max-time", "12", url, "-d", body]);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client.post(url).body(body.to_string());
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        req = req.header("Content-Type", "application/x-www-form-urlencoded");
+    }
     for (k, v) in headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
+        req = req.header(*k, *v);
     }
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if stdout.is_empty() && !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into());
-    }
-    Ok(stdout)
+    let resp = req.send().map_err(|e| e.to_string())?;
+    resp.text().map_err(|e| e.to_string())
 }
 
 pub fn b64(s: &str) -> String {
@@ -463,23 +484,26 @@ pub fn b64(s: &str) -> String {
 }
 
 pub fn b64_bytes(b: &[u8]) -> String {
-    let mut child = match crate::sys::cmd("openssl")
-        .args(["base64", "-A"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return String::new(),
-    };
-    if let Some(mut i) = child.stdin.take() {
-        let _ = i.write_all(b);
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for chunk in b.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[b2 & 0x3f] as char
+        } else {
+            '='
+        });
     }
-    child
-        .wait_with_output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    out
 }
 
 #[cfg(test)]
@@ -521,8 +545,11 @@ mod tests {
         assert!(parse_google_json(blocked).is_none());
     }
 
+    static LISTEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cancel_unblocks_listen() {
+        let _guard = LISTEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_listen();
         let h = std::thread::spawn(|| listen_code(4789, Duration::from_secs(8)));
         std::thread::sleep(Duration::from_millis(120));
@@ -549,5 +576,74 @@ mod tests {
         let _ = urldec("%2");
         assert_eq!(urldec("%E3%81%82"), "あ");
         assert_eq!(urldec("a+b"), "a b");
+    }
+
+    #[test]
+    fn b64_and_pkce_match_rfc4648() {
+        assert_eq!(b64(""), "");
+        assert_eq!(b64("f"), "Zg==");
+        assert_eq!(b64("fo"), "Zm8=");
+        assert_eq!(b64("foo"), "Zm9v");
+        assert_eq!(b64("foobar"), "Zm9vYmFy");
+        let (verifier, challenge) = pkce();
+        assert!(verifier.len() >= 43);
+        assert!(!verifier.contains(['+', '/', '=']));
+        assert!(!challenge.contains(['+', '/', '=']));
+        let expected = b64url(&Sha256::digest(verifier.as_bytes()));
+        assert_eq!(challenge, expected);
+    }
+
+    #[test]
+    fn listen_code_with_state_rejects_mismatch_and_accepts_match() {
+        let _guard = LISTEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        fn pick_port() -> u16 {
+            TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        }
+
+        fn send_callback(port: u16, req: &str) -> String {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut stream = loop {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("connect failed: {err}"),
+                }
+            };
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            resp
+        }
+
+        reset_listen();
+        let bad_port = pick_port();
+        let h_bad = std::thread::spawn(move || {
+            listen_code_with_state(bad_port, Duration::from_secs(5), Some("expected-state"))
+        });
+        let bad_resp = send_callback(
+            bad_port,
+            "GET /callback?code=bad&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(bad_resp.starts_with("HTTP/1.1 400 "), "{bad_resp}");
+        assert!(h_bad.join().unwrap().is_err());
+
+        reset_listen();
+        let ok_port = pick_port();
+        let h_ok = std::thread::spawn(move || {
+            listen_code_with_state(ok_port, Duration::from_secs(5), Some("expected-state"))
+        });
+        let ok_resp = send_callback(
+            ok_port,
+            "GET /callback?code=ok-code&state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(ok_resp.starts_with("HTTP/1.1 200 "), "{ok_resp}");
+        assert_eq!(h_ok.join().unwrap().unwrap(), "ok-code");
     }
 }

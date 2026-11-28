@@ -329,6 +329,42 @@ impl RootView {
         })?;
         if id == 0 {
             self.record_recent_folder(&draft.location, draft.remote.as_deref(), &draft.folder);
+        } else if self.new_thread.open && self.new_thread.workspace == Some(id) {
+            let target_changed =
+                self.new_thread.remote != draft.remote || self.new_thread.location != draft.location;
+            let cwd_changed = self.new_thread.cwd != draft.folder;
+            let previous_provider = self.composer_provider();
+            self.new_thread.remote = draft.remote.clone();
+            self.new_thread.location = draft.location.clone();
+            self.new_thread.cwd = draft.folder.clone();
+            if target_changed || cwd_changed {
+                self.new_thread.worktree = None;
+                self.new_thread.worktree_base = None;
+                self.new_thread.worktree_branch = None;
+                self.new_thread.prepared_worktree = None;
+            }
+            if target_changed
+                || self.composer_provider() != previous_provider
+                || self
+                    .composer
+                    .model
+                    .as_deref()
+                    .is_some_and(|model_id| !self.current_model_exists(model_id))
+            {
+                self.composer.set_model(None);
+                self.composer.effort = None;
+            }
+            if target_changed {
+                if let Some(remote) = self
+                    .remotes
+                    .iter_mut()
+                    .find(|item| Some(&item.remote.id) == self.new_thread.remote.as_ref())
+                {
+                    remote.refresh_models();
+                } else {
+                    crate::root::model_catalog::request_refresh(false);
+                }
+            }
         }
         self.workspace_editor = None;
         Ok(())

@@ -80,6 +80,9 @@ impl Panel {
     }
 
     fn close(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.tabs.len() {
+            return Ok(());
+        }
         let mut tab = self.tabs.remove(index);
         self.active =
             (self.active - usize::from(index < self.active)).min(self.tabs.len().saturating_sub(1));
@@ -447,6 +450,7 @@ impl RootView {
                             .children(panel.tabs.iter().enumerate().map(|(index, tab)| {
                                 let key = key.clone();
                                 let close_key = key.clone();
+                                let tab_id = tab.id;
                                 div()
                                     .id(("terminal-tab", tab.id))
                                     .flex()
@@ -473,10 +477,16 @@ impl RootView {
                                                         .projects
                                                         .get_mut(&key)
                                                     {
-                                                        panel.active = index;
-                                                        this.focus = Focus::Terminal;
-                                                        this.ensure_focus(cx).focus(window);
-                                                        cx.notify();
+                                                        if let Some(index) = panel
+                                                            .tabs
+                                                            .iter()
+                                                            .position(|item| item.id == tab_id)
+                                                        {
+                                                            panel.active = index;
+                                                            this.focus = Focus::Terminal;
+                                                            this.ensure_focus(cx).focus(window);
+                                                            cx.notify();
+                                                        }
                                                     }
                                                 },
                                             )),
@@ -495,12 +505,18 @@ impl RootView {
                                                     .projects
                                                     .get_mut(&close_key)
                                                 {
-                                                    let result = panel.close(index);
-                                                    if !panel.open {
-                                                        this.focus_composer();
+                                                    if let Some(index) = panel
+                                                        .tabs
+                                                        .iter()
+                                                        .position(|item| item.id == tab_id)
+                                                    {
+                                                        let result = panel.close(index);
+                                                        if !panel.open {
+                                                            this.focus_composer();
+                                                        }
+                                                        this.last_error = result.err();
+                                                        cx.notify();
                                                     }
-                                                    this.last_error = result.err();
-                                                    cx.notify();
                                                 }
                                             }),
                                         ),

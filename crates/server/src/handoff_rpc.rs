@@ -35,15 +35,19 @@ pub fn dispatch<B: Backend>(backend: &B, id: String, body: Value) -> RpcResponse
         return fail(id, "unknown thread");
     };
     let mut caps = Capabilities::none();
-    if incoming.fork == Some(true) {
-        caps.fork = true;
-    } else if let Some(supervisor) = backend.supervisor() {
-        if let Some(info) = supervisor
-            .providers()
-            .into_iter()
-            .find(|info| info.id.0 == incoming.provider)
-        {
-            caps = info.capabilities;
+    match incoming.fork {
+        Some(true) => caps.fork = true,
+        Some(false) => caps.fork = false,
+        None => {
+            if let Some(supervisor) = backend.supervisor() {
+                if let Some(info) = supervisor
+                    .providers()
+                    .into_iter()
+                    .find(|info| info.id.0 == incoming.provider)
+                {
+                    caps = info.capabilities;
+                }
+            }
         }
     }
     let budget = Budget {
@@ -88,6 +92,26 @@ mod tests {
         let body = response.body.unwrap();
         assert_eq!(body["kind"], "handoff");
         assert_eq!(body["parent"], "codex/s1");
+        assert_eq!(body["forkFromNativeId"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn handoff_plan_respects_explicit_fork_false() {
+        let mut backend = MemoryBackend::new();
+        backend.insert_session(fixture_session("s1", "fix typo", AgentKind::Codex));
+        let mut loopback = Loopback::new(backend);
+        let response = loopback.call(RpcRequest {
+            id: "h-false".into(),
+            method: "threads.handoff".into(),
+            body: serde_json::json!({
+                "key": "codex/s1",
+                "provider": "codex",
+                "fork": false
+            }),
+        });
+        assert_eq!(response.error, None);
+        let body = response.body.unwrap();
+        assert_eq!(body["kind"], "handoff");
         assert_eq!(body["forkFromNativeId"], serde_json::Value::Null);
     }
 }

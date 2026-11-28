@@ -41,18 +41,30 @@ impl PrWatch {
             .map(|c| c.name.clone())
             .collect();
         let failed_count = failed.len();
-        let event = match self.last.take() {
-            None if pending == 0 => Some(WatchEvent::ChecksDone { passed, failed }),
-            None => None,
-            Some((old_pending, _, _)) if pending == 0 && old_pending > 0 => {
-                Some(WatchEvent::ChecksDone { passed, failed })
-            }
-            Some((_, _, old_review)) if old_review != status.review_decision => Some(
-                WatchEvent::ReviewChanged(status.review_decision.clone().unwrap_or_default()),
+        let prev = self.last.take();
+        let (event, next_review) = match prev {
+            None if pending == 0 => (
+                Some(WatchEvent::ChecksDone { passed, failed }),
+                status.review_decision.clone(),
             ),
-            Some(_) => None,
+            None => (None, status.review_decision.clone()),
+            Some((old_pending, _, old_review)) if pending == 0 && old_pending > 0 => (
+                Some(WatchEvent::ChecksDone { passed, failed }),
+                if old_review != status.review_decision {
+                    old_review
+                } else {
+                    status.review_decision.clone()
+                },
+            ),
+            Some((_, _, old_review)) if old_review != status.review_decision => (
+                Some(WatchEvent::ReviewChanged(
+                    status.review_decision.clone().unwrap_or_default(),
+                )),
+                status.review_decision.clone(),
+            ),
+            Some(_) => (None, status.review_decision.clone()),
         };
-        self.last = Some((pending, failed_count, status.review_decision.clone()));
+        self.last = Some((pending, failed_count, next_review));
         event
     }
 }

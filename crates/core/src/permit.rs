@@ -148,10 +148,13 @@ fn find_ranked(runtime: &str, session: &str, cwd: &str) -> Result<Vec<(i32, Proc
         }
         if !cwd.is_empty() {
             if let Some(pc) = proc_cwd(pid) {
-                let pc = pc.trim_end_matches('/').to_string();
-                if pc == cwd {
+                let pc_trim = pc.trim_end_matches('/');
+                let cwd_trim = cwd.trim_end_matches('/');
+                let pc_path = Path::new(pc_trim);
+                let cwd_path = Path::new(cwd_trim);
+                if pc_path == cwd_path {
                     score += 8;
-                } else if pc.starts_with(cwd) || cwd.starts_with(&pc) {
+                } else if pc_path.starts_with(cwd_path) || cwd_path.starts_with(pc_path) {
                     score += 3;
                 }
             }
@@ -246,12 +249,29 @@ fn set_claude_mode(home: &Path, mode: &str) -> Result<(), String> {
         serde_json::json!({})
     };
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("defaultMode".into(), serde_json::Value::String(mode.into()));
+        let perms = obj
+            .entry("permissions")
+            .or_insert_with(|| serde_json::json!({}));
+        if !perms.is_object() {
+            *perms = serde_json::json!({});
+        }
+        if let Some(perms_obj) = perms.as_object_mut() {
+            perms_obj.insert("defaultMode".into(), serde_json::Value::String(mode.into()));
+        }
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(path, serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn is_toml_key(line: &str, key: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix(key) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.starts_with('=')
 }
 
 fn set_codex_mode(home: &Path, mode: &str) -> Result<(), String> {
@@ -261,21 +281,31 @@ fn set_codex_mode(home: &Path, mode: &str) -> Result<(), String> {
     let path = home.join(".codex/config.toml");
     let raw = fs::read_to_string(&path).unwrap_or_default();
     let line = format!("approval_policy = \"{mode}\"");
-    let next = if raw.lines().any(|l| l.trim_start().starts_with("approval_policy")) {
-        raw.lines()
-            .map(|l| {
-                if l.trim_start().starts_with("approval_policy") {
-                    line.clone()
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else if raw.trim().is_empty() {
-        line
+    let lines: Vec<&str> = raw.lines().collect();
+    let first_section = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .unwrap_or(lines.len());
+    let mut replaced = false;
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    for (idx, l) in lines.iter().enumerate() {
+        if idx < first_section && is_toml_key(l, "approval_policy") {
+            if !replaced {
+                out.push(line.clone());
+                replaced = true;
+            }
+        } else {
+            out.push((*l).to_string());
+        }
+    }
+    if !replaced {
+        let insert_at = first_section.min(out.len());
+        out.insert(insert_at, line);
+    }
+    let next = if out.is_empty() {
+        String::new()
     } else {
-        format!("{}\n{line}\n", raw.trim_end())
+        format!("{}\n", out.join("\n"))
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;

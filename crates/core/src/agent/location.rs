@@ -577,7 +577,7 @@ pub fn which_launch(distro: &str, program: &str, login_path: Option<&str>) -> Re
         vec![
             "-d".to_string(),
             distro.to_string(),
-            "--".to_string(),
+            "--exec".to_string(),
             "sh".to_string(),
             "-lc".to_string(),
             format!("command -v {program}"),
@@ -633,7 +633,7 @@ pub fn wsl_shell_launch(distro: &str, cwd: &str, cmdline: &str) -> Result<Launch
     let cwd = location_cwd(cwd, &Location::Wsl { distro: distro.to_string() }, HostOs::Windows)?;
     let mut args = vec!["-d".to_string(), distro.to_string(), "--cd".to_string(), cwd];
     if !cmdline.is_empty() {
-        args.push("--".to_string());
+        args.push("--exec".to_string());
         args.push("bash".to_string());
         args.push("-lc".to_string());
         args.push(cmdline.to_string());
@@ -1536,7 +1536,7 @@ mod tests {
             vec![
                 "-d".to_string(),
                 "Ubuntu".to_string(),
-                "--".to_string(),
+                "--exec".to_string(),
                 "sh".to_string(),
                 "-lc".to_string(),
                 "command -v codex".to_string(),
@@ -1653,7 +1653,7 @@ mod tests {
                 "Ubuntu".to_string(),
                 "--cd".to_string(),
                 "/home/me/proj".to_string(),
-                "--".to_string(),
+                "--exec".to_string(),
                 "bash".to_string(),
                 "-lc".to_string(),
                 "claude --model 'x'".to_string(),

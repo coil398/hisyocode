@@ -6,7 +6,7 @@
 //!
 //! - `PermissionMode::FullAccess` のときだけ `--always-approve` を `stdio` の前に付ける。
 //!   ほかのモードは承認要求を ACP の session/request_permission で受ける。
-//! - モデルと推論の強さは `agent` の `--model` / `--reasoning-effort` で渡す。
+//! - モデルと推論の強さは ACP セッションの選択肢を使う。
 //! - fork と利用上限イベントは ACP に無いので false。
 //!
 //! 認証は利用者が `grok login` で済ませる。認証ファイルは読まない。
@@ -18,14 +18,6 @@ use std::sync::mpsc::Sender;
 
 pub fn cli_args(params: &StartParams) -> Vec<String> {
     let mut args: Vec<String> = vec!["agent".into(), "--no-leader".into()];
-    if let Some(model) = params.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        args.push("--model".into());
-        args.push(model.into());
-    }
-    if let Some(effort) = params.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-        args.push("--reasoning-effort".into());
-        args.push(effort.into());
-    }
     if matches!(params.permission_mode, PermissionMode::FullAccess) {
         args.push("--always-approve".into());
     }
@@ -93,16 +85,16 @@ mod tests {
     use crate::session::PermissionMode;
     use std::path::PathBuf;
 
-    fn params(mode: PermissionMode, model: Option<&str>, effort: Option<&str>) -> crate::agent::StartParams {
+    fn params(mode: PermissionMode) -> crate::agent::StartParams {
         crate::agent::StartParams {
             cwd: PathBuf::from("/tmp/example"),
             additional_folders: Vec::new(),
-            model: model.map(Into::into),
+            model: None,
             permission_mode: mode,
             initial_prompt: None,
             resume_native_id: None,
             fork_from_native_id: None,
-            effort: effort.map(Into::into),
+            effort: None,
             location: Default::default(),
         }
     }
@@ -119,15 +111,15 @@ mod tests {
     #[test]
     fn args_put_options_before_stdio() {
         assert_eq!(
-            cli_args(&params(PermissionMode::Supervised, None, None)),
+            cli_args(&params(PermissionMode::Supervised)),
             ["agent", "--no-leader", "stdio"]
         );
         assert_eq!(
-            cli_args(&params(PermissionMode::FullAccess, Some("grok-4.7"), Some("high"))),
-            ["agent", "--no-leader", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "stdio"]
+            cli_args(&params(PermissionMode::FullAccess)),
+            ["agent", "--no-leader", "--always-approve", "stdio"]
         );
         assert_eq!(
-            cli_args(&params(PermissionMode::Auto, Some("  "), None)),
+            cli_args(&params(PermissionMode::Auto)),
             ["agent", "--no-leader", "stdio"]
         );
     }

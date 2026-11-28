@@ -48,14 +48,10 @@ pub fn meta_path(base: &Path, thread_id: &str) -> Result<PathBuf, &'static str> 
 
 pub fn save_meta(base: &Path, meta: &ThreadMeta) -> Result<(), String> {
     let path = meta_path(base, &meta.thread_id).map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(
-        path,
-        serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    let dir = path.parent().ok_or_else(|| "meta dir missing".to_string())?;
+    events::ensure_dir(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
+    events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
 }
 
 pub fn load_meta(base: &Path, thread_id: &str) -> Option<ThreadMeta> {
@@ -160,14 +156,13 @@ pub fn cap_file(base: &Path, thread_id: &str) -> Result<u32, String> {
         return Ok(0);
     }
     let keep = lines[start..].join("\n") + "\n";
-    fs::write(&path, keep).map_err(|e| e.to_string())?;
+    let dir = path.parent().ok_or_else(|| "event dir missing".to_string())?;
+    events::save_atomic(dir, &path, keep.as_bytes()).map_err(|e| e.to_string())?;
     Ok(dropped)
 }
 
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), String> {
-    events::append(base, event).map_err(|e| e.to_string())?;
-    let _ = cap_file(base, &event.thread_id.0);
-    Ok(())
+    events::append(base, event).map_err(|e| e.to_string())
 }
 
 pub fn replay(base: &Path, thread_id: &str) -> Result<Session, String> {
@@ -608,7 +603,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                     turns[pos].items.push(TurnItem::OtherTool {
                         name: format!("承認済み {approval_id}"),
                     });
-                    if matches!(turns[pos].status, TurnStatus::WaitingApproval) {
+                    if pending.is_empty() && matches!(turns[pos].status, TurnStatus::WaitingApproval) {
                         turns[pos].status = TurnStatus::Running;
                     }
                 }
@@ -812,9 +807,58 @@ fn new_item(
             deletions: None,
         },
         ItemKind::ToolCall => TurnItem::OtherTool { name: text.to_string() },
-        ItemKind::Plan => TurnItem::Plan { steps: Vec::new() },
+        ItemKind::Plan => TurnItem::Plan { steps: parse_plan_steps(text) },
         ItemKind::Other { name } => TurnItem::OtherTool { name: name.clone() },
     }
+}
+
+fn parse_plan_steps(text: &str) -> Vec<crate::session::PlanStep> {
+    use crate::session::{PlanStep, PlanStepStatus};
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let (status, rest) = if let Some(rest) = line.strip_prefix("[completed]") {
+                (PlanStepStatus::Completed, rest)
+            } else if let Some(rest) = line.strip_prefix("[in_progress]") {
+                (PlanStepStatus::InProgress, rest)
+            } else if let Some(rest) = line.strip_prefix("[pending]") {
+                (PlanStepStatus::Pending, rest)
+            } else if let Some(rest) = line
+                .strip_prefix("- [x]")
+                .or_else(|| line.strip_prefix("- [X]"))
+                .or_else(|| line.strip_prefix("* [x]"))
+                .or_else(|| line.strip_prefix("* [X]"))
+            {
+                (PlanStepStatus::Completed, rest)
+            } else if let Some(rest) = line
+                .strip_prefix("- [~]")
+                .or_else(|| line.strip_prefix("* [~]"))
+            {
+                (PlanStepStatus::InProgress, rest)
+            } else if let Some(rest) = line
+                .strip_prefix("- [ ]")
+                .or_else(|| line.strip_prefix("* [ ]"))
+            {
+                (PlanStepStatus::Pending, rest)
+            } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                (PlanStepStatus::Pending, rest)
+            } else {
+                (PlanStepStatus::Pending, line)
+            };
+            let step_text = rest.trim();
+            if step_text.is_empty() {
+                None
+            } else {
+                Some(PlanStep {
+                    text: step_text.to_string(),
+                    status,
+                })
+            }
+        })
+        .collect()
 }
 
 fn update_item(
@@ -852,6 +896,11 @@ fn update_item(
         TurnItem::FileChange { path, .. } => {
             if matches!(kind, ItemKind::FileChange) && !text.is_empty() {
                 *path = PathBuf::from(text.lines().next().unwrap_or(text));
+            }
+        }
+        TurnItem::Plan { steps } => {
+            if matches!(kind, ItemKind::Plan) && !text.is_empty() {
+                *steps = parse_plan_steps(text);
             }
         }
         TurnItem::OtherTool { name } => {
@@ -1150,8 +1199,21 @@ pub fn merge_sessions(scanned: Vec<Session>, owned: Vec<Session>) -> Vec<Session
             if same_id && session.title.is_some() {
                 existing.title.clone_from(&session.title);
             }
+            let owned_items: usize = session.turns.iter().map(|turn| turn.items.len()).sum();
+            let existing_items: usize = existing.turns.iter().map(|turn| turn.items.len()).sum();
+            let rewound_owned = same_id
+                && !session.turns.is_empty()
+                && existing.turns.len() > session.turns.len()
+                && session.updated_at > existing.updated_at
+                && existing.turns.first().and_then(|t| t.started_at)
+                    == session.turns.first().and_then(|t| t.started_at);
+            let richer_same_len = existing.turns.len() == session.turns.len()
+                && (owned_items > existing_items
+                    || (same_id && owned_items == existing_items && !session.turns.is_empty()));
             if existing.turns.len() < session.turns.len()
                 || existing.turns.iter().all(|turn| turn.items.is_empty())
+                || richer_same_len
+                || rewound_owned
             {
                 existing.turns = session.turns;
                 if existing.title.is_none() {
@@ -2065,6 +2127,73 @@ mod tests {
             &session.turns[0].items[0],
             TurnItem::UserMessage { text } if text == "one"
         ));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn approval_resolved_keeps_waiting_while_another_pending_and_plan_parses() {
+        let req = |id: &str| crate::agent::ApprovalRequest {
+            id: id.into(),
+            turn_id: "t1".into(),
+            item_id: None,
+            kind: AgentApprovalKind::Command {
+                command: "echo hi".into(),
+                cwd: ".".into(),
+            },
+            detail: None,
+        };
+        let events = vec![
+            ev(1, AgentEvent::TurnStarted { turn_id: "t1".into() }),
+            ev(2, AgentEvent::Approval { request: req("a1") }),
+            ev(3, AgentEvent::Approval { request: req("a2") }),
+            ev(
+                4,
+                AgentEvent::Item {
+                    turn_id: "t1".into(),
+                    item_id: "plan-1".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::Plan,
+                    text: "[completed] step one\n- [ ] step two".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+            ev(
+                5,
+                AgentEvent::ApprovalResolved {
+                    approval_id: "a1".into(),
+                    decision: Some(ApprovalDecision::Accept),
+                },
+            ),
+            ev(
+                6,
+                AgentEvent::ApprovalResolved {
+                    approval_id: "a2".into(),
+                    decision: Some(ApprovalDecision::Accept),
+                },
+            ),
+        ];
+
+        let mid = session_from_events("h-1", None, &events[..5]);
+        assert_eq!(mid.turns[0].status, TurnStatus::WaitingApproval);
+        assert_eq!(mid.pending_approvals.len(), 1);
+
+        let done = session_from_events("h-1", None, &events);
+        assert_eq!(done.turns[0].status, TurnStatus::Running);
+        assert!(done.pending_approvals.is_empty());
+
+        let base = tmp();
+        for event in &events {
+            append(&base, event).unwrap();
+        }
+        let replayed = replay(&base, "h-1").unwrap();
+        assert!(replayed.turns[0].items.iter().any(|item| matches!(
+            item,
+            TurnItem::Plan { steps }
+                if steps.len() == 2
+                    && steps[0].status == crate::session::PlanStepStatus::Completed
+                    && steps[1].status == crate::session::PlanStepStatus::Pending
+        )));
         let _ = fs::remove_dir_all(&base);
     }
 }

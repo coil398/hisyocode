@@ -344,13 +344,9 @@ mod disk {
     }
 
     fn publish_new(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-        if dest.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "key exists",
-            ));
-        }
-        std::fs::rename(tmp, dest)
+        std::fs::hard_link(tmp, dest)?;
+        let _ = std::fs::remove_file(tmp);
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -156,26 +156,14 @@ pub fn load_patch(path: &Path) -> LayerPatch {
 }
 
 pub fn save_patch(path: &Path, patch: &LayerPatch) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
+    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
+    crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     if patch.is_empty() {
         let _ = fs::remove_file(path);
         return Ok(());
     }
-    let raw = serde_json::to_string_pretty(patch).map_err(|e| e.to_string())?;
-    fs::write(path, raw).map_err(|e| e.to_string())
-}
-
-fn user_patch_from_features(features: &Features) -> LayerPatch {
-    LayerPatch {
-        auto_worktree: Some(features.auto_worktree),
-        auto_title: Some(features.auto_title),
-        auto_pr_link: Some(features.auto_pr_link),
-        suggest_prompts: Some(features.suggest_prompts),
-        auto_settle: Some(features.auto_settle),
-        auto_compact: Some(features.auto_compact),
-    }
+    let bytes = serde_json::to_vec_pretty(patch).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(dir, path, &bytes).map_err(|e| e.to_string())
 }
 
 fn user_patch(home: &Path) -> LayerPatch {
@@ -193,8 +181,6 @@ fn user_patch(home: &Path) -> LayerPatch {
             auto_settle: feat.get("autoSettle").and_then(|item| item.as_bool()),
             auto_compact: feat.get("autoCompact").and_then(|item| item.as_bool()),
         }
-    } else if path.exists() {
-        user_patch_from_features(&plugins::load_config(home).features)
     } else {
         LayerPatch::default()
     }

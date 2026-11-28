@@ -1,3 +1,0 @@
-anthropic/claude-fable-5
-anthropic/claude-fable-5-1
-anthropic/claude-fable-5-2

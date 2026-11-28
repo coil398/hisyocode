@@ -15,7 +15,6 @@
 //! メソッドが無いので実装しない。
 //!
 //! 認証は `opencode auth login` を利用者が先に済ませる。認証ファイルは読まない。
-//! 箱に `opencode` は無い。モックで試験し、実 CLI は未検証。
 
 use super::acp::{AcpAdapter, AcpProfile};
 use super::{Adapter, AgentError, Availability, Capabilities, Live, ProviderId, StartParams};

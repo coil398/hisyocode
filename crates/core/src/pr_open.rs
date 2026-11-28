@@ -238,7 +238,12 @@ pub(crate) fn parse_checks(items: &serde_json::Value) -> Vec<Check> {
 }
 
 fn parse_run_id(url: &str) -> Option<u64> {
-    url.split_once("/actions/runs/")?.1.split('/').next()?.parse().ok()
+    url.split_once("/actions/runs/")?
+        .1
+        .split(['/', '?', '#'])
+        .next()?
+        .parse()
+        .ok()
 }
 
 pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result<String, String> {
@@ -272,7 +277,7 @@ pub fn review_threads(cwd: &Path, number: u64) -> Result<Vec<ReviewThread>, Stri
     let owner = repo.pointer("/owner/login").or_else(|| repo.get("owner")).and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めない".to_string())?;
     let name = repo.get("name").and_then(|v| v.as_str()).ok_or_else(|| "リポジトリ情報が読めない".to_string())?;
     let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{id isResolved path line comments(first:20){nodes{author{login} body}}}}}}}";
-    let args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={query}"), "-F".into(), format!("owner={owner}"), "-F".into(), format!("name={name}"), "-F".into(), format!("number={number}")];
+    let args = vec!["api".to_string(), "graphql".into(), "-f".into(), format!("query={query}"), "-f".into(), format!("owner={owner}"), "-f".into(), format!("name={name}"), "-F".into(), format!("number={number}")];
     let out = run_owned(cwd, &args)?;
     if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
     parse_review_threads(&String::from_utf8_lossy(&out.stdout))
@@ -297,8 +302,8 @@ pub fn resolve_thread(cwd: &Path, thread_id: &str) -> Result<String, String> {
 }
 
 fn graphql_mutation(cwd: &Path, query: &str, id: &str, body: &str) -> Result<String, String> {
-    let mut args = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}"), "-F".into(), format!("id={id}")];
-    if !body.is_empty() { args.extend(["-F".into(), format!("body={body}")]); }
+    let mut args = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}"), "-f".into(), format!("id={id}")];
+    if !body.is_empty() { args.extend(["-f".into(), format!("body={body}")]); }
     finish(run_owned(cwd, &args), "完了", "操作できない")
 }
 

@@ -146,6 +146,56 @@ fn parse_patch(path: PathBuf, deleted: bool, patch: &str) -> FileDiff {
     file
 }
 
+fn is_diff_header_next_line(rest: &str) -> bool {
+    let after_first = match rest.split_once('\n') {
+        Some((_, after)) => after,
+        None => return false,
+    };
+    [
+        "old mode ",
+        "new mode ",
+        "deleted file mode ",
+        "new file mode ",
+        "copy from ",
+        "rename from ",
+        "similarity index ",
+        "dissimilarity index ",
+        "index ",
+        "Binary files ",
+        "GIT binary patch",
+        "--- ",
+    ]
+    .iter()
+    .any(|prefix| after_first.starts_with(prefix))
+}
+
+fn split_patch_blocks(patch: &str) -> Vec<&str> {
+    if patch.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    let mut offset = 0usize;
+    for line in patch.split_inclusive('\n') {
+        if let Some(after) = line.strip_prefix("diff --git ") {
+            if is_diff_header_next_line(&patch[offset..]) || after.starts_with("a/") {
+                starts.push(offset);
+            }
+        }
+        offset += line.len();
+    }
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let mut blocks = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let start = starts[i] + "diff --git ".len();
+        let end = starts.get(i + 1).copied().unwrap_or(patch.len());
+        let block = patch[start..end].trim_end_matches('\n');
+        blocks.push(block);
+    }
+    blocks
+}
+
 fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
     // --raw -z supplies exact paths (including whitespace and non-UTF-8).
     // With --patch the raw records are followed by an empty NUL record.
@@ -158,14 +208,36 @@ fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
             let Some(destination) = records.next() else { return Vec::new() };
             path = destination;
         }
-        files.push((git_path(path), status == Some(b'D')));
+        files.push((git_path(path), status == Some(b'D'), status == Some(b'T')));
     }
     let remaining = records.collect::<Vec<_>>();
     let patch = String::from_utf8_lossy(remaining.first().copied().unwrap_or_default());
-    let mut patches = patch.strip_prefix("diff --git ").unwrap_or(&patch).split("\ndiff --git ");
-    files.into_iter()
-        .map(|(path, deleted)| parse_patch(path, deleted, patches.next().unwrap_or_default()))
-        .collect()
+    let blocks = split_patch_blocks(&patch);
+    let mut idx = 0usize;
+    let mut out = Vec::with_capacity(files.len());
+    for (path, deleted, typechange) in files {
+        let first = blocks.get(idx).copied().unwrap_or_default();
+        if idx < blocks.len() {
+            idx += 1;
+        }
+        let mut parsed = parse_patch(path.clone(), deleted, first);
+        if typechange {
+            if let Some(second) = blocks.get(idx).copied() {
+                let first_head = first.lines().next().unwrap_or("");
+                let second_head = second.lines().next().unwrap_or("");
+                if !first_head.is_empty() && first_head == second_head {
+                    idx += 1;
+                    let extra = parse_patch(path, deleted, second);
+                    parsed.added += extra.added;
+                    parsed.removed += extra.removed;
+                    parsed.hunks.extend(extra.hunks);
+                    parsed.summary.extend(extra.summary);
+                }
+            }
+        }
+        out.push(parsed);
+    }
+    out
 }
 
 pub struct WorkingDiff {
@@ -335,5 +407,46 @@ mod tests {
         assert_ne!(branch, "base");
         assert_eq!(branches(&repo).unwrap().unwrap().current.as_deref(), Some("main"));
         assert_eq!(std::fs::read_to_string(dir.join("file.txt")).unwrap(), "base\n");
+    }
+
+    #[test]
+    fn parse_diff_keeps_literal_diff_git_lines_and_merges_typechange() {
+        let m_raw = concat!(
+            ":100644 100644 1111111 2222222 M\0src.txt\0\0",
+            "diff --git a/src.txt b/src.txt\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src.txt\n",
+            "+++ b/src.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " ok\n",
+            "+diff --git a/fake b/fake\n",
+        );
+        let m_files = parse_diff(m_raw.as_bytes());
+        assert_eq!(m_files.len(), 1);
+        assert_eq!(m_files[0].path, PathBuf::from("src.txt"));
+        assert_eq!(m_files[0].added, 1);
+
+        let t_raw = concat!(
+            ":100644 120000 1111111 2222222 T\0link.txt\0\0",
+            "diff --git a/link.txt b/link.txt\n",
+            "deleted file mode 100644\n",
+            "index 1111111..0000000\n",
+            "--- a/link.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-old\n",
+            "diff --git a/link.txt b/link.txt\n",
+            "new file mode 120000\n",
+            "index 0000000..2222222\n",
+            "--- /dev/null\n",
+            "+++ b/link.txt\n",
+            "@@ -0,0 +1 @@\n",
+            "+target\n",
+        );
+        let t_files = parse_diff(t_raw.as_bytes());
+        assert_eq!(t_files.len(), 1);
+        assert_eq!(t_files[0].path, PathBuf::from("link.txt"));
+        assert_eq!(t_files[0].removed, 1);
+        assert_eq!(t_files[0].added, 1);
     }
 }

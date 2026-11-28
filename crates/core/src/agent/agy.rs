@@ -15,15 +15,12 @@
 //! - `PermissionMode::FullAccess` のときだけ、ドキュメントにある
 //!   `--dangerously-skip-permissions` を `acp` の後に付ける。他モード用の
 //!   フラグは公式ページに無いので付けない。
-//! - モデルと thinking level は、セッション応答の `configOptions` に項目が
-//!   出てきたときだけ `session/set_config_option` で渡す。ID はドキュメントに
-//!   無いので、応答の category / 名前からだけ取る。
+//! - モデルと思考量はセッションが返す選択肢を使う。
 //!
 //! fork は公式ページに無いので未対応。利用上限イベントも公式に無いので
 //! `rate_limits` は false。
 //!
 //! 認証は利用者が `agy` または `agy acp --login` で済ませる。認証ファイルは読まない。
-//! 箱に `agy` は無い。モックで試験し、実 CLI は未検証。
 
 use super::acp::{AcpAdapter, AcpProfile};
 use super::{Adapter, AgentError, Availability, Capabilities, Live, ProviderId, StartParams};

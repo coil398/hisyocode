@@ -204,7 +204,9 @@ impl RootView {
         } else {
             lines.push("サーバーポート 無し".into());
         }
-        if let Some(cwd) = self.active_cwd() {
+        if self.remote_selected.is_some() || self.displaying_hermes() {
+            lines.push("リポジトリ別変更 無し".into());
+        } else if let Some(cwd) = self.active_cwd() {
             let repos = hisyocode_core::project_repos::list(&cwd);
             if repos.is_empty() {
                 if let Some(git) = &self.git_status {
@@ -232,7 +234,7 @@ impl RootView {
         }
         let text = lines.join("\n");
         self.fill.detail_cards = Some(text);
-        self.fill.cards_for = self.list.selected_session().map(|s| s.id.0.clone());
+        self.fill.cards_for = self.displayed_key().map(|key| key.0);
         self.fill.note("詳細カードを出した");
         Ok(())
     }
@@ -427,11 +429,15 @@ impl RootView {
     }
 
     pub(super) fn steer_allowed(&self) -> bool {
-        self.live
+        let Some(provider) = self.composer_provider() else {
+            return false;
+        };
+        let panel = self.composer_remote().map_or(&self.live, |remote| &remote.panel);
+        panel
             .providers
-            .get(self.live.selected_provider)
-            .map(|info| info.capabilities.steer)
-            .unwrap_or(false)
+            .iter()
+            .find(|info| info.id == provider)
+            .is_some_and(|info| info.capabilities.steer)
     }
 
     fn resume_at_reset(&mut self) -> Result<(), String> {
@@ -515,7 +521,9 @@ impl RootView {
         let git = self.git_status.as_ref().ok_or("リポジトリが無い")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
         lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
-        if let Some(cwd) = self.active_cwd() {
+        if self.remote_selected.is_some() || self.displaying_hermes() {
+            lines.push("リポジトリ別変更 無し".into());
+        } else if let Some(cwd) = self.active_cwd() {
             let seen = hisyocode_core::file_seen::list(&home(), &cwd.display().to_string());
             if !seen.is_empty() {
                 lines.push(format!("既読 {} 件", seen.len()));

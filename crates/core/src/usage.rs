@@ -235,8 +235,15 @@ fn resolve_claude_auto_compact_window(
         .and_then(|value| valid_window(value.trim().parse().ok()?))
         .or_else(|| {
             settings.iter().find_map(|settings| {
-                let model_window = settings.get("modelSettings")
-                    .and_then(|models| models.get(model))
+                let model_window = settings.get("modelSettings").and_then(|models| {
+                    models.get(model).or_else(|| {
+                        models.as_object().and_then(|obj| {
+                            obj.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(model))
+                                .map(|(_, v)| v)
+                        })
+                    })
+                })
                     .and_then(|model| model.get("autoCompactWindow"));
                 if model_window.and_then(Value::as_str) == Some("auto") {
                     return Some(0);

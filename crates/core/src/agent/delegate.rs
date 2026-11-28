@@ -32,8 +32,13 @@ pub struct Delegated {
 }
 
 pub fn delegate(sup: &Supervisor, req: DelegateRequest) -> Result<Delegated, String> {
-    delegate_with_wait(sup, req, |rx| {
-        !matches!(rx.recv_timeout(Duration::from_secs(60)), Err(mpsc::RecvTimeoutError::Disconnected))
+    let parent_id = req.parent.clone();
+    delegate_with_wait(sup, req, move |rx| loop {
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(ev) if ev.thread_id != parent_id => continue,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
     })
 }
 
@@ -51,10 +56,21 @@ fn delegate_with_wait(
     let permission_mode = sup.start_meta(&req.parent).map(|(_, p, _)| p.permission_mode).unwrap_or(PermissionMode::Supervised);
     let (tx, rx) = mpsc::channel();
     let observed_parent = req.parent.clone();
+    let child_slot: Arc<std::sync::OnceLock<ThreadId>> = Arc::new(std::sync::OnceLock::new());
+    let observed_child = Arc::clone(&child_slot);
     let tx_events = tx.clone();
-    let sub = sup.subscribe(Arc::new(move |event| { if event.thread_id == observed_parent || event.thread_id.0.starts_with("h-") { let _ = tx_events.send(event.clone()); } }));
+    let sub = sup.subscribe(Arc::new(move |event| {
+        let matches_child = match observed_child.get() {
+            Some(id) => event.thread_id == *id,
+            None => event.thread_id.0.starts_with("h-"),
+        };
+        if event.thread_id == observed_parent || matches_child {
+            let _ = tx_events.send(event.clone());
+        }
+    }));
     let child = sup.start_delegated(&req.provider, StartParams { cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, effort: None, location: req.location }, req.parent.clone())
         .map_err(|e| { sup.unsubscribe(sub); e.to_string() })?;
+    let _ = child_slot.set(child.clone());
     let child_id = child.clone(); let parent_id = req.parent.clone();
     let provider = req.provider.0.clone(); let branch_name = branch.clone().unwrap_or_else(|| cwd.display().to_string());
     let supervisor = sup.handle();
@@ -66,6 +82,14 @@ fn delegate_with_wait(
                     AgentEvent::Item { kind: ItemKind::AgentMessage, phase: ItemPhase::Completed, text: body, .. } => text = body,
                     AgentEvent::Delta { stream: DeltaStream::Message, text: chunk, .. } => deltas.push_str(&chunk),
                     AgentEvent::TurnCompleted { outcome, .. } => { if text.is_empty() { text = std::mem::take(&mut deltas); } result = Some(match outcome { TurnOutcome::Completed => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"), TurnOutcome::Interrupted => "子スレッドが中断された".into(), TurnOutcome::Failed { message } => format!("子スレッドが失敗: {message}") }); },
+                    AgentEvent::Exited { code } if result.is_none() => {
+                        if text.is_empty() { text = std::mem::take(&mut deltas); }
+                        result = Some(match code {
+                            Some(0) if !text.is_empty() => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"),
+                            Some(code) => format!("子スレッドが終了した（終了コード {code}）"),
+                            None => "子スレッドが終了した".into(),
+                        });
+                    }
                     _ => {}
                 },
                 Ok(_) => {},

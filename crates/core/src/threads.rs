@@ -686,12 +686,8 @@ fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
     fs::rename(tmp, dest).map_err(|_| IO)
 }
 
-/// Windows の rename は既存ファイルを置き換えない。
 #[cfg(not(unix))]
 fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|_| IO)?;
-    }
     fs::rename(tmp, dest).map_err(|_| IO)
 }
 

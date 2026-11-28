@@ -183,6 +183,8 @@ impl RelayLink {
     /// Recv until a frame, the socket dies, a new peer hello arrives, or `stop` is set.
     /// Idle timeout is not fatal.
     pub(crate) fn recv_wait(&mut self, stop: &AtomicBool) -> Result<Vec<u8>, LinkError> {
+        const PING_INTERVAL: Duration = Duration::from_secs(30);
+        let mut last_ping = Instant::now();
         loop {
             if stop.load(Ordering::SeqCst) {
                 return Err(LinkError::Transport);
@@ -195,12 +197,20 @@ impl RelayLink {
                     if bytes != self.peer_hello {
                         return Err(LinkError::Transport);
                     }
+                    last_ping = Instant::now();
                 }
                 ReadOne::Bin(bytes) => {
                     let frame = Frame::decode(&bytes).map_err(LinkError::E2e)?;
                     return self.channel.open(&frame).map_err(LinkError::E2e);
                 }
-                ReadOne::Wait => {}
+                ReadOne::Wait => {
+                    if last_ping.elapsed() >= PING_INTERVAL {
+                        if self.socket.send(Message::Ping(Default::default())).is_err() {
+                            return Err(LinkError::Transport);
+                        }
+                        last_ping = Instant::now();
+                    }
+                }
                 ReadOne::Dead => return Err(LinkError::Transport),
             }
         }

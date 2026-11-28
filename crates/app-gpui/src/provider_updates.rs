@@ -75,7 +75,7 @@ fn cached(
     let entry = cache.lock().ok()?.entry(key).or_default().clone();
     if fresh {
         let release = fetch();
-        *entry.lock().ok()? = Some((Instant::now(), release.clone()));
+        *entry.lock().ok()? = release.clone().map(|v| (Instant::now(), Some(v)));
         return release;
     }
     let mut entry = entry.lock().ok()?;
@@ -86,7 +86,11 @@ fn cached(
         return release.clone();
     }
     let release = fetch();
-    *entry = Some((Instant::now(), release.clone()));
+    if let Some(value) = &release {
+        *entry = Some((Instant::now(), Some(value.clone())));
+    } else {
+        *entry = None;
+    }
     release
 }
 
@@ -128,7 +132,16 @@ pub(super) fn latest_version(
     place: &Location,
     installed: &str,
 ) -> Option<String> {
-    latest_version_with(kind, place, installed, false, |package| {
+    latest_version_fresh(kind, place, installed, false)
+}
+
+pub(super) fn latest_version_fresh(
+    kind: ProviderLogin,
+    place: &Location,
+    installed: &str,
+    fresh: bool,
+) -> Option<String> {
+    latest_version_with(kind, place, installed, fresh, |package| {
         npm_latest("https://registry.npmjs.org", package)
     })
 }

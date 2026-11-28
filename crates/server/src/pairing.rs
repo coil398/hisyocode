@@ -311,6 +311,7 @@ impl<I> Pairing<I> {
 
 impl<I: Issuer> Pairing<I> {
     pub fn issue(&mut self, now: SystemTime, ttl: Duration) -> PairingCode {
+        self.prune(now);
         let expires_at = now.checked_add(ttl).unwrap_or_else(|| panic!("ttl"));
         for _ in 0..8 {
             let code = self.issuer.code();
@@ -323,15 +324,33 @@ impl<I: Issuer> Pairing<I> {
         panic!("empty");
     }
 
-    pub fn redeem(&mut self, code: &PairingCode, now: SystemTime) -> Result<Ticket, RedeemError> {
+    pub fn check_open(&self, code: &PairingCode, now: SystemTime) -> Result<(), RedeemError> {
         match self.codes.get(code) {
-            None => return Err(RedeemError::NotFound),
-            Some(CodePhase::Spent) => return Err(RedeemError::AlreadyUsed),
-            Some(CodePhase::Open { expires_at }) if *expires_at <= now => {
-                return Err(RedeemError::Expired);
-            }
-            Some(CodePhase::Open { .. }) => {}
+            None => Err(RedeemError::NotFound),
+            Some(CodePhase::Spent) => Err(RedeemError::AlreadyUsed),
+            Some(CodePhase::Open { expires_at }) if *expires_at <= now => Err(RedeemError::Expired),
+            Some(CodePhase::Open { .. }) => Ok(()),
         }
+    }
+
+    pub fn prune(&mut self, now: SystemTime) {
+        self.codes.retain(|_, phase| {
+            !matches!(phase, CodePhase::Open { expires_at } if *expires_at <= now)
+        });
+        if self.codes.len() > 1024 {
+            self.codes.retain(|_, phase| !matches!(phase, CodePhase::Spent));
+        }
+        self.tickets.retain(|_, phase| {
+            !matches!(phase, TicketPhase::Open { expires_at, .. } if *expires_at <= now)
+        });
+        if self.tickets.len() > 1024 {
+            self.tickets.retain(|_, phase| !matches!(phase, TicketPhase::Spent));
+        }
+    }
+
+    pub fn redeem(&mut self, code: &PairingCode, now: SystemTime) -> Result<Ticket, RedeemError> {
+        self.check_open(code, now)?;
+        self.prune(now);
         let ticket = self.mint_ticket();
         let expires_at = now
             .checked_add(self.ticket_ttl)
@@ -350,14 +369,8 @@ impl<I: Issuer> Pairing<I> {
 
     /// relay の初回ペアで使う。`/pair` と同じ表を使用済みにするので、どちらかで一度使ったコードはもう一方で通らない。
     pub fn claim_for_relay(&mut self, code: &PairingCode, now: SystemTime) -> Result<(), RedeemError> {
-        match self.codes.get(code) {
-            None => return Err(RedeemError::NotFound),
-            Some(CodePhase::Spent) => return Err(RedeemError::AlreadyUsed),
-            Some(CodePhase::Open { expires_at }) if *expires_at <= now => {
-                return Err(RedeemError::Expired);
-            }
-            Some(CodePhase::Open { .. }) => {}
-        }
+        self.check_open(code, now)?;
+        self.prune(now);
         self.codes.insert(code.clone(), CodePhase::Spent);
         Ok(())
     }
@@ -370,14 +383,8 @@ impl<I: Issuer> Pairing<I> {
         scope: TokenScope,
         ttl: Duration,
     ) -> Result<Ticket, RedeemError> {
-        match self.codes.get(code) {
-            None => return Err(RedeemError::NotFound),
-            Some(CodePhase::Spent) => return Err(RedeemError::AlreadyUsed),
-            Some(CodePhase::Open { expires_at }) if *expires_at <= now => {
-                return Err(RedeemError::Expired);
-            }
-            Some(CodePhase::Open { .. }) => {}
-        }
+        self.check_open(code, now)?;
+        self.prune(now);
         let ticket = self.mint_ticket();
         let expires_at = now.checked_add(ttl).unwrap_or_else(|| panic!("ttl"));
         self.codes.insert(code.clone(), CodePhase::Spent);

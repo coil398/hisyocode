@@ -399,6 +399,8 @@ pub(crate) fn argument_prompt(id: &str) -> Option<(&'static str, &'static str)> 
         "pr.resolve" => Some(("pr.resolve", "解決する指摘番号を入力")),
         "file.markSeen" => Some(("file.markSeen", "既読にするファイルの相対パスを入力")),
         "file.unmarkSeen" => Some(("file.unmarkSeen", "既読を外すファイルの相対パスを入力")),
+        "file.open" => Some(("file.open", "開くファイルのパスを入力して Enter")),
+        "features.setCompactThreshold" => Some(("features.setCompactThreshold", "自動圧縮を始める使用率（%）を数字で入力して Enter")),
         "titles.setInstructions" => Some(("titles.setInstructions", "タイトル生成の指示文を入力")),
         "instance.upsert" => Some(("instance.upsert", "id=... provider=... bin=... の形で入力")),
         "instance.remove" => Some(("instance.remove", "削除するインスタンスを指定")),

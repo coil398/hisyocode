@@ -70,7 +70,32 @@ impl ShellIo for UnixPty {
         if self.closed {
             return Err("closed".into());
         }
-        self.master.write_all(bytes).map_err(|err| err.to_string())
+        let mut written = 0;
+        let fd = self.master.as_raw_fd();
+        while written < bytes.len() {
+            match self.master.write(&bytes[written..]) {
+                Ok(0) => return Err("pty write returned 0".into()),
+                Ok(n) => written += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc < 0 {
+                        let os_err = std::io::Error::last_os_error();
+                        if os_err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(os_err.to_string());
+                    }
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(())
     }
 
     fn read(&mut self) -> Result<Vec<u8>, String> {
@@ -108,6 +133,12 @@ impl ShellIo for UnixPty {
         }
         self.closed = true;
         if let Some(mut child) = self.child.take() {
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGHUP);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -121,11 +152,19 @@ impl Drop for UnixPty {
     }
 }
 
+fn set_cloexec(fd: RawFd) {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+    if flags >= 0 {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    }
+}
+
 fn open_pty() -> Result<(RawFd, RawFd), String> {
     let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
     if master < 0 {
         return Err("pty を開けない".into());
     }
+    set_cloexec(master);
     if unsafe { libc::grantpt(master) } != 0 || unsafe { libc::unlockpt(master) } != 0 {
         let _ = unsafe { libc::close(master) };
         return Err("pty を初期化できない".into());
@@ -134,11 +173,12 @@ fn open_pty() -> Result<(RawFd, RawFd), String> {
         let _ = unsafe { libc::close(master) };
         return Err("pty 名が取れない".into());
     };
-    let slave = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+    let slave = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
     if slave < 0 {
         let _ = unsafe { libc::close(master) };
         return Err("pty を開けない".into());
     }
+    set_cloexec(slave);
     Ok((master, slave))
 }
 

@@ -178,15 +178,27 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
 }
 
 fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
-    if output.lines().any(|line| {
-        let mut fields = line.split_whitespace();
-        fields.next().is_some_and(|id| id.contains('-')) && fields.next().is_some()
-    }) {
-        return (AuthState::Authenticated, "ログイン済み");
-    }
     let lower = output.to_ascii_lowercase();
-    if !success && ["not logged in", "not authenticated", "sign in", "login required", "unauthorized"].iter().any(|needle| lower.contains(needle)) {
+    if !success
+        && [
+            "not logged in",
+            "not authenticated",
+            "sign in",
+            "login required",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
         return (AuthState::Unauthenticated, "未ログイン");
+    }
+    if success
+        && output.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next().is_some_and(|id| id.contains('-')) && fields.next().is_some()
+        })
+    {
+        return (AuthState::Authenticated, "ログイン済み");
     }
     (AuthState::Unknown, "ログイン状態は不明")
 }
@@ -278,7 +290,7 @@ fn clean_version(raw: &str) -> Option<String> {
 pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
     let text = raw.to_ascii_lowercase();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-        for key in ["loggedIn", "isLoggedIn", "authenticated"] {
+        for key in ["loggedIn", "isLoggedIn", "authenticated", "is_logged_in", "logged_in"] {
             if let Some(logged_in) = value.get(key).and_then(serde_json::Value::as_bool) {
                 return if logged_in {
                     AuthState::Authenticated
@@ -288,7 +300,17 @@ pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
             }
         }
     }
-    if text.contains("not logged in")
+    let condensed: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if [
+        "\"authenticated\":false",
+        "\"isloggedin\":false",
+        "\"is_logged_in\":false",
+        "\"loggedin\":false",
+        "\"logged_in\":false",
+    ]
+    .iter()
+    .any(|needle| condensed.contains(needle))
+        || text.contains("not logged in")
         || text.contains("unauthenticated")
         || text.contains("not authenticated")
         || text.contains("signed out")
@@ -298,11 +320,18 @@ pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
     {
         return AuthState::Unauthenticated;
     }
-    if text.contains("authenticated")
+    if [
+        "\"authenticated\":true",
+        "\"isloggedin\":true",
+        "\"is_logged_in\":true",
+        "\"loggedin\":true",
+        "\"logged_in\":true",
+    ]
+    .iter()
+    .any(|needle| condensed.contains(needle))
+        || text.contains("authenticated")
         || text.contains("logged in")
         || text.contains("signed in")
-        || text.contains("isloggedin\":true")
-        || text.contains("is_logged_in\":true")
     {
         return AuthState::Authenticated;
     }

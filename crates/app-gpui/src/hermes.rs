@@ -17,7 +17,7 @@ pub(crate) struct HermesPanel {
     detail: Option<Detail>,
     transcript: Option<Session>,
     pub(super) selected: Option<String>,
-    pub(super) editing: Option<InputField>,
+    pub(crate) editing: Option<InputField>,
     pub(super) host: String,
     pub(super) profile: String,
     expanded: bool,
@@ -182,7 +182,7 @@ impl RootView {
         .detach();
     }
 
-    pub(super) fn displaying_hermes(&self) -> bool {
+    pub(crate) fn displaying_hermes(&self) -> bool {
         !self.new_thread.open && self.hermes.selected.is_some()
     }
 
