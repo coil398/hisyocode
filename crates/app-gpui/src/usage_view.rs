@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, px, relative, rgb, ClickEvent, Context, Div, FontWeight, ScrollHandle};
+use gpui::{
+    div, point, px, relative, rgb, size, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
+    FontWeight, Pixels, Point, ScrollHandle, SharedString, Size, Window,
+};
 use hisyocode_core::agent::{location::Location, RateWindow, UsageState};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
@@ -27,6 +30,7 @@ pub(super) struct UsagePage {
     tab: Tab,
     metric: Metric,
     breakdown: Breakdown,
+    hovered: Option<UsageHover>,
     scroll: ScrollHandle,
     data: Option<PageData>,
     busy: bool,
@@ -58,6 +62,13 @@ enum Breakdown {
     Model,
     Project,
     Thread,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UsageHover {
+    Stat(&'static str),
+    Day(i64),
+    Row(usize),
 }
 
 struct PageData {
@@ -200,6 +211,7 @@ impl RootView {
 
     pub(super) fn close_usage(&mut self) {
         self.usage_page.open = false;
+        self.usage_page.hovered = None;
         self.focus = self.usage_page.return_focus.take().unwrap_or(Focus::List);
     }
 
@@ -387,9 +399,11 @@ impl RootView {
                     "使用量を読み込み中"
                 })
                 .into_any_element(),
-            (Tab::Trend, Some(report)) => trend(report, page.metric, theme, cx).into_any_element(),
+            (Tab::Trend, Some(report)) => {
+                trend(report, page.metric, page.hovered, theme, cx).into_any_element()
+            }
             (Tab::Breakdown, Some(report)) => {
-                breakdown(report, page.breakdown, theme, cx).into_any_element()
+                breakdown(report, page.breakdown, page.hovered, theme, cx).into_any_element()
             }
         };
         div()
@@ -484,6 +498,7 @@ fn choice(
         .hover(|button| button.text_color(rgb(theme.fg[0])))
         .child(label)
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            root.usage_page.hovered = None;
             change(&mut root.usage_page);
             cx.notify();
         }))
@@ -570,38 +585,149 @@ fn provider_color(provider: &str, theme: Theme) -> u32 {
     }
 }
 
-fn trend(report: &UsageReport, metric: Metric, theme: Theme, cx: &mut Context<RootView>) -> Div {
+fn track_hover(
+    cx: &Context<RootView>,
+    target: UsageHover,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    let root = cx.entity().downgrade();
+    move |&hovered, _, cx| {
+        let _ = root.update(cx, |root, cx| {
+            let current = &mut root.usage_page.hovered;
+            if hovered {
+                *current = Some(target);
+                cx.notify();
+            } else if *current == Some(target) {
+                *current = None;
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn hover_tip_origin(
+    anchor: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    panel: Size<Pixels>,
+    beside: bool,
+    mouse: Point<Pixels>,
+) -> Point<Pixels> {
+    let gap = px(6.);
+    let (x, y) = if beside {
+        let right = anchor.right() + gap;
+        let x = if right + panel.width <= area.right() {
+            right
+        } else {
+            anchor.left() - gap - panel.width
+        };
+        (x, anchor.top())
+    } else {
+        let below = anchor.bottom() + gap;
+        let y = if below + panel.height <= area.bottom() {
+            below
+        } else {
+            anchor.top() - gap - panel.height
+        };
+        (mouse.x, y)
+    };
+    point(
+        x.min(area.right() - panel.width).max(area.left()),
+        y.min(area.bottom() - panel.height).max(area.top()),
+    )
+}
+
+fn defer_hover_tip(
+    text: SharedString,
+    anchor: Bounds<Pixels>,
+    plot: Option<Bounds<Pixels>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mouse = window.mouse_position();
+    let visible = window.content_mask().bounds;
+    if !theme::hover_tooltips_visible(cx) || !anchor.intersect(&visible).contains(&mouse) {
+        return;
+    }
+    let area = plot.map_or(visible, |plot| plot.intersect(&visible));
+    if area.is_empty() {
+        return;
+    }
+    let max_width = area.size.width.min(px(360.));
+    let space = size(AvailableSpace::Definite(max_width), AvailableSpace::MaxContent);
+    let build_panel = || {
+        let panel = theme::tooltip_panel()
+            .max_w(max_width)
+            .debug_selector(|| "usage-hover-tip".into());
+        if plot.is_some() {
+            panel.flex().flex_col().gap(px(2.)).children(
+                text.split("\n\n").map(|section| div().child(section.to_owned())),
+            )
+        } else {
+            panel.child(text.clone())
+        }
+    };
+    let line_height = px(if plot.is_some() { 14. } else { 16. });
+    let mut panel = build_panel().line_height(line_height).into_any_element();
+    let mut measured = panel.layout_as_root(space, window, cx);
+    if measured.height > area.size.height {
+        // Dense days can contain several providers. Fit all values into the visible plot.
+        let scale = (area.size.height - px(12.)).max(px(1.)) / measured.height;
+        panel = build_panel()
+            .max_h(area.size.height)
+            .overflow_hidden()
+            .text_size(theme::TEXT_XS * scale)
+            .line_height(line_height * scale)
+            .into_any_element();
+        measured = panel.layout_as_root(space, window, cx);
+    }
+    let origin = hover_tip_origin(anchor, area, measured, plot.is_some(), mouse);
+    window.defer_draw(panel, origin, 0);
+}
+
+fn trend(
+    report: &UsageReport,
+    metric: Metric,
+    hovered: Option<UsageHover>,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> Div {
     let total = &report.total;
-    let stats = div().flex().gap_2().children(
-        [
-            (
-                "入力",
-                format_tokens(total.tokens.input),
-                total.tokens.input.to_string(),
+    let stats = [
+        (
+            "入力",
+            format_tokens(total.tokens.input),
+            total.tokens.input.to_string(),
+        ),
+        (
+            "キャッシュ",
+            format_tokens(total.cached()),
+            format!(
+                "読み込み {} / 書き込み {}",
+                total.tokens.cached_input, total.tokens.cache_write
             ),
-            (
-                "キャッシュ",
-                format_tokens(total.cached()),
-                format!(
-                    "読み込み {} / 書き込み {}",
-                    total.tokens.cached_input, total.tokens.cache_write
-                ),
-            ),
-            (
-                "出力",
-                format_tokens(total.tokens.output),
-                total.tokens.output.to_string(),
-            ),
-            ("コスト", amount(total, false), exact_cost(total)),
-        ]
-        .into_iter()
-        .map(|(label, value, tip)| {
+        ),
+        (
+            "出力",
+            format_tokens(total.tokens.output),
+            total.tokens.output.to_string(),
+        ),
+        ("コスト", amount(total, false), exact_cost(total)),
+    ];
+    let mut cards = div().flex().gap_2();
+    for (index, (label, value, tip)) in stats.into_iter().enumerate() {
+        let target = UsageHover::Stat(label);
+        if hovered == Some(target) {
+            let tip: SharedString = tip.into();
+            cards = cards.on_children_prepainted(move |bounds, window, cx| {
+                defer_hover_tip(tip.clone(), bounds[index], None, window, cx);
+            });
+        }
+        cards = cards.child(
             card(theme)
                 .id(label)
                 .flex_1()
                 .min_w_0()
                 .p_3()
-                .tooltip(theme::tooltip(tip))
+                .on_hover(track_hover(cx, target))
                 .child(
                     div()
                         .text_size(theme::TEXT_XS)
@@ -623,9 +749,9 @@ fn trend(report: &UsageReport, metric: Metric, theme: Theme, cx: &mut Context<Ro
                                 .child(note),
                         )
                     },
-                )
-        }),
-    );
+                ),
+        );
+    }
     let controls: Vec<_> = [
         (Metric::Total, "合計"),
         (Metric::Input, "入力"),
@@ -652,7 +778,7 @@ fn trend(report: &UsageReport, metric: Metric, theme: Theme, cx: &mut Context<Ro
                     day_label(last.index)
                 )
             });
-    div().flex().flex_col().gap_4().child(stats).child(
+    div().flex().flex_col().gap_4().child(cards).child(
         card(theme)
             .flex()
             .flex_col()
@@ -678,7 +804,7 @@ fn trend(report: &UsageReport, metric: Metric, theme: Theme, cx: &mut Context<Ro
                     .text_color(rgb(theme.fg[1]))
                     .child(period),
             )
-            .child(chart(report, metric, theme))
+            .child(chart(report, metric, hovered, theme, cx))
             .child(
                 div()
                     .flex()
@@ -705,7 +831,13 @@ fn trend(report: &UsageReport, metric: Metric, theme: Theme, cx: &mut Context<Ro
     )
 }
 
-fn chart(report: &UsageReport, metric: Metric, theme: Theme) -> Div {
+fn chart(
+    report: &UsageReport,
+    metric: Metric,
+    hovered: Option<UsageHover>,
+    theme: Theme,
+    cx: &Context<RootView>,
+) -> Div {
     let height = 205.;
     let peak = report
         .days
@@ -767,29 +899,38 @@ fn chart(report: &UsageReport, metric: Metric, theme: Theme) -> Div {
                 },
             )
         }));
+    let mut plot = div()
+        .debug_selector(|| "usage-chart-plot".into())
+        .relative()
+        .flex()
+        .h(px(height))
+        .child(grid);
+    for (index, day) in report.days.iter().enumerate() {
+        let target = UsageHover::Day(day.index);
+        if hovered == Some(target) {
+            let tip = day_tip(day);
+            plot = plot.on_children_prepainted(move |bounds, window, cx| {
+                defer_hover_tip(tip.clone(), bounds[index + 1], Some(bounds[0]), window, cx);
+            });
+        }
+        plot = plot.child(day_bar(day, metric, axis, theme).on_hover(track_hover(cx, target)));
+    }
     div().flex().gap_1().child(axis_labels).child(
         div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .child(
-                div().relative().flex().h(px(height)).child(grid).children(
-                    report
-                        .days
-                        .iter()
-                        .map(|day| day_bar(day, metric, axis, theme)),
-                ),
-            )
+            .child(plot)
             .child(dates),
     )
 }
 
-fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful<Div> {
-    let mut tip = format!("{}\n{}", day_label(day.index), exact(&day.total));
+fn day_tip(day: &Day) -> SharedString {
     if day.providers.is_empty() {
-        tip = format!("{} · 記録なし", day_label(day.index));
+        return format!("{} · 記録なし", day_label(day.index)).into();
     }
+    let mut tip = format!("{}\n{}", day_label(day.index), exact(&day.total));
     for (provider, totals) in &day.providers {
         tip.push_str(&format!(
             "\n\n{}\n{}",
@@ -797,8 +938,13 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful
             exact(totals)
         ));
     }
+    tip.into()
+}
+
+fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful<Div> {
     div()
         .id(("usage-day", day.index as u64))
+        .debug_selector(|| format!("usage-day-{}", day.index))
         .relative()
         .h_full()
         .flex_1()
@@ -808,7 +954,6 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful
         .flex_col()
         .justify_end()
         .hover(|column| column.bg(Theme::tint(theme.fg[1])))
-        .tooltip(theme::tooltip(tip))
         .children(day.providers.iter().filter_map(|(provider, totals)| {
             let value = metric.value(totals);
             (axis > 0. && value > 0.).then(|| {
@@ -840,6 +985,7 @@ struct Row<'a> {
 fn breakdown(
     report: &UsageReport,
     group: Breakdown,
+    hovered: Option<UsageHover>,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Div {
@@ -927,15 +1073,22 @@ fn breakdown(
     let mut table = card(theme).flex().flex_col().child(header);
     for (index, row) in rows.into_iter().enumerate() {
         let totals = row.totals;
-        let mut tip = format!("{}\n{}", row.name, exact(totals));
-        if let Some(detail) = row.detail {
-            tip = format!("{}\n{detail}\n{}", row.name, exact(totals));
+        let target = UsageHover::Row(index);
+        if hovered == Some(target) {
+            let tip: SharedString = match row.detail {
+                Some(detail) => format!("{}\n{detail}\n{}", row.name, exact(totals)),
+                None => format!("{}\n{}", row.name, exact(totals)),
+            }
+            .into();
+            table = table.on_children_prepainted(move |bounds, window, cx| {
+                defer_hover_tip(tip.clone(), bounds[index + 1], None, window, cx);
+            });
         }
         let mut line = table_row()
             .id(("usage-breakdown-row", index))
             .border_t_1()
             .border_color(rgb(theme.line))
-            .tooltip(theme::tooltip(tip))
+            .on_hover(track_hover(cx, target))
             .child(
                 div()
                     .flex_1()
@@ -998,6 +1151,63 @@ fn breakdown(
                 },
             ))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn chart_hover_updates_and_flips_at_the_right_edge(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.usage_page.open = true;
+            root.usage_page.busy = true;
+            root.usage_page.data = Some(PageData {
+                reports: [
+                    Some(UsageReport {
+                        days: (20_000..20_007)
+                            .map(|index| Day { index, ..Day::default() })
+                            .collect(),
+                        ..UsageReport::default()
+                    }),
+                    None,
+                ],
+                local: Arc::default(),
+                revision: 0,
+            });
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        let plot = cx.debug_bounds("usage-chart-plot").unwrap();
+        let first = cx.debug_bounds("usage-day-20000").unwrap();
+        let last = cx.debug_bounds("usage-day-20006").unwrap();
+        let move_to = |cx: &mut gpui::VisualTestContext, position| {
+            cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            draw(cx);
+        };
+        let hovered = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |root, _| root.usage_page.hovered)
+        };
+        assert_eq!(hovered(cx), None);
+
+        move_to(cx, first.center());
+        assert_eq!(hovered(cx), Some(UsageHover::Day(20_000)));
+        let tip = cx.debug_bounds("usage-hover-tip").unwrap();
+        assert!(tip.left() > first.right());
+
+        move_to(cx, last.center());
+        assert_eq!(hovered(cx), Some(UsageHover::Day(20_006)));
+        let tip = cx.debug_bounds("usage-hover-tip").unwrap();
+        assert!(tip.right() < last.left());
+        assert!(tip.left() >= plot.left() && tip.right() <= plot.right());
+        assert!(tip.top() >= plot.top() && tip.bottom() <= plot.bottom());
+
+        move_to(cx, point(last.center().x, plot.bottom() + px(4.)));
+        assert_eq!(hovered(cx), None);
+    }
 }
 
 fn table_row() -> Div {
