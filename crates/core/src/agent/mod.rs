@@ -25,7 +25,7 @@ pub use agy::AgyAdapter;
 pub use grok::GrokAdapter;
 pub use fake::{FakeAdapter, FakeRule, FakeScript};
 pub use prompt::{mime_of, parse_slash, PromptPart, SlashOp, IMAGE_UNSUPPORTED};
-pub use supervisor::{EventWindow, ProviderInfo, SubscriptionId, Supervisor, ThreadInfo};
+pub use supervisor::{EventWindow, LocatedLimit, ProviderInfo, SubscriptionId, Supervisor, ThreadInfo};
 
 use std::sync::mpsc::Sender;
 
