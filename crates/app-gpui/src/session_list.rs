@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use gpui::prelude::*;
-use gpui::{ClickEvent, Context, FontWeight, SharedString, Styled, Window, div, px, rgb};
+use gpui::{ClickEvent, Context, SharedString, Styled, Window, div, px, rgb};
 use hisyocode_core::event_replay;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::tool_view::{self, CommandStatus};
@@ -147,6 +147,8 @@ pub(crate) fn session_detail(
     expanded: &BTreeSet<(u32, usize)>,
     expanded_groups: &BTreeSet<(u32, usize)>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
+    markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
+    selection: crate::prose::SelectionHandle,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
     let theme = crate::theme::Theme::current();
@@ -176,9 +178,12 @@ pub(crate) fn session_detail(
                 })),
         );
     }
+    let mono = markdown_cache.borrow().monospace(cx);
+    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, selection, mono, cx);
+    let mut frame = markdown_cache.borrow_mut().begin(ThreadKey::of(session));
+    let editable = !session.id.0.starts_with('@');
     for turn in &session.turns {
         let interrupted = interrupted_message_index(turn);
-        let editable = !session.id.0.starts_with('@');
         for segment in timeline_segments(&turn.items) {
             match segment {
                 TimelineSegment::Item(index) => {
@@ -188,7 +193,13 @@ pub(crate) fn session_detail(
                     if let TurnItem::Reasoning { text } = item {
                         body = body.child(reasoning_block(turn, index, text, hit, find_query, expanded_reasoning, theme, cx));
                     } else {
-                        body = append_turn_item(body, turn.index, index, item, theme, hit, find_query, expanded, interrupted == Some(index), editable, cx);
+                        let document = match item {
+                            TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text } =>
+                                markdown_cache.borrow_mut().document(&mut frame, key, text),
+                            _ => None,
+                        };
+                        body = append_turn_item(body, turn.index, index, item, theme, hit, find_query,
+                            expanded, interrupted == Some(index), editable, &markdown, document.as_deref(), cx);
                     }
                 }
                 TimelineSegment::Tools(range) => {
@@ -231,6 +242,7 @@ pub(crate) fn session_detail(
             }
         }
     }
+    crate::transcript_cache::MarkdownCache::finish(markdown_cache, frame, find_query.is_some(), cx);
     body
 }
 
@@ -255,6 +267,8 @@ fn append_turn_item<E: ParentElement>(
     expanded: &BTreeSet<(u32, usize)>,
     interrupted: bool,
     editable: bool,
+    markdown: &crate::transcript_view::MarkdownView<'_>,
+    message: Option<&crate::transcript_cache::Message>,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -274,7 +288,6 @@ fn append_turn_item<E: ParentElement>(
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
                         .child(stacked_text(&decode_message_entities(text), theme, find_query)))));
             }
-            let text = decode_message_entities(text);
             let speaker = if mine {
                 "あなた"
             } else if interrupted {
@@ -282,11 +295,15 @@ fn append_turn_item<E: ParentElement>(
             } else {
                 "アシスタント"
             };
+            let short = message.is_some_and(|message| matches!(
+                message.document.blocks.as_slice(),
+                [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
+            ) && is_short_message(&message.source));
             body.child(message_bubble(
                 mine,
-                is_short_message(&text),
-                speaker_row(speaker, &text, turn, item_index, mine && editable, theme, cx),
-                mark_hit(message_content(&text, key, theme, find_query), hit, theme),
+                short,
+                speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, mine && editable, theme, cx),
+                mark_hit(message.map_or_else(div, |m| markdown.render(&m.document, key, short)), hit, theme),
                 theme,
             ))
         }
@@ -314,26 +331,13 @@ fn append_turn_item<E: ParentElement>(
 pub(crate) fn is_short_message(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
+        && text.len() <= 160
         && !text.contains('\n')
         && !text.contains('$')
         && !text.contains('`')
         && !text.starts_with('#')
         && !text.starts_with("- ")
         && text.chars().count() <= 40
-}
-
-fn message_content(
-    text: &str,
-    key: (u32, usize),
-    theme: crate::theme::Theme,
-    find_query: Option<&str>,
-) -> gpui::Div {
-    if is_short_message(text) {
-        prose_line(text.trim(), theme, find_query)
-            .w_auto()
-    } else {
-        markdown_blocks(text, key, theme, find_query)
-    }
 }
 
 /// 自分の発言は右寄せの吹き出し、相手の発言は左寄せの本文。
@@ -548,14 +552,13 @@ fn disclosure(
 
 fn speaker_row(
     label: &str,
-    text: &str,
+    cited: Option<std::sync::Arc<str>>,
     turn: u32,
     item_index: usize,
-    mine: bool,
+    editable: bool,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
-    let cited = text.to_string();
     div()
         .flex()
         .items_center()
@@ -564,7 +567,7 @@ fn speaker_row(
         .min_w(px(0.))
         .text_size(crate::theme::TEXT_MICRO)
         .child(speaker_label(label, theme))
-        .when(mine, |row| row.child(div().id(SharedString::from(format!("edit-from-{turn}-{item_index}")))
+        .when(editable, |row| row.child(div().id(SharedString::from(format!("edit-from-{turn}-{item_index}")))
             .flex_shrink_0().cursor_pointer().text_color(rgb(theme.fg[2]))
             .hover(|style| style.text_color(rgb(theme.fg[0])))
             .child("ここから編集")
@@ -572,7 +575,7 @@ fn speaker_row(
                 root.last_error = root.edit_from_turn(turn).err();
                 cx.notify();
             }))))
-        .child(
+        .when_some(cited, |row, cited| row.child(
             div()
                 .id(SharedString::from(format!("cite-{turn}-{item_index}")))
                 .flex_shrink_0()
@@ -581,11 +584,11 @@ fn speaker_row(
                 .hover(|style| style.text_color(rgb(theme.fg[0])))
                 .child(SharedString::from("引用"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.composer.cite(&cited);
+                    this.composer.cite(&hisyocode_core::scan::decode_message_entities(&cited));
                     this.focus = crate::root::Focus::Composer;
                     cx.notify();
                 })),
-        )
+        ))
 }
 
 fn mark_hit(block: gpui::Div, hit: bool, theme: crate::theme::Theme) -> gpui::Div {
@@ -633,7 +636,7 @@ pub(crate) fn prose_line(line: &str, theme: crate::theme::Theme, find_query: Opt
         .child(crate::prose::Prose::new(line, text_highlights(line, theme, find_query)))
 }
 
-fn text_highlights(
+pub(crate) fn text_highlights(
     line: &str, theme: crate::theme::Theme, query: Option<&str>,
 ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
     use hisyocode_core::search::{match_spans, Query};
@@ -656,49 +659,6 @@ pub(crate) fn stacked_text(text: &str, theme: crate::theme::Theme, find_query: O
         .w_full()
         .min_w(px(0.))
         .children(text.split('\n').map(|line| prose_line(line, theme, find_query)))
-}
-
-fn markdown_blocks(
-    text: &str,
-    (turn, item): (u32, usize),
-    theme: crate::theme::Theme,
-    find_query: Option<&str>,
-) -> gpui::Div {
-    use hisyocode_core::markdown::Block;
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .gap(crate::theme::SP_2)
-        .children(hisyocode_core::markdown::parse(text).into_iter().enumerate().map(
-            move |(index, block)| match block {
-                Block::Heading { level, text } => math_paragraph(&text, theme, find_query)
-                    .mt_1()
-                    .text_size(if level <= 2 { crate::theme::TEXT_LG } else { crate::theme::TEXT_BASE })
-                    .font_weight(FontWeight::BOLD),
-                Block::Paragraph(text) => math_paragraph(&text, theme, find_query),
-                Block::List(items) => markdown_list(items.into_iter().map(|item| ("•".into(), item)), theme, find_query),
-                Block::OrderedList(items) => markdown_list(items, theme, find_query),
-                Block::Code { lang, text } => {
-                    code_block(format!("code-{turn}-{item}-{index}"), lang, &text, theme, find_query)
-                }
-                Block::Math { text, .. } => display_math(&text, theme),
-            },
-        ))
-}
-
-fn markdown_list(
-    items: impl IntoIterator<Item = (String, String)>,
-    theme: crate::theme::Theme,
-    find_query: Option<&str>,
-) -> gpui::Div {
-    div().flex().flex_col().w_full().min_w_0().gap_1().pl_2()
-        .children(items.into_iter().map(|(marker, item)| {
-            div().flex().items_start().gap_2().w_full().min_w_0()
-                .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(marker))
-                .child(math_paragraph(&item, theme, find_query).flex_1())
-        }))
 }
 
 fn code_block(
@@ -783,91 +743,7 @@ fn file_change_text(path: &Path, additions: Option<u32>, deletions: Option<u32>)
 }
 
 
-fn math_paragraph(text: &str, theme: crate::theme::Theme, find_query: Option<&str>) -> gpui::Div {
-    use hisyocode_core::markdown::MathPart;
-    let parts = hisyocode_core::markdown::math_parts(text);
-    if !parts.iter().any(|part| matches!(part, MathPart::Math { .. })) {
-        let text: String = parts
-            .into_iter()
-            .map(|part| match part {
-                MathPart::Text(body) => body,
-                MathPart::Math { text, .. } => text,
-            })
-            .collect();
-        return stacked_text(&text, theme, find_query);
-    }
-    let mut col = div().flex().flex_col().w_full().min_w(px(0.));
-    let mut inline: Option<gpui::Div> = None;
-    for (index, part) in parts.into_iter().enumerate() {
-        match part {
-            MathPart::Text(body) if body.is_empty() => {}
-            MathPart::Text(body) => {
-                for (line_i, line) in body.split('\n').enumerate() {
-                    if line_i > 0 {
-                        col = flush_math_inline(col, &mut inline);
-                    }
-                    if !line.is_empty() {
-                        inline = Some(push_math_inline(
-                            inline,
-                            div()
-                                .id(SharedString::from(format!("math-text-{index}-{line_i}")))
-                                .max_w_full().min_w(px(0.))
-                                .child(prose_line(line, theme, find_query)),
-                        ));
-                    }
-                }
-            }
-            MathPart::Math { display, text: body } => {
-                if body.is_empty() {
-                    continue;
-                }
-                let expr = math_view(&hisyocode_core::math::parse_tex(&body), theme);
-                if display {
-                    col = flush_math_inline(col, &mut inline);
-                    col = col.child(
-                        div()
-                            .id(SharedString::from(format!("math-display-{index}")))
-                            .flex()
-                            .justify_center()
-                            .w_full()
-                            .overflow_x_scroll()
-                            .child(expr),
-                    );
-                } else {
-                    inline = Some(push_math_inline(
-                        inline,
-                        div()
-                            .id(SharedString::from(format!("math-inline-{index}")))
-                            .child(expr),
-                    ));
-                }
-            }
-        }
-    }
-    flush_math_inline(col, &mut inline)
-}
-
-fn push_math_inline(inline: Option<gpui::Div>, child: impl IntoElement) -> gpui::Div {
-    inline
-        .unwrap_or_else(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .w_full()
-                .min_w(px(0.))
-        })
-        .child(child)
-}
-
-fn flush_math_inline(col: gpui::Div, inline: &mut Option<gpui::Div>) -> gpui::Div {
-    match inline.take() {
-        Some(row) => col.child(row),
-        None => col,
-    }
-}
-
-fn display_math(text: &str, theme: crate::theme::Theme) -> gpui::Div {
+pub(crate) fn display_math(text: &str, theme: crate::theme::Theme) -> gpui::Div {
     if text.is_empty() {
         return div();
     }
@@ -1375,6 +1251,7 @@ mod tool_filter_tests {
 
     #[test]
     fn markdown_visible_text_renders_math_in_paragraphs_and_lists() {
+        let markdown_visible_text = |source| crate::transcript_markdown::parse(source).plain;
         let para = markdown_visible_text("式は $a^2 + b^2 = c^2$");
         assert!(!para.contains("$a^2"), "{para}");
         assert!(para.contains('²'), "{para}");

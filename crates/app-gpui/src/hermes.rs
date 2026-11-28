@@ -819,6 +819,8 @@ impl RootView {
                 &self.expanded_tools,
                 &self.expanded_tool_groups,
                 &self.expanded_reasoning,
+                &self.markdown_cache,
+                self.transcript_selection.clone(),
                 cx,
             ))
             .into_any_element()

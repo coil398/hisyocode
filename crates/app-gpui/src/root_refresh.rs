@@ -140,7 +140,7 @@ impl RootView {
                 }
             }
         }
-        self.find.refresh(self.list.selected_session());
+        self.refresh_find();
         if first {
             let lost: Vec<_> = self.list.sessions.iter()
                 .filter(|session| acp_lost_turn(session))
@@ -316,7 +316,7 @@ impl RootView {
                     root.refresh.detail = Some((key, revision));
                     root.refresh.price = price;
                     root.refresh.compact_threshold = threshold;
-                    root.find.refresh(root.list.selected_session());
+                    root.refresh_find();
                     root.refresh_suggestions();
                 }
                 cx.notify();

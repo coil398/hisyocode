@@ -88,6 +88,9 @@ mod thread_actions;
 #[path = "project_git.rs"]
 mod project_git;
 
+#[path = "queue_view.rs"]
+mod queue_view;
+
 #[path = "file_preview.rs"]
 mod file_preview;
 use file_preview::PreviewLines;
@@ -254,9 +257,12 @@ pub struct RootView {
     pub find: FindBar,
     pub list_mode: ListMode,
     expand_all_tools: bool,
+    pub(crate) markdown_cache: std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
+    pub(crate) transcript_selection: crate::prose::SelectionHandle,
     pub queue: QueueStore,
     pub queue_selected: Option<String>,
     pub queue_editing: Option<String>,
+    queue_collapsed: BTreeSet<ThreadKey>,
     pub last_copied: Option<String>,
     queue_writer: Option<refresh::QueueWriter>,
     pub providers: hisyocode_core::project_providers::ProjectProviders,
@@ -495,9 +501,12 @@ impl RootView {
             find: FindBar::default(),
             list_mode: ListMode::Status,
             expand_all_tools: false,
+            markdown_cache: Default::default(),
+            transcript_selection: Default::default(),
             queue: QueueStore::default(),
             queue_selected: None,
             queue_editing: None,
+            queue_collapsed: BTreeSet::new(),
             last_copied: None,
             queue_writer: None,
             providers: hisyocode_core::project_providers::ProjectProviders::default(),
@@ -595,9 +604,10 @@ impl RootView {
             && !self.palette.open
             && self.pending_confirm.is_none()
         {
-            let session = self.list.selected_session().cloned();
             if normalized == "backspace" {
-                self.find.backspace(session.as_ref());
+                self.find.query.pop();
+                self.find.index = 0;
+                self.refresh_find();
                 return Ok(());
             }
             if normalized == "enter" {
@@ -863,8 +873,8 @@ impl RootView {
                 }
                 self.palette.close();
                 self.settings.open = false;
-                let session = self.list.selected_session().cloned();
-                self.find.open(session.as_ref());
+                self.find.open = true;
+                self.refresh_find();
                 self.focus = Focus::Find;
                 Ok(())
             }
@@ -1287,6 +1297,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        self.transcript_selection.borrow_mut().clear();
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -1316,11 +1327,23 @@ impl RootView {
         if self.focus == Focus::Terminal && !self.project_terminal_open() {
             self.focus_composer();
         }
-        self.find.refresh(self.list.selected_session());
+        self.refresh_find();
+    }
+
+    pub(crate) fn refresh_find(&mut self) {
+        let cache = self.markdown_cache.borrow();
+        let visible = self.find.open.then_some(&*cache);
+        self.find.refresh_with_cache(self.list.selected_session(), visible);
     }
 
     fn on_window_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let stroke = keystroke_label(&event.keystroke);
+        if matches!(stroke.as_str(), "ctrl-c" | "cmd-c") {
+            if let Some(text) = self.transcript_selection.borrow().copied_text() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                return true;
+            }
+        }
         if self.workspace_editor_key(&stroke, cx) {
             return true;
         }
@@ -1874,7 +1897,7 @@ impl RootView {
 
     fn queue_remove(&mut self) -> Result<(), String> {
         let id = self.selected_queue_id()?;
-        let _ = self.queue.remove(&id).map_err(|err| err.to_string())?;
+        self.queue.remove(&id).map_err(|err| err.to_string())?;
         if self.queue_editing.as_deref() == Some(id.as_str()) {
             self.queue_editing = None;
         }
@@ -1913,6 +1936,9 @@ impl RootView {
             .clone()
             .ok_or_else(|| "編集中の項目が無い".to_string())?;
         let text = self.composer.draft.clone();
+        if !self.queue_items().iter().any(|item| item.id == id) {
+            return Err("編集中の項目が無い".into());
+        }
         self.queue
             .edit(&id, &text)
             .map_err(|err| err.to_string())?;
@@ -4688,7 +4714,8 @@ impl RootView {
             return body.when_some(session, |body, session| {
                 body.child(crate::session_list::session_detail(
                     session, &[], self.expand_all_tools, None, None,
-                    &self.expanded_tools, &self.expanded_tool_groups, &self.expanded_reasoning, cx,
+                    &self.expanded_tools, &self.expanded_tool_groups, &self.expanded_reasoning,
+                    &self.markdown_cache, self.transcript_selection.clone(), cx,
                 ))
             });
         }
@@ -4847,6 +4874,8 @@ impl RootView {
                     &self.expanded_tools,
                     &self.expanded_tool_groups,
                     &self.expanded_reasoning,
+                    &self.markdown_cache,
+                    self.transcript_selection.clone(),
                     cx,
                 ));
         } else if self.active_login_terminal.is_none() {
@@ -4994,92 +5023,6 @@ impl RootView {
         let mut out: String = chars[..max].iter().collect();
         out.push('…');
         out
-    }
-
-    fn render_queue(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::current();
-        let items = self.queue_items();
-        if items.is_empty() && !self.queue_is_held() {
-            return div().id("queue-empty").into_any();
-        }
-        let held = self.queue_is_held();
-        let selected = self.queue_selected.clone();
-        let mut panel = div()
-            .id("queue-panel")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px(crate::theme::SP_4)
-            .py(crate::theme::SP_2)
-            .w_full()
-            .min_w(px(0.))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(SharedString::from(if held { "キュー（保留）" } else { "キュー" }))
-                    .child(
-                        div()
-                            .id("queue-hold")
-                            .px_2()
-                            .rounded(crate::theme::R_SM)
-                            .bg(rgb(theme.bg[2]))
-                            .child(SharedString::from(if held { "再開" } else { "保留" }))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let cmd = if this.queue_is_held() { "queue.resume" } else { "queue.hold" };
-                                let _ = this.dispatch(cmd);
-                                cx.notify();
-                            })),
-                    )
-                    .child(queue_chip(cx, "queue-up", "上へ", "queue.moveUp"))
-                    .child(queue_chip(cx, "queue-down", "下へ", "queue.moveDown"))
-                    .child(queue_chip(cx, "queue-edit", "編集", "queue.edit"))
-                    .when(self.queue_editing.is_some(), |row| {
-                        row.child(queue_chip(cx, "queue-apply", "反映", "queue.applyEdit"))
-                    })
-                    .child(queue_chip(cx, "queue-send-now", "今すぐ送る", "queue.sendNow"))
-                    .child(queue_chip(cx, "queue-remove", "削除", "queue.remove")),
-            );
-        for item in items {
-            let id = item.id.clone();
-            let is_sel = selected.as_deref() == Some(id.as_str());
-            let preview = if item.images.is_empty() {
-                Self::one_line(&item.text, 80)
-            } else {
-                format!("{} · 画像 {} 枚", Self::one_line(&item.text, 64), item.images.len())
-                    .trim_start_matches(" · ").to_owned()
-            };
-            panel = panel.child(
-                div()
-                    .id(SharedString::from(format!("queue-{id}")))
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .w_full()
-                    .min_w(px(0.))
-                    .px_2()
-                    .py_1()
-                    .rounded(crate::theme::R_SM)
-                    .bg(rgb(if is_sel { theme.bg[2] } else { theme.bg[1] }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(SharedString::from(preview)),
-                    )
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.queue_selected = Some(id.clone());
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        panel.into_any()
     }
 
     fn render_context_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5257,24 +5200,6 @@ impl RootView {
     }
 
 
-}
-
-fn queue_chip(
-    cx: &mut Context<RootView>,
-    id: &'static str,
-    label: &'static str,
-    command: &'static str,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2()
-        .rounded(crate::theme::R_SM)
-        .bg(rgb(Theme::current().bg[2]))
-        .child(SharedString::from(label))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            let _ = this.dispatch(command);
-            cx.notify();
-        }))
 }
 
 pub(crate) fn toolbar_button(
@@ -5551,12 +5476,18 @@ impl Render for RootView {
             .text_color(rgb(theme.fg[0]))
             .text_size(crate::theme::TEXT_SM)
             .when_some(crate::theme::font_sans(), |root, font| root.font_family(font))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.transcript_selection.borrow_mut().clear() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
                 if this.drag_sidebar(event) || this.drag_terminal(event, window) || this.drag_project_files(event, window) {
                     cx.notify();
                 }
             }))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.transcript_selection.borrow_mut().finish();
                 this.finish_sidebar_drag();
                 this.finish_terminal_drag();
                 this.finish_project_files_drag();
@@ -6095,6 +6026,59 @@ mod tests {
         let detail = cx.debug_bounds("detail").unwrap();
         assert!(newest.top() >= detail.top() && newest.bottom() <= progress.top(),
             "{newest:?}, {detail:?}, {progress:?}");
+    }
+
+    #[gpui::test]
+    fn markdown_file_link_opens_its_target_line(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir();
+        let path = dir.join("markdown-link-target.rs");
+        std::fs::write(&path, (1..=180).map(|i| format!("// line {i}\n")).collect::<String>()).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = session("file-link", "リンク", TurnStatus::Completed);
+            session.cwd = Some(dir);
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: "[参照](./markdown-link-target.rs#L120)".into(),
+            });
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let link = cx.debug_bounds("transcript-link").unwrap().center();
+        cx.simulate_click(link, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(view.read_with(cx, |root, _| root.file_view.as_ref().map(|file| file.path.clone())),
+            Some(path.clone()));
+        assert!(cx.debug_bounds("file-preview-target").is_some());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn markdown_table_scrolls_without_moving_the_transcript(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = session("wide-table", "表", TurnStatus::Completed);
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: format!("|{}\n|{}\n|{}", " heading |".repeat(10), " --- |".repeat(10), " value |".repeat(10)),
+            });
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let viewport = cx.debug_bounds("transcript-table").unwrap();
+        let grid = cx.debug_bounds("transcript-table-grid").unwrap();
+        let before = view.read_with(cx, |root, _| root.detail_scroll.offset());
+        assert!(grid.size.width > viewport.size.width);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: viewport.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(-100.), px(0.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("transcript-table-grid").unwrap().left() < grid.left());
+        assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
     }
 
     #[gpui::test]
@@ -7164,7 +7148,9 @@ mod tests {
             root.list = SessionList::new(vec![session(&thread.0, "queue", TurnStatus::Running)]);
             root.list.select(0);
             let key = root.selected_key().unwrap();
-            root.queue.enqueue(key.clone(), "change direction", 1).unwrap();
+            let first = root.queue.enqueue(key.clone(), "wait in queue", 1).unwrap();
+            let selected = root.queue.enqueue(key.clone(), "change direction", 2).unwrap();
+            root.queue_selected = Some(selected.id);
             root.dispatch("queue.sendNow").unwrap();
 
             let event = loop {
@@ -7188,7 +7174,7 @@ mod tests {
                 assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
                     AgentEvent::Item { text, .. } if text == "change direction"));
             }
-            assert!(root.queue.list(&key).is_empty());
+            assert_eq!(root.queue.list(&key), [first]);
         }
     }
 
