@@ -163,7 +163,10 @@ impl RootView {
                 .and_then(|session| session.cwd.as_deref())
         }
         .ok_or("フォルダを選ぶ")?;
-        let location = self.composer_location();
+        Self::local_project(cwd, self.composer_location())
+    }
+
+    pub(super) fn local_project(cwd: &Path, location: Location) -> Result<ProjectDirectory, String> {
         #[cfg(unix)]
         let location = match (location, std::env::var("WSL_DISTRO_NAME")) {
             (Location::Native, Ok(distro))

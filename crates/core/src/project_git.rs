@@ -8,7 +8,7 @@ use crate::agent::location::{self, CommandSpec, HostOs, LaunchSpec, Location};
 use crate::project_files::{filesystem_root, git_path, parse_porcelain};
 use crate::terminal::ProjectDirectory;
 
-fn launch(project: &ProjectDirectory, program: &str, args: &[&str], host: HostOs) -> Result<LaunchSpec, String> {
+pub(crate) fn launch(project: &ProjectDirectory, program: &str, args: &[&str], host: HostOs) -> Result<LaunchSpec, String> {
     let spec = CommandSpec {
         program: program.into(),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),

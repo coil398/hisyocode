@@ -213,8 +213,13 @@ pub fn parse_status(raw: &str) -> Result<PrStatus, String> {
     let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|_| "PR の情報が読めない".to_string())?;
     let number = value.get("number").and_then(|v| v.as_u64()).ok_or_else(|| "PR の情報が読めない".to_string())?;
     let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let checks = parse_checks(&value["statusCheckRollup"]);
+    Ok(PrStatus { number, title: text("title"), url: text("url"), state: text("state"), head_sha: text("headRefOid"), head_ref: text("headRefName"), base_ref: text("baseRefName"), review_decision: value.get("reviewDecision").and_then(|v| v.as_str()).map(str::to_string), checks })
+}
+
+pub(crate) fn parse_checks(items: &serde_json::Value) -> Vec<Check> {
     let mut checks = Vec::new();
-    if let Some(items) = value.get("statusCheckRollup").and_then(|v| v.as_array()) {
+    if let Some(items) = items.as_array() {
         for item in items {
             let (name, url, state) = if item.get("__typename").and_then(|v| v.as_str()) == Some("StatusContext") || item.get("context").is_some() {
                 let state = match item.get("state").and_then(|v| v.as_str()).unwrap_or("").to_ascii_uppercase().as_str() { "SUCCESS" => CheckState::Passed, "PENDING" | "EXPECTED" => CheckState::Pending, _ => CheckState::Failed };
@@ -229,7 +234,7 @@ pub fn parse_status(raw: &str) -> Result<PrStatus, String> {
             checks.push(Check { name: name.to_string(), state, url: url.map(str::to_string), run_id });
         }
     }
-    Ok(PrStatus { number, title: text("title"), url: text("url"), state: text("state"), head_sha: text("headRefOid"), head_ref: text("headRefName"), base_ref: text("baseRefName"), review_decision: value.get("reviewDecision").and_then(|v| v.as_str()).map(str::to_string), checks })
+    checks
 }
 
 fn parse_run_id(url: &str) -> Option<u64> {

@@ -17,6 +17,7 @@ pub mod extra;
 pub mod generate;
 pub mod git_ops;
 pub mod githost;
+pub mod github;
 pub mod health;
 pub mod hermes;
 pub mod instances;
