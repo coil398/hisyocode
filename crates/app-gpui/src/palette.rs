@@ -226,6 +226,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("composer.cycleSendMode", "送信方法を切り替え"),
         ("composer.sendAndNew", "送って新規スレッド"),
         ("list.toggleGroup", "プロジェクトごとに並べる"),
+        ("workspace.toggleGrouping", "ワークスペースでまとめる"),
         ("detail.cycleTools", "ツールをまとめて開閉"),
         ("thread.copyRef", "スレッド参照をコピー"),
         ("queue.hold", "キューを保留"),
@@ -424,7 +425,7 @@ fn command_item(id: &str, label: &str, group: &'static str, hint: Option<&'stati
 const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("スレッド", &["thread.new", "settings.open", "palette.searchThreads", "thread.pin"]),
     ("会話", &["composer.send", "thread.interrupt", "thread.stop", "find.open"]),
-    ("表示", &["list.toggleGroup", "detail.cycleTools"]),
+    ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools"]),
     ("接続", &["remote.link", "remote.unlink"]),
     ("その他", &["terminal.toggle", "diagnostics.export"]),
 ];

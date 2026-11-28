@@ -780,6 +780,7 @@ impl RootView {
                 self.list_mode = self.list_mode.toggle();
                 Ok(())
             }
+            "workspace.toggleGrouping" => self.toggle_workspace_grouping(),
             "detail.cycleTools" => {
                 self.reset_tool_expansion_for_thread();
                 self.expand_all_tools = !self.expand_all_tools;
@@ -2342,7 +2343,7 @@ impl RootView {
                     )
                     .when_some(self.sidebar_update(theme, cx), |bar, button| bar.child(button))
             )
-            .child(self.workspace_sidebar_tools(theme, cx));
+            .child(self.workspace_sidebar_heading(theme, cx));
         let mut list = div()
             .id("sidebar-list")
             .flex()
@@ -2357,7 +2358,9 @@ impl RootView {
         let reveal = self.reveal_sidebar_selection.replace(false);
         let mut item_index = 0;
         let mut list_loading = self.initial_list_pending();
-        if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.workspaces.grouped() && !list_loading {
+        if self.list.sessions.is_empty() && self.remotes.is_empty()
+            && (!self.workspace_grouped() || section_list.is_empty()) && !list_loading
+        {
             list = list.child(
                 div()
                     .id("empty-list")
@@ -2380,13 +2383,29 @@ impl RootView {
             );
         } else {
             let selected_key = self.displayed_key();
+            let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
+            let mut workspace_counts = BTreeMap::<String, usize>::new();
+            for (name, _, keys) in &section_list {
+                if let Some((group, _)) = name.split_once('/').filter(|(group, _)| group.starts_with("workspace:")) {
+                    *workspace_counts.entry(group.to_owned()).or_default() += keys.len();
+                }
+            }
             for (name, label, keys) in section_list {
                 let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
                 if workspace_section {
                     if !name.contains('/') {
+                        let count = workspace_counts.get(&name).copied().unwrap_or(0);
+                        let show_empty = count == 0 && self.section_open(&name);
+                        let empty_selector = format!("section-{name}/empty");
                         item_index += 1;
-                        list = list.child(self.workspace_group_header(name, label, theme, cx));
+                        list = list.child(self.workspace_group_header(name, label, count, selected_workspace, theme, cx));
+                        if show_empty {
+                            item_index += 1;
+                            list = list.child(div().debug_selector(|| empty_selector)
+                                .px_4().py_1().text_size(crate::theme::TEXT_MICRO)
+                                .text_color(rgb(theme.fg[2])).child("スレッドなし"));
+                        }
                         continue;
                     }
                     if !self.section_open(&name) {
@@ -2398,7 +2417,7 @@ impl RootView {
                 let collapsible = is_remote;
                 let open_section = self.section_open(&name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
-                if count == 0 && !is_remote && !workspace_section {
+                if count == 0 && !is_remote {
                     continue;
                 }
                 let header_section = section_status.to_owned();
@@ -3799,7 +3818,7 @@ impl RootView {
             let keys = threads.into_iter().map(|thread| remote.key(&thread.thread_id)).collect();
             (remote.section(), format!("{} · {state}", remote.remote.name), keys)
         }));
-        if self.workspaces.grouped() {
+        if self.workspace_grouped() {
             sections = self.workspace_sections(sections, &mut parents, &mut children);
         }
         (sections, parents, children)
@@ -5796,6 +5815,74 @@ mod tests {
         check(&root, "active", &["waiting"]);
         let (_, _, done) = root.sidebar_sections().into_iter().find(|(id, _, _)| id == "settled").unwrap();
         assert_eq!(done.len(), 2);
+    }
+
+    #[gpui::test]
+    fn workspace_sidebar_hides_empty_statuses_and_other_but_keeps_empty_workspaces(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut running = session("running", "Running", TurnStatus::Running);
+            running.cwd = Some("/projects/main".into());
+            let mut child = session("child", "Child", TurnStatus::Completed);
+            child.cwd = running.cwd.clone();
+            child.parent = Some(running.id.clone());
+            let mut waiting = session("waiting", "Waiting", TurnStatus::WaitingApproval);
+            waiting.cwd = running.cwd.clone();
+            let mut root = RootView::with_sessions(vec![running, child, waiting]);
+            for (name, folder) in [("Main", "/projects/main"), ("Empty", "/projects/empty")] {
+                root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                    name: name.into(), folder: folder.into(), ..Default::default()
+                });
+            }
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        for section in [
+            "section-workspace:1", "section-workspace:1/working", "section-workspace:1/active",
+            "section-workspace:2", "section-workspace:2/empty",
+        ] {
+            assert!(cx.debug_bounds(section).is_some(), "{section}");
+        }
+        for section in [
+            "section-workspace:1/settled", "section-workspace:1/empty", "section-workspace:2/working",
+            "section-workspace:2/active", "section-workspace:2/settled", "section-workspace:other",
+        ] {
+            assert!(cx.debug_bounds(section).is_none(), "{section}");
+        }
+    }
+
+    #[gpui::test]
+    fn workspace_grouping_toggle_in_general_and_palette_updates_sidebar(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Main".into(), folder: "/projects/main".into(), ..Default::default()
+            });
+            root.settings.open = true;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        let toggle = cx.debug_bounds("workspace.toggleGrouping").unwrap();
+        assert!(cx.debug_bounds("settings-row-workspace.toggleGrouping").is_some());
+        let has_group = |root: &RootView| root.sidebar_sections().iter().any(|(id, _, _)| id == "workspace:1");
+        assert!(view.read_with(cx, |root, _| has_group(root)));
+        cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(!view.read_with(cx, |root, _| root.workspace_grouped()));
+        assert!(!view.read_with(cx, |root, _| has_group(root)));
+
+        view.update(cx, |root, cx| {
+            root.dispatch("palette.open").unwrap();
+            root.type_text("ワークスペースでまとめる");
+            assert_eq!(root.palette.selected_item().unwrap().id, "workspace.toggleGrouping");
+            root.handle_key("enter").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.workspace_grouped()));
+        assert!(cx.debug_bounds("section-workspace:1").is_some());
     }
 
     #[test]

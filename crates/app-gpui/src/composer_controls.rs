@@ -1755,6 +1755,10 @@ mod tests {
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("workspace-new-1").is_none());
+        let header = cx.debug_bounds("section-workspace:1").unwrap();
+        cx.simulate_mouse_move(header.center(), None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
         let plus = cx.debug_bounds("workspace-new-1").unwrap();
         cx.simulate_click(plus.center(), gpui::Modifiers::default());
         view.read_with(cx, |root, _| {

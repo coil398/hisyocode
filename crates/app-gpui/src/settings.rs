@@ -613,6 +613,7 @@ impl Page {
                 Group("表示", &[
                     Row("theme", "テーマ", "画面の配色を切り替え"),
                     Row("language", "画面の言語", "メニューと操作の案内に使う言語"),
+                    Row("workspace.toggleGrouping", "ワークスペースでまとめる", "左のスレッドをワークスペースごとに表示"),
                 ]),
                 Group("動き", &[
                     Row("features.toggleAutoWorktree", "作業ツリーを自動で作る", "新しい作業を別の作業ツリーで開始"),
@@ -940,6 +941,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let control = match id {
         "theme" => chip(cx, "settings-theme", if settings.light { "ライト" } else { "ダーク" }, theme, "settings.toggleTheme").into_any_element(),
         "language" => setting_value("日本語", theme).into_any_element(),
+        "workspace.toggleGrouping" => toggle(cx, id, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, root.fill.prefs.show_working, theme, id).into_any_element(),
         "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
@@ -1604,7 +1606,7 @@ mod tests {
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
-                "theme", "language", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "theme", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",

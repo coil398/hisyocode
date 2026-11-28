@@ -29,12 +29,30 @@ fn group_key(id: Option<u64>) -> String {
     id.map_or_else(|| "workspace:other".into(), |id| format!("workspace:{id}"))
 }
 
+fn workspace_button(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    tooltip: &str,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    toolbar_button(id, label, tooltip, theme).size(px(22.)).min_w(px(22.)).px_0()
+}
+
 impl RootView {
     pub(super) fn load_workspaces(&mut self, home: &Path) {
         match Workspaces::load(home) {
             Ok(workspaces) => self.workspaces = workspaces,
             Err(error) => self.workspace_error = Some(error),
         }
+    }
+
+    pub(crate) fn workspace_grouped(&self) -> bool {
+        self.workspaces.grouped()
+    }
+
+    pub(super) fn toggle_workspace_grouping(&mut self) -> Result<(), String> {
+        let grouped = !self.workspace_grouped();
+        self.change_workspaces(|prefs| prefs.grouped = Some(grouped))
     }
 
     fn change_workspaces(&mut self, change: impl FnOnce(&mut Workspaces)) -> Result<(), String> {
@@ -125,71 +143,56 @@ impl RootView {
             .map(|workspace| (Some(workspace.id), workspace.name.as_str()))
             .chain(std::iter::once((None, "その他")))
         {
+            let states = grouped.remove(&id);
+            if id.is_none() && states.is_none() {
+                continue;
+            }
             let group = group_key(id);
             result.push((group.clone(), name.into(), Vec::new()));
-            let [waiting, working, done] = grouped.remove(&id).unwrap_or_default();
+            let [waiting, working, done] = states.unwrap_or_default();
             for (status, label, keys) in [
                 ("working", "実行中", working),
                 ("active", "要対応", waiting),
                 ("settled", "完了", done),
             ] {
-                result.push((format!("{group}/{status}"), label.into(), keys));
+                if !keys.is_empty() {
+                    result.push((format!("{group}/{status}"), label.into(), keys));
+                }
             }
         }
         result
     }
 
-    pub(super) fn workspace_sidebar_tools(
+    pub(super) fn workspace_sidebar_heading(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
             .flex()
-            .flex_wrap()
+            .justify_between()
             .items_center()
             .gap_1()
-            .px_2()
+            .px_3()
             .py_1()
             .flex_shrink_0()
+            .child(div().text_size(crate::theme::TEXT_MICRO)
+                .text_color(rgb(theme.fg[1])).child("ワークスペース"))
             .child(
-                toolbar_button(
-                    "workspace-create",
-                    "ワークスペースを追加",
-                    "ワークスペースを追加",
-                    theme,
-                )
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    root.edit_workspace(None);
-                    cx.notify();
-                })),
-            )
-            .when(!self.workspaces.workspaces.is_empty(), |bar| {
-                bar.child(
-                    toolbar_button(
-                        "workspace-grouping",
-                        "ワークスペースでまとめる",
-                        "ワークスペースでまとめる",
-                        theme,
-                    )
-                    .when(self.workspaces.grouped(), |button| {
-                        button.text_color(rgb(theme.accent))
-                    })
+                workspace_button("workspace-create", "+", "ワークスペースを追加", theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        let grouped = !root.workspaces.grouped();
-                        root.last_error = root
-                            .change_workspaces(|prefs| prefs.grouped = Some(grouped))
-                            .err();
+                        root.edit_workspace(None);
                         cx.notify();
                     })),
-                )
-            })
+            )
     }
 
     pub(super) fn workspace_group_header(
         &self,
         group: String,
         name: String,
+        count: usize,
+        selected_workspace: Option<u64>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -197,8 +200,11 @@ impl RootView {
             .strip_prefix("workspace:")
             .and_then(|id| id.parse::<u64>().ok());
         let open = self.section_open(&group);
+        let hover_group = SharedString::from(group.clone());
+        let selector = format!("section-{group}");
         div()
-            .id(SharedString::from(group.clone()))
+            .id(hover_group.clone())
+            .group(hover_group.clone())
             .flex()
             .items_center()
             .gap_1()
@@ -207,6 +213,7 @@ impl RootView {
             .child(
                 div()
                     .id("workspace-group-name")
+                    .debug_selector(|| selector)
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -217,7 +224,7 @@ impl RootView {
                     .cursor_pointer()
                     .rounded(crate::theme::R_SM)
                     .hover(|style| style.bg(rgb(theme.bg[2])))
-                    .child(div().text_color(rgb(theme.fg[1])).child(if open {
+                    .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(if open {
                         "▾"
                     } else {
                         "▸"
@@ -231,35 +238,39 @@ impl RootView {
             )
             .when_some(id, |row, id| {
                 row.child(
-                    toolbar_button(
-                        SharedString::from(format!("workspace-new-{id}")),
-                        "+",
-                        "ここで新規スレッド",
-                        theme,
-                    )
-                    .debug_selector(move || format!("workspace-new-{id}"))
-                    .on_click(cx.listener(
-                        move |root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.open_workspace_thread(id).err();
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    toolbar_button(
-                        SharedString::from(format!("workspace-edit-{id}")),
-                        "…",
-                        "ワークスペースを編集",
-                        theme,
-                    )
-                    .on_click(cx.listener(
-                        move |root, _: &ClickEvent, _, cx| {
-                            root.edit_workspace(Some(id));
-                            cx.notify();
-                        },
-                    )),
+                    div().id("workspace-actions").flex().flex_shrink_0().gap_1()
+                        .when(selected_workspace != Some(id), |actions| {
+                            actions.invisible().group_hover(hover_group, |style| style.visible())
+                        })
+                        .child(
+                            workspace_button(
+                                SharedString::from(format!("workspace-new-{id}")),
+                                "+",
+                                "ここで新規スレッド",
+                                theme,
+                            )
+                            .debug_selector(move || format!("workspace-new-{id}"))
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_workspace_thread(id).err();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            workspace_button(
+                                SharedString::from(format!("workspace-edit-{id}")),
+                                "…",
+                                "ワークスペースを編集",
+                                theme,
+                            )
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.edit_workspace(Some(id));
+                                cx.notify();
+                            })),
+                        ),
                 )
             })
+            .child(div().flex_shrink_0().px_2().text_size(crate::theme::TEXT_MICRO)
+                .text_color(rgb(theme.fg[1])).child(count.to_string()))
     }
 
     fn edit_workspace(&mut self, id: Option<u64>) {
