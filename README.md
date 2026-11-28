@@ -1,6 +1,6 @@
 # hisyocode
 
-アプリで始めたスレッドだけを出す。会話の確認・送信・承認ができるデスクトップアプリ。macOS / Linux / Windows で動く。Windows では WSL2 が必要。
+アプリで始めたスレッドだけを出す。会話の確認・送信・承認ができるデスクトップアプリ。macOS / Linux / Windows で動く。Windows では、この PC と WSL のどちらのエージェントも使える。WSL は無くても動く。
 
 配布ページ: https://coil398.github.io/hisyocode/ 。Windows（x86_64）と Linux（x86_64）の実行ファイルは [リリース](https://github.com/coil398/hisyocode/releases) にある。
 
