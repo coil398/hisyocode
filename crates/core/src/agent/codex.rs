@@ -52,7 +52,6 @@ use crate::session::{PermissionMode, TokenUsage};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const THREAD_TIMEOUT: Duration = Duration::from_secs(15);
-const TURN_TIMEOUT: Duration = Duration::from_secs(15);
 const RATE_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const CLIENT_NAME: &str = "hisyocode";
@@ -176,10 +175,9 @@ impl Live for CodexLive {
         }
         let thread_id = self.thread_id()?;
         self.rpc
-            .request(
+            .request_until_closed(
                 "thread/goal/set",
                 serde_json::json!({ "threadId": thread_id, "objective": objective }),
-                TURN_TIMEOUT,
             )
             .map_err(map_rpc)?;
         Ok(())
@@ -188,10 +186,9 @@ impl Live for CodexLive {
     fn compact(&self) -> Result<(), AgentError> {
         let thread_id = self.thread_id()?;
         self.rpc
-            .request(
+            .request_until_closed(
                 "thread/compact/start",
                 serde_json::json!({ "threadId": thread_id }),
-                TURN_TIMEOUT,
             )
             .map_err(map_rpc)?;
         Ok(())
@@ -200,7 +197,7 @@ impl Live for CodexLive {
     fn revert(&self, before_turn_id: &str) -> Result<(), AgentError> {
         let (method, params) = thread_revert_params(&self.thread_id()?, before_turn_id)?;
         self.rpc
-            .request(method, params, TURN_TIMEOUT)
+            .request_until_closed(method, params)
             .map_err(map_rpc)?;
         Ok(())
     }
@@ -214,29 +211,33 @@ impl Live for CodexLive {
         }
         let thread_id = self.thread_id()?;
         self.rpc
-            .request(
+            .request_until_closed(
                 "thread/name/set",
                 serde_json::json!({ "threadId": thread_id, "name": name }),
-                TURN_TIMEOUT,
             )
             .map_err(map_rpc)?;
         Ok(())
     }
 
     fn steer(&self, text: &str) -> Result<(), AgentError> {
+        self.steer_prompt(&[PromptPart::Text(text.into())])
+    }
+
+    fn steer_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
         let (thread_id, turn_id) = self.ids_for_turn()?;
-        let params = turn_steer_params(&thread_id, &turn_id, text);
-        self.rpc
-            .request("turn/steer", params, TURN_TIMEOUT)
-            .map_err(map_rpc)?;
-        Ok(())
+        let params = turn_steer_params(&thread_id, &turn_id, parts, &self.location)?;
+        match self.rpc.request_until_closed("turn/steer", params) {
+            Ok(_) => Ok(()),
+            Err(RpcError::Remote { code: -32601, .. }) => Err(AgentError::Unsupported { op: "steer".into() }),
+            Err(error) => Err(map_rpc(error)),
+        }
     }
 
     fn interrupt(&self) -> Result<(), AgentError> {
         let (thread_id, turn_id) = self.ids_for_turn()?;
         let params = turn_interrupt_params(&thread_id, &turn_id);
         self.rpc
-            .request("turn/interrupt", params, TURN_TIMEOUT)
+            .request_until_closed("turn/interrupt", params)
             .map_err(map_rpc)?;
         Ok(())
     }
@@ -355,17 +356,7 @@ impl CodexLive {
             params["approvalPolicy"] = json!(approval);
             params["sandboxPolicy"] = json!({"type": sandbox});
         }
-        let result = self
-            .rpc
-            .request("turn/start", params, TURN_TIMEOUT)
-            .map_err(map_rpc)?;
-        if let Some(id) = result
-            .get("turn")
-            .and_then(|turn| turn.get("id"))
-            .and_then(Value::as_str)
-        {
-            lock(&self.state).current_turn = Some(id.to_string());
-        }
+        self.rpc.request_until_closed("turn/start", params).map_err(map_rpc)?;
         Ok(())
     }
 
@@ -586,10 +577,6 @@ pub fn permission_policy(mode: &PermissionMode) -> (&'static str, &'static str) 
     }
 }
 
-fn text_input(text: &str) -> Value {
-    json!([{ "type": "text", "text": text }])
-}
-
 #[cfg(test)]
 fn turn_start_params(thread_id: &str, text: &str, effort: Option<&str>) -> Value {
     turn_start_params_from_parts(thread_id, &[PromptPart::Text(text.to_string())], effort, &Location::Native)
@@ -640,19 +627,19 @@ fn turn_start_params_from_parts(
     Ok(body)
 }
 
-fn turn_steer_params(thread_id: &str, expected_turn_id: &str, text: &str) -> Value {
-    json!({
-        "threadId": thread_id,
-        "expectedTurnId": expected_turn_id,
-        "input": text_input(text),
-    })
-}
-
 fn turn_interrupt_params(thread_id: &str, turn_id: &str) -> Value {
     json!({
         "threadId": thread_id,
         "turnId": turn_id,
     })
+}
+
+fn turn_steer_params(
+    thread_id: &str, turn_id: &str, parts: &[PromptPart], location: &Location,
+) -> Result<Value, AgentError> {
+    let mut params = turn_start_params_from_parts(thread_id, parts, None, location)?;
+    params["expectedTurnId"] = json!(turn_id);
+    Ok(params)
 }
 
 fn read_rate_limits(rpc: Arc<RpcClient>, events: Sender<AgentEvent>) {
@@ -710,6 +697,7 @@ fn pump(
                     lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            Incoming::Response { .. } => {}
             Incoming::Closed { code, stderr_tail } => {
                 let unexpected = !lock(&state).stopped;
                 if unexpected {
@@ -1755,7 +1743,7 @@ mod tests {
             })
         );
         assert_eq!(
-            turn_steer_params("t1", "u1", "steer"),
+            turn_steer_params("t1", "u1", &[PromptPart::Text("steer".into())], &Location::Native).unwrap(),
             json!({
                 "threadId": "t1",
                 "expectedTurnId": "u1",
@@ -2229,6 +2217,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        live.steer("change direction").unwrap();
         live.respond("99", ApprovalDecision::Accept).unwrap();
         let approval = recv_until(&rx, Duration::from_secs(5), |e| {
             matches!(e, AgentEvent::Approval { request } if request.id == "req-s")

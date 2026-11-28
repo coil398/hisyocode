@@ -1,7 +1,7 @@
 use super::{string, values};
 use crate::session::{
-    AgentKind, CommandEnd, ErrorClass, ModelSelection, Session, SessionId, Turn, TurnItem,
-    TurnStatus,
+    AgentKind, CommandEnd, ModelSelection, Session, SessionId, ToolOperation,
+    ToolUpdate, Turn, TurnItem, TurnStatus,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,6 +15,7 @@ pub struct SessionRow {
     pub activity: u64,
     pub running: bool,
     pub waiting: bool,
+    pub tool_activity: Option<String>,
     pub(super) model: Option<String>,
 }
 
@@ -32,6 +33,7 @@ impl SessionRow {
                 .map_or(0, |seconds| (seconds * 1_000.) as u64),
             running: false,
             waiting: false,
+            tool_activity: None,
             model: string(&wire["model"]),
         };
         row.apply_liveness(wire);
@@ -74,15 +76,24 @@ impl SessionRow {
             || values(&wire["open_requests"])
                 .any(|request| request["method"] == "approval" || request["method"] == "clarify")
             || values(&wire["waiting_kinds"]).next().is_some();
+        self.tool_activity = values(&wire["pending"])
+            .filter(|item| item["status"] == "started" && item["name"].is_string())
+            .last()
+            .map(|item| {
+                let (operation, target) = tool_operation(item);
+                crate::tool_view::Activity { operation, target: target.into(), running: true }.label(true)
+            });
     }
 
     pub(super) fn event(&mut self, kind: &str, payload: &Value) -> bool {
         let old = (self.running, self.waiting, self.activity);
+        let mut tool_changed = false;
         match kind {
-            "message.start" | "message.delta" | "tool.start" => self.running = true,
+            "message.start" | "message.delta" | "reasoning.delta" | "reasoning.available" | "tool.start" => self.running = true,
             "message.complete" => {
                 self.running = false;
                 self.waiting = false;
+                tool_changed = self.tool_activity.take().is_some();
             }
             "approval.request" | "clarify.request" => {
                 self.running = true;
@@ -91,15 +102,17 @@ impl SessionRow {
             "approval.settled" | "clarify.settled" => self.waiting = false,
             "session.info" if has_liveness(payload) => {
                 let waiting = self.waiting;
+                let previous_tool = self.tool_activity.take();
                 self.apply_liveness(payload);
                 self.waiting |= waiting && self.running;
+                tool_changed = self.tool_activity != previous_tool;
             }
             _ => return false,
         }
         if (self.running, self.waiting) != (old.0, old.1) {
             self.activity = now_ms();
         }
-        (self.running, self.waiting, self.activity) != old
+        tool_changed || (self.running, self.waiting, self.activity) != old
     }
 }
 
@@ -217,13 +230,16 @@ impl Prompt {
 struct HistoryRow {
     key: Option<String>,
     item: TurnItem,
+    reasoning: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct LiveTurn {
     turn: Turn,
     tools: HashMap<String, usize>,
+    tool_order: usize,
     segment: Option<(u64, usize)>,
+    reasoning_streamed: bool,
     admission_id: Option<String>,
 }
 
@@ -266,6 +282,9 @@ impl Detail {
                 turns.push(turn(turns.len() as u32, TurnStatus::Completed));
             }
             if let Some(turn) = turns.last_mut() {
+                if let Some(text) = &row.reasoning {
+                    turn.items.push(TurnItem::Reasoning { text: text.clone() });
+                }
                 turn.items.push(row.item.clone());
             }
         }
@@ -356,7 +375,8 @@ impl Detail {
             );
         }
         let inflight = &reply["inflight"];
-        if inflight.is_object() && inflight["streaming"] != false {
+        if self.live.is_none() && inflight.is_object() && inflight["streaming"] != false {
+            self.live();
             if inflight["display_kind"] != "hidden" {
                 if let Some(text) = string(&inflight["user"]) {
                     self.user_text(&text);
@@ -365,6 +385,9 @@ impl Detail {
             if let Some(text) = string(&inflight["assistant"]) {
                 self.delta(&text, 0, None);
             }
+        }
+        if reply["running"] == true {
+            self.live();
         }
     }
 
@@ -381,6 +404,8 @@ impl Detail {
                         "message.start"
                             | "message.delta"
                             | "message.interim"
+                            | "reasoning.delta"
+                            | "reasoning.available"
                             | "tool.start"
                             | "tool.complete"
                     )
@@ -478,11 +503,17 @@ impl Detail {
     }
 
     fn live(&mut self) -> &mut LiveTurn {
-        self.live.get_or_insert_with(|| LiveTurn {
-            turn: turn(0, TurnStatus::Running),
-            tools: HashMap::new(),
-            segment: None,
-            admission_id: None,
+        self.live.get_or_insert_with(|| {
+            let mut turn = turn(0, TurnStatus::Running);
+            turn.started_at = Some(now_ms());
+            LiveTurn {
+                turn,
+                tools: HashMap::new(),
+                tool_order: 0,
+                segment: None,
+                reasoning_streamed: false,
+                admission_id: None,
+            }
         })
     }
 
@@ -494,9 +525,7 @@ impl Detail {
             .iter()
             .any(|item| matches!(item, TurnItem::UserMessage { .. }))
         {
-            live.turn
-                .items
-                .insert(0, TurnItem::UserMessage { text: text.into() });
+            live.turn.prepend_user_message(text.into());
             for index in live.tools.values_mut() {
                 *index += 1;
             }
@@ -569,6 +598,26 @@ impl Detail {
                 }
                 live.segment = None;
             }
+            "reasoning.delta" | "reasoning.available" => {
+                let Some(text) = payload["text"].as_str().filter(|text| !text.is_empty()) else {
+                    return false;
+                };
+                let live = self.live();
+                let streamed = kind == "reasoning.delta";
+                if !streamed && live.reasoning_streamed {
+                    return false;
+                }
+                live.reasoning_streamed |= streamed;
+                live.segment = None;
+                if let Some(TurnItem::Reasoning { text: previous }) = live.turn.items.last_mut() {
+                    if !streamed {
+                        previous.clear();
+                    }
+                    previous.push_str(text);
+                } else {
+                    live.turn.items.push(TurnItem::Reasoning { text: text.into() });
+                }
+            }
             "message.complete" => {
                 let live = self.live();
                 if payload["response_reused"] != true {
@@ -585,36 +634,60 @@ impl Detail {
                 }
                 live.turn.status = match payload["status"].as_str() {
                     Some("interrupted" | "cancelled") => TurnStatus::Interrupted,
-                    Some("failed" | "error") => TurnStatus::Failed(ErrorClass::Unknown),
+                    Some("failed" | "error") => {
+                        let message = payload["error"]["message"].as_str()
+                            .or_else(|| payload["error"].as_str())
+                            .or_else(|| payload["message"].as_str())
+                            .unwrap_or_default();
+                        let class = crate::scan::classify_error(message);
+                        if !message.is_empty() {
+                            live.turn.items.push(TurnItem::Error {
+                                class: class.clone(),
+                                message: crate::agent::bound(message, crate::agent::ITEM_TEXT_MAX_BYTES),
+                            });
+                        }
+                        TurnStatus::Failed(class)
+                    }
                     _ => TurnStatus::Completed,
                 };
+                live.turn.completed_at = Some(now_ms());
                 self.prompts.clear();
                 self.refresh_history = true;
             }
             "tool.start" | "tool.complete" => {
                 let tool_id = string(&payload["tool_id"]).unwrap_or_default();
-                let name = string(&payload["name"]).unwrap_or_else(|| "ツール".into());
+                let finished = kind == "tool.complete";
                 let output = string(&payload["result_text"])
                     .or_else(|| string(&payload["summary"]))
                     .or_else(|| string(&payload["result"]));
-                let item = TurnItem::Command {
-                    command: name,
-                    exit_code: None,
-                    output,
-                    end: if kind == "tool.complete" {
-                        CommandEnd::Finished
-                    } else {
-                        CommandEnd::Unspecified
-                    },
-                };
                 let live = self.live();
                 live.segment = None;
-                if let Some(index) = live.tools.get(&tool_id) {
-                    live.turn.items[*index] = item;
+                let end = if !finished { CommandEnd::Unspecified }
+                    else if payload["error"] == true { CommandEnd::Failed }
+                    else { CommandEnd::Finished };
+                let index = if let Some(&index) = live.tools.get(&tool_id) {
+                    if let TurnItem::Command { output: previous, end: previous_end, .. } = &mut live.turn.items[index] {
+                        if output.is_some() {
+                            *previous = output;
+                        }
+                        *previous_end = end;
+                    }
+                    index
                 } else {
-                    live.tools.insert(tool_id, live.turn.items.len());
-                    live.turn.items.push(item);
-                }
+                    let (operation, target) = tool_operation(payload);
+                    let index = live.turn.items.len();
+                    live.tools.insert(tool_id, index);
+                    live.turn.items.push(TurnItem::Command { command: target.into(), output, end, exit_code: None });
+                    live.turn.tool_updates.insert(index, ToolUpdate {
+                        order: live.tool_order, finished, operation: Some(operation),
+                    });
+                    live.reasoning_streamed = false;
+                    index
+                };
+                let update = live.turn.tool_updates.get_mut(&index).unwrap();
+                update.order = live.tool_order;
+                update.finished = finished;
+                live.tool_order += 1;
             }
             "approval.request" | "clarify.request" => {
                 if let Some(prompt) =
@@ -639,6 +712,19 @@ impl Detail {
     }
 }
 
+fn tool_operation(payload: &Value) -> (ToolOperation, &str) {
+    let name = payload["name"].as_str().unwrap_or("ツール");
+    let args = &payload["args"];
+    match name {
+        "terminal" => (ToolOperation::Command, args["command"].as_str().unwrap_or(name)),
+        "read_file" => (ToolOperation::Read, args["path"].as_str().unwrap_or(name)),
+        "write_file" | "patch" if args["path"].is_string() => {
+            (ToolOperation::Edit, args["path"].as_str().unwrap_or_default())
+        }
+        _ => (ToolOperation::Tool, payload["context"].as_str().filter(|s| !s.is_empty()).unwrap_or(name)),
+    }
+}
+
 fn history_row(row: &Value) -> Option<HistoryRow> {
     if row["display_kind"] == "hidden" {
         return None;
@@ -652,9 +738,17 @@ fn history_row(row: &Value) -> Option<HistoryRow> {
         .or_else(|| string(&row["text"]))
         .or_else(|| string(&row["content"]))
         .unwrap_or_default();
+    let mut reasoning = None;
     let item = match row["role"].as_str()? {
         "user" if !text.is_empty() => TurnItem::UserMessage { text },
-        "assistant" if !text.is_empty() => TurnItem::AssistantMessage { text },
+        "assistant" => {
+            reasoning = string(&row["reasoning_content"]).or_else(|| string(&row["reasoning"]));
+            if text.is_empty() {
+                TurnItem::Reasoning { text: reasoning.take()? }
+            } else {
+                TurnItem::AssistantMessage { text }
+            }
+        }
         "system" if row["row_kind"] == "compaction" && !text.is_empty() => {
             TurnItem::Reasoning { text }
         }
@@ -668,7 +762,7 @@ fn history_row(row: &Value) -> Option<HistoryRow> {
         },
         _ => return None,
     };
-    Some(HistoryRow { key, item })
+    Some(HistoryRow { key, item, reasoning })
 }
 
 fn turn(index: u32, status: TurnStatus) -> Turn {
@@ -679,6 +773,7 @@ fn turn(index: u32, status: TurnStatus) -> Turn {
         completed_at: None,
         items: Vec::new(),
         usage: None,
+        tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }
@@ -695,6 +790,49 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reasoning_and_tool_activity_survive_live_replay_and_history() {
+        use crate::tool_view::{activity_counts, current_activity};
+        let mut detail = Detail::new("session".into());
+        let replay = json!({"events":[
+            {"type":"message.start","execution_generation":2,"payload":{"text":"調べて"}},
+            {"type":"reasoning.delta","execution_generation":2,"payload":{"text":"まず確認する。"}},
+            {"type":"reasoning.available","execution_generation":2,"payload":{"text":"まず"}},
+            {"type":"tool.start","execution_generation":2,"payload":{
+                "tool_id":"tool-1","name":"terminal","args":{"command":"git status"}
+            }},
+            {"type":"reasoning.delta","execution_generation":2,"payload":{"text":"次の操作を考える。"}},
+        ]});
+        detail.recover(&json!({"execution_generation":2}), &replay);
+        detail.snapshot(&json!({"running":true,"inflight":{"user":"調べて","streaming":true}}));
+        let session = detail.session(None);
+        let turn = &session.turns[0];
+        assert!(turn.started_at.is_some());
+        assert!(matches!(turn.items.as_slice(), [
+            TurnItem::UserMessage { .. },
+            TurnItem::Reasoning { text: first },
+            TurnItem::Command { command, .. },
+            TurnItem::Reasoning { text: last },
+        ] if first == "まず確認する。" && command == "git status" && last == "次の操作を考える。"));
+        assert_eq!(activity_counts(turn), (0, 1));
+        assert_eq!(current_activity(turn, 0..4).unwrap().label(false), "実行中: git status");
+
+        detail.event("tool.complete", &json!({"tool_id":"tool-1","name":"terminal"}));
+        let done = detail.session(None);
+        assert_eq!(current_activity(&done.turns[0], 0..4).unwrap().label(false), "実行した: git status");
+        detail.event("message.complete", &json!({"text":"終わり"}));
+        detail.history(&json!({"rows":[
+            {"role":"user","content":"調べて"},
+            {"role":"assistant","content":"","reasoning_content":"まず確認する。"},
+            {"role":"tool","tool_name":"terminal"},
+            {"role":"assistant","content":"終わり","reasoning":"次の操作を考える。"},
+        ]}), false);
+        let persisted = detail.session(None);
+        assert_eq!(persisted.turns.len(), 1);
+        assert_eq!(persisted.turns[0].status, TurnStatus::Completed);
+        assert!(matches!(&persisted.turns[0].items[3], TurnItem::Reasoning { text } if text == "次の操作を考える。"));
+    }
 
     #[test]
     fn sidebar_keeps_latest_and_running_or_waiting_visible() {

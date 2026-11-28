@@ -16,7 +16,7 @@ use crate::agent::{
 use crate::events::{self, events_dir, log_path};
 use crate::session::{CommandEnd, 
     AgentKind, ApprovalKind, ApprovalRequest, ModelSelection, Session, SessionId,
-    Timestamp, TokenUsage, Turn, TurnItem, TurnStatus,
+    Timestamp, TokenUsage, ToolOperation, ToolUpdate, Turn, TurnItem, TurnStatus,
 };
 
 /// 1 ファイルの上限。超えたら古い行から落とす。
@@ -190,7 +190,7 @@ pub fn replay_with_supervisor(
                 if native.len() == session.turns.len() {
                     for (turn, native) in session.turns.iter_mut().zip(native) {
                         if !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. })) {
-                            turn.items.insert(0, TurnItem::UserMessage { text: native.prompt });
+                            turn.prepend_user_message(native.prompt);
                         }
                     }
                 }
@@ -354,6 +354,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut items: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // item_id -> (turn_pos, item_pos)
+    let mut reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     let mut last_started = None;
     let mut revert_index = BTreeMap::new();
     let mut legacy_claude_turn = None;
@@ -373,6 +374,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                 close_open_turns(&mut turns, None);
                 turn_index.clear();
                 items.clear();
+                reasoning_prefixes.clear();
                 last_started = None;
                 legacy_claude_turn = None;
                 if started_at.is_none() {
@@ -402,6 +404,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                     completed_at: None,
                     items: Vec::new(),
                     usage: None,
+                    tool_updates: Default::default(),
                     reported_usage: Vec::new(),
                     checkpoint: None,
                 });
@@ -423,6 +426,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                         completed_at: None,
                         items: Vec::new(),
                         usage: None,
+                        tool_updates: Default::default(),
                         reported_usage: Vec::new(),
                         checkpoint: None,
                     });
@@ -439,7 +443,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                     TurnOutcome::Interrupted => TurnStatus::Interrupted,
                     TurnOutcome::Failed { message } => {
                         let class = crate::scan::classify_error(message);
-                        if !turn.items.iter().any(|item| matches!(item, TurnItem::Error { .. })) {
+                        if !turn.items.iter().any(|item| matches!(item, TurnItem::Error { message: previous, .. } if previous == message)) {
                             turn.items.push(TurnItem::Error {
                                 class: class.clone(),
                                 message: message.clone(),
@@ -458,6 +462,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                     revert_index.retain(|_, index| *index < pos);
                     turn_index.retain(|_, index| *index < pos);
                     items.retain(|_, (index, _)| *index < pos);
+                    reasoning_prefixes.retain(|(index, _), _| *index < pos);
                     pending.clear();
                     approval_items.clear();
                     legacy_claude_turn = None;
@@ -498,16 +503,41 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                 } else {
                     (text.as_str(), "")
                 };
-                for (index, text) in std::iter::once(first).chain(remaining.lines()).enumerate() {
+                for (part, mut text) in std::iter::once(first).chain(remaining.lines()).enumerate() {
                     let indexed;
-                    let item_id = if index == 0 {
+                    let item_id = if part == 0 {
                         item_id.as_str()
                     } else {
-                        indexed = format!("{item_id}/file/{index}");
+                        indexed = format!("{item_id}/file/{part}");
                         &indexed
                     };
-                    upsert_item(&mut turns[pos], &mut items, item_id, pos, kind, text,
+                    let turn = &mut turns[pos];
+                    if matches!(kind, ItemKind::Reasoning) {
+                        if let Some(prefix) = items.get(item_id).filter(|(turn, _)| *turn == pos)
+                            .and_then(|slot| reasoning_prefixes.get(slot))
+                        {
+                            // A final snapshot can repeat text already displayed before a tool.
+                            for &part in prefix {
+                                if let TurnItem::Reasoning { text: previous } = &turn.items[part] {
+                                    text = text.strip_prefix(previous.as_str()).unwrap_or("");
+                                }
+                            }
+                        }
+                    }
+                    let slot = upsert_item(turn, &mut items, item_id, pos, kind, text,
                         *phase, *exit_code, *outcome);
+                    if crate::tool_view::is_tool(&turn.items[slot]) {
+                        let operation = match kind {
+                            ItemKind::FileRead => Some(ToolOperation::Read),
+                            ItemKind::Command | ItemKind::FileChange => None,
+                            _ => turn.tool_updates.get(&slot).and_then(|update| update.operation),
+                        };
+                        turn.tool_updates.insert(slot, ToolUpdate {
+                            order: index,
+                            finished: *phase == ItemPhase::Completed || outcome.is_some(),
+                            operation,
+                        });
+                    }
                 }
             }
             AgentEvent::Subagent { id, title, status, summary, started } => {
@@ -574,7 +604,31 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                         DeltaStream::CommandOutput => continue,
                     }
                 } else { item_id };
-                apply_delta(&mut turns[pos], &mut items, item_id, pos, *stream, text);
+                let turn = &mut turns[pos];
+                let previous = items.get(item_id).copied().filter(|(turn, _)| *turn == pos);
+                if *stream == DeltaStream::Reasoning {
+                    if let Some(slot) = previous.filter(|(_, item)| turn.items[item + 1..].iter().any(|entry| {
+                        crate::tool_view::is_tool(entry)
+                            || matches!(entry, TurnItem::AssistantMessage { .. } | TurnItem::UserMessage { .. })
+                    })) {
+                        let mut prefix = reasoning_prefixes.remove(&slot).unwrap_or_default();
+                        prefix.push(slot.1);
+                        let next = (pos, turn.items.len());
+                        reasoning_prefixes.insert(next, prefix);
+                        items.remove(item_id);
+                    }
+                }
+                let slot = apply_delta(turn, &mut items, item_id, pos, *stream, text);
+                if *stream == DeltaStream::CommandOutput {
+                    let update = turn.tool_updates.entry(slot).or_insert(ToolUpdate {
+                        order: index,
+                        finished: false,
+                        operation: None,
+                    });
+                    if !update.finished {
+                        update.order = index;
+                    }
+                }
             }
             AgentEvent::Approval { request } => {
                 pending.insert(request.id.clone(), map_approval(request, ev.at_ms));
@@ -643,7 +697,7 @@ pub fn session_from_events(thread_id: &str, meta: Option<&ThreadMeta>, events: &
                         class: class.clone(),
                         message: message.clone(),
                     });
-                    if !process_exited {
+                    if *fatal && !process_exited {
                         turn.status = TurnStatus::Failed(class);
                     }
                 }
@@ -732,6 +786,7 @@ fn ensure_turn(
         completed_at: None,
         items: Vec::new(),
         usage: None,
+        tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     });
@@ -748,11 +803,11 @@ fn upsert_item(
     phase: ItemPhase,
     exit_code: Option<i32>,
     outcome: Option<ItemOutcome>,
-) {
+) -> usize {
     if let Some((pos, item_pos)) = items.get(item_id).copied() {
         if pos == turn_pos && item_pos < turn.items.len() {
             update_item(&mut turn.items[item_pos], kind, text, phase, exit_code, outcome);
-            return;
+            return item_pos;
         }
     }
     let item = new_item(kind, text, phase, exit_code, outcome);
@@ -761,6 +816,7 @@ fn upsert_item(
     if !item_id.is_empty() {
         items.insert(item_id.to_string(), (turn_pos, item_pos));
     }
+    item_pos
 }
 
 fn command_end(phase: ItemPhase, exit_code: Option<i32>, outcome: Option<ItemOutcome>) -> CommandEnd {
@@ -806,7 +862,7 @@ fn new_item(
             additions: None,
             deletions: None,
         },
-        ItemKind::ToolCall => TurnItem::OtherTool { name: text.to_string() },
+        ItemKind::ToolCall | ItemKind::FileRead => TurnItem::OtherTool { name: text.to_string() },
         ItemKind::Plan => TurnItem::Plan { steps: parse_plan_steps(text) },
         ItemKind::Other { name } => TurnItem::OtherTool { name: name.clone() },
     }
@@ -904,7 +960,9 @@ fn update_item(
             }
         }
         TurnItem::OtherTool { name } => {
-            if !text.is_empty() {
+            if matches!(kind, ItemKind::Command | ItemKind::FileChange) {
+                *item = new_item(kind, text, phase, next_exit, outcome);
+            } else if !text.is_empty() && !matches!(kind, ItemKind::Other { name } if name == "tool_result") {
                 *name = text.to_string();
             }
         }
@@ -919,11 +977,11 @@ fn apply_delta(
     turn_pos: usize,
     stream: DeltaStream,
     text: &str,
-) {
+) -> usize {
     if let Some((pos, item_pos)) = items.get(item_id).copied() {
         if pos == turn_pos && item_pos < turn.items.len() {
             append_delta(&mut turn.items[item_pos], stream, text);
-            return;
+            return item_pos;
         }
     }
     let mut item = match stream {
@@ -943,6 +1001,7 @@ fn apply_delta(
     if !item_id.is_empty() {
         items.insert(item_id.to_string(), (turn_pos, item_pos));
     }
+    item_pos
 }
 
 fn append_delta(item: &mut TurnItem, stream: DeltaStream, text: &str) {
@@ -1293,6 +1352,69 @@ fn output_turn_id<'a>(id: &'a str, native: Option<&str>, last_started: Option<&'
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_stays_between_tools_when_a_provider_reuses_the_item_id() {
+        let delta = |text: &str| AgentEvent::Delta {
+            turn_id: "t".into(), item_id: "thought".into(), stream: DeltaStream::Reasoning, text: text.into(),
+        };
+        let item = |id: &str, kind, phase, text: &str| AgentEvent::Item {
+            turn_id: "t".into(), item_id: id.into(), phase, kind, text: text.into(), exit_code: None, outcome: None,
+        };
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t".into() }),
+            ev(2, delta("まず")),
+            ev(3, delta("調べる。")),
+            ev(4, item("cmd", ItemKind::Command, ItemPhase::Started, "git status")),
+            ev(5, item("cmd", ItemKind::Command, ItemPhase::Completed, "git status")),
+            ev(6, delta("続けて")),
+            ev(7, delta("読む。")),
+            ev(8, item("thought", ItemKind::Reasoning, ItemPhase::Completed, "まず調べる。続けて読む。")),
+            ev(9, item("read", ItemKind::FileRead, ItemPhase::Started, "package.json")),
+        ];
+        let session = session_from_events("h-1", None, &events);
+        let turn = &session.turns[0];
+        assert!(matches!(turn.items.as_slice(), [
+            TurnItem::Reasoning { text: first }, TurnItem::Command { .. },
+            TurnItem::Reasoning { text: second }, TurnItem::OtherTool { .. },
+        ] if first == "まず調べる。" && second == "続けて読む。"));
+        assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().label(false), "読んでいる: package.json");
+    }
+
+    #[test]
+    fn real_agy_log_replays_progress_and_preserves_reasoning_after_completion() {
+        let base = tempfile::tempdir().unwrap();
+        let id = "h-22f4cab700000001";
+        let path = log_path(base.path(), id).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, include_str!("../tests/fixtures/agy/progress.jsonl")).unwrap();
+        let records = events::load(base.path(), id).unwrap();
+        let last_running = records.partition_point(|record| record.seq <= 1511);
+        let session = session_from_events(id, None, &records[..last_running]);
+        assert_eq!(session.turns.len(), 1);
+        let turn = &session.turns[0];
+        assert_eq!(turn.status, TurnStatus::Running);
+        assert!(matches!(turn.items.first(), Some(TurnItem::Reasoning { .. })));
+        assert!(crate::tool_view::is_tool(&turn.items[1]));
+        let reasoning = turn.items.iter().filter_map(|item| match item {
+            TurnItem::Reasoning { text } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(reasoning.len() > 10);
+        let expected = records[..last_running].iter().filter_map(|record| match &record.event {
+            AgentEvent::Delta { stream: DeltaStream::Reasoning, text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<String>();
+        assert_eq!(reasoning.concat(), expected);
+        assert_eq!(crate::tool_view::activity_counts(turn), (73, 106));
+        assert_eq!(crate::tool_view::current_activity(turn, 0..turn.items.len()).unwrap().label(true), "編集中 oauth.rs");
+
+        let completed = replay(base.path(), id).unwrap();
+        assert_eq!(completed.turns.len(), 1);
+        assert!(!completed.turns[0].status.is_active());
+        assert!(completed.turns[0].completed_at.is_some());
+        assert_eq!(completed.turns[0].items.first(), turn.items.first());
+    }
+
     #[test]
     fn acp_output_uses_the_started_turn_and_unfinished_turns_expire() {
         let native = "ses_open";
@@ -2073,6 +2195,7 @@ mod tests {
             completed_at: None,
             items: vec![TurnItem::UserMessage { text: "hi".into() }],
             usage: None,
+            tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });

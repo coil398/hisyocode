@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,7 +38,6 @@ use super::{
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
-const PROMPT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const AUTH_REQUIRED: i64 = -32000;
 const ACP_VERSION: u64 = 1;
@@ -316,13 +315,21 @@ struct PendingApproval {
     options: Vec<Value>,
 }
 
+struct PromptTurn {
+    id: String,
+    initial_request: u64,
+    requests: Vec<u64>,
+    outcome: Option<TurnOutcome>,
+}
+
 struct LiveState {
     native_id: Option<String>,
     pending: HashMap<String, PendingApproval>,
     unknown: AtomicU64,
     stopped: bool,
     turn_seq: AtomicU64,
-    active_prompts: usize,
+    turn: Option<PromptTurn>,
+    loading: Option<(u64, Sender<Result<Value, RpcError>>)>,
     can_close: bool,
     config: SessionConfig,
     commands: Vec<String>,
@@ -335,6 +342,7 @@ struct AcpLive {
     state: Arc<Mutex<LiveState>>,
     events: Sender<AgentEvent>,
     steer: bool,
+    prompt_gate: Mutex<()>,
 }
 
 impl Live for AcpLive {
@@ -378,10 +386,15 @@ impl Live for AcpLive {
     }
 
     fn steer(&self, text: &str) -> Result<(), AgentError> {
+        self.steer_prompt(&[PromptPart::Text(text.into())])
+    }
+
+    fn steer_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
         if !self.steer {
             return Err(AgentError::Unsupported { op: "steer".into() });
         }
-        self.submit(text, true)
+        let images = lock(&self.state).images;
+        self.submit_blocks(&acp_blocks(parts, images)?, true)
     }
 
     fn interrupt(&self) -> Result<(), AgentError> {
@@ -490,7 +503,8 @@ fn start_live(
         unknown: AtomicU64::new(0),
         stopped: false,
         turn_seq: AtomicU64::new(1),
-        active_prompts: 0,
+        turn: None,
+        loading: None,
         can_close: false,
         config: SessionConfig::default(),
         commands: Vec::new(),
@@ -500,9 +514,12 @@ fn start_live(
     let pump_rpc = Arc::clone(&rpc);
     let pump_state = Arc::clone(&state);
     let pump_events = events.clone();
-    let _ = thread::Builder::new()
+    if let Err(error) = thread::Builder::new()
         .name(format!("{}-acp-pump", profile.id))
-        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events));
+        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events))
+    {
+        return Err(rpc.failed_start(AgentError::Io { message: error.to_string() }));
+    }
 
     if let Err(err) = handshake(&rpc, &state, &params, &cwd, &profile, &events) {
         return Err(rpc.failed_start(err));
@@ -512,6 +529,7 @@ fn start_live(
         state,
         events,
         steer: profile.steer,
+        prompt_gate: Mutex::new(()),
     };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
@@ -579,8 +597,20 @@ fn handshake(
     }
 
     let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
-    let opened = open_session(rpc, cwd, resume).map_err(map_rpc)?;
-    let session_id = opened_session_id(&opened, params.resume_native_id.as_deref())?;
+    let opened = match resume {
+        Some((id, method)) if caps["loadSession"] == true => {
+            let body = json!({ "sessionId": id, "cwd": cwd, "mcpServers": [] });
+            match load_session(rpc, state, body) {
+                Err(RpcError::Remote { code: -32601, .. }) if method != "session/load" => {
+                    open_session(rpc, cwd, resume)
+                }
+                result => result,
+            }
+        }
+        Some((_, "session/load")) => return Err(AgentError::Unsupported { op: "session/load".into() }),
+        _ => open_session(rpc, cwd, resume),
+    }.map_err(map_rpc)?;
+    let session_id = opened_session_id(&opened, resume.map(|(id, _)| id))?;
     {
         let mut st = lock(state);
         st.native_id = Some(session_id.clone());
@@ -591,6 +621,19 @@ fn handshake(
     let model = lock(state).config.current_model().unwrap_or_default().to_owned();
     let _ = events.send(AgentEvent::Started { native_session_id: session_id, model });
     Ok(())
+}
+
+fn load_session(rpc: &RpcClient, state: &Arc<Mutex<LiveState>>, params: Value) -> Result<Value, RpcError> {
+    let (tx, rx) = mpsc::channel();
+    {
+        let mut state = lock(state);
+        let id = rpc.request_stream("session/load", params)?;
+        state.loading = Some((id, tx));
+    }
+    rx.recv_timeout(SESSION_TIMEOUT).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => RpcError::Timeout,
+        mpsc::RecvTimeoutError::Disconnected => RpcError::Closed,
+    })?
 }
 
 /// ACP v1 の session/resume と session/load の応答は sessionId を返さない（新規の session/new だけが返す）。
@@ -615,10 +658,6 @@ impl AcpLive {
             .any(|item| item == name)
     }
 
-    fn submit(&self, text: &str, is_steer: bool) -> Result<(), AgentError> {
-        self.submit_blocks(&[json!({ "type": "text", "text": text })], is_steer)
-    }
-
     fn apply_turn_options(&self, session_id: &str, options: &super::TurnOptions) -> Result<(), AgentError> {
         if options.permission_mode.is_some() {
             return Err(AgentError::Unsupported { op: "permission mode".into() });
@@ -635,109 +674,69 @@ impl AcpLive {
     fn submit_blocks_with_options(
         &self, blocks: &[Value], is_steer: bool, options: &super::TurnOptions,
     ) -> Result<(), AgentError> {
-        let (session_id, turn_id) = {
-            let mut state = lock(&self.state);
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let session_id = {
+            let state = lock(&self.state);
             if state.stopped {
                 return Err(AgentError::NotRunning);
             }
-            let session_id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
-            if state.active_prompts > 0 && !is_steer {
-                return Err(AgentError::Rejected {
-                    message: "a prompt is already active".into(),
-                });
-            }
-            state.active_prompts += 1;
-            let n = state.turn_seq.fetch_add(1, Ordering::Relaxed);
-            (session_id, format!("turn-{n}"))
+            state.native_id.clone().ok_or(AgentError::NotRunning)?
         };
-        if let Err(error) = self.apply_turn_options(&session_id, options) {
-            let mut st = lock(&self.state);
-            st.active_prompts = st.active_prompts.saturating_sub(1);
-            return Err(error);
+        if !is_steer {
+            if lock(&self.state).turn.is_some() {
+                return Err(AgentError::Rejected { message: "a prompt is already active".into() });
+            }
+            self.apply_turn_options(&session_id, options)?;
         }
-        let _ = self.events.send(AgentEvent::TurnStarted {
-            turn_id: turn_id.clone(),
-        });
-        let _ = self.events.send(AgentEvent::Status {
-            status: RunStatus::Running,
-        });
-        let rpc = Arc::clone(&self.rpc);
-        let state = Arc::clone(&self.state);
-        let events = self.events.clone();
-        let prompt = Value::Array(blocks.to_vec());
-        let _ = thread::Builder::new()
-            .name("acp-prompt".into())
-            .spawn(move || {
-                let result = rpc.request(
-                    "session/prompt",
-                    json!({
-                        "sessionId": session_id,
-                        "prompt": prompt
-                    }),
-                    PROMPT_TIMEOUT,
-                );
-                let still_active = {
-                    let mut st = lock(&state);
-                    st.active_prompts = st.active_prompts.saturating_sub(1);
-                    st.active_prompts > 0
-                };
-                match result {
-                    Ok(value) => {
-                        let reason = value
-                            .get("stopReason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let outcome = match reason {
-                            "cancelled" => TurnOutcome::Interrupted,
-                            "end_turn" => TurnOutcome::Completed,
-                            other => TurnOutcome::Failed {
-                                message: bound(
-                                    if other.is_empty() { "prompt ended" } else { other },
-                                    ITEM_TEXT_MAX_BYTES,
-                                ),
-                            },
-                        };
-                        let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
-                        if !still_active {
-                            let _ = events.send(AgentEvent::Status {
-                                status: RunStatus::Idle,
-                            });
-                        }
-                    }
-                    Err(RpcError::Remote { code, message, .. }) if code == AUTH_REQUIRED => {
-                        let _ = events.send(AgentEvent::Error {
-                            message: bound(&format!("auth_required: {message}"), ITEM_TEXT_MAX_BYTES),
-                            fatal: false,
-                        });
-                        let _ = events.send(AgentEvent::TurnCompleted {
-                            turn_id,
-                            outcome: TurnOutcome::Failed {
-                                message: bound(&message, ITEM_TEXT_MAX_BYTES),
-                            },
-                        });
-                        if !still_active {
-                            let _ = events.send(AgentEvent::Status {
-                                status: RunStatus::Idle,
-                            });
-                        }
-                    }
-                    Err(RpcError::Closed) => {} // The pump emits Exited and closes the unfinished turn.
-                    Err(err) => {
-                        let _ = events.send(AgentEvent::TurnCompleted {
-                            turn_id,
-                            outcome: TurnOutcome::Failed {
-                                message: bound(&err.to_string(), ITEM_TEXT_MAX_BYTES),
-                            },
-                        });
-                        if !still_active {
-                            let _ = events.send(AgentEvent::Status {
-                                status: RunStatus::Idle,
-                            });
-                        }
-                    }
-                }
+
+        let mut state = lock(&self.state);
+        if state.stopped || (is_steer && state.turn.is_none()) {
+            return Err(AgentError::NotRunning);
+        }
+        let request = self.rpc.request_stream(
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": blocks }),
+        ).map_err(map_rpc)?;
+        if let Some(turn) = &mut state.turn {
+            turn.requests.push(request);
+        } else {
+            let n = state.turn_seq.fetch_add(1, Ordering::Relaxed);
+            let turn_id = format!("turn-{n}");
+            state.turn = Some(PromptTurn {
+                id: turn_id.clone(),
+                initial_request: request,
+                requests: vec![request],
+                outcome: None,
             });
+            let _ = self.events.send(AgentEvent::TurnStarted { turn_id });
+            let _ = self.events.send(AgentEvent::Status { status: RunStatus::Running });
+        }
         Ok(())
+    }
+}
+
+fn prompt_outcome(result: Result<Value, RpcError>) -> TurnOutcome {
+    match result {
+        Ok(value) => match value.get("stopReason").and_then(Value::as_str) {
+            Some("end_turn") => TurnOutcome::Completed,
+            Some("cancelled") => TurnOutcome::Interrupted,
+            reason => TurnOutcome::Failed {
+                message: bound(reason.filter(|reason| !reason.is_empty()).unwrap_or("prompt ended"), ITEM_TEXT_MAX_BYTES),
+            },
+        },
+        Err(error) => {
+            let message = match error {
+                RpcError::Remote { code: AUTH_REQUIRED, message, .. } => format!("auth_required: {message}"),
+                RpcError::Remote { message, data, .. } => {
+                    let detail = data.as_ref().and_then(|data| {
+                        data.get("message").and_then(Value::as_str).or_else(|| data.as_str())
+                    }).filter(|detail| !detail.is_empty() && *detail != message);
+                    detail.map_or(message.clone(), |detail| format!("{message}: {detail}"))
+                }
+                error => error.to_string(),
+            };
+            TurnOutcome::Failed { message: bound(&message, ITEM_TEXT_MAX_BYTES) }
+        }
     }
 }
 
@@ -801,7 +800,16 @@ fn pump(
         match item {
             Incoming::Notification { method, params } => match method.as_str() {
                 "session/update" => {
-                    handle_update(params.as_ref().unwrap_or(&Value::Null), &state, &events)
+                    let params = params.as_ref().unwrap_or(&Value::Null);
+                    // session/load replays history we already have in the thread log.
+                    let history = lock(&state).loading.is_some() && matches!(
+                        params.pointer("/update/sessionUpdate").and_then(Value::as_str),
+                        Some("user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk"
+                            | "tool_call" | "tool_call_update" | "plan")
+                    );
+                    if !history {
+                        handle_update(params, &state, &events);
+                    }
                 }
                 _ => {
                     lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
@@ -816,8 +824,46 @@ fn pump(
                     let _ = rpc.respond_error(&id, -32601, "method not found");
                 }
             },
+            Incoming::Response { id, result } => {
+                let mut state = lock(&state);
+                if state.loading.as_ref().is_some_and(|(loading, _)| *loading == id) {
+                    if let Some((_, reply)) = state.loading.take() {
+                        let _ = reply.send(result);
+                    }
+                    continue;
+                }
+                let Some(turn) = &mut state.turn else { continue };
+                turn.requests.retain(|request| *request != id);
+                let auth_required = matches!(&result, Err(RpcError::Remote { code: AUTH_REQUIRED, .. }));
+                let outcome = prompt_outcome(result);
+                if id == turn.initial_request {
+                    if auth_required {
+                        if let TurnOutcome::Failed { message } = &outcome {
+                            let _ = events.send(AgentEvent::Error { message: message.clone(), fatal: false });
+                        }
+                    }
+                    turn.outcome = Some(outcome);
+                } else if let TurnOutcome::Failed { message } = outcome {
+                    let _ = events.send(AgentEvent::Error {
+                        message: format!("割り込み送信に失敗: {message}"),
+                        fatal: false,
+                    });
+                }
+                if turn.requests.is_empty() {
+                    if let Some(turn) = state.turn.take() {
+                        let _ = events.send(AgentEvent::TurnCompleted {
+                            turn_id: turn.id,
+                            outcome: turn.outcome.unwrap_or(TurnOutcome::Interrupted),
+                        });
+                    }
+                    state.pending.clear();
+                    let _ = events.send(AgentEvent::Status { status: RunStatus::Idle });
+                }
+            }
             Incoming::Closed { code, stderr_tail } => {
-                let unexpected = !lock(&state).stopped;
+                let mut state = lock(&state);
+                state.loading.take();
+                let unexpected = !state.stopped;
                 if unexpected {
                     let message = if stderr_tail.is_empty() {
                         "acp agent exited".into()
@@ -829,6 +875,7 @@ fn pump(
                         fatal: true,
                     });
                 }
+                state.turn.take();
                 let _ = events.send(AgentEvent::Exited { code });
                 break;
             }
@@ -967,11 +1014,12 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
     let kind = match tool_kind {
         "execute" => ItemKind::Command,
         "edit" | "delete" | "move" => ItemKind::FileChange,
+        "read" => ItemKind::FileRead,
         "think" => ItemKind::Reasoning,
         "other" | "" if title.is_empty() => ItemKind::ToolCall,
         _ => ItemKind::ToolCall,
     };
-    let mut text = if title.is_empty() {
+    let mut text = if title.is_empty() && started {
         tool_kind.to_string()
     } else {
         title.to_string()
@@ -1251,7 +1299,8 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
         unknown: AtomicU64::new(0),
         stopped: false,
         turn_seq: AtomicU64::new(1),
-        active_prompts: 0,
+        turn: None,
+        loading: None,
         can_close: false,
         config: SessionConfig::default(),
         commands: Vec::new(),
@@ -1628,8 +1677,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn acp_new_resume_and_turn_apply_model_before_effort() {
-        for resume in [None, Some("sess-resume")] {
+    fn acp_new_load_resume_and_turn_apply_model_before_effort() {
+        for (resume, expected_open_methods) in [
+            (None, &["session/new"][..]),
+            (Some("sess-load"), &["session/load"][..]),
+            (Some("sess-resume-only"), &["session/load", "session/resume"][..]),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("rpc.jsonl");
             let (tx, rx) = mpsc::channel();
@@ -1657,6 +1710,10 @@ mod tests {
             live.stop().unwrap();
             let rows: Vec<Value> = fs::read_to_string(log).unwrap().lines()
                 .map(|line| serde_json::from_str(line).unwrap()).collect();
+            let open_methods: Vec<_> = rows.iter().filter_map(|row| row["method"].as_str())
+                .filter(|method| matches!(*method, "session/new" | "session/load" | "session/resume"))
+                .collect();
+            assert_eq!(open_methods, expected_open_methods);
             let sent: Vec<_> = rows.iter().filter(|row| row["method"] == "session/set_config_option")
                 .map(|row| (row["params"]["configId"].as_str().unwrap(), row["params"]["value"].as_str().unwrap()))
                 .collect();
@@ -1669,7 +1726,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn mock_acp_resume_and_cancel() {
+    fn mock_acp_loads_without_duplicating_history_then_can_send_and_cancel() {
         let (tx, rx) = mpsc::channel();
         let mut params = sample_start("/tmp/example");
         params.resume_native_id = Some("sess-resume".into());
@@ -1681,9 +1738,7 @@ mod tests {
             tx,
         )
         .unwrap();
-        match recv_until(&rx, Duration::from_secs(5), |e| {
-            matches!(e, AgentEvent::Started { .. })
-        }) {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             AgentEvent::Started {
                 native_session_id, ..
             } => assert_eq!(native_session_id, "sess-resume"),
@@ -1703,6 +1758,137 @@ mod tests {
                 }
             )
         });
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mock_live(steer: bool) -> (Box<dyn Live>, Receiver<AgentEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(
+            launch_mock(!steer, None),
+            sample_start("/tmp/example"),
+            "/tmp/example".into(),
+            test_profile(steer),
+            tx,
+        ).unwrap();
+        (live, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_late_response_completes_after_a_wait_times_out() {
+        let (live, rx) = mock_live(false);
+        live.send("wait for permission").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+
+        // A short observer deadline stands in for the old turn limit. The mock
+        // cannot finish until we release its permission request after this deadline.
+        let observer_deadline = Duration::from_millis(75);
+        assert_eq!(rx.recv_timeout(observer_deadline), Err(mpsc::RecvTimeoutError::Timeout));
+        live.respond("perm-1", ApprovalDecision::Accept).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Item {
+            phase: ItemPhase::Completed, item_id, ..
+        } if item_id == "call-1"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), AgentEvent::Title { title: "example".into() });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), AgentEvent::TurnCompleted {
+            turn_id: "turn-1".into(), outcome: TurnOutcome::Completed,
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), AgentEvent::Status { status: RunStatus::Idle });
+        live.send("next queued prompt").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        live.interrupt().unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_dead_process_or_closed_output_interrupts_the_turn() {
+        for (text, expected_code) in [
+            ("exit during prompt", Some(17)),
+            ("close stdout during prompt", None),
+        ] {
+            let (live, rx) = mock_live(false);
+            live.send(text).unwrap();
+            let mut records = Vec::new();
+            loop {
+                let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let exited = matches!(event, AgentEvent::Exited { .. });
+                if exited {
+                    assert_eq!(event, AgentEvent::Exited { code: expected_code });
+                }
+                records.push(super::super::ThreadEvent {
+                    thread_id: super::super::ThreadId("h-test".into()),
+                    seq: records.len() as u64 + 1, at_ms: 0, event,
+                });
+                if exited {
+                    break;
+                }
+            }
+            let session = crate::event_replay::session_from_events("h-test", None, &records);
+            let turn = &session.turns[0];
+            assert_eq!(turn.status, crate::session::TurnStatus::Interrupted);
+            assert!(turn.items.iter().any(|item| matches!(item,
+                crate::session::TurnItem::AssistantMessage { text } if text == "hello")));
+            assert_eq!(live.send("cannot send").unwrap_err(), AgentError::NotRunning);
+            live.stop().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_transient_error_stays_in_the_transcript_and_releases_the_turn() {
+        use crate::session::{ErrorClass, TurnItem, TurnStatus};
+        let (live, rx) = mock_live(false);
+        live.send("provider error").unwrap();
+        let mut records = Vec::new();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let idle = event == (AgentEvent::Status { status: RunStatus::Idle });
+            records.push(super::super::ThreadEvent {
+                thread_id: super::super::ThreadId("h-test".into()),
+                seq: records.len() as u64 + 1, at_ms: 0, event,
+            });
+            if idle {
+                break;
+            }
+        }
+        let session = crate::event_replay::session_from_events("h-test", None, &records);
+        assert_eq!(session.turns[0].status, TurnStatus::Failed(ErrorClass::UsageLimit));
+        assert!(matches!(session.turns[0].items.as_slice(),
+            [TurnItem::Error { message, .. }] if message == "Upstream request failed: 429 rate limit; upstream timeout"));
+        live.send("next queued prompt").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        live.interrupt().unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+        live.stop().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_steers_inside_the_same_turn_until_both_responses_arrive() {
+        let (live, rx) = mock_live(true);
+        live.send("work").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+        live.steer("steer error").unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, AgentEvent::Error { message, fatal: false } if message.contains("Provider rejected steering")));
+        live.steer("change direction").unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, AgentEvent::Delta { stream: DeltaStream::UserMessage, text, .. } if text == "change direction"));
+        assert!(live.send("ordinary prompt").is_err());
+        live.respond("perm-1", ApprovalDecision::Accept).unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AgentEvent::Delta { stream: DeltaStream::Message, text, .. } if text == " after steering" => break,
+                AgentEvent::TurnStarted { .. } | AgentEvent::TurnCompleted { .. } => panic!("steering changed the turn"),
+                _ => {}
+            }
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), AgentEvent::TurnCompleted {
+            turn_id: "turn-1".into(), outcome: TurnOutcome::Completed,
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), AgentEvent::Status { status: RunStatus::Idle });
         live.stop().unwrap();
     }
 }

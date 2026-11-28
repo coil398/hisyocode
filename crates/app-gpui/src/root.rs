@@ -26,6 +26,31 @@ use crate::settings::Settings;
 use crate::sidebar::{DropTarget, Sidebar};
 use crate::theme::Theme;
 
+enum ForcedQueueSend {
+    Steered,
+    Interrupted,
+}
+
+fn force_queued_prompt(
+    supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &hisyocode_core::queue::QueueItem,
+) -> Result<ForcedQueueSend, String> {
+    use hisyocode_core::agent::{AgentError, SessionStatus};
+    let parts = LivePanel::prompt_parts(&item.text, &item.images);
+    match supervisor.steer_prompt(thread, &parts) {
+        Ok(()) => Ok(ForcedQueueSend::Steered),
+        Err(AgentError::Unsupported { op }) if op == "steer" => {
+            if supervisor.status(thread) != Some(SessionStatus::Idle) {
+                supervisor.interrupt(thread).map_err(|error| error.to_string())?;
+            }
+            Ok(ForcedQueueSend::Interrupted)
+        }
+        Err(AgentError::NotRunning) if supervisor.status(thread) == Some(SessionStatus::Idle) => {
+            Ok(ForcedQueueSend::Interrupted)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[path = "root_refresh.rs"]
 pub(crate) mod refresh;
 #[path = "hermes.rs"]
@@ -260,6 +285,7 @@ pub struct RootView {
     pub suggestions: Vec<String>,
     pub expanded_tools: BTreeSet<(u32, usize)>,
     expanded_tool_groups: BTreeSet<(u32, usize)>,
+    expanded_reasoning: BTreeSet<(u32, usize, bool)>,
     tool_expansion_thread: Option<ThreadKey>,
     pub pending_confirm: Option<PendingConfirm>,
     pub auto_compacted: BTreeSet<String>,
@@ -500,6 +526,7 @@ impl RootView {
             suggestions: Vec::new(),
             expanded_tools: BTreeSet::new(),
             expanded_tool_groups: BTreeSet::new(),
+            expanded_reasoning: BTreeSet::new(),
             tool_expansion_thread: None,
             pending_confirm: None,
             auto_compacted: BTreeSet::new(),
@@ -1740,6 +1767,9 @@ impl RootView {
     }
 
     fn prepare_local_send(&mut self, text: &str, options: &TurnOptions) -> Result<(ThreadId, bool), String> {
+        if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains(&key)) {
+            return Err("再接続中".into());
+        }
         let session = self.list.selected_session().cloned();
         let Some(session) = session else {
             return self.live.selected_thread()
@@ -1836,7 +1866,7 @@ impl RootView {
             self.queue.resume(&key);
         }
         self.persist_queue();
-        if !held {
+        if !held && !self.desktop_services {
             self.flush_queue();
         }
         Ok(())
@@ -1895,13 +1925,37 @@ impl RootView {
 
     fn queue_send_now(&mut self) -> Result<(), String> {
         let id = self.selected_queue_id()?;
+        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
         self.queue.send_now(&id).map_err(|err| err.to_string())?;
         self.queue_selected = Some(id.clone());
         self.persist_queue();
         if self.is_selected_busy() {
+            let result = (|| {
+                let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できません")?;
+                let item = self.queue_items().into_iter().find(|item| item.id == id).ok_or("キューが空")?;
+                if item.text.starts_with('/') {
+                    return Err("作業中はこの操作をすぐに送れません".into());
+                }
+                self.queue.resume(&key);
+                if self.desktop_services {
+                    return Ok(());
+                }
+                let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+                let delivered = force_queued_prompt(&supervisor, &thread, &item)?;
+                self.finish_forced_queue_send(&item, Ok(delivered));
+                Ok(())
+            })();
+            if result.is_err() {
+                self.queue.defer_send_now(&id);
+            }
+            self.persist_queue();
+            return result;
+        }
+        self.queue.resume(&key);
+        if self.desktop_services {
+            self.persist_queue();
             return Ok(());
         }
-        let key = self.selected_key().ok_or_else(|| "未選択".to_string())?;
         let item = self
             .queue
             .take_next(&key, ThreadState::Idle)
@@ -1938,6 +1992,32 @@ impl RootView {
         }
         self.persist_queue();
         result
+    }
+
+    fn selected_owned_thread(&self) -> Option<ThreadId> {
+        self.list.selected_session().and_then(|session| self.live.thread_info(&session.id.0))
+            .filter(|thread| !thread.status.is_exited())
+            .map(|thread| thread.thread_id.clone())
+    }
+
+    fn finish_forced_queue_send(
+        &mut self, item: &hisyocode_core::queue::QueueItem, result: Result<ForcedQueueSend, String>,
+    ) {
+        match result {
+            Ok(ForcedQueueSend::Steered) => {
+                if self.queue.list(&item.thread).iter().any(|queued| queued == item) {
+                    let _ = self.queue.remove(&item.id);
+                }
+            }
+            Ok(ForcedQueueSend::Interrupted) => self.queue.defer_send_now(&item.id),
+            Err(error) => {
+                self.queue.defer_send_now(&item.id);
+                self.queue.hold(&item.thread);
+                self.fill.announce(hisyocode_core::announce::error(&error));
+                self.last_error = Some(error);
+            }
+        }
+        self.persist_queue();
     }
 
     fn cite_current(&mut self) -> Result<(), String> {
@@ -2726,6 +2806,9 @@ impl RootView {
                                 }))
                         });
                     let meta = session.map(|session| {
+                        if let Some(activity) = session_list::session_activity(session) {
+                            return activity.label(true);
+                        }
                         let agent = session_list::agent_label(&session.agent);
                         if *depth > 0 {
                             return agent;
@@ -3564,6 +3647,7 @@ impl RootView {
             self.thread_actions_open = false;
             self.expanded_tools.clear();
             self.expanded_tool_groups.clear();
+            self.expanded_reasoning.clear();
         }
     }
 
@@ -3580,6 +3664,14 @@ impl RootView {
         self.reset_tool_expansion_for_thread();
         if !self.expanded_tool_groups.remove(&key) {
             self.expanded_tool_groups.insert(key);
+        }
+        self.detail_follow.keep_offset();
+    }
+
+    pub(crate) fn toggle_reasoning(&mut self, key: (u32, usize, bool)) {
+        self.reset_tool_expansion_for_thread();
+        if !self.expanded_reasoning.remove(&key) {
+            self.expanded_reasoning.insert(key);
         }
         self.detail_follow.keep_offset();
     }
@@ -4421,7 +4513,8 @@ impl RootView {
         if remote.is_none() {
             context = context.children(self.render_github_pr_status(theme, cx));
         }
-        let can_interrupt = live_thread.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
+        let can_interrupt = (self.file_view.is_some() || self.progress_turn().is_none())
+            && live_thread.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
         let can_stop = live_thread.is_some_and(|info| !info.status.is_exited());
         div()
             .id("detail-header")
@@ -4534,6 +4627,58 @@ impl RootView {
         row.when(!details.is_empty(), |row| row.tooltip(crate::theme::tooltip(details.join("\n"))))
     }
 
+    fn progress_turn(&self) -> Option<&hisyocode_core::session::Turn> {
+        let session = if self.displaying_hermes() {
+            self.hermes.transcript()
+        } else if let Some((remote, thread)) = self.selected_remote() {
+            remote.session(thread)
+        } else {
+            self.list.selected_session()
+        };
+        session?.turns.last().filter(|turn| turn.status.is_active())
+    }
+
+    fn render_turn_progress(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        use hisyocode_core::tool_view::{activity_counts, current_activity, elapsed_text};
+        let turn = self.progress_turn()?;
+        let theme = Theme::current();
+        let now = crate::sidebar::now_ms();
+        let spinner = ["◐", "◓", "◑", "◒"][(now / REFRESH_TICK_MS % 4) as usize];
+        let (files, commands) = activity_counts(turn);
+        let activity = current_activity(turn, 0..turn.items.len()).map(|activity| activity.label(true));
+        Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
+            .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
+            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+            .child(div().flex_shrink_0().text_color(rgb(theme.accent)).child(spinner))
+            .child(div().flex_shrink_0().child("作業中"))
+            .when_some(turn.started_at, |row, at| row.child(div().flex_shrink_0().child(elapsed_text(at, now))))
+            .child(crate::theme::single_line(activity.unwrap_or_default()).flex_1())
+            .child(div().flex_shrink_0().child(format!("ファイル {files} 件編集 · コマンド {commands} 件")))
+            .when(!self.displaying_hermes() || self.hermes.can_interrupt(), |row| row.child(
+                button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt"),
+            )))
+    }
+
+    fn render_acp_reconnect(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.desktop_services || self.displaying_hermes() || self.remote_selected.is_some() {
+            return None;
+        }
+        let key = self.selected_key()?;
+        let reconnecting = self.refresh.reconnecting.contains(&key);
+        if !reconnecting && !self.can_reconnect_acp(&key) {
+            return None;
+        }
+        let theme = Theme::current();
+        let row = div().id("acp-reconnect-row").flex().items_center().py_1()
+            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]));
+        Some(if reconnecting {
+            row.child("再接続中")
+        } else {
+            row.child(toolbar_button("acp-reconnect", "再接続", "同じ会話に再接続", theme)
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.reconnect_acp(&key, cx))))
+        })
+    }
+
     fn render_transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
@@ -4543,7 +4688,7 @@ impl RootView {
             return body.when_some(session, |body, session| {
                 body.child(crate::session_list::session_detail(
                     session, &[], self.expand_all_tools, None, None,
-                    &self.expanded_tools, &self.expanded_tool_groups, cx,
+                    &self.expanded_tools, &self.expanded_tool_groups, &self.expanded_reasoning, cx,
                 ))
             });
         }
@@ -4701,6 +4846,7 @@ impl RootView {
                     find_query,
                     &self.expanded_tools,
                     &self.expanded_tool_groups,
+                    &self.expanded_reasoning,
                     cx,
                 ));
         } else if self.active_login_terminal.is_none() {
@@ -5516,6 +5662,9 @@ impl Render for RootView {
                                         .child(self.render_context_chips(cx))
                                         .child(self.render_fill_panel())))
                                     .child(self.render_approval_dock(cx))
+                                    .when(self.file_view.is_none(), |chat| chat
+                                        .children(self.render_turn_progress(cx))
+                                        .children(self.render_acp_reconnect(cx)))
                                     .when(!self.displaying_hermes() || self.hermes.can_compose(), |chat| chat.child(self.composer.element(
                                         &self.text_input,
                                         if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
@@ -5728,8 +5877,8 @@ pub fn open(cx: &mut App) {
                     std::env::remove_var("HISYOCODE_OPEN_CWD");
                 }
                 root.sidebar.start_background_saves();
-                root.start_owned_list(hisyocode_core::sys::home_dir(), started);
                 root.start_desktop_services(cx);
+                root.start_owned_list(hisyocode_core::sys::home_dir(), started);
                 model_catalog::request_refresh(false);
                 root.models = model_catalog::snapshot(None).unwrap_or_default();
                 start_refresh_tick(window, cx);
@@ -5762,10 +5911,17 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.drive_app_update(cx);
                 root.sidebar.sync_clock();
                 root.poll_owned_list(cx);
+                root.reconnect_selected_acp(cx);
                 root.refresh_detail(cx);
                 root.refresh_live(cx);
+                root.flush_queue_background(cx);
                 root.drive_remotes(started, cx);
                 root.drive_hermes(cx);
+                if !root.settings.open && !root.new_thread.open && root.file_view.is_none()
+                    && root.progress_turn().is_some()
+                {
+                    cx.notify();
+                }
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
                 }
@@ -5832,6 +5988,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn thinking_disclosure_collapses_and_progress_disappears_when_the_turn_ends(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("progress", "進捗", TurnStatus::Running);
+            row.turns[0].items.push(TurnItem::Reasoning { text: "次の手順を確認する。".into() });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let disclosure = cx.debug_bounds("reasoning-block").unwrap();
+        assert!(cx.debug_bounds("reasoning-text").is_none());
+        assert!(cx.debug_bounds("turn-progress").is_some());
+        cx.simulate_click(disclosure.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("reasoning-text").is_some());
+
+        view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().turns[0].status = TurnStatus::Completed;
+            cx.notify();
+        });
+        view.read_with(cx, |root, _| {
+            assert!(root.progress_turn().is_none());
+            assert_eq!(root.expanded_reasoning.iter().map(|key| key.2).collect::<Vec<_>>(), [true]);
+        });
+    }
+
+    #[gpui::test]
     fn conversation_tool_group_and_row_open_by_click_and_enter(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("disclosure", "ツール", TurnStatus::Completed);
@@ -5893,6 +6076,25 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("transcript-code-text").unwrap().left() < content.left());
         assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
+    }
+
+    #[gpui::test]
+    fn progress_timeline_shows_the_latest_tool_above_the_composer(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let events: Vec<_> = include_str!("../../core/tests/fixtures/agy/progress.jsonl")
+                .lines().take(1511).map(|line| serde_json::from_str(line).unwrap()).collect();
+            let row = hisyocode_core::event_replay::session_from_events("timeline", None, &events);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let newest = cx.debug_bounds("tool-group").unwrap();
+        let progress = cx.debug_bounds("turn-progress").unwrap();
+        let detail = cx.debug_bounds("detail").unwrap();
+        assert!(newest.top() >= detail.top() && newest.bottom() <= progress.top(),
+            "{newest:?}, {detail:?}, {progress:?}");
     }
 
     #[gpui::test]
@@ -6029,6 +6231,7 @@ mod tests {
             completed_at: None,
             items: Vec::new(),
             usage: None,
+            tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });
@@ -6894,7 +7097,10 @@ mod tests {
         assert_eq!(items[1].text, "あとで見る");
 
         root.queue_selected = Some(items[1].id.clone());
-        root.dispatch("queue.sendNow").unwrap();
+        assert_eq!(
+            root.dispatch("queue.sendNow").unwrap_err(),
+            "このスレッドはアプリから操作できません",
+        );
         let items = root.queue.list(&key);
         assert_eq!(items[0].text, "あとで見る");
         assert_eq!(items[1].text, "続けて確認して");
@@ -6926,6 +7132,64 @@ mod tests {
         assert_eq!(window_title(Some("README")), "hisyocode — README");
         assert_eq!(window_title(Some("  ")), "hisyocode");
         assert!(window_title(Some("x")).starts_with("hisyocode"));
+    }
+
+    #[test]
+    fn queue_send_now_steers_or_waits_for_interrupt_before_flushing() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, SessionStatus, StartParams, TurnOutcome};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        for can_steer in [true, false] {
+            let mut script = FakeScript::new("native-queue");
+            script.capabilities.steer = can_steer;
+            script.rules.push(FakeRule {
+                text: "working".into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "original".into() }],
+            });
+            let mut root = RootView::new();
+            root.live = LivePanel::fake(script);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let (tx, rx) = mpsc::channel();
+            supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
+            let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+                permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                effort: None, location: Location::Native,
+            }).unwrap();
+            supervisor.send(&thread, "working").unwrap();
+            while !matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::TurnStarted { .. }) {}
+            root.live.refresh();
+            root.list = SessionList::new(vec![session(&thread.0, "queue", TurnStatus::Running)]);
+            root.list.select(0);
+            let key = root.selected_key().unwrap();
+            root.queue.enqueue(key.clone(), "change direction", 1).unwrap();
+            root.dispatch("queue.sendNow").unwrap();
+
+            let event = loop {
+                let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                if !matches!(event, AgentEvent::Title { .. }) {
+                    break event;
+                }
+            };
+            if can_steer {
+                assert_eq!(event, AgentEvent::Warning {
+                    message: "change direction".into(),
+                });
+                assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+            } else {
+                assert_eq!(event, AgentEvent::TurnCompleted {
+                    turn_id: "original".into(), outcome: TurnOutcome::Interrupted,
+                });
+                assert_eq!(root.queue.list(&key)[0].text, "change direction");
+                root.live.refresh();
+                root.flush_queue();
+                assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                    AgentEvent::Item { text, .. } if text == "change direction"));
+            }
+            assert!(root.queue.list(&key).is_empty());
+        }
     }
 
     #[test]

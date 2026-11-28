@@ -776,7 +776,17 @@ fn pump(
     state: Arc<Mutex<LiveState>>,
     events: Sender<AgentEvent>,
 ) {
-    for item in incoming {
+    loop {
+        let item = match incoming.recv_timeout(Duration::from_millis(250)) {
+            Ok(item) => item,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let Some(code) = proc.reaped_code() else { continue };
+                ProcLine::Closed { code }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                ProcLine::Closed { code: proc.reaped_code().flatten() }
+            }
+        };
         match item {
             ProcLine::Line(line) => match serde_json::from_str::<Value>(&line) {
                 Ok(value) => handle_line(&value, &proc, &state, &events),
@@ -1263,7 +1273,7 @@ fn handle_assistant(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sende
         let _ = events.send(AgentEvent::Item {
             turn_id: turn_id.clone(),
             item_id,
-            phase: ItemPhase::Completed,
+            phase: ItemPhase::Started,
             kind,
             text: bound(&text, ITEM_TEXT_MAX_BYTES),
                     exit_code: None,
@@ -1279,6 +1289,10 @@ fn tool_item(name: &str, input: &Value) -> (ItemKind, String) {
             .and_then(Value::as_str)
             .unwrap_or(name);
         return (ItemKind::Command, cmd.to_string());
+    }
+    if name == "Read" {
+        let path = input["file_path"].as_str().unwrap_or(name);
+        return (ItemKind::FileRead, path.to_string());
     }
     if matches!(
         name,
@@ -1339,6 +1353,7 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
             }
         }
         let summary = bound(&texts.join("\n"), ITEM_TEXT_MAX_BYTES);
+        let failed = block["is_error"] == true;
         events.push(AgentEvent::Item {
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
@@ -1346,7 +1361,7 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
             kind: ItemKind::Other { name: "tool_result".into() },
             text: summary.clone(),
             exit_code: None,
-            outcome: None,
+            outcome: failed.then_some(super::ItemOutcome::Failed),
         });
         let mut st = lock(state);
         if st.agent_tools.contains_key(&item_id) {
@@ -1361,7 +1376,6 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
         if st.agent_tools.get(&item_id) == Some(&true)
             && !st.task_ids.values().any(|id| id == &item_id)
         {
-            let failed = block["is_error"] == true;
             let status = if failed {
                 crate::subagents::Status::Attention
             } else {
@@ -1376,10 +1390,10 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
             });
         }
     }
-    if events.is_empty() {
-        Mapped::None
-    } else {
-        Mapped::Events(events)
+    match events.len() {
+        0 => Mapped::None,
+        1 => Mapped::Event(events.remove(0)),
+        _ => Mapped::Events(events),
     }
 }
 

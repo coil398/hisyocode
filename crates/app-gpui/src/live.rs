@@ -592,15 +592,19 @@ impl LivePanel {
                 SlashOp::Clear => client.clear(thread_id),
             }
         } else {
-            let mut parts = Vec::new();
-            if !text.trim().is_empty() {
-                parts.push(PromptPart::Text(text.to_string()));
-            }
-            for path in images {
-                parts.push(PromptPart::LocalImage { path: path.clone() });
-            }
-            client.send_prompt_with_options(thread_id, &parts, options)
+            client.send_prompt_with_options(thread_id, &Self::prompt_parts(text, images), options)
         }
+    }
+
+    pub(crate) fn prompt_parts(text: &str, images: &[PathBuf]) -> Vec<PromptPart> {
+        let mut parts = Vec::new();
+        if !text.trim().is_empty() {
+            parts.push(PromptPart::Text(text.to_string()));
+        }
+        for path in images {
+            parts.push(PromptPart::LocalImage { path: path.clone() });
+        }
+        parts
     }
 
     pub fn compact_thread(&mut self, thread_id: &ThreadId) -> Result<(), String> {

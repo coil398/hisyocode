@@ -325,6 +325,7 @@ struct Peer<'a> {
     updates: &'a Sender<Update>,
     caps: Capabilities,
     rows: HashMap<String, SessionRow>,
+    submissions: HashMap<u64, (String, String)>,
     detail: Option<Detail>,
     ready: bool,
     profile: String,
@@ -341,6 +342,7 @@ impl<'a> Peer<'a> {
             updates,
             caps: Capabilities::default(),
             rows: HashMap::new(),
+            submissions: HashMap::new(),
             detail: None,
             ready: false,
             profile: String::new(),
@@ -451,7 +453,7 @@ impl<'a> Peer<'a> {
         let id = self.rpc.send(method, params)?;
         let until = Instant::now() + Duration::from_secs(12);
         loop {
-            if let Some(Frame::Reply { id: reply, result }) = self.receive(until)? {
+            if let Some(Frame::Reply { id: reply, result, message }) = self.receive(until)? {
                 if reply == id {
                     if matches!(&result, Err(-32601)) {
                         self.caps.disable(method);
@@ -465,6 +467,7 @@ impl<'a> Peer<'a> {
                     }
                     return result.map_err(Error::Rpc);
                 }
+                self.frame(Frame::Reply { id: reply, result, message })?;
             }
         }
     }
@@ -629,15 +632,10 @@ impl<'a> Peer<'a> {
             }
             Action::Submit { session, text } if self.caps.submit && self.is_open(&session) => {
                 self.attach(&session)?;
-                let result = self.call("prompt.submit", json!({
+                let id = self.rpc.send("prompt.submit", json!({
                     "session_id":session, "submission_id":uuid::Uuid::new_v4().to_string(), "text":text,
                 }))?;
-                if let Some(detail) = &mut self.detail {
-                    detail.admitted(&result, &text);
-                }
-                self.publish_detail();
-                self.refresh_list = true;
-                self.update(Update::Accepted { session, text });
+                self.submissions.insert(id, (session, text));
             }
             Action::Interrupt(id) if self.caps.interrupt && self.is_open(&id) => {
                 self.attach(&id)?;
@@ -745,10 +743,7 @@ impl<'a> Peer<'a> {
             "session.resume",
             json!({"session_id":id,"omit_messages":true,"source":"desktop"}),
         )?;
-        if let Some(detail) = &mut self.detail {
-            detail.snapshot(&reply);
-        }
-        if self.caps.replay && reply["running"] == true && !reply["inflight"].is_object() {
+        if self.caps.replay && reply["running"] == true {
             if let Some(epoch) = reply["replay_epoch"].as_str() {
                 let result = self.call(
                     "session.events.since",
@@ -766,6 +761,9 @@ impl<'a> Peer<'a> {
                     Err(error) => return Err(error),
                 }
             }
+        }
+        if let Some(detail) = &mut self.detail {
+            detail.snapshot(&reply);
         }
         self.publish_detail();
         Ok(())
@@ -840,7 +838,27 @@ impl<'a> Peer<'a> {
                 }
                 self.rpc.response(&id, None)?;
             }
-            Frame::Reply { .. } => {}
+            Frame::Reply { id, result, message } => {
+                let Some((session, text)) = self.submissions.remove(&id) else { return Ok(()) };
+                match result {
+                    Ok(receipt) => {
+                        if let Some(detail) = self.detail.as_mut().filter(|detail| detail.id == session) {
+                            detail.admitted(&receipt, &text);
+                            self.publish_detail();
+                        }
+                        self.refresh_list = true;
+                        self.update(Update::Accepted { session, text });
+                    }
+                    Err(code) => {
+                        if code == -32601 {
+                            self.caps.disable("prompt.submit");
+                            self.update(Update::Capabilities(self.caps.clone()));
+                        }
+                        dlog::kv("hermes_rpc_refused", &[("method", "prompt.submit"), ("code", &code.to_string())]);
+                        self.update(Update::Error(message.unwrap_or_else(|| Error::Rpc(code).label().into())));
+                    }
+                }
+            }
         }
         Ok(())
     }

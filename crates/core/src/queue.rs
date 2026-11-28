@@ -131,6 +131,14 @@ impl QueueStore {
         Ok(())
     }
 
+    pub fn defer_send_now(&mut self, id: &str) {
+        if let Some((key, index)) = self.locate(id) {
+            if let Some(queue) = self.threads.get_mut(&key) {
+                queue.items[index].front = false;
+            }
+        }
+    }
+
     pub fn hold(&mut self, thread: &ThreadKey) {
         if let Some(queue) = self.threads.get_mut(thread) {
             queue.held = true;

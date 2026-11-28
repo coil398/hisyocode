@@ -32,8 +32,11 @@ def ok(msg, result):
     send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
 
 
-def err(msg, code, message):
-    send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": code, "message": message}})
+def err(msg, code, message, data=None):
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    send({"jsonrpc": "2.0", "id": msg["id"], "error": error})
 
 
 def notify_update(session_id, update):
@@ -120,7 +123,19 @@ while True:
             continue
         ok(msg, {"configOptions": config_options(model, effort)})
     elif method == "session/load":
-        err(msg, -32601, "use session/resume in this mock")
+        session_id = params["sessionId"]
+        if session_id == "sess-resume-only":
+            err(msg, -32601, "use session/resume in this mock")
+            continue
+        notify_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "history already on disk"},
+        })
+        notify_update(session_id, {
+            "sessionUpdate": "config_option_update",
+            "configOptions": config_options(model, effort),
+        })
+        ok(msg, {})
     elif method == "session/set_config_option":
         config_id = params.get("configId")
         value = params.get("value")
@@ -142,6 +157,11 @@ while True:
             continue
         sid = params.get("sessionId")
         prompt_active = msg["id"]
+        text = params["prompt"][0].get("text")
+        if text == "provider error":
+            err(msg, -32603, "Upstream request failed", {"message": "429 rate limit; upstream timeout"})
+            prompt_active = None
+            continue
         notify_update(sid, {
             "sessionUpdate": "agent_thought_chunk",
             "content": {"type": "text", "text": "thinking"},
@@ -151,6 +171,12 @@ while True:
             "content": {"type": "text", "text": "hello"},
             "messageId": "msg-1",
         })
+        if text == "exit during prompt":
+            sys.exit(17)
+        if text == "close stdout during prompt":
+            os.close(1)
+            sys.stdin.read()
+            break
         notify_update(sid, {
             "sessionUpdate": "tool_call",
             "toolCallId": "call-1",
@@ -179,6 +205,7 @@ while True:
             },
         })
         # wait for permission response or cancel
+        steering = []
         while True:
             reply = read()
             if reply is None:
@@ -188,7 +215,23 @@ while True:
                 if prompt_active is not None:
                     ok({"id": prompt_active}, {"stopReason": "cancelled"})
                     prompt_active = None
+                for request in steering:
+                    ok(request, {"stopReason": "cancelled"})
                 break
+            if reply.get("method") == "session/prompt":
+                if one_prompt:
+                    err(reply, -32602, "a prompt is already active")
+                    continue
+                text = reply["params"]["prompt"][0]["text"]
+                if text == "steer error":
+                    err(reply, -32603, "Provider rejected steering")
+                    continue
+                notify_update(sid, {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": text},
+                })
+                steering.append(reply)
+                continue
             if reply.get("method"):
                 # ignore other requests during wait, except cancel already handled
                 continue
@@ -204,6 +247,8 @@ while True:
                 })
                 ok({"id": prompt_active}, {"stopReason": "cancelled" if outcome.get("outcome") == "cancelled" else "end_turn"})
                 prompt_active = None
+                for request in steering:
+                    ok(request, {"stopReason": "cancelled"})
                 break
             notify_update(sid, {
                 "sessionUpdate": "tool_call_update",
@@ -216,6 +261,13 @@ while True:
             })
             ok({"id": prompt_active}, {"stopReason": "end_turn"})
             prompt_active = None
+            for request in steering:
+                notify_update(sid, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": " after steering"},
+                    "messageId": "msg-1",
+                })
+                ok(request, {"stopReason": "end_turn"})
             break
     elif method == "session/cancel":
         if prompt_active is not None:

@@ -290,6 +290,7 @@ pub(super) enum Frame {
     Reply {
         id: u64,
         result: Result<Value, i64>,
+        message: Option<String>,
     },
 }
 
@@ -405,6 +406,7 @@ impl Rpc {
         }
         Ok(frame["id"].as_u64().map(|id| Frame::Reply {
             id,
+            message: frame["error"]["message"].as_str().map(str::to_owned),
             result: if frame.get("result").is_some() {
                 Ok(frame["result"].take())
             } else {
