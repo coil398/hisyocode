@@ -570,8 +570,8 @@ fn wrap_html(title: &str, inner: &str) -> String {
     format!(
         r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>{}</title>
 <style>
-:root{{color-scheme:light dark;--bg:#F6F4EF;--card:#FFFFFF;--log:#F1EFE9;--fg:#141518;--muted:#4B4D54;--line:#D6D2C7;--accent:#B23508}}
-@media (prefers-color-scheme:dark){{:root{{--bg:#101114;--card:#181A1F;--log:#0B0C0E;--fg:#F2F2F0;--muted:#BDC1CB;--line:#2A2D36;--accent:#FF7A45}}}}
+:root{{color-scheme:light dark;--bg:#F9F9F7;--card:#FFFFFF;--log:#F3F3EF;--fg:#1D1F23;--muted:#4C5058;--line:#DCDCD6;--accent:#2B5B96}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#1B1C20;--card:#212328;--log:#131417;--fg:#E8EAEE;--muted:#B6BAC4;--line:#2F323A;--accent:#7FA8DC}}}}
 html,body{{margin:0;background:var(--bg);color:var(--fg)}}
 body{{font:15px/1.65 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px;max-width:54rem}}
 h1,h2,h3{{font-weight:700;letter-spacing:-.02em}}
@@ -746,8 +746,8 @@ fn seed_if_empty(dir: &Path) -> Result<(), String> {
             fleet.join("docs/colors.html"),
             r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>状態の色</title>
 <style>
-:root{color-scheme:light dark;--bg:#F6F4EF;--fg:#141518;--line:#D6D2C7;--run:#116B47;--wait:#0F5D82;--watch:#824900;--idle:#545761;--done:#2A4F8C;--err:#B4232E}
-@media (prefers-color-scheme:dark){:root{--bg:#101114;--fg:#F2F2F0;--line:#2A2D36;--run:#5CE0A8;--wait:#6CC8F5;--watch:#F5B952;--idle:#A2A8B6;--done:#9CB8E8;--err:#FF7D7D}}
+:root{color-scheme:light dark;--bg:#F9F9F7;--fg:#1D1F23;--line:#DCDCD6;--run:#1E694C;--wait:#205C7D;--watch:#7D5010;--idle:#545861;--done:#335484;--err:#AB3039}
+@media (prefers-color-scheme:dark){:root{--bg:#1B1C20;--fg:#E8EAEE;--line:#2F323A;--run:#74C99E;--wait:#82BEDC;--watch:#DFB76D;--idle:#A4A9B5;--done:#9EB5DA;--err:#EA8A8A}}
 html,body{margin:0;background:var(--bg);color:var(--fg)}
 body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
 h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
@@ -795,8 +795,8 @@ th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
             howto.join("docs/format.html"),
             r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>フォルダの中身</title>
 <style>
-:root{color-scheme:light dark;--bg:#F6F4EF;--card:#FFFFFF;--log:#F1EFE9;--fg:#141518;--muted:#4B4D54;--line:#D6D2C7}
-@media (prefers-color-scheme:dark){:root{--bg:#101114;--card:#181A1F;--log:#0B0C0E;--fg:#F2F2F0;--muted:#BDC1CB;--line:#2A2D36}}
+:root{color-scheme:light dark;--bg:#F9F9F7;--card:#FFFFFF;--log:#F3F3EF;--fg:#1D1F23;--muted:#4C5058;--line:#DCDCD6}
+@media (prefers-color-scheme:dark){:root{--bg:#1B1C20;--card:#212328;--log:#131417;--fg:#E8EAEE;--muted:#B6BAC4;--line:#2F323A}}
 html,body{margin:0;background:var(--bg);color:var(--fg)}
 body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
 h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}

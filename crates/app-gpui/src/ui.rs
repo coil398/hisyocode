@@ -101,7 +101,7 @@ pub fn icon_button(
         _ if !enabled => theme.fg[2],
         ButtonVariant::Primary => theme.on_accent,
         ButtonVariant::Danger => theme.danger,
-        _ if selected => theme.accent,
+        _ if selected => theme.fg[0],
         _ => theme.fg[1],
     };
     let pressed_base = if variant == ButtonVariant::Primary { theme.accent } else { theme.bg[2] };
@@ -153,8 +153,7 @@ pub fn button_shell(
             if !enabled {
                 (rgb(theme.bg[0]), rgb(theme.line), theme.fg[2], rgb(theme.bg[0]), rgb(theme.line))
             } else if active {
-                let active_bg = mix_u32(theme.accent, theme.card, 18);
-                (rgb(active_bg), rgb(theme.ring), theme.fg[0], rgb(active_bg), rgb(theme.ring))
+                (rgb(theme.bg[2]), rgb(theme.line_strong), theme.fg[0], rgb(theme.bg[2]), rgb(theme.line_strong))
             } else {
                 (rgb(theme.card), rgb(theme.line), theme.fg[0], rgb(theme.bg[2]), rgb(theme.line_strong))
             }
@@ -229,8 +228,8 @@ pub fn icon_close_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div
         .flex_shrink_0()
         .rounded(R_SM)
         .border_1()
-        .border_color(gpui::transparent_black())
-        .bg(gpui::transparent_black())
+        .border_color(gpui::rgba(0x0000_0000))
+        .bg(gpui::rgba(0x0000_0000))
         .hover(|style| {
             style
                 .bg(rgb(theme.bg[2]))

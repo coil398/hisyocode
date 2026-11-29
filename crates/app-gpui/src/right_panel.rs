@@ -100,7 +100,9 @@ impl RootView {
                     .min_w_0()
                     .px_1()
                     .when(item == tab, |button| {
-                        button.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
+                        button.bg(rgb(theme.bg[2]))
+                            .text_color(rgb(theme.fg[0]))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         if root.panel_tab() != Some(item) {
@@ -128,7 +130,7 @@ impl RootView {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .bg(rgb(theme.card))
+            .bg(rgb(theme.bg[0]))
             .border_l_1()
             .border_color(rgb(theme.line))
             .child(
@@ -137,9 +139,10 @@ impl RootView {
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
+                    .min_h(crate::theme::TOPBAR_H)
                     .gap_1()
                     .pl_2()
-                    .pr_1()
+                    .pr_2()
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(theme.line))
@@ -176,7 +179,7 @@ impl RootView {
                     .left_0()
                     .w(px(5.))
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|edge| edge.bg(rgb(theme.accent)))
+                    .hover(|edge| edge.bg(rgb(theme.line_strong)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |root, event: &MouseDownEvent, _, _| {

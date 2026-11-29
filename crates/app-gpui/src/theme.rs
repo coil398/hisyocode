@@ -25,7 +25,7 @@ pub struct Theme {
     pub line: u32,
     pub line_strong: u32,
     pub ring: u32,
-    /// 選択ピルやオンのチップ（lilac）
+    /// 主操作・フォーカス枠・オンスイッチ用の控えめなアクセント
     pub accent: u32,
     pub on_accent: u32,
     /// 実行中
@@ -59,39 +59,39 @@ impl Theme {
     }
 
     pub const DARK: Theme = Theme {
-        bg: [0x14161A, 0x101114, 0x22252C],
-        fg: [0xF2F2F0, 0xBDC1CB, 0x9EA3B0],
-        card: 0x181A1F,
-        log: 0x0B0C0E,
-        line: 0x2A2D36,
-        line_strong: 0x747988,
-        ring: 0xFF7A45,
-        accent: 0xFF7A45,
-        on_accent: 0x101114,
-        success: 0x5CE0A8,
-        warn: 0xF5B952,
-        danger: 0xFF7D7D,
-        info: 0x6CC8F5,
-        idle: 0xA2A8B6,
-        done: 0x9CB8E8,
+        bg: [0x16171A, 0x1B1C20, 0x282A30],
+        fg: [0xE8EAEE, 0xB6BAC4, 0xA1A6B2],
+        card: 0x212328,
+        log: 0x131417,
+        line: 0x2F323A,
+        line_strong: 0x7D8290,
+        ring: 0x7FA8DC,
+        accent: 0x7FA8DC,
+        on_accent: 0x13171F,
+        success: 0x74C99E,
+        warn: 0xDFB76D,
+        danger: 0xEA8A8A,
+        info: 0x82BEDC,
+        idle: 0xA4A9B5,
+        done: 0x9EB5DA,
     };
 
     pub const LIGHT: Theme = Theme {
-        bg: [0xECEAE3, 0xF6F4EF, 0xE4E1D8],
-        fg: [0x141518, 0x4B4D54, 0x575962],
+        bg: [0xF1F1EE, 0xF9F9F7, 0xE7E7E2],
+        fg: [0x1D1F23, 0x4C5058, 0x575B64],
         card: 0xFFFFFF,
-        log: 0xF1EFE9,
-        line: 0xD6D2C7,
-        line_strong: 0x737068,
-        ring: 0xB23508,
-        accent: 0xB23508,
+        log: 0xF3F3EF,
+        line: 0xDCDCD6,
+        line_strong: 0x70737C,
+        ring: 0x2B5B96,
+        accent: 0x2B5B96,
         on_accent: 0xFFFFFF,
-        success: 0x116B47,
-        warn: 0x824900,
-        danger: 0xB4232E,
-        info: 0x0F5D82,
-        idle: 0x545761,
-        done: 0x2A4F8C,
+        success: 0x1E694C,
+        warn: 0x7D5010,
+        danger: 0xAB3039,
+        info: 0x205C7D,
+        idle: 0x545861,
+        done: 0x335484,
     };
 
     /// 透過の薄い色（約 16%）。バッジや選択の下地。
@@ -192,7 +192,7 @@ pub const TEXT_XL: Pixels = px(22.);
 pub const TEXT_TITLE: Pixels = px(24.);
 
 /// 寸法。
-pub const TOPBAR_H: Pixels = px(48.);
+pub const TOPBAR_H: Pixels = px(44.);
 pub const CONTROL_SM_H: Pixels = px(26.);
 pub const CONTROL_H: Pixels = px(32.);
 pub const ROW_MIN_H: Pixels = px(44.);
@@ -420,9 +420,9 @@ mod tests {
 
     #[test]
     fn previous_palette_values() {
-        assert_eq!(Theme::DARK.bg[1], 0x101114);
-        assert_eq!(Theme::DARK.card, 0x181A1F);
-        assert_eq!(Theme::LIGHT.bg[1], 0xF6F4EF);
+        assert_eq!(Theme::DARK.bg[1], 0x1B1C20);
+        assert_eq!(Theme::DARK.card, 0x212328);
+        assert_eq!(Theme::LIGHT.bg[1], 0xF9F9F7);
         assert_eq!(R_MD, px(8.));
         assert_eq!(TEXT_SM, px(13.));
     }

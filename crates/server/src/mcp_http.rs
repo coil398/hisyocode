@@ -348,16 +348,16 @@ fn page(title: &str, head: &str, body: &str) -> Reply {
 <style>
 :root {{
   color-scheme: light dark;
-  --bg: #F6F4EF; --card: #FFFFFF; --rail: #ECEAE3; --log: #F1EFE9;
-  --fg: #141518; --muted: #4B4D54; --line: #D6D2C7; --line-s: #737068;
-  --accent: #B23508; --on-accent: #FFFFFF;
+  --bg: #F9F9F7; --card: #FFFFFF; --rail: #F1F1EE; --log: #F3F3EF;
+  --fg: #1D1F23; --muted: #4C5058; --line: #DCDCD6; --line-s: #70737C;
+  --accent: #2B5B96; --on-accent: #FFFFFF;
   accent-color: var(--accent);
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: #101114; --card: #181A1F; --rail: #14161A; --log: #0B0C0E;
-    --fg: #F2F2F0; --muted: #BDC1CB; --line: #2A2D36; --line-s: #747988;
-    --accent: #FF7A45; --on-accent: #101114;
+    --bg: #1B1C20; --card: #212328; --rail: #16171A; --log: #131417;
+    --fg: #E8EAEE; --muted: #B6BAC4; --line: #2F323A; --line-s: #7D8290;
+    --accent: #7FA8DC; --on-accent: #13171F;
   }}
 }}
 * {{ box-sizing: border-box }}

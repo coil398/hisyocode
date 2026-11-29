@@ -860,16 +860,24 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             .w(content_width).min_w_0().flex_shrink_0().pt_4().child(hint("プロジェクトを選ぶと表示", theme)));
     }
     let mut row_index = 0;
+    let mut shown_groups = 0usize;
     for Group(title, rows) in page.groups() {
         let rows = rows.iter().copied().filter(|row| row_available(root, *row));
+        let mut group_has_row = false;
         for (index, row) in rows.enumerate() {
+            group_has_row = true;
             if jump_to == Some(row.0) {
                 settings.scroll().scroll_to_top_of_item(row_index);
             }
             row_index += 1;
+            let show_divider = index == 0 && !title.is_empty() && shown_groups > 0;
             content = content.child(div().w(content_width).min_w_0().flex_shrink_0()
+                .when(show_divider, |section| section.mt_3().pt_1().border_t_1().border_color(rgb(theme.line)))
                 .when(index == 0 && !title.is_empty(), |section| section.child(section_label(title, theme)))
                 .child(render_row(root, row, theme, cx)));
+        }
+        if group_has_row {
+            shown_groups += 1;
         }
     }
 
@@ -910,8 +918,9 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .child(div().min_w_0().flex().flex_col().gap_1()
                     .child(div().text_size(crate::theme::TEXT_XL).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                     .when(!page.description().is_empty(), |header| header.child(hint(page.description(), theme))))
-                .child(control_button("settings-close", "×", false, theme)
-                    .tab_index(2).text_size(crate::theme::TEXT_LG)
+                .child(crate::ui::icon_close_button("settings-close", theme)
+                    .debug_selector(|| "settings-close".into())
+                    .tab_index(2)
                     .tooltip(crate::theme::tooltip("閉じる · Esc"))
                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                         let _ = root.dispatch("settings.close");
@@ -943,11 +952,9 @@ fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui
         .rounded(crate::theme::R_SM).cursor_pointer()
         .bg(rgb(if active { theme.bg[2] } else { theme.bg[0] }))
         .text_color(rgb(if active { theme.fg[0] } else { theme.fg[1] }))
+        .when(active, |item| item.font_weight(gpui::FontWeight::SEMIBOLD))
         .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-        .child(
-            div().flex().items_center().gap_2()
-                .when(active, |row| row.child(crate::theme::dot(theme.accent)))
-                .child(label),
+        .child(div().flex().items_center().gap_2().child(label),
         )
 }
 
@@ -1439,9 +1446,9 @@ fn model_visibility_groups(
 }
 
 fn section_label(text: &'static str, theme: Theme) -> gpui::Div {
-    div().pt_4().pb_1().font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS)
+    div().pt_4().pb_1().text_size(crate::theme::TEXT_XS)
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(theme.fg[2])).child(text)
+        .text_color(rgb(theme.fg[1])).child(text)
 }
 
 fn setting_row(label: impl Into<SharedString>, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {

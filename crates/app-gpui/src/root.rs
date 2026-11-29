@@ -3147,7 +3147,7 @@ impl RootView {
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgb(theme.bg[0]))
-                        .when(selected, |row| row.bg(Theme::mix(theme.accent, theme.bg[0], 11))
+                        .when(selected, |row| row.bg(rgb(theme.bg[2]))
                             .border_color(rgb(if self.focus == Focus::List { theme.ring } else { theme.line })))
                         .when(!selected, |row| {
                             row.hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 60)))
@@ -3228,7 +3228,9 @@ impl RootView {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(crate::theme::single_line(title).font_weight(gpui::FontWeight::MEDIUM))
+                            .child(crate::theme::single_line(title).font_weight(
+                                if selected { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM }
+                            ))
                             .child(
                                 div().flex().items_center().gap_1()
                                     .child(crate::theme::single_line(meta).flex_1()
@@ -3253,7 +3255,7 @@ impl RootView {
             .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
                 .absolute().top_0().bottom_0().right_0().w(px(5.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
-                .hover(|edge| edge.bg(rgb(theme.accent)))
+                .hover(|edge| edge.bg(rgb(theme.line_strong)))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
                         root.sidebar_drag = None;
@@ -5216,7 +5218,7 @@ impl RootView {
             .debug_selector(|| "detail-header".into())
             .flex().items_center().justify_center().flex_shrink_0()
             .w_full().min_w_0().px(crate::theme::SP_4)
-            .h(crate::theme::CONTROL_H + crate::theme::SP_2)
+            .h(crate::theme::TOPBAR_H)
             .border_b_1().border_color(rgb(theme.line))
             .child(
                 div().flex().items_center().gap_2().w_full().min_w_0().max_w(crate::theme::CHAT_W)
@@ -5252,10 +5254,13 @@ impl RootView {
                                 }))))
                         .child(self.render_terminal_toggle(cx))
                         .child(self.render_right_panel_toggle(cx))
+                        .when(can_interrupt || can_stop, |controls| controls.child(
+                            div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line))))
                         .when(can_interrupt, |controls| controls.child(
                             dispatch_icon_button(cx, "thread-interrupt", Icon::Square, "中断", "thread.interrupt", theme)))
                         .when(can_stop, |controls| controls.child(
                             dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, "停止", "thread.stop", theme))))
+                    .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(rgb(theme.line)))
                     .child(div().relative().flex_shrink_0()
                         .child(icon_button("thread-actions", Icon::Ellipsis, "スレッドの操作",
                             ButtonVariant::Ghost, self.thread_actions_open, true, theme)
@@ -5710,8 +5715,7 @@ impl RootView {
                         .child("スレッドを選ぶか、新しく始める"))
                     .child(div().flex().items_center().gap_2()
                         .child(button(cx, "empty-new-thread", "＋ 新規", theme.accent, theme.on_accent, "thread.new"))
-                        .child(div().text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
-                            .child(crate::keys::plus("N")))),
+                        .child(crate::ui::kbd_badge(crate::keys::plus("N"), theme))),
             );
         }
         body.when(self.active_login_terminal_ref().is_some(), |body| {

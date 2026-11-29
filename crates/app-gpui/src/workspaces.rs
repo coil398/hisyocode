@@ -329,11 +329,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let heading = if let Some((count, attention)) = summary {
-            let open = !self.workspaces.all_collapsed;
             disclosure_header("workspace-heading", theme, cx, Self::toggle_all_workspaces)
                 .debug_selector(|| "workspace-heading".into())
                 .flex().flex_1().items_center().gap_1()
-                .child(disclosure_icon(open, theme))
                 .child(div().flex_1().child("ワークスペース"))
                 .when(attention, |heading| heading.child(attention_dot("workspaces", theme)))
                 .child(div().flex_shrink_0().px_2().child(count.to_string()))

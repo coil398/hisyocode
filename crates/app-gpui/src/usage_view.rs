@@ -19,7 +19,7 @@ use hisyocode_core::usage_history::{
 };
 use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
 
-use super::{command_button, Focus, RootView};
+use super::{Focus, RootView};
 use crate::live::{location_label, provider_label, LivePanel};
 use crate::session_list::{display_title, runtime_name};
 use crate::theme::{self, Theme};
@@ -533,7 +533,15 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("使用量"))
-                    .child(command_button(cx, "usage.close", "閉じる", theme)),
+                    .child(
+                        crate::ui::icon_close_button("usage-close", theme)
+                            .debug_selector(|| "usage-close".into())
+                            .tooltip(crate::theme::tooltip("閉じる · Esc"))
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                let _ = root.dispatch("usage.close");
+                                cx.notify();
+                            })),
+                    ),
             )
             .child(
                 div()
