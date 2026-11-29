@@ -7,7 +7,7 @@ use hisyocode_core::{
     workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
-use super::{disclosure_icon, ComposerMenu, Focus, RootView};
+use super::{disclosure_icon, ComposerMenu, Focus, ListMode, RootView, RowStatus};
 use crate::{
     root::text_input::{input_field, InputField},
     root::toolbar_button,
@@ -18,9 +18,18 @@ use crate::{
 
 pub(super) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
 
+pub(super) fn sidebar_group(section: &str) -> Option<&str> {
+    (section.starts_with("workspace:") || section.starts_with("folder:"))
+        .then(|| section.split('/').next().unwrap_or(section))
+}
+
 fn workspace_section_id(section: &str) -> Option<u64> {
     let group = section.split('/').next()?;
     group.strip_prefix("workspace:")?.parse().ok()
+}
+
+fn folder_key_part(value: &str) -> String {
+    value.replace('%', "%25").replace('/', "%2F").replace(':', "%3A")
 }
 
 #[derive(Default)]
@@ -166,7 +175,40 @@ impl RootView {
         self.workspace_for_key(&self.displayed_key()?)
     }
 
-    pub(super) fn workspace_sections(
+    fn sidebar_group_for_key(&self, key: &ThreadKey) -> (String, String) {
+        if let Some(workspace) = self.workspace_grouped().then(|| self.workspace_for_key(key)).flatten() {
+            return (format!("workspace:{}", workspace.id), workspace.name.clone());
+        }
+        let remote = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
+            .and_then(|(id, _)| self.remotes.iter().find(|panel| panel.remote.id == id));
+        let session = self.sidebar_session(key);
+        let location = session.map(|session| remote.map_or_else(
+            || self.live.session_location(session),
+            |remote| remote.panel.session_location(session),
+        )).unwrap_or_default();
+        let cwd = session.and_then(|session| session.cwd.as_deref());
+        let path = cwd.map(|path| path.to_string_lossy()).unwrap_or_default();
+        let mut name = if path.is_empty() { "その他".into() } else { folder_name(&path) };
+        if self.list_mode == ListMode::Project && remote.is_none() {
+            let meta = cwd.and_then(|cwd| hisyocode_core::project_meta::get(&self.refresh.frame.projects, cwd));
+            name = hisyocode_core::project_meta::label(meta, &name);
+        }
+        let host = if let Some(remote) = remote {
+            name = format!("{name} · {} · {}", remote.location_label(&location), remote.connection_label());
+            format!("remote:{}", folder_key_part(&remote.remote.id))
+        } else {
+            "local".to_owned()
+        };
+        let location = match location {
+            Location::Native => "native".to_owned(),
+            Location::Wsl { distro } => format!("wsl:{}", folder_key_part(&distro)),
+        };
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        let path = folder_key_part(if trimmed.is_empty() { &path } else { trimmed });
+        (format!("folder:{host}:{location}:{path}"), name)
+    }
+
+    pub(super) fn grouped_sidebar_sections(
         &self,
         sections: Sections,
         parents: &mut BTreeMap<ThreadKey, ThreadKey>,
@@ -175,38 +217,73 @@ impl RootView {
         let membership: BTreeMap<_, _> = sections
             .iter()
             .flat_map(|(_, _, keys)| keys)
-            .map(|key| {
-                (
-                    key.clone(),
-                    self.workspace_for_key(key).map(|workspace| workspace.id),
-                )
-            })
+            .map(|key| (key.clone(), self.sidebar_group_for_key(key)))
             .collect();
-        parents.retain(|child, parent| membership.get(child) == membership.get(parent));
+        parents.retain(|child, parent| membership[child].0 == membership[parent].0);
         children.retain(|parent, keys| {
             keys.retain(|child| parents.get(child) == Some(parent));
             !keys.is_empty()
         });
-        let mut grouped: BTreeMap<Option<u64>, [Vec<ThreadKey>; 3]> = BTreeMap::new();
-        for key in sections.into_iter().flat_map(|(_, _, keys)| keys) {
-            let id = membership[&key];
-            let priority = usize::from(self.tree_row_status(&key, children).priority());
-            grouped.entry(id).or_default()[priority].push(key);
+        type StatusBuckets = BTreeMap<&'static str, Vec<ThreadKey>>;
+        let mut groups: Vec<(String, String, StatusBuckets)> = Vec::new();
+        let mut indices = BTreeMap::new();
+        if self.workspace_grouped() {
+            for workspace in &self.workspaces.workspaces {
+                let group = format!("workspace:{}", workspace.id);
+                indices.insert(group.clone(), groups.len());
+                groups.push((group, workspace.name.clone(), Default::default()));
+            }
+        }
+        let mut empty_remotes = Vec::new();
+        for (section, label, keys) in sections {
+            if keys.is_empty() && section.starts_with('@') {
+                empty_remotes.push((section, label, keys));
+                continue;
+            }
+            for key in keys {
+                let (group, name) = &membership[&key];
+                let index = *indices.entry(group.clone()).or_insert_with(|| {
+                    groups.push((group.clone(), name.clone(), Default::default()));
+                    groups.len() - 1
+                });
+                let status = match (group.starts_with("workspace:"), section.as_str()) {
+                    (false, "pinned") => "pinned",
+                    (false, "snoozed") => "snoozed",
+                    _ => match self.tree_row_status(&key, children) {
+                        RowStatus::Attention(_) => "active",
+                        RowStatus::Running => "working",
+                        RowStatus::Completed => "settled",
+                    },
+                };
+                groups[index].2.entry(status).or_default().push(key);
+            }
         }
         let mut result = Vec::new();
-        for workspace in &self.workspaces.workspaces {
-            let group = format!("workspace:{}", workspace.id);
-            result.push((group.clone(), workspace.name.clone(), Vec::new()));
-            append_status_sections(&mut result, Some(&group), grouped.remove(&Some(workspace.id)).unwrap_or_default());
+        for (group, label, mut buckets) in groups {
+            result.push((group.clone(), label, Vec::new()));
+            let order: &[&str] = if group.starts_with("workspace:") {
+                &["working", "active", "settled"]
+            } else {
+                &["pinned", "active", "working", "settled", "snoozed"]
+            };
+            for &status in order {
+                let Some(mut keys) = buckets.remove(status) else { continue };
+                if matches!(status, "pinned" | "snoozed") {
+                    keys.sort_by_key(|key| self.tree_row_status(key, children).priority());
+                }
+                result.push((format!("{group}/{status}"), crate::sidebar::Sidebar::section_label(status).into(), keys));
+            }
         }
-        append_status_sections(&mut result, None, grouped.remove(&None).unwrap_or_default());
+        result.extend(empty_remotes);
         result
     }
 
-    pub(super) fn workspace_section_open(&self, section: &str) -> bool {
-        workspace_section_id(section).is_none_or(|id| {
+    pub(super) fn sidebar_group_open(&self, group: &str) -> bool {
+        if let Some(id) = workspace_section_id(group) {
             !self.workspaces.all_collapsed && !self.workspaces.collapsed.contains(&id)
-        })
+        } else {
+            !self.workspaces.collapsed_sections.contains(group)
+        }
     }
 
     pub(super) fn toggle_sidebar_section(&mut self, section: &str) -> Result<(), String> {
@@ -225,6 +302,9 @@ impl RootView {
             if let Some(id) = workspace_section_id(section) {
                 workspaces.all_collapsed = false;
                 workspaces.collapsed.remove(&id);
+            }
+            if let Some(group) = sidebar_group(section) {
+                workspaces.collapsed_sections.remove(group);
             }
             workspaces.collapsed_sections.remove(section);
         })
@@ -296,7 +376,7 @@ impl RootView {
             )
     }
 
-    pub(super) fn workspace_group_header(
+    pub(super) fn sidebar_group_header(
         &self,
         group: String,
         name: String,
@@ -305,10 +385,11 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = workspace_section_id(&group).expect("workspace group id");
+        let id = workspace_section_id(&group);
         let open = self.section_open(&group);
         let hover_group = SharedString::from(group.clone());
         let selector = format!("section-{group}");
+        let toggle_group = group.clone();
         div()
             .id(hover_group.clone())
             .group(hover_group.clone())
@@ -318,7 +399,10 @@ impl RootView {
             .min_w_0()
             .px_1()
             .child(
-                disclosure_header("workspace-group-name", theme, cx, move |root| root.toggle_workspace(id))
+                disclosure_header("sidebar-group-name", theme, cx, move |root| match id {
+                    Some(id) => root.toggle_workspace(id),
+                    None => root.toggle_sidebar_section(&toggle_group),
+                })
                     .debug_selector(|| selector)
                     .flex()
                     .flex_1()
@@ -331,7 +415,7 @@ impl RootView {
                     .child(crate::theme::single_line(name))
                     .when(attention, |heading| heading.child(attention_dot(&group, theme))),
             )
-            .child(
+            .when_some(id, |row, id| row.child(
                 div().id("workspace-actions").flex().flex_shrink_0().gap_1()
                     .when(selected_workspace != Some(id), |actions| {
                         actions.invisible().group_hover(hover_group, |style| style.visible())
@@ -363,7 +447,7 @@ impl RootView {
                             cx.notify();
                         })),
                     ),
-            )
+            ))
             .child(div().flex_shrink_0().px_2().text_size(crate::theme::TEXT_MICRO)
                 .text_color(rgb(theme.fg[1])).child(count.to_string()))
     }
@@ -622,20 +706,6 @@ impl RootView {
                             cx.notify();
                         })))))
             .into_any_element()
-    }
-}
-
-fn append_status_sections(result: &mut Sections, group: Option<&str>, states: [Vec<ThreadKey>; 3]) {
-    let [waiting, working, done] = states;
-    for (status, label, keys) in [
-        ("working", "実行中", working),
-        ("active", "要対応", waiting),
-        ("settled", "完了", done),
-    ] {
-        if !keys.is_empty() {
-            let id = group.map_or_else(|| status.to_owned(), |group| format!("{group}/{status}"));
-            result.push((id, label.into(), keys));
-        }
     }
 }
 
