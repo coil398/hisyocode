@@ -54,8 +54,39 @@ impl Default for RightPanel {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Standard, Self::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "小さめ",
+            Self::Standard => "標準",
+            Self::Large => "大きめ",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Small => Self::Standard,
+            Self::Standard => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
+    #[serde(default)]
+    pub text_size: TextSize,
     /// 実行中の見出しを出す。
     #[serde(default = "show_working_by_default")]
     pub show_working: bool,
@@ -79,6 +110,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
+            text_size: TextSize::default(),
             show_working: show_working_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
@@ -127,6 +159,22 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn text_size_defaults_to_standard_and_round_trips() {
+        let home = tmp();
+        save(&home, &UiPrefs::default()).unwrap();
+        fs::write(path(&home), r#"{"show_working":false}"#).unwrap();
+        let mut prefs = load(&home);
+        assert_eq!(prefs.text_size, TextSize::Standard);
+        assert!(!prefs.show_working);
+        for text_size in TextSize::ALL {
+            prefs.text_size = text_size;
+            save(&home, &prefs).unwrap();
+            assert_eq!(load(&home), prefs);
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

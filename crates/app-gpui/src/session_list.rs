@@ -1486,7 +1486,7 @@ pub(crate) fn rollup_status(
         .unwrap_or(own)
 }
 
-pub(crate) const STATUS_SLOT: gpui::Pixels = px(54.);
+pub(crate) const STATUS_SLOT: gpui::Rems = crate::theme::text_units(54.);
 
 pub(crate) fn status_badge(status: RowStatus, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
     div()

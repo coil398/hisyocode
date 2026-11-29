@@ -36,6 +36,10 @@ impl Default for PreviewLines {
 }
 
 impl PreviewLines {
+    pub(super) fn remeasure_prose(&self, scale_change: f32) {
+        crate::theme::remeasure_text_rows(&self.prose, scale_change);
+    }
+
     fn set_text(&mut self, text: &str, markdown: bool) {
         self.revision += 1;
         self.ranges.clear();
@@ -156,7 +160,7 @@ impl RootView {
                         .when(root.file_lines.target == Some(index), |row| row
                             .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
                         .child(div().text_right().text_color(rgb(theme.fg[2]))
-                            .w(px((digits as f32 + 1.5) * 8.)).flex_shrink_0()
+                            .w(crate::theme::text_units((digits as f32 + 1.5) * 8.)).flex_shrink_0()
                             .child((index + 1).to_string()))
                         .child(if root.file_lines.fenced[index] {
                             div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
@@ -201,14 +205,14 @@ impl RootView {
                                         .flex_shrink_0()
                                         .gap_3()
                                         .pr_3()
-                                        .h(px(19.))
+                                        .h(crate::theme::text_units(19.))
                                         .when(this.file_lines.target == Some(index), |row| row
                                             .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
                                         .child(
                                             div()
                                                 .text_right()
                                                 .text_color(rgb(theme.fg[2]))
-                                                .w(px((digits as f32 + 1.5) * 8.))
+                                                .w(crate::theme::text_units((digits as f32 + 1.5) * 8.))
                                                 .flex_shrink_0()
                                                 .child((index + 1).to_string()),
                                         )

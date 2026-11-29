@@ -78,7 +78,7 @@ fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
 fn menu_row(id: impl Into<gpui::ElementId>, theme: Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .h(px(32.))
+        .h(crate::theme::CONTROL_H)
         .flex_shrink_0()
         .min_w_0()
         .w_full()
@@ -137,7 +137,7 @@ fn text_width(label: &str, window: &Window) -> f32 {
         .text_system()
         .shape_line(
             SharedString::from(label.to_string()),
-            crate::theme::TEXT_XS,
+            crate::theme::TEXT_XS.to_pixels(window.rem_size()),
             &[run],
             None,
         )
@@ -188,9 +188,10 @@ impl RootView {
         let model_width =
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
-        let label_width = text_width(crate::composer::permission_label(&permission), window) + 38.;
+        let control_scale = window.rem_size() / crate::theme::text_rem_size(Default::default());
+        let label_width = text_width(crate::composer::permission_label(&permission), window) / control_scale + 38.;
         let permission_display = footer_permission_display(
-            width - base_width - model_width,
+            (width - model_width) / control_scale - base_width,
             label_width,
             self.new_composer() || !self.can_change_permission(),
         );
@@ -840,6 +841,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let button = menu_row(("picker-row", index), theme)
+            .when(show_provider, |row| row.h(crate::theme::text_units(42.)))
             .when(highlight == Some(index), |row| row.bg(rgb(theme.bg[2])));
         match &row {
             PickerRow::Group(name, expanded, len) => button
@@ -1263,7 +1265,7 @@ impl RootView {
         let file_open = self.file_view.is_some();
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
-            .text_size(px(26.)).child(self.current_workspace()
+            .text_size(crate::theme::text_units(26.)).child(self.current_workspace()
                 .map_or_else(|| "新規スレッド".into(), |workspace| format!("新規スレッド · {}", workspace.name)));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())

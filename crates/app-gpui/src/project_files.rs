@@ -737,7 +737,7 @@ impl RootView {
             .items_center()
             .gap_1()
             .w_full()
-            .h(px(26.))
+            .h(crate::theme::CONTROL_SM_H)
             .pl(px(5. + depth.min(12) as f32 * 14.))
             .pr_2()
             .cursor_pointer()

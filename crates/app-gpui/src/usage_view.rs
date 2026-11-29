@@ -795,7 +795,7 @@ fn defer_hover_tip(
             panel.child(text.clone())
         }
     };
-    let line_height = px(if plot.is_some() { 14. } else { 16. });
+    let line_height = theme::text_units(if plot.is_some() { 14. } else { 16. });
     let mut panel = build_panel().line_height(line_height).into_any_element();
     let mut measured = panel.layout_as_root(space, window, cx);
     if measured.height > area.size.height {
@@ -866,7 +866,7 @@ fn trend(
                 )
                 .child(
                     theme::single_line(value)
-                        .text_size(px(17.))
+                        .text_size(theme::text_units(17.))
                         .font_weight(FontWeight::SEMIBOLD),
                 )
                 .when_some(

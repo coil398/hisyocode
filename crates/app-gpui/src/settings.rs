@@ -664,6 +664,7 @@ impl Page {
                 Group("表示", &[
                     Row("theme", "テーマ", ""),
                     Row("color-theme", "カラーセット", "ベースとアクセントの色合い"),
+                    Row("text-size", "文字の大きさ", ""),
                     Row("language", "言語", ""),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
@@ -1083,6 +1084,17 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.settings.set_theme_preset(preset);
                         cx.set_global(Theme::current());
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element(),
+        "text-size" => div().flex().flex_wrap().justify_end().gap_1()
+            .children(hisyocode_core::ui_prefs::TextSize::ALL.into_iter().zip([
+                "settings-text-size-small", "settings-text-size-standard", "settings-text-size-large",
+            ]).map(|(size, id)| {
+                control_button(id, size.label(), root.fill.prefs.text_size == size, theme)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.last_error = root.set_text_size(size).err();
                         cx.notify();
                     }))
             }))
@@ -1637,7 +1649,8 @@ pub(crate) fn control_button(
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
-    div().id(id.clone()).debug_selector(move || id.to_string()).flex().items_center().flex_shrink_0().h(px(26.)).px_2()
+    div().id(id.clone()).debug_selector(move || id.to_string()).flex().items_center().flex_shrink_0()
+        .h(crate::theme::CONTROL_SM_H).px_2()
         .rounded(crate::theme::R_SM).cursor_pointer().tab_index(1)
         .border_1().border_color(rgb(if active { theme.line_strong } else { theme.line }))
         .focus(move |style| style.border_color(rgb(theme.ring)))
@@ -1811,7 +1824,7 @@ mod tests {
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
-                "theme", "color-theme", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "theme", "color-theme", "text-size", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",

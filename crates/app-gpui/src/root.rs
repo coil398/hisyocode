@@ -27,6 +27,7 @@ use crate::settings::Settings;
 use crate::sidebar::{DropTarget, Sidebar};
 use crate::theme::{Theme, ThemePreset};
 use crate::ui::{icon, icon_button, ButtonVariant, Icon};
+use hisyocode_core::ui_prefs::TextSize;
 
 enum LocalSendTarget {
     Active(ThreadId),
@@ -620,6 +621,16 @@ impl RootView {
         Ok(())
     }
 
+    pub(crate) fn set_text_size(&mut self, size: TextSize) -> Result<(), String> {
+        if self.fill.prefs.text_size != size {
+            self.fill.prefs.text_size = size;
+            if self.desktop_services {
+                self.save_ui_preferences()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_fresh_thread(&self) -> bool {
         self.new_thread.open
     }
@@ -1101,6 +1112,12 @@ impl RootView {
             "settings.cycleColorTheme" => {
                 self.settings.cycle_theme_preset();
                 self.fill.note(format!("カラーセット: {}", self.settings.theme_preset.label()));
+                Ok(())
+            }
+            "settings.cycleTextSize" => {
+                let size = self.fill.prefs.text_size.next();
+                self.set_text_size(size)?;
+                self.fill.note(format!("文字の大きさ: {}", size.label()));
                 Ok(())
             }
             "settings.colorTheme.default" => self.apply_color_theme(ThemePreset::Default),
@@ -3314,9 +3331,9 @@ impl RootView {
                             .flex_col()
                             .flex_1()
                             .min_w(px(0.))
-                            .child(crate::theme::single_line(title).font_weight(
-                                if selected { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM }
-                            ))
+                            .child(crate::theme::single_line(title)
+                                .debug_selector(|| format!("thread-title-{}", key.0))
+                                .font_weight(if selected { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM }))
                             .child(
                                 div().flex().items_center().gap_1()
                                     .children(session.and_then(|session| crate::ui::provider_logo(
@@ -5240,12 +5257,7 @@ impl RootView {
                                 // GPUI will discard the old heights in the list's prepaint.
                                 list.clone().measure_all();
                             } else if old_content_width != content_width {
-                                let top = list.logical_scroll_top();
-                                let count = list.item_count();
-                                list.reset(count);
-                                if top.item_ix < count {
-                                    list.scroll_to(top);
-                                }
+                                crate::theme::remeasure_text_rows(list, 1.);
                             }
                         }
                     });
@@ -6319,7 +6331,7 @@ fn toolbar_button_shell(
         button.tooltip(crate::theme::tooltip(tip.to_owned()))
     })
         .flex().items_center().justify_center().flex_shrink_0()
-        .min_w(px(28.)).h(px(28.)).px_2().rounded(crate::theme::R_SM)
+        .min_w(crate::theme::text_units(28.)).h(crate::theme::text_units(28.)).px_2().rounded(crate::theme::R_SM)
         .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
@@ -6612,6 +6624,14 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = ui_diagnostics::span("render.root");
+        let rem = crate::theme::text_rem_size(self.fill.prefs.text_size);
+        let previous = window.rem_size();
+        if previous != rem {
+            window.set_rem_size(rem);
+            let scale_change = rem / previous;
+            crate::theme::remeasure_text_rows(&self.detail_list, scale_change);
+            self.file_lines.remeasure_prose(scale_change);
+        }
         ui_diagnostics::beat();
         if self.queue_editing.as_ref().is_some_and(|edit| self.queue_key().as_ref() != Some(&edit.key)) {
             self.cancel_queue_edit();
@@ -7500,7 +7520,7 @@ mod tests {
             assert_eq!(view.read_with(cx, |root, _| root.detail_list_key.is_some()), virtualized);
             let bubble = cx.debug_bounds("user-message-bubble").unwrap();
             let prose = cx.debug_bounds("transcript-prose-line").unwrap();
-            let line_height = crate::theme::TEXT_BASE * 1.55;
+            let line_height = crate::theme::TEXT_BASE.to_pixels(crate::theme::text_rem_size(TextSize::Standard)) * 1.55;
             let text_bottom = prose.bottom().max(prose.top() + line_height * lines);
             assert!(prose.top() >= bubble.top()
                 && text_bottom <= bubble.bottom() - crate::theme::SP_2 + px(0.5),
@@ -8325,6 +8345,16 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("transcript-code-text").unwrap().left() < content.left());
         assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
+
+        for (setting, factor) in [(TextSize::Small, 0.9), (TextSize::Large, 1.1)] {
+            view.update(cx, |root, cx| {
+                root.set_text_size(setting).unwrap();
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            let scaled = cx.debug_bounds("transcript-code-text").unwrap();
+            assert!((scaled.size.height - content.size.height * factor).abs() <= px(1.));
+        }
     }
 
     #[gpui::test]
@@ -9022,7 +9052,7 @@ mod tests {
         let row = cx.debug_bounds("thread-codex/narrow").unwrap();
         let slot = cx.debug_bounds("status-badge").unwrap();
         let label = cx.debug_bounds("status-label").unwrap();
-        assert_eq!(slot.size.width, session_list::STATUS_SLOT);
+        assert_eq!(slot.size.width, session_list::STATUS_SLOT.to_pixels(crate::theme::text_rem_size(TextSize::Standard)));
         assert!(slot.right() < row.right());
         assert!(label.right() <= slot.right() && label.left() >= slot.left());
         assert!(label.size.width <= slot.size.width - px(6.) - crate::theme::SP_1_5);
