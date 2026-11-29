@@ -602,16 +602,23 @@ mod tests {
         choose(cx, "text-menu-copy");
         assert_clipboard(cx, "first line\nsecond line");
 
-        choose(cx, "thread-info");
-        let chip = cx
-            .debug_bounds("chip-cwd-context-menu-project")
-            .unwrap()
-            .center();
+        choose(cx, "thread-info-chip");
+        let card = cx.debug_bounds("thread-info-card").unwrap();
+        let row = cx.debug_bounds("chip-cwd-context-menu-project").unwrap();
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(card.contains(&row.center()) && card.right() <= viewport.width);
+        let chip = row.center();
         right_click(cx, chip);
+        view.read_with(cx, |root, _| {
+            assert!(root.context_menu.is_some(), "right-click at {chip:?}");
+            assert_eq!(root.selected_readonly_text().as_deref(), cwd.to_str());
+        });
         choose(cx, "text-menu-copy");
         assert_clipboard(cx, cwd.to_str().unwrap());
-        assert!(view.read_with(cx, |root, _| root.thread_info_open));
-        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |root, _| {
+            assert!(root.thread_info_chip_open);
+            assert!(root.composer.draft.is_empty());
+        });
 
         view.update(cx, |root, cx| {
             root.load_file_view(&path).unwrap();

@@ -46,6 +46,14 @@ fn closing_parent_pipe_stops_an_agent_and_its_process_group() {
         .unwrap();
     assert!(ready.starts_with("__hisyocode_agent__ "));
     pipe.write_all(b"start\n").unwrap();
+    let provider_pid = output
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .strip_prefix("__hisyocode_provider_pid__ ")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
     let line = output
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
@@ -55,6 +63,7 @@ fn closing_parent_pipe_stops_an_agent_and_its_process_group() {
         .map(|pid| pid.parse().unwrap())
         .collect();
     assert_eq!(pids.len(), 2);
+    assert_eq!(pids[0], provider_pid);
     assert!(pids.iter().all(|&pid| live(pid)));
     drop(pipe);
 

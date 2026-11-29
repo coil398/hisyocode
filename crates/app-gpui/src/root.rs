@@ -1485,7 +1485,7 @@ impl RootView {
                 if self.apply_highlighted_completion() {
                     return Ok(());
                 }
-                return self.cycle_focus();
+                self.cycle_focus()
             }
             "focus.prev" => {
                 self.focus = match self.focus {

@@ -56,6 +56,7 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
     for id in ["memory", "ops", "voice"] {
         fs::write(dir.join(format!("hisyocode-{id}/SKILL.md")), "古い内容").unwrap();
     }
+    skills::set_enabled("hisyocode-voice", false).unwrap();
     let custom = dir.join("my-skill/SKILL.md");
     fs::create_dir_all(custom.parent().unwrap()).unwrap();
     fs::write(
@@ -80,6 +81,10 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
         let skill = fs::read_to_string(dir.join(format!("hisyocode-{id}/SKILL.md"))).unwrap();
         assert!(skill.starts_with(&format!("---\nname: hisyocode-{id}\n")));
     }
+    let voice = skills::list().unwrap().into_iter()
+        .find(|skill| skill.id == "hisyocode-voice").unwrap();
+    assert!(!voice.enabled);
+    assert!(!skills::context_block().contains("\n# SKILL hisyocode-voice\n"));
     assert!(!dropped.exists());
     assert_eq!(
         fs::read_to_string(dir.join("hisyocode-guide/docs/local.md")).unwrap(),

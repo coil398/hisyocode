@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -197,7 +198,15 @@ pub(crate) fn sync_bundled() -> Result<(), String> {
         let Some(path) = managed_path(&dir, rel, true).map_err(|error| error.to_string())? else {
             continue;
         };
-        if !fs::read(&path).is_ok_and(|existing| existing == body.as_bytes()) {
+        let existing = fs::read_to_string(&path).ok();
+        let body = if rel.ends_with("/SKILL.md")
+            && existing.as_deref().is_some_and(|raw| !parse_frontmatter(raw).enabled)
+        {
+            Cow::Owned(set_frontmatter_enabled(body, false))
+        } else {
+            Cow::Borrowed(body)
+        };
+        if existing.as_deref() != Some(body.as_ref()) {
             crate::events::save_atomic(path.parent().unwrap(), &path, body.as_bytes())
                 .map_err(|error| format!("{}: {error}", path.display()))?;
         }

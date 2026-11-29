@@ -1124,7 +1124,7 @@ fn acp_exit_message(code: Option<i32>, reason: Option<&str>) -> String {
         } else {
             bound(reason, ITEM_TEXT_MAX_BYTES)
         };
-        message.push_str("：");
+        message.push('：');
         message.push_str(&reason);
     }
     message
