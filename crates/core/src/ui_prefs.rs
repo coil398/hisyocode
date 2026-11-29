@@ -44,6 +44,47 @@ pub struct RightPanel {
     pub width: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheCompactPrefs {
+    pub enabled: bool,
+    pub min_tokens: u64,
+    pub claude_minutes: u32,
+    pub codex_enabled: bool,
+    pub codex_minutes: u32,
+    pub opencode_enabled: bool,
+    pub opencode_minutes: u32,
+}
+
+impl Default for CacheCompactPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_tokens: 200_000,
+            claude_minutes: 60,
+            codex_enabled: false,
+            codex_minutes: 30,
+            opencode_enabled: false,
+            opencode_minutes: 5,
+        }
+    }
+}
+
+impl CacheCompactPrefs {
+    pub fn expired_cache_cutoff(
+        self, provider: &str, used: u64, last_activity: u64, now: u64,
+    ) -> Option<u64> {
+        let minutes = match provider {
+            "claude" => self.claude_minutes,
+            "codex" if self.codex_enabled => self.codex_minutes,
+            "opencode" if self.opencode_enabled => self.opencode_minutes,
+            _ => return None,
+        };
+        let cutoff = now.checked_sub(u64::from(minutes) * 60_000)?;
+        (self.enabled && used > self.min_tokens && last_activity < cutoff).then_some(cutoff)
+    }
+}
+
 impl Default for RightPanel {
     fn default() -> Self {
         Self {
@@ -65,6 +106,8 @@ pub struct UiPrefs {
     /// 入力欄で Shift+Enter を送信、Enter を改行にする。既定は Enter で送信。
     #[serde(default)]
     pub shift_enter_sends: bool,
+    #[serde(default)]
+    pub cache_compact: CacheCompactPrefs,
     /// 最後に開いた設定のカテゴリ。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
@@ -82,6 +125,7 @@ impl Default for UiPrefs {
             show_working: show_working_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
+            cache_compact: CacheCompactPrefs::default(),
             settings_page: String::new(),
             last_folder: None,
             new_thread: None,
@@ -137,6 +181,45 @@ mod tests {
         prefs.show_working = false;
         save(&home, &prefs).unwrap();
         assert!(!load(&home).show_working);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cache_expiry_requires_an_enabled_provider_elapsed_ttl_and_large_context() {
+        let mut prefs = CacheCompactPrefs::default();
+        let last = 10_000;
+        let ttl = u64::from(prefs.claude_minutes) * 60_000;
+        let limit = prefs.min_tokens;
+        assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl), None);
+        assert_eq!(prefs.expired_cache_cutoff("claude", limit, last, last + ttl + 1), None);
+        assert_eq!(prefs.expired_cache_cutoff("claude", limit - 1, last, last + ttl + 1), None);
+        assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl + 1), Some(last + 1));
+        assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last - 1), None);
+        for provider in ["codex", "opencode", "cursor"] {
+            assert_eq!(prefs.expired_cache_cutoff(provider, limit + 1, last, last + ttl + 1), None);
+        }
+        prefs.codex_enabled = true;
+        prefs.opencode_enabled = true;
+        assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + 30 * 60_000 + 1), Some(last + 1));
+        assert_eq!(prefs.expired_cache_cutoff("opencode", limit + 1, last, last + 5 * 60_000 + 1), Some(last + 1));
+        assert_eq!(prefs.expired_cache_cutoff("grok", limit + 1, last, last + ttl + 1), None);
+        prefs.enabled = false;
+        assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl + 1), None);
+        assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + ttl + 1), None);
+    }
+
+    #[test]
+    fn cache_compact_defaults_for_existing_prefs_and_round_trips() {
+        let home = tmp();
+        let mut prefs: UiPrefs = serde_json::from_str(r#"{"shift_enter_sends":true}"#).unwrap();
+        assert!(prefs.shift_enter_sends);
+        assert_eq!(prefs.cache_compact, CacheCompactPrefs::default());
+        prefs.cache_compact.claude_minutes = 5;
+        prefs.cache_compact.codex_enabled = true;
+        prefs.cache_compact.opencode_minutes = 15;
+        prefs.cache_compact.min_tokens = 100_000;
+        save(&home, &prefs).unwrap();
+        assert_eq!(load(&home), prefs);
         let _ = fs::remove_dir_all(&home);
     }
 }

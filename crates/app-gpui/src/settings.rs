@@ -679,6 +679,15 @@ impl Page {
                     Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
                     Row("compact-threshold", "圧縮を始める使用率", ""),
                 ]),
+                Group("送信前の圧縮", &[
+                    Row("features.toggleCacheCompact", "キャッシュ切れ後は圧縮してから送る", "既定で Claude が対象"),
+                    Row("cache-compact-tokens", "圧縮を始めるトークン数", "指定したトークン数を超えた会話が対象"),
+                    Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", "API キーなどで 5 分の設定を使う場合は変更"),
+                    Row("features.toggleCodexCacheCompact", "Codex でも圧縮", ""),
+                    Row("cache-compact-codex-ttl", "Codex のキャッシュ期限", ""),
+                    Row("features.toggleOpenCodeCacheCompact", "OpenCode でも圧縮", ""),
+                    Row("cache-compact-opencode-ttl", "OpenCode のキャッシュ期限", "使っているモデルに合わせて変更"),
+                ]),
             ],
             Self::Providers => &[
                 Group("この PC と WSL", &[
@@ -1092,6 +1101,24 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
         "features.toggleSendKey" => toggle(cx, id, label, root.fill.prefs.shift_enter_sends, theme, id).into_any_element(),
+        "features.toggleCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.enabled, theme, id).into_any_element(),
+        "features.toggleCodexCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.codex_enabled, theme, id).into_any_element(),
+        "features.toggleOpenCodeCacheCompact" => toggle(cx, id, label, root.fill.prefs.cache_compact.opencode_enabled, theme, id).into_any_element(),
+        "cache-compact-claude-ttl" => {
+            let selected = root.fill.prefs.cache_compact.claude_minutes;
+            div().flex().items_center().gap_2().children([5, 60].map(|minutes| {
+                control_button(format!("cache-compact-claude-{minutes}"), format!("{minutes} 分"), selected == minutes, theme)
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.fill.prefs.cache_compact.claude_minutes = minutes;
+                        if let Err(error) = root.save_ui_preferences() {
+                            root.last_error = Some(error);
+                        }
+                        cx.notify();
+                    }))
+            })).into_any_element()
+        }
+        "cache-compact-tokens" | "cache-compact-codex-ttl" | "cache-compact-opencode-ttl" =>
+            cache_compact_stepper(id, root.fill.prefs.cache_compact, theme, cx).into_any_element(),
         "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
             .child(chip(cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
             .child(div().min_w(px(36.)).text_center().child(format!("{}%", features.auto_compact_threshold)))
@@ -1675,6 +1702,44 @@ fn chip(
     }))
 }
 
+fn cache_compact_stepper(
+    id: &'static str,
+    prefs: hisyocode_core::ui_prefs::CacheCompactPrefs,
+    theme: Theme,
+    cx: &mut Context<crate::root::RootView>,
+) -> impl IntoElement {
+    let (value, unit) = match id {
+        "cache-compact-tokens" => (prefs.min_tokens, "トークン"),
+        "cache-compact-codex-ttl" => (prefs.codex_minutes.into(), "分"),
+        _ => (prefs.opencode_minutes.into(), "分"),
+    };
+    let step = |label, direction: i64| {
+        control_button(format!("{id}-{label}"), label, false, theme)
+            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                let prefs = &mut root.fill.prefs.cache_compact;
+                let minutes = match id {
+                    "cache-compact-tokens" => {
+                        prefs.min_tokens = prefs.min_tokens.saturating_add_signed(direction * 10_000).max(10_000);
+                        None
+                    }
+                    "cache-compact-codex-ttl" => Some(&mut prefs.codex_minutes),
+                    _ => Some(&mut prefs.opencode_minutes),
+                };
+                if let Some(minutes) = minutes {
+                    *minutes = minutes.saturating_add_signed(direction as i32).max(1);
+                }
+                if let Err(error) = root.save_ui_preferences() {
+                    root.last_error = Some(error);
+                }
+                cx.notify();
+            }))
+    };
+    div().flex().items_center().gap_2()
+        .child(step("−", -1))
+        .child(div().min_w(px(36.)).text_center().child(format!("{value} {unit}")))
+        .child(step("＋", 1))
+}
+
 fn qr_grid(qr: &qr::Qr, _theme: Theme) -> impl IntoElement {
     let size = qr.size;
     let cell = 3.0;
@@ -1815,6 +1880,9 @@ mod tests {
                 "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",
+                "features.toggleCacheCompact", "cache-compact-tokens", "cache-compact-claude-ttl",
+                "features.toggleCodexCacheCompact", "cache-compact-codex-ttl",
+                "features.toggleOpenCodeCacheCompact", "cache-compact-opencode-ttl",
             ]),
             (Page::Providers, &[
                 "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",

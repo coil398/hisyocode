@@ -219,6 +219,21 @@ pub fn dispatch(
         "agent.setPermissionMode" => set_permission_mode(supervisor, id, body),
         "agent.answerInput" => answer_input(supervisor, id, body),
         "agent.setGoal" => set_goal(supervisor, id, body),
+        "agent.compactAfterCacheExpiry" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct CacheCompactBody {
+                thread_id: String,
+                idle_cutoff_ms: u64,
+            }
+            let Ok(incoming) = serde_json::from_value::<CacheCompactBody>(body) else {
+                return fail(id, "invalid request");
+            };
+            match supervisor.compact_after_cache_expiry(&ThreadId(incoming.thread_id), incoming.idle_cutoff_ms) {
+                Ok(cursor) => json_ok(id, serde_json::json!({ "cursor": cursor })),
+                Err(err) => fail(id, agent_error(&err)),
+            }
+        }
         "agent.compact" => thread_op(supervisor, id, body, |sup, tid| sup.compact(tid)),
         "agent.revert" => revert(supervisor, id, body),
         "agent.setName" => set_name(supervisor, id, body),

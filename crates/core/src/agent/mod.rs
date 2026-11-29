@@ -377,6 +377,7 @@ pub enum AgentEvent {
     ContextCompacted {
         context: Option<crate::session::ContextWindow>,
     },
+    CacheCompactionStarted,
     RateLimits {
         snapshot: RateLimitSnapshot,
     },

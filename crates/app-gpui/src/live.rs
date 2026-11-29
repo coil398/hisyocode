@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{SharedString, div, px};
@@ -12,10 +13,41 @@ use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{parse_slash, PromptPart, SlashOp,
     Adapter, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, AgyAdapter, ClaudeAdapter,
     CodexAdapter, EventWindow, FakeAdapter, GrokAdapter, FakeScript, OpenCodeAdapter, ProviderId, ProviderInfo,
-    SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, UsageState,
+    SessionStatus, StartParams, Supervisor, ThreadId, ThreadInfo, TurnOutcome, UsageState,
 };
 use hisyocode_core::session::PermissionMode;
 use hisyocode_core::session::{ContextWindow, TokenUsage};
+
+fn wait_for_cache_compaction(
+    client: &dyn AgentClient, thread: &ThreadId, idle_cutoff_ms: u64,
+) -> Result<&'static str, String> {
+    let Some(mut cursor) = client.compact_after_cache_expiry(thread, idle_cutoff_ms)? else {
+        return Ok("skipped or rejected");
+    };
+    let mut turn = None;
+    let mut error_reported = false;
+    loop {
+        for event in client.events_since(thread, cursor)?.events {
+            cursor = event.seq;
+            match event.event {
+                AgentEvent::TurnStarted { turn_id } if turn.is_none() => turn = Some(turn_id),
+                AgentEvent::TurnCompleted { turn_id, outcome } if turn.as_ref() == Some(&turn_id) => {
+                    return match outcome {
+                        TurnOutcome::Completed => Ok("completed"),
+                        // The provider's failure already appears in the transcript.
+                        TurnOutcome::Failed { .. } => Ok("failed"),
+                        TurnOutcome::Interrupted => Err("圧縮が中断された".into()),
+                    };
+                }
+                AgentEvent::Error { .. } => error_reported = true,
+                AgentEvent::Exited { .. } if error_reported => return Ok("exited"),
+                AgentEvent::Exited { .. } => return Err("プロバイダーが終了した".into()),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 pub trait AgentClient: Send + Sync {
     fn supervisor_handle(&self) -> Option<Supervisor> { None }
@@ -33,6 +65,7 @@ pub trait AgentClient: Send + Sync {
     fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), String>;
     fn set_permission_mode(&self, thread_id: &ThreadId, mode: &PermissionMode) -> Result<(), String>;
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String>;
+    fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String>;
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String>;
     fn set_name(&self, thread_id: &ThreadId, name: &str) -> Result<(), String>;
     fn clear(&self, thread_id: &ThreadId) -> Result<(), String>;
@@ -140,6 +173,10 @@ impl AgentClient for LocalAgent {
 
     fn compact(&self, thread_id: &ThreadId) -> Result<(), String> {
         self.supervisor.compact(thread_id).map_err(|err| err.to_string())
+    }
+
+    fn compact_after_cache_expiry(&self, thread_id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String> {
+        self.supervisor.compact_after_cache_expiry(thread_id, idle_cutoff_ms).map_err(|err| err.to_string())
     }
 
     fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
@@ -610,6 +647,35 @@ impl LivePanel {
             }
         } else {
             client.send_prompt_with_options(thread_id, &Self::prompt_parts(text, images), options)
+        }
+    }
+
+    pub(crate) fn send_existing_input(
+        client: &dyn AgentClient,
+        thread_id: &ThreadId,
+        text: &str,
+        images: &[PathBuf],
+        options: &hisyocode_core::agent::TurnOptions,
+        idle_cutoff_ms: Option<u64>,
+    ) -> Result<Option<String>, String> {
+        let compact_error = if let Some(cutoff) = idle_cutoff_ms {
+            let started = Instant::now();
+            let result = wait_for_cache_compaction(client, thread_id, cutoff);
+            hisyocode_core::dlog::kv("agent.cache_compact.done", &[
+                ("thread", &thread_id.0),
+                ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ("result", result.as_ref().map_or("failed", |result| result)),
+            ]);
+            result.err().map(|error| format!("圧縮できなかった（{error}）"))
+        } else {
+            None
+        };
+        match Self::send_input_with_options(client, thread_id, text, images, options) {
+            Ok(()) => Ok(compact_error),
+            Err(error) => Err(match compact_error {
+                Some(compact) => format!("{compact}\n{error}"),
+                None => error,
+            }),
         }
     }
 

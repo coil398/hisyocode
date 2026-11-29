@@ -132,6 +132,7 @@ impl TurnStatus {
 pub enum TurnItem {
     UserMessage { text: String },
     AssistantMessage { text: String },
+    Notice { text: String },
     Reasoning { text: String },
     Command {
         command: String,

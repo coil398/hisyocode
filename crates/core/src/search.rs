@@ -627,6 +627,7 @@ fn searchable_text(item: &TurnItem) -> Option<String> {
                 .join("\n"),
         ),
         TurnItem::Error { message, .. } => Some(message.clone()),
+        TurnItem::Notice { text } => Some(text.clone()),
         TurnItem::McpCall { server, tool } => Some(format!("{server} {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { child } => Some(child.0.clone()),

@@ -1037,6 +1037,8 @@ impl RootView {
         }
 
         let options = self.thread_turn_options(&item.thread);
+        let session = self.list.index_of(&item.thread).and_then(|index| self.list.sessions.get(index));
+        let cutoff = self.cache_compact_cutoff(session, &item.text);
         let target = if active {
             Ok(LocalSendTarget::Active(thread))
         } else {
@@ -1059,7 +1061,7 @@ impl RootView {
         let client = self.live.client();
         cx.spawn(async move |this, cx| {
             let (item, result) = cx.background_executor().spawn(async move {
-                let result = target.send(client.as_ref(), &item.text, &item.images, options);
+                let result = target.send(client.as_ref(), &item.text, &item.images, options, cutoff);
                 (item, result)
             }).await;
             let _ = this.update(cx, |root, cx| {
@@ -1068,12 +1070,18 @@ impl RootView {
                 if root.queue_send_now_held.get(&item.thread) == Some(&item.id) {
                     root.queue_send_now_held.remove(&item.thread);
                 }
-                if let Err(error) = result {
-                    root.queue.requeue_front(item);
-                    root.fill.announce(hisyocode_core::announce::error(&error));
-                    root.last_error = Some(error);
-                } else {
-                    let _ = root.queue.remove(&item.id);
+                match result {
+                    Err(error) => {
+                        root.queue.requeue_front(item);
+                        root.fill.announce(hisyocode_core::announce::error(&error));
+                        root.last_error = Some(error);
+                    }
+                    Ok((_, compact_error)) => {
+                        let _ = root.queue.remove(&item.id);
+                        if let Some(error) = compact_error {
+                            root.fill.note(error);
+                        }
+                    }
                 }
                 root.persist_queue();
                 cx.notify();

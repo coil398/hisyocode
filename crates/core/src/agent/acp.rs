@@ -941,6 +941,17 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
         ),
         "tool_call" | "tool_call_update" => emit_tool(session_id, update, kind == "tool_call", events),
         "plan" => emit_plan(&session_id, update, events),
+        "usage_update" => {
+            if let Some(used) = update["used"].as_u64() {
+                let _ = events.send(AgentEvent::ContextWindow {
+                    context: crate::session::ContextWindow {
+                        used,
+                        max: update["size"].as_u64(),
+                        auto_compact_threshold: None,
+                    },
+                });
+            }
+        }
         "session_info_update" => {
             if let Some(title) = update.get("title").and_then(Value::as_str) {
                 if !title.is_empty() {
@@ -950,6 +961,11 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
                 }
             }
             if let Some(meta) = update.get("_meta") {
+                if meta.get("opencode/child-session").is_none()
+                    && meta.pointer("/opencode~1compaction/status").and_then(Value::as_str) == Some("completed")
+                {
+                    let _ = events.send(AgentEvent::ContextCompacted { context: None });
+                }
                 if let Some(retry) = meta.get("opencode/retry") {
                     if !retry.is_null() {
                         let message = retry
@@ -981,7 +997,6 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
             }
         }
         "current_mode_update"
-        | "usage_update"
         | "notice"
         | "compaction_update"
         | "compaction_summary_chunk"
@@ -1539,6 +1554,21 @@ mod tests {
 
     #[test]
     fn maps_official_session_updates() {
+        assert_eq!(map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {"sessionUpdate":"usage_update", "used":250_000, "size":400_000}
+        })), vec![AgentEvent::ContextWindow {
+            context: crate::session::ContextWindow {
+                used: 250_000, max: Some(400_000), auto_compact_threshold: None,
+            },
+        }]);
+        assert_eq!(map_session_update_for_test(&json!({
+            "sessionId": "sess-1",
+            "update": {"sessionUpdate":"session_info_update", "_meta":{
+                "opencode/compaction":{"status":"completed","messageId":"msg_123","reason":"manual"},
+            }}
+        })), vec![AgentEvent::ContextCompacted { context: None }]);
+
         let deltas = map_session_update_for_test(&json!({
             "sessionId": "sess-1",
             "update": {
