@@ -309,7 +309,6 @@ impl RootView {
         self.live.selected_thread = None;
         self.marked.clear();
         self.find.close();
-        self.close_file_view();
         self.composer_menu = None;
         self.thread_actions_open = false;
         if !self.hermes.panel_dismissed {

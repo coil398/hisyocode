@@ -770,10 +770,6 @@ impl RootView {
                     .hover(|row| row.bg(rgb(theme.bg[2])))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.last_error = root.load_file_view(&path).err();
-                        if root.last_error.is_none() {
-                            root.project_files.opened_project =
-                                root.terminal_project().ok().map(|project| project.key());
-                        }
                         cx.notify();
                     }));
             }

@@ -148,7 +148,7 @@ mod queue_view;
 
 #[path = "file_preview.rs"]
 mod file_preview;
-use file_preview::PreviewLines;
+use file_preview::{FileTabScope, FileTabs};
 
 #[path = "text_input.rs"]
 mod text_input;
@@ -395,8 +395,7 @@ pub struct RootView {
     git_status_at: u64,
     pending_open: Option<std::path::PathBuf>,
     pending_open_frames: u8,
-    pub file_view: Option<hisyocode_core::file_view::TextFile>,
-    file_lines: PreviewLines,
+    file_tabs: BTreeMap<FileTabScope, FileTabs>,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
     pub last_pr: Option<String>,
@@ -656,8 +655,7 @@ impl RootView {
             git_status_at: 0,
             pending_open: None,
             pending_open_frames: 0,
-            file_view: None,
-            file_lines: PreviewLines::default(),
+            file_tabs: BTreeMap::new(),
             last_action: None,
             running_actions: BTreeMap::new(),
             last_pr: None,
@@ -783,7 +781,9 @@ impl RootView {
         {
             return Ok(());
         }
-        if self.new_thread.open && !self.palette.open && self.pending_confirm.is_none() && normalized == "escape" {
+        if self.new_thread.open && self.file_view().is_none()
+            && !self.palette.open && self.pending_confirm.is_none() && normalized == "escape"
+        {
             self.close_new_thread();
             return Ok(());
         }
@@ -1021,6 +1021,8 @@ impl RootView {
                     self.close_settings();
                 } else if self.usage_page.open {
                     return self.dispatch_inner("usage.close");
+                } else if self.file_view().is_some() {
+                    self.show_conversation();
                 } else if self.new_thread.open {
                     return self.dispatch_inner("thread.newClose");
                 } else if self.find.open {
@@ -1231,7 +1233,15 @@ impl RootView {
             "files.toggle" => self.toggle_panel_tab(PanelTab::Files),
             "file.open" => self.open_file_from_palette(),
             "file.close" => {
-                self.close_file_view();
+                self.close_active_file_tab();
+                Ok(())
+            }
+            "file.conversation" => {
+                self.show_conversation();
+                Ok(())
+            }
+            "file.nextTab" | "file.previousTab" => {
+                self.cycle_file_tabs(command == "file.previousTab");
                 Ok(())
             }
             "models.setPrice" => self.set_model_price(),
@@ -1474,7 +1484,6 @@ impl RootView {
         self.fill.cards_for = None;
         self.palette.close();
         self.settings.open = false;
-        self.close_file_view();
         self.pending_confirm = None;
     }
 
@@ -5526,7 +5535,7 @@ impl RootView {
             || self.tree_row_status(&ThreadKey::of(session.expect("selected thread")), children),
             |(remote, thread)| remote.thread_status(thread),
         );
-        let can_interrupt = (self.file_view.is_some() || self.progress_turn().is_none())
+        let can_interrupt = (self.file_view().is_some() || self.progress_turn().is_none())
             && live.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
         let can_stop = live.is_some_and(|info| !info.status.is_exited());
         div()
@@ -5648,7 +5657,7 @@ impl RootView {
     fn show_thread_info_card(&self) -> bool {
         let prefs = &self.fill.prefs.thread_info;
         prefs.visible && THREAD_INFO_ITEMS.iter().any(|(_, _, item)| !prefs.hidden.contains(item))
-            && self.displayed_key().is_some() && self.file_view.is_none()
+            && self.displayed_key().is_some() && self.file_view().is_none()
             && !self.displaying_hermes() && !self.displaying_web_plugin()
     }
 
@@ -6338,7 +6347,7 @@ impl RootView {
             let value = if pr.url.is_empty() { label.clone() } else { pr.url.clone() };
             chips.push(("chip-pr".into(), label, value));
         }
-        if let Some(file) = self.file_view.as_ref() {
+        if let Some(file) = self.file_view() {
             let name = file
                 .path
                 .file_name()
@@ -6939,7 +6948,9 @@ impl Render for RootView {
             window.set_rem_size(rem);
             let scale_change = rem / previous;
             crate::theme::remeasure_text_rows(&self.detail_list, scale_change);
-            self.file_lines.remeasure_prose(scale_change);
+            for tabs in self.file_tabs.values() {
+                tabs.remeasure_prose(scale_change);
+            }
         }
         ui_diagnostics::beat();
         if self.queue_editing.as_ref().is_some_and(|edit| self.queue_key().as_ref() != Some(&edit.key)) {
@@ -6978,11 +6989,13 @@ impl Render for RootView {
             || self.thread_actions_open || self.sidebar_context.is_some());
         let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
             .or_else(|| self.list.selected_session());
-        let title = window_title(if let Some(title) = self.active_plugin_title() {
+        let pane_title = (if let Some(title) = self.active_plugin_title() {
             Some(title)
         } else if self.displaying_hermes() {
             self.hermes.selected.as_deref().map(|id| self.hermes.title(id))
-        } else if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) });
+        } else if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) })
+            .map(str::to_owned);
+        let title = window_title(pane_title.as_deref());
         if window.window_title() != title {
             window.set_window_title(&title);
         }
@@ -7004,11 +7017,12 @@ impl Render for RootView {
         let composer_column = || div().flex().flex_col().w_full().min_w_0().mx_auto()
             .max_w(crate::theme::CHAT_W + crate::theme::SP_4 * 2.).px(crate::theme::SP_4);
         self.resize_project_terminal(window, conversation_width);
+        let file_open = self.file_view().is_some();
         let show_info = self.show_thread_info_card();
         let wide_info = show_info && conversation_width >= THREAD_INFO_WIDE;
         let info_column = if wide_info { THREAD_INFO_WIDTH + f32::from(crate::theme::SP_4) } else { 0. };
         let transcript_width = (conversation_width - info_column - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
-        let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none() && !self.displaying_web_plugin())
+        let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && !file_open && !self.displaying_web_plugin())
             .then(|| self.render_detail(px(transcript_width), cx));
         let (sections, parents, children) = {
             let _span = ui_diagnostics::span("render.sidebar.layout");
@@ -7094,6 +7108,7 @@ impl Render for RootView {
                 }
                 if event.keystroke.key == "escape" && tool_focused && !this.thread_actions_open && !this.thread_info_open
                     && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
+                    && this.file_view().is_none()
                 {
                     this.ensure_focus(cx).focus(window);
                     return;
@@ -7142,6 +7157,7 @@ impl Render for RootView {
                         .min_w(px(0.))
                         .h_full()
                         .bg(rgb(theme.bg[1]))
+                        .child(self.render_file_tabs(pane_title.as_deref(), cx))
                         .when(self.new_thread.open, |chat| chat.child(
                             self.render_fresh_chat(content_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
                         .when(!self.new_thread.open, |chat| chat
@@ -7149,11 +7165,11 @@ impl Render for RootView {
                         .child(
                             div().flex().flex_col().flex_1().min_h_0()
                                 .child({
-                                    let web_full = self.displaying_web_plugin() && self.file_view.is_none();
+                                    let web_full = self.displaying_web_plugin() && !file_open;
                                     div().id("conversation-content").flex().flex_col()
                                         .flex_1().min_h_0()
                                         .when(!web_full, |chat| chat.overflow_y_scroll())
-                                        .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
+                                        .when(file_open, |chat| chat.child(self.render_file_view(cx)))
                                         .when(web_full, |chat| chat.child(self.render_web_plugin_body(cx)))
                                         .when_some(detail, |chat, detail| {
                                             chat.child(div().flex().flex_1().min_h_0().min_w_0().overflow_hidden()
@@ -7194,7 +7210,7 @@ impl Render for RootView {
                                                     .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
                                             .child(self.render_composer_notices(cx))
                                             .child(self.render_approval_dock(cx)))
-                                        .when(self.file_view.is_none(), |stack| stack
+                                        .when(!file_open, |stack| stack
                                             .children(self.render_turn_progress())
                                             .children(self.render_fresh_launch_status())
                                             .children(self.render_acp_reconnect())))
@@ -7472,7 +7488,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.sync_webview_nav_updates() {
                     cx.notify();
                 }
-                if !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view.is_none()
+                if !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()
                     && root.progress_turn().is_some()
                 {
                     cx.notify();
@@ -8624,7 +8640,7 @@ mod tests {
         cx.simulate_click(thumb.center(), gpui::Modifiers::default());
         draw(cx);
         view.read_with(cx, |root, _| {
-            let file = root.file_view.as_ref().expect("image preview opened");
+            let file = root.file_view().expect("image preview opened");
             assert_eq!(file.kind, hisyocode_core::file_view::Kind::Image);
             assert_eq!(file.path, png_path);
         });
@@ -9196,7 +9212,7 @@ mod tests {
         let link = cx.debug_bounds("transcript-link").unwrap().center();
         cx.simulate_click(link, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(view.read_with(cx, |root, _| root.file_view.as_ref().map(|file| file.path.clone())),
+        assert_eq!(view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone())),
             Some(path.clone()));
         assert!(cx.debug_bounds("file-preview-target").is_some());
         std::fs::remove_file(path).unwrap();

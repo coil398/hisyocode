@@ -48,6 +48,10 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-shift-m", command: "composer.modelPicker" },
         Binding { keys: "ctrl-shift-e", command: "files.toggle" },
         Binding { keys: "cmd-shift-e", command: "files.toggle" },
+        Binding { keys: "ctrl-w", command: "file.close" },
+        Binding { keys: "cmd-w", command: "file.close" },
+        Binding { keys: "ctrl-tab", command: "file.nextTab" },
+        Binding { keys: "ctrl-shift-tab", command: "file.previousTab" },
         Binding { keys: "ctrl-n", command: "thread.new" },
         Binding { keys: "cmd-n", command: "thread.new" },
         Binding { keys: "ctrl-,", command: "settings.open" },
@@ -304,7 +308,8 @@ fn defaults_for_this_os() -> Vec<&'static Binding> {
     let other = if cfg!(target_os = "macos") { "ctrl-" } else { "cmd-" };
     default_bindings()
         .iter()
-        .filter(|binding| !binding.keys.starts_with(other))
+        .filter(|binding| !binding.keys.starts_with(other)
+            || matches!(binding.command, "file.nextTab" | "file.previousTab"))
         .collect()
 }
 
@@ -334,7 +339,7 @@ fn binding_category(command: &str) -> &'static str {
         "composer" => "入力欄",
         "approval" => "承認",
         "terminal" => "端末",
-        "files" => "ファイル",
+        "file" | "files" => "ファイル",
         "palette" => "パレット",
         "cursor" | "focus" => "移動",
         "find" => "検索",

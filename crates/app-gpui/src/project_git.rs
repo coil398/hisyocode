@@ -560,9 +560,7 @@ impl RootView {
         let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?.root;
         let repo = ProjectDirectory::new(repo, project.location.clone())?;
         let root = hisyocode_core::project_files::filesystem_root(&repo)?;
-        self.load_file_view(&root.join(path))?;
-        self.project_files.opened_project = Some(project.key());
-        Ok(())
+        self.load_file_view(&root.join(path))
     }
 
     fn comment_at(&mut self, path: PathBuf, line: u32) -> Result<(), String> {
