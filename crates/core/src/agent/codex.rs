@@ -149,6 +149,10 @@ struct CodexLive {
 }
 
 impl Live for CodexLive {
+    fn process_ids(&self) -> Option<(u32, Option<u32>)> {
+        Some(self.rpc.process_ids())
+    }
+
     fn native_session_id(&self) -> Option<String> {
         lock(&self.state).native_id.clone()
     }

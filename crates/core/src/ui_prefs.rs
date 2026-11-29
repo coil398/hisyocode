@@ -158,6 +158,8 @@ pub struct UiPrefs {
     /// 実行中の見出しを出す。
     #[serde(default = "show_working_by_default")]
     pub show_working: bool,
+    #[serde(default = "show_resources_by_default")]
+    pub show_resources: bool,
     /// Steer を既定にする。cap が無いときは使わない。
     #[serde(default)]
     pub prefer_steer: bool,
@@ -184,6 +186,7 @@ impl Default for UiPrefs {
         Self {
             text_size: TextSize::default(),
             show_working: show_working_by_default(),
+            show_resources: show_resources_by_default(),
             prefer_steer: false,
             shift_enter_sends: false,
             cache_compact: CacheCompactPrefs::default(),
@@ -197,6 +200,8 @@ impl Default for UiPrefs {
 }
 
 fn show_working_by_default() -> bool { true }
+
+fn show_resources_by_default() -> bool { true }
 
 fn path(home: &Path) -> PathBuf {
     home.join(".hisyocode").join("ui-prefs.json")
@@ -249,6 +254,19 @@ mod tests {
             assert_eq!(load(&home), prefs);
         }
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn resources_defaults_on_and_round_trips() {
+        let home = tmp();
+        fs::create_dir_all(path(&home).parent().unwrap()).unwrap();
+        fs::write(path(&home), "{}").unwrap();
+        let mut prefs = load(&home);
+        assert!(prefs.show_resources);
+        prefs.show_resources = false;
+        save(&home, &prefs).unwrap();
+        assert!(!load(&home).show_resources);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

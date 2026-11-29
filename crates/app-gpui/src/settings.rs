@@ -618,19 +618,21 @@ pub(crate) enum Page {
     Connection,
     Sharing,
     Data,
+    Resources,
     Project,
     About,
 }
 
 impl Page {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::General, Self::Providers, Self::Plugins, Self::Permissions, Self::Keys,
-        Self::Connection, Self::Sharing, Self::Data, Self::Project, Self::About,
+        Self::Connection, Self::Sharing, Self::Data, Self::Resources, Self::Project, Self::About,
     ];
 
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Resources => "resources",
             Self::Providers => "providers",
             Self::Plugins => "plugins",
             Self::Permissions => "permissions",
@@ -646,6 +648,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::General => "一般",
+            Self::Resources => "リソース",
             Self::Providers => "プロバイダー",
             Self::Plugins => "プラグイン",
             Self::Permissions => "権限",
@@ -660,12 +663,14 @@ impl Page {
 
     fn groups(self) -> &'static [Group] {
         match self {
+            Self::Resources => &[Group("", &[Row("resources", "リソース使用量", "CPU、メモリ、GPU、WSL")])],
             Self::General => &[
                 Group("表示", &[
                     Row("theme", "テーマ", ""),
                     Row("color-theme", "カラーセット", ""),
                     Row("text-size", "文字の大きさ", ""),
                     Row("language", "言語", ""),
+                    Row("settings.toggleResources", "リソース使用量を表示", "サイドバーの下に表示"),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
                 Group("動き", &[
@@ -1032,6 +1037,7 @@ fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     use hisyocode_core::{event_replay, settings_layers::Layer, sys};
     let Row(id, label, description) = row;
+    if id == "resources" { return root.resource_page(theme).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(theme, cx); }
     if id == "plugins-position" { return root.render_plugins_position_settings(theme, cx); }
@@ -1114,6 +1120,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }))
             .into_any_element(),
         "language" => setting_value("日本語", theme).into_any_element(),
+        "settings.toggleResources" => toggle(cx, id, label, root.fill.prefs.show_resources, theme, id).into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
@@ -1895,7 +1902,7 @@ mod tests {
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
-                "theme", "color-theme", "text-size", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "theme", "color-theme", "text-size", "language", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",
@@ -1916,6 +1923,7 @@ mod tests {
             ]),
             (Page::Sharing, &["mcp"]),
             (Page::Data, &["history", "thread.export", "usage"]),
+            (Page::Resources, &["resources"]),
             (Page::Project, &["project.identity", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
             (Page::About, &["version", "log-path", "diagnostics.export"]),
         ];

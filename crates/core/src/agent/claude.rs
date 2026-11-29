@@ -264,6 +264,10 @@ impl ClaudeLive {
 }
 
 impl Live for ClaudeLive {
+    fn process_ids(&self) -> Option<(u32, Option<u32>)> {
+        Some(self.proc.process_ids())
+    }
+
     fn native_session_id(&self) -> Option<String> {
         lock(&self.state).native_id.clone()
     }

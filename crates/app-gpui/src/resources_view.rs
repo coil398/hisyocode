@@ -1,0 +1,871 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use gpui::prelude::*;
+use gpui::{div, point, px, rgb, size, Bounds, Context, Div, PathBuilder};
+use hisyocode_core::agent::Supervisor;
+use hisyocode_core::resources::{AgentProcess, Domain, Owner, Process, Sample, Sampler, Usage};
+
+use super::RootView;
+use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_BASE, TEXT_MICRO, TEXT_SM, TEXT_XS};
+use crate::ui::{self, ButtonVariant, Icon};
+
+const SAMPLE_EVERY: Duration = Duration::from_millis(2500);
+const HISTORY: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Default)]
+pub(super) struct ResourcesView {
+    sample: Option<Sample>,
+    history: BTreeMap<Option<String>, VecDeque<Reading>>,
+    button_hovered: bool,
+    card_hovered: bool,
+}
+
+impl ResourcesView {
+    fn receive(&mut self, sample: Sample) {
+        for domain in domains(&sample) {
+            let readings = self.history.entry(domain.distro.clone()).or_default();
+            if readings.back().is_none_or(|last| last.at < domain.at) {
+                readings.push_back(Reading::from(domain));
+            }
+        }
+        self.history.retain(|_, readings| {
+            while readings
+                .front()
+                .is_some_and(|row| sample.host.at.saturating_duration_since(row.at) > HISTORY)
+            {
+                readings.pop_front();
+            }
+            !readings.is_empty()
+        });
+        self.sample = Some(sample);
+    }
+
+    fn compact_text(&self) -> String {
+        let usage = self.sample.as_ref().map_or(Usage::default(), |sample| {
+            sample
+                .host
+                .processes
+                .iter()
+                .filter(|proc| !matches!(proc.owner, Owner::WslVm))
+                .map(|proc| proc.usage)
+                .sum()
+        });
+        usage_text(usage, false)
+    }
+
+    fn hovered(&self) -> bool {
+        self.button_hovered || self.card_hovered
+    }
+
+    pub(super) fn close_card(&mut self) {
+        self.button_hovered = false;
+        self.card_hovered = false;
+    }
+}
+
+fn domains(sample: &Sample) -> impl Iterator<Item = &Domain> {
+    std::iter::once(&sample.host).chain(sample.guests.iter().map(AsRef::as_ref))
+}
+
+struct Reading {
+    at: Instant,
+    app: Usage,
+    agents: Usage,
+    vm: Usage,
+    distro: Usage,
+}
+
+impl From<&Domain> for Reading {
+    fn from(domain: &Domain) -> Self {
+        Self {
+            at: domain.at,
+            app: sum(domain
+                .processes
+                .iter()
+                .filter(|proc| matches!(proc.owner, Owner::App | Owner::Server))),
+            agents: sum(domain
+                .processes
+                .iter()
+                .filter(|proc| matches!(proc.owner, Owner::Agent(_)))),
+            vm: sum(domain
+                .processes
+                .iter()
+                .filter(|proc| matches!(proc.owner, Owner::WslVm))),
+            distro: Usage {
+                memory: domain.used_memory,
+                ..Usage::default()
+            },
+        }
+    }
+}
+
+fn sum<'a>(processes: impl Iterator<Item = &'a Process>) -> Usage {
+    processes.map(|proc| proc.usage).sum()
+}
+
+impl RootView {
+    pub(super) fn start_resource_sampler(&self, supervisor: Supervisor, cx: &mut Context<Self>) {
+        if !Sampler::SUPPORTED {
+            return;
+        }
+        cx.spawn(async move |root, cx| {
+            let mut sampler = Sampler::default();
+            let mut supervisor = supervisor;
+            loop {
+                let started = cx.background_executor().now();
+                let (next_sampler, next_supervisor, sample) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let sample = sampler.sample(&supervisor.agent_processes());
+                        (sampler, supervisor, sample)
+                    })
+                    .await;
+                sampler = next_sampler;
+                supervisor = next_supervisor;
+                if root
+                    .update(cx, |root, cx| {
+                        let footer = !root.settings.open && root.fill.prefs.show_resources;
+                        let before = footer.then(|| root.resources.compact_text());
+                        root.resources.receive(sample);
+                        if root.settings.open && root.settings.page() == crate::settings::Page::Resources {
+                            cx.notify();
+                        } else if footer
+                            && (root.resources.hovered()
+                                || before.is_some_and(|text| text != root.resources.compact_text()))
+                        {
+                            if let Some(views) = &root.window_regions {
+                                gpui::App::notify(cx, views.sidebar.entity_id());
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(SAMPLE_EVERY.saturating_sub(started.elapsed()))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn resource_footer(
+        &self,
+        collapsed: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = self.resources.compact_text();
+        let mut button =
+            ui::button_shell("resources-footer", ButtonVariant::Ghost, false, true, theme)
+                .debug_selector(|| "resources-footer".into())
+                .min_w_0()
+                .px_2()
+                .h(crate::theme::CONTROL_SM_H)
+                .text_size(TEXT_MICRO)
+                .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                    let _ = root.dispatch("settings.resources");
+                    cx.notify();
+                }))
+                .on_hover(track_hover(cx, false));
+        if collapsed || text.is_empty() {
+            button = button.child(
+                div()
+                    .debug_selector(|| "resources-icon".into())
+                    .child(ui::icon(Icon::Activity, px(14.), theme.fg[1])),
+            );
+        } else {
+            let selector = format!("resources-text-{text}");
+            button = button.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .debug_selector(move || selector)
+                    .child(text),
+            );
+        }
+        let card = self
+            .resources
+            .sample
+            .as_ref()
+            .filter(|_| {
+                self.resources.hovered() && !self.palette.open && self.pending_confirm.is_none()
+            })
+            .map(|sample| {
+                div().absolute().top_0().left_0().child(
+                    gpui::deferred(
+                        gpui::anchored()
+                            .anchor(gpui::Corner::BottomLeft)
+                            .snap_to_window_with_margin(SP_2)
+                            .child(
+                                ui::popover_surface(theme)
+                                    .id("resources-hover")
+                                    .debug_selector(|| "resources-hover".into())
+                                    .w(px(450.))
+                                    .max_h(px(342.))
+                                    .overflow_y_scroll()
+                                    .p_3()
+                                    .on_hover(track_hover(cx, true))
+                                    .child(self.resource_detail(sample, false, theme)),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            });
+        div().relative().min_w_0().child(button).children(card)
+    }
+
+    pub(crate) fn resource_page(&self, theme: Theme) -> Div {
+        let Some(sample) = &self.resources.sample else {
+            let label = if Sampler::SUPPORTED {
+                "計測中"
+            } else {
+                "この OS では計測できません"
+            };
+            return div().py_4().text_color(rgb(theme.fg[1])).child(label);
+        };
+        div()
+            .debug_selector(|| "resources-page".into())
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(TEXT_XS)
+                    .text_color(rgb(theme.fg[1]))
+                    .child("直近5分 · CPU は計測先の全論理コアを100%として表示"),
+            )
+            .child(self.resource_detail(sample, true, theme))
+    }
+
+    fn resource_detail(&self, sample: &Sample, large: bool, theme: Theme) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(if large { SP_4 } else { SP_3 })
+            .children(domains(sample).map(|domain| {
+                let readings = self.resources.history.get(&domain.distro);
+                let label = domain
+                    .distro
+                    .as_ref()
+                    .map_or_else(|| "この PC".to_owned(), |distro| format!("WSL · {distro}"));
+                let totals = Reading::from(domain);
+                let charts = |select| {
+                    readings
+                        .filter(|_| large)
+                        .and_then(|rows| charts(rows, sample.host.at, select, theme))
+                };
+                let mut section = div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(if large { SP_3 } else { SP_2 })
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(if large { TEXT_BASE } else { TEXT_SM })
+                            .child(label),
+                    );
+
+                let app: Vec<_> = domain
+                    .processes
+                    .iter()
+                    .filter(|proc| matches!(proc.owner, Owner::App | Owner::Server))
+                    .collect();
+                if !app.is_empty() {
+                    section = section.child(
+                        group(theme)
+                            .child(summary("hisyocode 合計", totals.app, theme))
+                            .children(charts(|row| row.app))
+                            .children(app.into_iter().map(|proc| process_row(proc, None, theme))),
+                    );
+                }
+                let mut providers = BTreeMap::<_, Vec<_>>::new();
+                for proc in &domain.processes {
+                    if let Owner::Agent(agent) = &proc.owner {
+                        providers
+                            .entry(agent.provider.as_str())
+                            .or_default()
+                            .push((proc, agent));
+                    }
+                }
+                let agent_charts = charts(|row| row.agents);
+                if !providers.is_empty() || agent_charts.is_some() {
+                    section =
+                        section.child(
+                            group(theme)
+                                .child(summary("AI エージェント合計", totals.agents, theme))
+                                .children(agent_charts)
+                                .children(providers.into_iter().map(|(provider, processes)| {
+                                    let total = sum(processes.iter().map(|(proc, _)| *proc));
+                                    let mut threads = BTreeMap::<_, Vec<_>>::new();
+                                    for (proc, agent) in processes {
+                                        threads
+                                            .entry(agent.thread.as_str())
+                                            .or_default()
+                                            .push((proc, agent));
+                                    }
+                                    group(theme)
+                                        .child(summary(
+                                            crate::live::provider_label(provider),
+                                            total,
+                                            theme,
+                                        ))
+                                        .children(threads.into_values().map(|processes| {
+                                            let title = self.resource_thread_title(processes[0].1);
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .when_some(
+                                                    title.filter(|_| processes.len() > 1),
+                                                    |thread, title| {
+                                                        thread.child(summary(
+                                                            title,
+                                                            sum(processes
+                                                                .iter()
+                                                                .map(|(proc, _)| *proc)),
+                                                            theme,
+                                                        ))
+                                                    },
+                                                )
+                                                .children(processes.into_iter().map(|(proc, _)| {
+                                                    process_row(proc, title, theme)
+                                                }))
+                                        }))
+                                })),
+                        );
+                }
+                let vm: Vec<_> = domain
+                    .processes
+                    .iter()
+                    .filter(|proc| matches!(proc.owner, Owner::WslVm))
+                    .collect();
+                if !vm.is_empty() {
+                    section = section.child(
+                        group(theme)
+                            .child(summary("WSL VM", totals.vm, theme))
+                            .children(charts(|row| row.vm))
+                            .children(vm.into_iter().map(|proc| process_row(proc, None, theme))),
+                    );
+                }
+                if let Some(bytes) = domain.used_memory {
+                    section = section.child(
+                        group(theme)
+                            .child(summary(
+                                "WSL 全体のメモリ",
+                                Usage {
+                                    memory: Some(bytes),
+                                    ..Usage::default()
+                                },
+                                theme,
+                            ))
+                            .children(charts(|row| row.distro)),
+                    );
+                }
+                section
+            }))
+    }
+    fn resource_thread_title<'a>(&'a self, agent: &'a AgentProcess) -> Option<&'a str> {
+        let id = agent
+            .native_session_id
+            .as_deref()
+            .unwrap_or_else(|| agent.thread.as_str());
+        self.list
+            .sessions
+            .iter()
+            .find(|session| session.id.0 == id)
+            .map(|session| self.presented_title(session))
+            .or(agent.title.as_deref())
+    }
+}
+
+fn track_hover(
+    cx: &Context<RootView>,
+    card: bool,
+) -> impl Fn(&bool, &mut gpui::Window, &mut gpui::App) + 'static {
+    let root = cx.entity().downgrade();
+    move |&hovered, _, cx| {
+        let _ = root.update(cx, |root, cx| {
+            if card {
+                root.resources.card_hovered = hovered;
+            } else {
+                root.resources.button_hovered = hovered;
+            }
+            cx.notify();
+        });
+    }
+}
+
+fn group(theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(theme.line))
+}
+
+fn summary(label: &str, usage: Usage, theme: Theme) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x_2()
+        .text_size(TEXT_XS)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_color(rgb(theme.fg[1]))
+                .child(usage_text(usage, true)),
+        )
+}
+
+fn process_row(proc: &Process, title: Option<&str>, theme: Theme) -> Div {
+    let name = format!("{} · {}", proc.name, proc.pid);
+    let logo = match &proc.owner {
+        Owner::Agent(agent) => ui::provider_logo(agent.provider.as_str(), px(13.)),
+        _ => None,
+    };
+    div()
+        .debug_selector({
+            let pid = proc.pid;
+            move || format!("resources-pid-{pid}")
+        })
+        .flex()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap_x_2()
+        .pl_2()
+        .text_size(TEXT_XS)
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap_x_1()
+                .items_center()
+                .children(logo)
+                .children(title.map(|title| {
+                    let selector = format!("resources-thread-{}-{title}", proc.pid);
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .debug_selector(move || selector)
+                        .child(title.to_owned())
+                }))
+                .child(div().text_color(rgb(theme.fg[1])).child(name)),
+        )
+        .child(usage_text(proc.usage, true))
+}
+
+fn usage_text(usage: Usage, detail: bool) -> String {
+    let percentage = |value: f64| {
+        if detail {
+            format!("{value:.1}%")
+        } else {
+            format!("{value:.0}%")
+        }
+    };
+    [
+        usage.cpu.map(|value| format!("CPU {}", percentage(value))),
+        usage.memory.map(memory),
+        usage.gpu.map(|value| format!("GPU {}", percentage(value))),
+        usage
+            .gpu_memory
+            .filter(|_| detail)
+            .map(|value| format!("VRAM {}", memory(value))),
+        usage
+            .private_memory
+            .filter(|_| detail)
+            .map(|value| format!("プライベート {}", memory(value))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+fn memory(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Metric {
+    label: &'static str,
+    value: fn(Usage) -> Option<f64>,
+    format: fn(f64) -> String,
+    axis_min: f64,
+}
+
+const METRICS: [Metric; 4] = [
+    Metric {
+        label: "CPU",
+        value: |u| u.cpu,
+        format: |v| format!("{v:.1}%"),
+        axis_min: 100.,
+    },
+    Metric {
+        label: "メモリ",
+        value: |u| u.memory.map(|v| v as f64),
+        format: |v| memory(v as u64),
+        axis_min: (1024 * 1024) as f64,
+    },
+    Metric {
+        label: "GPU (3D)",
+        value: |u| u.gpu,
+        format: |v| format!("{v:.1}%"),
+        axis_min: 100.,
+    },
+    Metric {
+        label: "専用 GPU メモリ",
+        value: |u| u.gpu_memory.map(|v| v as f64),
+        format: |v| memory(v as u64),
+        axis_min: (1024 * 1024) as f64,
+    },
+];
+
+fn charts(
+    rows: &VecDeque<Reading>,
+    now: Instant,
+    select: fn(&Reading) -> Usage,
+    theme: Theme,
+) -> Option<Div> {
+    let cards: Vec<_> = METRICS
+        .into_iter()
+        .filter_map(|metric| {
+            let series: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let x = (1.
+                        - now.saturating_duration_since(row.at).as_secs_f32()
+                            / HISTORY.as_secs_f32())
+                    .max(0.);
+                    (x, (metric.value)(select(row)))
+                })
+                .collect();
+            series
+                .iter()
+                .any(|(_, value)| value.is_some())
+                .then(|| chart(metric, series, theme))
+        })
+        .collect();
+    if cards.is_empty() {
+        return None;
+    }
+    let mut cards = cards.into_iter();
+    let mut grid = div().flex().flex_col().gap_2();
+    while let Some(left) = cards.next() {
+        grid = grid.child(
+            div()
+                .flex()
+                .gap_3()
+                .child(left)
+                .child(cards.next().unwrap_or_else(|| div().flex_1())),
+        );
+    }
+    Some(grid)
+}
+
+fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
+    let top = series
+        .iter()
+        .filter_map(|(_, value)| *value)
+        .fold(metric.axis_min, f64::max);
+    let latest = series.last().and_then(|(_, value)| *value);
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(TEXT_MICRO)
+        .debug_selector(move || format!("resources-chart-{}", metric.label))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .gap_1()
+                .child(metric.label)
+                .children(latest.map(|value| {
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child((metric.format)(value))
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .h(px(52.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .text_color(rgb(theme.fg[1]))
+                        .child((metric.format)(top))
+                        .child((metric.format)(0.)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .relative()
+                        .border_b_1()
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    let mut path = PathBuilder::stroke(px(1.5));
+                                    let mut previous = None;
+                                    for (x, value) in series {
+                                        let Some(value) = value else {
+                                            previous = None;
+                                            continue;
+                                        };
+                                        let x_pos = bounds.left()
+                                            + px(1.)
+                                            + (bounds.size.width - px(2.)).max(px(0.)) * x;
+                                        let y_pos = bounds.top()
+                                            + px(1.)
+                                            + (bounds.size.height - px(2.))
+                                                * (1. - (value / top) as f32);
+                                        let p = point(x_pos, y_pos);
+                                        if previous.is_some_and(|last| {
+                                            x - last
+                                                <= SAMPLE_EVERY.as_secs_f32() * 8.
+                                                    / HISTORY.as_secs_f32()
+                                        }) {
+                                            path.line_to(p);
+                                        } else {
+                                            path.move_to(p);
+                                            window.paint_quad(gpui::fill(
+                                                Bounds::new(
+                                                    p - point(px(1.), px(1.)),
+                                                    size(px(2.), px(2.)),
+                                                ),
+                                                rgb(theme.accent),
+                                            ));
+                                        }
+                                        previous = Some(x);
+                                    }
+                                    if let Ok(path) = path.build() {
+                                        window.paint_path(path, rgb(theme.accent));
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_color(rgb(theme.fg[1]))
+                .child("5分前")
+                .child("現在"),
+        )
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use hisyocode_core::agent::{location::Location, ProviderId, ThreadId};
+
+    fn fake_sample(at: Instant) -> Sample {
+        let agent = AgentProcess {
+            pid: 415,
+            provider: ProviderId("codex".into()),
+            thread: ThreadId("fake-thread".into()),
+            title: Some("動作確認".into()),
+            native_session_id: None,
+            location: Location::Wsl {
+                distro: "Ubuntu".into(),
+            },
+            guest_pid: Some(416),
+        };
+        Sample {
+            host: Domain {
+                at,
+                distro: None,
+                used_memory: None,
+                processes: vec![
+                    Process {
+                        pid: 412,
+                        name: "hisyocode".into(),
+                        owner: Owner::App,
+                        usage: Usage {
+                            cpu: Some(1.),
+                            memory: Some(400 * 1024 * 1024),
+                            gpu: Some(4.),
+                            ..Usage::default()
+                        },
+                    },
+                    Process {
+                        pid: 413,
+                        name: "hisyocode-server".into(),
+                        owner: Owner::Server,
+                        usage: Usage {
+                            cpu: Some(1.),
+                            memory: Some(10 * 1024 * 1024),
+                            ..Usage::default()
+                        },
+                    },
+                    Process {
+                        pid: 414,
+                        name: "vmmemWSL".into(),
+                        owner: Owner::WslVm,
+                        usage: Usage {
+                            cpu: Some(31.),
+                            memory: Some(4 * 1024 * 1024 * 1024),
+                            ..Usage::default()
+                        },
+                    },
+                    Process {
+                        pid: 415,
+                        name: "wsl.exe".into(),
+                        owner: Owner::Agent(agent.clone()),
+                        usage: Usage {
+                            cpu: Some(1.),
+                            memory: Some(10 * 1024 * 1024),
+                            ..Usage::default()
+                        },
+                    },
+                ],
+            },
+            guests: vec![std::sync::Arc::new(Domain {
+                at,
+                distro: Some("Ubuntu".into()),
+                used_memory: Some(3 * 1024 * 1024 * 1024),
+                processes: vec![Process {
+                    pid: 416,
+                    name: "codex".into(),
+                    owner: Owner::Agent(agent),
+                    usage: Usage {
+                        cpu: Some(20.),
+                        memory: Some(800 * 1024 * 1024),
+                        ..Usage::default()
+                    },
+                }],
+            })],
+        }
+    }
+
+    #[gpui::test]
+    fn resources_footer_and_immediate_hover_render_owned_processes(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.fill.prefs.show_resources = true;
+            root.sidebar.collapsed = false;
+            root.resources.receive(fake_sample(Instant::now()));
+            root
+        });
+        cx.simulate_resize(size(px(720.), px(480.)));
+        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let move_to = |cx: &mut VisualTestContext, position| {
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            draw(cx);
+        };
+        draw(cx);
+        assert!(cx
+            .debug_bounds("resources-text-CPU 3% · 420 MiB · GPU 4%")
+            .is_some());
+        assert!(cx.debug_bounds("resources-hover").is_none());
+
+        let trigger = cx.debug_bounds("resources-footer").unwrap().center();
+        move_to(cx, trigger);
+        let card = cx.debug_bounds("resources-hover").unwrap();
+        assert!(card.left() >= px(0.) && card.right() <= px(720.));
+        assert!(card.top() >= px(0.) && card.bottom() <= px(480.));
+        for selector in [
+            "resources-pid-412",
+            "resources-pid-413",
+            "resources-pid-414",
+            "resources-pid-415",
+            "resources-pid-416",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(cx.debug_bounds("resources-thread-416-動作確認").is_some());
+        move_to(cx, card.center());
+        assert!(view.read_with(cx, |root, _| root.resources.card_hovered));
+        move_to(cx, point(px(700.), px(30.)));
+        assert!(!view.read_with(cx, |root, _| root.resources.hovered()));
+
+        view.update(cx, |root, cx| {
+            root.sidebar.collapsed = true;
+            cx.notify();
+        });
+        draw(cx);
+        let icon = cx.debug_bounds("resources-icon").unwrap();
+        let button = cx.debug_bounds("resources-footer").unwrap();
+        assert!(button.size.width < px(36.));
+        assert!(button.contains(&icon.center()));
+        let trigger = button.center();
+        move_to(cx, trigger);
+        assert!(cx.debug_bounds("resources-hover").is_some());
+
+        view.update(cx, |root, cx| {
+            root.fill.prefs.show_resources = false;
+            root.resources.close_card();
+            cx.notify();
+        });
+        draw(cx);
+        move_to(cx, trigger);
+        cx.simulate_click(trigger, Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert!(!root.resources.hovered());
+            assert!(!root.settings.open);
+        });
+    }
+
+    #[gpui::test]
+    fn resource_settings_page_draws_history_with_footer_hidden(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.fill.prefs.show_resources = false;
+            root
+        });
+        view.update(cx, |root, cx| {
+            let at = Instant::now();
+            root.resources.receive(fake_sample(at - SAMPLE_EVERY));
+            root.resources.receive(fake_sample(at));
+            root.dispatch("settings.resources").unwrap();
+            assert_eq!(root.settings.page(), crate::settings::Page::Resources);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("resources-page").is_some());
+        assert!(cx.debug_bounds("resources-chart-CPU").is_some());
+        assert!(cx.debug_bounds("resources-chart-メモリ").is_some());
+        assert!(cx.debug_bounds("resources-chart-GPU (3D)").is_some());
+        assert!(cx.debug_bounds("resources-footer").is_none());
+    }
+}

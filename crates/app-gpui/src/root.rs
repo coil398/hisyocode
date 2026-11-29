@@ -144,6 +144,9 @@ use turn_spinner::{TurnSpinner, TurnSpinnerWindow};
 #[path = "live_duration.rs"]
 pub(crate) mod live_duration;
 
+#[path = "resources_view.rs"]
+mod resources_view;
+
 #[path = "composer_controls.rs"]
 mod composer_controls;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
@@ -421,6 +424,7 @@ pub struct RootView {
     new_thread: FreshThread,
     pub settings: Settings,
     usage_page: usage_view::UsagePage,
+    resources: resources_view::ResourcesView,
     pub fanout_models: String,
     pub export_dest: Option<std::path::PathBuf>,
     pub last_export: Option<std::path::PathBuf>,
@@ -677,6 +681,7 @@ impl RootView {
             new_thread: FreshThread::default(),
             settings: Settings::new(),
             usage_page: Default::default(),
+            resources: Default::default(),
             fanout_models: String::new(),
             export_dest: None,
             last_export: None,
@@ -1131,6 +1136,17 @@ impl RootView {
                 }
                 Ok(())
             }
+            "settings.resources" => {
+                self.open_settings();
+                self.settings.select_page(crate::settings::Page::Resources);
+                self.remember_settings_page();
+                Ok(())
+            }
+            "settings.toggleResources" => {
+                self.fill.prefs.show_resources = !self.fill.prefs.show_resources;
+                self.resources.close_card();
+                self.save_ui_preferences()
+            }
             "settings.close" => {
                 self.close_settings();
                 Ok(())
@@ -1371,6 +1387,7 @@ impl RootView {
             "storage.prune" => self.prune_storage(),
             "sidebar.toggle" => {
                 self.sidebar.collapsed = !self.sidebar.collapsed;
+                self.resources.close_card();
                 let _ = self.save_sidebar_width();
                 Ok(())
             }
@@ -1484,6 +1501,7 @@ impl RootView {
     }
 
     fn open_settings(&mut self) {
+        self.resources.close_card();
         if !self.palette.open && self.focus != Focus::Palette {
             self.settings.return_focus = self.focus;
         }
@@ -7283,9 +7301,12 @@ impl Render for RootView {
         self.sync_github(cx);
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
-        crate::theme::hide_hover_tooltips(cx, self.settings.open || self.palette.open
-            || self.pending_confirm.is_some()
-            || self.thread_actions_open || self.sidebar_context.is_some());
+        let hide_hover = self.settings.open || self.palette.open
+            || self.pending_confirm.is_some() || self.thread_actions_open || self.sidebar_context.is_some();
+        crate::theme::hide_hover_tooltips(cx, hide_hover);
+        if hide_hover {
+            self.resources.close_card();
+        }
         let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
             .or_else(|| self.list.selected_session());
         let pane_title = (if let Some(title) = self.active_plugin_title() {
@@ -7744,6 +7765,9 @@ pub fn open(cx: &mut App) {
                 }
                 root.sidebar.start_background_saves();
                 root.start_desktop_services(cx);
+                if let Some(supervisor) = root.live.supervisor_handle() {
+                    root.start_resource_sampler(supervisor, cx);
+                }
                 root.start_owned_list(hisyocode_core::sys::home_dir(), started);
                 model_catalog::request_refresh(false);
                 root.models = model_catalog::snapshot(None).unwrap_or_default();

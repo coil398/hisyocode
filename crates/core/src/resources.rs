@@ -1,0 +1,338 @@
+//! Local process usage. Sampling does OS I/O and belongs on a background thread.
+
+#[cfg(any(target_os = "linux", windows, test))]
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+use crate::agent::{ProviderId, ThreadId};
+
+#[cfg(any(target_os = "linux", windows))]
+mod procfs;
+#[cfg(windows)]
+mod windows;
+
+#[derive(Clone, Debug)]
+pub struct AgentProcess {
+    pub pid: u32,
+    pub provider: ProviderId,
+    pub thread: ThreadId,
+    pub title: Option<String>,
+    pub native_session_id: Option<String>,
+    pub location: crate::agent::location::Location,
+    pub guest_pid: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub cpu: Option<f64>,
+    pub memory: Option<u64>,
+    pub private_memory: Option<u64>,
+    pub gpu: Option<f64>,
+    pub gpu_memory: Option<u64>,
+}
+
+impl std::iter::Sum for Usage {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        fn add<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            }
+        }
+        iter.fold(Self::default(), |a, b| Self {
+            cpu: add(a.cpu, b.cpu),
+            memory: add(a.memory, b.memory),
+            private_memory: add(a.private_memory, b.private_memory),
+            gpu: add(a.gpu, b.gpu),
+            gpu_memory: add(a.gpu_memory, b.gpu_memory),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Owner {
+    App,
+    Server,
+    Agent(AgentProcess),
+    WslVm,
+}
+
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub pid: u32,
+    pub name: String,
+    pub owner: Owner,
+    pub usage: Usage,
+}
+
+pub struct Domain {
+    pub distro: Option<String>,
+    pub at: Instant,
+    pub used_memory: Option<u64>,
+    pub processes: Vec<Process>,
+}
+
+pub struct Sample {
+    pub host: Domain,
+    pub guests: Vec<std::sync::Arc<Domain>>,
+}
+
+#[derive(Default)]
+pub struct Sampler {
+    #[cfg(target_os = "linux")]
+    cpu: CpuDeltas,
+    #[cfg(windows)]
+    windows: windows::Sampler,
+    thresholds: Thresholds,
+}
+
+impl Sampler {
+    pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
+
+    pub fn sample(&mut self, agents: &[AgentProcess]) -> Sample {
+        let at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let sample = procfs::sample(at, &mut self.cpu, agents);
+        #[cfg(windows)]
+        let sample = self.windows.sample(at, agents);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let sample = {
+            let _ = agents;
+            Sample {
+                host: Domain {
+                    distro: None,
+                    at,
+                    used_memory: None,
+                    processes: Vec::new(),
+                },
+                guests: Vec::new(),
+            }
+        };
+        let app = sample
+            .host
+            .processes
+            .iter()
+            .find(|p| matches!(p.owner, Owner::App));
+        if let Some(app) = app {
+            self.thresholds.record(at, app);
+        }
+        sample
+    }
+}
+
+#[derive(Default)]
+struct Thresholds {
+    cpu_since: Option<Instant>,
+    cpu_reported: bool,
+    memory_high: bool,
+    memory_reported_at: Option<Instant>,
+}
+
+impl Thresholds {
+    fn record(&mut self, at: Instant, app: &Process) {
+        use std::time::Duration;
+        const CPU: f64 = 50.;
+        const CPU_FOR: Duration = Duration::from_secs(10);
+        const MEMORY_COOLDOWN: Duration = Duration::from_secs(60);
+        const MEMORY: u64 = 2 * 1024 * 1024 * 1024;
+
+        if app.usage.cpu.is_some_and(|cpu| cpu > CPU) {
+            let since = *self.cpu_since.get_or_insert(at);
+            if !self.cpu_reported && at.duration_since(since) >= CPU_FOR {
+                self.cpu_reported = true;
+                log_threshold(app, "cpu", &CPU.to_string(), CPU_FOR.as_secs());
+            }
+        } else {
+            self.cpu_since = None;
+            self.cpu_reported = false;
+        }
+        if let Some(bytes) = app.usage.memory {
+            if bytes > MEMORY
+                && !self.memory_high
+                && self
+                    .memory_reported_at
+                    .is_none_or(|last| at.duration_since(last) >= MEMORY_COOLDOWN)
+            {
+                self.memory_reported_at = Some(at);
+                log_threshold(app, "memory", &MEMORY.to_string(), 0);
+            }
+            self.memory_high = bytes > MEMORY;
+        }
+    }
+}
+
+fn log_threshold(app: &Process, metric: &str, limit: &str, seconds: u64) {
+    let mut fields = vec![
+        ("pid", app.pid.to_string()),
+        ("metric", metric.to_owned()),
+        ("threshold", limit.to_owned()),
+        ("duration_s", seconds.to_string()),
+    ];
+    if let Some(cpu) = app.usage.cpu {
+        fields.push(("cpu_pct", format!("{cpu:.1}")));
+    }
+    if let Some(bytes) = app.usage.memory {
+        fields.push(("memory_bytes", bytes.to_string()));
+    }
+    let fields: Vec<_> = fields
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    crate::dlog::kv("resources.threshold", &fields);
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+struct Entry {
+    parent: u32,
+    name: String,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+type ProcessTable = HashMap<u32, Entry>;
+
+/// Assign each descendant to its nearest explicitly owned root, at most once.
+#[cfg(any(target_os = "linux", windows, test))]
+fn owned_processes(table: &ProcessTable, roots: Vec<(u32, Owner)>) -> Vec<(u32, Owner)> {
+    let explicit: HashMap<_, _> = roots
+        .into_iter()
+        .filter(|(pid, _)| table.contains_key(pid))
+        .collect();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, entry) in table {
+        children.entry(entry.parent).or_default().push(pid);
+    }
+    let mut pending = VecDeque::from_iter(explicit.iter().map(|(&pid, owner)| (pid, owner)));
+    let mut owners = HashMap::new();
+    while let Some((pid, owner)) = pending.pop_front() {
+        if owners.insert(pid, owner).is_some() {
+            continue;
+        }
+        if let Some(children) = children
+            .get(&pid)
+            .filter(|_| matches!(owner, Owner::Agent(_)))
+        {
+            pending.extend(
+                children
+                    .iter()
+                    .filter(|child| !explicit.contains_key(child))
+                    .map(|&child| (child, owner)),
+            );
+        }
+    }
+    let mut owned: Vec<_> = owners
+        .into_iter()
+        .map(|(pid, owner)| (pid, owner.clone()))
+        .collect();
+    owned.sort_unstable_by_key(|(pid, _)| *pid);
+    owned
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Default)]
+struct CpuDeltas {
+    previous: HashMap<u32, (u64, u64)>,
+    current: HashMap<u32, (u64, u64)>,
+    previous_system: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+impl CpuDeltas {
+    fn process(&mut self, pid: u32, born: u64, ticks: u64, system: Option<u64>) -> Option<f64> {
+        self.current.insert(pid, (born, ticks));
+        let (previous_born, previous_ticks) = *self.previous.get(&pid)?;
+        let system_delta = system?.checked_sub(self.previous_system?)?;
+        (born == previous_born && system_delta > 0)
+            .then(|| {
+                ticks
+                    .checked_sub(previous_ticks)
+                    .map(|delta| delta as f64 * 100. / system_delta as f64)
+            })
+            .flatten()
+    }
+
+    fn finish(&mut self, system: Option<u64>) {
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.clear();
+        self.previous_system = system;
+    }
+}
+
+#[cfg(any(windows, test))]
+fn pdh_pid(instance: &str, engine_3d: bool) -> Option<u32> {
+    let (pid, suffix) = instance.strip_prefix("pid_")?.split_once('_')?;
+    // PDH appends #n if multiple instances have the same name.
+    let suffix = suffix.split('#').next()?;
+    if engine_3d && !suffix.ends_with("_engtype_3D") && !suffix.ends_with("_engtype_3d") {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_deltas_use_all_logical_cpus_and_ignore_reused_pids() {
+        let mut cpu = CpuDeltas::default();
+        assert_eq!(cpu.process(10, 42, 400, Some(1_000)), None);
+        assert_eq!(cpu.process(11, 43, 300, Some(1_000)), None);
+        cpu.finish(Some(1_000));
+        assert_eq!(cpu.process(10, 42, 500, Some(1_400)), Some(25.));
+        assert_eq!(cpu.process(11, 44, 600, Some(1_400)), None);
+        cpu.finish(Some(1_400));
+        assert_eq!(cpu.process(10, 42, 501, Some(1_400)), None);
+        assert_eq!(cpu.process(10, 42, 490, Some(1_800)), None);
+    }
+
+    #[test]
+    fn pdh_instances_parse_exact_pid_and_3d_engine() {
+        let gpu = "pid_123_luid_0x00000000_0x000134D0_phys_0_eng_0_engtype_3D#1";
+        assert_eq!(pdh_pid(gpu, true), Some(123));
+        assert_eq!(pdh_pid(&gpu.replace("3D", "Copy"), true), None);
+        assert_eq!(
+            pdh_pid("pid_1234_luid_0x00000000_0x000134D0_phys_0", false),
+            Some(1234)
+        );
+        assert_eq!(pdh_pid("pid_123a_luid_0", false), None);
+    }
+
+    #[test]
+    fn nested_roots_do_not_double_count_descendants() {
+        let table = [
+            (1, 0, "hisyocode"),
+            (2, 1, "server"),
+            (3, 2, "child"),
+            (4, 3, "helper"),
+            (5, 0, "other"),
+        ]
+        .into_iter()
+        .map(|(pid, parent, name)| {
+            (
+                pid,
+                Entry {
+                    parent,
+                    name: name.into(),
+                },
+            )
+        })
+        .collect();
+        let agent = |pid| {
+            Owner::Agent(AgentProcess {
+                pid,
+                provider: ProviderId("codex".into()),
+                thread: ThreadId(pid.to_string()),
+                title: None,
+                native_session_id: None,
+                location: crate::agent::location::Location::Native,
+                guest_pid: None,
+            })
+        };
+        let rows = owned_processes(&table, vec![(1, Owner::App), (2, agent(2)), (3, agent(3))]);
+        assert_eq!(
+            rows.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(matches!(&rows[3].1, Owner::Agent(agent) if agent.pid == 3));
+    }
+}

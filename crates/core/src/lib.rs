@@ -90,6 +90,7 @@ pub mod provider_login;
 pub mod provider_status;
 pub mod provider_update;
 pub mod model_catalog;
+pub mod resources;
 pub mod usage_dash;
 pub mod usage_history;
 pub mod defaults;

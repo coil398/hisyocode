@@ -243,6 +243,11 @@ impl ChildProc {
         self.shared.pid
     }
 
+    pub(super) fn process_ids(&self) -> (u32, Option<u32>) {
+        // The WSL lifetime monitor owns the guest process tree.
+        (self.pid(), self.shared.wsl.then_some(self.identity.pid))
+    }
+
     pub fn is_alive(&self) -> bool {
         self.shared.try_reap().is_none()
     }

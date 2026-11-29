@@ -732,6 +732,22 @@ impl Supervisor {
             .collect()
     }
 
+    pub fn agent_processes(&self) -> Vec<crate::resources::AgentProcess> {
+        self.lock().sessions.iter().filter(|session| !session.status.is_exited())
+            .filter_map(|session| {
+                let (pid, guest_pid) = session.live.process_ids()?;
+                Some(crate::resources::AgentProcess {
+                    pid,
+                    guest_pid,
+                    provider: session.provider.clone(),
+                    thread: session.thread_id.clone(),
+                    title: session.prompt_title.clone(),
+                    native_session_id: session.native_session_id.clone(),
+                    location: session.location.clone(),
+                })
+            }).collect()
+    }
+
     pub fn list(&self) -> Vec<ThreadInfo> {
         self.lock()
             .sessions
