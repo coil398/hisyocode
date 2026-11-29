@@ -1665,22 +1665,25 @@ impl RootView {
             }
         };
 
-        let (job, show_pending) = match target {
+        let (job, pending) = match target {
             QueueTarget::Running(thread) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
                 let steer = supervisor.list().iter().find(|info| info.thread_id == thread)
                     .and_then(|info| supervisor.provider_capabilities(&info.provider))
                     .is_some_and(|caps| caps.steer);
-                (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), steer)
+                let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images)).flatten();
+                (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), pending)
             }
             QueueTarget::Idle(thread) => {
                 let target = match thread {
                     Some(thread) => Ok(LocalSendTarget::Active(thread)),
                     None => self.local_send_target(&item.text),
                 };
+                let pending = self.show_pending_prompt(key, &item.text, &item.images);
                 let job = target.and_then(|target| {
                     let client = self.live.client();
-                    let options = self.thread_turn_options(&item.thread);
+                    let mut options = self.thread_turn_options(&item.thread);
+                    options.send_id = self.track_pending_send(key, pending);
                     let session = if self.selected_key().as_ref() == Some(key) {
                         self.list.selected_session()
                     } else {
@@ -1693,16 +1696,16 @@ impl RootView {
                             .map(|(_, compact_error)| QueueDelivery::Sent(compact_error))
                     })
                 });
-                (job, true)
+                (job, pending)
             }
         };
         match job {
             Ok(job) => {
-                let pending = show_pending.then(|| self.show_pending_prompt(key, &item.text, &item.images)).flatten();
                 self.refresh.queue_sending = Some(PendingQueueSend { item, job, pending });
                 Ok(true)
             }
             Err(error) => {
+                self.remove_pending_prompt(key, pending);
                 self.finish_queue_delivery(item, Err(error.clone()));
                 Err(error)
             }

@@ -184,10 +184,17 @@ impl Live for FakeLive {
     fn send(&self, text: &str) -> Result<(), AgentError> {
         self.running()?;
         self.record(FakeOp::Send(text.to_string()));
-        self.dispatch(CmdKind::Send(text.to_string()))
+        self.dispatch(CmdKind::Send { text: text.into(), send_id: None })
     }
 
     fn send_prompt(&self, parts: &[crate::agent::prompt::PromptPart]) -> Result<(), AgentError> {
+        self.send_prompt_with_options(parts, &super::TurnOptions::default())
+    }
+
+    fn send_prompt_with_options(&self, parts: &[super::PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
+        if options.model.is_some() || options.effort.is_some() || options.permission_mode.is_some() {
+            return Err(AgentError::Unsupported { op: "turn options".into() });
+        }
         self.running()?;
         self.record(FakeOp::SendPrompt(parts.to_vec()));
         let text = parts
@@ -201,7 +208,7 @@ impl Live for FakeLive {
         if text.is_empty() {
             return Ok(());
         }
-        self.dispatch(CmdKind::Send(text))
+        self.dispatch(CmdKind::Send { text, send_id: options.send_id.clone() })
     }
 
     fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
@@ -319,7 +326,7 @@ impl Drop for FakeLive {
 }
 
 enum CmdKind {
-    Send(String),
+    Send { text: String, send_id: Option<String> },
     Compact,
     Steer(String),
     Interrupt,
@@ -398,8 +405,9 @@ fn worker(script: FakeScript, events: Sender<AgentEvent>, cmds: Receiver<Cmd>, r
                     waiting = next;
                 }
             }
-            CmdKind::Send(text) => {
-                let _ = events.send(AgentEvent::Item { turn_id: turn_id.clone().unwrap_or_else(|| "send".into()), item_id: format!("user-{}", text.len()), phase: super::ItemPhase::Completed, kind: super::ItemKind::UserMessage, text: text.clone(), exit_code: None, outcome: None });
+            CmdKind::Send { text, send_id } => {
+                let item_id = send_id.map_or_else(|| format!("user-{}", text.len()), |id| format!("{}{id}", super::SEND_ITEM_PREFIX));
+                let _ = events.send(AgentEvent::Item { turn_id: turn_id.clone().unwrap_or_else(|| "send".into()), item_id, phase: super::ItemPhase::Completed, kind: super::ItemKind::UserMessage, text: text.clone(), exit_code: None, outcome: None });
                 if waiting.is_some() {
                     let _ = events.send(AgentEvent::Error {
                         message: "approval pending".to_string(),

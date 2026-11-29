@@ -149,20 +149,29 @@ struct LiveState {
     model_ledger: Option<HashMap<String, (u64, u64)>>,
     context: ClaudeContext,
     reported_usage: Vec<ReportedUsage>,
-    turn: Option<(String, String)>,
-    queued_turns: VecDeque<(String, String)>,
+    turn: Option<SubmittedTurn>,
+    queued_turns: VecDeque<SubmittedTurn>,
     stream_messages: HashMap<Option<String>, String>,
     task_ids: HashMap<String, String>,
     agent_tools: HashMap<String, bool>,
 }
 
+struct SubmittedTurn {
+    id: String,
+    text: String,
+    send_id: Option<String>,
+}
+
 impl LiveState {
     fn publish_turn(&self, events: &Sender<AgentEvent>) {
-        if let Some((id, text)) = &self.turn {
+        if let Some(SubmittedTurn { id, text, send_id }) = &self.turn {
             let _ = events.send(AgentEvent::TurnStarted { turn_id: id.clone() });
             let _ = events.send(AgentEvent::Item {
                 turn_id: id.clone(),
-                item_id: format!("{id}-user"),
+                item_id: send_id.as_ref().map_or_else(
+                    || format!("{id}-user"),
+                    |send_id| format!("{}{send_id}", super::SEND_ITEM_PREFIX),
+                ),
                 phase: ItemPhase::Completed,
                 kind: ItemKind::UserMessage,
                 text: bound(text, ITEM_TEXT_MAX_BYTES),
@@ -225,7 +234,7 @@ struct ClaudeLive {
 }
 
 impl ClaudeLive {
-    fn submit(&self, message: Value, text: &str) -> Result<(), AgentError> {
+    fn submit(&self, message: Value, text: &str, send_id: Option<String>) -> Result<(), AgentError> {
         let mut state = lock(&self.state);
         if state.stopped {
             return Err(AgentError::NotRunning);
@@ -233,7 +242,11 @@ impl ClaudeLive {
         // UserPromptSubmit can arrive before the session init or the first model output.
         write_json(&self.proc, &message)?;
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
-        let turn = (format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()), text.into());
+        let turn = SubmittedTurn {
+            id: format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()),
+            text: text.into(),
+            send_id,
+        };
         if state.turn.is_some() {
             state.queued_turns.push_back(turn);
             return Ok(());
@@ -281,7 +294,7 @@ impl Live for ClaudeLive {
 
     fn send(&self, text: &str) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
-        self.submit(user_message(text), text)
+        self.submit(user_message(text), text, None)
     }
 
     fn send_prompt(&self, parts: &[super::PromptPart]) -> Result<(), AgentError> {
@@ -305,7 +318,7 @@ impl Live for ClaudeLive {
         if let Some(effort) = &options.effort {
             self.apply_control(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}))?;
         }
-        self.submit(message, &text)
+        self.submit(message, &text, options.send_id.clone())
     }
 
     fn set_goal(&self, objective: &str) -> Result<(), AgentError> {
@@ -404,6 +417,7 @@ pub(super) fn start_claude(
 
 pub(crate) struct NativeTurn {
     pub prompt: String,
+    pub at_ms: Option<crate::session::Timestamp>,
     previous_assistant: Option<String>,
 }
 
@@ -470,7 +484,8 @@ fn read_native_turns(reader: impl std::io::BufRead) -> Result<Vec<NativeTurn>, S
                 {
                     continue;
                 }
-                turns.push(NativeTurn { prompt, previous_assistant: assistant.take() });
+                let at_ms = record["timestamp"].as_str().and_then(crate::scan::datetime_ms);
+                turns.push(NativeTurn { prompt, at_ms, previous_assistant: assistant.take() });
             }
             _ => {}
         }
@@ -1007,7 +1022,7 @@ fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Option<AgentEv
         str::to_owned,
     );
     Some(AgentEvent::Item {
-        turn_id: state.turn.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+        turn_id: state.turn.as_ref().map(|turn| turn.id.clone()).unwrap_or_default(),
         item_id: format!("claude-hook:{hook_id}"),
         phase,
         kind: ItemKind::Hook {
@@ -1024,7 +1039,7 @@ fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Option<AgentEv
 }
 
 fn emit_hook_contexts(value: &Value, state: &LiveState, events: &Sender<AgentEvent>) {
-    let turn_id = state.turn.as_ref().map_or("", |(id, _)| id);
+    let turn_id = state.turn.as_ref().map_or("", |turn| turn.id.as_str());
     let id = value["uuid"].as_str().unwrap_or("");
     for (index, context) in crate::session_prompts::claude_hook_contexts(value).into_iter().enumerate() {
         let _ = events.send(context.into_event(turn_id, format!("claude-hook-context:{id}:{index}")));
@@ -1229,7 +1244,7 @@ fn handle_result(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
         state.publish_turn(events);
     }
     state.stream_messages.clear();
-    let turn_id = state.turn.take().map(|(id, _)| id)
+    let turn_id = state.turn.take().map(|turn| turn.id)
         .unwrap_or_else(|| value["uuid"].as_str().or(value["session_id"].as_str()).unwrap_or("turn").into());
     let _ = events.send(AgentEvent::TurnCompleted { turn_id, outcome });
     state.turn = state.queued_turns.pop_front();
@@ -1343,7 +1358,7 @@ fn num(value: &Value, key: &str) -> u64 {
 }
 fn turn_id_of(value: &Value, state: &Arc<Mutex<LiveState>>) -> String {
     let state = lock(state);
-    state.turn.as_ref().map(|(id, _)| id.clone())
+    state.turn.as_ref().map(|turn| turn.id.clone())
         .or_else(|| value["session_id"].as_str().map(str::to_owned))
         .or_else(|| state.native_id.clone())
         .unwrap_or_default()
@@ -2221,7 +2236,7 @@ mod tests {
     #[test]
     fn repeated_claude_init_does_not_start_the_active_turn_again() {
         let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
-        lock(&state).turn = Some(("existing-turn".into(), "question".into()));
+        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None });
         let (tx, rx) = mpsc::channel();
         handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
         assert!(rx.try_recv().is_err());
@@ -2771,8 +2786,12 @@ mod tests {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
                 permission_mode: Some(PermissionMode::AutoEdits),
+                send_id: Some("composer-send".into()),
             },
         ).unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, item_id, text, .. }
+                if item_id == "hisyocode-send:composer-send" && text == "next message"));
         live.interrupt().unwrap();
         let _ = recv_until(&rx, Duration::from_secs(5), |e| {
             matches!(

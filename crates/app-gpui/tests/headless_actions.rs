@@ -191,6 +191,7 @@ fn session(id: &str, title: &str, cwd: PathBuf, limited: bool) -> Session {
             text: "使用量の上限を確認して".into(),
         }],
         usage: None,
+        user_message_sends: Default::default(),
         tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,

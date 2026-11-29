@@ -514,7 +514,7 @@ pub(crate) fn render_rows(
     body
 }
 
-fn interrupted_message_index(turn: &hisyocode_core::session::Turn) -> Option<usize> {
+pub(super) fn interrupted_message_index(turn: &hisyocode_core::session::Turn) -> Option<usize> {
     if turn.status != TurnStatus::Interrupted {
         return None;
     }
@@ -2155,6 +2155,7 @@ mod tool_filter_tests {
             completed_at: None,
             items,
             usage: None,
+            user_message_sends: Default::default(),
             tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,

@@ -75,7 +75,7 @@ impl LocalSendTarget {
                     ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
                     ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
                 ]);
-                (result?, TurnOptions::default())
+                (result?, TurnOptions { send_id: options.send_id, ..TurnOptions::default() })
             }
         };
         let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms)?;
@@ -2340,13 +2340,14 @@ impl RootView {
             return Err("送信中".into());
         }
         let client = self.live.client();
-        let options = self.composer_turn_options();
+        let mut options = self.composer_turn_options();
         let draft = PromptStash {
             draft: self.composer.draft.clone(),
             attachments: self.composer.attachments.clone(),
         };
         self.composer.take_sent()?;
         let pending = self.show_pending_prompt(&key, &text, &images);
+        options.send_id = self.track_pending_send(&key, pending);
         let send_key = key.clone();
         let job = refresh::ThreadJob::spawn("supervisor.send", move || {
             let started = Instant::now();
@@ -2402,11 +2403,12 @@ impl RootView {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
-        let options = self.composer_turn_options();
+        let mut options = self.composer_turn_options();
         let target = self.local_send_target(text)?;
         let cutoff = self.cache_compact_cutoff(self.list.selected_session(), text);
         let key = self.selected_key();
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images));
+        options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
         let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff, reason)
             .inspect_err(|_| {
                 if let Some(key) = key.as_ref() {
@@ -10515,6 +10517,7 @@ mod tests {
             completed_at: None,
             items: Vec::new(),
             usage: None,
+            user_message_sends: Default::default(),
             tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,

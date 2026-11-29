@@ -243,6 +243,7 @@ fn read_log(path: &Path) -> Result<Vec<ThreadEvent>, &'static str> {
         }
     }
     out.sort_by_key(|event| event.seq);
+    out.dedup_by(|a, b| a.seq == b.seq && a.event == b.event);
     Ok(out)
 }
 

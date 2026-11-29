@@ -1816,6 +1816,7 @@ impl RootView {
         self.list.upsert_provisional(&key, launch.preview.clone());
         self.select_key(&key);
         let pending = self.show_pending_prompt(&key, &text, &images);
+        let options = TurnOptions { send_id: self.track_pending_send(&key, pending), ..TurnOptions::default() };
         let client = self.live.client();
         let job = move || -> Result<RemoteCompletion, String> {
             let result = (|| {
@@ -1830,7 +1831,7 @@ impl RootView {
                         .map_err(|error| error.to_string())?;
                     request.started = true;
                 }
-                LivePanel::send_input(client.as_ref(), &id, &text, &images)
+                LivePanel::send_input_with_options(client.as_ref(), &id, &text, &images, &options)
             })();
             hisyocode_core::dlog::kv("agent.fresh.launch", &[
                 ("thread", &id.0), ("provider", &request.provider.0),

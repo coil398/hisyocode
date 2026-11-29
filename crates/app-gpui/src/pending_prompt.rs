@@ -13,6 +13,8 @@ pub(crate) struct PendingPrompt {
     pub(crate) id: usize,
     pub(crate) item: TurnItem,
     pub(crate) images: Vec<PathBuf>,
+    claude: bool,
+    send_id: Option<String>,
     // Only match items appended after the history visible when sending.
     from: (u32, usize),
 }
@@ -41,6 +43,7 @@ impl RootView {
             .map_or((0, 0), |turn| (turn.index, turn.items.len()));
         let id = self.next_pending_prompt;
         self.next_pending_prompt += 1;
+        let claude = session.agent == hisyocode_core::session::AgentKind::Claude;
         let text = if text.trim().is_empty() {
             String::new()
         } else {
@@ -52,6 +55,8 @@ impl RootView {
             .push(PendingPrompt {
                 id,
                 from,
+                claude,
+                send_id: None,
                 item: TurnItem::UserMessage { text },
                 images: images.to_vec(),
             });
@@ -59,6 +64,12 @@ impl RootView {
             self.scroll_to_sent_prompt = Some((key.clone(), id));
         }
         Some(id)
+    }
+
+    pub(super) fn track_pending_send(&mut self, key: &ThreadKey, id: Option<usize>) -> Option<String> {
+        let id = id?;
+        let prompt = self.pending_prompts.get_mut(key)?.iter_mut().find(|prompt| prompt.id == id)?;
+        prompt.claude.then(|| prompt.send_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone())
     }
 
     pub(super) fn remove_pending_prompt(&mut self, key: &ThreadKey, id: Option<usize>) {
@@ -154,7 +165,12 @@ pub(super) fn reconcile_prompts(
                 _ => return None,
             };
             let turn = &session.turns[turn_index];
-            if (turn.index, item_index) < prompt.from {
+            let send_id = turn.user_message_sends.get(&item_index);
+            if let (Some(wanted), TranscriptRow::Item(..)) = (&prompt.send_id, row) {
+                if send_id != Some(wanted) {
+                    return None;
+                }
+            } else if (turn.index, item_index) < prompt.from {
                 return None;
             }
             let paths = match row {
@@ -209,7 +225,153 @@ pub(super) fn reconcile_prompts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hisyocode_core::session::TurnStatus;
+    use hisyocode_core::agent::{AgentEvent, FakeAdapter, FakeScript, ItemKind, ProviderId, StartParams, Supervisor, ThreadEvent};
+    use hisyocode_core::event_replay::{self, History, ThreadMeta};
+    use hisyocode_core::session::{PermissionMode, TurnStatus};
+    use std::{fs, io::Write, sync::Arc};
+
+    #[test]
+    fn claude_resume_keeps_the_interrupted_notification_before_the_sent_message() {
+        const EVENTS: &str = include_str!("../../core/tests/fixtures/claude/resume-after-notification.jsonl");
+        const NATIVE: &str = include_str!("../../core/tests/fixtures/claude/resume-after-notification-native.jsonl");
+        const TEXT: &str = "そしたらこれはどこから見える想定？";
+        let records: Vec<ThreadEvent> = EVENTS.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let id = records[0].thread_id.clone();
+        let before_resume = records.partition_point(|record| record.seq <= 824);
+        let before_turn = records.partition_point(|record| record.seq < 834);
+        let echo = records.partition_point(|record| record.seq < 835);
+        let home = tempfile::tempdir().unwrap();
+        let log = hisyocode_core::events::log_path(home.path(), &id.0).unwrap();
+        let native_id = "28ca24c3-ff07-45c3-98c2-0dab6e8884b5";
+        let native = home.path().join(format!(".claude/projects/fixture/{native_id}.jsonl"));
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        fs::write(&native, NATIVE).unwrap();
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        event_replay::save_meta(home.path(), &ThreadMeta {
+            thread_id: id.0.clone(),
+            agent: "claude".into(),
+            cwd: Some(home.path().to_string_lossy().into_owned()),
+            location: None,
+            title: None,
+            native_session_id: Some(native_id.into()),
+            model: None,
+            parent: None,
+        }).unwrap();
+        let append = |events: &[ThreadEvent]| {
+            let mut file = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+            for record in events {
+                serde_json::to_writer(&mut file, record).unwrap();
+                writeln!(file).unwrap();
+            }
+        };
+        append(&records[..before_resume]);
+        let mut history = History::new(home.path(), &id.0);
+        history.refresh().unwrap();
+        history.set_window(0..records.len()).unwrap();
+
+        let before = history.snapshot(None).0;
+        let key = ThreadKey::of(&before);
+        let mut root = RootView::with_sessions(vec![before.clone()]);
+        root.show_pending_prompt(&key, TEXT, &[]).unwrap();
+        let project = |session: &Session, root: &mut RootView| {
+            let mut rows = crate::session_list::transcript_rows(session, false, None, None);
+            if let Some(prompts) = root.pending_prompts.get_mut(&key) {
+                reconcile_prompts(session, prompts, &mut rows);
+            }
+            rows
+        };
+        let assert_order = |session: &Session, rows: &[TranscriptRow], expected| {
+            let interrupted: Vec<_> = session.turns.iter().enumerate().filter_map(|(pos, turn)| {
+                crate::session_list::interrupted_message_index(turn).map(|item| (pos, item))
+            }).collect();
+            let &[(interrupted_turn, interrupted_item)] = interrupted.as_slice() else {
+                panic!("expected one interrupted message, got {interrupted:?}");
+            };
+            assert_eq!(session.turns.iter().filter(|turn| turn.status == TurnStatus::Interrupted).count(), 1);
+            assert!(session.turns[interrupted_turn].completed_at.is_none());
+            assert!(matches!(session.turns[interrupted_turn].items[interrupted_item], TurnItem::AssistantMessage { .. }));
+            assert!(!session.turns[interrupted_turn].items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. })));
+            let messages: Vec<_> = rows.iter().enumerate().filter(|(_, row)| match row {
+                TranscriptRow::Pending(_) => true,
+                TranscriptRow::Item(turn, item) => matches!(&session.turns[*turn].items[*item],
+                    TurnItem::UserMessage { text } if text == TEXT),
+                _ => false,
+            }).collect();
+            let &[(message_row, message)] = messages.as_slice() else {
+                panic!("expected one sent message, got {messages:?}");
+            };
+            assert_eq!(matches!(message, TranscriptRow::Pending(_)), expected);
+            let last_work = rows.iter().rposition(|row| matches!(row,
+                TranscriptRow::WorkLog { turn, open: false, .. } if *turn == interrupted_turn)).unwrap();
+            assert!(last_work < message_row);
+        };
+        assert_order(&before, &project(&before, &mut root), true);
+
+        // The replacement process can already be live while Started is still absent from disk.
+        let mut script = FakeScript::new(native_id);
+        script.provider_id = Some("claude".into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let params = StartParams {
+            cwd: home.path().to_owned(), initial_prompt: None, resume_native_id: Some(native_id.into()),
+            permission_mode: PermissionMode::Supervised, additional_folders: Vec::new(),
+            model: None, effort: None, fork_from_native_id: None, location: Default::default(),
+        };
+        supervisor.resume_owned(&ProviderId("claude".into()), params, id.clone(), 824).unwrap();
+        let resuming = history.snapshot(Some(&supervisor)).0;
+        assert_order(&resuming, &project(&resuming, &mut root), true);
+
+        append(&records[before_resume..before_turn]);
+        history.refresh().unwrap();
+        let before_echo = history.snapshot(None).0;
+        assert_order(&before_echo, &project(&before_echo, &mut root), true);
+        append(&records[before_turn..]);
+        history.refresh().unwrap();
+        let complete = history.snapshot(None).0;
+        assert_order(&complete, &project(&complete, &mut root), false);
+        assert!(root.pending_prompts[&key].is_empty());
+        assert_eq!(complete, event_replay::replay(home.path(), &id.0).unwrap());
+
+        let record = |seq| records.iter().find(|record| record.seq == seq).unwrap().clone();
+        let resumed_turn = match record(834).event {
+            AgentEvent::TurnStarted { turn_id } => turn_id,
+            _ => unreachable!(),
+        };
+        append(&[record(717), record(730)]);
+        let mut replayed = [record(721), record(730), record(737)];
+        for (index, event) in replayed.iter_mut().enumerate() {
+            event.seq = 993 + index as u64;
+            event.at_ms = records.last().unwrap().at_ms;
+            match &mut event.event {
+                AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => turn_id.clone_from(&resumed_turn),
+                _ => unreachable!(),
+            }
+        }
+        append(&replayed);
+        history.refresh().unwrap();
+        let deduped = history.snapshot(None).0;
+        assert_eq!(deduped, complete);
+        assert_eq!(deduped, event_replay::replay(home.path(), &id.0).unwrap());
+        assert_order(&deduped, &project(&deduped, &mut root), false);
+
+        // Apply the current send token to the captured echo. Identical text from a
+        // different send cannot consume the pending bubble.
+        let mut tracked = RootView::with_sessions(vec![before]);
+        let tracked_id = tracked.show_pending_prompt(&key, TEXT, &[]);
+        let send_id = tracked.track_pending_send(&key, tracked_id).unwrap();
+        assert!(project(&complete, &mut tracked).contains(&TranscriptRow::Pending(tracked_id.unwrap())));
+        let mut tagged = records;
+        assert!(matches!(&mut tagged[echo].event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, item_id, .. }
+            if item_id.ends_with("-user")));
+        if let AgentEvent::Item { item_id, .. } = &mut tagged[echo].event {
+            *item_id = format!("hisyocode-send:{send_id}");
+        }
+        fs::write(&log, "").unwrap();
+        append(&tagged);
+        let tagged = event_replay::replay(home.path(), &id.0).unwrap();
+        assert_order(&tagged, &project(&tagged, &mut tracked), false);
+        assert!(tracked.pending_prompts[&key].is_empty());
+    }
 
     #[test]
     fn repeated_text_matches_once_and_keeps_images_while_replay_catches_up() {

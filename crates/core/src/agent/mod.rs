@@ -157,7 +157,11 @@ pub struct TurnOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<PermissionMode>,
+    #[serde(skip)]
+    pub send_id: Option<String>,
 }
+
+pub(crate) const SEND_ITEM_PREFIX: &str = "hisyocode-send:";
 
 /// `list` が返す状態。終了は実行状態ではない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,7 +575,7 @@ pub trait Live: Send + Sync {
         parts: &[PromptPart],
         options: &TurnOptions,
     ) -> Result<(), AgentError> {
-        if *options != TurnOptions::default() {
+        if options.model.is_some() || options.effort.is_some() || options.permission_mode.is_some() {
             return Err(AgentError::Unsupported { op: "turn options".into() });
         }
         self.send_prompt(parts)
