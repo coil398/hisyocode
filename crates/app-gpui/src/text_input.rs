@@ -15,7 +15,6 @@ use gpui::{
 use super::{Focus, RootView, Theme};
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
-const IME_ENTER_GRACE: Duration = Duration::from_millis(80);
 const TEXT_HISTORY_LIMIT: usize = 64;
 
 #[cfg(windows)]
@@ -918,7 +917,7 @@ impl RootView {
 
     pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
         let ended = self.text_input.composition_ended;
-        let swallowed = self.ime_commit_key_inner(key, cx);
+        let swallowed = self.ime_commit_key_inner(key);
         if key == "enter" && self.input_target() == Some(InputField::Composer) {
             let since = ended.map_or_else(|| "none".to_string(), |(_, kind, at)| format!(
                 "{kind:?}:{}ms", cx.background_executor().now().saturating_duration_since(at).as_millis()));
@@ -931,14 +930,14 @@ impl RootView {
         swallowed
     }
 
-    fn ime_commit_key_inner(&mut self, key: &str, cx: &Context<Self>) -> bool {
-        // 変換確定の Enter や変換取消の Escape 直後にプラットフォームから追従キーが届く場合を抑止する。
-        let Some((field, kind, at)) = self.text_input.composition_ended else {
+    fn ime_commit_key_inner(&mut self, key: &str) -> bool {
+        // 変換確定の Enter や変換取消の Escape は、確定のあとに同じキーの押下として届くことがある。
+        // 描画で UI スレッドが止まると届くまでの時間は伸びるので、時間ではなく次のキーで判定する。
+        // そのキーを離したとき（ime_key_up）か別のキーを押したときに解除する。
+        let Some((field, kind, _)) = self.text_input.composition_ended else {
             return false;
         };
-        let target = self.input_target();
-        let now = cx.background_executor().now();
-        if target != Some(field) || now.saturating_duration_since(at) >= IME_ENTER_GRACE {
+        if self.input_target() != Some(field) {
             self.text_input.composition_ended = None;
             return false;
         }
@@ -968,11 +967,8 @@ impl RootView {
         self.text_input.composition_ended = Some((field, kind, cx.background_executor().now()));
     }
 
-    fn recent_composition_end(&self, field: InputField, cx: &Context<Self>) -> bool {
-        let now = cx.background_executor().now();
-        self.text_input.composition_ended.is_some_and(|(ended_field, _, at)| {
-            ended_field == field && now.saturating_duration_since(at) < IME_ENTER_GRACE
-        })
+    fn recent_composition_end(&self, field: InputField) -> bool {
+        self.text_input.composition_ended.is_some_and(|(ended_field, _, _)| ended_field == field)
     }
 
     fn cancel_composition(&mut self, field: InputField, cx: &mut Context<Self>) {
@@ -1606,7 +1602,7 @@ impl EntityInputHandler for RootView {
                     self.cancel_composition(field, cx);
                     return;
                 }
-                if self.recent_composition_end(field, cx) || self.current_input(field).1.range().is_empty() {
+                if self.recent_composition_end(field) || self.current_input(field).1.range().is_empty() {
                     return;
                 }
             }
@@ -2317,6 +2313,28 @@ mod tests {
         assert_eq!(hl[2].0, 9..12);
         assert!(hl[2].1.background_color.is_none());
         assert_eq!(hl[2].1.underline.as_ref().unwrap().thickness, px(1.));
+    }
+
+    #[gpui::test]
+    fn ime_commit_guards_the_confirming_enter_even_after_a_stalled_frame(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(None, "、", None, window, cx);
+            input.replace_text_in_range(None, "、", window, cx);
+        });
+        // 描画で UI スレッドが止まり、確定の Enter が遅れて届く。
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.update(|_, cx| {
+            assert!(view.update(cx, |root, cx| root.ime_commit_key("enter", cx)));
+            view.update(cx, |root, _| root.ime_key_up());
+            // 確定に使ったキーを離したあとの Enter は送信に使う。
+            assert!(!view.update(cx, |root, cx| root.ime_commit_key("enter", cx)));
+        });
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "、"));
     }
 
     #[gpui::test]
