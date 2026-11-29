@@ -261,6 +261,7 @@ pub struct RootView {
     fresh_starting: bool,
     pub(crate) models: ModelCatalog,
     thread_actions_open: bool,
+    thread_info_open: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     thread_context: Option<(ThreadKey, gpui::Point<gpui::Pixels>)>,
     pub palette: Palette,
@@ -505,6 +506,7 @@ impl RootView {
             fresh_starting: false,
             models: ModelCatalog::default(),
             thread_actions_open: false,
+            thread_info_open: false,
             thread_submenu: None,
             thread_context: None,
             palette: Palette::new(),
@@ -618,6 +620,9 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if normalized == "escape" && std::mem::take(&mut self.thread_info_open) {
+            return Ok(());
+        }
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
             return self.dispatch("settings.close");
         }
@@ -800,6 +805,9 @@ impl RootView {
         self.thread_submenu = None;
         if command != "detail.actions" {
             self.thread_actions_open = false;
+        }
+        if command != "detail.info" {
+            self.thread_info_open = false;
         }
         if !command.starts_with("palette.") {
             // 前の操作の結果やエラーを次の操作まで残さない。
@@ -1008,6 +1016,15 @@ impl RootView {
             "detail.actions" => {
                 self.composer_menu = None;
                 self.thread_actions_open = !self.thread_actions_open && self.displayed_key().is_some();
+                Ok(())
+            }
+            "detail.info" => {
+                if self.displaying_hermes() || self.displayed_key().is_none() {
+                    return Err("スレッドを選ぶ".into());
+                }
+                self.composer_menu = None;
+                self.project_git.picker = false;
+                self.thread_info_open = !self.thread_info_open;
                 Ok(())
             }
             "thread.copyRef" => self.copy_thread_ref(),
@@ -1287,6 +1304,7 @@ impl RootView {
         self.workspace_editor = None;
         self.composer_menu = None;
         self.thread_actions_open = false;
+        self.thread_info_open = false;
         self.thread_context = None;
         self.project_git.picker = false;
         self.clear_diff_comment_target();
@@ -1454,6 +1472,9 @@ impl RootView {
 
     fn on_window_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
         let stroke = keystroke_label(&event.keystroke);
+        if stroke == "escape" && self.thread_info_open {
+            return self.handle_key(&stroke).is_ok();
+        }
         if self.on_text_edit_key(&stroke, window, cx) || self.workspace_editor_key(&stroke) {
             return true;
         }
@@ -4007,6 +4028,7 @@ impl RootView {
         if thread != self.tool_expansion_thread {
             self.tool_expansion_thread = thread;
             self.thread_actions_open = false;
+            self.thread_info_open = false;
             self.expanded_tools.clear();
             self.work_log_expansion.clear();
             self.expanded_reasoning.clear();
@@ -5129,6 +5151,7 @@ impl RootView {
     fn render_thread_header(
         &self,
         children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        content_width: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if self.displaying_hermes() { return self.render_hermes_header(cx); }
@@ -5150,66 +5173,59 @@ impl RootView {
             Some(_) => None,
             None => session.and_then(|session| self.live.thread_info(&session.id.0)),
         };
-        let location = if let Some((remote, _)) = remote {
-            Some(live_thread.map_or_else(|| remote.remote.name.clone(), |info| {
-                remote.location_label(&info.location)
-            }))
-        } else {
-            live_thread.map(|info| crate::live::location_label(&info.location))
-                .or_else(|| session.and_then(|session| session.location.as_ref()).map(crate::live::location_label))
-        };
-        let mut context = div().flex().items_center().min_w_0().gap_1()
-            .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1]));
-        if let Some(session) = session {
-            context = context.child(div().flex_shrink_0().child(session_list::agent_label(&session.agent)));
-            if let Some(location) = location.filter(|location| !location.trim().is_empty()) {
-                context = context.child("·").child(crate::theme::single_line(location));
-            }
-            if let Some(cwd) = &session.cwd {
-                let path = cwd.to_string_lossy().into_owned();
-                let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| display_path(cwd));
-                if !folder.is_empty() {
-                    context = context.child("·").child(thread_header_context(cx, "chip-cwd", folder, path, theme));
-                }
-            }
-            let branch = match &self.project_git.branches {
-                Some(branches) => branches.current.as_ref(),
-                None => self.git_status.as_ref()
-                    .filter(|_| remote.is_none() && session.cwd == self.git_status_cwd)
-                    .and_then(|git| git.branch.as_ref())
-                    .or_else(|| session.git.as_ref().and_then(|git| git.branch.as_ref())),
-            };
-            if let Some(branch) = branch.filter(|branch| !branch.trim().is_empty()) {
-                context = context.child("·").child(thread_header_context(cx, "chip-branch", branch.clone(), branch.clone(), theme));
-            }
-        }
-        if remote.is_none() {
-            context = context.children(self.render_github_pr_status(theme, cx));
-        }
+        let provider = session.map(|session| session_list::agent_label(&session.agent))
+            .or_else(|| live_thread.map(|info| crate::live::provider_label(info.provider.as_str()).to_owned()));
+        let usage = remote.map_or(&self.live.usage, |(remote, _)| &remote.panel.usage);
+        let limits = provider.as_deref().and_then(|provider| {
+            usage.iter().find_map(|(id, usage)| match usage {
+                hisyocode_core::agent::UsageState::Known { snapshot, .. }
+                    if crate::live::provider_label(id.as_str()).eq_ignore_ascii_case(provider) => Some(snapshot),
+                _ => None,
+            })
+        });
         let can_interrupt = (self.file_view.is_some() || self.progress_turn().is_none())
             && live_thread.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
         let can_stop = live_thread.is_some_and(|info| !info.status.is_exited());
         div()
             .id("detail-header")
+            .debug_selector(|| "detail-header".into())
             .flex().items_center().justify_center().flex_shrink_0()
-            .w_full().min_w_0().px(crate::theme::SP_4).py(crate::theme::SP_2)
-            .min_h(px(56.)).border_b_1().border_color(rgb(theme.line))
+            .w_full().min_w_0().px(crate::theme::SP_4)
+            .h(crate::theme::CONTROL_H + crate::theme::SP_2)
+            .border_b_1().border_color(rgb(theme.line))
             .child(
                 div().flex().items_center().gap_2().w_full().min_w_0().max_w(crate::theme::CHAT_W)
-                    .child(div().flex().flex_col().flex_1().min_w_0()
-                        .child(crate::theme::single_line(title.to_owned()).font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(context)
-                        .when_some(session, |col, session| col.child(self.render_header_usage(session, remote, theme))))
+                    .child(crate::theme::single_line(title.to_owned()).flex_1().min_w(crate::theme::SP_6)
+                        .font_weight(gpui::FontWeight::SEMIBOLD))
                     .child(session_list::status_badge(status, theme))
-                    .when(remote.is_none(), |header| header.child(
-                        command_button(cx, "find.open", "検索", theme)))
-                    .child(self.render_terminal_toggle(cx))
-                    .child(self.render_right_panel_toggle(cx))
-                    .when(can_interrupt, |header| header
-                        .child(button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt")))
-                    .when(can_stop, |header| header
-                        .child(button(cx, "thread-stop", "停止", theme.bg[2], theme.fg[0], "thread.stop")))
+                    .when(content_width >= px(480.), |header| {
+                        header.children(session.and_then(|session| {
+                            let context = session.context.as_ref()?;
+                            let max = crate::live::context_window_max(Some(context), session.model.model.as_deref());
+                            self.render_context_usage_bar(session, remote, max, theme).map(|bar| {
+                                div().id("thread-header-context-usage").flex_shrink_0()
+                                    .debug_selector(|| "thread-header-context-usage".into())
+                                    .tooltip(crate::theme::tooltip("コンテキスト使用量"))
+                                    .child(bar)
+                            })
+                        }))
+                    })
+                    .when(limits.is_some_and(|limits| limits.windows.iter().any(thread_rate_limit_warning)), |header| {
+                        header.child(div().id("thread-rate-limit").debug_selector(|| "thread-rate-limit".into())
+                            .flex_shrink_0().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.warn))
+                            .tooltip(crate::theme::tooltip("使用率が 80% に達した上限があります"))
+                            .child("上限"))
+                    })
+                    .child(div().id("thread-header-controls").flex().items_center().gap_2().min_w_0()
+                        .overflow_x_scroll()
+                        .when(remote.is_none(), |controls| controls.child(
+                            command_button(cx, "find.open", "検索", theme)))
+                        .child(self.render_terminal_toggle(cx))
+                        .child(self.render_right_panel_toggle(cx))
+                        .when(can_interrupt, |controls| controls.child(
+                            button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt")))
+                        .when(can_stop, |controls| controls.child(
+                            button(cx, "thread-stop", "停止", theme.bg[2], theme.fg[0], "thread.stop"))))
                     .child(div().relative().flex_shrink_0()
                         .child(toolbar_button("thread-actions", "…", "スレッドの操作", theme)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -5218,22 +5234,116 @@ impl RootView {
                             })))
                         .when(self.thread_actions_open, |actions| {
                             actions.child(gpui::deferred(self.render_thread_actions(theme, cx)).with_priority(1))
+                        }))
+                    .child(div().relative().flex_shrink_0()
+                        .child(crate::ui::button_shell("thread-info", crate::ui::ButtonVariant::Ghost,
+                            self.thread_info_open, true, theme)
+                            .debug_selector(|| "thread-info".into())
+                            .size(crate::theme::CONTROL_SM_H).px_0().child("ⓘ")
+                            .when(!self.thread_info_open, |button| button.tooltip(crate::theme::tooltip("スレッド情報")))
+                            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                let _ = root.dispatch("detail.info");
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })))
+                        .when(self.thread_info_open, |info| {
+                            info.child(gpui::deferred(
+                                div().absolute().right(px(0.)).top(crate::theme::CONTROL_H)
+                                    .child(gpui::anchored().anchor(gpui::Corner::TopRight)
+                                        .snap_to_window_with_margin(crate::theme::SP_2)
+                                        .child(self.render_thread_info(session, remote,
+                                            live_thread.map(|info| &info.location), provider, limits, cx))),
+                            ).with_priority(1))
                         })),
             )
             .into_any_element()
+    }
+
+    fn render_thread_info(
+        &self,
+        session: Option<&Session>,
+        remote: Option<(&RemotePanel, &ThreadId)>,
+        live_location: Option<&Location>,
+        agent: Option<String>,
+        limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let location = live_location.or_else(|| session.and_then(|session| session.location.as_ref()));
+        let location_name = match remote {
+            Some((remote, _)) => location.map_or_else(|| remote.remote.name.clone(), |loc| remote.location_label(loc)),
+            None => crate::live::location_label(location.unwrap_or(&Location::Native)),
+        };
+        let identity = match agent {
+            Some(agent) => format!("{agent} · {location_name}"),
+            None => location_name,
+        };
+        let cwd = session.and_then(|session| session.cwd.as_ref());
+        let branches = remote.is_none().then_some(self.project_git.branches.as_ref()).flatten();
+        let branch = match (branches, session) {
+            (Some(branches), _) => branches.current.as_deref(),
+            (None, Some(session)) => self.git_status.as_ref()
+                .filter(|_| remote.is_none() && session.cwd == self.git_status_cwd)
+                .and_then(|git| git.branch.as_deref())
+                .or_else(|| session.git.as_ref().and_then(|git| git.branch.as_deref())),
+            _ => None,
+        };
+        let editor_path = cwd.filter(|_| remote.is_none()).and_then(|cwd| {
+            let project = Self::local_project(cwd, self.composer_location()).ok()?;
+            hisyocode_core::project_files::filesystem_root(&project).ok()
+        });
+        crate::ui::popover_surface(theme).id("thread-info-popover")
+            .debug_selector(|| "thread-info-popover".into())
+            .w(px(320.)).p(crate::theme::SP_3).flex().flex_col().gap_2()
+            .text_size(crate::theme::TEXT_XS)
+            .child(crate::theme::single_line(identity))
+            .when_some(cwd.filter(|cwd| !cwd.as_os_str().is_empty()), |panel, cwd| {
+                let path = cwd.to_string_lossy().into_owned();
+                let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path(cwd));
+                panel.child(thread_header_context(cx, "chip-cwd", "フォルダ", folder, path, theme))
+            })
+            .when_some(branch.filter(|branch| !branch.trim().is_empty()), |panel, branch| {
+                panel.child(thread_header_context(cx, "chip-branch", "ブランチ", branch.to_owned(), branch.to_owned(), theme))
+            })
+            .when(remote.is_none(), |panel| {
+                let pr = self.render_github_pr_status(theme, cx);
+                if pr.is_none() && branches.is_none() && editor_path.is_none() {
+                    return panel;
+                }
+                panel.child(div().flex().flex_wrap().gap_1().children(pr)
+                    .when_some(branches, |row, branches| {
+                        row.child(toolbar_button("thread-info-diff", &format!("変更 {} 件", branches.changed), "差分を開く", theme)
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.thread_info_open = false;
+                                root.show_panel_tab(right_panel::PanelTab::Diff);
+                                cx.notify();
+                            })))
+                    })
+                    .when_some(editor_path, |row, path| {
+                        row.child(toolbar_button("thread-info-editor", "エディタで開く", "フォルダをエディタで開く", theme)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.command_with_value("file.openEditor", &path.to_string_lossy()).err();
+                                cx.notify();
+                            })))
+                    }))
+            })
+            .children(session.and_then(|session| self.render_header_usage(session, remote, limits, theme)))
+            .children(limits.into_iter().flat_map(|snapshot| &snapshot.windows)
+                .filter(|limit| thread_rate_limit_warning(limit))
+                .map(|limit| div().text_color(rgb(theme.warn)).child(format!(
+                    "{} {:.0}% 使用{}", limit.label, limit.used_percent, self.thread_rate_limit_reset(limit),
+                ))))
     }
 
     fn render_header_usage(
         &self,
         session: &Session,
         remote: Option<(&RemotePanel, &ThreadId)>,
+        limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
         theme: Theme,
-    ) -> impl IntoElement {
-        use hisyocode_core::usage::{auto_compact_tick, format_context_tokens, format_usd, used_percentage};
-        let provider = session_list::agent_label(&session.agent);
-        let limits = remote.map_or(&self.live.usage, |(remote, _)| &remote.panel.usage).iter()
-            .find(|(id, _)| crate::live::provider_label(&id.0).eq_ignore_ascii_case(&provider))
-            .map(|(_, limits)| limits);
+    ) -> Option<impl IntoElement> {
+        use hisyocode_core::usage::{format_context_tokens, format_usd};
         let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
         let price = match remote {
             Some(_) => self.refresh.remote_price.as_ref().filter(|(priced, _)| *priced == key).and_then(|(_, price)| *price),
@@ -5248,57 +5358,74 @@ impl RootView {
                 None => format!("使用 {}", context.used),
             }),
         ].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>();
-        let mut alerts = Vec::new();
-        if let Some(hisyocode_core::agent::UsageState::Known { snapshot, .. }) = limits {
+        if let Some(snapshot) = limits {
             if let Some(plan) = snapshot.plan.as_deref().filter(|plan| !plan.is_empty()) {
-                details.push(format!("{provider} {plan}"));
+                details.push(format!("{} {plan}", session_list::agent_label(&session.agent)));
             }
             for limit in &snapshot.windows {
-                let reset = limit.resets_at_ms.filter(|reset| *reset > self.sidebar.now_ms)
-                    .map(|reset| format!("（リセット{}）", crate::fill::until_label(reset, self.sidebar.now_ms)))
-                    .unwrap_or_default();
-                if limit.used_percent >= 80.0 {
-                    alerts.push(format!("{} {:.0}% 使用{reset}", limit.label, limit.used_percent));
-                }
+                let reset = self.thread_rate_limit_reset(limit);
                 details.push(format!("{} 残り {}%{reset}", limit.label, hisyocode_core::usage::remaining_percent(limit)));
             }
         }
-        let mut row = div().id("header-usage").flex().items_center().gap_1().min_w_0()
-            .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1]));
-        let model_name = self.current_model_label();
-        let mut has_text = model_name.is_some();
-        if let Some(model) = model_name {
-            row = row.child(crate::theme::single_line(model));
-        }
+        let mut row = div().flex().items_center().gap_1().min_w_0();
         if let Some(context) = &session.context {
             let used = format_context_tokens(Some(context.used));
             let context_label = max.map_or(used.clone(), |max| format!("{used} / {}", format_context_tokens(Some(max))));
-            row = row.when(has_text, |row| row.child("·")).child(div().flex_shrink_0().child(context_label));
-            has_text = true;
-            if let Some(percent) = used_percentage(context.used, max) {
-                let threshold = context.auto_compact_threshold.or_else(|| self.refresh.compact_threshold_for(&key));
-                let tick = (session.agent == AgentKind::Claude).then(|| auto_compact_tick(threshold, max)).flatten();
-                let fill = if percent >= 90.0 { theme.danger } else if percent >= 80.0 { theme.warn } else { theme.accent };
-                row = row.child(div().id("context-usage-bar").relative().flex_shrink_0().w(px(36.)).h(px(4.))
-                    .rounded_full().bg(rgb(theme.line))
-                    .child(div().h_full().w(gpui::relative((percent / 100.0) as f32)).rounded_full().bg(rgb(fill)))
-                    .when_some(tick, |bar, tick| bar.child(div().absolute().left(gpui::relative(tick))
-                        .top(px(0.)).bottom(px(0.)).w(px(1.)).bg(rgb(theme.fg[0])))));
-            }
+            row = row.child(div().flex_shrink_0().child(context_label))
+                .children(self.render_context_usage_bar(session, remote, max, theme));
         }
         if let Some(price) = price {
-            row = row.when(has_text, |row| row.child("·")).child(div().flex_shrink_0().child(format_usd(price)));
-            has_text = true;
+            row = row.when(session.context.is_some(), |row| row.child("·"))
+                .child(div().flex_shrink_0().child(format_usd(price)));
         }
-        if !alerts.is_empty() {
-            row = row.when(has_text, |row| row.child("·")).child(crate::theme::single_line(alerts.join(" · "))
-                .text_color(rgb(theme.warn)));
-            has_text = true;
+        let model = self.current_model_label();
+        let has_usage = session.context.is_some() || price.is_some();
+        if !has_usage && model.is_none() && details.is_empty() {
+            return None;
         }
-        if !has_text && !details.is_empty() {
-            row = row.child("使用量");
-        }
-        row.when(!details.is_empty(), |row| row.tooltip(crate::theme::tooltip(details.join("\n"))))
+        Some(div().id("header-usage").flex().flex_col().gap_1()
+            .text_color(rgb(theme.fg[1]))
+            .when_some(model.as_ref(), |usage, model| {
+                let selector = format!("thread-info-model-{model}");
+                usage.child(crate::theme::single_line(model.clone()).debug_selector(move || selector.clone()))
+            })
+            .when(has_usage, |usage| usage.child(row))
+            .when(model.is_none() && !has_usage, |usage| usage.child("使用量"))
+            .when(!details.is_empty(), |usage| usage.tooltip(crate::theme::tooltip(details.join("\n")))))
+    }
+
+    fn render_context_usage_bar(
+        &self,
+        session: &Session,
+        remote: Option<(&RemotePanel, &ThreadId)>,
+        max: Option<u64>,
+        theme: Theme,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        use hisyocode_core::usage::{auto_compact_tick, used_percentage};
+        let context = session.context.as_ref()?;
+        let percent = used_percentage(context.used, max)?;
+        let tick = if session.agent == AgentKind::Claude {
+            let threshold = context.auto_compact_threshold.or_else(|| {
+                let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
+                self.refresh.compact_threshold_for(&key)
+            });
+            auto_compact_tick(threshold, max)
+        } else {
+            None
+        };
+        let fill = if percent >= 90.0 { theme.danger } else if percent >= 80.0 { theme.warn } else { theme.accent };
+        Some(div().id("context-usage-bar").debug_selector(|| "context-usage-bar".into())
+            .relative().flex_shrink_0().w(px(36.)).h(px(4.))
+            .rounded_full().bg(rgb(theme.line))
+            .child(div().h_full().w(gpui::relative((percent / 100.0) as f32)).rounded_full().bg(rgb(fill)))
+            .when_some(tick, |bar, tick| bar.child(div().absolute().left(gpui::relative(tick))
+                .top(px(0.)).bottom(px(0.)).w(px(1.)).bg(rgb(theme.fg[0])))))
+    }
+
+    fn thread_rate_limit_reset(&self, limit: &hisyocode_core::agent::RateWindow) -> String {
+        limit.resets_at_ms.filter(|reset| *reset > self.sidebar.now_ms)
+            .map(|reset| format!("（リセット{}）", crate::fill::until_label(reset, self.sidebar.now_ms)))
+            .unwrap_or_default()
     }
 
     fn progress_turn(&self) -> Option<&hisyocode_core::session::Turn> {
@@ -5967,18 +6094,27 @@ pub(crate) fn toolbar_button(
 fn thread_header_context(
     cx: &mut Context<RootView>,
     id: &'static str,
+    heading: &'static str,
     label: String,
     value: String,
     theme: Theme,
 ) -> impl IntoElement {
-    div().id(id).min_w_0().max_w(gpui::relative(0.46)).cursor_pointer()
+    let selector = format!("{id}-{label}");
+    div().id(id).debug_selector(move || selector.clone())
+        .flex().items_center().gap_2().min_w_0().cursor_pointer()
         .tooltip(crate::theme::tooltip(if id == "chip-cwd" { display_path(std::path::Path::new(&value)) } else { value.clone() }))
         .hover(|style| style.text_color(rgb(theme.fg[0])))
+        .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(heading))
         .child(crate::theme::single_line(label))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.thread_info_open = false;
             this.insert_chip(&value);
             cx.notify();
         }))
+}
+
+fn thread_rate_limit_warning(limit: &hisyocode_core::agent::RateWindow) -> bool {
+    limit.used_percent >= 80.0
 }
 
 pub(crate) fn command_button(
@@ -6298,7 +6434,7 @@ impl Render for RootView {
                         return;
                     }
                 }
-                if event.keystroke.key == "escape" && tool_focused && !this.thread_actions_open
+                if event.keystroke.key == "escape" && tool_focused && !this.thread_actions_open && !this.thread_info_open
                     && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
                 {
                     this.ensure_focus(cx).focus(window);
@@ -6350,7 +6486,7 @@ impl Render for RootView {
                         .when(self.new_thread.open, |chat| chat.child(
                             self.render_fresh_chat(content_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
                         .when(!self.new_thread.open, |chat| chat
-                        .child(self.render_thread_header(&children, cx))
+                        .child(self.render_thread_header(&children, px(content_width), cx))
                         .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
                         .children(detail)
                         .child(self.render_project_terminal(window, cx))
@@ -6394,10 +6530,11 @@ impl Render for RootView {
                             cx.notify();
                         })),
                 ))
-                .when(self.thread_actions_open, |root| root.child(
+                .when(self.thread_actions_open || self.thread_info_open, |root| root.child(
                     div().id("thread-actions-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.thread_actions_open = false;
+                            this.thread_info_open = false;
                             cx.notify();
                         })),
                 ))
@@ -6679,6 +6816,113 @@ pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn compact_thread_header_opens_and_dismisses_thread_info(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};
+        use hisyocode_core::session::{ContextWindow, GitContext};
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("header-info", &"長いスレッド名".repeat(30), TurnStatus::Completed);
+            row.cwd = Some(std::env::temp_dir().join("header-project"));
+            row.git = Some(GitContext { branch: Some("feature/header".into()), worktree: None });
+            row.model.model = Some("test-model".into());
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.fill.sidebar.width = 280;
+            root.live.usage = vec![(ProviderId("codex".into()), UsageState::Known {
+                snapshot: RateLimitSnapshot {
+                    windows: vec![RateWindow {
+                        label: "5 時間".into(), used_percent: 79.0, window_minutes: Some(300), resets_at_ms: None,
+                    }],
+                    plan: None,
+                },
+                at_ms: 1,
+            })];
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(720.), px(560.)));
+        view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().context = Some(ContextWindow {
+                used: 20_000, max: Some(100_000), auto_compact_threshold: None,
+            });
+            cx.notify();
+        });
+        draw(cx);
+
+        let header = cx.debug_bounds("detail-header").unwrap();
+        let button = cx.debug_bounds("thread-info").unwrap();
+        assert!(header.size.height <= px(44.), "{header:?}");
+        assert!(button.top() >= header.top() && button.bottom() <= header.bottom());
+        assert!(cx.debug_bounds("thread-info-popover").is_none());
+        assert!(cx.debug_bounds("chip-branch-feature/header").is_none());
+        assert!(cx.debug_bounds("thread-info-model-test-model").is_none());
+        assert!(cx.debug_bounds("context-usage-bar").is_none());
+        assert!(cx.debug_bounds("thread-rate-limit").is_none());
+
+        view.update(cx, |root, cx| {
+            let UsageState::Known { snapshot, .. } = &mut root.live.usage[0].1 else { unreachable!() };
+            snapshot.windows[0].used_percent = 80.0;
+            cx.notify();
+        });
+        draw(cx);
+        let warning = cx.debug_bounds("thread-rate-limit").unwrap();
+        assert!(warning.top() >= header.top() && warning.bottom() <= header.bottom());
+
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        draw(cx);
+        let popover = cx.debug_bounds("thread-info-popover").unwrap();
+        assert!(popover.top() >= button.bottom());
+        assert_eq!(popover.right(), button.right());
+        assert_eq!(cx.debug_bounds("detail-header").unwrap(), header);
+        let branch = cx.debug_bounds("chip-branch-feature/header").unwrap();
+        assert!(popover.contains(&branch.center()));
+        assert!(popover.contains(&cx.debug_bounds("thread-info-model-test-model").unwrap().center()));
+        assert!(cx.debug_bounds("context-usage-bar").is_some());
+        assert!(cx.debug_bounds("chip-cwd-header-project").is_some());
+
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(!view.read_with(cx, |root, _| root.thread_info_open), "Esc should close thread info");
+
+        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_input("スレッド情報");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.thread_info_open));
+        cx.simulate_click(gpui::point(header.left() + px(12.), popover.bottom() + px(12.)),
+            gpui::Modifiers::default());
+        draw(cx);
+        assert!(!view.read_with(cx, |root, _| root.thread_info_open));
+
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        draw(cx);
+        cx.simulate_click(branch.center(), gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(!root.thread_info_open);
+            assert_eq!(root.composer.draft, "feature/header");
+        });
+
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Diff);
+            cx.notify();
+        });
+        draw(cx);
+        let header_with_panel = cx.debug_bounds("detail-header").unwrap();
+        let button_with_panel = cx.debug_bounds("thread-info").unwrap();
+        assert_eq!(header_with_panel.size.height, header.size.height);
+        assert!(button_with_panel.right() <= header_with_panel.right());
+        cx.simulate_click(button_with_panel.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.thread_info_open));
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_resize(size(px(1200.), px(560.)));
+        draw(cx);
+        assert!(cx.debug_bounds("thread-header-context-usage").is_some());
+    }
+
     #[gpui::test]
     fn virtual_transcript_keeps_its_position_and_can_follow_the_last_message(cx: &mut gpui::TestAppContext) {
         let markdown = "# Heading\n\nBody\n\n```sh\necho value\n```";

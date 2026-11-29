@@ -195,6 +195,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.interrupt", "中断"),
         ("thread.stop", "停止"),
         ("find.open", "スレッド内を検索"),
+        ("detail.info", "スレッド情報"),
         ("remote.link", "他の PC をつなぐ"),
         ("remote.unlink", "他の PC を外す"),
         ("thread.pin", "ピン留め"),
