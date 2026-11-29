@@ -9,7 +9,7 @@ pub(super) struct RefreshState {
     owned_watcher: Option<OwnedWatcher>,
     first_list_paint: Option<std::time::Instant>,
     pub revision: u64,
-    pub(super) reconnecting: BTreeSet<ThreadKey>,
+    pub(super) reconnecting: BTreeMap<ThreadKey, ThreadJob<ThreadId>>,
     last_connection_selection: Option<ThreadKey>,
     home: Option<PathBuf>,
     detail_busy: bool,
@@ -29,7 +29,46 @@ pub(super) struct RefreshState {
     git_busy: bool,
     pr_busy: BTreeSet<(PathBuf, u64)>,
     terminals_saving: bool,
-    pub(super) queue_sending: Option<String>,
+    pub(super) queue_sending: Option<PendingQueueSend>,
+    queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
+}
+
+pub(super) struct ThreadJob<T>(pub(super) mpsc::Receiver<Result<T, String>>);
+
+impl<T: Send + 'static> ThreadJob<T> {
+    pub(super) fn spawn(
+        name: &str, work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let (done, result) = mpsc::channel();
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            let _ = done.send(work());
+        }).map_err(|error| error.to_string())?;
+        Ok(Self(result))
+    }
+
+    fn poll(&self) -> Option<Result<T, String>> {
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("処理結果を受け取れない".into())),
+        }
+    }
+}
+
+pub(super) struct PendingQueueSend {
+    item: QueueItem,
+    job: ThreadJob<QueueDelivery>,
+}
+
+enum QueueTarget {
+    Running(ThreadId),
+    Idle(Option<ThreadId>),
+}
+
+impl RefreshState {
+    pub(super) fn queue_sending_id(&self) -> Option<&str> {
+        self.queue_sending.as_ref().map(|send| send.item.id.as_str())
+    }
 }
 
 type Thresholds = BTreeMap<(Option<PathBuf>, String), Option<u64>>;
@@ -212,11 +251,12 @@ impl RootView {
 
     pub(super) fn can_reconnect_acp(&self, key: &ThreadKey) -> bool {
         self.list.reconnectable.contains(key)
-            && !self.refresh.reconnecting.contains(key)
+            && !self.refresh.reconnecting.contains_key(key)
+            && !self.thread_send_pending(key)
             && !threads::is_deleted(self.sidebar.store.threads.get(key))
             && self.list.index_of(key).is_some_and(|index| {
-                self.live.thread_info(&self.list.sessions[index].id.0)
-                    .is_none_or(|thread| thread.status.is_exited())
+                self.local_thread_state(self.list.sessions.get(index))
+                    .is_none_or(|(_, status)| status.is_exited())
             })
     }
 
@@ -250,41 +290,31 @@ impl RootView {
         }
         // アプリを起動し直すと前回の起動情報が無いので、スレッドに保存した承認方法で再開する。
         let permission = self.session_permission(&session);
-        self.refresh.reconnecting.insert(key.clone());
-        let key = key.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move {
-                let started = std::time::Instant::now();
-                let provider = ProviderId(session_list::runtime_name(&session.agent).into());
-                let previous = supervisor.start_meta(&id);
-                let result = (|| {
-                    let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
-                        &home, &id, &session, permission, &TurnOptions::default(), true,
-                    )?;
-                    if let Some((_, previous, _)) = previous {
-                        params.additional_folders = previous.additional_folders;
-                    }
-                    supervisor.resume_owned(&provider, params, id.clone(), seq).map_err(|error| error.to_string())
-                })();
-                hisyocode_core::dlog::kv("agent.acp.reconnect", &[
-                    ("thread", &id.0), ("provider", &provider.0),
-                    ("result", if result.is_ok() { "connected" } else { "failed" }),
-                    ("elapsed_ms", &started.elapsed().as_millis().to_string()),
-                ]);
-                result
-            }).await;
-            let _ = this.update(cx, |root, cx| {
-                root.refresh.reconnecting.remove(&key);
-                match result {
-                    Ok(_) => root.refresh_live(cx),
-                    Err(error) if root.selected_key().as_ref() == Some(&key) => {
-                        root.last_error = Some(error);
-                    }
-                    Err(_) => {}
+        let job = ThreadJob::spawn("agent.acp.reconnect", move || {
+            let started = std::time::Instant::now();
+            let provider = ProviderId(session_list::runtime_name(&session.agent).into());
+            let previous = supervisor.start_meta(&id);
+            let result = (|| {
+                let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
+                    &home, &id, &session, permission, &TurnOptions::default(), true,
+                )?;
+                if let Some((_, previous, _)) = previous {
+                    params.additional_folders = previous.additional_folders;
                 }
-                cx.notify();
-            });
-        }).detach();
+                supervisor.resume_owned(&provider, params, id.clone(), seq).map_err(|error| error.to_string())
+            })();
+            hisyocode_core::dlog::kv("agent.acp.reconnect", &[
+                ("thread", &id.0), ("provider", &provider.0),
+                ("result", if result.is_ok() { "connected" } else { "failed" }),
+                ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            result
+        });
+        match job {
+            Ok(job) => { self.refresh.reconnecting.insert(key.clone(), job); }
+            Err(error) if self.selected_key().as_ref() == Some(key) => self.last_error = Some(error),
+            Err(_) => {}
+        }
         cx.notify();
     }
 
@@ -492,7 +522,6 @@ impl RootView {
                 if root.sync_announce() || root.live.pending != before || root.live.usage != usage || root.live.threads != threads || provisional {
                     cx.notify();
                 }
-                root.flush_queue_background(cx);
             });
         })
         .detach();
@@ -985,100 +1014,457 @@ impl RootView {
         .detach();
     }
 
+    pub(super) fn thread_send_pending(&self, key: &ThreadKey) -> bool {
+        self.sending_threads.contains_key(key)
+            || self.refresh.queue_sending.as_ref().is_some_and(|send| &send.item.thread == key)
+    }
+
+    // The receiver reports completion even if a worker panics before sending a result.
+    pub(super) fn poll_agent_jobs(&mut self) -> bool {
+        let mut finished_sends = Vec::new();
+        self.sending_threads.retain(|_, job| match job.poll() {
+            Some(result) => {
+                finished_sends.push(result);
+                false
+            }
+            None => true,
+        });
+        let mut changed = !finished_sends.is_empty();
+        for result in finished_sends {
+            if let Err(error) = result.and_then(|finish| finish(self)) {
+                self.fill.announce(hisyocode_core::announce::error(&error));
+                self.last_error = Some(error);
+            }
+        }
+
+        let selected = self.selected_key();
+        self.refresh.reconnecting.retain(|key, job| {
+            let Some(result) = job.poll() else { return true };
+            if selected.as_ref() == Some(key) {
+                if let Err(error) = result {
+                    self.last_error = Some(error);
+                }
+            }
+            changed = true;
+            false
+        });
+
+        if let Some(result) = self.refresh.queue_sending.as_ref().and_then(|send| send.job.poll()) {
+            let send = self.refresh.queue_sending.take().unwrap();
+            self.finish_queue_delivery(send.item, result);
+            changed = true;
+        }
+        changed
+    }
+
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
-        use hisyocode_core::agent::SessionStatus;
         let _span = ui_diagnostics::span("queue.flush");
-        if self.refresh.queue_sending.is_some() || self.project_git.switching || self.queue.threads.is_empty() {
+        self.refresh.queue_flush_skips.retain(|key, (id, _)| {
+            self.queue.threads.get(key).and_then(|queue| queue.items.first())
+                .is_some_and(|item| &item.id == id)
+        });
+        if self.refresh.queue_sending.is_some() || self.queue.threads.is_empty() {
             return;
         }
-        let Some(supervisor) = self.live.supervisor_handle() else { return };
         let selected = self.queue_key();
         let mut keys = selected.iter().cloned().collect::<Vec<_>>();
         keys.extend(self.queue.threads.keys().filter(|key| Some(*key) != selected.as_ref()).cloned());
-        let target = keys.into_iter().find_map(|key| {
-            if self.refresh.reconnecting.contains(&key) || self.fresh_launch_waiting(&key)
-                || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
-                return None;
-            }
-            let session = self.list.sessions.get(self.list.index_of(&key)?)?;
-            let thread = ThreadId(session.id.0.clone());
-            if self.sending_threads.contains(&key)
-                || self.thread_controls.keys().any(|(id, _)| id == &thread.0)
-            {
-                return None;
-            }
-            let status = self.live.thread_info(&thread.0).map(|info| info.status);
-            let active = status.is_some_and(|status| !status.is_exited());
-            let busy = matches!(status, Some(SessionStatus::Running | SessionStatus::WaitingApproval));
-            if !active && (selected.as_ref() != Some(&key) || self.is_selected_busy()) {
-                return None;
-            }
-            let state = if busy { ThreadState::Busy } else { ThreadState::Idle };
-            self.next_queued_prompt(&key, state).map(|item| (item, thread, active, state))
-        });
-        let Some((item, thread, active, state)) = target else { return };
-        self.refresh.queue_sending = Some(item.id.clone());
-        self.sending_threads.insert(item.thread.clone());
-        cx.notify();
-        if state == ThreadState::Busy {
-            cx.spawn(async move |this, cx| {
-                let (item, result) = cx.background_executor().spawn(async move {
-                    let result = force_queued_prompt(&supervisor, &thread, &item);
-                    (item, result)
-                }).await;
-                let _ = this.update(cx, |root, cx| {
-                    root.refresh.queue_sending = None;
-                    root.sending_threads.remove(&item.thread);
-                    root.finish_forced_queue_send(&item, result);
-                    cx.notify();
-                });
-            }).detach();
-            return;
-        }
-
-        let options = self.thread_turn_options(&item.thread);
-        let target = if active {
-            Ok(LocalSendTarget::Active(thread))
-        } else {
-            self.local_send_target(&item.text)
-        };
-        let target = match target {
-            Ok(target) => target,
-            Err(error) => {
-                self.refresh.queue_sending = None;
-                self.queue_send_now_held.remove(&item.thread);
-                self.sending_threads.remove(&item.thread);
-                self.queue.hold(&item.thread);
-                self.persist_queue();
-                self.fill.announce(hisyocode_core::announce::error(&error));
-                self.last_error = Some(error);
+        for key in keys {
+            if !matches!(self.try_start_queue_send(&key), Ok(false)) {
                 cx.notify();
                 return;
             }
+        }
+    }
+
+    fn queue_target(&self, key: &ThreadKey) -> Result<QueueTarget, &'static str> {
+        if self.project_git.switching {
+            return Err("branch_switch");
+        }
+        if self.refresh.reconnecting.contains_key(key) {
+            return Err("reconnecting");
+        }
+        if self.fresh_launch_waiting(key) {
+            return Err("starting");
+        }
+        if threads::is_deleted(self.sidebar.store.threads.get(key)) {
+            return Err("deleted");
+        }
+        if self.thread_send_pending(key) {
+            return Err("send_in_flight");
+        }
+        let session = self.list.index_of(key).map(|index| &self.list.sessions[index])
+            .ok_or("session_missing")?;
+        let live = self.local_thread_state(Some(session));
+        let id = live.as_ref().map_or(session.id.0.as_str(), |(id, _)| id.0.as_str());
+        if self.thread_controls.keys().any(|(thread, _)| thread == id) {
+            return Err("thread_control");
+        }
+        match live {
+            Some((id, status)) if queue_thread_busy(status) => Ok(QueueTarget::Running(id)),
+            Some((id, SessionStatus::Idle)) => Ok(QueueTarget::Idle(Some(id))),
+            _ if self.queue_key().as_ref() != Some(key) => Err("disconnected_unselected"),
+            None if self.is_selected_busy() => Err("history_busy"),
+            _ => Ok(QueueTarget::Idle(None)),
+        }
+    }
+
+    pub(super) fn try_start_queue_send(&mut self, key: &ThreadKey) -> Result<bool, String> {
+        if self.refresh.queue_sending.is_some() {
+            return Ok(false);
+        }
+        let Some(item) = self.next_queued_prompt(key, ThreadState::Idle) else {
+            self.refresh.queue_flush_skips.remove(key);
+            return Ok(false);
         };
-        let client = self.live.client();
-        cx.spawn(async move |this, cx| {
-            let (item, result) = cx.background_executor().spawn(async move {
-                let result = target.send(client.as_ref(), &item.text, &item.images, options);
-                (item, result)
-            }).await;
-            let _ = this.update(cx, |root, cx| {
-                root.refresh.queue_sending = None;
-                root.sending_threads.remove(&item.thread);
-                if root.queue_send_now_held.get(&item.thread) == Some(&item.id) {
-                    root.queue_send_now_held.remove(&item.thread);
+        let target = self.live.supervisor_handle().ok_or("supervisor_missing")
+            .and_then(|supervisor| self.queue_target(key).map(|target| (supervisor, target)));
+        let (supervisor, target) = match target {
+            Ok(target) => {
+                self.refresh.queue_flush_skips.remove(key);
+                target
+            }
+            Err(reason) => {
+                let state = (item.id, reason);
+                if self.refresh.queue_flush_skips.get(key) != Some(&state) {
+                    hisyocode_core::dlog::kv("queue.flush", &[
+                        ("thread", &key.0), ("item", &state.0), ("reason", reason),
+                    ]);
+                    self.refresh.queue_flush_skips.insert(key.clone(), state);
                 }
-                if let Err(error) = result {
-                    root.queue.requeue_front(item);
-                    root.fill.announce(hisyocode_core::announce::error(&error));
-                    root.last_error = Some(error);
-                } else {
-                    let _ = root.queue.remove(&item.id);
-                }
-                root.persist_queue();
-                cx.notify();
-            });
-        }).detach();
+                return Ok(false);
+            }
+        };
+
+        let job = match target {
+            QueueTarget::Running(thread) => {
+                let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
+                ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item))
+            }
+            QueueTarget::Idle(thread) => {
+                let target = match thread {
+                    Some(thread) => Ok(LocalSendTarget::Active(thread)),
+                    None => self.local_send_target(&item.text),
+                };
+                target.and_then(|target| {
+                    let client = self.live.client();
+                    let options = self.thread_turn_options(&item.thread);
+                    let (text, images) = (item.text.clone(), item.images.clone());
+                    ThreadJob::spawn("queue.send", move || {
+                        target.send(client.as_ref(), &text, &images, options).map(|()| QueueDelivery::Sent)
+                    })
+                })
+            }
+        };
+        match job {
+            Ok(job) => {
+                self.refresh.queue_sending = Some(PendingQueueSend { item, job });
+                Ok(true)
+            }
+            Err(error) => {
+                self.finish_queue_delivery(item, Err(error.clone()));
+                Err(error)
+            }
+        }
+    }
+
+}
+
+#[cfg(test)]
+pub(super) fn wait_agent_jobs(root: &mut RootView) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !root.sending_threads.is_empty() || !root.refresh.reconnecting.is_empty()
+        || root.refresh.queue_sending.is_some()
+    {
+        root.poll_agent_jobs();
+        assert!(Instant::now() < deadline, "agent job did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, ItemKind, StartParams, TurnOutcome, ThreadEvent};
+    use hisyocode_core::event_replay::{self, MetaHint};
+    use std::time::{Duration, Instant};
+
+    const THREAD: &str = "h-queued-agy";
+    const MESSAGE: &str = "queued message";
+
+    fn queued_root(status: TurnStatus) -> (RootView, ThreadKey, mpsc::Receiver<AgentEvent>) {
+        let mut row = super::super::test_session(THREAD, "queue", status);
+        row.agent = AgentKind::Other("agy".into());
+        let key = ThreadKey::of(&row);
+        let mut script = FakeScript::new("native-agy");
+        script.provider_id = Some("agy".into());
+        script.capabilities.steer = false;
+        script.rules.push(FakeRule {
+            text: MESSAGE.into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "queued".into(),
+                outcome: TurnOutcome::Completed,
+            }],
+        });
+        script.rules.push(FakeRule {
+            text: "working".into(),
+            events: vec![
+                AgentEvent::TurnStarted { turn_id: "working".into() },
+                AgentEvent::Approval { request: ApprovalRequest {
+                    id: "finish".into(),
+                    turn_id: "working".into(),
+                    item_id: None,
+                    kind: ApprovalKind::Other { summary: "finish turn".into() },
+                    detail: None,
+                }},
+                AgentEvent::TurnCompleted { turn_id: "working".into(), outcome: TurnOutcome::Completed },
+            ],
+        });
+        let mut root = RootView::with_sessions(vec![row]);
+        root.live = LivePanel::fake(script);
+        root.list.select(0);
+        root.desktop_services = true;
+        let (tx, rx) = mpsc::channel();
+        root.live.supervisor_handle().unwrap().subscribe(Arc::new(move |event| {
+            let _ = tx.send(event.event.clone());
+        }));
+        (root, key, rx)
+    }
+
+    fn resume(root: &RootView) -> ThreadId {
+        let thread = ThreadId(THREAD.into());
+        root.live.supervisor_handle().unwrap().resume_owned(&ProviderId("agy".into()), StartParams {
+            cwd: std::env::temp_dir(),
+            additional_folders: Vec::new(),
+            model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: Some("native-agy".into()),
+            fork_from_native_id: None,
+            effort: None,
+            location: Location::Native,
+        }, thread.clone(), 0).unwrap();
+        thread
+    }
+
+    fn expect_event(events: &mpsc::Receiver<AgentEvent>, predicate: impl Fn(AgentEvent) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let event = events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if predicate(event) {
+                break;
+            }
+        }
+    }
+
+    fn expect_prompt(events: &mpsc::Receiver<AgentEvent>) {
+        expect_event(events, |event| matches!(event,
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == MESSAGE));
+    }
+
+    #[gpui::test]
+    fn queue_flush_sends_front_on_the_next_tick_after_reconnect(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        let thread = resume(&root);
+        assert!(root.live.thread_info(&thread.0).is_none());
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.queue.send_now(&item.id).unwrap();
+        // Queue progress does not depend on completion of the UI live snapshot.
+        root.refresh.live_busy = true;
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert_eq!(root.refresh.queue_sending_id(), Some(item.id.as_str()));
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+            assert!(!root.thread_send_pending(&key));
+        });
+        expect_prompt(&events);
+    }
+
+    #[gpui::test]
+    fn queue_flush_sends_after_busy_turn_completes(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Running);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
+        root.live.refresh();
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        let view = cx.new(|_| root);
+
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert_eq!(root.queue.list(&key).len(), 1);
+            assert!(root.refresh.queue_sending.is_none());
+        });
+        supervisor.approve(&thread, "finish", ApprovalDecision::Accept).unwrap();
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. }));
+        view.update(cx, |root, cx| {
+            assert_eq!(root.live.thread_info(&thread.0).unwrap().status, SessionStatus::Running);
+            root.flush_queue_background(cx);
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+        });
+        expect_prompt(&events);
+    }
+
+    #[test]
+    fn queue_send_now_interrupts_a_busy_provider_without_steer() {
+        let (mut root, key, events) = queued_root(TurnStatus::Running);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        supervisor.send(&thread, "working").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.queue_selected = Some(item.id);
+        root.dispatch("queue.sendNow").unwrap();
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
+        wait_agent_jobs(&mut root);
+        assert!(!root.queue.list(&key)[0].front);
+        assert!(root.try_start_queue_send(&key).unwrap());
+        wait_agent_jobs(&mut root);
+        assert!(root.queue.list(&key).is_empty());
+        expect_prompt(&events);
+    }
+
+    #[gpui::test]
+    fn queue_flush_sends_a_composer_draft_queued_during_reconnect(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        let home = super::super::tests::temp_home("queue-reconnect");
+        event_replay::persist(&home, &ThreadEvent {
+            thread_id: ThreadId(THREAD.into()),
+            seq: 1,
+            at_ms: 1,
+            event: AgentEvent::Started { native_session_id: "native-agy".into(), model: "fake".into() },
+        }, Some(&MetaHint {
+            agent: "agy".into(),
+            cwd: Some(home.display().to_string()),
+            ..Default::default()
+        })).unwrap();
+        root.refresh.home = Some(home.clone());
+        root.list.reconnectable.insert(key.clone());
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.reconnect_acp(&key, cx);
+            root.composer.set_draft(MESSAGE);
+            root.dispatch("composer.send").unwrap();
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.is_none());
+            assert_eq!(root.queue.list(&key)[0].text, MESSAGE);
+            assert_eq!(root.refresh.queue_flush_skips[&key].1, "reconnecting");
+
+            wait_agent_jobs(root);
+            assert!(!root.refresh.reconnecting.contains_key(&key));
+            root.flush_queue_background(cx);
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+            assert!(!root.refresh.queue_flush_skips.contains_key(&key));
+        });
+        expect_prompt(&events);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn failed_reconnect_releases_the_original_thread_after_switching(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        let home = super::super::tests::temp_home("queue-reconnect-fail");
+        std::fs::create_dir_all(&home).unwrap();
+        root.refresh.home = Some(home.clone());
+        root.list.reconnectable.insert(key.clone());
+        root.list.sessions.push(super::super::test_session("other", "other", TurnStatus::Completed));
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.reconnect_acp(&key, cx);
+            assert!(root.refresh.reconnecting.contains_key(&key));
+            root.composer.set_draft(MESSAGE);
+            root.dispatch("composer.send").unwrap();
+            root.list.select(1);
+            wait_agent_jobs(root);
+            assert!(root.can_reconnect_acp(&key));
+            assert!(root.last_error.is_none());
+
+            resume(root);
+            root.flush_queue_background(cx);
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+        });
+        expect_prompt(&events);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn missing_worker_result_releases_composer_send_and_reconnect() {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        resume(&root);
+
+        let (send_done, send_result) = mpsc::channel();
+        root.sending_threads.insert(key.clone(), ThreadJob(send_result));
+        root.refresh.reconnecting.insert(key.clone(), ThreadJob::spawn("test-reconnect", || {
+            panic!("reconnect worker panicked");
+        }).unwrap());
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        assert_eq!(root.queue.list(&key).len(), 1);
+        drop(send_done);
+
+        wait_agent_jobs(&mut root);
+        assert!(!root.thread_send_pending(&key));
+        assert!(!root.refresh.reconnecting.contains_key(&key));
+        assert!(root.try_start_queue_send(&key).unwrap());
+        wait_agent_jobs(&mut root);
+        assert!(root.queue.list(&key).is_empty());
+        expect_prompt(&events);
+    }
+
+    #[test]
+    fn missing_queue_worker_result_preserves_the_item_and_allows_manual_resend() {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        resume(&root);
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.refresh.queue_sending = Some(PendingQueueSend {
+            item: item.clone(),
+            job: ThreadJob::spawn("test-queue", || panic!("queue worker panicked")).unwrap(),
+        });
+        wait_agent_jobs(&mut root);
+        assert!(!root.thread_send_pending(&key));
+        assert!(root.queue.threads[&key].held);
+        assert_eq!(root.queue.list(&key).as_slice(), std::slice::from_ref(&item));
+        root.queue_selected = Some(item.id);
+        root.dispatch("queue.sendNow").unwrap();
+        wait_agent_jobs(&mut root);
+        assert!(root.queue.list(&key).is_empty());
+        expect_prompt(&events);
+    }
+
+    #[test]
+    fn send_errors_clear_jobs_and_preserve_the_draft_and_queue_item() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        let item = root.queue.enqueue(key.clone(), "/goal", 1).unwrap();
+        assert!(root.try_start_queue_send(&key).is_err()); // No active provider for the slash command.
+        assert!(!root.thread_send_pending(&key));
+        assert_eq!(root.queue.list(&key).as_slice(), std::slice::from_ref(&item));
+
+        resume(&root);
+        root.composer.set_draft("/goal");
+        root.dispatch("composer.send").unwrap();
+        wait_agent_jobs(&mut root);
+        assert!(root.last_error.is_some());
+        assert_eq!(root.composer.draft, "/goal");
+        assert!(!root.thread_send_pending(&key));
+
+        root.queue_selected = Some(item.id.clone());
+        root.dispatch("queue.sendNow").unwrap();
+        wait_agent_jobs(&mut root);
+        assert!(root.last_error.is_some());
+        assert!(!root.thread_send_pending(&key));
+        assert_eq!(root.queue.list(&key), [item]);
+        assert!(root.queue.threads[&key].held);
     }
 }
 

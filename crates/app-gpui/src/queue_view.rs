@@ -123,7 +123,7 @@ impl RootView {
     ) -> Stateful<Div> {
         let id = Arc::<str>::from(item.id.as_str());
         let row_key = key.clone();
-        let sending = self.refresh.queue_sending.as_deref() == Some(&id);
+        let sending = self.refresh.queue_sending_id() == Some(id.as_ref());
         let editing = editing == Some(&id);
         let preview = RootView::one_line(&item.text, 160);
         let row_group = SharedString::from(format!("queue-row-{id}"));
