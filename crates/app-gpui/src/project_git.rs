@@ -1,12 +1,12 @@
 //! Composer branch controls and the working-tree diff panel.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, StyledText, div, px, rgb};
-use hisyocode_core::project_git::{self, Branches, FileDiff};
+use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
+use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
@@ -24,8 +24,65 @@ pub(super) struct ProjectGit {
     pub(super) picker: bool,
     pub(super) files: Option<Result<Vec<FileDiff>, String>>,
     watcher: Option<ProjectWatcher>,
-    collapsed: HashSet<PathBuf>,
+    display: HashMap<(PathBuf, bool), FileDisplay>,
+    patches: HashMap<PathBuf, UntrackedPatch>,
+    loading: HashSet<PathBuf>,
+    list: DiffList,
     comment: Option<(ProjectDirectory, PathBuf, u32)>,
+}
+
+const PATCH_PAGE_LINES: usize = 160;
+
+#[derive(Default)]
+struct FileDisplay {
+    open: bool,
+    page: usize,
+}
+
+struct DiffList(ListState);
+
+impl Default for DiffList {
+    fn default() -> Self {
+        Self(ListState::new(0, ListAlignment::Top, px(160.)))
+    }
+}
+
+impl ProjectGit {
+    fn open(&self, file: &FileDiff, file_count: usize) -> bool {
+        self.display.get(&(file.path.clone(), file.untracked)).map_or_else(
+            || !file.untracked && file_count <= 40 && file.added + file.removed <= PATCH_PAGE_LINES,
+            |display| display.open,
+        )
+    }
+
+    fn clear_diff(&mut self) {
+        self.revision += 1;
+        self.files = None;
+        self.watcher = None;
+        self.display.clear();
+        self.patches.clear();
+        self.loading.clear();
+        self.list.0.reset(0);
+    }
+
+    fn set_files(&mut self, files: Result<Vec<FileDiff>, String>) {
+        let old = self.files.as_ref().and_then(|files| files.as_ref().ok());
+        let new = files.as_ref().ok();
+        let len = new.map_or(0, Vec::len);
+        let same_rows = old.zip(new).is_some_and(|(old, new)| {
+            old.len() == new.len() && old.iter().zip(new)
+                .all(|(a, b)| a.path == b.path && a.untracked == b.untracked)
+        });
+        if !same_rows {
+            let list = &self.list.0;
+            let top = list.logical_scroll_top();
+            list.reset(len);
+            if top.item_ix < len {
+                list.scroll_to(top);
+            }
+        }
+        self.files = Some(files);
+    }
 }
 
 impl RootView {
@@ -35,50 +92,42 @@ impl RootView {
         let state = &mut self.project_git;
         if state.project != project {
             state.project = project.clone();
-            state.revision += 1;
             state.branches = None;
             state.last_read = None;
             state.reading = false;
             state.picker = false;
-            state.files = None;
-            state.watcher = None;
-            state.collapsed.clear();
+            state.clear_diff();
         }
         let Some(project) = project else { return };
         if state.reading || state.switching {
             return;
         }
-        if !diff_open {
-            state.files = None;
-            state.watcher = None;
+        if !diff_open && state.files.is_some() {
+            state.clear_diff();
         }
         let timed = state.last_read.is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
-        let wanted = diff_open
-            && (state.dirty
-                || (state.files.is_none() && (state.last_read.is_none() || state.branches.is_some())));
+        let wanted = diff_open && state.files.is_none()
+            && (state.last_read.is_none() || state.branches.is_some());
         if !timed && !wanted && !state.dirty {
             return;
         }
         state.dirty = false;
         state.reading = true;
         let revision = state.revision;
-        let previous = state.branches.as_ref().map(|b| (b.current.clone(), b.changed, b.has_head));
+        let cached = state.patches.iter().map(|(path, patch)| PatchRequest {
+            path: path.clone(),
+            version: patch.version.clone(),
+            open: state.display.get(&(path.clone(), true)).is_some_and(|display| display.open),
+        }).collect::<Vec<_>>();
         let mut watcher = state.watcher.take();
         cx.spawn(async move |view, cx| {
-            let (branches, files, watcher) = cx.background_executor().spawn(async move {
+            let (branches, files, updated, watcher) = cx.background_executor().spawn(async move {
                 let started = Instant::now();
-                let branches = project_git::branches(&project).map_err(|err| {
-                    hisyocode_core::dlog::err("project_git.branches", &err);
-                    err
-                });
-                let files = match &branches {
-                    Ok(Some(branches))
-                        if diff_open && (wanted || watcher.is_none()
-                            || matches!(project.location, hisyocode_core::agent::location::Location::Wsl { .. })
-                            || previous != Some((branches.current.clone(), branches.changed, branches.has_head))) =>
-                    {
-                        Some(project_git::working_diff(&project, branches).map(|diff| {
-                            if watcher.is_none() {
+                let mut updated = Vec::new();
+                let (branches, files) = match project_git::refresh(&project, diff_open, &cached) {
+                    Ok(Some(refresh)) => {
+                        let files = refresh.diff.map(|diff| diff.map(|diff| {
+                            if watcher.is_none() && !diff.watch.is_empty() {
                                 watcher = ProjectWatcher::new().map_err(|error| {
                                     hisyocode_core::dlog::err("project_git.watch", &error.to_string());
                                 }).ok();
@@ -86,20 +135,25 @@ impl RootView {
                             if let Some(watcher) = &mut watcher {
                                 watcher.sync(diff.watch);
                             }
+                            updated = cached.into_iter().zip(diff.patches)
+                                .filter(|(_, update)| !matches!(update, PatchUpdate::Unchanged))
+                                .collect();
                             hisyocode_core::dlog::kv("project_git.diff", &[
                                 ("files", &diff.files.len().to_string()),
+                                ("patches", &updated.len().to_string()),
                                 ("ms", &started.elapsed().as_millis().to_string()),
                             ]);
                             diff.files
-                        }).map_err(|err| {
-                            hisyocode_core::dlog::err("project_git.diff", &err);
-                            err
-                        }))
+                        }).inspect_err(|err| hisyocode_core::dlog::err("project_git.diff", err)));
+                        (Some(refresh.branches), files)
                     }
-                    Err(error) if diff_open => Some(Err(error.clone())),
-                    _ => None,
+                    Ok(None) => (None, None),
+                    Err(error) => {
+                        hisyocode_core::dlog::err(if diff_open { "project_git.diff" } else { "project_git.branches" }, &error);
+                        (None, diff_open.then_some(Err(error)))
+                    }
                 };
-                (branches.ok().flatten(), files, watcher)
+                (branches, files, updated, watcher)
             }).await;
             let _ = view.update(cx, |root, cx| {
                 let diff_open = matches!(root.panel_tab(), Some(PanelTab::Diff | PanelTab::Artifacts));
@@ -109,13 +163,66 @@ impl RootView {
                 }
                 state.reading = false;
                 state.last_read = Some(Instant::now());
+                if state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root) {
+                    state.clear_diff();
+                }
                 state.branches = branches;
                 if diff_open {
+                    let mut reload = Vec::new();
                     if let Some(files) = files {
-                        state.files = Some(files);
+                        for (request, update) in updated {
+                            let path = request.path;
+                            if state.patches.get(&path).is_none_or(|patch| patch.version != request.version) {
+                                continue;
+                            }
+                            match update {
+                                PatchUpdate::Loaded(patch) => { state.patches.insert(path, patch); }
+                                PatchUpdate::Invalidated => {
+                                    state.patches.remove(&path);
+                                    if state.display.get(&(path.clone(), true)).is_some_and(|display| display.open) {
+                                        reload.push(path);
+                                    }
+                                }
+                                PatchUpdate::Unchanged => {}
+                            }
+                        }
+                        if let Ok(files) = &files {
+                            let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
+                            state.patches.retain(|path, _| untracked.contains(path));
+                            reload.retain(|path| untracked.contains(path));
+                        }
+                        state.set_files(files);
                     }
                     state.watcher = watcher;
+                    for path in reload {
+                        root.load_untracked_patch(path, cx);
+                    }
                 }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn load_untracked_patch(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let state = &mut self.project_git;
+        let Some(repo) = state.project.as_ref().zip(state.branches.as_ref()).and_then(|(project, branches)| {
+            ProjectDirectory::new(&branches.root, project.location.clone()).ok()
+        }) else { return };
+        if !state.loading.insert(path.clone()) {
+            return;
+        }
+        let revision = state.revision;
+        cx.spawn(async move |view, cx| {
+            let (path, patch) = cx.background_executor().spawn(async move {
+                let patch = project_git::untracked_patch(&repo, &path);
+                (path, patch)
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                let state = &mut root.project_git;
+                if state.revision != revision || !state.loading.remove(&path) {
+                    return;
+                }
+                state.patches.insert(path, patch);
                 cx.notify();
             });
         }).detach();
@@ -311,9 +418,11 @@ impl RootView {
                 div().when_some(label, |body, label| body.p_3().child(label)).into_any_element()
             }
             Some(Err(error)) => div().p_3().text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
-            Some(Ok(files)) => div().id("diff-scroll").flex_1().min_h_0().overflow_y_scroll()
-                .children(files.iter().enumerate().map(|(index, file)| self.render_file_diff(index, file, cx)))
-                .into_any_element(),
+            Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
+                let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
+                    .and_then(|files| files.get(index).map(|file| (file, files.len())));
+                file.map_or_else(|| div().into_any_element(), |(file, count)| root.render_file_diff(index, file, count, cx))
+            })).flex_1().min_h_0().into_any_element(),
         };
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
             .child(div().flex().flex_wrap().gap_1().px_2().py_1().flex_shrink_0()
@@ -324,43 +433,81 @@ impl RootView {
             .into_any_element()
     }
 
-    fn render_file_diff(&self, index: usize, file: &FileDiff, cx: &mut Context<Self>) -> AnyElement {
+    fn render_file_diff(&self, index: usize, file: &FileDiff, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
+        let state = &self.project_git;
         let path = file.path.clone();
         let open_path = path.clone();
-        let collapsed = self.project_git.collapsed.contains(&path);
+        let open = state.open(file, count);
+        let untracked = file.untracked;
         let name = hisyocode_core::project_files::relative_label(&path);
-        let syntax = Syntax::for_path(&path);
+        let patch = if untracked { state.patches.get(&path).map(|patch| patch.result.as_ref()) } else { Some(Ok(file)) };
+        let page = state.display.get(&(path.clone(), untracked)).map_or(0, |display| display.page);
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
             .child(div().flex().items_center().gap_1().p_1().bg(rgb(theme.bg[1]))
-                .child(toolbar_button(("diff-collapse", index), &format!("{} {name}", if collapsed { "▸" } else { "▾" }), &name, theme)
+                .child(toolbar_button(("diff-collapse", index), &format!("{} {name}", if open { "▾" } else { "▸" }), &name, theme)
                     .justify_start().flex_1().flex_shrink().min_w_0()
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        if !root.project_git.collapsed.remove(&path) {
-                            root.project_git.collapsed.insert(path.clone());
+                        let state = &mut root.project_git;
+                        state.display.entry((path.clone(), untracked)).or_default().open = !open;
+                        if untracked && !open {
+                            if state.patches.get(&path).is_some_and(|patch| patch.result.is_err()) {
+                                state.patches.remove(&path);
+                            }
+                            if !state.patches.contains_key(&path) {
+                                root.load_untracked_patch(path.clone(), cx);
+                            }
                         }
                         cx.notify();
                     })))
-                .child(div().text_color(rgb(theme.success)).text_size(crate::theme::TEXT_MICRO).child(format!("+{}", file.added)))
-                .child(div().text_color(rgb(theme.danger)).text_size(crate::theme::TEXT_MICRO).child(format!("−{}", file.removed)))
+                .when(untracked, |header| header.child(
+                    div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child("新規")))
+                .when_some(patch.and_then(Result::ok), |header, patch| header
+                    .child(div().text_color(rgb(theme.success)).text_size(crate::theme::TEXT_MICRO).child(format!("+{}", patch.added)))
+                    .child(div().text_color(rgb(theme.danger)).text_size(crate::theme::TEXT_MICRO).child(format!("−{}", patch.removed))))
                 .when(!file.deleted, |header| header.child(
                     toolbar_button(("diff-view-file", index), "ファイルを開く", "ファイルを開く", theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.open_diff_file(&open_path).err();
                             cx.notify();
                         })))))
-            .when(!collapsed, |section| section
-                .children(file.summary.iter().map(|line| div().px_2().py_1().text_size(crate::theme::TEXT_XS).child(line.clone())))
-                .children(file.hunks.iter().enumerate().map(|(i, hunk)| {
+            .when(open, |section| section.child(match patch {
+                Some(Ok(patch)) => self.render_patch(index, patch, page, cx),
+                Some(Err(error)) => div().px_2().py_1().text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
+                None => div().px_2().py_1().text_size(crate::theme::TEXT_XS)
+                    .child("読み込み中…").into_any_element(),
+            }))
+            .into_any_element()
+    }
+
+    fn render_patch(&self, index: usize, file: &FileDiff, page: usize, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current();
+        let syntax = Syntax::for_path(&file.path);
+        let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+        let page = page.min(total.saturating_sub(1) / PATCH_PAGE_LINES);
+        let first = page * PATCH_PAGE_LINES;
+        let end = first + PATCH_PAGE_LINES;
+        let key = (file.path.clone(), file.untracked);
+        div()
+            .children(file.summary.iter().map(|line| div().px_2().py_1().text_size(crate::theme::TEXT_XS).child(line.clone())))
+            .children(file.hunks.iter().enumerate().scan(0, |offset, (index, hunk)| {
+                let start = *offset;
+                *offset += hunk.lines.len();
+                Some((index, hunk, start))
+            }).skip_while(|(_, hunk, start)| start + hunk.lines.len() <= first)
+                .take_while(|(_, _, start)| *start < end)
+                .map(|(index, hunk, start)| {
                     let path = file.path.clone();
-                    let line = hunk.lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
-                        .or_else(|| hunk.lines.iter().find_map(|line| line.new))
-                        .or_else(|| hunk.lines.iter().find_map(|line| line.old));
-                    div().id(("diff-hunk", i))
+                    let lines = &hunk.lines[first.saturating_sub(start)..(end - start).min(hunk.lines.len())];
+                    let target = lines.iter().find(|line| line.mark == '+').and_then(|line| line.new)
+                        .or_else(|| lines.iter().find_map(|line| line.new))
+                        .or_else(|| lines.iter().find_map(|line| line.old));
+                    div().id(("diff-hunk", index))
                         .child(div().flex().items_center().gap_1().px_2().py_1().bg(rgb(theme.bg[2]))
                             .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
                             .child(crate::theme::single_line(hunk.header.clone()).flex_1())
-                            .when_some(line, |header, line| header.child(
+                            .when_some(target, |header, line| header.child(
                                 toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
                                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                         root.last_error = root.comment_at(path.clone(), line).err();
@@ -369,8 +516,12 @@ impl RootView {
                         .child(div().id("diff-lines").overflow_x_scroll()
                             .font_family(crate::theme::font_mono())
                             .text_size(crate::theme::TEXT_XS)
-                            .children(hunk.lines.iter().map(|line| {
-                                let text = line.text.replace('\t', "    ").trim_end_matches('\r').to_owned();
+                            .children(lines.iter().map(|line| {
+                                let limit = line.text.floor_char_boundary(2048);
+                                let mut text = line.text[..limit].replace('\t', "    ").trim_end_matches('\r').to_owned();
+                                if limit < line.text.len() {
+                                    text.push('…');
+                                }
                                 let colors = syntax.map_or_else(Vec::new, |syntax| syntax.highlights(&text, theme));
                                 let number = |value: Option<u32>| value.map(|n| n.to_string()).unwrap_or_default();
                                 div().flex().whitespace_nowrap().min_w_full()
@@ -381,7 +532,26 @@ impl RootView {
                                     .child(div().w(px(18.)).flex_shrink_0().child(line.mark.to_string()))
                                     .child(StyledText::new(text).with_highlights(colors))
                             })))
-                })))
+                }))
+            .when(total > PATCH_PAGE_LINES, |body| body.child(
+                div().flex().items_center().gap_1().p_1()
+                    .children([
+                        ("diff-prev", "前の行", page.checked_sub(1)),
+                        ("diff-next", "次の行", (end < total).then_some(page + 1)),
+                    ].into_iter().filter_map(|(id, label, target)| {
+                        let target = target?;
+                        let key = key.clone();
+                        Some(toolbar_button(id, label, label, theme)
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                let state = &mut root.project_git;
+                                state.display.insert(key.clone(), FileDisplay { open: true, page: target });
+                                state.list.0.scroll_to(gpui::ListOffset {
+                                    item_ix: index,
+                                    offset_in_item: px(0.),
+                                });
+                                cx.notify();
+                            })))
+                    }))))
             .into_any_element()
     }
 
