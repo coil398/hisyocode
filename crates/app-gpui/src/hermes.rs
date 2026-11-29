@@ -1,5 +1,8 @@
+use std::path::Path;
+
+use super::plugin_host::NativePlugin;
 use super::{button, disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme};
-use crate::ui::{icon_button, ButtonVariant, Icon};
+use crate::ui::{icon_button, provider_logo, ButtonVariant, Icon, ProviderAsset};
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, SharedString};
 use hisyocode_core::agent::{ApprovalKind, ApprovalRequest};
@@ -7,6 +10,100 @@ use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
+use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
+
+const ID: &str = "hermes";
+const LOGO: ProviderAsset = ProviderAsset {
+    id: ID,
+    path: "providers/nousresearch.svg",
+    bytes: include_bytes!("../assets/providers/nousresearch.svg"),
+    color: false,
+};
+
+pub(super) struct HermesPlugin;
+
+impl NativePlugin for HermesPlugin {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: self.id().into(),
+            name: "Hermes".into(),
+            description: "SSH 経由で Hermes Gateway に接続し、会話・送信・承認を操作".into(),
+            kind: PluginKind::Native,
+            default_url: None,
+            icon: Some(LOGO.id.into()),
+            mcp_client: Some("hermes".into()),
+            builtin: true,
+        }
+    }
+
+    fn logo(&self) -> Option<&'static ProviderAsset> {
+        Some(&LOGO)
+    }
+
+    fn start(&self, root: &mut RootView, home: &Path, cx: &mut Context<RootView>) {
+        root.start_hermes(home, cx);
+    }
+
+    fn enabled(&self, root: &RootView) -> bool {
+        root.hermes.enabled()
+    }
+
+    fn toggle(&self, root: &mut RootView) -> Result<(), String> {
+        root.toggle_hermes()
+    }
+
+    fn select(&self, root: &mut RootView) -> Result<(), String> {
+        root.leave_plugin();
+        root.plugins.config.state_mut(ID).collapsed = false;
+        let _ = root.save_plugins_config();
+        if !root.hermes.panel_dismissed {
+            root.open_hermes_panel();
+        }
+        Ok(())
+    }
+
+    fn render_sidebar(&self, root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> AnyElement {
+        root.render_hermes_group(theme, cx)
+    }
+
+    fn render_settings(&self, root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> AnyElement {
+        root.render_hermes_settings(theme, cx)
+    }
+
+    fn field_text<'a>(&self, root: &'a RootView, key: &str) -> &'a str {
+        match key {
+            "host" => &root.hermes.host,
+            "profile" => &root.hermes.profile,
+            _ => "",
+        }
+    }
+
+    fn set_field_text(&self, root: &mut RootView, key: &str, text: String) {
+        match key {
+            "host" => root.hermes.host = text,
+            "profile" => root.hermes.profile = text,
+            _ => {}
+        }
+    }
+
+    fn submit_field(&self, root: &mut RootView, _key: &str) -> Result<(), String> {
+        root.save_hermes(root.hermes.enabled())
+    }
+}
+
+#[derive(Default)]
+struct HermesSidebar {
+    expanded: bool,
+}
+
+fn logo(root: &RootView) -> Option<gpui::Div> {
+    let icon = root.plugins.descriptor(ID)?.icon.as_deref()?;
+    provider_logo(icon, px(14.))
+}
 
 #[derive(Default)]
 pub(crate) struct HermesPanel {
@@ -23,8 +120,6 @@ pub(crate) struct HermesPanel {
     pub(crate) editing: Option<InputField>,
     pub(super) host: String,
     pub(super) profile: String,
-    expanded: bool,
-    pub(crate) collapsed: bool,
     pub(super) panel_dismissed: bool,
     pub(super) panel_scroll: gpui::ScrollHandle,
     sending: bool,
@@ -56,7 +151,6 @@ impl HermesPanel {
         self.selected = None;
         self.clear_detail();
         self.caps = Capabilities::default();
-        self.expanded = false;
         self.sending = false;
         self.creating = false;
     }
@@ -177,13 +271,18 @@ struct HermesInputSpec<'a> {
 }
 
 impl RootView {
-    pub(super) fn start_hermes(&mut self, home: &std::path::Path, cx: &mut Context<Self>) {
-        self.hermes.configure(Config::load(home));
+    fn start_hermes(&mut self, home: &Path, cx: &mut Context<Self>) {
+        self.configure_hermes(Config::load(home));
         cx.on_app_quit(|root, _| {
             root.hermes.stop();
             async {}
         })
         .detach();
+    }
+
+    fn configure_hermes(&mut self, config: Config) {
+        self.hermes.configure(config);
+        self.plugins.native_state.get_mut::<HermesSidebar>().expanded = false;
     }
 
     pub(crate) fn displaying_hermes(&self) -> bool {
@@ -249,9 +348,12 @@ impl RootView {
         let enabled = next.enabled;
         next.save(&home)?;
         self.hermes.editing = None;
-        self.hermes.configure(next);
+        if matches!(self.plugins.settings_editing, Some((InputField::NativePlugin(ID, _), _))) {
+            self.plugins.settings_editing = None;
+        }
+        self.configure_hermes(next);
         if enabled {
-            self.mark_hermes_connected_visible();
+            self.mark_plugin_visible(ID);
         }
         Ok(())
     }
@@ -437,7 +539,7 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let editing = self.hermes.editing;
+        let editing = self.input_target() == Some(spec.field);
         let HermesInputSpec {
             field,
             id,
@@ -472,7 +574,7 @@ impl RootView {
                     .rounded(crate::theme::R_SM)
                     .border_1()
                     .cursor_text()
-                    .border_color(rgb(if editing == Some(field) {
+                    .border_color(rgb(if editing {
                         theme.ring
                     } else {
                         theme.line_strong
@@ -487,11 +589,15 @@ impl RootView {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |root, _, window, cx| {
-                            root.settings.search_focused = false;
-                            root.settings.focused_filter = None;
-                            root.plugins.settings_editing = None;
-                            root.hermes.editing = Some(field);
-                            root.focus = focus_target;
+                            if focus_target == Focus::Settings {
+                                root.focus_plugin_settings_input(field, None);
+                            } else {
+                                root.settings.search_focused = false;
+                                root.settings.focused_filter = None;
+                                root.plugins.settings_editing = None;
+                                root.hermes.editing = Some(field);
+                                root.focus = focus_target;
+                            }
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
                         }),
@@ -499,7 +605,7 @@ impl RootView {
             )
     }
 
-    pub(crate) fn render_hermes_settings(
+    fn render_hermes_settings(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -556,7 +662,7 @@ impl RootView {
                                     .items_center()
                                     .gap_1()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .children(crate::ui::provider_logo("hermes", px(14.)))
+                                    .children(logo(self))
                                     .child("Hermes をつなぐ"),
                             )
                             .child(
@@ -582,7 +688,7 @@ impl RootView {
                     .gap_3()
                     .w_full()
                     .child(div().flex_1().min_w_0().child(input(
-                        InputField::HermesHost,
+                        InputField::NativePlugin(ID, "host"),
                         "hermes-host",
                         "SSH ホスト",
                         &self.hermes.host,
@@ -590,7 +696,7 @@ impl RootView {
                         cx,
                     )))
                     .child(div().flex_1().min_w_0().child(input(
-                        InputField::HermesProfile,
+                        InputField::NativePlugin(ID, "profile"),
                         "hermes-profile",
                         "プロファイル（任意）",
                         &self.hermes.profile,
@@ -609,7 +715,7 @@ impl RootView {
                 )))
             })
             .child({
-                let hidden = self.is_plugin_hidden("hermes");
+                let hidden = self.is_plugin_hidden(ID);
                 div()
                     .flex()
                     .flex_wrap()
@@ -623,7 +729,7 @@ impl RootView {
                                 theme,
                             )
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.toggle_plugin_hidden("hermes").err();
+                                root.last_error = root.toggle_plugin_hidden(ID).err();
                                 cx.notify();
                             })),
                         )
@@ -636,7 +742,7 @@ impl RootView {
                             theme,
                         )
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.open_plugin_mcp("hermes").err();
+                            root.last_error = root.open_plugin_mcp(ID).err();
                             cx.notify();
                         })),
                     )
@@ -644,12 +750,18 @@ impl RootView {
             .into_any_element()
     }
 
-    pub(super) fn render_hermes_group(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::current();
+    fn toggle_hermes_collapsed(&mut self) -> Result<(), String> {
+        let state = self.plugins.config.state_mut(ID);
+        state.collapsed = !state.collapsed;
+        self.save_plugins_config()
+    }
+
+    fn render_hermes_group(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let filtered = hermes::filter_rows(&self.hermes.rows, &self.hermes.config.source_filter);
         let (visible, collapsed) = hermes::sidebar_rows_slice(&filtered);
         let other_count = self.hermes.rows.len().saturating_sub(filtered.len());
-        let open = !self.hermes.collapsed;
+        let open = !self.plugins.config.state(ID).is_some_and(|state| state.collapsed);
+        let expanded = self.plugins.native_state.get::<HermesSidebar>().is_some_and(|state| state.expanded);
         let panel_open = self.panel_tab() == Some(super::PanelTab::Hermes);
         div()
             .id("hermes-group")
@@ -770,15 +882,16 @@ impl RootView {
                             })
                             .child(format!(
                                 "{} ほか {} 件",
-                                if self.hermes.expanded { "▾" } else { "›" },
+                                if expanded { "▾" } else { "›" },
                                 collapsed.len()
                             ))
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.hermes.expanded = !root.hermes.expanded;
+                                let state = root.plugins.native_state.get_mut::<HermesSidebar>();
+                                state.expanded = !state.expanded;
                                 cx.notify();
                             })),
                     )
-                    .when(self.hermes.expanded, |group| {
+                    .when(expanded, |group| {
                         group.children(
                             collapsed
                                 .into_iter()
@@ -861,7 +974,7 @@ impl RootView {
                     .text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.fg[1]))
                     .child(crate::theme::dot(theme.status_bar(tone.tone())))
-                    .children(crate::ui::provider_logo("hermes", px(14.)))
+                    .children(logo(self))
                     .child(crate::theme::single_line(subtitle))
                     .children(transcript.filter(|_| row.running)
                         .and_then(crate::session_list::active_turn_start)
@@ -987,7 +1100,7 @@ impl RootView {
                             .items_center()
                             .gap_1()
                             .min_w_0()
-                            .children(crate::ui::provider_logo("hermes", px(14.)))
+                            .children(logo(self))
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1381,7 +1494,7 @@ impl RootView {
                             theme,
                         )
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.open_plugin_mcp("hermes").err();
+                            root.last_error = root.open_plugin_mcp(ID).err();
                             cx.notify();
                         })),
                     ),

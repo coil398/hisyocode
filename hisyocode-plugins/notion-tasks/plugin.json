@@ -1,9 +1,0 @@
-{
-  "id": "notion-tasks",
-  "name": "Notion タスク",
-  "version": "0.1.0",
-  "contributes": {
-    "pages": [{ "id": "tasks", "title": "Notion タスク", "entry": "index.html" }],
-    "widgets": [{ "id": "tasks", "title": "Notion タスク", "entry": "index.html" }]
-  }
-}

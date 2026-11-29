@@ -275,7 +275,7 @@ static NEWS_C: Mutex<Option<(Instant, Vec<NewsItem>)>> = Mutex::new(None);
 static WX_C: Mutex<Option<(Instant, Weather)>> = Mutex::new(None);
 static MKT_C: Mutex<Option<(Instant, Vec<Quote>)>> = Mutex::new(None);
 
-fn bust() {
+pub(crate) fn bust() {
     if let Ok(mut g) = CACHE.lock() {
         *g = None;
     }
@@ -290,20 +290,12 @@ fn bust() {
     }
 }
 
-pub fn notion_token() -> String {
-    load_cfg().notion.trim().to_string()
-}
-
-pub fn slack_token() -> String {
-    slack_access(&load_cfg())
-}
-
 fn path() -> PathBuf {
     let home = crate::sys::home_dir();
     PathBuf::from(home).join(".hisyocode/widgets.json")
 }
 
-fn load_cfg() -> WidgetCfg {
+pub(crate) fn load_cfg() -> WidgetCfg {
     let raw = fs::read_to_string(path()).unwrap_or_default();
     let mut c: WidgetCfg = serde_json::from_str(&raw).unwrap_or_default();
     if c.order.is_empty() {
@@ -343,7 +335,7 @@ fn load_cfg() -> WidgetCfg {
     c
 }
 
-fn save_cfg(c: &WidgetCfg) -> Result<(), String> {
+pub(crate) fn save_cfg(c: &WidgetCfg) -> Result<(), String> {
     if let Some(d) = path().parent() {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -1251,14 +1243,19 @@ fn osascript(_script: &str) -> String {
 }
 
 fn notion(cfg: &WidgetCfg) -> Vec<NotionItem> {
+    use crate::notion::{request_with_token, title as notion_title};
+    use serde_json::json;
+
     let token = cfg.notion.trim();
     if token.is_empty() {
         return vec![];
     }
-    let search = notion_post(
-        token,
-        "https://api.notion.com/v1/search",
-        r#"{"page_size":20,"sort":{"direction":"descending","timestamp":"last_edited_time"}}"#,
+    let post = |path: &str, body| {
+        request_with_token(token, "POST", path, Some(&body), Duration::from_secs(8)).unwrap_or_default()
+    };
+    let search = post(
+        "/v1/search",
+        json!({"page_size":20,"sort":{"direction":"descending","timestamp":"last_edited_time"}}),
     );
     let mut tasks = Vec::new();
     let mut pages = Vec::new();
@@ -1292,11 +1289,10 @@ fn notion(cfg: &WidgetCfg) -> Vec<NotionItem> {
         if !title.is_empty() && !looks_like_task_db(&title) && !tasks.is_empty() {
             continue;
         }
-        let url = format!("https://api.notion.com/v1/databases/{id}/query");
-        let q = notion_post(
-            token,
-            &url,
-            r#"{"page_size":8,"sorts":[{"timestamp":"last_edited_time","direction":"descending"}]}"#,
+        let path = format!("/v1/databases/{id}/query");
+        let q = post(
+            &path,
+            json!({"page_size":8,"sorts":[{"timestamp":"last_edited_time","direction":"descending"}]}),
         );
         if let Some(arr) = q.get("results").and_then(|x| x.as_array()) {
             for r in arr {
@@ -1325,29 +1321,6 @@ fn notion(cfg: &WidgetCfg) -> Vec<NotionItem> {
     }
     out.truncate(8);
     out
-}
-
-fn notion_post(token: &str, url: &str, body: &str) -> serde_json::Value {
-    let raw = crate::sys::cmd("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "8",
-            url,
-            "-H",
-            &format!("Authorization: Bearer {token}"),
-            "-H",
-            "Notion-Version: 2022-06-28",
-            "-H",
-            "Content-Type: application/json",
-            "-d",
-            body,
-        ])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .unwrap_or_default();
-    serde_json::from_str(&raw).unwrap_or(serde_json::json!({}))
 }
 
 fn notion_item(r: &serde_json::Value, title: String) -> NotionItem {
@@ -1397,29 +1370,6 @@ fn notion_open_task(v: &serde_json::Value) -> bool {
         }
     }
     saw
-}
-
-fn notion_title(v: &serde_json::Value) -> String {
-    let props = v.get("properties").cloned().unwrap_or(serde_json::json!({}));
-    if let Some(obj) = props.as_object() {
-        for val in obj.values() {
-            if val.get("type").and_then(|x| x.as_str()) == Some("title") {
-                if let Some(arr) = val.get("title").and_then(|x| x.as_array()) {
-                    let t: String = arr
-                        .iter()
-                        .filter_map(|x| x.get("plain_text").and_then(|s| s.as_str()))
-                        .collect();
-                    if !t.is_empty() {
-                        return t;
-                    }
-                }
-            }
-        }
-    }
-    v.pointer("/title/0/plain_text")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .into()
 }
 
 fn slack(cfg: &WidgetCfg) -> Vec<SlackItem> {
@@ -1722,59 +1672,6 @@ pub fn google_logout() -> Result<WidgetCfg, String> {
     Ok(c)
 }
 
-pub fn notion_login() -> Result<String, String> {
-    crate::oauth::reset_listen();
-    let mut cfg = load_cfg();
-    let (cid, secret) = crate::oauth::notion_client();
-    if cid.is_empty() || secret.is_empty() {
-        let t = crate::oauth::find_token("notion");
-        if !t.is_empty() {
-            cfg.notion = t;
-            save_cfg(&cfg)?;
-            bust();
-            return Ok("つながった".into());
-        }
-        return Err("NEED_NOTION_OAUTH".into());
-    }
-    let state = crate::oauth::random_state();
-    let port = crate::oauth::NOTION_PORT;
-    let redirect = crate::oauth::NOTION_REDIRECT;
-    let url = format!(
-        "https://api.notion.com/v1/oauth/authorize?client_id={}&response_type=code&owner=user&redirect_uri={}&state={}",
-        crate::oauth::urlenc(&cid),
-        crate::oauth::urlenc(redirect),
-        crate::oauth::urlenc(&state)
-    );
-    crate::oauth::open_url(&url);
-    let code = crate::oauth::listen_code_with_state(port, Duration::from_secs(180), Some(&state))?;
-    let body = format!(
-        r#"{{"grant_type":"authorization_code","code":"{}","redirect_uri":"{}"}}"#,
-        code, redirect
-    );
-    let basic = crate::oauth::b64(&format!("{cid}:{secret}"));
-    let out = crate::oauth::curl_post(
-        "https://api.notion.com/v1/oauth/token",
-        &[
-            ("Authorization", &format!("Basic {basic}")),
-            ("Content-Type", "application/json"),
-        ],
-        &body,
-    )?;
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or(serde_json::json!({}));
-    let access = v.get("access_token").and_then(|x| x.as_str()).unwrap_or("");
-    if access.is_empty() {
-        let err = v.get("error_description").or(v.get("error")).and_then(|x| x.as_str()).unwrap_or("Notion のトークンが取れない");
-        return Err(err.into());
-    }
-    cfg.notion = access.into();
-    if let Some(r) = v.get("refresh_token").and_then(|x| x.as_str()) {
-        cfg.notion_refresh = r.into();
-    }
-    save_cfg(&cfg)?;
-    bust();
-    Ok("つながった".into())
-}
-
 pub fn oauth_apps() -> crate::oauth::OAuthApps {
     let c = load_cfg();
     crate::oauth::apps(&c.google_client_id, &c.google_client_secret)
@@ -1793,37 +1690,6 @@ pub fn set_google_client(id: &str, secret: &str) -> Result<WidgetCfg, String> {
     c.google_client_id = id.into();
     c.google_client_secret = secret.trim().into();
     save_cfg(&c)?;
-    Ok(c)
-}
-
-pub fn set_notion_oauth(id: &str, secret: &str) -> Result<WidgetCfg, String> {
-    let id = id.trim();
-    let secret = secret.trim();
-    if id.is_empty() || secret.is_empty() {
-        return Err("公開インテグレーションのクライアントIDとシークレットが要る".into());
-    }
-    crate::oauth::save_notion_oauth(id, secret)?;
-    Ok(load_cfg())
-}
-
-pub fn set_notion_token(token: &str) -> Result<WidgetCfg, String> {
-    let token = token.trim();
-    if token.is_empty() {
-        return Err("トークンがない".into());
-    }
-    let mut c = load_cfg();
-    c.notion = token.into();
-    save_cfg(&c)?;
-    bust();
-    Ok(c)
-}
-
-pub fn notion_logout() -> Result<WidgetCfg, String> {
-    let mut c = load_cfg();
-    c.notion.clear();
-    c.notion_refresh.clear();
-    save_cfg(&c)?;
-    bust();
     Ok(c)
 }
 

@@ -133,6 +133,8 @@ mod root_regions;
 use root_regions::WindowRegions;
 #[path = "hermes.rs"]
 mod hermes;
+#[path = "plugin_host.rs"]
+pub(crate) mod plugin_host;
 #[path = "plugins_ui.rs"]
 mod plugins_ui;
 use refresh::RefreshState;
@@ -7883,8 +7885,7 @@ pub fn open(cx: &mut App) {
                 root.project_terminals = ProjectTerminals::load(&home);
                 root.term_base = Some(home.clone());
                 root.load_workspaces(&home);
-                root.start_hermes(&home, cx);
-                root.start_plugins(&home);
+                root.start_plugins(&home, cx);
                 cx.on_app_quit(|root, _| {
                     root.plugins.webview.borrow_mut().clear();
                     async {}

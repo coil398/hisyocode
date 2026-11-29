@@ -13,12 +13,14 @@ use super::{
     button, disclosure_icon, input_field, plugin_url_field, workspaces, Focus, InputField,
     RootView, Theme,
 };
+use super::plugin_host::{self, native_plugin, NativeState, NATIVE_PLUGINS};
 use crate::settings::{control_button, hint, setting_row, toggle_switch, Page};
 use crate::ui::{icon, icon_button, icon_close_button, provider_logo, ButtonVariant, Icon};
 
 #[derive(Default)]
 pub(crate) struct PluginsPanel {
     pub(crate) descriptors: Vec<PluginDescriptor>,
+    pub(crate) native_state: NativeState,
     pub(crate) config: SidebarPluginsConfig,
     pub(crate) selected: Option<String>,
     pub(crate) url_drafts: BTreeMap<String, String>,
@@ -37,7 +39,7 @@ pub(crate) struct PluginsPanel {
 impl PluginsPanel {
     pub(crate) fn new() -> Self {
         let mut this = Self {
-            descriptors: sidebar_plugins::builtins(),
+            descriptors: plugin_host::builtins().to_vec(),
             config: SidebarPluginsConfig::default(),
             ..Self::default()
         };
@@ -98,24 +100,22 @@ impl RootView {
             .unwrap_or_else(hisyocode_core::sys::home_dir)
     }
 
-    pub(super) fn start_plugins(&mut self, home: &Path) {
-        self.plugins.descriptors = sidebar_plugins::load_descriptors(home);
+    pub(super) fn start_plugins(&mut self, home: &Path, cx: &mut Context<Self>) {
+        self.plugins.descriptors = sidebar_plugins::load_descriptors(home, plugin_host::builtins());
         self.plugins.config = sidebar_plugins::load_config(home);
         self.plugins
             .webview
             .borrow_mut()
             .set_data_dir(home.join(".hisyocode").join("webview"));
-        self.hermes.collapsed = self
-            .plugins
-            .config
-            .state("hermes")
-            .is_some_and(|state| state.collapsed);
         self.plugins.sync_url_drafts();
+        for plugin in NATIVE_PLUGINS {
+            plugin.start(self, home, cx);
+        }
     }
 
     pub(crate) fn is_plugin_enabled(&self, id: &str) -> bool {
-        if id == "hermes" {
-            self.hermes.enabled()
+        if let Some(plugin) = native_plugin(id) {
+            plugin.enabled(self)
         } else {
             self.plugins
                 .config
@@ -237,15 +237,8 @@ impl RootView {
         if !self.is_plugin_enabled(id) {
             return Err(format!("{} は未接続", desc.name));
         }
-        if desc.kind == PluginKind::Hermes {
-            self.leave_plugin();
-            self.hermes.collapsed = false;
-            self.plugins.config.state_mut("hermes").collapsed = false;
-            let _ = self.save_plugins_config();
-            if !self.hermes.panel_dismissed {
-                self.open_hermes_panel();
-            }
-            return Ok(());
+        if let Some(plugin) = native_plugin(id) {
+            return plugin.select(self);
         }
         self.leave_hermes();
         self.usage_page.open = false;
@@ -283,14 +276,14 @@ impl RootView {
         Ok(())
     }
 
-    fn save_plugins_config(&self) -> Result<(), String> {
+    pub(super) fn save_plugins_config(&self) -> Result<(), String> {
         let home = self.plugins_home();
         sidebar_plugins::save_config(&home, &self.plugins.config)
     }
 
-    pub(super) fn mark_hermes_connected_visible(&mut self) {
+    pub(super) fn mark_plugin_visible(&mut self, id: &str) {
         self.plugins.config.hidden = false;
-        self.plugins.config.state_mut("hermes").hidden = false;
+        self.plugins.config.state_mut(id).hidden = false;
         let _ = self.save_plugins_config();
     }
 
@@ -318,15 +311,9 @@ impl RootView {
         self.set_plugins_position(self.plugins.config.position.toggle())
     }
 
-    pub(super) fn toggle_hermes_collapsed(&mut self) -> Result<(), String> {
-        self.hermes.collapsed = !self.hermes.collapsed;
-        self.plugins.config.state_mut("hermes").collapsed = self.hermes.collapsed;
-        self.save_plugins_config()
-    }
-
     pub(super) fn toggle_plugin_enabled(&mut self, id: &str) -> Result<(), String> {
-        if id == "hermes" {
-            return self.toggle_hermes();
+        if let Some(plugin) = native_plugin(id) {
+            return plugin.toggle(self);
         }
         if self.plugins.descriptor(id).is_none() {
             return Err("プラグインがない".into());
@@ -561,8 +548,9 @@ impl RootView {
             &home,
             &self.plugins.custom_name,
             &self.plugins.custom_url,
+            plugin_host::builtins(),
         )?;
-        self.plugins.descriptors = sidebar_plugins::load_descriptors(&home);
+        self.plugins.descriptors = sidebar_plugins::load_descriptors(&home, plugin_host::builtins());
         {
             let state = self.plugins.config.state_mut(&desc.id);
             state.enabled = true;
@@ -580,14 +568,14 @@ impl RootView {
 
     pub(super) fn remove_custom_plugin(&mut self, id: &str) -> Result<(), String> {
         let home = self.plugins_home();
-        sidebar_plugins::remove_custom_manifest(&home, id)?;
+        sidebar_plugins::remove_custom_manifest(&home, id, plugin_host::builtins())?;
         self.plugins.config.plugins.remove(id);
         self.plugins.url_drafts.remove(id);
         self.plugins.webview.borrow_mut().remove(id);
         if self.plugins.selected.as_deref() == Some(id) {
             self.leave_plugin();
         }
-        self.plugins.descriptors = sidebar_plugins::load_descriptors(&home);
+        self.plugins.descriptors = sidebar_plugins::load_descriptors(&home, plugin_host::builtins());
         self.save_plugins_config()?;
         self.fill.note("削除した");
         Ok(())
@@ -597,8 +585,7 @@ impl RootView {
         let client = self
             .plugins
             .descriptor(id)
-            .and_then(|desc| desc.mcp_client.as_deref())
-            .unwrap_or(id);
+            .and_then(|desc| desc.mcp_client.as_deref());
         self.settings.mcp.select_client(client);
         self.open_settings();
         self.settings.select_page(Page::Sharing);
@@ -658,6 +645,9 @@ impl RootView {
         let (field, target_id) = self.plugins.settings_editing.clone()?;
         match key {
             "enter" => match field {
+                InputField::NativePlugin(id, key) => {
+                    Some(native_plugin(id)?.submit_field(self, key))
+                }
                 InputField::PluginSettingsUrl => {
                     let id = target_id?;
                     let draft = self.plugins.url_draft(&id).to_owned();
@@ -670,6 +660,12 @@ impl RootView {
             },
             "backspace" => {
                 match field {
+                    InputField::NativePlugin(id, key) => {
+                        let plugin = native_plugin(id)?;
+                        let mut text = plugin.field_text(self, key).to_owned();
+                        text.pop();
+                        plugin.set_field_text(self, key, text);
+                    }
                     InputField::PluginSettingsUrl => {
                         if let Some(id) = target_id {
                             if let Some(draft) = self.plugins.url_drafts.get_mut(&id) {
@@ -824,9 +820,9 @@ impl RootView {
         if open {
             let children = visible
                 .into_iter()
-                .map(|desc| match desc.kind {
-                    PluginKind::Hermes => self.render_hermes_group(cx),
-                    PluginKind::WebPage => self.render_web_plugin_sidebar_row(desc, theme, cx),
+                .map(|desc| match native_plugin(&desc.id) {
+                    Some(plugin) => plugin.render_sidebar(self, theme, cx),
+                    None => self.render_web_plugin_sidebar_row(desc, theme, cx),
                 })
                 .collect::<Vec<_>>();
             let body = if pos == SidebarPosition::Bottom {
@@ -1019,15 +1015,16 @@ impl RootView {
         self.visible_sidebar_plugins()
             .into_iter()
             .map(|desc| {
-                if desc.kind == PluginKind::Hermes {
+                if desc.kind == PluginKind::Native {
+                    let initial: String = desc.name.chars().take(1).collect();
                     return super::command_button_with_tooltip(
                         cx,
                         "sidebar.toggle",
-                        "H",
-                        "Hermes · サイドバーを開く",
+                        &initial,
+                        &format!("{} · サイドバーを開く", desc.name),
                         theme,
                     )
-                    .id("hermes-rail")
+                    .id(SharedString::from(format!("{}-rail", desc.id)))
                     .into_any_element();
                 }
                 let id = desc.id.clone();
@@ -2184,10 +2181,10 @@ mod tests {
     ) -> (TmpHome, gpui::Entity<RootView>, &mut gpui::VisualTestContext) {
         let home = TmpHome::new("view");
         let dir = home.0.clone();
-        let (view, cx) = cx.add_window_view(|_, _| {
+        let (view, cx) = cx.add_window_view(|_, cx| {
             let mut root = RootView::with_sessions(sessions);
             root.term_base = Some(dir.clone());
-            root.start_plugins(&dir);
+            root.start_plugins(&dir, cx);
             root
         });
         cx.simulate_resize(gpui::size(px(1100.), px(880.)));

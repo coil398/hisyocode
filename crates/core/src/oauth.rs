@@ -263,11 +263,13 @@ pub fn apps(cfg_google_id: &str, cfg_google_secret: &str) -> OAuthApps {
     }
 }
 
+pub(crate) const NOTION_TOKEN_PREFIXES: &[&str] = &["secret_", "ntn_"];
+
 pub fn find_token(kind: &str) -> String {
     let (keys, prefix): (&[&str], &[&str]) = match kind {
         "notion" => (
             &["NOTION_TOKEN", "NOTION_API_KEY", "HISYOCODE_NOTION_TOKEN"],
-            &["secret_", "ntn_"],
+            NOTION_TOKEN_PREFIXES,
         ),
         "slack" => (
             &["SLACK_TOKEN", "SLACK_USER_TOKEN", "SLACK_BOT_TOKEN", "HISYOCODE_SLACK_TOKEN"],
@@ -291,7 +293,7 @@ pub fn find_token(kind: &str) -> String {
     String::new()
 }
 
-fn take_token(s: &str, prefixes: &[&str]) -> Option<String> {
+pub(crate) fn take_token(s: &str, prefixes: &[&str]) -> Option<String> {
     let t = s.trim().trim_matches(|c| c == '"' || c == '\'');
     for p in prefixes {
         if t.starts_with(p)
