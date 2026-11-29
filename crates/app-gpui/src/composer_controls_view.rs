@@ -154,7 +154,8 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let has_prompt = !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty();
-        let ready = has_prompt
+        let pending = self.queue_key().is_some_and(|key| self.thread_send_pending(&key));
+        let ready = has_prompt && !pending
             && (!self.new_composer()
                 || (!self.fresh_starting
                     && !self.new_thread.cwd.trim().is_empty()
@@ -380,23 +381,27 @@ impl RootView {
                     cx.notify();
                 })),
             )
-            .child(self.render_composer_send(ready, theme, cx))
+            .child(self.render_composer_send(ready, pending, theme, cx))
     }
 
     fn render_composer_send(
         &self,
         ready: bool,
+        pending: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let interrupt = !ready && !self.new_composer() && self.progress_turn().is_some();
-        let (glyph, tooltip, command) = if interrupt {
+        let interrupt = !ready && !pending && !self.new_composer() && self.progress_turn().is_some();
+        let (glyph, tooltip, command) = if pending {
+            (Icon::LoaderCircle, "送信中".to_owned(), "composer.send")
+        } else if interrupt {
             (Icon::Square, "中断".to_owned(), "thread.interrupt")
         } else {
             (Icon::ArrowUp, format!("送信 · {}", keys::plus("Enter")), "composer.send")
         };
         icon_button("composer-send", glyph, tooltip, ButtonVariant::Primary, false, ready || interrupt, theme)
             .debug_selector(|| "composer-send".into())
+            .when(pending, |button| button.debug_selector(|| "composer-send-pending".into()))
             .when(ready || interrupt, |button| {
                 button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                     root.focus_composer();
