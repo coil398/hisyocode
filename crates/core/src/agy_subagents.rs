@@ -23,9 +23,15 @@ pub struct Child {
     pub transcript: Arc<Transcript>,
 }
 
+/// agy は終わった子も ALIVE のまま残すので、これより動きが無ければ終わったとみなす。
+pub const IDLE_AFTER_MS: Timestamp = 5 * 60 * 1000;
+
 impl Child {
-    pub fn status(&self) -> Status {
-        if self.state == "SUBAGENT_STATE_ALIVE" {
+    /// 親が動いていて、子の記録が最近更新されているときだけ実行中とする。
+    pub fn status(&self, now_ms: Timestamp, parent_running: bool) -> Status {
+        let recent = self.transcript.updated_at
+            .is_some_and(|at| now_ms.saturating_sub(at) < IDLE_AFTER_MS);
+        if self.state == "SUBAGENT_STATE_ALIVE" && parent_running && recent {
             Status::Running
         } else {
             Status::Completed
@@ -344,7 +350,11 @@ mod tests {
         assert_eq!(child.id, CHILD);
         assert_eq!(child.role, "Auditor");
         assert_eq!(child.type_name, "research");
-        assert_eq!(child.status(), Status::Running);
+        let fresh = 1_795_824_004_000 + 60_000;
+        assert_eq!(child.status(fresh, true), Status::Running);
+        // agy は終わった子も ALIVE のまま残す。親が止まっているか、しばらく動きが無ければ終わったとみなす。
+        assert_eq!(child.status(fresh, false), Status::Completed);
+        assert_eq!(child.status(1_795_824_004_000 + IDLE_AFTER_MS, true), Status::Completed);
         assert_eq!(child.transcript.model.as_deref(), Some("example-model"));
         assert_eq!(child.transcript.task, "Review the fixtures.");
         assert_eq!(child.transcript.started_at, Some(1_795_824_001_234));
@@ -378,7 +388,7 @@ mod tests {
         )
         .unwrap();
         let updated = reader.read().unwrap();
-        assert_eq!(updated[0].status(), Status::Completed);
+        assert_eq!(updated[0].status(fresh, true), Status::Completed);
         assert_eq!(updated[0].transcript.steps, 6);
         assert_eq!(
             updated[0].transcript.items.last(),

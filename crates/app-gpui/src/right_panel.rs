@@ -749,8 +749,12 @@ impl RootView {
                 });
             rows = rows.child(expandable_subagent(row, key, cx));
         }
+        let parent_running = panel.thread_info(&parent.id.0).is_some_and(|info| matches!(
+            info.status,
+            hisyocode_core::agent::SessionStatus::Running | hisyocode_core::agent::SessionStatus::WaitingApproval,
+        ));
         for child in agy_children {
-            let status = provider_status(child.status());
+            let status = provider_status(child.status(self.sidebar.now_ms, parent_running));
             let transcript = &child.transcript;
             let title = [&child.role, &child.type_name, &child.id].into_iter()
                 .map(|label| label.trim()).find(|label| !label.is_empty()).unwrap_or(&child.id);
@@ -1020,7 +1024,7 @@ mod tests {
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         fs::write(transcript, concat!(
             "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Review fixtures.\"}\n",
-            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"example-model\",\"content\":\"Done.\"}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-28T00:00:02Z\",\"model\":\"example-model\",\"content\":\"Done.\"}\n",
         )).unwrap();
 
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -1043,7 +1047,7 @@ mod tests {
         cx.simulate_click(row_center, gpui::Modifiers::default());
         draw(cx);
         assert!(cx.debug_bounds(DETAIL).is_some());
-        assert_eq!(view.read_with(cx, |root, _| root.right_panel.agy.children[0].status()), subagents::Status::Running);
+        assert_eq!(view.read_with(cx, |root, _| root.right_panel.agy.children[0].status(root.right_panel.agy.children[0].transcript.updated_at.unwrap_or(0), true)), subagents::Status::Running);
 
         set_state("SUBAGENT_STATE_DEAD");
         view.update(cx, |root, cx| {
@@ -1053,7 +1057,7 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds(DETAIL).is_some());
-        assert_eq!(view.read_with(cx, |root, _| root.right_panel.agy.children[0].status()), subagents::Status::Completed);
+        assert_eq!(view.read_with(cx, |root, _| root.right_panel.agy.children[0].status(root.right_panel.agy.children[0].transcript.updated_at.unwrap_or(0), true)), subagents::Status::Completed);
 
         view.update(cx, |root, cx| {
             root.select_key(&ThreadKey("codex/other".into()));
