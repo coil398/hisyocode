@@ -17,6 +17,7 @@ use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ShellChoice, Terminal};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
+use hisyocode_core::ui_prefs::ThreadInfoItem;
 
 use crate::composer::{Attachment, Composer, PromptStash};
 use crate::find::FindBar;
@@ -234,6 +235,28 @@ struct ThreadHeaderUsage {
     lines: Vec<String>,
 }
 
+struct ThreadHeaderData<'a> {
+    session: Option<&'a Session>,
+    remote: Option<(&'a RemotePanel, &'a ThreadId)>,
+    live: Option<&'a hisyocode_core::agent::ThreadInfo>,
+    agent: Option<(&'a str, String)>,
+    limits: Option<&'a hisyocode_core::agent::RateLimitSnapshot>,
+    usage: Option<ThreadHeaderUsage>,
+}
+
+const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 7] = [
+    ("identity", "エージェントと場所", ThreadInfoItem::Identity),
+    ("folder", "フォルダ", ThreadInfoItem::Folder),
+    ("branch", "ブランチ", ThreadInfoItem::Branch),
+    ("changes", "変更（差分を開く）", ThreadInfoItem::Changes),
+    ("editor", "エディタで開く", ThreadInfoItem::Editor),
+    ("model", "モデルとコンテキスト", ThreadInfoItem::Model),
+    ("cost", "費用の内訳", ThreadInfoItem::Cost),
+];
+
+const THREAD_INFO_WIDTH: f32 = 320.;
+const THREAD_INFO_WIDE: f32 = 840.;
+
 impl DetailFollow {
     /// 描画前の位置が下端なら、次のレイアウトでも下端へ送る。
     fn step(&self, key: Option<String>, offset: f32, max: f32) -> bool {
@@ -289,6 +312,7 @@ pub struct RootView {
     pub(crate) models: ModelCatalog,
     thread_actions_open: bool,
     thread_info_open: bool,
+    thread_info_chip_open: bool,
     context_gauge_hovered: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     sidebar_context: Option<(SidebarContext, gpui::Point<gpui::Pixels>)>,
@@ -537,6 +561,7 @@ impl RootView {
             models: ModelCatalog::default(),
             thread_actions_open: false,
             thread_info_open: false,
+            thread_info_chip_open: false,
             context_gauge_hovered: false,
             thread_submenu: None,
             sidebar_context: None,
@@ -4160,6 +4185,7 @@ impl RootView {
             self.tool_expansion_thread = thread;
             self.thread_actions_open = false;
             self.close_thread_info();
+            self.thread_info_chip_open = false;
             self.context_gauge_hovered = false;
             self.expanded_tools.clear();
             self.work_log_expansion.clear();
@@ -5347,35 +5373,17 @@ impl RootView {
         )).into_any_element()
     }
 
-    fn render_thread_header(
-        &self,
-        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
-        content_width: gpui::Pixels,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        if self.displaying_web_plugin() { return self.render_web_plugin_header(cx); }
-        if self.displaying_hermes() { return self.render_hermes_header(cx); }
-        let theme = Theme::current();
+    fn thread_header_data(&self) -> ThreadHeaderData<'_> {
         let remote = self.selected_remote();
-        let session = match remote {
-            Some((remote, thread)) => remote.session(thread),
-            None => self.list.selected_session(),
-        };
-        let Some(title) = session.map(|session| self.presented_title(session)).or_else(|| remote.map(|(_, thread)| thread.0.as_str())) else {
-            return div().into_any_element();
-        };
-        let status = remote.map_or_else(
-            || self.tree_row_status(&ThreadKey::of(session.expect("selected thread")), children),
-            |(remote, thread)| remote.thread_status(thread),
-        );
-        let live_thread = match remote {
+        let session = self.transcript_session();
+        let live = match remote {
             Some((remote, thread)) if remote.connected() => remote.panel.threads.iter().find(|info| &info.thread_id == thread),
             Some(_) => None,
             None => session.and_then(|session| self.live.thread_info(&session.id.0)),
         };
         let agent = session.map(|session| {
             (session_list::runtime_name(&session.agent), session_list::agent_label(&session.agent))
-        }).or_else(|| live_thread.map(|info| {
+        }).or_else(|| live.map(|info| {
             let id = info.provider.as_str();
             (id, crate::live::provider_label(id).to_owned())
         }));
@@ -5387,10 +5395,31 @@ impl RootView {
                 _ => None,
             })
         });
-        let header_usage = session.map(|session| self.thread_header_usage(session, remote, limits));
+        let usage = session.map(|session| self.thread_header_usage(session, remote, limits));
+        ThreadHeaderData { session, remote, live, agent, limits, usage }
+    }
+
+    fn render_thread_header(
+        &self,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        content_width: gpui::Pixels,
+        data: &ThreadHeaderData<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.displaying_web_plugin() { return self.render_web_plugin_header(cx); }
+        if self.displaying_hermes() { return self.render_hermes_header(cx); }
+        let theme = Theme::current();
+        let ThreadHeaderData { session, remote, live, limits, usage, .. } = data;
+        let Some(title) = session.map(|session| self.presented_title(session)).or_else(|| remote.map(|(_, thread)| thread.0.as_str())) else {
+            return div().into_any_element();
+        };
+        let status = remote.map_or_else(
+            || self.tree_row_status(&ThreadKey::of(session.expect("selected thread")), children),
+            |(remote, thread)| remote.thread_status(thread),
+        );
         let can_interrupt = (self.file_view.is_some() || self.progress_turn().is_none())
-            && live_thread.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
-        let can_stop = live_thread.is_some_and(|info| !info.status.is_exited());
+            && live.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
+        let can_stop = live.is_some_and(|info| !info.status.is_exited());
         div()
             .id("detail-header")
             .debug_selector(|| "detail-header".into())
@@ -5404,7 +5433,7 @@ impl RootView {
                         .font_weight(gpui::FontWeight::SEMIBOLD))
                     .child(session_list::status_badge(status, theme))
                     .when(content_width >= px(480.), |header| {
-                        header.children(header_usage.as_ref().and_then(|usage| {
+                        header.children(usage.as_ref().and_then(|usage| {
                             Self::render_context_usage_bar(usage.context?, theme).map(|bar| {
                                 div().id("thread-header-context-usage").relative().flex().items_center().h(px(20.)).flex_shrink_0()
                                     .debug_selector(|| "thread-header-context-usage".into())
@@ -5469,26 +5498,65 @@ impl RootView {
                                 div().absolute().right(px(0.)).top(crate::theme::CONTROL_H)
                                     .child(gpui::anchored().anchor(gpui::Corner::TopRight)
                                         .snap_to_window_with_margin(crate::theme::SP_2)
-                                        .child(self.render_thread_info(session, remote,
-                                            live_thread.map(|info| &info.location), agent, limits, header_usage.as_ref(), cx))),
+                                        .child(self.render_thread_info_options(theme, cx))),
                             ).with_priority(1))
                         })),
             )
             .into_any_element()
     }
 
-    fn render_thread_info(
+    fn render_thread_info_options(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let prefs = &self.fill.prefs.thread_info;
+        let options = std::iter::once(("visible", "フロートを表示", None, prefs.visible))
+            .chain(THREAD_INFO_ITEMS.iter().map(|&(id, label, item)| (id, label, Some(item), !prefs.hidden.contains(&item))));
+        crate::ui::popover_surface(theme).id("thread-info-popover")
+            .debug_selector(|| "thread-info-popover".into())
+            .w(px(240.)).p(crate::theme::SP_3).flex().flex_col().gap_2()
+            .text_size(crate::theme::TEXT_XS)
+            .children(options.map(|(id, label, item, enabled)| {
+                div().flex().items_center().justify_between().gap_2().child(label)
+                    .child(crate::settings::toggle_switch(format!("thread-info-toggle-{id}"), label, enabled, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            let prefs = &mut root.fill.prefs.thread_info;
+                            if let Some(item) = item {
+                                if !prefs.hidden.remove(&item) {
+                                    prefs.hidden.insert(item);
+                                }
+                            } else {
+                                prefs.visible = !prefs.visible;
+                            }
+                            if !prefs.visible || prefs.hidden.contains(&ThreadInfoItem::Branch) {
+                                root.project_git.picker = false;
+                            }
+                            if root.state_writer.is_some() || root.desktop_services {
+                                root.last_error = root.save_ui_preferences().err();
+                            }
+                            cx.notify();
+                        })))
+            }))
+    }
+
+    fn show_thread_info_card(&self) -> bool {
+        let prefs = &self.fill.prefs.thread_info;
+        prefs.visible && THREAD_INFO_ITEMS.iter().any(|(_, _, item)| !prefs.hidden.contains(item))
+            && self.displayed_key().is_some() && self.file_view.is_none()
+            && !self.displaying_hermes() && !self.displaying_web_plugin()
+    }
+
+    fn show_thread_info_cost(&self) -> bool {
+        self.show_thread_info_card() && !self.fill.prefs.thread_info.hidden.contains(&ThreadInfoItem::Cost)
+    }
+
+    fn render_thread_info_card(
         &self,
-        session: Option<&Session>,
-        remote: Option<(&RemotePanel, &ThreadId)>,
-        live_location: Option<&Location>,
-        agent: Option<(&str, String)>,
-        limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
-        header_usage: Option<&ThreadHeaderUsage>,
+        data: &ThreadHeaderData<'_>,
+        max_height: Option<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let ThreadHeaderData { session, remote, live, agent, limits, usage } = data;
+        let visible = |item| !self.fill.prefs.thread_info.hidden.contains(&item);
         let theme = Theme::current();
-        let location = live_location.or_else(|| session.and_then(|session| session.location.as_ref()));
+        let location = live.map(|info| &info.location).or_else(|| session.and_then(|session| session.location.as_ref()));
         let location_name = match remote {
             Some((remote, _)) => location.map_or_else(|| remote.remote.name.clone(), |loc| remote.location_label(loc)),
             None => crate::live::location_label(location.unwrap_or(&Location::Native)),
@@ -5507,24 +5575,27 @@ impl RootView {
                 .or_else(|| session.git.as_ref().and_then(|git| git.branch.as_deref())),
             _ => None,
         };
-        let editor_path = cwd.filter(|_| remote.is_none()).and_then(|cwd| {
+        let editor_path = cwd.filter(|_| remote.is_none() && visible(ThreadInfoItem::Editor)).and_then(|cwd| {
             let project = Self::local_project(cwd, self.composer_location()).ok()?;
             hisyocode_core::project_files::filesystem_root(&project).ok()
         });
-        crate::ui::popover_surface(theme).id("thread-info-popover")
-            .debug_selector(|| "thread-info-popover".into())
-            .w(px(320.)).p(crate::theme::SP_3).flex().flex_col().gap_2()
+        crate::ui::popover_surface(theme).id("thread-info-card")
+            .debug_selector(|| "thread-info-card".into())
+            .w(px(THREAD_INFO_WIDTH)).max_w_full().min_h_0().max_h_full()
+            .when_some(max_height, |card, height| card.max_h(height))
+            .overflow_y_scroll().p(crate::theme::SP_3).flex().flex_col().gap_2()
             .text_size(crate::theme::TEXT_XS)
-            .child(div().flex().items_center().gap_1().min_w_0()
-                .children(agent.and_then(|(id, _)| crate::ui::provider_logo(id, px(14.))))
-                .child(crate::theme::single_line(identity)))
-            .when_some(cwd.filter(|cwd| !cwd.as_os_str().is_empty()), |panel, cwd| {
+            .when(visible(ThreadInfoItem::Identity), |panel| panel.child(div()
+                .debug_selector(|| "thread-info-identity".into()).flex().items_center().gap_1().min_w_0().flex_shrink_0()
+                .children(agent.as_ref().and_then(|(id, _)| crate::ui::provider_logo(id, px(14.))))
+                .child(crate::theme::single_line(identity))))
+            .when_some(cwd.filter(|cwd| visible(ThreadInfoItem::Folder) && !cwd.as_os_str().is_empty()), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
                 let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| display_path(cwd));
                 panel.child(thread_header_context(cx, "chip-cwd", "フォルダ", folder, path, theme))
             })
-            .when_some(branch.filter(|branch| !branch.trim().is_empty()), |panel, branch| {
+            .when_some(branch.filter(|branch| visible(ThreadInfoItem::Branch) && !branch.trim().is_empty()), |panel, branch| {
                 panel.child(div().flex().items_center().gap_2().min_w_0()
                     .child(thread_header_context(cx, "chip-branch", "ブランチ", branch.to_owned(), branch.to_owned(), theme))
                     .when(branches.is_some(), |row| {
@@ -5541,11 +5612,13 @@ impl RootView {
                                 }))))
                     }))
             })
-            .when_some(branches.zip(branch).filter(|_| self.project_git.picker), |panel, (branches, branch)| {
+            .when_some(branches.zip(branch).filter(|_| self.project_git.picker && visible(ThreadInfoItem::Branch)), |panel, (branches, branch)| {
                 panel.child(self.render_branch_picker(branches, branch, cx))
             })
             .when(remote.is_none(), |panel| {
-                let pr = self.render_github_pr_status(theme, cx);
+                let changes = visible(ThreadInfoItem::Changes);
+                let pr = changes.then(|| self.render_github_pr_status(theme, cx)).flatten();
+                let branches = branches.filter(|_| changes);
                 if pr.is_none() && branches.is_none() && editor_path.is_none() {
                     return panel;
                 }
@@ -5554,7 +5627,7 @@ impl RootView {
                         row.child(toolbar_button("thread-info-diff", &format!("変更 {} 件", branches.changed), "差分を開く", theme)
                             .debug_selector(|| "thread-info-diff".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.close_thread_info();
+                                root.project_git.picker = false;
                                 root.show_panel_tab(right_panel::PanelTab::Diff);
                                 cx.notify();
                             })))
@@ -5567,13 +5640,15 @@ impl RootView {
                             })))
                     }))
             })
-            .children(header_usage.and_then(|usage| self.render_header_usage(usage, theme)))
-            .children(header_usage.and_then(|usage| self.render_thread_cost(usage, theme)))
-            .children(limits.into_iter().flat_map(|snapshot| &snapshot.windows)
+            .when(visible(ThreadInfoItem::Model), |panel| panel
+                .children(usage.as_ref().and_then(|usage| self.render_header_usage(usage, theme)))
+                .children(limits.iter().flat_map(|snapshot| &snapshot.windows)
                 .filter(|limit| thread_rate_limit_warning(limit))
                 .map(|limit| div().text_color(rgb(theme.warn)).child(format!(
                     "{} {:.0}% 使用{}", limit.label, limit.used_percent, self.thread_rate_limit_reset(limit),
-                ))))
+                )))))
+            .when(visible(ThreadInfoItem::Cost), |panel| panel
+                .children(usage.as_ref().map(|usage| self.render_thread_cost(usage, theme))))
     }
 
     fn thread_header_usage(
@@ -5663,13 +5738,10 @@ impl RootView {
         })
     }
 
-    fn render_thread_cost(&self, data: &ThreadHeaderUsage, theme: Theme) -> Option<gpui::Div> {
+    fn render_thread_cost(&self, data: &ThreadHeaderUsage, theme: Theme) -> gpui::Div {
         let table = data.breakdown.as_ref().filter(|usage| !usage.models.is_empty());
         let today = self.today_usage().and_then(Self::thread_cost_label);
-        if table.is_none() && today.is_none() {
-            return None;
-        }
-        Some(div().debug_selector(|| "thread-cost".into()).flex().flex_col().gap_1()
+        div().debug_selector(|| "thread-cost".into()).flex().flex_col().gap_1()
             .border_t_1().border_color(rgb(theme.line)).pt_2()
             .when_some(table, |panel, usage| {
                 panel.child(thread_cost_row("モデル", ["入力", "出力", "読込", "書込", "費用"].map(str::to_owned), false))
@@ -5678,13 +5750,14 @@ impl RootView {
                     }))
                     .child(thread_cost_row("合計", thread_cost_values(&usage.total), true)
                         .border_t_1().border_color(rgb(theme.line)).pt_1())
-                    .child(div().flex().justify_between().text_color(rgb(theme.fg[1]))
-                        .child(format!("{} ターン", data.turns))
-                        .when(usage.total.unpriced && usage.total.cost.is_some(), |row| row.child("価格判明分")))
             })
+            .child(div().flex().justify_between().text_color(rgb(theme.fg[1]))
+                .child(format!("{} ターン", data.turns))
+                .when(table.is_some_and(|usage| usage.total.unpriced && usage.total.cost.is_some()),
+                    |row| row.child("価格判明分")))
             .when_some(today, |panel, today| panel.child(
                 div().debug_selector(|| "thread-cost-today".into()).child(format!("今日の合計（全スレッド） {today}"))
-            )))
+            ))
     }
 
     fn render_context_usage_bar(
@@ -6806,8 +6879,12 @@ impl Render for RootView {
         let composer_column = || div().flex().flex_col().w_full().min_w_0().mx_auto()
             .max_w(crate::theme::CHAT_W + crate::theme::SP_4 * 2.).px(crate::theme::SP_4);
         self.resize_project_terminal(window, conversation_width);
+        let show_info = self.show_thread_info_card();
+        let wide_info = show_info && conversation_width >= THREAD_INFO_WIDE;
+        let info_column = if wide_info { THREAD_INFO_WIDTH + f32::from(crate::theme::SP_4) } else { 0. };
+        let transcript_width = (conversation_width - info_column - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none() && !self.displaying_web_plugin())
-            .then(|| self.render_detail(px(content_width), cx));
+            .then(|| self.render_detail(px(transcript_width), cx));
         let (sections, parents, children) = {
             let _span = ui_diagnostics::span("render.sidebar.layout");
             self.sidebar_layout()
@@ -6930,8 +7007,9 @@ impl Render for RootView {
                 view.child(self.render_list(sidebar_width, sections, &parents, &children, cx))
             })
             .when(!self.settings.open && self.usage_page.open, |view| view.child(self.render_usage(cx)))
-            .when(!self.settings.open && !self.usage_page.open, |view| view
-                .child(
+            .when(!self.settings.open && !self.usage_page.open, |view| {
+                let header_data = self.thread_header_data();
+                view.child(
                     div()
                         .flex()
                         .flex_col()
@@ -6942,14 +7020,36 @@ impl Render for RootView {
                         .when(self.new_thread.open, |chat| chat.child(
                             self.render_fresh_chat(content_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
                         .when(!self.new_thread.open, |chat| chat
-                        .child(self.render_thread_header(&children, px(content_width), cx))
+                        .child(self.render_thread_header(&children, px(content_width), &header_data, cx))
                         .child(
                             div().flex().flex_col().flex_1().min_h_0()
                                 .child(div().id("conversation-content").flex().flex_col()
                                     .flex_1().min_h_0().overflow_y_scroll()
                                     .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
                                     .when(self.displaying_web_plugin(), |chat| chat.child(self.render_web_plugin_body(cx)))
-                                    .children(detail)
+                                    .when_some(detail, |chat, detail| {
+                                        chat.child(div().flex().flex_1().min_h_0().min_w_0().overflow_hidden()
+                                            .when(!wide_info, |area| area.flex_col())
+                                            .when(show_info && !wide_info, |area| area.child(
+                                                div().flex().flex_col().items_end().flex_shrink_0().px_4().pt_2()
+                                                    .child(crate::settings::control_button("thread-info-chip",
+                                                        "スレッド情報", self.thread_info_chip_open, theme)
+                                                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                                            root.thread_info_chip_open = !root.thread_info_chip_open;
+                                                            if !root.thread_info_chip_open {
+                                                                root.project_git.picker = false;
+                                                            }
+                                                            cx.notify();
+                                                        })))
+                                                    .when(self.thread_info_chip_open, |stack| stack.pt_2().gap_2()
+                                                        .child(self.render_thread_info_card(&header_data, Some(viewport_height * 0.35), cx))),
+                                            ))
+                                            .child(detail)
+                                            .when(wide_info, |area| area.child(
+                                                div().w(px(info_column)).flex_shrink_0().h_full().min_h_0().pr_4().py_3()
+                                                    .child(self.render_thread_info_card(&header_data, None, cx)),
+                                            )))
+                                    })
                                     .child(self.render_project_terminal(window, cx)))
                                 .when(!self.displaying_web_plugin(), |area| {
                                     area.child(composer_column().relative().min_h_0()
@@ -6990,7 +7090,7 @@ impl Render for RootView {
                     let _span = ui_diagnostics::span("render.right_panel");
                     root.child(self.render_right_panel(tab, panel_width, cx))
                 })
-                .when(self.project_git.picker && !self.thread_info_open, |root| root.child(
+                .when(self.project_git.picker && self.new_thread.open, |root| root.child(
                     div().id("branch-picker-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.project_git.picker = false;
@@ -7012,7 +7112,7 @@ impl Render for RootView {
                             cx.notify();
                         })),
                 ))
-            )
+            })
             .child(self.render_workspace_editor(window, cx))
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
@@ -7226,9 +7326,11 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
-                if root.usage_page.open && !root.settings.open && ticks % 2 == 0 {
+                if !root.settings.open && ticks % 2 == 0 && (root.usage_page.open || root.show_thread_info_cost()) {
                     root.refresh_usage(cx);
-                    cx.notify();
+                    if root.usage_page.open {
+                        cx.notify();
+                    }
                 }
                 root.drive_hermes(cx);
                 if !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view.is_none()
@@ -7362,14 +7464,13 @@ mod tests {
         }
         assert!(cx.debug_bounds("thread-interrupt").is_none());
         assert!(cx.debug_bounds("composer-send").is_some());
-        assert!(cx.debug_bounds("composer-branch").is_none());
-        assert!(cx.debug_bounds("thread-info-diff").is_none());
 
-        let info = cx.debug_bounds("thread-info").unwrap().center();
-        cx.simulate_click(info, gpui::Modifiers::default());
+        let chip = cx.debug_bounds("thread-info-chip").unwrap();
+        assert_eq!(cx.debug_bounds("detail").unwrap().top(), chip.bottom());
+        cx.simulate_click(chip.center(), gpui::Modifiers::default());
         draw(cx);
         let branch = cx.debug_bounds("composer-branch").unwrap().center();
-        assert!(cx.debug_bounds("thread-info-popover").unwrap().contains(&branch));
+        assert!(cx.debug_bounds("thread-info-card").unwrap().contains(&branch));
         assert!(cx.debug_bounds("chip-branch-main").is_some());
 
         cx.simulate_click(branch, gpui::Modifiers::default());
@@ -7379,11 +7480,9 @@ mod tests {
         draw(cx);
         view.read_with(cx, |root, _| {
             assert!(!root.project_git.picker);
-            assert!(root.thread_info_open);
+            assert!(root.thread_info_chip_open);
         });
 
-        cx.simulate_click(branch, gpui::Modifiers::default());
-        draw(cx);
         let diff = cx.debug_bounds("thread-info-diff").unwrap().center();
         cx.simulate_click(diff, gpui::Modifiers::default());
         draw(cx);
@@ -7451,7 +7550,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn thread_info_shows_per_model_cost_and_total(cx: &mut gpui::TestAppContext) {
+    fn thread_info_card_shows_per_model_cost_and_total(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::session::{ReportedUsage, TokenUsage};
         let (_view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("thread-cost", "使用量", TurnStatus::Completed);
@@ -7471,10 +7570,16 @@ mod tests {
             root
         });
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
-        cx.simulate_resize(size(px(1050.), px(640.)));
+        cx.simulate_resize(size(px(1360.), px(640.)));
         draw(cx);
+        assert!(cx.debug_bounds("thread-cost").is_none());
         let info = cx.debug_bounds("thread-info").unwrap().center();
         cx.simulate_click(info, gpui::Modifiers::default());
+        draw(cx);
+        let cost_toggle = cx.debug_bounds("thread-info-toggle-cost").unwrap().center();
+        cx.simulate_click(cost_toggle, gpui::Modifiers::default());
+        draw(cx);
+        cx.simulate_keystrokes("escape");
         draw(cx);
         let table = cx.debug_bounds("thread-cost").unwrap();
         for (model, cost) in [
@@ -7486,6 +7591,52 @@ mod tests {
             assert!(table.contains(&row.center()));
             assert!(row.contains(&cx.debug_bounds(cost).unwrap().center()));
         }
+    }
+
+    #[gpui::test]
+    fn floating_thread_info_reserves_space_and_persists_switches(cx: &mut gpui::TestAppContext) {
+        let home = temp_home("thread-info");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("float-card", "会話", TurnStatus::Completed);
+            row.cwd = Some(home.join("project"));
+            row.turns[0].items.push(TurnItem::AssistantMessage { text: "会話の本文".into() });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+            root.start_state_writer(home.clone());
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(point, gpui::Modifiers::default());
+            draw(cx);
+        };
+        cx.simulate_resize(size(px(1380.), px(650.)));
+        draw(cx);
+        let card = cx.debug_bounds("thread-info-card").unwrap();
+        let detail = cx.debug_bounds("detail").unwrap();
+        assert!(cx.debug_bounds("thread-info-identity").is_some());
+        assert!(cx.debug_bounds("chip-cwd-project").is_some());
+        assert!(cx.debug_bounds("transcript-rows").unwrap().right() <= card.left());
+        assert!(detail.right() <= card.left());
+        assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(cx.debug_bounds("detail").unwrap(), detail);
+
+        click(cx, "thread-info");
+        click(cx, "thread-info-toggle-identity");
+        assert!(cx.debug_bounds("thread-info-card").unwrap().size.height < card.size.height);
+        assert_eq!(cx.debug_bounds("detail").unwrap(), detail);
+        click(cx, "thread-info-toggle-visible");
+        assert!(cx.debug_bounds("detail").unwrap().right() > card.left());
+        assert!(!view.read_with(cx, |root, _| root.show_thread_info_card()));
+        view.update(cx, |root, _| drop(root.state_writer.take()));
+        let saved = hisyocode_core::ui_prefs::load(&home).thread_info;
+        assert!(!saved.visible);
+        assert_eq!(saved.hidden, BTreeSet::from([ThreadInfoItem::Identity, ThreadInfoItem::Cost]));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[gpui::test]
@@ -7527,8 +7678,8 @@ mod tests {
         assert!(header.size.height <= px(44.), "{header:?}");
         assert!(button.top() >= header.top() && button.bottom() <= header.bottom());
         assert!(cx.debug_bounds("thread-info-popover").is_none());
-        assert!(cx.debug_bounds("chip-branch-feature/header").is_none());
-        assert!(cx.debug_bounds("thread-info-model-test-model").is_none());
+        let chip = cx.debug_bounds("thread-info-chip").unwrap();
+        assert_eq!(cx.debug_bounds("detail").unwrap().top(), chip.bottom());
         assert!(cx.debug_bounds("context-usage-bar").is_none());
         assert!(cx.debug_bounds("thread-rate-limit").is_none());
 
@@ -7547,11 +7698,8 @@ mod tests {
         assert!(popover.top() >= button.bottom());
         assert_eq!(popover.right(), button.right());
         assert_eq!(cx.debug_bounds("detail-header").unwrap(), header);
-        let branch = cx.debug_bounds("chip-branch-feature/header").unwrap();
-        assert!(popover.contains(&branch.center()));
-        assert!(popover.contains(&cx.debug_bounds("thread-info-model-test-model").unwrap().center()));
-        assert!(cx.debug_bounds("context-usage-bar").is_some());
-        assert!(cx.debug_bounds("chip-cwd-header-project").is_some());
+        assert!(popover.contains(&cx.debug_bounds("thread-info-toggle-branch").unwrap().center()));
+        assert_eq!(cx.debug_bounds("detail").unwrap().top(), chip.bottom());
 
         cx.simulate_keystrokes("escape");
         draw(cx);
@@ -7567,8 +7715,15 @@ mod tests {
         draw(cx);
         assert!(!view.read_with(cx, |root, _| root.thread_info_open));
 
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.simulate_click(chip.center(), gpui::Modifiers::default());
         draw(cx);
+        let card = cx.debug_bounds("thread-info-card").unwrap();
+        let branch = cx.debug_bounds("chip-branch-feature/header").unwrap();
+        assert!(card.contains(&branch.center()));
+        assert!(card.contains(&cx.debug_bounds("thread-info-model-test-model").unwrap().center()));
+        assert!(cx.debug_bounds("context-usage-bar").is_some());
+        assert!(cx.debug_bounds("chip-cwd-header-project").is_some());
+        assert!(card.bottom() <= cx.debug_bounds("detail").unwrap().top());
         cx.simulate_click(branch.center(), gpui::Modifiers::default());
         draw(cx);
         view.read_with(cx, |root, _| {

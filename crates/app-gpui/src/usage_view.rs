@@ -230,8 +230,9 @@ impl RootView {
             self.refresh_limit_cache(home, cx);
         }
         self.refresh_limit_probes(cx);
+        let show_cost = self.show_thread_info_cost();
         let page = &mut self.usage_page;
-        if !(page.open || self.thread_info_open) || self.settings.open || page.busy || page.limit_cache_loading {
+        if !(page.open || show_cost) || self.settings.open || page.busy || page.limit_cache_loading {
             return;
         }
         let revision = self.refresh.revision;

@@ -735,7 +735,7 @@ impl RefreshState {
 
 enum StateSave {
     Queue(QueueStore),
-    Preferences(hisyocode_core::ui_prefs::UiPrefs),
+    Preferences(Box<hisyocode_core::ui_prefs::UiPrefs>),
 }
 
 pub(super) struct StateWriter {
@@ -805,7 +805,7 @@ impl RootView {
     pub(crate) fn save_ui_preferences(&self) -> Result<(), String> {
         let _span = ui_diagnostics::span("preferences.save");
         if let Some(sender) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
-            sender.send(StateSave::Preferences(self.fill.prefs.clone()))
+            sender.send(StateSave::Preferences(Box::new(self.fill.prefs.clone())))
                 .map_err(|_| "設定を保存できない".into())
         } else {
             hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs)
