@@ -1057,8 +1057,9 @@ impl RootView {
 
     pub(crate) fn open_new_thread(&mut self) -> Result<(), String> {
         self.usage_page.open = false;
+        // 開始中はその画面のまま待つ。エラーではない。
         if self.fresh_starting {
-            return Err("スレッドを開始中".into());
+            return Ok(());
         }
         if self.new_thread.open {
             self.close_overlays();
@@ -1316,8 +1317,9 @@ impl RootView {
 
     pub(crate) fn send_fresh_thread(&mut self, open_new: bool) -> Result<(), String> {
         self.composer.message()?;
+        // 前の送信でスレッドを開始している途中。下書きは残し、エラーにはしない。
         if self.fresh_starting {
-            return Err("スレッドを開始中".into());
+            return Ok(());
         }
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -2021,7 +2023,9 @@ mod tests {
         root.type_text("接続先へ送る");
         root.dispatch("composer.send").unwrap();
         assert!(root.fresh_starting);
-        assert!(root.dispatch("composer.send").is_err());
+        // 開始中にもう一度送っても二重には始めず、エラーも出さない。
+        root.dispatch("composer.send").unwrap();
+        assert!(root.last_error.is_none());
         let job = root.remote_job.take().unwrap();
         job().unwrap()(&mut root).unwrap();
         let [start, send] = server.join().unwrap();

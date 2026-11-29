@@ -410,9 +410,32 @@ fn wait_for_previous_app() {
     }
 }
 
+/// 更新で exe のアイコンが変わっても、タスクバーとスタートメニューのショートカットは
+/// 古い絵を覚えているので、Explorer に読み直させる。
+#[cfg(windows)]
+fn refresh_shell_icons() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW,
+    };
+    let mut items: Vec<std::path::PathBuf> = std::env::current_exe().into_iter().collect();
+    if let Some(appdata) = std::env::var_os("APPDATA").map(std::path::PathBuf::from) {
+        items.push(appdata.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\hisyocode.lnk"));
+        items.push(appdata.join(r"Microsoft\Windows\Start Menu\Programs\hisyocode.lnk"));
+    }
+    for item in items.iter().filter(|item| item.exists()) {
+        let wide: Vec<u16> = item.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, wide.as_ptr().cast(), std::ptr::null()) };
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
+}
+
 pub fn cleanup_backups() {
     #[cfg(windows)]
-    wait_for_previous_app();
+    if std::env::var_os("HISYOCODE_UPDATE_PARENT").is_some() {
+        wait_for_previous_app();
+        refresh_shell_icons();
+    }
     let (Some(platform), Ok(exe)) = (Platform::current(), std::env::current_exe()) else {
         return;
     };
