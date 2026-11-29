@@ -413,6 +413,7 @@ impl RootView {
             )
             .text_color(rgb(color))
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.thread_info_open = false;
                 root.show_panel_tab(PanelTab::Pull);
                 root.show_github_detail(Query::Pull(number), cx);
             }))
