@@ -1,7 +1,11 @@
 //! Actions shared by the thread header and sidebar context menu.
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui::prelude::*;
-use gpui::{ClickEvent, Context, Pixels, Point, Window, div, px, rgb};
+use gpui::{
+    AvailableSpace, Bounds, ClickEvent, Context, Pixels, Point, Window, canvas, div, point, px, rgb, size,
+};
 use hisyocode_core::agent::{Capabilities, ProviderId, StartParams, ThreadId};
 use hisyocode_core::handoff::{self, Budget};
 use hisyocode_core::session::TurnItem;
@@ -10,6 +14,9 @@ use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 use super::{PendingConfirm, RootView, Theme, keys};
 
 type MenuAction = (&'static str, &'static str);
+
+const MENU_WIDTH: Pixels = px(252.);
+const SUBMENU_GAP: Pixels = px(4.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ThreadSubmenu {
@@ -158,7 +165,7 @@ impl RootView {
     pub(super) fn render_thread_actions(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div().absolute().right(px(0.)).top(px(32.))
             .when_some(self.displayed_key(), |menu, key| {
-                menu.child(self.thread_menu(&key, self.thread_menu_items(&key), true, theme, cx))
+                menu.child(self.thread_menu(&key, self.thread_menu_items(&key), theme, cx))
             })
     }
 
@@ -169,8 +176,7 @@ impl RootView {
             let items = self.thread_menu_items(key);
             let groups = if items.pr.is_empty() { 1 } else { 2 };
             let height = px((items.primary.len() + groups) as f32 * 28. + 20.);
-            let left = position.x.min(viewport.width - px(256.)).max(px(4.));
-            let open_left = left + px(520.) > viewport.width && left >= px(256.);
+            let left = position.x.min(viewport.width - MENU_WIDTH - px(4.)).max(px(4.));
             layer.absolute().inset_0()
                 .child(div().id("thread-context-backdrop").absolute().inset_0().occlude()
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -184,12 +190,12 @@ impl RootView {
                 .child(div().absolute()
                     .left(left)
                     .top(position.y.min(viewport.height - height).max(px(4.)))
-                    .child(self.thread_menu(key, items, open_left, theme, cx)))
+                    .child(self.thread_menu(key, items, theme, cx)))
         })
     }
 
     fn thread_menu(
-        &self, key: &ThreadKey, items: ThreadMenu, open_left: bool, theme: Theme, cx: &mut Context<Self>,
+        &self, key: &ThreadKey, items: ThreadMenu, theme: Theme, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let shortcuts = keys::shortcut_labels(self.focus.name());
         let mut action = |(command, label): MenuAction| {
@@ -206,40 +212,93 @@ impl RootView {
                     cx.notify();
                 }))
         };
-        let primary = thread_menu_surface("thread-menu", theme)
-            .children(items.primary.into_iter().map(&mut action))
-            .child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line)));
-        let submenu = match self.thread_submenu {
-            Some(ThreadSubmenu::Pr) => Some(items.pr.as_slice()),
-            Some(ThreadSubmenu::Other) => Some(items.other.as_slice()),
-            None => None,
-        };
-        let flyout = submenu.map(|actions| {
-            thread_menu_surface("thread-submenu", theme)
-                .max_h(px(490.))
-                .overflow_y_scroll()
-                .children(actions.iter().copied().map(&mut action))
-        });
-        let mut primary = primary;
-        for (group, id, label) in [
+        let groups = [
             (ThreadSubmenu::Pr, "thread-menu-pr", "PR"),
             (ThreadSubmenu::Other, "thread-menu-other", "その他"),
-        ] {
-            if group == ThreadSubmenu::Pr && items.pr.is_empty() {
-                continue;
-            }
+        ];
+        let groups = if items.pr.is_empty() { &groups[1..] } else { &groups[..] };
+        let group_count = groups.len();
+        let group_rows = Rc::new(Cell::new([Bounds::default(); 2]));
+        let mut primary = thread_menu_surface(theme)
+            .on_children_prepainted({
+                let group_rows = group_rows.clone();
+                move |bounds, _, _| {
+                    let mut rows = [Bounds::default(); 2];
+                    rows[..group_count].copy_from_slice(&bounds[bounds.len() - group_count..]);
+                    group_rows.set(rows);
+                }
+            })
+            .id("thread-menu")
+            .debug_selector(|| "thread-menu".into())
+            .children(items.primary.into_iter().map(&mut action))
+            .child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line)));
+
+        for &(group, id, label) in groups {
             primary = primary.child(thread_menu_row(id, label, theme)
+                .debug_selector(move || id.into())
                 .when(self.thread_submenu == Some(group), |row| row.bg(rgb(theme.bg[2])))
-                .child(div().text_color(rgb(theme.fg[1])).child(if open_left { "‹" } else { "›" }))
+                .on_hover(cx.listener(move |root, hovered: &bool, _, cx| {
+                    if *hovered && root.thread_submenu != Some(group) {
+                        root.thread_submenu = Some(group);
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.thread_submenu = if root.thread_submenu == Some(group) { None } else { Some(group) };
+                    root.thread_submenu = Some(group);
                     cx.notify();
                 })));
         }
-        div().relative().child(primary).when_some(flyout, |menu, flyout| {
-            menu.child(div().absolute().top(px(0.)).left(px(if open_left { -256. } else { 256. }))
-                .child(gpui::anchored().snap_to_window_with_margin(px(4.)).child(flyout)))
-        })
+
+        let flyout = groups.iter().position(|(group, _, _)| self.thread_submenu == Some(*group))
+            .map(|index| {
+                let actions = match groups[index].0 {
+                    ThreadSubmenu::Pr => items.pr,
+                    ThreadSubmenu::Other => items.other,
+                };
+                let menu = thread_menu_surface(theme).id("thread-submenu")
+                    .debug_selector(|| "thread-submenu".into())
+                    .overflow_y_scroll()
+                    .children(actions.into_iter().map(&mut action));
+                (index, menu)
+            });
+
+        // 親メニューの計測後に、矢印とサブメニューを重ねて描く。
+        let overlay = canvas(move |parent, window, cx| {
+            let viewport = window.viewport_size();
+            let width = MENU_WIDTH.min(viewport.width);
+            let right = parent.right() + SUBMENU_GAP;
+            let opens_right = right + width <= viewport.width;
+            let rows = group_rows.get();
+            let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+            let mut elements = Vec::new();
+            let chevron = if opens_right { "›" } else { "‹" };
+            for row in &rows[..group_count] {
+                let mut arrow = div().w(row.size.width).h(row.size.height).px_2()
+                    .flex().items_center().justify_end().text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1])).child(chevron)
+                    .debug_selector(move || chevron.into())
+                    .into_any_element();
+                arrow.prepaint_as_root(row.origin, space, window, cx);
+                elements.push(arrow);
+            }
+            if let Some((index, menu)) = flyout {
+                let mut menu = menu.w(width).max_h(viewport.height.min(px(490.))).into_any_element();
+                let measured = menu.layout_as_root(space, window, cx);
+                let left = parent.left() - SUBMENU_GAP - measured.width;
+                let x = if opens_right { right } else { left };
+                menu.prepaint_at(point(
+                    x.clamp(px(0.), (viewport.width - measured.width).max(px(0.))),
+                    rows[index].top().clamp(px(0.), (viewport.height - measured.height).max(px(0.))),
+                ), window, cx);
+                elements.push(menu);
+            }
+            elements
+        }, |_, elements, window, cx| {
+            for mut element in elements {
+                element.paint(window, cx);
+            }
+        });
+        div().relative().w(MENU_WIDTH).child(primary).child(overlay.absolute().inset_0())
     }
 
     pub(crate) fn can_export_thread(&self) -> bool {
@@ -344,8 +403,8 @@ impl RootView {
     }
 }
 
-fn thread_menu_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    div().id(id).occlude().flex().flex_col().w(px(252.)).p_1().rounded(crate::theme::R_MD)
+fn thread_menu_surface(theme: Theme) -> gpui::Div {
+    div().occlude().flex().flex_col().w(MENU_WIDTH).p_1().rounded(crate::theme::R_MD)
         .bg(rgb(theme.card)).border_1().border_color(rgb(theme.line_strong))
         .text_size(crate::theme::TEXT_XS)
 }
@@ -365,6 +424,85 @@ fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[gpui::test]
+    fn header_submenu_flips_with_the_measured_parent_position(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let row = super::super::tests::session("header-menu", "会話", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.fill.prefs.right_panel.open = false;
+            root
+        });
+        cx.simulate_resize(size(px(1750.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let trigger = cx.debug_bounds("thread-actions").unwrap();
+        cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("›").is_some());
+        assert!(cx.debug_bounds("thread-submenu").is_none());
+
+        let row = cx.debug_bounds("thread-menu-other").unwrap();
+        cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let parent = cx.debug_bounds("thread-menu").unwrap();
+        let submenu = cx.debug_bounds("thread-submenu").unwrap();
+        assert_eq!(submenu.left(), parent.right() + SUBMENU_GAP);
+        assert_eq!(submenu.top(), row.top());
+        assert!(submenu.right() <= px(1750.));
+
+        cx.simulate_resize(size(px(1000.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let parent = cx.debug_bounds("thread-menu").unwrap();
+        let row = cx.debug_bounds("thread-menu-other").unwrap();
+        let submenu = cx.debug_bounds("thread-submenu").unwrap();
+        assert!(parent.right() + SUBMENU_GAP + submenu.size.width > px(1000.));
+        assert_eq!(submenu.right() + SUBMENU_GAP, parent.left());
+        assert_eq!(submenu.top(), row.top());
+        assert!(submenu.left() >= px(0.));
+        assert!(cx.debug_bounds("‹").is_some());
+    }
+
+    #[gpui::test]
+    fn sidebar_submenu_stays_inside_a_short_narrow_window(cx: &mut gpui::TestAppContext) {
+        let mut row = super::super::tests::session("sidebar-menu", "会話", TurnStatus::Completed);
+        row.cwd = Some(std::env::temp_dir());
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.sidebar.collapsed = false;
+            root
+        });
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let trigger = cx.debug_bounds("thread-codex/sidebar-menu").unwrap();
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: trigger.center(),
+            button: gpui::MouseButton::Right,
+            click_count: 1,
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let row = cx.debug_bounds("thread-menu-pr").unwrap();
+        cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let parent = cx.debug_bounds("thread-menu").unwrap();
+        let submenu = cx.debug_bounds("thread-submenu").unwrap();
+        assert_eq!(submenu.left(), parent.right() + SUBMENU_GAP);
+        assert_eq!(submenu.top(), row.top());
+
+        let row = cx.debug_bounds("thread-menu-other").unwrap();
+        cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(cx.debug_bounds("thread-submenu").unwrap().top(), row.top());
+        let viewport = size(px(480.), px(320.));
+        cx.simulate_resize(viewport);
+        cx.update(|window, cx| window.draw(cx).clear());
+        let submenu = cx.debug_bounds("thread-submenu").unwrap();
+        assert!(submenu.left() >= px(0.) && submenu.right() <= viewport.width);
+        assert!(submenu.top() >= px(0.) && submenu.bottom() <= viewport.height);
+        assert!(submenu.top() < cx.debug_bounds("thread-menu-other").unwrap().top());
+        assert!(cx.debug_bounds("‹").is_some());
+    }
 
     #[test]
     fn context_menu_updates_the_clicked_row_and_tracks_its_state() {

@@ -5463,6 +5463,7 @@ impl RootView {
                     .child(div().relative().flex_shrink_0()
                         .child(icon_button("thread-actions", Icon::Ellipsis, "スレッドの操作",
                             ButtonVariant::Ghost, self.thread_actions_open, true, theme)
+                            .debug_selector(|| "thread-actions".into())
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 let _ = this.dispatch("detail.actions");
                                 this.ensure_focus(cx).focus(window);
