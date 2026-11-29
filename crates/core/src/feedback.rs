@@ -346,7 +346,7 @@ pub fn diagnostics() -> String {
     let agents = crate::scan::last_list();
     let running = agents.iter().filter(|s| s.status == "running").count();
     let waiting = agents.iter().filter(|s| s.status == "waiting").count();
-    let logs = crate::dlog::tail(32);
+    let logs = crate::dlog::feedback_tail(32);
     let mut s = format!(
         "---\nhisyocode {v}\nエージェント {} · 実行中 {running} · 待ち {waiting}\n",
         agents.len()

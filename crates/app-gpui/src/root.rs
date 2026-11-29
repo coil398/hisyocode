@@ -7491,12 +7491,16 @@ impl Render for RootView {
                 this.finish_project_files_drag();
                 cx.notify();
             }))
-            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _window, _| {
+                #[cfg(windows)]
+                this.log_ime_key("gpui.key_up", &event.keystroke, false, _window);
                 if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
                     this.ime_cancel_key_up();
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                #[cfg(windows)]
+                this.log_ime_key("gpui.key_down", &event.keystroke, event.is_held, window);
                 let input = this.platform_input_target(window);
                 let focus = this.focus;
                 this.reset_text_caret();

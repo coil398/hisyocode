@@ -60,6 +60,48 @@ impl Drop for ImeDispatchGuard<'_> {
 }
 
 #[cfg(any(windows, test))]
+thread_local! {
+    static IME_DISPATCH: std::cell::Cell<ImeDispatch> = const { std::cell::Cell::new(ImeDispatch::Idle) };
+}
+
+fn native_ime_edit() -> bool {
+    #[cfg(any(windows, test))]
+    {
+        IME_DISPATCH.get() == ImeDispatch::Native
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn ime_text_profile(text: &str) -> (String, Option<&str>) {
+    let mut classes = [false; 7];
+    for ch in text.chars() {
+        let class = match ch {
+            ch if ch.is_ascii_alphanumeric() => 0,
+            '・' | 'ー' | '･' | 'ｰ' => 6,
+            '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}'
+            | '\u{1aff0}'..='\u{1b16f}' => 1,
+            '々' | '〇' | '〻' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ffff}' | '\u{30000}'..='\u{3347f}' => 2,
+            ch if ch.is_alphanumeric() => 3,
+            ch if ch.is_control() => 4,
+            ch if ch.is_whitespace() => 5,
+            _ => 6,
+        };
+        classes[class] = true;
+    }
+    let symbols = (classes == [false, false, false, false, false, false, true]).then_some(text);
+    let names = ["ascii_alnum", "kana", "kanji", "other_alnum", "control", "space", "symbol"];
+    let names = names.into_iter().zip(classes)
+        .filter_map(|(name, present)| present.then_some(name))
+        .collect::<Vec<_>>().join(",");
+    (names, symbols)
+}
+
+#[cfg(any(windows, test))]
 #[derive(Default)]
 struct ComposerImeState {
     focused: bool,
@@ -96,30 +138,28 @@ impl ComposerImeState {
 
 #[cfg(windows)]
 mod windows_ime {
-    use std::cell::Cell;
-
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{
-            Input::Ime::{
-                ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, CPS_COMPLETE,
-                IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
-                IMN_SETCONVERSIONMODE, IMN_SETOPENSTATUS, NI_CLOSECANDIDATE, NI_COMPOSITIONSTR,
+            Input::{
+                Ime::{
+                    ImmGetContext, ImmGetVirtualKey, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, CPS_COMPLETE,
+                    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
+                    IMN_SETCONVERSIONMODE, IMN_SETOPENSTATUS, NI_CLOSECANDIDATE, NI_COMPOSITIONSTR,
+                },
+                KeyboardAndMouse::*,
             },
             Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 WM_CHAR, WM_DEADCHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-                WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
+                WM_IME_KEYDOWN, WM_IME_KEYUP, WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION,
+                WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     };
 
-    use super::{CompositionEndKind, ImeDispatch, ImeDispatchGuard, Window};
-
-    thread_local! {
-        static DISPATCH: Cell<ImeDispatch> = const { Cell::new(ImeDispatch::Idle) };
-    }
+    use super::{CompositionEndKind, ImeDispatchGuard, Window, IME_DISPATCH};
 
     pub(super) fn install(window: &Window) -> Option<HWND> {
         let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
@@ -130,12 +170,8 @@ mod windows_ime {
         (unsafe { SetWindowSubclass(hwnd, Some(ime_window_proc), 0, 0) } != 0).then_some(hwnd)
     }
 
-    pub(super) fn native_dispatch() -> bool {
-        DISPATCH.get() == ImeDispatch::Native
-    }
-
     pub(super) fn end(hwnd: HWND, kind: Option<CompositionEndKind>, reason: &str) {
-        DISPATCH.with(|state| {
+        IME_DISPATCH.with(|state| {
             let Some(_guard) = ImeDispatchGuard::app_end(state) else { return };
             let mut candidates = 0;
             unsafe { GetWindowSubclass(hwnd, Some(ime_window_proc), 0, &mut candidates) };
@@ -192,6 +228,55 @@ mod windows_ime {
         hisyocode_core::dlog::kv("ime.msg", &[("message", name), ("flags", &format!("{flags:#x}"))]);
     }
 
+    fn key_label(vk: u16) -> &'static str {
+        match vk {
+            VK_RETURN => "enter",
+            VK_ESCAPE => "escape",
+            VK_TAB => "tab",
+            VK_BACK => "backspace",
+            VK_DELETE => "delete",
+            VK_SPACE => "space",
+            VK_UP => "up",
+            VK_DOWN => "down",
+            VK_LEFT => "left",
+            VK_RIGHT => "right",
+            VK_HOME => "home",
+            VK_END => "end",
+            VK_PRIOR => "pageup",
+            VK_NEXT => "pagedown",
+            VK_SHIFT | VK_CONTROL | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_LCONTROL
+            | VK_RCONTROL | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN => "modifier",
+            VK_PROCESSKEY => "ime_processed",
+            VK_PACKET => "packet",
+            0x30..=0x39 | 0x60..=0x69 => "digit",
+            0x41..=0x5a => "letter",
+            _ => "other",
+        }
+    }
+
+    fn log_key(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, candidates: usize) {
+        let name = match message {
+            WM_KEYDOWN => "WM_KEYDOWN",
+            WM_KEYUP => "WM_KEYUP",
+            WM_SYSKEYDOWN => "WM_SYSKEYDOWN",
+            WM_SYSKEYUP => "WM_SYSKEYUP",
+            WM_IME_KEYDOWN => "WM_IME_KEYDOWN",
+            WM_IME_KEYUP => "WM_IME_KEYUP",
+            _ => unreachable!(),
+        };
+        let vk = wparam as u16;
+        let original = if vk == VK_PROCESSKEY && matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            key_label(unsafe { ImmGetVirtualKey(hwnd) } as u16)
+        } else {
+            ""
+        };
+        hisyocode_core::dlog::kv("ime.key", &[
+            ("message", name), ("event", key_label(vk)), ("original", original),
+            ("held", if lparam & (1 << 30) != 0 { "1" } else { "0" }),
+            ("candidates", &format!("{candidates:#x}")),
+        ]);
+    }
+
     unsafe extern "system" fn ime_window_proc(
         hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, candidates: usize,
     ) -> LRESULT {
@@ -202,7 +287,7 @@ mod windows_ime {
                 }
                 WM_IME_STARTCOMPOSITION => {
                     log_message("WM_IME_STARTCOMPOSITION", lparam);
-                    if !DISPATCH.get().forwards_text() {
+                    if !IME_DISPATCH.get().forwards_text() {
                         return 0;
                     }
                 }
@@ -210,9 +295,7 @@ mod windows_ime {
                     let mask = lparam as u32 as usize;
                     let (name, open) = match wparam as u32 {
                         IMN_OPENCANDIDATE => ("IMN_OPENCANDIDATE", candidates | mask),
-                        IMN_CHANGECANDIDATE if candidates | mask != candidates => {
-                            ("IMN_CHANGECANDIDATE", candidates | mask)
-                        }
+                        IMN_CHANGECANDIDATE => ("IMN_CHANGECANDIDATE", candidates | mask),
                         IMN_CLOSECANDIDATE => ("IMN_CLOSECANDIDATE", candidates & !mask),
                         IMN_SETCONVERSIONMODE => ("IMN_SETCONVERSIONMODE", candidates),
                         IMN_SETOPENSTATUS => ("IMN_SETOPENSTATUS", candidates),
@@ -229,16 +312,22 @@ mod windows_ime {
                         ]);
                     }
                 }
-                WM_IME_COMPOSITION | WM_IME_CHAR => {
-                    return DISPATCH.with(|state| {
+                WM_IME_COMPOSITION | WM_IME_CHAR | WM_CHAR | WM_DEADCHAR => {
+                    let name = match message {
+                        WM_IME_COMPOSITION => "WM_IME_COMPOSITION",
+                        WM_IME_CHAR => "WM_IME_CHAR",
+                        WM_CHAR => "WM_CHAR",
+                        _ => "WM_DEADCHAR",
+                    };
+                    log_message(name, if message == WM_IME_COMPOSITION { lparam } else { 0 });
+                    return IME_DISPATCH.with(|state| {
                         let Some(_guard) = ImeDispatchGuard::native(state) else { return 0 };
                         DefSubclassProc(hwnd, message, wparam, lparam)
                     });
                 }
-                WM_CHAR | WM_DEADCHAR if !DISPATCH.get().forwards_text() => return 0,
                 WM_IME_ENDCOMPOSITION => {
                     log_message("WM_IME_ENDCOMPOSITION", lparam);
-                    return DISPATCH.with(|state| {
+                    return IME_DISPATCH.with(|state| {
                         let native = ImeDispatchGuard::native(state);
                         let result = DefSubclassProc(hwnd, message, wparam, lparam);
                         if native.is_some() {
@@ -247,6 +336,9 @@ mod windows_ime {
                         }
                         result
                     });
+                }
+                WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_IME_KEYDOWN | WM_IME_KEYUP => {
+                    log_key(hwnd, message, wparam, lparam, candidates);
                 }
                 _ => {}
             }
@@ -1406,10 +1498,15 @@ impl RootView {
     }
 
     fn note_composition_end(&mut self, field: InputField, kind: CompositionEndKind, cx: &Context<Self>) {
+        let native = native_ime_edit();
         if field == InputField::Composer {
-            hisyocode_core::dlog::kv("ime.end", &[("end", &format!("{kind:?}"))]);
+            hisyocode_core::dlog::kv("ime.end", &[
+                ("end", &format!("{kind:?}")), ("native", if native { "1" } else { "0" }),
+            ]);
         }
-        self.text_input.composition_ended = Some(CompositionEnd {
+        // Windows GPUI filters VK_PROCESSKEY before dispatching command keys.
+        // A native result can also come from a click or a different typing key.
+        self.text_input.composition_ended = (!native).then(|| CompositionEnd {
             field,
             focus: self.focus,
             kind,
@@ -1502,6 +1599,55 @@ impl RootView {
         let (current, selected, marked) = self.current_input(field);
         let range = utf16.map(|range| byte_range(current, range)).or(marked).unwrap_or_else(|| selected.range());
         replace_range(current, range, text)
+    }
+
+    #[cfg(windows)]
+    fn log_ime_edit(
+        &self, call: &str, target: Option<InputField>, range: Option<&Range<usize>>,
+        selected: Option<&Range<usize>>, inserted: &str,
+    ) {
+        let (selection, marked) = target.map_or((None, None), |field| {
+            let (text, selection, marked) = self.current_input(field);
+            (Some(utf16_range(text, selection.range())), marked.map(|range| utf16_range(text, range)))
+        });
+        let (classes, symbols) = ime_text_profile(inserted);
+        let target = format!("{target:?}");
+        let range = format!("{range:?}");
+        let selected = format!("{selected:?}");
+        let marked = format!("{marked:?}");
+        let selection = format!("{selection:?}");
+        let bytes = inserted.len().to_string();
+        let units = inserted.encode_utf16().count().to_string();
+        let mut fields = vec![
+            ("call", call), ("field", &target), ("range_utf16", &range),
+            ("new_selection_utf16", &selected), ("marked_utf16", &marked),
+            ("selection_utf16", &selection), ("inserted_bytes", &bytes),
+            ("inserted_utf16", &units), ("classes", &classes),
+            ("native", if native_ime_edit() { "1" } else { "0" }),
+        ];
+        if let Some(symbols) = symbols {
+            fields.push(("symbols", symbols));
+        }
+        hisyocode_core::dlog::kv("ime.input", &fields);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn log_ime_key(
+        &self, event: &str, keystroke: &gpui::Keystroke, held: bool, window: &Window,
+    ) {
+        let Some(field) = self.platform_input_target(window) else { return };
+        // Only command-key names go in the log.
+        let label = match keystroke.key.as_str() {
+            key @ ("enter" | "escape" | "tab" | "backspace" | "delete" | "space"
+                | "up" | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown") => key,
+            _ => "other",
+        };
+        hisyocode_core::dlog::kv("ime.key", &[
+            ("message", event), ("event", label), ("field", &format!("{field:?}")),
+            ("held", if held { "1" } else { "0" }),
+            ("modifiers", &format!("{:?}", keystroke.modifiers)),
+            ("composing", if self.is_composing() { "1" } else { "0" }),
+        ]);
     }
 
     pub fn type_text(&mut self, text: &str) {
@@ -2092,7 +2238,13 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let (text, _, _) = self.current_input(self.platform_input_target(window)?);
+        let target = self.platform_input_target(window);
+        #[cfg(windows)]
+        hisyocode_core::dlog::kv("ime.input", &[
+            ("call", "text_for_range"), ("field", &format!("{target:?}")),
+            ("range_utf16", &format!("{range:?}")),
+        ]);
+        let (text, _, _) = self.current_input(target?);
         let bytes = byte_range(text, range);
         *actual = Some(utf16_range(text, bytes.clone()));
         Some(text[bytes].to_owned())
@@ -2104,11 +2256,21 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let (text, selection, _) = self.current_input(self.platform_input_target(window)?);
-        Some(UTF16Selection {
-            range: utf16_range(text, selection.range()),
-            reversed: selection.head.byte < selection.anchor,
-        })
+        let target = self.platform_input_target(window);
+        let result = target.map(|field| {
+            let (text, selection, _) = self.current_input(field);
+            UTF16Selection {
+                range: utf16_range(text, selection.range()),
+                reversed: selection.head.byte < selection.anchor,
+            }
+        });
+        #[cfg(windows)]
+        hisyocode_core::dlog::kv("ime.input", &[
+            ("call", "selected_text_range"), ("field", &format!("{target:?}")),
+            ("range_utf16", &format!("{:?}", result.as_ref().map(|selection| &selection.range))),
+            ("reversed", if result.as_ref().is_some_and(|selection| selection.reversed) { "1" } else { "0" }),
+        ]);
+        result
     }
 
     fn marked_text_range(
@@ -2116,12 +2278,20 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let value = self.composition_for(self.platform_input_target(window))?;
-        Some(utf16_range(&value.text, value.marked.clone()))
+        let target = self.platform_input_target(window);
+        let result = self.composition_for(target).map(|value| utf16_range(&value.text, value.marked.clone()));
+        #[cfg(windows)]
+        hisyocode_core::dlog::kv("ime.input", &[
+            ("call", "marked_text_range"), ("field", &format!("{target:?}")),
+            ("range_utf16", &format!("{result:?}")),
+        ]);
+        result
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.platform_input_target(window);
+        #[cfg(windows)]
+        self.log_ime_edit("unmark_text", target, None, None, "");
         if let Some(value) = self.text_input.composition.take() {
             if Some(value.field) == target {
                 self.text_input.notify_ime_end(Some(CompositionEndKind::Commit), "unmark_text");
@@ -2139,14 +2309,16 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(field) = self.platform_input_target(window) {
+        let target = self.platform_input_target(window);
+        #[cfg(windows)]
+        self.log_ime_edit("replace_text_in_range", target, range.as_ref(), None, text);
+        if let Some(field) = target {
             if range.is_none() && text.is_empty() {
                 if self.composition_for(Some(field)).is_some() {
                     self.cancel_composition(field, cx);
                     return;
                 }
-                #[cfg(windows)]
-                if windows_ime::native_dispatch() {
+                if native_ime_edit() {
                     // An IMM end/cancel with no preedit must leave ordinary selection alone.
                     return;
                 }
@@ -2173,7 +2345,10 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.platform_input_target(window) else {
+        let target = self.platform_input_target(window);
+        #[cfg(windows)]
+        self.log_ime_edit("replace_and_mark_text_in_range", target, range.as_ref(), selected.as_ref(), text);
+        let Some(field) = target else {
             return;
         };
         if text.is_empty() {
@@ -2216,7 +2391,13 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let field = self.platform_input_target(window)?;
+        let target = self.platform_input_target(window);
+        #[cfg(windows)]
+        hisyocode_core::dlog::kv("ime.input", &[
+            ("call", "bounds_for_range"), ("field", &format!("{target:?}")),
+            ("range_utf16", &format!("{range:?}")),
+        ]);
+        let field = target?;
         let painted = self
             .text_input
             .painted
@@ -2258,10 +2439,15 @@ impl EntityInputHandler for RootView {
             start.y = start.y.clamp(px(0.), (win.height - line_height).max(px(0.)));
             end.x = end.x.clamp(start.x, win.width);
         }
-        Some(Bounds::new(
+        let result = Bounds::new(
             start,
             size((end.x - start.x).max(px(1.)), line_height),
-        ))
+        );
+        #[cfg(windows)]
+        hisyocode_core::dlog::kv("ime.bounds", &[
+            ("bounds", &format!("{result:?}")), ("scale", &window.scale_factor().to_string()),
+        ]);
+        Some(result)
     }
 
     fn character_index_for_point(
@@ -2415,6 +2601,147 @@ mod tests {
         assert_eq!(state.sync(true, true, "編集中のキュー", false), Some("draft_changed"));
         assert_eq!(state.sync(false, false, "別の下書き", false), Some("composer_blur"));
         assert_eq!(state.sync(false, false, "", false), None);
+    }
+
+    #[test]
+    fn ime_diagnostics_include_punctuation_but_redact_text() {
+        let symbols = "？！、。「」（）・ー～『』【】🙂";
+        assert_eq!(ime_text_profile(symbols), ("symbol".into(), Some(symbols)));
+        for (text, classes) in [
+            ("A？9", "ascii_alnum,symbol"),
+            ("かなカナｶﾅ\u{3099}ー", "kana,symbol"),
+            ("漢字𠮷。", "kanji,symbol"),
+            ("Ａ９é", "other_alnum"),
+            ("？ \n", "control,space,symbol"),
+            ("", ""),
+        ] {
+            assert_eq!(ime_text_profile(text), (classes.into(), None));
+        }
+    }
+
+    #[gpui::test]
+    fn windows_ime_result_leaves_the_first_ordinary_enter_available(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = super::super::tests::session("ime-win-key", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        for (index, (preedit, result, committed_by_key)) in [("？", "？", true), ("「", "『", false)].into_iter().enumerate() {
+            cx.update(|window, cx| {
+                window.draw(cx).clear();
+                IME_DISPATCH.with(|state| {
+                    let _native = ImeDispatchGuard::native(state).unwrap();
+                    // GPUI: GCS_COMPSTR -> mark; GCS_RESULTSTR -> replace.
+                    input.replace_and_mark_text_in_range(None, preedit, Some(1..1), window, cx);
+                    input.replace_text_in_range(None, result, window, cx);
+                    // END synthesizes an empty composition callback in the Windows subclass.
+                    input.replace_text_in_range(None, "", window, cx);
+                });
+            });
+            if committed_by_key {
+                // VK_PROCESSKEY is translated by GPUI without dispatching a command.
+                cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+            }
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.composer.draft, result);
+                assert_eq!(root.queue_items().len(), index);
+            });
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.composer.draft, "");
+                assert_eq!(root.queue_items().len(), index + 1);
+                assert_eq!(root.queue_items()[index].text, result);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn windows_ime_mixed_result_and_preedit_preserve_the_next_symbol_and_utf16_caret(cx: &mut TestAppContext) {
+        use crate::windows_ime_composition::{dispatch_composition, CompositionEdit};
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("🙂元尾");
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |root, _| root.set_input_selection(InputField::Composer, Selection {
+                anchor: "🙂元".len(), head: "🙂".len().into(),
+            }, None));
+            window.draw(cx).clear();
+            let bounds = view.read(cx).text_input.painted.as_ref().unwrap().layout.bounds();
+            let mut input = ElementInputHandler::new(bounds, view.clone());
+            // START queries the selection, then its bounds, before COMPSTR arrives.
+            let selection = input.selected_text_range(false, window, cx).unwrap();
+            assert_eq!(selection.range, 2..3);
+            assert!(selection.reversed);
+            assert!(input.bounds_for_range(selection.range, window, cx).is_some());
+            IME_DISPATCH.with(|state| {
+                let _native = ImeDispatchGuard::native(state).unwrap();
+                input.replace_and_mark_text_in_range(None, "「", Some(1..1), window, cx);
+                assert_eq!(input.marked_text_range(window, cx), Some(2..3));
+                input.replace_and_mark_text_in_range(None, "『", Some(1..1), window, cx);
+                // A combined GCS_RESULTSTR | GCS_COMPSTR commits 「→『, then marks ）.
+                assert_eq!(
+                    dispatch_composition(Some("『".into()), Some(("）".into(), Some(0..0))), |edit| {
+                        match edit {
+                            CompositionEdit::Commit(text) => input.replace_text_in_range(None, &text, window, cx),
+                            CompositionEdit::Mark(text, caret) => {
+                                input.replace_and_mark_text_in_range(None, &text, caret, window, cx);
+                            }
+                        }
+                    }),
+                    Some(0),
+                );
+                assert_eq!(input.marked_text_range(window, cx), Some(3..4));
+                assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 3..3);
+                assert_eq!(view.read(cx).composer.draft, "🙂『尾");
+                input.replace_text_in_range(None, "）", window, cx);
+                input.replace_text_in_range(None, "", window, cx); // END
+                // Direct WM_CHAR also calls replace, and identical physical inputs are retained.
+                input.replace_text_in_range(None, "！", window, cx);
+                input.replace_text_in_range(None, "！", window, cx);
+            });
+            assert_eq!(input.marked_text_range(window, cx), None);
+            assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 6..6);
+            assert_eq!(view.read(cx).composer.draft, "🙂『）！！尾");
+        });
+    }
+
+    #[gpui::test]
+    fn windows_ime_empty_end_preserves_selection_with_or_without_preedit(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("🙂元");
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+            view.update(cx, |root, _| root.set_input_selection(InputField::Composer, Selection {
+                anchor: "🙂元".len(), head: "🙂".len().into(),
+            }, None));
+            let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+            IME_DISPATCH.with(|state| {
+                let _native = ImeDispatchGuard::native(state).unwrap();
+                input.replace_text_in_range(None, "", window, cx);
+                assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 2..3);
+                input.replace_and_mark_text_in_range(None, "、", None, window, cx);
+                input.replace_text_in_range(None, "", window, cx);
+                assert_eq!(input.selected_text_range(false, window, cx).unwrap().range, 2..3);
+                assert_eq!(view.read(cx).composer.draft, "🙂元");
+                input.replace_text_in_range(None, "。", window, cx);
+            });
+            assert_eq!(view.read(cx).composer.draft, "🙂。");
+        });
     }
 
     #[test]

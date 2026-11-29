@@ -143,6 +143,20 @@ pub fn open() -> Result<(), String> {
 }
 
 pub fn tail(n: usize) -> String {
+    tail_where(n, |_| true)
+}
+
+pub(crate) fn feedback_tail(n: usize) -> String {
+    tail_where(n, feedback_log_line)
+}
+
+fn feedback_log_line(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|entry| {
+        entry["kind"].as_str().is_some_and(|kind| !kind.starts_with("ime."))
+    })
+}
+
+fn tail_where(n: usize, include: impl Fn(&str) -> bool) -> String {
     let d = dir();
     let mut files: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(&d) {
@@ -158,7 +172,7 @@ pub fn tail(n: usize) -> String {
         return String::new();
     };
     let raw = fs::read_to_string(last).unwrap_or_default();
-    let lines: Vec<&str> = raw.lines().rev().take(n).collect();
+    let lines: Vec<&str> = raw.lines().rev().filter(|line| include(line)).take(n).collect();
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
@@ -359,6 +373,14 @@ mod tests {
         assert!(skip_key("clientSecret"));
         assert!(!skip_key("kind"));
         assert!(!skip_key("ms"));
+    }
+
+    #[test]
+    fn feedback_excludes_local_ime_diagnostics() {
+        assert!(feedback_log_line(r#"{"kind":"boot"}"#));
+        assert!(!feedback_log_line(r#"{"kind":"ime.input","symbols":"！？"}"#));
+        assert!(!feedback_log_line(r#"{"kind":"ime.key","event":"enter"}"#));
+        assert!(!feedback_log_line(r#"{"kind":"ime.input","symbols":""#));
     }
 
     #[test]
