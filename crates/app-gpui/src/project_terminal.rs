@@ -353,8 +353,10 @@ impl RootView {
         }
         let open = self.visible_project_terminal().is_some();
         let label = format!("ターミナル  {}", crate::keys::plus("`"));
-        super::toolbar_button("project-terminal-toggle", ">_", &label, theme)
-            .when(open, |button| button.text_color(rgb(theme.accent)))
+        crate::ui::icon_button(
+            "project-terminal-toggle", crate::ui::Icon::Terminal, label,
+            crate::ui::ButtonVariant::Ghost, open, true, theme,
+        )
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 let _ = this.dispatch("terminal.toggle");
                 this.ensure_focus(cx).focus(window);

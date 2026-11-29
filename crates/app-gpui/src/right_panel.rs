@@ -21,6 +21,7 @@ use hisyocode_core::{
 
 use super::{input_field, toolbar_button, Focus, InputField, RootView, Theme};
 use crate::{session_list, theme::single_line};
+use crate::ui::{icon_button, ButtonVariant, Icon};
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
@@ -72,11 +73,11 @@ impl RootView {
         } else {
             "右パネルを開く"
         };
-        toolbar_button("right-panel-toggle", "右パネル", label, theme)
+        icon_button("right-panel-toggle", Icon::PanelRight, label, ButtonVariant::Ghost, open, true, theme)
             .debug_selector(|| "right-panel-toggle".into())
-            .when(open, |button| button.text_color(rgb(theme.accent)))
-            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                 root.toggle_right_panel();
+                root.ensure_focus(cx).focus(window);
                 cx.notify();
             }))
             .into_any_element()

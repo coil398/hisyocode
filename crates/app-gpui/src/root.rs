@@ -26,6 +26,7 @@ use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
 use crate::sidebar::{DropTarget, Sidebar};
 use crate::theme::Theme;
+use crate::ui::{icon, icon_button, ButtonVariant, Icon};
 
 enum LocalSendTarget {
     Active(ThreadId),
@@ -618,7 +619,10 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
-        if normalized == "escape" && std::mem::take(&mut self.thread_info_open) {
+        if normalized == "escape" && self.thread_info_open {
+            if !std::mem::take(&mut self.project_git.picker) {
+                self.close_thread_info();
+            }
             return Ok(());
         }
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
@@ -805,7 +809,7 @@ impl RootView {
             self.thread_actions_open = false;
         }
         if command != "detail.info" {
-            self.thread_info_open = false;
+            self.close_thread_info();
         }
         if !command.starts_with("palette.") {
             // 前の操作の結果やエラーを次の操作まで残さない。
@@ -1302,7 +1306,7 @@ impl RootView {
         self.workspace_editor = None;
         self.composer_menu = None;
         self.thread_actions_open = false;
-        self.thread_info_open = false;
+        self.close_thread_info();
         self.thread_context = None;
         self.project_git.picker = false;
         self.clear_diff_comment_target();
@@ -1312,6 +1316,12 @@ impl RootView {
         self.settings.open = false;
         self.close_file_view();
         self.pending_confirm = None;
+    }
+
+    fn close_thread_info(&mut self) {
+        if std::mem::take(&mut self.thread_info_open) {
+            self.project_git.picker = false;
+        }
     }
 
     fn has_open_approval(&self) -> bool {
@@ -2911,29 +2921,8 @@ impl RootView {
                                 .child(hisyocode_core::app_name())))
                     })
                     .child(
-                        div()
-                            .id("new-thread")
-                            .w(crate::theme::SP_8)
-                            .h(crate::theme::CONTROL_H)
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .border_color(rgb(theme.line))
-                            .bg(rgb(theme.bg[2]))
-                            .hover(|style| {
-                                style
-                                    .bg(Theme::mix(theme.fg[0], theme.bg[2], 10))
-                                    .border_color(rgb(theme.line_strong))
-                            })
-                            .cursor_pointer()
-                            .tooltip(crate::theme::tooltip("新規スレッド"))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(SharedString::from("+"))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let _ = this.dispatch("thread.new");
-                                cx.notify();
-                            })),
+                        dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
+                            .size(crate::theme::CONTROL_H),
                     )
                     .child(
                         div()
@@ -3086,7 +3075,7 @@ impl RootView {
                             .text_size(crate::theme::TEXT_MICRO)
                             .text_color(rgb(theme.fg[1]))
                             .items_center()
-                            .child(div().flex_shrink_0().child(if open_section { "▾" } else { "▸" }))
+                            .child(disclosure_icon(open_section, theme))
                             .child(crate::theme::single_line(remote.map_or(label, |remote| remote.remote.name.clone())).flex_1())
                             .when(std::mem::take(&mut list_loading), |header| {
                                 header.child(list_loading_indicator(theme))
@@ -3212,7 +3201,7 @@ impl RootView {
                                 .h(px(24.)).rounded(crate::theme::R_SM)
                                 .cursor_pointer().text_color(rgb(theme.fg[1]))
                                 .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-                                .child(div().text_size(crate::theme::TEXT_BASE).child(if *open { "⌄" } else { "›" }))
+                                .child(disclosure_icon(*open, theme))
                                 .child(div().px_1().rounded_full().bg(rgb(theme.bg[2]))
                                     .text_size(crate::theme::TEXT_MICRO).child(kid_count.to_string()))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -3289,23 +3278,11 @@ impl RootView {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
             .py(crate::theme::SP_2)
-            .child(command_button_with_tooltip(cx, "sidebar.toggle", "›", "サイドバーを開く", theme))
+            .child(dispatch_icon_button(cx, "sidebar.toggle", Icon::ChevronRight, "サイドバーを開く", "sidebar.toggle", theme))
             .child(
-                div()
-                    .id("new-thread")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(crate::theme::SP_8)
-                    .h(crate::theme::CONTROL_H)
-                    .mb(crate::theme::SP_2)
-                    .rounded(crate::theme::R_SM)
-                    .bg(rgb(theme.bg[2]))
-                    .child(SharedString::from("+"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let _ = this.dispatch("thread.new");
-                        cx.notify();
-                    })),
+                dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
+                    .size(crate::theme::CONTROL_H)
+                    .mb(crate::theme::SP_2),
             )
             .when(self.hermes.enabled(), |rail| rail.child(
                 command_button_with_tooltip(cx, "sidebar.toggle", "H", "Hermes · サイドバーを開く", theme)
@@ -4034,7 +4011,7 @@ impl RootView {
         if thread != self.tool_expansion_thread {
             self.tool_expansion_thread = thread;
             self.thread_actions_open = false;
-            self.thread_info_open = false;
+            self.close_thread_info();
             self.expanded_tools.clear();
             self.work_log_expansion.clear();
             self.expanded_reasoning.clear();
@@ -5272,31 +5249,36 @@ impl RootView {
                             .tooltip(crate::theme::tooltip("使用率が 80% に達した上限があります"))
                             .child("上限"))
                     })
-                    .child(div().id("thread-header-controls").flex().items_center().gap_2().min_w_0()
+                    .child(div().id("thread-header-controls").flex().items_center().gap_1().min_w_0()
                         .overflow_x_scroll()
                         .when(remote.is_none(), |controls| controls.child(
-                            command_button(cx, "find.open", "検索", theme)))
+                            icon_button("find.open", Icon::Search, "検索", ButtonVariant::Ghost,
+                                self.find.open, true, theme)
+                                .debug_selector(|| "find.open".into())
+                                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                    root.activate_from_button("find.open", window, cx);
+                                }))))
                         .child(self.render_terminal_toggle(cx))
                         .child(self.render_right_panel_toggle(cx))
                         .when(can_interrupt, |controls| controls.child(
-                            button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt")))
+                            dispatch_icon_button(cx, "thread-interrupt", Icon::Square, "中断", "thread.interrupt", theme)))
                         .when(can_stop, |controls| controls.child(
-                            button(cx, "thread-stop", "停止", theme.bg[2], theme.fg[0], "thread.stop"))))
+                            dispatch_icon_button(cx, "thread-stop", Icon::CircleStop, "停止", "thread.stop", theme))))
                     .child(div().relative().flex_shrink_0()
-                        .child(toolbar_button("thread-actions", "…", "スレッドの操作", theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .child(icon_button("thread-actions", Icon::Ellipsis, "スレッドの操作",
+                            ButtonVariant::Ghost, self.thread_actions_open, true, theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 let _ = this.dispatch("detail.actions");
+                                this.ensure_focus(cx).focus(window);
                                 cx.notify();
                             })))
                         .when(self.thread_actions_open, |actions| {
                             actions.child(gpui::deferred(self.render_thread_actions(theme, cx)).with_priority(1))
                         }))
                     .child(div().relative().flex_shrink_0()
-                        .child(crate::ui::button_shell("thread-info", crate::ui::ButtonVariant::Ghost,
+                        .child(icon_button("thread-info", Icon::Info, "スレッド情報", ButtonVariant::Ghost,
                             self.thread_info_open, true, theme)
                             .debug_selector(|| "thread-info".into())
-                            .size(crate::theme::CONTROL_SM_H).px_0().child("ⓘ")
-                            .when(!self.thread_info_open, |button| button.tooltip(crate::theme::tooltip("スレッド情報")))
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                                 let _ = root.dispatch("detail.info");
                                 root.ensure_focus(cx).focus(window);
@@ -5337,7 +5319,7 @@ impl RootView {
         let cwd = session.and_then(|session| session.cwd.as_ref());
         let branches = remote.is_none().then_some(self.project_git.branches.as_ref()).flatten();
         let branch = match (branches, session) {
-            (Some(branches), _) => branches.current.as_deref(),
+            (Some(branches), _) => Some(branches.current.as_deref().unwrap_or("detached HEAD")),
             (None, Some(session)) => self.git_status.as_ref()
                 .filter(|_| remote.is_none() && session.cwd == self.git_status_cwd)
                 .and_then(|git| git.branch.as_deref())
@@ -5360,7 +5342,24 @@ impl RootView {
                 panel.child(thread_header_context(cx, "chip-cwd", "フォルダ", folder, path, theme))
             })
             .when_some(branch.filter(|branch| !branch.trim().is_empty()), |panel, branch| {
-                panel.child(thread_header_context(cx, "chip-branch", "ブランチ", branch.to_owned(), branch.to_owned(), theme))
+                panel.child(div().flex().items_center().gap_2().min_w_0()
+                    .child(thread_header_context(cx, "chip-branch", "ブランチ", branch.to_owned(), branch.to_owned(), theme))
+                    .when(branches.is_some(), |row| {
+                        let switching = self.project_git.switching;
+                        row.child(icon_button("composer-branch", Icon::GitBranch,
+                            if switching { "切り替え中" } else { "ブランチを選ぶ" },
+                            ButtonVariant::Ghost, self.project_git.picker, !switching, theme)
+                            .debug_selector(|| "composer-branch".into())
+                            .when(!switching, |button| button.on_click(
+                                cx.listener(|root, _: &ClickEvent, window, cx| {
+                                    root.project_git.picker = !root.project_git.picker;
+                                    root.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                }))))
+                    }))
+            })
+            .when_some(branches.zip(branch).filter(|_| self.project_git.picker), |panel, (branches, branch)| {
+                panel.child(self.render_branch_picker(branches, branch, cx))
             })
             .when(remote.is_none(), |panel| {
                 let pr = self.render_github_pr_status(theme, cx);
@@ -5370,8 +5369,9 @@ impl RootView {
                 panel.child(div().flex().flex_wrap().gap_1().children(pr)
                     .when_some(branches, |row, branches| {
                         row.child(toolbar_button("thread-info-diff", &format!("変更 {} 件", branches.changed), "差分を開く", theme)
+                            .debug_selector(|| "thread-info-diff".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.thread_info_open = false;
+                                root.close_thread_info();
                                 root.show_panel_tab(right_panel::PanelTab::Diff);
                                 cx.notify();
                             })))
@@ -5500,27 +5500,21 @@ impl RootView {
         let turn = self.progress_turn()?;
         let theme = Theme::current();
         let now = crate::sidebar::now_ms();
-        let spinner = ["◐", "◓", "◑", "◒"][(now / REFRESH_TICK_MS % 4) as usize];
+        let rotation = gpui::radians((now / REFRESH_TICK_MS % 6) as f32 * std::f32::consts::TAU / 6.);
         let (files, commands) = activity_counts(turn);
-        let mut counts = Vec::new();
-        if files > 0 {
-            counts.push(format!("編集 {files} 件"));
-        }
-        if commands > 0 {
-            counts.push(format!("コマンド {commands} 件"));
-        }
-        let counts = (!counts.is_empty()).then(|| counts.join(" · "));
-        let activity = current_activity(turn, 0..turn.items.len()).map(|activity| activity.label(true));
+        let activity = current_activity(turn, 0..turn.items.len())
+            .map_or_else(|| "作業中".to_owned(), |activity| activity.label(true));
         Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-            .child(div().flex_shrink_0().text_color(rgb(theme.accent)).child(spinner))
-            .child(div().flex_shrink_0().child("作業中"))
+            .child(icon(Icon::LoaderCircle, px(14.), theme.accent)
+                .with_transformation(gpui::Transformation::rotate(rotation)))
             .when_some(turn.started_at, |row, at| row.child(div().flex_shrink_0().child(elapsed_text(at, now))))
-            .child(crate::theme::single_line(activity.unwrap_or_default()).flex_1())
-            .when_some(counts, |row, counts| row.child(div().flex_shrink_0().child(counts)))
+            .child(crate::theme::single_line(activity).flex_1())
+            .when(files > 0, |row| row.child(progress_count("turn-files", Icon::FileDiff, files, "編集ファイル", theme)))
+            .when(commands > 0, |row| row.child(progress_count("turn-commands", Icon::Terminal, commands, "コマンド", theme)))
             .when(!self.displaying_hermes() || self.hermes.can_interrupt(), |row| row.child(
-                button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt"),
+                dispatch_icon_button(cx, "thread-interrupt", Icon::Square, "中断", "thread.interrupt", theme),
             )))
     }
 
@@ -6177,7 +6171,7 @@ fn thread_header_context(
         .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(heading))
         .child(crate::theme::single_line(label))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.thread_info_open = false;
+            this.close_thread_info();
             this.insert_chip(&value);
             cx.notify();
         }))
@@ -6199,14 +6193,49 @@ fn command_button_with_tooltip(
     toolbar_button(command, label, tooltip, theme)
         .debug_selector(move || command.to_owned())
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-            root.composer_menu = None;
-            root.last_error = root.activate_command(command).err();
-            if root.settings.open && !root.palette.open {
-                root.refresh_frame(cx);
-            }
+            root.activate_from_button(command, window, cx);
+        }))
+}
+
+impl RootView {
+    fn activate_from_button(&mut self, command: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_menu = None;
+        self.last_error = self.activate_command(command).err();
+        if self.settings.open && !self.palette.open {
+            self.refresh_frame(cx);
+        }
+        self.ensure_focus(cx).focus(window);
+        cx.notify();
+    }
+}
+
+fn dispatch_icon_button(
+    cx: &mut Context<RootView>,
+    id: &'static str,
+    glyph: Icon,
+    tooltip: &'static str,
+    command: &'static str,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button(id, glyph, tooltip, ButtonVariant::Ghost, false, true, theme)
+        .debug_selector(|| id.into())
+        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+            let _ = root.dispatch(command);
             root.ensure_focus(cx).focus(window);
             cx.notify();
         }))
+}
+
+fn disclosure_icon(open: bool, theme: Theme) -> gpui::Svg {
+    icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, px(12.), theme.fg[1])
+}
+
+fn progress_count(id: &'static str, glyph: Icon, count: usize, label: &str, theme: Theme) -> impl IntoElement {
+    div().id(id).debug_selector(|| id.into()).flex().items_center().gap_1().flex_shrink_0()
+        .px_1p5().py_0p5().rounded(crate::theme::R_SM).bg(rgb(theme.bg[2]))
+        .tooltip(crate::theme::tooltip(format!("{label} {count} 件")))
+        .child(icon(glyph, px(12.), theme.fg[1]))
+        .child(count.to_string())
 }
 
 fn button(
@@ -6573,7 +6602,6 @@ impl Render for RootView {
                                         .child(self.render_queue(cx))
                                         .child(self.render_context_chips(cx))
                                         .child(self.render_fill_panel())
-                                        .child(self.render_branch_bar(cx))
                                         .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
                                     .child(self.render_composer_notices(cx))
                                     .child(self.render_approval_dock(cx))
@@ -6594,7 +6622,7 @@ impl Render for RootView {
                     let _span = ui_diagnostics::span("render.right_panel");
                     root.child(self.render_right_panel(tab, panel_width, cx))
                 })
-                .when(self.project_git.picker, |root| root.child(
+                .when(self.project_git.picker && !self.thread_info_open, |root| root.child(
                     div().id("branch-picker-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.project_git.picker = false;
@@ -6605,7 +6633,7 @@ impl Render for RootView {
                     div().id("thread-actions-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.thread_actions_open = false;
-                            this.thread_info_open = false;
+                            this.close_thread_info();
                             cx.notify();
                         })),
                 ))
@@ -6887,6 +6915,85 @@ pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn lucide_icons_render_and_existing_threads_keep_git_controls_in_info(cx: &mut gpui::TestAppContext) {
+        use gpui::{AssetSource, Image, ImageFormat};
+        use hisyocode_core::project_git::Branches;
+
+        let assets = crate::ui::IconAssets;
+        let paths = assets.list("icons/").unwrap();
+        assert!(paths.iter().any(|path| path.as_ref() == "icons/info.svg"));
+        cx.update(|app| {
+            let renderer = app.svg_renderer();
+            for path in paths {
+                let bytes = assets.load(&path).unwrap().expect("embedded SVG");
+                let image = Image::from_bytes(ImageFormat::Svg, bytes.into_owned())
+                    .to_image_data(renderer.clone())
+                    .unwrap();
+                assert!(image.as_bytes(0).unwrap().chunks_exact(4).any(|pixel| pixel[3] > 0), "{path}");
+            }
+        });
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("icon-controls", "会話", TurnStatus::Running);
+            row.turns[0].items.extend([
+                TurnItem::FileChange { path: "src/main.rs".into(), additions: Some(1), deletions: None },
+                TurnItem::Command {
+                    command: "cargo check".into(), exit_code: None, output: None, end: Default::default(),
+                },
+            ]);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.project_git.branches = Some(Branches {
+                current: Some("main".into()),
+                local: vec!["main".into(), "feature".into()],
+                changed: 2,
+                has_head: true,
+                root: std::env::temp_dir(),
+            });
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, app| window.draw(app).clear());
+        cx.simulate_resize(size(px(1000.), px(640.)));
+        draw(cx);
+
+        let progress = cx.debug_bounds("turn-progress").unwrap();
+        for selector in ["turn-files", "turn-commands", "thread-interrupt"] {
+            assert!(progress.contains(&cx.debug_bounds(selector).unwrap().center()), "{selector}");
+        }
+        assert!(cx.debug_bounds("composer-send").is_some());
+        assert!(cx.debug_bounds("composer-branch").is_none());
+        assert!(cx.debug_bounds("thread-info-diff").is_none());
+
+        let info = cx.debug_bounds("thread-info").unwrap().center();
+        cx.simulate_click(info, gpui::Modifiers::default());
+        draw(cx);
+        let branch = cx.debug_bounds("composer-branch").unwrap().center();
+        assert!(cx.debug_bounds("thread-info-popover").unwrap().contains(&branch));
+        assert!(cx.debug_bounds("chip-branch-main").is_some());
+
+        cx.simulate_click(branch, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("branch-picker").is_some());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(!root.project_git.picker);
+            assert!(root.thread_info_open);
+        });
+
+        cx.simulate_click(branch, gpui::Modifiers::default());
+        draw(cx);
+        let diff = cx.debug_bounds("thread-info-diff").unwrap().center();
+        cx.simulate_click(diff, gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
+            assert!(!root.thread_info_open);
+            assert!(!root.project_git.picker);
+        });
+    }
+
     #[gpui::test]
     fn compact_thread_header_opens_and_dismisses_thread_info(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};

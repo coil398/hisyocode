@@ -202,7 +202,7 @@ impl RootView {
         self.change_branch(name, true)
     }
 
-    pub(super) fn render_branch_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_fresh_git_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(branches) = &self.project_git.branches else {
             return div().into_any_element();
         };
@@ -214,11 +214,13 @@ impl RootView {
         } else {
             current
         };
-        let label = if self.project_git.switching { "切り替え中…".into() } else { format!("⎇ {branch} ▾") };
-        div().id("composer-branch-bar").flex().items_center().gap_1()
+        let label = if self.project_git.switching { "切り替え中…" } else { branch };
+        div().id("fresh-git-controls").flex().items_center().gap_1()
             .min_w_0().pb_2().text_size(crate::theme::TEXT_XS)
             .child(div().relative().min_w_0()
-                .child(toolbar_button("composer-branch", &label, "ブランチを選ぶ", theme)
+                .child(toolbar_button("composer-branch", label, "ブランチを選ぶ", theme)
+                    .debug_selector(|| "composer-branch".into())
+                    .child(crate::ui::icon(crate::ui::Icon::ChevronDown, px(12.), theme.fg[1]))
                     .max_w(px(220.)).on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.focus_composer();
                         root.project_git.picker = !root.project_git.picker;
@@ -227,29 +229,7 @@ impl RootView {
                 .when(self.project_git.picker, |row| row.child(gpui::deferred(
                     gpui::anchored().anchor(gpui::Corner::BottomLeft)
                         .snap_to_window_with_margin(px(8.))
-                        .child(div().id("branch-picker").occlude().w(px(248.)).p_1()
-                            .rounded(crate::theme::R_MD).bg(rgb(theme.card))
-                            .border_1().border_color(rgb(theme.line_strong))
-                            .child(div().id("branch-options").max_h(px(210.)).overflow_y_scroll()
-                                .children(branches.local.iter().enumerate().map(|(i, name)| {
-                                    let name = name.clone();
-                                    toolbar_button(("local-branch", i), &name, &name, theme)
-                                        .justify_start().max_w_full().my_1()
-                                        .when(name == branch, |row| row.text_color(rgb(theme.accent)))
-                                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                            root.last_error = root.change_branch(name.clone(), false).err();
-                                            cx.notify();
-                                        }))
-                                })))
-                            .child(toolbar_button("create-branch", "新しいブランチ", "新しいブランチ", theme)
-                                .justify_start().on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                                    root.project_git.picker = false;
-                                    root.edit_settings_key("git.createBranch");
-                                    if let Some(name) = root.new_thread.worktree_branch.clone().filter(|_| root.fresh_worktree()) {
-                                        root.type_text(&name);
-                                    }
-                                    cx.notify();
-                                })))),
+                        .child(self.render_branch_picker(branches, branch, cx)),
                 ).with_priority(2))))
             .child(div().id("branch-change-count").text_color(rgb(theme.fg[1]))
                 .child(format!("変更 {} 件", branches.changed)))
@@ -267,6 +247,42 @@ impl RootView {
                 row.child(crate::theme::single_line(name.clone()).text_color(rgb(theme.fg[1])))
             })
             .into_any_element()
+    }
+
+    pub(super) fn render_branch_picker(
+        &self,
+        branches: &Branches,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        crate::ui::popover_surface(theme)
+            .id("branch-picker")
+            .debug_selector(|| "branch-picker".into())
+            .w(px(248.))
+            .p_1()
+            .child(div().id("branch-options").max_h(px(210.)).overflow_y_scroll()
+                .children(branches.local.iter().enumerate().map(|(i, name)| {
+                    let name = name.clone();
+                    toolbar_button(("local-branch", i), &name, &name, theme)
+                        .justify_start().max_w_full().my_1()
+                        .when(name == current, |row| row.text_color(rgb(theme.accent)))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.change_branch(name.clone(), false).err();
+                            cx.notify();
+                        }))
+                })))
+            .child(toolbar_button("create-branch", "新しいブランチ", "新しいブランチ", theme)
+                .justify_start().on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                    root.project_git.picker = false;
+                    root.close_thread_info();
+                    root.edit_settings_key("git.createBranch");
+                    root.ensure_focus(cx).focus(window);
+                    if let Some(name) = root.new_thread.worktree_branch.clone().filter(|_| root.fresh_worktree()) {
+                        root.type_text(&name);
+                    }
+                    cx.notify();
+                })))
     }
 
     pub(super) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {

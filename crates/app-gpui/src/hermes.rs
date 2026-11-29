@@ -1,4 +1,5 @@
-use super::{button, input_field, Focus, InputField, RootView, Theme};
+use super::{button, disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme};
+use crate::ui::{icon_button, ButtonVariant, Icon};
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, SharedString};
 use hisyocode_core::agent::{ApprovalKind, ApprovalRequest};
@@ -561,21 +562,20 @@ impl RootView {
                 .child(div().id("hermes-group-name").flex().flex_1().min_w_0()
                     .items_center().gap_1().px_1().py_1().cursor_pointer()
                     .rounded(crate::theme::R_SM).hover(|style| style.bg(rgb(theme.bg[2])))
-                    .child(div().text_color(rgb(theme.fg[1])).child(if open { "▾" } else { "▸" }))
+                    .child(disclosure_icon(open, theme))
                     .child("Hermes")
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.hermes.collapsed = !root.hermes.collapsed;
                         cx.notify();
                     })))
                 .when(self.hermes.caps.create && !self.hermes.creating, |row| {
-                    row.child(div().id("hermes-new").debug_selector(|| "hermes-new".into())
-                        .size(px(20.)).flex().items_center().justify_center()
-                        .rounded(crate::theme::R_SM).cursor_pointer().invisible()
+                    row.child(icon_button("hermes-new", Icon::Plus, "Hermes で新規スレッド",
+                            ButtonVariant::Ghost, false, true, theme)
+                        .debug_selector(|| "hermes-new".into()).size(px(22.)).invisible()
                         .group_hover("hermes-header", |style| style.visible())
-                        .hover(|style| style.bg(rgb(theme.bg[2])))
-                        .tooltip(crate::theme::tooltip("Hermes で新規スレッド")).child("+")
-                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.last_error = root.dispatch("hermes.create").err();
+                            root.ensure_focus(cx).focus(window);
                             cx.notify();
                         })))
                 })
@@ -745,13 +745,13 @@ impl RootView {
                 self.progress_turn().is_none() && self.hermes.can_interrupt()
                     && row.is_some_and(|row| row.running || row.waiting),
                 |bar| {
-                    bar.child(button(
+                    bar.child(dispatch_icon_button(
                         cx,
                         "hermes-interrupt",
+                        Icon::Square,
                         "中断",
-                        theme.bg[2],
-                        theme.fg[0],
                         "thread.interrupt",
+                        theme,
                     ))
                 },
             )
@@ -840,14 +840,14 @@ impl RootView {
             .when(
                 !answering && self.hermes.caps.submit && !self.hermes.sending,
                 |bar| {
-                    bar.child(button(
-                        cx,
-                        "hermes-send",
-                        "送信",
-                        theme.accent,
-                        theme.on_accent,
-                        "composer.send",
-                    ))
+                    bar.child(icon_button("hermes-send", Icon::ArrowUp, "送信",
+                        ButtonVariant::Primary, false, true, theme)
+                        .debug_selector(|| "hermes-send".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            let _ = root.dispatch("composer.send");
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })))
                 },
             )
             .when(self.hermes.sending, |bar| {
