@@ -61,6 +61,9 @@ pub struct UiPrefs {
     /// Steer を既定にする。cap が無いときは使わない。
     #[serde(default)]
     pub prefer_steer: bool,
+    /// 入力欄で Shift+Enter を送信、Enter を改行にする。既定は Enter で送信。
+    #[serde(default)]
+    pub shift_enter_sends: bool,
     /// 最後に開いた設定のカテゴリ。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
@@ -77,6 +80,7 @@ impl Default for UiPrefs {
         Self {
             show_working: show_working_by_default(),
             prefer_steer: false,
+            shift_enter_sends: false,
             settings_page: String::new(),
             last_folder: None,
             new_thread: None,

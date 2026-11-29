@@ -331,6 +331,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("service.status", "サーバーの常駐状態"),
         ("thread.snoozeUntilReset", "上限リセットまでスヌーズ"),
         ("features.toggleWorking", "実行中の見出しを切り替え"),
+        ("features.toggleSendKey", "送信キーを切り替え（Enter / Shift+Enter）"),
         ("detail.cards", "詳細カードを出す"),
         ("preset.save", "プリセットを保存"),
         ("preset.apply", "プリセットを適用"),

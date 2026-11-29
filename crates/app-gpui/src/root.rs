@@ -744,7 +744,11 @@ impl RootView {
         if let Some(command) = self.lookup_key(keystroke) {
             return self.dispatch(&command);
         }
-        if normalized == "shift-enter" && self.input_target() == Some(InputField::Composer) {
+        if matches!(normalized.as_str(), "enter" | "shift-enter") && self.input_target() == Some(InputField::Composer) {
+            // 送信と改行のどちらに Shift を付けるかは設定で入れ替える。
+            if (normalized == "shift-enter") == self.fill.prefs.shift_enter_sends {
+                return self.dispatch("composer.send");
+            }
             self.type_text("\n");
             return Ok(());
         }
@@ -6674,7 +6678,8 @@ impl Render for RootView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.reset_text_caret();
                 if this.ime_commit_key(&event.keystroke.key, cx)
-                    || (event.is_held && event.keystroke.key == "enter" && this.input_target() == Some(InputField::Composer))
+                    || (event.is_held && event.keystroke.key == "enter" && this.input_target() == Some(InputField::Composer)
+                        && event.keystroke.modifiers.shift == this.fill.prefs.shift_enter_sends)
                 {
                     cx.stop_propagation();
                     cx.notify();
@@ -7459,6 +7464,24 @@ mod tests {
         assert!(wide.size.width < cx.debug_bounds("transcript-rows").unwrap().size.width * 0.88);
         assert!(narrow.size.width < wide.size.width);
         assert_eq!(draw_bubble(cx, 720., 2.).size, narrow.size);
+    }
+
+    #[test]
+    fn send_key_setting_swaps_enter_and_shift_enter_in_the_composer() {
+        let mut root = RootView::with_sessions(vec![session("send-key", "会話", TurnStatus::Completed)]);
+        root.list.select(0);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.refresh.reconnecting.insert(key.clone());
+        root.focus = Focus::Composer;
+        root.composer.set_draft("一行目");
+        root.handle_key("shift-enter").unwrap();
+        assert_eq!(root.composer.draft, "一行目\n");
+        root.fill.prefs.shift_enter_sends = true;
+        root.handle_key("enter").unwrap();
+        assert_eq!(root.composer.draft, "一行目\n\n");
+        root.handle_key("shift-enter").unwrap();
+        assert_eq!(root.composer.draft, "");
+        assert_eq!(root.queue.list(&key).len(), 1);
     }
 
     #[test]

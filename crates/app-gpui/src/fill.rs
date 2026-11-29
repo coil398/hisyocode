@@ -124,6 +124,7 @@ impl RootView {
         let result = match command {
             "thread.snoozeUntilReset" => self.snooze_until_reset(),
             "features.toggleWorking" => self.toggle_working(),
+            "features.toggleSendKey" => self.toggle_send_key(),
             "detail.cards" => self.refresh_detail_cards(),
             "preset.save" => self.save_preset(),
             "preset.apply" => self.apply_preset(),
@@ -183,6 +184,17 @@ impl RootView {
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
         self.fill.note(format!("リセットまでスヌーズ（{}）", until_label(until, now)));
+        Ok(())
+    }
+
+    fn toggle_send_key(&mut self) -> Result<(), String> {
+        self.fill.prefs.shift_enter_sends = !self.fill.prefs.shift_enter_sends;
+        self.save_ui_preferences()?;
+        self.fill.note(if self.fill.prefs.shift_enter_sends {
+            "Shift+Enter で送信、Enter で改行"
+        } else {
+            "Enter で送信、Shift+Enter で改行"
+        });
         Ok(())
     }
 

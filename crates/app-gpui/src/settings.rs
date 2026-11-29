@@ -672,6 +672,7 @@ impl Page {
                     Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
                     Row("titles.setInstructions", "タイトルの指示文", ""),
                     Row("features.toggleWorking", "実行中の見出し", "会話に現在の作業を表示"),
+                    Row("features.toggleSendKey", "Shift+Enter で送信", "オフなら Enter で送信、Shift+Enter で改行"),
                     Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
                     Row("features.toggleSuggest", "次の入力を提案", "エージェントの質問を候補に表示"),
                     Row("features.toggleAutoSettle", "自動完了", "応答後に自動で完了"),
@@ -1090,6 +1091,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
         "features.toggleWorking" => toggle(cx, id, label, root.fill.prefs.show_working, theme, id).into_any_element(),
+        "features.toggleSendKey" => toggle(cx, id, label, root.fill.prefs.shift_enter_sends, theme, id).into_any_element(),
         "compact-threshold" => div().id("settings-compact-threshold").flex().items_center().gap_2()
             .child(chip(cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
             .child(div().min_w(px(36.)).text_center().child(format!("{}%", features.auto_compact_threshold)))
@@ -1810,7 +1812,7 @@ mod tests {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
                 "theme", "color-theme", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
-                "titles.setInstructions", "features.toggleWorking",
+                "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",
             ]),
