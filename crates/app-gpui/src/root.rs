@@ -109,6 +109,9 @@ mod app_update;
 mod workspaces;
 #[path = "usage_view.rs"]
 mod usage_view;
+#[path = "turn_spinner.rs"]
+mod turn_spinner;
+use turn_spinner::{TurnSpinner, TurnSpinnerWindow};
 
 #[path = "composer_controls.rs"]
 mod composer_controls;
@@ -253,6 +256,7 @@ impl DetailFollow {
 }
 
 pub struct RootView {
+    turn_spinner: Option<TurnSpinner>,
     /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
     detail_scroll: gpui::ScrollHandle,
     detail_list: gpui::ListState,
@@ -513,6 +517,7 @@ impl RootView {
             composer.send_mode = "steer".into();
         }
         Self {
+            turn_spinner: None,
             title: hisyocode_core::app_name().into(),
             version: hisyocode_core::version().into(),
             list: SessionList::new(sessions),
@@ -5701,15 +5706,13 @@ impl RootView {
         let turn = self.progress_turn()?;
         let theme = Theme::current();
         let now = crate::sidebar::now_ms();
-        let rotation = gpui::radians((now / REFRESH_TICK_MS % 6) as f32 * std::f32::consts::TAU / 6.);
         let (files, commands) = activity_counts(turn);
         let activity = current_activity(turn, 0..turn.items.len())
             .map_or_else(|| "作業中".to_owned(), |activity| activity.label(true));
         Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-            .child(icon(Icon::LoaderCircle, px(14.), theme.accent)
-                .with_transformation(gpui::Transformation::rotate(rotation)))
+            .child(self.turn_spinner_icon(theme.accent))
             .when_some(turn.started_at, |row, at| row.child(div().flex_shrink_0().child(elapsed_text(at, now))))
             .child(crate::theme::single_line(activity).flex_1())
             .when(files > 0, |row| row.child(progress_count("turn-files", Icon::FileDiff, files, "編集ファイル", theme)))
@@ -6679,6 +6682,9 @@ fn project_label_path(path: &str) -> String {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _span = ui_diagnostics::span("render.root");
+        if let Some(spinner) = &self.turn_spinner {
+            spinner.clear();
+        }
         let rem = crate::theme::text_rem_size(self.fill.prefs.text_size);
         let previous = window.rem_size();
         if previous != rem {
@@ -7094,7 +7100,7 @@ pub fn open(cx: &mut App) {
         },
         |window, cx| {
             cx.set_global(Theme::current());
-            cx.new(|cx| {
+            let root = cx.new(|cx| {
                 let mut root = RootView::with_sessions(Vec::new());
                 root.focus_handle = Some(cx.focus_handle());
                 if let Some(handle) = root.focus_handle.as_ref() {
@@ -7137,7 +7143,8 @@ pub fn open(cx: &mut App) {
                 start_refresh_tick(window, cx);
                 start_terminal_tick(window, monitor, cx);
                 root
-            })
+            });
+            cx.new(|cx| TurnSpinnerWindow::new(root, cx))
         },
     )
     .unwrap();
