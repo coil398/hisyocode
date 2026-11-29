@@ -231,6 +231,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("composer.sendAndNew", "送って新規スレッド"),
         ("list.toggleGroup", "プロジェクトごとに並べる"),
         ("workspace.toggleGrouping", "ワークスペースでまとめる"),
+        ("folder.remove", "フォルダを一覧から消す"),
         ("detail.cycleTools", "ツールをまとめて開閉"),
         ("thread.copyRef", "スレッド参照をコピー"),
         ("queue.hold", "キューを保留"),

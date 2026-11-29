@@ -7,13 +7,13 @@ use hisyocode_core::{
     workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
-use super::{disclosure_icon, ComposerMenu, Focus, ListMode, RootView, RowStatus};
+use super::{disclosure_icon, ComposerMenu, Focus, ListMode, PendingConfirm, RootView, RowStatus, SidebarContext};
 use crate::{
     root::text_input::{input_field, InputField},
     root::toolbar_button,
     settings::control_button,
     theme::Theme,
-    ui::{icon_button, ButtonVariant, Icon},
+    ui::{compact_button, icon_button, popover_surface, ButtonVariant, Icon},
 };
 
 pub(super) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
@@ -421,7 +421,7 @@ impl RootView {
             .when_some(id, |row, id| row.child(
                 div().id("workspace-actions").flex().flex_shrink_0().gap_1()
                     .when(selected_workspace != Some(id), |actions| {
-                        actions.invisible().group_hover(hover_group, |style| style.visible())
+                        actions.invisible().group_hover(hover_group.clone(), |style| style.visible())
                     })
                     .child(
                         workspace_button(
@@ -444,6 +444,7 @@ impl RootView {
                             "ワークスペースを編集",
                             theme,
                         )
+                        .debug_selector(move || format!("workspace-edit-{id}"))
                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                             root.edit_workspace(Some(id));
                             root.ensure_focus(cx).focus(window);
@@ -451,8 +452,55 @@ impl RootView {
                         })),
                     ),
             ))
+            .when(id.is_none(), |row| row.child(
+                workspace_button("folder-actions", Icon::Ellipsis, "フォルダの操作", theme)
+                    .debug_selector(|| format!("folder-actions-{group}"))
+                    .invisible()
+                    .group_hover(hover_group, |style| style.visible())
+                    .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+                        root.show_sidebar_context(SidebarContext::Folder(group.clone()), event.position());
+                        root.focus = Focus::List;
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })),
+            ))
             .child(div().flex_shrink_0().px_2().text_size(crate::theme::TEXT_MICRO)
                 .text_color(rgb(theme.fg[1])).child(count.to_string()))
+    }
+
+    pub(super) fn folder_menu(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        popover_surface(theme).p_1().child(
+            compact_button("folder-remove", "一覧から消す", ButtonVariant::Ghost, false, true, theme)
+                .debug_selector(|| "folder-remove".into())
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.sidebar_context = None;
+                    root.last_error = root.request_folder_removal(Some(&group)).err();
+                    cx.notify();
+                })),
+        )
+    }
+
+    pub(super) fn request_folder_removal(&mut self, group: Option<&str>) -> Result<(), String> {
+        let sections = self.sidebar_sections();
+        let group = group.or_else(|| {
+            let key = self.displayed_key()?;
+            sections.iter().find(|(_, _, keys)| keys.contains(&key))
+                .and_then(|(section, _, _)| sidebar_group(section))
+        }).filter(|group| group.starts_with("folder:"))
+            .ok_or("フォルダのスレッドを選ぶ")?;
+        let (_, name, _) = sections.iter().find(|(section, _, _)| section == group)
+            .ok_or("フォルダが見つからない")?;
+        let thread_keys: Vec<_> = sections.iter()
+            .filter(|(section, _, _)| sidebar_group(section) == Some(group))
+            .flat_map(|(_, _, keys)| keys.iter().cloned())
+            .collect();
+        self.pending_confirm = Some(PendingConfirm {
+            command: "folder.remove".into(),
+            title: "一覧から消す".into(),
+            detail: format!("「{name}」のスレッド {} 件を一覧から消します。ログは残ります。", thread_keys.len()),
+            thread_keys,
+        });
+        Ok(())
     }
 
     fn edit_workspace(&mut self, id: Option<u64>) {

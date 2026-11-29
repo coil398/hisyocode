@@ -195,6 +195,12 @@ pub struct PendingConfirm {
     pub command: String,
     pub title: String,
     pub detail: String,
+    thread_keys: Vec<ThreadKey>,
+}
+
+enum SidebarContext {
+    Thread(ThreadKey),
+    Folder(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,7 +273,7 @@ pub struct RootView {
     thread_actions_open: bool,
     thread_info_open: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
-    thread_context: Option<(ThreadKey, gpui::Point<gpui::Pixels>)>,
+    sidebar_context: Option<(SidebarContext, gpui::Point<gpui::Pixels>)>,
     pub palette: Palette,
     palette_scroll: gpui::ScrollHandle,
     palette_shortcuts: BTreeMap<String, String>,
@@ -514,7 +520,7 @@ impl RootView {
             thread_actions_open: false,
             thread_info_open: false,
             thread_submenu: None,
-            thread_context: None,
+            sidebar_context: None,
             palette: Palette::new(),
             palette_scroll: gpui::ScrollHandle::new(),
             palette_shortcuts: BTreeMap::new(),
@@ -677,11 +683,11 @@ impl RootView {
         if let Some(result) = self.project_files_key(&normalized) {
             return result;
         }
-        if normalized == "escape" && (self.thread_actions_open || self.thread_context.is_some()
+        if normalized == "escape" && (self.thread_actions_open || self.sidebar_context.is_some()
             || self.project_git.picker)
         {
             self.thread_actions_open = false;
-            self.thread_context = None;
+            self.sidebar_context = None;
             self.project_git.picker = false;
             return Ok(());
         }
@@ -826,7 +832,7 @@ impl RootView {
             _ => "command",
         };
         let _span = ui_diagnostics::span(category);
-        self.thread_context = None;
+        self.sidebar_context = None;
         self.thread_submenu = None;
         if command != "detail.actions" {
             self.thread_actions_open = false;
@@ -1029,6 +1035,7 @@ impl RootView {
                 Ok(())
             }
             "workspace.toggleGrouping" => self.toggle_workspace_grouping(),
+            "folder.remove" => self.request_folder_removal(None),
             "detail.cycleTools" => {
                 self.reset_tool_expansion_for_thread();
                 self.expand_all_tools = !self.expand_all_tools;
@@ -1345,7 +1352,7 @@ impl RootView {
         self.composer_menu = None;
         self.thread_actions_open = false;
         self.close_thread_info();
-        self.thread_context = None;
+        self.sidebar_context = None;
         self.project_git.picker = false;
         self.clear_diff_comment_target();
         // Esc で詳細カードを閉じる。計画カードは本文の代わりなので残す。
@@ -4091,6 +4098,7 @@ impl RootView {
             command: format!("merge:{}:{}", self.palette_query(), view.head_sha),
             title: "PR をマージ".into(),
             detail: format!("PR #{}「{}」を {} へマージ\nHEAD {}", view.number, view.title, view.base_ref, &view.head_sha[..view.head_sha.len().min(7)]),
+            thread_keys: Vec::new(),
         });
         self.palette.close();
         Ok(())
@@ -4105,6 +4113,10 @@ impl RootView {
         }
         if pending.command == "thread.rollback" {
             return self.rollback_thread();
+        }
+        if pending.command == "folder.remove" {
+            self.sidebar.delete_many(&pending.thread_keys);
+            return Ok(());
         }
         if pending.command.starts_with("merge:") {
             let value = pending.command.trim_start_matches("merge:");
@@ -4599,7 +4611,10 @@ impl RootView {
             let state = remote.connection_label();
             let mut threads: Vec<_> = remote.panel.threads.iter().collect();
             threads.sort_by_key(|thread| remote.thread_status(&thread.thread_id).priority());
-            let keys = threads.into_iter().map(|thread| remote.key(&thread.thread_id)).collect();
+            let keys = threads.into_iter()
+                .map(|thread| remote.key(&thread.thread_id))
+                .filter(|key| !threads::is_deleted(self.sidebar.store.threads.get(key)))
+                .collect();
             (remote.section(), format!("{} · {state}", remote.remote.name), keys)
         }));
         let sections = self.grouped_sidebar_sections(sections, &mut parents, &mut children);
@@ -6614,7 +6629,7 @@ impl Render for RootView {
         self.reset_tool_expansion_for_thread();
         crate::theme::hide_hover_tooltips(cx, self.settings.open || self.palette.open
             || self.pending_confirm.is_some()
-            || self.thread_actions_open);
+            || self.thread_actions_open || self.sidebar_context.is_some());
         let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
             .or_else(|| self.list.selected_session());
         let title = window_title(if let Some(title) = self.active_plugin_title() {
@@ -6851,7 +6866,7 @@ impl Render for RootView {
                 ))
             )
             .child(self.render_workspace_editor(window, cx))
-            .child(self.render_thread_context(window, cx))
+            .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
             .when(self.palette.open, |parent| {
                 parent.child(
@@ -6951,6 +6966,7 @@ impl RootView {
                                         true,
                                         theme,
                                     )
+                                    .debug_selector(|| "confirm-yes".into())
                                     .child(SharedString::from("実行"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
@@ -8825,7 +8841,94 @@ mod tests {
     }
 
     #[gpui::test]
-    fn workspace_sidebar_hides_empty_statuses_and_other_but_keeps_empty_workspaces(cx: &mut gpui::TestAppContext) {
+    fn sidebar_folder_remove_confirms_cancels_persists_and_undoes(cx: &mut gpui::TestAppContext) {
+        let home = temp_home("sidebar-folder-remove");
+        let group = "folder:local:native:%2Ftmp%2Fhs-flow";
+        let heading = "section-folder:local:native:%2Ftmp%2Fhs-flow";
+        let parent_key = ThreadKey("codex/parent".into());
+        let child_key = ThreadKey("codex/child".into());
+        let other_key = ThreadKey("codex/other".into());
+        let mut parent = session("parent", "Parent", TurnStatus::Completed);
+        parent.cwd = Some("/tmp/hs-flow".into());
+        let mut child = session("child", "Child", TurnStatus::WaitingApproval);
+        child.cwd = parent.cwd.clone();
+        child.parent = Some(parent.id.clone());
+        let mut other = session("other", "Other", TurnStatus::Completed);
+        other.cwd = Some("/work/hs-flow".into());
+        let sessions = vec![parent, child, other];
+        let load = || {
+            let mut root = RootView::with_sessions(sessions.clone());
+            root.sidebar = Sidebar::load_from(home.clone());
+            root
+        };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = load();
+            root.workspaces.collapsed_sections.insert(group.into());
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let position = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).center();
+            cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            cx.simulate_click(position, gpui::Modifiers::default());
+            draw(cx);
+        };
+        let open_confirm = |cx: &mut gpui::VisualTestContext| {
+            let header = cx.debug_bounds(heading).unwrap().center();
+            cx.simulate_mouse_move(header, None, gpui::Modifiers::default());
+            draw(cx);
+            click(cx, "folder-actions-folder:local:native:%2Ftmp%2Fhs-flow");
+            click(cx, "folder-remove");
+            view.read_with(cx, |root, _| {
+                let pending = root.pending_confirm.as_ref().unwrap();
+                assert!(pending.detail.contains("「hs-flow」のスレッド 2 件"));
+            });
+        };
+        let has_group = |root: &RootView| root.sidebar_sections().iter().any(|(id, _, _)| id == group);
+        let deleted = |root: &RootView, key: &ThreadKey| threads::is_deleted(root.sidebar.store.threads.get(key));
+
+        draw(cx);
+        open_confirm(cx);
+        click(cx, "confirm-no");
+        view.read_with(cx, |root, _| {
+            assert!(root.pending_confirm.is_none());
+            assert!(has_group(root));
+            assert!(!deleted(root, &parent_key) && !deleted(root, &child_key));
+        });
+
+        open_confirm(cx);
+        click(cx, "confirm-yes");
+        view.read_with(cx, |root, _| {
+            assert!(root.pending_confirm.is_none());
+            assert!(!has_group(root));
+            assert!(deleted(root, &parent_key) && deleted(root, &child_key));
+            assert_eq!(root.visible_sidebar_keys().as_slice(), std::slice::from_ref(&other_key));
+        });
+        let reloaded = load();
+        assert!(!has_group(&reloaded));
+        assert!(deleted(&reloaded, &parent_key) && deleted(&reloaded, &child_key));
+        assert_eq!(reloaded.visible_sidebar_keys(), [other_key]);
+
+        view.update(cx, |root, cx| {
+            root.dispatch("thread.undo").unwrap();
+            assert!(has_group(root));
+            assert!(!deleted(root, &parent_key) && !deleted(root, &child_key));
+            root.select_key(&parent_key);
+            root.dispatch("palette.open").unwrap();
+            root.type_text("フォルダを一覧から消す");
+            assert_eq!(root.palette.selected_item().unwrap().id, "folder.remove");
+            root.handle_key("enter").unwrap();
+            assert_eq!(root.pending_confirm.as_ref().unwrap().command, "folder.remove");
+            root.handle_key("escape").unwrap();
+            cx.notify();
+        });
+        assert!(has_group(&load()));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn workspace_sidebar_keeps_empty_workspaces_until_removed(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut running = session("running", "Running", TurnStatus::Running);
             running.cwd = Some("/projects/main".into());
@@ -8860,6 +8963,22 @@ mod tests {
         }
         assert!(view.read_with(cx, |root, _| root.sidebar_sections().iter()
             .all(|(id, _, _)| id.starts_with("workspace:"))));
+
+        let heading = cx.debug_bounds("section-workspace:2").unwrap().center();
+        cx.simulate_mouse_move(heading, None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let menu = cx.debug_bounds("workspace-edit-2").unwrap().center();
+        cx.simulate_mouse_move(menu, None, gpui::Modifiers::default());
+        cx.simulate_click(menu, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let remove = cx.debug_bounds("workspace-remove").unwrap().center();
+        cx.simulate_click(remove, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(root.workspaces.get(2).is_none());
+            assert!(root.workspaces.get(1).is_some());
+            assert!(root.sidebar_sections().iter().all(|(id, _, _)| id != "workspace:2"));
+        });
     }
 
     #[gpui::test]
