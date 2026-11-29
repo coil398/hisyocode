@@ -1,12 +1,8 @@
 ---
-name: 拡張
-description: 会話で足りない動きを markdown か Issue にする
+name: hisyocode-extend
+description: 秘書に繰り返し使う手順を追加・修正する。アプリに機能が要るときは要望をまとめる。
 ---
 
-コードが要らない（口、手順、記憶、判断）→ skills/ か AGENTS.md を直す。今すぐ効く。
+自分の手順は秘書ホームの `skills/<スキル名>/SKILL.md` に書く。冒頭に `name` と `description`。同梱版は更新時に書き戻されるものがあるため、別のフォルダに置く。
 
-アプリの操作説明が古くなる変更なら `skills/hisyocode-guide/docs/usage.md` も直す。要点が変わったらそこの SKILL.md も。
-
-バグ・おかしい・壊れた → `hisyocode bug`。先に fleet / inspect / logs。HISYOCODE アプリの実装が要る → `hisyocode issue <題> <本文>`。本文に今の不足と望む動きを書く。
-
-迷ったら先に markdown。それでも無理なら Issue。
+アプリへの機能要望は不足と望む動きをまとめる。投稿を依頼され、秘書のワーカーが動く環境では `hisyocode issue '<題>' '<本文>'`。不具合は `hisyocode-bug`。

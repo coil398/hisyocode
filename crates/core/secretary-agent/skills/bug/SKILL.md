@@ -1,29 +1,8 @@
 ---
-name: バグ調査
-description: おかしい・壊れた・バグと言われたら調べて GitHub Issue に出す
+name: hisyocode-bug
+description: hisyocode の不具合を切り分け、再現手順や診断結果を報告にまとめる。
 ---
 
-症状を聞いたら先に調べる。推測で直さない。HISYOCODE のソースは触らない。
+症状、再現手順、期待した動き、実際の動きを確認。直近のログは `hisyocode logs`。GPUI から書き出すならパレットの「診断ログを書き出す」。親子の食い違いは `hisyocode-inspect`。
 
-1. 症状を短く復唱。画像があれば見る
-2. `hisyocode fleet` と `hisyocode inspect`。エージェントが絡むなら `hisyocode inspect <id>`
-3. `hisyocode logs` で直近の内部ログ
-4. 見当を短く言う
-5. `hisyocode bug <題> <本文>` で Issue を出す
-
-本文の型:
-
-```
-## 症状
-（ユーザーの言葉）
-
-## 調べたこと
-（fleet / inspect / logs で分かったこと）
-
-## 見当
-（原因の当たり。分からなければ分からない）
-```
-
-画面はアプリが撮る。自分でスクショファイルを作らない。
-
-出したあと `hisyocode issues` の先頭の url を言う。`gh` が無い・ログインしてないと言われたら、報告画面から送るように案内する。
+Issue の下書きには確認できた事実と原因の見立てを書く。投稿を依頼され、秘書のワーカーが動く環境では `hisyocode bug '<題>' '<本文>'`。診断情報と、撮れた場合は画面が付く。投稿結果を確認できた場合だけ URL を伝える。

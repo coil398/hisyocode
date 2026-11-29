@@ -45,7 +45,6 @@ pub fn root() -> PathBuf {
 pub fn ensure() -> Result<PathBuf, String> {
     let dir = root();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    seed_if_empty(&dir)?;
     seed_guide(&dir)?;
     seed_bug(&dir)?;
     Ok(dir)
@@ -720,115 +719,5 @@ fn seed_bug(dir: &Path) -> Result<(), String> {
         include_str!("../secretary-agent/skills/bug/SKILL.md"),
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn seed_if_empty(dir: &Path) -> Result<(), String> {
-    let fleet = dir.join("fleet-glance");
-    if !fleet.join("SKILL.md").exists() {
-        fs::create_dir_all(fleet.join("docs")).map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("SKILL.md"),
-            "---\nname: 一覧の答え方\ndescription: エージェントの状態を聞かれたとき、待ちを先に言う\n---\n\n待ちがいるときは名前と最後の一文を先に出す。実行中はタスク名だけ。聞かれていない件数は言わない。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("docs/overview.md"),
-            "# これは見本\n\n秘書に渡す手順の例。\n\n1. 左でこのスキルを選ぶ\n2. 「秘書に渡す」が ON か確認する\n3. 右下の秘書に「エージェントどう？」と聞く\n\n待ちのエージェントを先に答える手順。不要なら OFF にするか削除。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("docs/board.md"),
-            "# 一覧\n\n左がセッション。色は状態。行をクリックするとログと会話。\n\n- 実行中: 今動いている\n- 待ち: 入力待ち。先に見る\n- 監視: 結果や変化を待っているだけ\n- 待機: 起動したまま止まっている\n- 完了: 終わった\n- エラー: 落ちた\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("docs/colors.html"),
-            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>状態の色</title>
-<style>
-:root{color-scheme:light dark;--bg:#F9F9F7;--fg:#1D1F23;--line:#DCDCD6;--run:#1E694C;--wait:#205C7D;--watch:#7D5010;--idle:#545861;--done:#335484;--err:#AB3039}
-@media (prefers-color-scheme:dark){:root{--bg:#1B1C20;--fg:#E8EAEE;--line:#2F323A;--run:#74C99E;--wait:#82BEDC;--watch:#DFB76D;--idle:#A4A9B5;--done:#9EB5DA;--err:#EA8A8A}}
-html,body{margin:0;background:var(--bg);color:var(--fg)}
-body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
-h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
-table{border-collapse:collapse;width:100%}
-th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
-.d{display:inline-block;width:.7em;height:.7em;border-radius:99px;margin-right:.5em;vertical-align:middle}
-</style></head><body>
-<h1>状態の色</h1>
-<table>
-<tr><th>状態</th><th>意味</th></tr>
-<tr><td><span class="d" style="background:var(--run)"></span>実行中</td><td>今動いている</td></tr>
-<tr><td><span class="d" style="background:var(--wait)"></span>待ち</td><td>入力待ち。先に見る</td></tr>
-<tr><td><span class="d" style="background:var(--watch)"></span>監視</td><td>結果や変化を待っているだけ</td></tr>
-<tr><td><span class="d" style="background:var(--idle)"></span>待機</td><td>起動したまま止まっている</td></tr>
-<tr><td><span class="d" style="background:var(--done)"></span>完了</td><td>終わった</td></tr>
-<tr><td><span class="d" style="background:var(--err)"></span>エラー</td><td>落ちた</td></tr>
-</table>
-</body></html>"#,
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        let _ = fs::remove_file(fleet.join("docs/これは何.md"));
-        if !fleet.join("docs/overview.md").exists() {
-            let _ = fs::create_dir_all(fleet.join("docs"));
-            let _ = fs::write(
-                fleet.join("docs/overview.md"),
-                "# これは見本\n\n秘書に渡す手順の例。ON にして右下の秘書に「エージェントどう？」と聞いてみる。\n",
-            );
-        }
-    }
-    let howto = dir.join("how-to");
-    if !howto.join("SKILL.md").exists() {
-        fs::create_dir_all(howto.join("docs")).map_err(|e| e.to_string())?;
-        fs::write(
-            howto.join("SKILL.md"),
-            "---\nname: スキルの作り方\ndescription: 自分の手順書を足すときの見本\n---\n\nスキルの作り方を聞かれたら、フォルダに SKILL.md を置いて画面にドロップする、と短く案内する。docs は人が読む。秘書が読むのは SKILL.md だけ。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            howto.join("docs/guide.md"),
-            "# 自分のスキルを足す\n\n1. フォルダを作る\n2. 中に SKILL.md を書く\n3. スキル画面にドロップする\n4. ON にして秘書に話しかけて試す\n\nSKILL.md の例:\n\n```\n---\nname: レビュー\ndescription: コードを見る順番\n---\n\n大きい差分から見る。テストが落ちていたら先にそれを言う。\n```\n\n人が読む説明を足すなら docs/ に .md か .html を置く。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            howto.join("docs/format.html"),
-            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>フォルダの中身</title>
-<style>
-:root{color-scheme:light dark;--bg:#F9F9F7;--card:#FFFFFF;--log:#F3F3EF;--fg:#1D1F23;--muted:#4C5058;--line:#DCDCD6}
-@media (prefers-color-scheme:dark){:root{--bg:#1B1C20;--card:#212328;--log:#131417;--fg:#E8EAEE;--muted:#B6BAC4;--line:#2F323A}}
-html,body{margin:0;background:var(--bg);color:var(--fg)}
-body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
-h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
-p{color:var(--muted)}
-code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86em;background:var(--log);border:1px solid var(--line);padding:.1em .35em;border-radius:3px}
-pre{background:var(--card);border:1px solid var(--line);padding:12px 14px;border-radius:8px;overflow:auto}
-pre code{background:none;border:0;padding:0}
-</style></head><body>
-<h1>フォルダの中身</h1>
-<p>このフォルダをスキル画面にドロップすると追加できる。</p>
-<pre><code>my-skill/
-  SKILL.md
-  docs/notes.md
-  docs/diagram.html</code></pre>
-<p><code>SKILL.md</code> が秘書への手順。<code>docs</code> は人がこの画面で読む説明。</p>
-</body></html>"#,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let voice = dir.join("voice-talk");
-    if !voice.join("SKILL.md").exists() {
-        fs::create_dir_all(voice.join("docs")).map_err(|e| e.to_string())?;
-        fs::write(
-            voice.join("SKILL.md"),
-            "---\nname: 会話\ndescription: 声で話すときの返事の型。口で言う文と作業を分ける\n---\n\nユーザーが声で話しているときは、画面に出す文と口に出す文を分ける。\n\n口に出す文は <say>ここ</say>。40 字以内。ですます調。箇条書き・記号・英語のタグは入れない。数字は日本語で読む。\n\n作業が必要なら <do>コマンド</do> を別に付ける。口では作業の結果だけ言う。\n\nコマンド:\n- send:エージェント ID:本文 … そのエージェントに送る\n- permit:エージェント ID:allow または deny … 承認・拒否\n- whip:エージェント ID … やれと送る\n\nエージェントの状態を聞かれたら待ちを先に言う。分からないエージェント ID は作らない。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            voice.join("docs/usage.md"),
-            "# 会話モード\n\n秘書画面か右下のマイクを押す。話し終えて止めると文字になる。返事は macOS が読み上げる。\n\nもう一度押すと終わる。\n",
-        )
-        .map_err(|e| e.to_string())?;
-    }
     Ok(())
 }

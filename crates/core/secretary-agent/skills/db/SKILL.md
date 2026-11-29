@@ -1,14 +1,8 @@
 ---
-name: SqueueLite
-description: 複数エージェントの SQLite 書き込みは squeuelite。読みは sqlite3
+name: hisyocode-db
+description: 秘書から SQLite を読み、稼働中の SqueueLite ゲートウェイに更新を送る。
 ---
 
-coil398/squeuelite-rs。ジョブキューではない。SQLite の単一ライター。
+読み取りは `hisyocode sql '<DBパス>' '<SELECT文>'`。手元の `sqlite3` を読み取り専用で実行する。
 
-読む: `hisyocode sql <db> <SELECT…>`
-書く: `hisyocode sqlw <SQL>` — gateway があれば JSON-RPC。ソケットは `state/squeuelite.sock`。
-
-gateway 例:
-`squeuelite-gateway --db <db> --socket ~/.hisyocode/home/state/squeuelite.sock`
-
-スキーマ変更は gateway を通さない。sqlite3 で先に作る。壊す更新はユーザーがやれと言ったときだけ。
+書き込みは `hisyocode sqlw '<SQL文>'`。`state/squeuelite.sock` で対象 DB のゲートウェイが動いていること。結果は JSON-RPC の応答で確認する。削除など元に戻せない更新は依頼されたときだけ。
