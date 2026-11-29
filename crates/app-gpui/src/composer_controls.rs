@@ -2374,7 +2374,8 @@ mod tests {
         cx.run_until_parked();
         assert!(matches!(events.recv_timeout(Duration::from_secs(2)).unwrap(),
             AgentEvent::Item { text, .. } if text == "続きの質問です"));
-        view.read_with(cx, |root, _| {
+        view.update(cx, |root, _| {
+            super::refresh::wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
             assert_eq!(root.displayed_key().as_ref(), Some(&key));
             assert!(root.render_fresh_launch_status().is_none());

@@ -6,9 +6,9 @@ use gpui::{ExternalPaths,
     App, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, Keystroke, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
-use hisyocode_core::queue::{QueueStore, ThreadState};
+use hisyocode_core::queue::{QueueItem, QueueStore, ThreadState};
 use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
-use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SlashOp, ThreadId, TurnOptions};
+use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashOp, ThreadId, TurnOptions};
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
@@ -53,29 +53,47 @@ impl LocalSendTarget {
     }
 }
 
-enum ForcedQueueSend {
+enum QueueDelivery {
+    Sent,
     Steered,
     Interrupted,
+    Ready,
+}
+
+fn queue_thread_busy(status: SessionStatus) -> bool {
+    matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval)
 }
 
 fn force_queued_prompt(
-    supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &hisyocode_core::queue::QueueItem,
-) -> Result<ForcedQueueSend, String> {
-    use hisyocode_core::agent::{AgentError, SessionStatus};
+    supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &QueueItem,
+) -> Result<QueueDelivery, String> {
+    use hisyocode_core::agent::AgentError;
+    let ready = || supervisor.status(thread).is_some_and(|status| !queue_thread_busy(status));
+    if ready() {
+        return Ok(QueueDelivery::Ready);
+    }
     let parts = LivePanel::prompt_parts(&item.text, &item.images);
     match supervisor.steer_prompt(thread, &parts) {
-        Ok(()) => Ok(ForcedQueueSend::Steered),
+        Ok(()) => Ok(QueueDelivery::Steered),
         Err(AgentError::Unsupported { op }) if op == "steer" => {
-            if supervisor.status(thread) != Some(SessionStatus::Idle) {
-                supervisor.interrupt(thread).map_err(|error| error.to_string())?;
+            if ready() {
+                return Ok(QueueDelivery::Ready);
             }
-            Ok(ForcedQueueSend::Interrupted)
+            match supervisor.interrupt(thread) {
+                Ok(()) => Ok(QueueDelivery::Interrupted),
+                Err(AgentError::NotRunning) if ready() => Ok(QueueDelivery::Ready),
+                Err(error) => Err(error.to_string()),
+            }
         }
-        Err(AgentError::NotRunning) if supervisor.status(thread) == Some(SessionStatus::Idle) => {
-            Ok(ForcedQueueSend::Interrupted)
-        }
+        Err(AgentError::NotRunning) if ready() => Ok(QueueDelivery::Ready),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn log_queue_send(item: &QueueItem, result: &str) {
+    hisyocode_core::dlog::kv("queue.send", &[
+        ("thread", &item.thread.0), ("item", &item.id), ("result", result),
+    ]);
 }
 
 #[path = "root_refresh.rs"]
@@ -257,7 +275,7 @@ pub struct RootView {
     pub(crate) plugins: plugins_ui::PluginsPanel,
     remote_job: Option<RemoteJob>,
     local_jobs: Vec<(&'static str, RemoteJob)>,
-    sending_threads: BTreeSet<ThreadKey>,
+    sending_threads: BTreeMap<ThreadKey, refresh::ThreadJob<RemoteCompletion>>,
     approval_answers: BTreeMap<(ThreadKey, String), bool>,
     remote_busy: bool,
     pub composer: Composer,
@@ -505,7 +523,7 @@ impl RootView {
             plugins: plugins_ui::PluginsPanel::new(),
             remote_job: None,
             local_jobs: Vec::new(),
-            sending_threads: BTreeSet::new(),
+            sending_threads: BTreeMap::new(),
             approval_answers: BTreeMap::new(),
             remote_busy: false,
             composer,
@@ -891,7 +909,7 @@ impl RootView {
                 self.last_error = None;
                 if !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
                     && matches!(command, "composer.send" | "composer.sendAndNew")
-                    && !self.selected_key().is_some_and(|key| self.sending_threads.contains(&key) || self.fresh_launch_waiting(&key))
+                    && !self.selected_key().is_some_and(|key| self.thread_send_pending(&key) || self.fresh_launch_waiting(&key))
                     && !self.fresh_starting
                 {
                     self.fill.announce(hisyocode_core::announce::sent());
@@ -1999,7 +2017,7 @@ impl RootView {
         let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
         // 開始・再接続・送信中に続けて送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
-            self.sending_threads.contains(&key) || self.refresh.reconnecting.contains(&key)
+            self.thread_send_pending(&key) || self.refresh.reconnecting.contains_key(&key)
                 || self.fresh_launch_waiting(&key)
         });
         if waiting || (self.composer.send_mode == "queue" && self.is_selected_busy()) {
@@ -2024,19 +2042,23 @@ impl RootView {
         }
         let key = self.selected_key().ok_or("未選択")?;
         let target = self.local_send_target(&text)?;
-        if !self.sending_threads.insert(key.clone()) {
+        if self.thread_send_pending(&key) {
             return Err("送信中".into());
         }
         let client = self.live.client();
         let options = self.composer_turn_options();
         let draft = self.composer.draft.clone();
         let attachments = self.composer.attachments.clone();
-        self.local_jobs.push(("supervisor.send", Box::new(move || {
+        let send_key = key.clone();
+        let job = refresh::ThreadJob::spawn("supervisor.send", move || {
+            let started = std::time::Instant::now();
             let result = target.send(client.as_ref(), &text, &images, options);
-            Ok(Box::new(move |root| {
-                root.sending_threads.remove(&key);
-                result?;
-                if root.displayed_key().as_ref() == Some(&key)
+            hisyocode_core::dlog::kv("operation.done", &[
+                ("span", "supervisor.send"), ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            result?;
+            Ok(Box::new(move |root: &mut RootView| {
+                if root.displayed_key().as_ref() == Some(&send_key)
                     && root.composer.draft == draft && root.composer.attachments == attachments
                 {
                     root.composer.take_sent()?;
@@ -2046,8 +2068,9 @@ impl RootView {
                 }
                 root.fill.announce(hisyocode_core::announce::sent());
                 Ok(())
-            }))
-        })));
+            }) as RemoteCompletion)
+        })?;
+        self.sending_threads.insert(key, job);
         Ok(())
     }
 
@@ -2066,18 +2089,19 @@ impl RootView {
     }
 
     fn local_send_target(&self, text: &str) -> Result<LocalSendTarget, String> {
-        if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains(&key)) {
+        if self.selected_key().is_some_and(|key| self.refresh.reconnecting.contains_key(&key)) {
             return Err("再接続中".into());
         }
         let session = self.list.selected_session();
-        let live = session.map_or_else(|| self.live.selected_thread(), |session| self.live.thread_info(&session.id.0));
         if let Some(session) = session {
             if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(session))) {
                 return Err("このスレッドは削除されている".into());
             }
         }
-        if let Some(thread) = live.filter(|thread| !thread.status.is_exited()) {
-            return Ok(LocalSendTarget::Active(thread.thread_id.clone()));
+        if let Some((thread, status)) = self.local_thread_state(session) {
+            if !status.is_exited() {
+                return Ok(LocalSendTarget::Active(thread));
+            }
         }
         let session = session.ok_or("未選択")?;
         if parse_slash(text).is_some() {
@@ -2112,22 +2136,34 @@ impl RootView {
         self.live.resume_session_with_options(&home, session, &Default::default(), permission)
     }
 
-    fn is_selected_busy(&self) -> bool {
-        if self.selected_key().is_some_and(|key| self.sending_threads.contains(&key) || self.fresh_launch_waiting(&key)) {
-            return true;
+    fn local_thread_state(&self, session: Option<&Session>) -> Option<(ThreadId, SessionStatus)> {
+        let supervisor = self.live.supervisor_handle();
+        if let (Some(supervisor), Some(session)) = (&supervisor, session) {
+            let thread = ThreadId(session.id.0.clone());
+            if let Some(status) = supervisor.status(&thread) {
+                return Some((thread, status));
+            }
         }
-        let current = self.list.selected_session().map_or_else(
+        let current = session.map_or_else(
             || self.live.selected_thread(),
             |session| self.live.thread_info(&session.id.0),
-        );
-        if let Some(thread) = current {
-            return matches!(
-                thread.status,
-                hisyocode_core::agent::SessionStatus::Running
-                    | hisyocode_core::agent::SessionStatus::WaitingApproval
-            );
+        )?;
+        let status = match supervisor {
+            Some(supervisor) => supervisor.status(&current.thread_id)?,
+            None => current.status,
+        };
+        Some((current.thread_id.clone(), status))
+    }
+
+    fn is_selected_busy(&self) -> bool {
+        if self.selected_key().is_some_and(|key| self.thread_send_pending(&key) || self.fresh_launch_waiting(&key)) {
+            return true;
         }
-        let Some(session) = self.list.selected_session() else {
+        let session = self.list.selected_session();
+        if let Some((_, status)) = self.local_thread_state(session) {
+            return queue_thread_busy(status);
+        }
+        let Some(session) = session else {
             return false;
         };
         if !session.pending_approvals.is_empty() {
@@ -2176,7 +2212,7 @@ impl RootView {
         let items = self.queue_items();
         let item = self.queue_selected.as_ref().and_then(|id| items.iter().find(|item| &item.id == id))
             .or_else(|| items.first()).ok_or("キューが空")?;
-        if self.refresh.queue_sending.as_deref() == Some(item.id.as_str()) {
+        if self.refresh.queue_sending_id() == Some(item.id.as_str()) {
             return Err("送信中".into());
         }
         Ok(item.id.clone())
@@ -2283,7 +2319,9 @@ impl RootView {
         self.queue.send_now(&id).map_err(|err| err.to_string())?;
         self.queue_selected = Some(id.clone());
         let item = self.queue_items().first().cloned().ok_or("キューが空")?;
-        let busy = self.is_selected_busy();
+        let waiting = self.thread_send_pending(&key) || self.refresh.reconnecting.contains_key(&key)
+            || self.fresh_launch_waiting(&key);
+        let busy = !waiting && self.is_selected_busy();
         let result = (|| {
             let thread = if busy {
                 let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できない")?;
@@ -2299,17 +2337,23 @@ impl RootView {
             }
             if self.desktop_services {
                 if self.queue_is_held() {
-                    self.queue_send_now_held.insert(key, id.clone());
+                    self.queue_send_now_held.insert(key.clone(), id.clone());
                 }
-                return Ok(());
+                return self.try_start_queue_send(&key).map(|_| ());
             }
             if let Some(thread) = thread {
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
-                let delivered = force_queued_prompt(&supervisor, &thread, &item)?;
-                if matches!(delivered, ForcedQueueSend::Interrupted) && self.queue_is_held() {
+                let delivered = force_queued_prompt(&supervisor, &thread, &item);
+                if matches!(delivered, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready))
+                    && self.queue_is_held()
+                {
                     self.queue_send_now_held.insert(key, id.clone());
                 }
-                self.finish_forced_queue_send(&item, Ok(delivered));
+                let error = delivered.as_ref().err().cloned();
+                self.finish_queue_delivery(item, delivered);
+                if let Some(error) = error {
+                    return Err(error);
+                }
                 return Ok(());
             }
             let item = self.queue.remove(&id).map_err(str::to_owned)?;
@@ -2353,6 +2397,7 @@ impl RootView {
 
     fn send_queued_prompt(&mut self, item: hisyocode_core::queue::QueueItem) -> Result<(), String> {
         let result = self.send_local_prompt(&item.text, &item.images);
+        log_queue_send(&item, if result.is_ok() { "sent" } else { "failed" });
         if result.is_err() {
             self.queue.requeue_front(item);
         }
@@ -2361,27 +2406,33 @@ impl RootView {
     }
 
     fn selected_owned_thread(&self) -> Option<ThreadId> {
-        self.list.selected_session().and_then(|session| self.live.thread_info(&session.id.0))
-            .filter(|thread| !thread.status.is_exited())
-            .map(|thread| thread.thread_id.clone())
+        self.list.selected_session().and_then(|session| self.local_thread_state(Some(session)))
+            .filter(|(_, status)| !status.is_exited())
+            .map(|(thread, _)| thread)
     }
 
-    fn finish_forced_queue_send(
-        &mut self, item: &hisyocode_core::queue::QueueItem, result: Result<ForcedQueueSend, String>,
+    fn finish_queue_delivery(
+        &mut self, item: QueueItem, result: Result<QueueDelivery, String>,
     ) {
-        if !matches!(result, Ok(ForcedQueueSend::Interrupted))
+        log_queue_send(&item, match &result {
+            Ok(QueueDelivery::Sent) => "sent",
+            Ok(QueueDelivery::Steered) => "steered",
+            Ok(QueueDelivery::Interrupted) => "interrupted",
+            Ok(QueueDelivery::Ready) => "idle",
+            Err(_) => "failed",
+        });
+        if !matches!(result, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready))
             && self.queue_send_now_held.get(&item.thread) == Some(&item.id)
         {
             self.queue_send_now_held.remove(&item.thread);
         }
         match result {
-            Ok(ForcedQueueSend::Steered) => {
+            Ok(QueueDelivery::Sent | QueueDelivery::Steered) => {
                 let _ = self.queue.remove(&item.id);
             }
-            Ok(ForcedQueueSend::Interrupted) => self.queue.defer_send_now(&item.id),
+            Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => self.queue.defer_send_now(&item.id),
             Err(error) => {
-                self.queue.defer_send_now(&item.id);
-                self.queue.hold(&item.thread);
+                self.queue.requeue_front(item);
                 self.fill.announce(hisyocode_core::announce::error(&error));
                 self.last_error = Some(error);
             }
@@ -5673,7 +5724,7 @@ impl RootView {
             return None;
         }
         let key = self.selected_key()?;
-        let reconnecting = self.refresh.reconnecting.contains(&key);
+        let reconnecting = self.refresh.reconnecting.contains_key(&key);
         if !reconnecting && !self.can_reconnect_acp(&key) {
             return None;
         }
@@ -7123,6 +7174,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.finish_thread_controls() {
                     cx.notify();
                 }
+                root.flush_queue_background(cx);
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
@@ -7171,6 +7223,10 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                 ui_diagnostics::beat();
                 let _span = ui_diagnostics::span("terminal.tick");
                 root.drive_local_jobs(cx);
+                if root.poll_agent_jobs() {
+                    root.refresh_live(cx);
+                    cx.notify();
+                }
                 root.poll_state_save(cx);
                 if root.poll_project_terminals() | root.poll_project_files() | root.poll_project_git() {
                     cx.notify();
@@ -7607,7 +7663,8 @@ mod tests {
         let mut root = RootView::with_sessions(vec![session("send-key", "会話", TurnStatus::Completed)]);
         root.list.select(0);
         let key = ThreadKey::of(&root.list.sessions[0]);
-        root.refresh.reconnecting.insert(key.clone());
+        let (_done, result) = std::sync::mpsc::channel();
+        root.refresh.reconnecting.insert(key.clone(), refresh::ThreadJob(result));
         root.focus = Focus::Composer;
         root.composer.set_draft("一行目");
         root.handle_key("shift-enter").unwrap();
@@ -7625,7 +7682,8 @@ mod tests {
         let mut root = RootView::with_sessions(vec![session("reconnect-send", "会話", TurnStatus::Completed)]);
         root.list.select(0);
         let key = ThreadKey::of(&root.list.sessions[0]);
-        root.refresh.reconnecting.insert(key.clone());
+        let (_done, result) = std::sync::mpsc::channel();
+        root.refresh.reconnecting.insert(key.clone(), refresh::ThreadJob(result));
         root.composer.set_draft("はい");
         root.send_composer().unwrap();
         assert_eq!(root.composer.draft, "");
@@ -10031,6 +10089,42 @@ mod tests {
         assert_eq!(window_title(Some("README")), "hisyocode — README");
         assert_eq!(window_title(Some("  ")), "hisyocode");
         assert!(window_title(Some("x")).starts_with("hisyocode"));
+    }
+
+    #[test]
+    fn queue_send_now_on_reconnected_idle_thread_starts_send_without_a_refresh() {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind, StartParams};
+        use std::sync::{mpsc, Arc};
+
+        let mut script = FakeScript::new("native-agy");
+        script.provider_id = Some("agy".into());
+        script.capabilities.steer = false;
+        let mut root = RootView::new();
+        root.live = LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        let thread = ThreadId("h-queue-reconnected".into());
+        supervisor.resume_owned(&ProviderId("agy".into()), StartParams {
+            cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: Some("native-agy".into()),
+            fork_from_native_id: None, effort: None, location: Location::Native,
+        }, thread.clone(), 0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| {
+            if let AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } = &event.event {
+                let _ = tx.send(text.clone());
+            }
+        }));
+        let mut row = session(&thread.0, "queue", TurnStatus::Completed);
+        row.agent = AgentKind::Other("agy".into());
+        root.list = SessionList::new(vec![row]);
+        root.list.select(0);
+        root.desktop_services = true;
+        let item = root.queue.enqueue(root.selected_key().unwrap(), "send now", 1).unwrap();
+        root.queue.send_now(&item.id).unwrap();
+        root.queue_selected = Some(item.id);
+        root.dispatch("queue.sendNow").unwrap();
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), "send now");
     }
 
     #[test]
