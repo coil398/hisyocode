@@ -563,15 +563,22 @@ impl RootView {
                     None, &probe.location, probe.provider.as_str(), &state,
                 );
             }
-            probe.start(now, interval, |location, provider| {
+        }
+        start_stale_limit_probes(
+            &mut page.limit_probes,
+            &page.limits.local,
+            now,
+            self.sidebar.now_ms,
+            interval,
+            |location, provider| {
                 let (tx, rx) = mpsc::channel();
                 let (location, provider) = (location.clone(), provider.clone());
                 std::thread::spawn(move || {
                     let _ = tx.send(probe_limit_at(&location, &provider));
                 });
                 rx
-            });
-        }
+            },
+        );
     }
 
     pub(super) fn usage_footer(
@@ -1841,10 +1848,50 @@ fn limit_card(
 fn limit_age(at_ms: u64, now: u64) -> String {
     let minutes = now.saturating_sub(at_ms) / 60_000;
     match minutes {
-        0 => "1分未満".into(),
+        0 => "たった今".into(),
         1..=59 => format!("{minutes}分前"),
         60..=1_439 => format!("{}時間前", minutes / 60),
         _ => format!("{}日前", minutes / 1_440),
+    }
+}
+
+fn same_location(left: &Location, right: &Location) -> bool {
+    match (left, right) {
+        (Location::Wsl { distro: left }, Location::Wsl { distro: right }) => {
+            left.eq_ignore_ascii_case(right)
+        }
+        (left, right) => left == right,
+    }
+}
+
+fn limit_refresh_due(state: Option<&UsageState>, now_ms: u64, interval: Duration) -> bool {
+    match state {
+        Some(UsageState::Known { at_ms, .. }) => {
+            now_ms.saturating_sub(*at_ms) >= interval.as_millis() as u64
+        }
+        Some(UsageState::Unknown) | None => true,
+    }
+}
+
+fn start_stale_limit_probes(
+    probes: &mut [LimitProbe],
+    limits: &[LocatedLimit],
+    now: Instant,
+    now_ms: u64,
+    interval: Duration,
+    mut run: impl FnMut(&Location, &ProviderId) -> mpsc::Receiver<LimitResult>,
+) {
+    for probe in probes {
+        let state = limits
+            .iter()
+            .find(|limit| {
+                limit.provider == probe.provider
+                    && same_location(&limit.location, &probe.location)
+            })
+            .map(|limit| &limit.state);
+        if limit_refresh_due(state, now_ms, interval) {
+            probe.start(now, interval, |location, provider| run(location, provider));
+        }
     }
 }
 
@@ -2061,6 +2108,31 @@ mod limit_tests {
     }
 
     #[test]
+    fn visible_limit_refresh_uses_data_age_and_refreshes_stale_agy() {
+        let now = 1_800_000_000_000;
+        let visible = LIMIT_VISIBLE_INTERVAL;
+        let fresh = known_limit(now - 30_000, 20.);
+        let stale = known_limit(now - 60 * 60_000, 30.);
+        assert!(!limit_refresh_due(Some(&fresh), now, visible));
+        assert!(limit_refresh_due(Some(&stale), now, visible));
+
+        let mut agy = LimitProbe::new(Location::Native, ProviderId("agy".into()));
+        let (tx, rx) = mpsc::channel();
+        if limit_refresh_due(Some(&stale), now, visible) {
+            agy.start(Instant::now(), visible, |_, _| rx);
+        }
+        assert!(agy.result.is_some());
+        tx.send(Ok(Some(known_limit(now, 31.)))).unwrap();
+        assert!(agy.finish(Instant::now()).is_some());
+
+        let mut codex = LimitProbe::new(Location::Native, ProviderId("codex".into()));
+        if limit_refresh_due(Some(&fresh), now, visible) {
+            codex.start(Instant::now(), visible, |_, _| panic!("fresh data must not trigger a probe"));
+        }
+        assert!(codex.result.is_none());
+    }
+
+    #[test]
     fn turn_refresh_shares_in_flight_dedupe_and_has_a_cooldown() {
         let start = Instant::now();
         let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()));
@@ -2086,7 +2158,7 @@ mod limit_tests {
     fn limits_tab_renders_saved_data_without_filler(cx: &mut gpui::TestAppContext) {
         let home = super::super::tests::temp_home("usage-limit");
         let mut limits = LimitCache::default();
-        let cached = known_limit(1_795_948_419_000, 32.);
+        let cached = known_limit(1_000, 32.);
         limits.merge(None, &Location::Native, "codex", &cached);
         limits.save(&home).unwrap();
 
@@ -2097,9 +2169,6 @@ mod limit_tests {
             root.usage_page.open = true;
             root.usage_page.tab = Tab::Limits;
             root.usage_page.busy = true;
-            let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()));
-            probe.start(clock, LIMIT_VISIBLE_INTERVAL, |_, _| rx);
-            root.usage_page.limit_probes.push(probe);
             root.refresh_limit_cache(home.clone(), cx);
             root
         });
@@ -2109,6 +2178,27 @@ mod limit_tests {
             let page = &mut root.usage_page;
             assert!(page.data.is_none());
             assert_eq!(page.limits.local[0].state, cached);
+            let now_ms = 1_800_000_000_000;
+            let fresh = known_limit(now_ms - 30_000, 22.);
+            page.limits.merge(None, &Location::Native, "agy", &fresh);
+            page.limit_probes = vec![
+                LimitProbe::new(Location::Native, ProviderId("codex".into())),
+                LimitProbe::new(Location::Native, ProviderId("agy".into())),
+            ];
+            let mut rx = Some(rx);
+            start_stale_limit_probes(
+                &mut page.limit_probes,
+                &page.limits.local,
+                clock,
+                now_ms,
+                LIMIT_VISIBLE_INTERVAL,
+                |_, provider| {
+                    assert_eq!(provider.as_str(), "codex");
+                    rx.take().unwrap()
+                },
+            );
+            assert!(page.limit_probes[0].result.is_some());
+            assert!(page.limit_probes[1].result.is_none());
             page.limits.merge(None, &Location::Native, "claude", &UsageState::Unknown);
             cx.notify();
         });
@@ -2119,9 +2209,12 @@ mod limit_tests {
         assert!(card.left() >= page.left() && card.right() <= page.right());
         assert_eq!(cx.debug_bounds("usage-limits").unwrap().bottom(), card.bottom());
         assert!(cx.debug_bounds("limit-spinner").is_some());
+        assert!(cx.debug_bounds("usage-limit-card:agy").is_some());
         assert!(cx.debug_bounds("limit-reset").is_none());
         assert!(cx.debug_bounds("usage-limit-card:claude").is_none());
         assert!(cx.debug_bounds("limit-error").is_none());
+        assert_eq!(limit_age(0, 0), "たった今");
+        assert_eq!(limit_age(0, 60_001), "1分前");
         assert_eq!(limit_age(0, 4 * 60 * 60_000), "4時間前");
 
         tx.send(Err("rate_probe_failed")).unwrap();
