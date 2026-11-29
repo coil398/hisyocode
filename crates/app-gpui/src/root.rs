@@ -65,13 +65,17 @@ enum LocalSendTarget {
 impl LocalSendTarget {
     fn send(
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
-        idle_cutoff_ms: Option<u64>,
+        idle_cutoff_ms: Option<u64>, reason: &str,
     ) -> Result<(ThreadId, Option<String>), String> {
         let (thread, options) = match self {
             Self::Active(thread) => (thread, options),
             Self::Saved { home, session, permission } => {
-                let thread = LivePanel::resume_session_in(client, &home, &session, &options, permission)?;
-                (thread, TurnOptions::default())
+                let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
+                hisyocode_core::dlog::kv("agent.resume", &[
+                    ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
+                    ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
+                ]);
+                (result?, TurnOptions::default())
             }
         };
         let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms)?;
@@ -2186,7 +2190,7 @@ impl RootView {
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new);
         } else {
-            self.send_local_prompt(&text, &images)?;
+            self.send_local_prompt(&text, &images, "composer_send")?;
             self.composer.take_sent()?;
         }
         if open_new {
@@ -2218,7 +2222,7 @@ impl RootView {
         let send_key = key.clone();
         let job = refresh::ThreadJob::spawn("supervisor.send", move || {
             let started = Instant::now();
-            let result = target.send(client.as_ref(), &text, &images, options, cutoff);
+            let result = target.send(client.as_ref(), &text, &images, options, cutoff, "composer_send");
             let accepted_at = Instant::now();
             hisyocode_core::dlog::kv("operation.done", &[
                 ("span", "supervisor.send"), ("ms", &(accepted_at - started).as_millis().to_string()),
@@ -2265,7 +2269,7 @@ impl RootView {
         self.fill.announce(hisyocode_core::announce::sent());
     }
 
-    fn send_local_prompt(&mut self, text: &str, images: &[std::path::PathBuf]) -> Result<(), String> {
+    fn send_local_prompt(&mut self, text: &str, images: &[std::path::PathBuf], reason: &str) -> Result<(), String> {
         let _span = ui_diagnostics::span("supervisor.send");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -2275,7 +2279,7 @@ impl RootView {
         let cutoff = self.cache_compact_cutoff(self.list.selected_session(), text);
         let key = self.selected_key();
         let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images));
-        let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff)
+        let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff, reason)
             .inspect_err(|_| {
                 if let Some(key) = key.as_ref() {
                     self.remove_pending_prompt(key, pending);
@@ -2621,7 +2625,7 @@ impl RootView {
     }
 
     fn send_queued_prompt(&mut self, item: hisyocode_core::queue::QueueItem) -> Result<(), String> {
-        let result = self.send_local_prompt(&item.text, &item.images);
+        let result = self.send_local_prompt(&item.text, &item.images, "queue_send");
         log_queue_send(&item, if result.is_ok() { "sent" } else { "failed" });
         if result.is_err() {
             self.queue.requeue_front(item);
