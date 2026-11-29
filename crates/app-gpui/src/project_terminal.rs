@@ -17,14 +17,12 @@ use hisyocode_core::terminal::{
 use serde::{Deserialize, Serialize};
 
 use super::{terminal_input_field, Focus, InputField, RootView};
-use crate::theme::Theme;
+use crate::theme::{CONTROL_H, TEXT_XS, Theme, text_units};
 
 const REMOTE_MESSAGE: &str = "つないだ PC の端末は未対応";
 const MIN_HEIGHT: f32 = 112.;
-const ROW_HEIGHT: f32 = 18.;
-const FONT_SIZE: f32 = 12.;
+const ROW_HEIGHT: gpui::Rems = text_units(18.);
 const RESIZE_HANDLE_HEIGHT: f32 = 6.;
-const TAB_BAR_HEIGHT: f32 = 32.;
 const OUTPUT_PADDING: f32 = 8.;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -61,7 +59,7 @@ struct Tab {
     terminal: ProjectTerminal,
     selecting: bool,
     wheel_pixels: f32,
-    size: Option<gpui::Size<Pixels>>,
+    size: Option<(gpui::Size<Pixels>, Pixels)>,
 }
 
 impl Panel {
@@ -321,19 +319,19 @@ impl RootView {
         };
         let theme = Theme::current();
         tab.terminal.set_default_colors(theme.fg[0], theme.log);
-        let width = chat_width - 2. * OUTPUT_PADDING;
-        let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window))
-            - TAB_BAR_HEIGHT
-            - RESIZE_HANDLE_HEIGHT;
-        let bounds = size(px(width), px(height));
-        if width <= 0. || tab.size == Some(bounds) {
+        let rem = window.rem_size();
+        let width = px(chat_width - 2. * OUTPUT_PADDING);
+        let height = px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
+            - CONTROL_H.to_pixels(rem);
+        let layout = (size(width, height), rem);
+        if width <= px(0.) || tab.size == Some(layout) {
             return;
         }
-        let advance = f32::from(cell_width(window));
-        let cols = (width / advance).floor().clamp(2., 32767.) as u16;
-        let rows = (height / ROW_HEIGHT).floor().clamp(1., 32767.) as u16;
-        tab.size = Some(bounds);
-        if let Err(error) = tab.terminal.resize(cols, rows, advance.round() as u16, ROW_HEIGHT as u16) {
+        let cell = cell_size(window);
+        let cols = (width / cell.width).floor().clamp(2., 32767.) as u16;
+        let rows = (height / cell.height).floor().clamp(1., 32767.) as u16;
+        tab.size = Some(layout);
+        if let Err(error) = tab.terminal.resize(cols, rows, f32::from(cell.width).round() as u16, f32::from(cell.height).round() as u16) {
             self.last_error = Some(error);
         }
     }
@@ -436,7 +434,7 @@ impl RootView {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(TAB_BAR_HEIGHT))
+                    .h(CONTROL_H)
                     .flex_shrink_0()
                     .gap_1()
                     .px_2()
@@ -550,7 +548,7 @@ impl RootView {
 
     fn render_terminal_grid(&self, tab: &Tab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let width = cell_width(window);
+        let cell = cell_size(window);
         let content = tab.terminal.content();
         let cursor = content.cursor.point;
         let cursor_row = (cursor.line.0 + content.display_offset as i32).max(0);
@@ -573,7 +571,7 @@ impl RootView {
                 this.focus = Focus::Terminal;
                 this.ensure_focus(cx).focus(window);
                 if let Some(tab) = this.visible_project_tab_mut() {
-                    let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), width);
+                    let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), cell);
                     tab.selecting = true;
                     tab.terminal.select(row, col, right, false);
                 }
@@ -582,17 +580,18 @@ impl RootView {
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
                 if let Some(tab) = this.visible_project_tab_mut() {
                     if tab.selecting && event.pressed_button == Some(MouseButton::Left) {
-                        let (row, col, right) = mouse_cell(event.position, bounds.get(), width);
+                        let (row, col, right) = mouse_cell(event.position, bounds.get(), cell);
                         tab.terminal.select(row, col, right, true);
                         cx.notify();
                     }
                 }
             }))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
                 if let Some(tab) = this.visible_project_tab_mut() {
-                    tab.wheel_pixels += f32::from(event.delta.pixel_delta(px(ROW_HEIGHT)).y);
-                    let lines = (tab.wheel_pixels / ROW_HEIGHT) as i32;
-                    tab.wheel_pixels -= lines as f32 * ROW_HEIGHT;
+                    let row_height = f32::from(cell.height);
+                    tab.wheel_pixels += f32::from(event.delta.pixel_delta(cell.height).y);
+                    let lines = (tab.wheel_pixels / row_height) as i32;
+                    tab.wheel_pixels -= lines as f32 * row_height;
                     if lines != 0 {
                         tab.terminal.scroll(lines);
                         cx.notify();
@@ -608,14 +607,14 @@ impl RootView {
                 move |bounds, (), window, cx| {
                     entity.update(cx, |root, cx| {
                         if let Some((_, tab)) = root.visible_project_terminal() {
-                            paint_grid(&tab.terminal, theme, focused, bounds, width, window, cx);
+                            paint_grid(&tab.terminal, theme, focused, bounds, cell, window, cx);
                         }
                     });
                 },
             ).size_full())
             .when(self.focus == Focus::Terminal, |body| {
                 let composing = self.is_composing();
-                let cursor_x = width * cursor.column.0 as f32;
+                let cursor_x = cell.width * cursor.column.0 as f32;
                 let bounds_w = prepaint_bounds.get().size.width;
                 let left = if composing && bounds_w > px(140.) {
                     cursor_x.min(bounds_w - px(140.))
@@ -626,7 +625,7 @@ impl RootView {
                     div()
                         .absolute()
                         .left(left)
-                        .top(px(ROW_HEIGHT * cursor_row as f32))
+                        .top(cell.height * cursor_row as f32)
                         .max_w_full()
                         .when(composing, |overlay| {
                             overlay
@@ -639,25 +638,27 @@ impl RootView {
                         })
                         .when(!composing, |overlay| overlay.right_0())
                         .font_family(terminal_font())
-                        .text_size(px(FONT_SIZE))
-                        .line_height(px(ROW_HEIGHT))
+                        .text_size(TEXT_XS)
+                        .line_height(ROW_HEIGHT)
                         .child(terminal_input_field(&self.text_input, "project", cx)),
                 )
             })
     }
 }
 
-fn mouse_cell(position: Point<Pixels>, bounds: Bounds<Pixels>, width: Pixels) -> (usize, usize, bool) {
-    let x = f32::from(position.x - bounds.left()).max(0.) / f32::from(width);
-    let y = f32::from(position.y - bounds.top()).max(0.) / ROW_HEIGHT;
+fn mouse_cell(position: Point<Pixels>, bounds: Bounds<Pixels>, cell: gpui::Size<Pixels>) -> (usize, usize, bool) {
+    let x = (position.x - bounds.left()).max(px(0.)) / cell.width;
+    let y = (position.y - bounds.top()).max(px(0.)) / cell.height;
     (y as usize, x as usize, x.fract() >= 0.5)
 }
 
-fn cell_width(window: &Window) -> Pixels {
+fn cell_size(window: &Window) -> gpui::Size<Pixels> {
     let text = window.text_system();
     let font = text.resolve_font(&gpui::font(terminal_font()));
-    text.advance(font, px(FONT_SIZE), 'M')
-        .map_or(px(7.2), |size| size.width.max(px(1.)))
+    let rem = window.rem_size();
+    let width = text.advance(font, TEXT_XS.to_pixels(rem), 'M')
+        .map_or_else(|_| text_units(7.2).to_pixels(rem), |size| size.width.max(px(1.)));
+    size(width, ROW_HEIGHT.to_pixels(rem))
 }
 
 
@@ -690,12 +691,15 @@ fn paint_grid(
     theme: Theme,
     focused: bool,
     bounds: Bounds<Pixels>,
-    width: Pixels,
+    cell_size: gpui::Size<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
     use TerminalCursorShape::*;
 
+    let width = cell_size.width;
+    let row_height = cell_size.height;
+    let font_size = TEXT_XS.to_pixels(window.rem_size());
     let content = terminal.content();
     let cursor = content.cursor;
     let cursor_color = rgb(terminal.color(TerminalColor::Named(TerminalNamedColor::Cursor)));
@@ -709,8 +713,8 @@ fn paint_grid(
     for cell in content.display_iter {
         let col = cell.point.column.0;
         let row = cell.point.line.0 + content.display_offset as i32;
-        let origin = bounds.origin + point(width * col as f32, px(ROW_HEIGHT * row as f32));
-        let cell_bounds = Bounds::new(origin, size(width, px(ROW_HEIGHT)));
+        let origin = bounds.origin + point(width * col as f32, row_height * row as f32);
+        let cell_bounds = Bounds::new(origin, cell_size);
         let flags = cell.flags;
         let mut fg = terminal.color(cell.fg);
         let mut bg = terminal.color(cell.bg);
@@ -728,17 +732,17 @@ fn paint_grid(
         let wide = flags.contains(TerminalFlags::WIDE_CHAR);
         if cell.point == cursor.point && cursor.shape != Hidden {
             let cursor_width = if wide { width * 2. } else { width };
-            let cursor_bounds = Bounds::new(origin, size(cursor_width, px(ROW_HEIGHT)));
+            let cursor_bounds = Bounds::new(origin, size(cursor_width, row_height));
             match cursor.shape {
                 Block if focused => {
                     cursor_fill = Some(cursor_bounds);
                     fg = bg;
                 }
                 Beam if focused => {
-                    cursor_fill = Some(Bounds::new(origin, size(px(2.), px(ROW_HEIGHT))));
+                    cursor_fill = Some(Bounds::new(origin, size(px(2.), row_height)));
                 }
                 Underline if focused => {
-                    let bottom = origin + point(px(0.), px(ROW_HEIGHT - 2.));
+                    let bottom = origin + point(px(0.), row_height - px(2.));
                     cursor_fill = Some(Bounds::new(bottom, size(cursor_width, px(2.))));
                 }
                 _ => cursor_outline = Some(cursor_bounds),
@@ -803,8 +807,8 @@ fn paint_grid(
                 thickness: px(1.),
             }),
         };
-        let line = text_system.shape_line(span.text.into(), px(FONT_SIZE), &[run], span.ascii.then_some(width));
-        let _ = line.paint(span.origin, px(ROW_HEIGHT), window, cx);
+        let line = text_system.shape_line(span.text.into(), font_size, &[run], span.ascii.then_some(width));
+        let _ = line.paint(span.origin, row_height, window, cx);
     }
     if let Some(bounds) = cursor_outline {
         window.paint_quad(outline(bounds, cursor_color, gpui::BorderStyle::Solid));
@@ -951,6 +955,7 @@ mod tests {
     #[gpui::test]
     fn project_terminal_receives_control_keys_and_committed_ime_text(cx: &mut gpui::TestAppContext) {
         use gpui::{ElementInputHandler, InputHandler};
+        use hisyocode_core::ui_prefs::TextSize;
         use std::sync::Mutex;
 
         struct InputSpy(Arc<Mutex<Vec<u8>>>);
@@ -981,6 +986,24 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         cx.simulate_keystrokes("a ctrl-k left");
         assert_eq!(written.lock().unwrap().as_slice(), b"a\x0b\x1b[D");
+
+        let grid = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            root.visible_project_terminal().unwrap().1.terminal.content().display_iter.count()
+        });
+        let standard = grid(cx);
+        for text_size in TextSize::ALL {
+            view.update(cx, |root, cx| {
+                root.set_text_size(text_size).unwrap();
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            let cells = grid(cx);
+            match text_size {
+                TextSize::Small => assert!(cells > standard),
+                TextSize::Standard => assert_eq!(cells, standard),
+                TextSize::Large => assert!(cells < standard),
+            }
+        }
 
         let mut input = ElementInputHandler::new(Bounds::default(), view);
         cx.update(|window, cx| {

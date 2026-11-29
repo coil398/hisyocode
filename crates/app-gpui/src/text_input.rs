@@ -981,7 +981,7 @@ fn input_field_with_id(
                 .when(active, |input| input.track_scroll(&input_scroll))
         })
         .when(field == InputField::Composer, |element| {
-            element.min_h(px(44.)).max_h(px(112.)).overflow_y_scroll()
+            element.min_h(crate::theme::ROW_MIN_H).max_h(crate::theme::text_units(112.)).overflow_y_scroll()
                 .track_scroll(&input.composer_scroll)
         })
         .when(field != InputField::Terminal, |element| {
@@ -2422,6 +2422,87 @@ mod tests {
             input.replace_text_in_range(None, "再", window, cx);
         });
         view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "再"));
+    }
+
+    #[gpui::test]
+    fn text_size_scales_sidebar_and_composer_ime(cx: &mut TestAppContext) {
+        use hisyocode_core::{session::TurnStatus, ui_prefs::TextSize};
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = super::super::tests::session("text-size", "会話", TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.fill.prefs.text_size = TextSize::Standard;
+            root.fill.sidebar.width = 180;
+            root.composer.set_draft("1 行目\n2 行目");
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.simulate_resize(size(px(720.), px(480.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let measure = |cx: &mut gpui::VisualTestContext| {
+            let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+            cx.update(|window, cx| {
+                input.replace_and_mark_text_in_range(None, "変換中", None, window, cx);
+                assert!(input.marked_text_range(window, cx).is_some());
+                window.draw(cx).clear();
+            });
+            let row = cx.debug_bounds("thread-codex/text-size").unwrap();
+            let label = cx.debug_bounds("thread-title-codex/text-size").unwrap();
+            assert!(row.top() <= label.top() && label.bottom() <= row.bottom(), "{row:?} {label:?}");
+            assert!(row.left() <= label.left() && label.right() <= row.right());
+            let composer = cx.debug_bounds("composer").unwrap();
+            let send = cx.debug_bounds("composer-send").unwrap();
+            let line_height = view.read_with(cx, |root, _| {
+                let painted = root.text_input.painted.as_ref().unwrap();
+                assert_eq!(painted.field, InputField::Composer);
+                assert!(painted.text.contains("変換中"));
+                let text = painted.layout.bounds();
+                let viewport = root.text_input.composer_scroll.bounds();
+                assert!(viewport.top() <= text.top() && text.bottom() <= viewport.bottom() + px(0.5));
+                assert!(composer.top() <= viewport.top() && viewport.bottom() <= send.top());
+                assert!(send.right() <= composer.right() && send.bottom() <= composer.bottom());
+                painted.layout.line_height()
+            });
+            cx.update(|window, cx| input.replace_text_in_range(None, "", window, cx));
+            (label.size.height, line_height)
+        };
+
+        draw(cx);
+        let (label_height, input_height) = measure(cx);
+        view.update(cx, |root, cx| {
+            root.dispatch("settings.open").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        let small_button = cx.debug_bounds("settings-text-size-small").unwrap();
+        cx.simulate_click(small_button.center(), gpui::Modifiers::default());
+        view.update(cx, |root, cx| {
+            assert_eq!(root.fill.prefs.text_size, TextSize::Small);
+            root.dispatch("settings.close").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        let small = measure(cx);
+
+        view.update(cx, |root, cx| {
+            for expected in [TextSize::Standard, TextSize::Large] {
+                root.dispatch("palette.open").unwrap();
+                root.type_text("文字の大きさを切り替え");
+                assert_eq!(root.palette.selected_item().unwrap().id, "settings.cycleTextSize");
+                root.handle_key("enter").unwrap();
+                assert_eq!(root.fill.prefs.text_size, expected);
+            }
+            cx.notify();
+        });
+        draw(cx);
+        let large = measure(cx);
+
+        for ((label, input), factor) in [(small, 0.9), (large, 1.1)] {
+            assert!((label - label_height * factor).abs() <= px(1.), "label height {label:?}");
+            assert!((input - input_height * factor).abs() <= px(0.5), "input line height {input:?}");
+        }
+        assert!(small.0 < label_height && label_height < large.0);
     }
 
     #[gpui::test]

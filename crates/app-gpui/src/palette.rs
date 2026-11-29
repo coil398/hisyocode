@@ -243,6 +243,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("queue.applyEdit", "キューの編集を反映"),
         ("settings.toggleTheme", "テーマを切り替え"),
         ("settings.cycleColorTheme", "カラーセットを切り替え"),
+        ("settings.cycleTextSize", "文字の大きさを切り替え"),
         ("settings.colorTheme.default", "カラーセット: 標準"),
         ("settings.colorTheme.claude", "カラーセット: Claude"),
         ("settings.colorTheme.codex", "カラーセット: Codex"),

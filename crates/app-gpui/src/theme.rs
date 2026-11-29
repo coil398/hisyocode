@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use gpui::prelude::*;
 use gpui::{
     AnyView, App, AvailableSpace, Bounds, Div, Element, ElementId, Global, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, Render, Rgba, ShapedLine, SharedString, Window,
+    InspectorElementId, LayoutId, Pixels, Rems, Render, Rgba, ShapedLine, SharedString, Window,
     div, px, rgb, rgba, size,
 };
 
@@ -457,29 +457,55 @@ pub const R_CTRL: Pixels = R_SM;
 pub const R_CARD: Pixels = R_MD;
 pub const R_SHEET: Pixels = R_LG;
 
-/// 文字。既定は sm（13px）。
-pub const TEXT_MICRO: Pixels = px(11.);
-pub const TEXT_XS: Pixels = px(12.);
-pub const TEXT_SM: Pixels = px(13.);
-pub const TEXT_BASE: Pixels = px(15.);
-pub const TEXT_LG: Pixels = px(18.);
-pub const TEXT_XL: Pixels = px(22.);
-pub const TEXT_TITLE: Pixels = px(24.);
+const STANDARD_REM_PX: f32 = 16.;
+
+pub fn text_rem_size(text_size: hisyocode_core::ui_prefs::TextSize) -> Pixels {
+    use hisyocode_core::ui_prefs::TextSize;
+    px(STANDARD_REM_PX * match text_size {
+        TextSize::Small => 0.9,
+        TextSize::Standard => 1.,
+        TextSize::Large => 1.1,
+    })
+}
+
+/// 標準時のピクセル値を、文字と一緒に伸縮する寸法にする。
+pub const fn text_units(pixels: f32) -> Rems {
+    Rems(pixels / STANDARD_REM_PX)
+}
+
+/// 文字。標準は sm（13px）。
+pub const TEXT_MICRO: Rems = text_units(11.);
+pub const TEXT_XS: Rems = text_units(12.);
+pub const TEXT_SM: Rems = text_units(13.);
+pub const TEXT_BASE: Rems = text_units(15.);
+pub const TEXT_LG: Rems = text_units(18.);
+pub const TEXT_XL: Rems = text_units(22.);
+pub const TEXT_TITLE: Rems = text_units(24.);
 
 /// 寸法。
-pub const TOPBAR_H: Pixels = px(44.);
-pub const CONTROL_SM_H: Pixels = px(26.);
-pub const CONTROL_H: Pixels = px(32.);
-pub const ROW_MIN_H: Pixels = px(44.);
+pub const TOPBAR_H: Rems = text_units(44.);
+pub const CONTROL_SM_H: Rems = text_units(26.);
+pub const CONTROL_H: Rems = text_units(32.);
+pub const ROW_MIN_H: Rems = text_units(44.);
 pub const PALETTE_W: Pixels = px(512.);
 pub const PALETTE_TOP: Pixels = px(80.);
-pub const PALETTE_INPUT_H: Pixels = px(44.);
-pub const PALETTE_ITEM_H: Pixels = px(36.);
+pub const PALETTE_INPUT_H: Rems = text_units(44.);
+pub const PALETTE_ITEM_H: Rems = text_units(36.);
 pub const SHEET_W: Pixels = px(480.);
 pub const DIALOG_W: Pixels = px(560.);
 pub const SETTINGS_W: Pixels = px(640.);
 pub const WIDE_W: Pixels = px(720.);
 pub const CHAT_W: Pixels = px(760.);
+
+pub fn remeasure_text_rows(list: &gpui::ListState, scale_change: f32) {
+    let count = list.item_count();
+    let mut top = list.logical_scroll_top();
+    list.reset(count);
+    if top.item_ix < count {
+        top.offset_in_item *= scale_change;
+        list.scroll_to(top);
+    }
+}
 
 /// 幅を測り直して一行に収める。
 pub fn single_line(text: impl Into<SharedString>) -> Div {
@@ -762,7 +788,7 @@ mod tests {
         assert_eq!(Theme::DARK.card, 0x212328);
         assert_eq!(Theme::LIGHT.bg[1], 0xF9F9F7);
         assert_eq!(R_MD, px(8.));
-        assert_eq!(TEXT_SM, px(13.));
+        assert_eq!(TEXT_SM.to_pixels(text_rem_size(Default::default())), px(13.));
     }
 
     #[test]
