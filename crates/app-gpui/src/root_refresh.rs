@@ -226,10 +226,8 @@ impl RootView {
             return;
         }
         self.refresh.last_connection_selection = key.clone();
-        if let Some(key) = key.filter(|_| self.list.selected_session().is_some_and(|session| {
-            acp_lost_turn(session)
-                || session.turns.last().is_some_and(|turn| turn.status == TurnStatus::Interrupted)
-        })) {
+        // 開いたスレッドの接続が切れていれば、操作を待たずにつなぎ直す。
+        if let Some(key) = key {
             self.reconnect_acp(&key, cx);
         }
     }

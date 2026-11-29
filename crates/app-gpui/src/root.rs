@@ -1879,14 +1879,15 @@ impl RootView {
     }
 
     fn send_composer_inner(&mut self, open_new: bool) -> Result<(), String> {
-        if self.selected_key().is_some_and(|key| self.sending_threads.contains(&key)) {
-            return Err("送信中".into());
-        }
         self.composer.message()?;
         let images = self.composer_images()?;
         let draft = self.composer.draft.clone();
         let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
-        if self.composer.send_mode == "queue" && self.is_selected_busy() {
+        // 再接続中や前の送信が終わる前に送った文は預かり、つながったらキューから送る。
+        let waiting = self.selected_key().is_some_and(|key| {
+            self.sending_threads.contains(&key) || self.refresh.reconnecting.contains(&key)
+        });
+        if waiting || (self.composer.send_mode == "queue" && self.is_selected_busy()) {
             self.enqueue_draft(&text, images)?;
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new);
@@ -5518,7 +5519,7 @@ impl RootView {
             )))
     }
 
-    fn render_acp_reconnect(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+    fn render_acp_reconnect(&self) -> Option<gpui::Stateful<gpui::Div>> {
         if !self.desktop_services || self.displaying_hermes() || self.remote_selected.is_some() {
             return None;
         }
@@ -5530,12 +5531,7 @@ impl RootView {
         let theme = Theme::current();
         let row = div().id("acp-reconnect-row").flex().items_center().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]));
-        Some(if reconnecting {
-            row.child("再接続中")
-        } else {
-            row.child(toolbar_button("acp-reconnect", "再接続", "同じ会話に再接続", theme)
-                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.reconnect_acp(&key, cx))))
-        })
+        reconnecting.then(|| row.child("接続中…"))
     }
 
     fn render_transcript_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6607,7 +6603,7 @@ impl Render for RootView {
                                     .child(self.render_approval_dock(cx))
                                     .when(self.file_view.is_none(), |chat| chat
                                         .children(self.render_turn_progress(cx))
-                                        .children(self.render_acp_reconnect(cx)))
+                                        .children(self.render_acp_reconnect()))
                                     .when(!self.displaying_hermes() || self.hermes.can_compose(), |chat| chat.child(self.composer.element(
                                         &self.text_input,
                                         if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
@@ -7236,6 +7232,21 @@ mod tests {
         assert!(wide.size.width < cx.debug_bounds("transcript-rows").unwrap().size.width * 0.88);
         assert!(narrow.size.width < wide.size.width);
         assert_eq!(draw_bubble(cx, 720., 2.).size, narrow.size);
+    }
+
+    #[test]
+    fn sending_while_reconnecting_holds_the_message_in_the_queue() {
+        let mut root = RootView::with_sessions(vec![session("reconnect-send", "会話", TurnStatus::Completed)]);
+        root.list.select(0);
+        let key = ThreadKey::of(&root.list.sessions[0]);
+        root.refresh.reconnecting.insert(key.clone());
+        root.composer.set_draft("はい");
+        root.send_composer().unwrap();
+        assert_eq!(root.composer.draft, "");
+        let queued = root.queue.list(&key);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].text, "はい");
+        assert!(root.last_error.is_none());
     }
 
     #[gpui::test]
