@@ -200,7 +200,15 @@ pub enum ItemKind {
     FileChange,
     FileRead,
     ToolCall,
-    Hook { event: String, label: String, status: HookStatus },
+    Hook {
+        event: String,
+        label: String,
+        status: HookStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
     HookContext { event: String },
     Plan,
     Other { name: String },

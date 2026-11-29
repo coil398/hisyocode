@@ -190,7 +190,7 @@ impl History {
                 self.restore(pos, &mut file)?;
             }
             if matches!(event.event, AgentEvent::Exited { .. }) {
-                let hook_turns: Vec<_> = self.replay.hook_runs.values().flatten().map(|&(pos, _)| pos).collect();
+                let hook_turns: Vec<_> = self.replay.hook_runs.values().flatten().map(|run| run.turn).collect();
                 for pos in hook_turns {
                     self.restore(pos, &mut file)?;
                 }
@@ -846,7 +846,7 @@ mod tests {
             turn_id: "startup".into(),
             item_id: "startup-hook".into(),
             phase,
-            kind: ItemKind::Hook { event: "SessionStart".into(), label: "hook".into(), status },
+            kind: ItemKind::Hook { event: "SessionStart".into(), label: "hook".into(), status, source: None, duration_ms: None },
             text: text.into(),
             exit_code: None,
             outcome: None,

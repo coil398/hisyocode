@@ -821,7 +821,13 @@ fn map_hook(method: &str, params: &Value) -> Mapped {
         item_id: format!("codex-hook:{turn_id}:{id}"),
         turn_id: turn_id.to_owned(),
         phase,
-        kind: ItemKind::Hook { event: event.clone(), label: bound(label, DETAIL_MAX_BYTES), status },
+        kind: ItemKind::Hook {
+            event: event.clone(),
+            label: bound(label, DETAIL_MAX_BYTES),
+            status,
+            source: run["sourcePath"].as_str().map(std::path::PathBuf::from),
+            duration_ms: run["durationMs"].as_u64(),
+        },
         text: bound(&output, DETAIL_MAX_BYTES),
         exit_code: None,
         outcome: None,
@@ -1669,7 +1675,7 @@ mod tests {
                     "id": "pre_tool_use:0:/tmp/hooks.json", "eventName": "preToolUse",
                     "handlerType": "command", "executionMode": "sync", "scope": "turn",
                     "sourcePath": "/tmp/hooks.json", "source": "user", "displayOrder": 0,
-                    "status": status, "startedAt": 10, "entries": output,
+                    "status": status, "startedAt": 10, "durationMs": if status == "running" { None } else { Some(25) }, "entries": output,
                 },
             })) {
                 Mapped::Event(event) => vec![event],
@@ -1697,6 +1703,8 @@ mod tests {
         assert_eq!(first.label, "/tmp/hooks.json");
         assert_eq!(first.status, HookStatus::Succeeded);
         assert_eq!(first.exit_code, None);
+        assert_eq!(first.source.as_deref(), Some(std::path::Path::new("/tmp/hooks.json")));
+        assert_eq!(first.duration_ms, Some(25));
         assert_eq!(second.status, HookStatus::Blocked);
         assert_eq!(second.output, "denied");
         assert_eq!(third.output, "warning output\ninjected context");

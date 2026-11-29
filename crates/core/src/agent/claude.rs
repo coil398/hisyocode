@@ -1005,6 +1005,8 @@ fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Option<AgentEv
             event: bound(event, DETAIL_MAX_BYTES),
             label: bound(label, DETAIL_MAX_BYTES),
             status,
+            source: None,
+            duration_ms: None,
         },
         text: bound(&output, DETAIL_MAX_BYTES),
         exit_code,
@@ -2028,7 +2030,7 @@ mod tests {
     fn parses_hook_lifecycle_stream_json() {
         let (events, state) = replay(include_str!("../../tests/fixtures/claude/hooks.jsonl"));
         let hooks = events.iter().filter_map(|event| match event {
-            AgentEvent::Item { item_id, phase, kind: ItemKind::Hook { event, label, status },
+            AgentEvent::Item { item_id, phase, kind: ItemKind::Hook { event, label, status, .. },
                 text, exit_code, .. } => Some((item_id.as_str(), *phase, event.as_str(),
                     label.as_str(), *status, text.as_str(), *exit_code)),
             _ => None,

@@ -9556,7 +9556,7 @@ mod tests {
             row.turns[0].items.push(TurnItem::Hook(hisyocode_core::session::HookRun {
                 event: "PreToolUse".into(), label: "PreToolUse:Bash".into(),
                 status: hisyocode_core::agent::HookStatus::Blocked, exit_code: Some(2),
-                output: "blocked by hook".into(), at: Some(1000),
+                output: "blocked by hook".into(), at: Some(1000), source: None, duration_ms: None,
             }));
             row.turns[0].items.push(TurnItem::HookContext(hisyocode_core::session::HookContext {
                 event: "UserPromptSubmit".into(),

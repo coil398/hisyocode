@@ -12,8 +12,8 @@ use gpui::{
 use hisyocode_core::{
     agent::location::Location,
     file_view, project_files, project_ports,
-    session::{HookRun, Session, Timestamp, Turn, TurnItem},
-    session_hooks::{self, Hook},
+    session::{Session, Timestamp, Turn, TurnItem},
+    session_hooks,
     session_prompts::{self, InjectedPrompt, Prompts},
     subagents::{self, agy},
     terminal::ProjectDirectory,
@@ -28,6 +28,10 @@ use super::{
 };
 use crate::{session_list, theme::single_line};
 use crate::ui::{icon_button, ButtonVariant, Icon};
+
+#[path = "hook_panel.rs"]
+mod hooks;
+use hooks::{Disclosure, HookRow};
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
@@ -79,7 +83,8 @@ struct HookPanel {
     source: Option<HookSource>,
     reader: Option<session_hooks::Reader>,
     reading: bool,
-    rows: Vec<Hook>,
+    rows: Vec<HookRow>,
+    toggled: BTreeSet<Disclosure>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -293,6 +298,7 @@ impl RootView {
             return;
         }
         state.rows.clear();
+        state.toggled.clear();
         if state.reading {
             // Retry for the current selection once the cache returns.
             state.source = None;
@@ -313,7 +319,8 @@ impl RootView {
                     |(_, provider)| std::slice::from_ref(provider),
                 );
                 let rows = filesystems.resolve(home, &query.location).map_or_else(Vec::new, |fs| {
-                    reader.read(providers, &fs, &query.location, query.cwd.as_deref())
+                    let rows = reader.read(providers, &fs, &query.location, query.cwd.as_deref());
+                    hooks::prepare_rows(rows, &fs, &query.location, query.cwd.as_deref())
                 });
                 (reader, rows)
             }).await;
@@ -343,47 +350,6 @@ impl RootView {
                 (turn, items)
             })
         })
-    }
-
-    fn render_hooks_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = panel_scroll("session-hooks").children(self.right_panel.hooks.rows.iter()
-            .enumerate().map(|(index, hook)| {
-                let heading = match &hook.matcher {
-                    Some(matcher) => format!("{} · {}", hook.event, matcher),
-                    None => hook.event.clone(),
-                };
-                let action = hook.action.lines().next().unwrap_or_default();
-                let action = hisyocode_core::agent::bound(action, 160);
-                let source = hook.source.to_string_lossy().into_owned();
-                div()
-                    .id(("session-hook", index))
-                    .debug_selector(move || format!("session-hook-{index}"))
-                    .flex_shrink_0()
-                    .py_1()
-                    .text_size(crate::theme::TEXT_XS)
-                    .child(single_line(heading).text_color(rgb(theme.fg[0])))
-                    .child(single_line(action).text_color(rgb(theme.fg[1])))
-                    .child(single_line(source.clone()).text_color(rgb(theme.fg[1])))
-                    .tooltip(crate::theme::tooltip(format!("{}\n{}", hook.action, source)))
-            }));
-        if let Some(thread) = self.displayed_key() {
-            for (turn, items) in self.panel_turns().rev() {
-                let mut hooks: Vec<_> = items.iter().filter_map(|item| match item {
-                    TurnItem::Hook(run) => Some(run),
-                    _ => None,
-                }).enumerate().collect();
-                if hooks.is_empty() {
-                    continue;
-                }
-                hooks.sort_by_key(|(index, run)| std::cmp::Reverse((run.at, *index)));
-                body = body.child(prompt_heading("hook-turn", format!("ターン {}", turn.index + 1), theme));
-                for (index, run) in hooks {
-                    let key = (thread.clone(), format!("hook-run:{}:{index}", turn.index));
-                    body = body.child(hook_run_row(run, key, self, theme, cx));
-                }
-            }
-        }
-        body.into_any_element()
     }
 
     fn prompt_source(&self) -> Option<session_prompts::Query> {
@@ -1074,50 +1040,6 @@ impl RootView {
     }
 }
 
-fn hook_run_row(
-    run: &HookRun,
-    key: (ThreadKey, String),
-    root: &RootView,
-    theme: Theme,
-    cx: &mut Context<RootView>,
-) -> gpui::Div {
-    use hisyocode_core::agent::HookStatus;
-    let (label, color) = match run.status {
-        HookStatus::Running => ("実行中", theme.info),
-        HookStatus::Succeeded => ("成功", theme.fg[1]),
-        HookStatus::Blocked => ("ブロック", theme.danger),
-        HookStatus::Failed => ("失敗", theme.danger),
-        HookStatus::Stopped => ("中断", theme.fg[1]),
-        HookStatus::Unknown => ("不明", theme.fg[1]),
-    };
-    let mut summary = run.exit_code.map_or_else(|| label.to_owned(), |code| format!("{label}（{code}）"));
-    if let Some(at) = run.at {
-        let seconds = at / 1000 % 86400;
-        let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-        summary.push_str(&format!(" · {hour:02}:{minute:02}:{second:02} UTC"));
-    }
-    let heading = run.heading();
-    let detail = div().flex().flex_col().min_w_0().text_size(crate::theme::TEXT_XS)
-        .child(single_line(heading.clone()))
-        .child(single_line(summary.clone()).text_color(rgb(color)));
-    let mut row = div().debug_selector(|| "hook-run".into())
-        .flex().flex_col().flex_shrink_0().min_w_0();
-    if run.output.is_empty() {
-        return row.child(div().px_2().py_1().child(detail));
-    }
-    let open = root.right_panel.expanded.contains(&key);
-    let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
-    let button = crate::ui::button_shell(gpui::SharedString::from(key.1.clone()), ButtonVariant::Ghost, false, true, theme)
-        .debug_selector(|| "hook-run-toggle".into())
-        .w_full().h_auto().min_w_0().justify_start().gap_1().py_1()
-        .child(crate::ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
-        .child(detail)
-        .tooltip(crate::theme::tooltip(format!("{heading}\n{summary}")));
-    row = row.child(expandable_panel_row(button, key, cx));
-    row.when(open, |row| row.child(panel_row_text("hook-run-output", theme)
-        .child(div().min_w_0().child(run.output.clone()))))
-}
-
 fn prompt_heading(id: &'static str, title: impl Into<gpui::SharedString>, theme: Theme) -> gpui::Div {
     div().debug_selector(move || id.into())
         .flex_shrink_0().mt_2().text_size(crate::theme::TEXT_XS)
@@ -1449,13 +1371,13 @@ mod tests {
         view.read_with(cx, |root, _| {
             let rows = &root.right_panel.hooks.rows;
             assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].source, user_settings);
-            assert_eq!(rows[0].event, "PreToolUse");
-            assert_eq!(rows[0].matcher.as_deref(), Some("Bash"));
-            assert_eq!(rows[0].action, "fixture-user");
-            assert_eq!(rows[1].source, project_settings);
-            assert_eq!(rows[1].event, "PostToolUse");
-            assert_eq!(rows[1].action, "fixture-project");
+            assert_eq!(rows[0].hook.source, user_settings);
+            assert_eq!(rows[0].hook.event, "PreToolUse");
+            assert_eq!(rows[0].hook.matcher.as_deref(), Some("Bash"));
+            assert_eq!(rows[0].hook.action, "fixture-user");
+            assert_eq!(rows[1].hook.source, project_settings);
+            assert_eq!(rows[1].hook.event, "PostToolUse");
+            assert_eq!(rows[1].hook.action, "fixture-project");
         });
 
         view.update(cx, |root, cx| {
@@ -1468,8 +1390,8 @@ mod tests {
         view.read_with(cx, |root, _| {
             let rows = &root.right_panel.hooks.rows;
             assert_eq!(rows.len(), 4);
-            assert_eq!(rows[2].action, "fixture-cursor-user");
-            assert_eq!(rows[3].action, "fixture-cursor-project");
+            assert_eq!(rows[2].hook.action, "fixture-cursor-user");
+            assert_eq!(rows[3].hook.action, "fixture-cursor-project");
         });
         assert!(cx.debug_bounds("session-hook-3").is_some());
     }

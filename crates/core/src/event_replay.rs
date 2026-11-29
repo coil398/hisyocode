@@ -371,6 +371,13 @@ pub(crate) fn replay_events(
     replay.into_session()
 }
 
+#[derive(Clone, Copy)]
+struct PendingHook {
+    turn: usize,
+    slot: usize,
+    started_at: Option<Timestamp>,
+}
+
 mod body;
 mod history;
 use body::{Change, Index as BodyIndex, Record};
@@ -388,7 +395,7 @@ struct ReplayState {
     approval_items: BTreeMap<String, String>,
     turn_index: BTreeMap<String, usize>,
     items: BTreeMap<String, (usize, usize)>,
-    hook_runs: BTreeMap<String, std::collections::VecDeque<(usize, usize)>>,
+    hook_runs: BTreeMap<String, std::collections::VecDeque<PendingHook>>,
     hook_preamble: Option<usize>,
     cache_compacting: bool,
     reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>>,
@@ -516,7 +523,7 @@ impl ReplayState {
         let pos = match event {
             AgentEvent::Item { turn_id, item_id, phase, kind: ItemKind::Hook { event, .. }, .. } => {
                 let running = (*phase != ItemPhase::Started)
-                    .then(|| self.hook_runs.get(item_id)?.front().map(|(pos, _)| *pos))
+                    .then(|| self.hook_runs.get(item_id)?.front().map(|run| run.turn))
                     .flatten();
                 running.or_else(|| self.hook_target(turn_id, event))
             }
@@ -687,7 +694,7 @@ impl ReplayState {
                     turn_index.retain(|_, index| *index < pos);
                     items.retain(|_, (index, _)| *index < pos);
                     hook_runs.retain(|_, runs| {
-                        runs.retain(|(index, _)| *index < pos);
+                        runs.retain(|run| run.turn < pos);
                         !runs.is_empty()
                     });
                     reasoning_prefixes.retain(|(index, _), _| *index < pos);
@@ -708,9 +715,9 @@ impl ReplayState {
                     ItemPhase::Updated => runs.front().copied(),
                     ItemPhase::Completed => runs.pop_front(),
                 });
-                if let Some((pos, slot)) = previous {
-                    update_hook(&mut turns[pos].items[slot], ev);
-                    record(pos, Change::Hook(slot));
+                if let Some(PendingHook { turn, slot, started_at }) = previous {
+                    update_hook(&mut turns[turn].items[slot], ev, started_at);
+                    record(turn, Change::Hook { slot, started_at });
                 } else {
                     let pos = hook_target.unwrap_or_else(|| {
                         let pos = turns.len();
@@ -725,7 +732,11 @@ impl ReplayState {
                     turns[pos].items.push(pushed_item(ev).unwrap());
                     record(pos, Change::Push);
                     if *phase != ItemPhase::Completed {
-                        hook_runs.entry(item_id.clone()).or_default().push_back((pos, slot));
+                        hook_runs.entry(item_id.clone()).or_default().push_back(PendingHook {
+                            turn: pos,
+                            slot,
+                            started_at: (*phase == ItemPhase::Started).then_some(ev.at_ms),
+                        });
                     }
                 }
                 if hook_runs.get(item_id).is_some_and(|runs| runs.is_empty()) {
@@ -969,9 +980,9 @@ impl ReplayState {
             AgentEvent::Exited { .. } => {
                 *cache_compacting = false;
                 *hook_preamble = None;
-                for (pos, slot) in std::mem::take(hook_runs).into_values().flatten() {
-                    update_hook(&mut turns[pos].items[slot], ev);
-                    record(pos, Change::Hook(slot));
+                for PendingHook { turn, slot, .. } in std::mem::take(hook_runs).into_values().flatten() {
+                    update_hook(&mut turns[turn].items[slot], ev, None);
+                    record(turn, Change::Hook { slot, started_at: None });
                 }
                 pending.clear();
                 close_open_turns(turns, Some(ev.at_ms));
@@ -1112,11 +1123,13 @@ fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
 fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
     use crate::subagents::{Report, Status};
     Some(match &ev.event {
-        AgentEvent::Item { kind: ItemKind::Hook { event, label, status }, text, exit_code, .. } => {
+        AgentEvent::Item { kind: ItemKind::Hook { event, label, status, source, duration_ms }, text, exit_code, .. } => {
             TurnItem::Hook(crate::session::HookRun {
                 event: event.clone(), label: label.clone(), status: *status,
                 exit_code: *exit_code, output: text.clone(),
                 at: Some(ev.at_ms),
+                source: source.clone(),
+                duration_ms: *duration_ms,
             })
         }
         AgentEvent::Item { kind: ItemKind::HookContext { event }, text, .. } =>
@@ -1138,12 +1151,18 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
     })
 }
 
-fn update_hook(item: &mut TurnItem, ev: &ThreadEvent) {
+fn update_hook(item: &mut TurnItem, ev: &ThreadEvent, started_at: Option<Timestamp>) {
     let TurnItem::Hook(run) = item else { return };
     match &ev.event {
-        AgentEvent::Item { kind: ItemKind::Hook { status, .. }, text, exit_code, .. } => {
+        AgentEvent::Item { kind: ItemKind::Hook { status, source, duration_ms, .. }, phase, text, exit_code, .. } => {
             run.status = *status;
             run.exit_code = *exit_code;
+            if let Some(source) = source {
+                run.source = Some(source.clone());
+            }
+            if *phase == ItemPhase::Completed {
+                run.duration_ms = duration_ms.or_else(|| ev.at_ms.checked_sub(started_at?));
+            }
             if !text.is_empty() {
                 run.output.clone_from(text);
             }
