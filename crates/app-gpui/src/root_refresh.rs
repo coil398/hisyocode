@@ -246,6 +246,8 @@ impl RootView {
         if supervisor.pending_ids(&id).is_some() {
             return;
         }
+        // アプリを起動し直すと前回の起動情報が無いので、スレッドに保存した承認方法で再開する。
+        let permission = self.session_permission(&session);
         self.refresh.reconnecting.insert(key.clone());
         let key = key.clone();
         cx.spawn(async move |this, cx| {
@@ -253,8 +255,6 @@ impl RootView {
                 let started = std::time::Instant::now();
                 let provider = ProviderId(session_list::runtime_name(&session.agent).into());
                 let previous = supervisor.start_meta(&id);
-                let permission = previous.as_ref().map(|(_, params, _)| params.permission_mode.clone())
-                    .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
                 let result = (|| {
                     let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
                         &home, &id, &session, permission, &TurnOptions::default(), true,
@@ -1027,7 +1027,7 @@ impl RootView {
             return;
         }
 
-        let options = self.turn_options.get(&item.thread).cloned().unwrap_or_default();
+        let options = self.thread_turn_options(&item.thread);
         let target = if active {
             Ok(LocalSendTarget::Active(thread))
         } else {

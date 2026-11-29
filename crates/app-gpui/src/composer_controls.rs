@@ -419,8 +419,13 @@ impl RootView {
 
     pub(super) fn composer_turn_options(&self) -> TurnOptions {
         let Some(key) = self.displayed_key() else { return TurnOptions::default(); };
-        let mut options = self.turn_options.get(&key).cloned().unwrap_or_default();
-        if let Some(mode) = self.saved_thread_permission(&key) {
+        self.thread_turn_options(&key)
+    }
+
+    /// スレッドに送るときのオプション。承認方法はスレッドに保存した値を使う。
+    pub(super) fn thread_turn_options(&self, key: &ThreadKey) -> TurnOptions {
+        let mut options = self.turn_options.get(key).cloned().unwrap_or_default();
+        if let Some(mode) = self.saved_thread_permission(key) {
             options.permission_mode = Some(mode);
         }
         options
@@ -1555,6 +1560,21 @@ mod tests {
             default_effort: None,
             ..Model::default()
         }
+    }
+
+    #[test]
+    fn saved_thread_permission_reaches_queue_sends_and_reconnects() {
+        use hisyocode_core::session::{AgentKind, SessionId};
+        let mut session = hisyocode_core::event_replay::session_from_events("h-agy", None, &[]);
+        session.id = SessionId("h-agy".into());
+        session.agent = AgentKind::Other("agy".into());
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        // アプリを起動し直した直後: turn_options も前回の起動情報も無い。
+        assert!(root.turn_options.get(&key).is_none());
+        root.save_thread_permission(key.clone(), PermissionMode::FullAccess);
+        assert_eq!(root.thread_turn_options(&key).permission_mode, Some(PermissionMode::FullAccess));
+        assert_eq!(root.session_permission(&session), PermissionMode::FullAccess);
     }
 
     #[test]
