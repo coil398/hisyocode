@@ -827,6 +827,21 @@ fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
 
 
 
+fn wait_for_login_outcome(model: &mut RootView, cx: &mut gpui::Context<RootView>) -> Result<String, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        model.apply_terminal_updates(cx);
+        if let Some(error) = &model.last_error {
+            return Err(error.clone());
+        }
+        if let Some(status) = &model.fill.status {
+            return Ok(status.clone());
+        }
+        assert!(std::time::Instant::now() < deadline, "terminal startup timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[gpui::test]
 fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
@@ -834,7 +849,7 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&folder).unwrap();
     let sess = session("s1", "作業", folder.clone(), false);
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::with_sessions(vec![sess]));
-    view.update(cx, |model, _cx| {
+    view.update(cx, |model, cx| {
         assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "未選択");
         model.list.select(0);
         assert_eq!(
@@ -866,9 +881,11 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
         model.open_folder_path(&folder).unwrap();
         assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がない");
         model.palette.query = "github".into();
-        assert_eq!(model.dispatch("git.login").unwrap_err(), "gh がない");
+        model.dispatch("git.login").unwrap();
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "gh がない");
         model.palette.query = "bitbucket".into();
-        let err = model.dispatch("git.login").unwrap_err();
+        model.dispatch("git.login").unwrap();
+        let err = wait_for_login_outcome(model, cx).unwrap_err();
         assert!(err.contains("公式のログイン手順がない"), "{err}");
     });
 }
@@ -893,7 +910,7 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         }],
     });
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::with_sessions(vec![sess]));
-    view.update(cx, |model, _cx| {
+    view.update(cx, |model, cx| {
         model.sidebar.now_ms = 1_000;
         model.list.select(0);
         model.fill.sidebar.width = 260;
@@ -952,9 +969,11 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
             "音声入力の実行ファイルがない"
         );
         model.palette.query = "claude".into();
-        assert_eq!(model.dispatch("provider.login").unwrap_err(), "claude がない");
+        model.dispatch("provider.login").unwrap();
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "claude がない");
         model.palette.query = "codex".into();
-        assert_eq!(model.dispatch("provider.login").unwrap_err(), "codex がない");
+        model.dispatch("provider.login").unwrap();
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap_err(), "codex がない");
 
         assert_eq!(model.dispatch("composer.toggleSteer").unwrap_err(), "このプロバイダーは割り込み送信に未対応");
         assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻がない");
@@ -1433,7 +1452,7 @@ esac"#,
     set_os_env("HISYOCODE_CODEX", codex.as_os_str());
 
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::new());
-    view.update(cx, |model, _cx| {
+    view.update(cx, |model, cx| {
         model.open_folder_path(&project).unwrap();
 
         // PR: 状態・ログ・再実行・作成・レビュー・HEAD確認つきマージ・スタック
@@ -1487,7 +1506,7 @@ esac"#,
         // 42 Git ホストのログイン: 公式 CLI の引数だけ
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("gh auth login を起動した"));
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap(), "gh auth login を起動した");
 
         // プロバイダーのログインは対話端末を開くため、コマンド構築だけを確認する。
         let claude = hisyocode_core::provider_login::login_cmd(hisyocode_core::provider_login::ProviderLogin::Claude);

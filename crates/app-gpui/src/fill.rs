@@ -388,25 +388,16 @@ impl RootView {
     }
 
     fn cite_terminal(&mut self) -> Result<(), String> {
-        let text = if self.focus == Focus::LoginTerminal {
-            self.active_login_terminal_ref().map(term_text)
-        } else {
-            self.project_terminal_text()
-        }
-            .filter(|text| !text.trim().is_empty())
-            .or_else(|| {
-                let q = query(self);
-                (!q.trim().is_empty()).then_some(q)
-            })
-            .ok_or("端末の出力がない")?;
-        let chip = hisyocode_core::context_chips::terminal_excerpt(&text, 240);
+        self.cite_terminal_output(query(self))
+    }
+
+    pub(crate) fn apply_terminal_excerpt(&mut self, chip: String) {
         if !self.composer.draft.is_empty() {
             self.composer.draft.push('\n');
         }
         self.composer.draft.push_str(&chip);
         self.focus_composer();
         self.fill.note("端末抜粋を入れた");
-        Ok(())
     }
 
     fn cite_preview(&mut self) -> Result<(), String> {
@@ -615,10 +606,7 @@ impl RootView {
             hisyocode_core::provider_login::ProviderLogin::Cursor => "cursor",
             hisyocode_core::provider_login::ProviderLogin::Devin => "devin",
         };
-        self.start_provider_login(provider_name, location)?;
-        let cmd = hisyocode_core::provider_login::login_cmd(kind);
-        self.fill.note(format!("{} を起動した", cmd.label));
-        Ok(())
+        self.start_provider_login(provider_name, location, true)
     }
 
     fn list_instances(&mut self) -> Result<(), String> {
@@ -903,12 +891,4 @@ pub(crate) fn selected_plan_steps(session: &Session) -> Vec<PlanStep> {
             })
         })
         .unwrap_or_default()
-}
-
-fn term_text(term: &hisyocode_core::terminal::Terminal) -> String {
-    let snapshot = term.snapshot();
-    hisyocode_core::terminal::display_lines(&snapshot.lines)
-        .map(|(text, _)| text)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
