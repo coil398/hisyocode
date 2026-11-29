@@ -568,19 +568,21 @@ fn write_minimal_skill(dest: &Path, name: &str, extra: &str) -> Result<(), Strin
 
 fn wrap_html(title: &str, inner: &str) -> String {
     format!(
-        r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>{}</title>
+        r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>{}</title>
 <style>
-html,body{{margin:0;background:#0b0c0f;color:#e8e9ed}}
-body{{font:15px/1.55 "Hiragino Sans","Yu Gothic UI",system-ui,sans-serif;padding:28px 32px 48px}}
-h1,h2,h3{{font-weight:600;letter-spacing:-.02em}}
+:root{{color-scheme:light dark;--bg:#F6F4EF;--card:#FFFFFF;--log:#F1EFE9;--fg:#141518;--muted:#4B4D54;--line:#D6D2C7;--accent:#B23508}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#101114;--card:#181A1F;--log:#0B0C0E;--fg:#F2F2F0;--muted:#BDC1CB;--line:#2A2D36;--accent:#FF7A45}}}}
+html,body{{margin:0;background:var(--bg);color:var(--fg)}}
+body{{font:15px/1.65 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px;max-width:54rem}}
+h1,h2,h3{{font-weight:700;letter-spacing:-.02em}}
 h1{{font-size:1.4rem;margin:0 0 1rem}}
 h2{{font-size:1.12rem;margin:1.6rem 0 .6rem}}
-a{{color:#6ee7d2}}
-code{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86em;background:#1b1d24;padding:.1em .35em;border-radius:4px}}
-pre{{background:#13141a;padding:12px 14px;border-radius:10px;overflow:auto}}
-pre code{{background:none;padding:0}}
-hr{{border:0;border-top:1px solid rgba(232,233,237,.12);margin:1.4rem 0}}
-blockquote{{margin:.8rem 0;padding:.2rem 0 .2rem .9rem;border-left:2px solid #6ee7d2;color:#8b8f9a}}
+a{{color:var(--accent)}}
+code{{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86em;background:var(--log);border:1px solid var(--line);padding:.1em .35em;border-radius:3px}}
+pre{{background:var(--card);border:1px solid var(--line);padding:12px 14px;border-radius:8px;overflow:auto}}
+pre code{{background:none;border:0;padding:0}}
+hr{{border:0;border-top:1px solid var(--line);margin:1.4rem 0}}
+blockquote{{margin:.8rem 0;padding:.25rem 0 .25rem .95rem;border-left:2px solid var(--accent);color:var(--muted)}}
 </style></head><body>{}</body></html>"#,
         html_esc(title),
         inner
@@ -742,24 +744,26 @@ fn seed_if_empty(dir: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         fs::write(
             fleet.join("docs/colors.html"),
-            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>状態の色</title>
+            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>状態の色</title>
 <style>
-html,body{margin:0;background:#0b0c0f;color:#e8e9ed}
-body{font:15px/1.55 "Hiragino Sans","Yu Gothic UI",system-ui,sans-serif;padding:28px 32px 48px}
-h1{font-size:1.4rem;margin:0 0 1rem;font-weight:600}
+:root{color-scheme:light dark;--bg:#F6F4EF;--fg:#141518;--line:#D6D2C7;--run:#116B47;--wait:#0F5D82;--watch:#824900;--idle:#545761;--done:#2A4F8C;--err:#B4232E}
+@media (prefers-color-scheme:dark){:root{--bg:#101114;--fg:#F2F2F0;--line:#2A2D36;--run:#5CE0A8;--wait:#6CC8F5;--watch:#F5B952;--idle:#A2A8B6;--done:#9CB8E8;--err:#FF7D7D}}
+html,body{margin:0;background:var(--bg);color:var(--fg)}
+body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
+h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
 table{border-collapse:collapse;width:100%}
-th,td{border-bottom:1px solid rgba(232,233,237,.12);padding:.5rem .4rem;text-align:left}
-.d{display:inline-block;width:.75em;height:.75em;border-radius:2px;margin-right:.45em;vertical-align:middle}
+th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
+.d{display:inline-block;width:.7em;height:.7em;border-radius:99px;margin-right:.5em;vertical-align:middle}
 </style></head><body>
 <h1>状態の色</h1>
 <table>
 <tr><th>色</th><th>状態</th></tr>
-<tr><td><span class="d" style="background:#3ecf9a"></span>実行中</td><td>いま動いている</td></tr>
-<tr><td><span class="d" style="background:#5ec4d6"></span>待ち</td><td>入力待ち。先に見る</td></tr>
-<tr><td><span class="d" style="background:#d4895a"></span>監視</td><td>待っているだけ</td></tr>
-<tr><td><span class="d" style="background:#6d7380"></span>待機</td><td>エージェントはあるが止まっている</td></tr>
-<tr><td><span class="d" style="background:#7aa2e0"></span>完了</td><td>終わった</td></tr>
-<tr><td><span class="d" style="background:#d46a6a"></span>エラー</td><td>落ちた</td></tr>
+<tr><td><span class="d" style="background:var(--run)"></span>実行中</td><td>いま動いている</td></tr>
+<tr><td><span class="d" style="background:var(--wait)"></span>待ち</td><td>入力待ち。先に見る</td></tr>
+<tr><td><span class="d" style="background:var(--watch)"></span>監視</td><td>待っているだけ</td></tr>
+<tr><td><span class="d" style="background:var(--idle)"></span>待機</td><td>エージェントはあるが止まっている</td></tr>
+<tr><td><span class="d" style="background:var(--done)"></span>完了</td><td>終わった</td></tr>
+<tr><td><span class="d" style="background:var(--err)"></span>エラー</td><td>落ちた</td></tr>
 </table>
 </body></html>"#,
         )
@@ -789,15 +793,17 @@ th,td{border-bottom:1px solid rgba(232,233,237,.12);padding:.5rem .4rem;text-ali
         .map_err(|e| e.to_string())?;
         fs::write(
             howto.join("docs/format.html"),
-            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>フォルダの中身</title>
+            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>フォルダの中身</title>
 <style>
-html,body{margin:0;background:#0b0c0f;color:#e8e9ed}
-body{font:15px/1.55 "Hiragino Sans","Yu Gothic UI",system-ui,sans-serif;padding:28px 32px 48px}
-h1{font-size:1.4rem;margin:0 0 1rem;font-weight:600}
-p{color:#d4d6dc}
-code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86em;background:#1b1d24;padding:.1em .35em;border-radius:4px}
-pre{background:#13141a;padding:12px 14px;border-radius:10px;overflow:auto}
-pre code{background:none;padding:0}
+:root{color-scheme:light dark;--bg:#F6F4EF;--card:#FFFFFF;--log:#F1EFE9;--fg:#141518;--muted:#4B4D54;--line:#D6D2C7}
+@media (prefers-color-scheme:dark){:root{--bg:#101114;--card:#181A1F;--log:#0B0C0E;--fg:#F2F2F0;--muted:#BDC1CB;--line:#2A2D36}}
+html,body{margin:0;background:var(--bg);color:var(--fg)}
+body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
+h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
+p{color:var(--muted)}
+code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86em;background:var(--log);border:1px solid var(--line);padding:.1em .35em;border-radius:3px}
+pre{background:var(--card);border:1px solid var(--line);padding:12px 14px;border-radius:8px;overflow:auto}
+pre code{background:none;border:0;padding:0}
 </style></head><body>
 <h1>フォルダの中身</h1>
 <p>このフォルダをスキル画面にドロップすると入ります。</p>

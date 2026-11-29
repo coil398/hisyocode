@@ -1,12 +1,14 @@
 {
-  "version": "1.0.0",
+  "version": "2.0.0",
   "name": "hisyocode Design System",
   "aesthetic": {
-    "direction": "Calm warm studio workbench with high information density and crisp hierarchy",
+    "tone": "industrial / utilitarian",
+    "direction": "Precision obsidian workbench and warm drafting paper with a single signal-vermilion accent, hairline dividers, and monospace telemetry",
+    "differentiation": "墨黒（ダーク）／製図用紙（ライト）の無彩色ベースに、計器指示灯のようなバーミリオン朱を1点だけ鋭く効かせ、1px ヘアライン境界と等幅メタデータで引き締めたエージェント操縦席",
     "principles": [
-      "ダークは深い藍灰、ライトは温かい生成り紙基調を維持する",
-      "色相の過度な主張を避け、単一の落ち着いた紫アクセントと機能的な状態色で整理する",
-      "色付きの左アクセント帯・グラデーション・濃いドロップシャドウを使わず、1px 境界線と面階調で空間を分ける",
+      "ダークは深い墨黒（#101114）・ライトは温かい製図用紙（#F6F4EF）を基調とし、背景の装飾ではなく情報階層の整理を主軸にする",
+      "アクセントは計器指示灯のバーミリオン朱（#FF7A45 / #B23508）1色に絞り、主操作・フォーカス枠・指示灯へ集中させる",
+      "画面側の区切りは 1px ヘアライン境界（line）と面階調で作り、色付き左帯・グラデーション・濃いドロップシャドウは使わない",
       "すべての文字列・UI境界は WCAG 2.1 AA（通常文字 4.5:1、操作境界・フォーカスリング 3.0:1）を満たす"
     ],
     "language": {
@@ -18,6 +20,77 @@
     "tokens": "crates/app-gpui/src/theme.rs",
     "primitives": "crates/app-gpui/src/ui.rs",
     "documentation": "crates/core/secretary-agent/skills/guide/docs/usage.md"
+  },
+  "tokens": {
+    "colors": {
+      "dark": {
+        "bg_rail": "#14161A",
+        "bg_canvas": "#101114",
+        "bg_elevated": "#22252C",
+        "card": "#181A1F",
+        "log": "#0B0C0E",
+        "line": "#2A2D36",
+        "line_strong": "#747988",
+        "fg_primary": "#F2F2F0",
+        "fg_secondary": "#BDC1CB",
+        "fg_muted": "#9EA3B0",
+        "accent": "#FF7A45",
+        "on_accent": "#101114",
+        "ring": "#FF7A45",
+        "success": "#5CE0A8",
+        "warn": "#F5B952",
+        "danger": "#FF7D7D",
+        "info": "#6CC8F5",
+        "idle": "#A2A8B6",
+        "done": "#9CB8E8"
+      },
+      "light": {
+        "bg_rail": "#ECEAE3",
+        "bg_canvas": "#F6F4EF",
+        "bg_elevated": "#E4E1D8",
+        "card": "#FFFFFF",
+        "log": "#F1EFE9",
+        "line": "#D6D2C7",
+        "line_strong": "#737068",
+        "fg_primary": "#141518",
+        "fg_secondary": "#4B4D54",
+        "fg_muted": "#575962",
+        "accent": "#B23508",
+        "on_accent": "#FFFFFF",
+        "ring": "#B23508",
+        "success": "#116B47",
+        "warn": "#824900",
+        "danger": "#B4232E",
+        "info": "#0F5D82",
+        "idle": "#545761",
+        "done": "#2A4F8C"
+      }
+    },
+    "radii": {
+      "R_XS": "3px",
+      "R_SM": "5px",
+      "R_MD": "8px",
+      "R_LG": "12px",
+      "R_XL": "16px"
+    },
+    "typography": {
+      "app": {
+        "font_sans": "theme::font_sans",
+        "font_mono": "theme::font_mono"
+      },
+      "web": {
+        "display": "\"SF Pro Display\", \"Hiragino Sans\", \"BIZ UDPGothic\", \"Noto Sans JP\", sans-serif",
+        "body": "\"Hiragino Kaku Gothic ProN\", \"Hiragino Sans\", \"Yu Gothic UI\", \"Noto Sans JP\", sans-serif",
+        "mono": "\"JetBrains Mono\", \"SF Mono\", \"Cascadia Mono\", ui-monospace, monospace"
+      }
+    },
+    "motion": {
+      "motion-fast": "120ms",
+      "motion-base": "220ms",
+      "motion-deliberate": "420ms",
+      "easing": "cubic-bezier(0.2, 0.8, 0.2, 1)",
+      "reduced_motion": "prefers-reduced-motion: no-preference で動きを有効化し、減衰時は即座に最終状態へ固定"
+    }
   },
   "system": {
     "themes": [
@@ -46,9 +119,11 @@
     },
     "spacing_and_radii": {
       "radii": {
-        "R_SM": "6px",
-        "R_MD": "10px",
-        "R_LG": "14px"
+        "R_XS": "3px",
+        "R_SM": "5px",
+        "R_MD": "8px",
+        "R_LG": "12px",
+        "R_XL": "16px"
       },
       "control_heights": {
         "CONTROL_SM_H": "26px",
@@ -61,11 +136,13 @@
       "ui::ButtonVariant (Primary | Secondary | Ghost | Danger)",
       "ui::button_shell",
       "ui::compact_button",
+      "ui::icon_button",
+      "ui::icon_close_button",
       "ui::input_shell",
       "ui::popover_surface",
       "ui::modal_surface",
       "ui::kbd_badge",
-      "ui::error_banner",
+      "ui::error_banner_shell",
       "ui::section_heading",
       "ui::empty_message"
     ]
@@ -76,6 +153,11 @@
     "ime_handling": "全テキスト入力・ターミナルで変換中（preedit）文節の区別と変換確定・取消直後の Enter/Escape 誤発火抑制を必ず行う"
   },
   "antipatterns": [
+    "紫・ラベンダー基調と紫グラデーション",
+    "AI テンプレ的な均等カード羅列",
+    "濃すぎるワイヤーフレーム枠線",
+    "全部同じベタ塗り四角ボタン",
+    "system-ui 単一フォントによる平坦な Web LP",
     "主要画面ファイル（root.rs, session_list.rs, palette.rs, composer.rs, settings.rs, live.rs）での .border_l* / linear_gradient / .shadow_* の使用（theme::tests::no_colored_side_bars_or_gradients_on_screens で禁止）",
     "theme.rs 外での随意な rgb(0x...) 直書き（QR 白背景など意図ある例外を除く）",
     "各ファイルでの独自ボタン・入力枠スタイルの重複定義"

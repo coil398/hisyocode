@@ -876,7 +876,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     div().id("settings-panel").debug_selector(|| "settings-panel".into())
         .size_full().flex().overflow_hidden()
         .child(div().w(px(212.)).flex_shrink_0().min_h_0().flex().flex_col()
-            .bg(rgb(theme.card)).border_r_1().border_color(rgb(theme.line)).px_3().gap_3()
+            .bg(rgb(theme.bg[0])).border_r_1().border_color(rgb(theme.line)).px_3().gap_3()
             .child(div().pt_5().px_2().text_size(crate::theme::TEXT_LG)
                 .font_weight(gpui::FontWeight::SEMIBOLD).child("設定"))
             .child(div().id("settings-search").debug_selector(|| "settings-search".into())
@@ -941,10 +941,14 @@ fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui
     div().id(SharedString::from(id)).debug_selector(move || selector.clone())
         .flex().flex_col().justify_center().min_h(px(36.)).flex_shrink_0().px_2().py_1()
         .rounded(crate::theme::R_SM).cursor_pointer()
-        .bg(rgb(if active { theme.bg[2] } else { theme.card }))
-        .text_color(rgb(if active { theme.accent } else { theme.fg[1] }))
+        .bg(rgb(if active { theme.bg[2] } else { theme.bg[0] }))
+        .text_color(rgb(if active { theme.fg[0] } else { theme.fg[1] }))
         .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-        .child(label)
+        .child(
+            div().flex().items_center().gap_2()
+                .when(active, |row| row.child(crate::theme::dot(theme.accent)))
+                .child(label),
+        )
 }
 
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
@@ -1435,9 +1439,9 @@ fn model_visibility_groups(
 }
 
 fn section_label(text: &'static str, theme: Theme) -> gpui::Div {
-    div().pt_4().pb_1().text_size(crate::theme::TEXT_SM)
+    div().pt_4().pb_1().font_family(crate::theme::font_mono()).text_size(crate::theme::TEXT_XS)
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(theme.fg[1])).child(text)
+        .text_color(rgb(theme.fg[2])).child(text)
 }
 
 fn setting_row(label: impl Into<SharedString>, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
@@ -1503,10 +1507,10 @@ pub(crate) fn control_button(
     let id = id.into();
     div().id(id.clone()).debug_selector(move || id.to_string()).flex().items_center().flex_shrink_0().h(px(26.)).px_2()
         .rounded(crate::theme::R_SM).cursor_pointer().tab_index(1)
-        .border_1().border_color(gpui::transparent_black())
+        .border_1().border_color(rgb(if active { theme.line_strong } else { theme.line }))
         .focus(move |style| style.border_color(rgb(theme.ring)))
         .bg(theme.chip_bg(active)).text_color(rgb(theme.chip_fg(active)))
-        .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+        .hover(|style| style.bg(rgb(theme.bg[2])).border_color(rgb(theme.line_strong)).text_color(rgb(theme.fg[0])))
         .child(label.into())
 }
 

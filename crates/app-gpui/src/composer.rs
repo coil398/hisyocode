@@ -473,7 +473,10 @@ impl Composer {
             .rounded(crate::theme::R_LG)
             .bg(rgb(theme.card))
             .border_1()
-            .border_color(rgb(if focused { theme.ring } else { theme.line_strong }))
+            .border_color(rgb(if focused { theme.ring } else { theme.line }))
+            .when(!focused, |composer| {
+                composer.hover(|style| style.border_color(rgb(theme.line_strong)))
+            })
             .text_color(rgb(theme.fg[0]))
             .can_drop(move |value, _, _| images_supported && value.downcast_ref::<gpui::ExternalPaths>()
                 .is_some_and(|paths| paths.paths().iter().any(|path| is_image(path))))

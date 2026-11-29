@@ -59,39 +59,39 @@ impl Theme {
     }
 
     pub const DARK: Theme = Theme {
-        bg: [0x171924, 0x14161F, 0x262838],
-        fg: [0xF4EFE6, 0xC2BDC7, 0xABA6B4],
-        card: 0x1C1E2A,
-        log: 0x12141C,
-        line: 0x4A4C5A,
-        line_strong: 0x787788,
-        ring: 0xC8B8E8,
-        accent: 0xC8B8E8,
-        on_accent: 0x14161F,
-        success: 0x8EE0B8,
-        warn: 0xF0C48A,
-        danger: 0xF0A8B0,
-        info: 0x8FD4E8,
-        idle: 0xB8B0D0,
-        done: 0xA8BCE8,
+        bg: [0x14161A, 0x101114, 0x22252C],
+        fg: [0xF2F2F0, 0xBDC1CB, 0x9EA3B0],
+        card: 0x181A1F,
+        log: 0x0B0C0E,
+        line: 0x2A2D36,
+        line_strong: 0x747988,
+        ring: 0xFF7A45,
+        accent: 0xFF7A45,
+        on_accent: 0x101114,
+        success: 0x5CE0A8,
+        warn: 0xF5B952,
+        danger: 0xFF7D7D,
+        info: 0x6CC8F5,
+        idle: 0xA2A8B6,
+        done: 0x9CB8E8,
     };
 
     pub const LIGHT: Theme = Theme {
-        bg: [0xEFE8DC, 0xF3EEE6, 0xEBE4D8],
-        fg: [0x2A2830, 0x57525F, 0x635E6B],
-        card: 0xFFFAF4,
-        log: 0xF7F2EA,
-        line: 0xB7B0A7,
-        line_strong: 0x827C77,
-        ring: 0x63529E,
-        accent: 0x63529E,
-        on_accent: 0xFFFAF4,
-        success: 0x1C7451,
-        warn: 0x8A5617,
-        danger: 0x9E3542,
-        info: 0x1B6780,
-        idle: 0x5C5673,
-        done: 0x3A5692,
+        bg: [0xECEAE3, 0xF6F4EF, 0xE4E1D8],
+        fg: [0x141518, 0x4B4D54, 0x575962],
+        card: 0xFFFFFF,
+        log: 0xF1EFE9,
+        line: 0xD6D2C7,
+        line_strong: 0x737068,
+        ring: 0xB23508,
+        accent: 0xB23508,
+        on_accent: 0xFFFFFF,
+        success: 0x116B47,
+        warn: 0x824900,
+        danger: 0xB4232E,
+        info: 0x0F5D82,
+        idle: 0x545761,
+        done: 0x2A4F8C,
     };
 
     /// 透過の薄い色（約 16%）。バッジや選択の下地。
@@ -170,12 +170,12 @@ pub const SP_12: Pixels = px(48.);
 /// 旧名。順に 2, 4, 8, 12, 16, 24, 32, 48。
 pub const S: [Pixels; 8] = [SP_HALF, SP_1, SP_2, SP_3, SP_4, SP_6, SP_8, SP_12];
 
-/// 角丸。xs 3 / sm 6 / md 10 / lg 14 / xl 18 / 丸。
+/// 角丸。xs 3 / sm 5 / md 8 / lg 12 / xl 16 / 丸。
 pub const R_XS: Pixels = px(3.);
-pub const R_SM: Pixels = px(6.);
-pub const R_MD: Pixels = px(10.);
-pub const R_LG: Pixels = px(14.);
-pub const R_XL: Pixels = px(18.);
+pub const R_SM: Pixels = px(5.);
+pub const R_MD: Pixels = px(8.);
+pub const R_LG: Pixels = px(12.);
+pub const R_XL: Pixels = px(16.);
 pub const R_FULL: Pixels = px(999.);
 pub const R_CHIP: Pixels = R_FULL;
 pub const R_CTRL: Pixels = R_SM;
@@ -330,7 +330,7 @@ pub(crate) fn hover_tooltips_visible(cx: &App) -> bool {
 
 pub(crate) fn tooltip_panel() -> Div {
     let theme = Theme::current();
-    div().max_w(px(360.)).px_2().py_1().rounded(R_SM).bg(rgb(theme.card))
+    div().max_w(px(360.)).px(SP_2_5).py(SP_1_5).rounded(R_SM).bg(rgb(theme.card))
         .border_1().border_color(rgb(theme.line_strong))
         .text_size(TEXT_XS).text_color(rgb(theme.fg[0]))
 }
@@ -420,10 +420,10 @@ mod tests {
 
     #[test]
     fn previous_palette_values() {
-        assert_eq!(Theme::DARK.bg[1], 0x14161F);
-        assert_eq!(Theme::DARK.card, 0x1C1E2A);
-        assert_eq!(Theme::LIGHT.bg[1], 0xF3EEE6);
-        assert_eq!(R_MD, px(10.));
+        assert_eq!(Theme::DARK.bg[1], 0x101114);
+        assert_eq!(Theme::DARK.card, 0x181A1F);
+        assert_eq!(Theme::LIGHT.bg[1], 0xF6F4EF);
+        assert_eq!(R_MD, px(8.));
         assert_eq!(TEXT_SM, px(13.));
     }
 

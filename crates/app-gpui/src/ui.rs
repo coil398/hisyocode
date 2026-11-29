@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::theme::{
-    self, CONTROL_H, CONTROL_SM_H, R_MD, TEXT_MICRO, TEXT_SM, TEXT_XS, Theme,
+    self, CONTROL_H, CONTROL_SM_H, R_LG, R_MD, R_SM, R_XS, TEXT_MICRO, TEXT_SM, TEXT_XS, Theme,
 };
 
 /// ボタンの役割。
@@ -139,41 +139,42 @@ pub fn button_shell(
     enabled: bool,
     theme: Theme,
 ) -> Stateful<Div> {
-    let (bg, border, text_color, hover_bg) = match variant {
+    let transparent = gpui::rgba(0x0000_0000);
+    let (bg, border, text_color, hover_bg, hover_border) = match variant {
         ButtonVariant::Primary => {
             if !enabled {
-                (theme.bg[2], theme.line, theme.fg[2], theme.bg[2])
+                (rgb(theme.bg[2]), rgb(theme.line), theme.fg[2], rgb(theme.bg[2]), rgb(theme.line))
             } else {
                 let hover = mix_u32(theme.on_accent, theme.accent, 14);
-                (theme.accent, theme.accent, theme.on_accent, hover)
+                (rgb(theme.accent), rgb(theme.accent), theme.on_accent, rgb(hover), rgb(hover))
             }
         }
         ButtonVariant::Secondary => {
             if !enabled {
-                (theme.bg[0], theme.line, theme.fg[2], theme.bg[0])
+                (rgb(theme.bg[0]), rgb(theme.line), theme.fg[2], rgb(theme.bg[0]), rgb(theme.line))
             } else if active {
                 let active_bg = mix_u32(theme.accent, theme.card, 18);
-                (active_bg, theme.ring, theme.fg[0], active_bg)
+                (rgb(active_bg), rgb(theme.ring), theme.fg[0], rgb(active_bg), rgb(theme.ring))
             } else {
-                (theme.card, theme.line_strong, theme.fg[0], theme.bg[2])
+                (rgb(theme.card), rgb(theme.line), theme.fg[0], rgb(theme.bg[2]), rgb(theme.line_strong))
             }
         }
         ButtonVariant::Ghost => {
             if !enabled {
-                (theme.bg[1], theme.line, theme.fg[2], theme.bg[1])
+                (transparent, transparent, theme.fg[2], transparent, transparent)
             } else if active {
-                (theme.bg[2], theme.line_strong, theme.fg[0], theme.bg[2])
+                (rgb(theme.bg[2]), rgb(theme.line), theme.fg[0], rgb(theme.bg[2]), rgb(theme.line_strong))
             } else {
-                (theme.bg[0], theme.line, theme.fg[1], theme.bg[2])
+                (transparent, transparent, theme.fg[1], rgb(theme.bg[2]), transparent)
             }
         }
         ButtonVariant::Danger => {
             if !enabled {
-                (theme.bg[0], theme.line, theme.fg[2], theme.bg[0])
+                (rgb(theme.bg[0]), rgb(theme.line), theme.fg[2], rgb(theme.bg[0]), rgb(theme.line))
             } else {
                 let tint = mix_u32(theme.danger, theme.card, 18);
                 let hover = mix_u32(theme.danger, theme.card, 28);
-                (tint, theme.danger, theme.danger, hover)
+                (rgb(tint), rgb(theme.danger), theme.danger, rgb(hover), rgb(theme.danger))
             }
         }
     };
@@ -182,10 +183,10 @@ pub fn button_shell(
         .id(id)
         .h(CONTROL_H)
         .px_3()
-        .rounded(px(6.))
+        .rounded(R_SM)
         .border_1()
-        .border_color(rgb(border))
-        .bg(rgb(bg))
+        .border_color(border)
+        .bg(bg)
         .text_size(TEXT_SM)
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(text_color))
@@ -197,7 +198,7 @@ pub fn button_shell(
 
     if enabled {
         base.cursor_pointer()
-            .hover(move |style| style.bg(rgb(hover_bg)))
+            .hover(move |style| style.bg(hover_bg).border_color(hover_border))
     } else {
         base.opacity(0.65)
     }
@@ -226,14 +227,14 @@ pub fn icon_close_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div
         .w(CONTROL_SM_H)
         .h(CONTROL_SM_H)
         .flex_shrink_0()
-        .rounded(px(6.))
+        .rounded(R_SM)
         .border_1()
-        .border_color(rgb(theme.line))
-        .bg(rgb(theme.bg[0]))
+        .border_color(gpui::transparent_black())
+        .bg(gpui::transparent_black())
         .hover(|style| {
             style
                 .bg(rgb(theme.bg[2]))
-                .border_color(rgb(theme.line_strong))
+                .border_color(rgb(theme.line))
                 .text_color(rgb(theme.fg[0]))
         })
         .flex()
@@ -258,7 +259,7 @@ pub fn input_shell(
     } else {
         theme.line_strong
     };
-    let radius = if compact { px(6.) } else { R_MD };
+    let radius = if compact { R_SM } else { R_MD };
     div()
         .id(id)
         .rounded(radius)
@@ -271,7 +272,7 @@ pub fn input_shell(
 /// ポップオーバー・ドロップダウン面。画面ルールに従い影を使わず強境界線＋occludeで構成する。
 pub fn popover_surface(theme: Theme) -> Div {
     div()
-        .rounded(R_MD)
+        .rounded(R_LG)
         .border_1()
         .border_color(rgb(theme.line_strong))
         .bg(rgb(theme.card))
@@ -289,10 +290,10 @@ pub fn kbd_badge(key: impl Into<SharedString>, theme: Theme) -> Div {
     div()
         .px_1p5()
         .py(px(1.))
-        .rounded(px(4.))
+        .rounded(R_XS)
         .border_1()
         .border_color(rgb(theme.line))
-        .bg(rgb(theme.bg[2]))
+        .bg(rgb(theme.log))
         .font_family(theme::font_mono())
         .text_size(TEXT_MICRO)
         .text_color(rgb(theme.fg[1]))

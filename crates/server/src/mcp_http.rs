@@ -343,19 +343,57 @@ fn page(title: &str, head: &str, body: &str) -> Reply {
         status: 200,
         content_type: "text/html; charset=utf-8",
         body: format!(r#"<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
 <title>{title}</title>{head}
 <style>
-:root {{ color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif }}
-body {{ max-inline-size: 34rem; margin: 4rem auto; padding: 0 1rem }}
-main {{ border: 1px solid GrayText; border-radius: 1rem; padding: clamp(1rem, 4vw, 2rem) }}
-h1 {{ margin-block-start: 0; font-size: 1.55rem }}
-.detail {{ font-size: .875rem; overflow-wrap: anywhere }}
-.choice {{ padding: .6rem 0 }}
+:root {{
+  color-scheme: light dark;
+  --bg: #F6F4EF; --card: #FFFFFF; --rail: #ECEAE3; --log: #F1EFE9;
+  --fg: #141518; --muted: #4B4D54; --line: #D6D2C7; --line-s: #737068;
+  --accent: #B23508; --on-accent: #FFFFFF;
+  accent-color: var(--accent);
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #101114; --card: #181A1F; --rail: #14161A; --log: #0B0C0E;
+    --fg: #F2F2F0; --muted: #BDC1CB; --line: #2A2D36; --line-s: #747988;
+    --accent: #FF7A45; --on-accent: #101114;
+  }}
+}}
+* {{ box-sizing: border-box }}
+body {{
+  max-inline-size: 36rem; margin: 3.5rem auto; padding: 0 1.25rem;
+  background: var(--bg); color: var(--fg);
+  font: 1rem/1.6 -apple-system, "Hiragino Sans", sans-serif;
+}}
+main {{
+  background: var(--card); border: 1px solid var(--line-s); border-radius: 10px;
+  padding: clamp(1.25rem, 4vw, 2rem);
+}}
+h1 {{ margin-block-start: 0; font-size: 1.45rem; letter-spacing: -.02em }}
+p {{ color: var(--muted) }}
+code {{
+  font-family: ui-monospace, "Cascadia Mono", monospace; font-size: .88em;
+  background: var(--log); border: 1px solid var(--line); border-radius: 3px; padding: .1em .35em;
+}}
+.detail {{ font-size: .875rem; color: var(--muted); overflow-wrap: anywhere }}
+.choice {{
+  padding: .7rem .8rem; margin-block: .4rem;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--rail);
+}}
 .choice label {{ font-weight: 600 }}
-.choice small {{ display: block; margin-inline-start: 1.5rem }}
-.actions {{ display: flex; flex-wrap: wrap; gap: .5rem }}
-button {{ min-block-size: 3rem; padding: .4rem 1rem; font: inherit }}
+.choice small {{ display: block; margin-inline-start: 1.5rem; color: var(--muted) }}
+.actions {{ display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1.25rem }}
+button {{
+  min-block-size: 2.75rem; padding: .5rem 1.15rem; font: inherit; font-weight: 650;
+  border-radius: 5px; border: 1px solid var(--line-s); background: var(--card); color: var(--fg); cursor: pointer;
+}}
+button[type="submit"], button[name="decision"][value="approve"] {{
+  border-color: var(--accent); background: var(--accent); color: var(--on-accent);
+}}
+@media (forced-colors: active) {{
+  main, .choice, button {{ border-color: CanvasText }}
+}}
 </style></head><body><main>{body}</main></body></html>"#).into_bytes(),
         headers: Vec::new(),
     }.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")

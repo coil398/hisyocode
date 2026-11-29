@@ -145,15 +145,14 @@ impl Palette {
                     .flex().items_center().justify_between().gap_2()
                     .min_h(px(30.)).px_2().py_1().rounded(crate::theme::R_SM)
                     .bg(rgb(if selected { theme.bg[2] } else { theme.card }))
-                    .hover(|style| style.bg(rgb(theme.bg[2]))).cursor_pointer()
+                    .text_color(rgb(if selected { theme.fg[0] } else { theme.fg[1] }))
+                    .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))).cursor_pointer()
                     .child(div().flex().flex_col().min_w_0().flex_1()
                         .child(crate::theme::single_line(item.label.clone()))
                         .when_some(item.hint.filter(|_| self.argument.is_none()), |row, hint| row.child(
                             div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2])).child(hint))))
                     .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))
-                    .when_some(shortcut, |row, shortcut| row.child(
-                        div().flex_shrink_0().text_size(crate::theme::TEXT_MICRO)
-                            .text_color(rgb(theme.fg[1])).child(shortcut.clone())))
+                    .when_some(shortcut, |row, shortcut| row.child(crate::ui::kbd_badge(shortcut.clone(), theme)))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.palette.selected = index;
                         root.confirm_palette_click(cx);
@@ -162,7 +161,7 @@ impl Palette {
         div().id("palette-panel")
             .w(crate::theme::PALETTE_W).max_w_full().flex().flex_col().overflow_hidden()
             .rounded(crate::theme::R_LG).bg(rgb(theme.card))
-            .border_1().border_color(rgb(theme.line)).text_color(rgb(theme.fg[0]))
+            .border_1().border_color(rgb(theme.line_strong)).text_color(rgb(theme.fg[0]))
             .child(div().id("palette-query").flex().items_center().min_w_0()
                 .h(crate::theme::PALETTE_INPUT_H).px(crate::theme::SP_3)
                 .when(self.argument.is_none(), |input| input.border_b_1().border_color(rgb(theme.line)))

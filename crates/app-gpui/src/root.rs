@@ -2935,10 +2935,10 @@ impl RootView {
                             .gap_1()
                             .h(crate::theme::CONTROL_H)
                             .px(crate::theme::SP_2)
-                            .rounded(crate::theme::R_MD)
+                            .rounded(crate::theme::R_SM)
                             .border_1()
                             .border_color(rgb(theme.line))
-                            .bg(rgb(theme.bg[2]))
+                            .bg(rgb(theme.log))
                             .text_size(crate::theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
                             .hover(|style| {
@@ -3088,6 +3088,7 @@ impl RootView {
                             })
                             .child(
                                 div().flex_shrink_0().px_2().rounded_full()
+                                    .font_family(crate::theme::font_mono())
                                     .when(name == "active" && count > 0, |badge| {
                                         badge.bg(Theme::tint(theme.warn)).text_color(rgb(theme.warn))
                                     })
@@ -3144,10 +3145,10 @@ impl RootView {
                         .cursor_pointer()
                         .border_1()
                         .border_color(rgb(theme.bg[0]))
-                        .when(selected, |row| row.bg(rgb(theme.bg[2]))
-                            .border_color(rgb(if self.focus == Focus::List { theme.ring } else { theme.bg[2] })))
+                        .when(selected, |row| row.bg(Theme::mix(theme.accent, theme.bg[0], 11))
+                            .border_color(rgb(if self.focus == Focus::List { theme.ring } else { theme.line })))
                         .when(!selected, |row| {
-                            row.hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 50)))
+                            row.hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 60)))
                         })
                         .text_color(rgb(theme.fg[0]))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -5820,11 +5821,15 @@ impl RootView {
             .rounded(crate::theme::R_MD)
             .bg(rgb(theme.card))
             .border_1()
-            .border_color(rgb(theme.line_strong))
+            .border_color(Theme::mix(theme.warn, theme.line, 45))
             .child(
                 div()
-                    .text_color(rgb(theme.fg[1]))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(rgb(theme.fg[0]))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(crate::theme::dot(theme.warn))
                     .child(if is_input { "質問".to_owned() } else if rest > 0 {
                         format!("承認 · あと {rest} 件")
                     } else { "承認".to_owned() }),
@@ -5832,7 +5837,10 @@ impl RootView {
             .child(
                 div().id("approval-body").min_w_0().w_full().max_h(px(88.))
                     .overflow_y_scroll().px_3().py_2().rounded(crate::theme::R_SM)
+                    .border_1().border_color(rgb(theme.line))
                     .bg(rgb(theme.log))
+                    .font_family(crate::theme::font_mono())
+                    .text_size(crate::theme::TEXT_XS)
                     .when_some(full_command, |body, command| body.tooltip(crate::theme::tooltip(command.to_owned())))
                     .child(session_list::stacked_text(&body, theme, None)),
             );
@@ -6145,9 +6153,9 @@ pub(crate) fn toolbar_button(
     })
         .flex().items_center().justify_center().flex_shrink_0()
         .min_w(px(28.)).h(px(28.)).px_2().rounded(crate::theme::R_SM)
-        .bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
+        .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
         .cursor_pointer()
-        .hover(|style| style.bg(Theme::mix(theme.fg[0], theme.bg[2], 10)).text_color(rgb(theme.fg[0])))
+        .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
         .child(crate::theme::single_line(label.to_owned()))
 }
 
@@ -6234,6 +6242,16 @@ fn progress_count(id: &'static str, glyph: Icon, count: usize, label: &str, them
         .child(count.to_string())
 }
 
+fn split_button_shortcut(label: &str) -> (&str, Option<&str>) {
+    if let Some((text, key)) = label.split_once("  ") {
+        (text, Some(key))
+    } else if let Some(index) = label.find(" Ctrl+").or_else(|| label.find(" ⌘")) {
+        (&label[..index], Some(&label[index + 1..]))
+    } else {
+        (label, None)
+    }
+}
+
 fn button(
     cx: &mut Context<RootView>,
     id: &'static str,
@@ -6242,29 +6260,64 @@ fn button(
     text: u32,
     command: &'static str,
 ) -> impl IntoElement {
-    let mut el = div()
+    let theme = Theme::current();
+    let (caption, shortcut) = split_button_shortcut(label);
+    let bg_color = if fill != 0 { fill } else { theme.card };
+    let border_color = if fill != 0 {
+        fill
+    } else if text == theme.danger {
+        crate::theme::mix_u32(theme.danger, theme.line, 55)
+    } else {
+        theme.line
+    };
+    let hover_fill = if fill == 0 {
+        theme.bg[2]
+    } else {
+        crate::theme::mix_u32(text, fill, 14)
+    };
+    div()
         .id(id)
         .debug_selector(|| id.into())
         .h(crate::theme::CONTROL_H)
         .px(crate::theme::SP_3)
         .rounded(crate::theme::R_SM)
+        .border_1()
+        .border_color(rgb(border_color))
+        .bg(rgb(bg_color))
         .flex()
         .flex_shrink_0()
         .items_center()
+        .gap_2()
         .cursor_pointer()
-        .hover(move |style| style.bg(Theme::mix(Theme::current().fg[0],
-            if fill == 0 { Theme::current().bg[2] } else { fill }, 10)))
+        .hover(move |style| style.bg(rgb(hover_fill)))
         .text_size(crate::theme::TEXT_XS)
+        .when(fill != 0, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
         .text_color(rgb(text))
-        .child(SharedString::from(label.to_string()))
+        .child(SharedString::from(caption.to_owned()))
+        .when_some(shortcut, |el, key| {
+            if fill != 0 {
+                el.child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(crate::theme::R_XS)
+                        .border_1()
+                        .border_color(Theme::mix(text, fill, 35))
+                        .bg(Theme::mix(text, fill, 14))
+                        .font_family(crate::theme::font_mono())
+                        .text_size(crate::theme::TEXT_MICRO)
+                        .text_color(rgb(text))
+                        .whitespace_nowrap()
+                        .child(SharedString::from(key.to_owned())),
+                )
+            } else {
+                el.child(crate::ui::kbd_badge(key.to_owned(), theme))
+            }
+        })
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             let _ = this.dispatch(command);
             cx.notify();
-        }));
-    if fill != 0 {
-        el = el.bg(rgb(fill));
-    }
-    el
+        }))
 }
 
 

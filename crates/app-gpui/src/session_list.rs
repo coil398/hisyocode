@@ -484,7 +484,13 @@ fn message_bubble(
         .child(content);
     // 相手の発言は囲まずに本文として置く（カードを重ねない）。自分の発言だけ控えめな面に載せる。
     let bubble = if mine {
-        bubble.bg(rgb(theme.bg[2])).debug_selector(|| "user-message-bubble".into())
+        bubble
+            .px(crate::theme::SP_4)
+            .py(crate::theme::SP_2_5)
+            .bg(rgb(theme.card))
+            .border_1()
+            .border_color(rgb(theme.line))
+            .debug_selector(|| "user-message-bubble".into())
     } else {
         bubble.px(px(0.))
     };

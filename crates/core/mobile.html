@@ -2,59 +2,177 @@
 <html lang="ja">
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-title" content="HISYOCODE" />
-<meta name="theme-color" content="#0b0c0f" />
+<meta name="theme-color" content="#101114" media="(prefers-color-scheme: dark)" />
+<meta name="theme-color" content="#F6F4EF" media="(prefers-color-scheme: light)" />
 <link rel="manifest" href="/manifest.webmanifest" />
 <title>HISYOCODE</title>
 <style>
   :root {
-    --bg: #0b0c0f;
-    --fg: #e8e9ed;
-    --card: #13141a;
-    --muted: #1b1d24;
-    --dim: #8b8f9a;
-    --run: #3ecf9a;
-    --wait: #5ec4d6;
-    --err: #d46a6a;
-    --idle: #6d7380;
+    color-scheme: light dark;
+    --bg: #F6F4EF;
+    --rail: #ECEAE3;
+    --fg: #141518;
+    --card: #FFFFFF;
+    --muted: #E4E1D8;
+    --dim: #575962;
+    --line: #D6D2C7;
+    --accent: #B23508;
+    --on-accent: #FFFFFF;
+    --run: #116B47;
+    --wait: #824900;
+    --err: #B4232E;
+    --idle: #545761;
+    accent-color: var(--accent);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101114;
+      --rail: #14161A;
+      --fg: #F2F2F0;
+      --card: #181A1F;
+      --muted: #22252C;
+      --dim: #9EA3B0;
+      --line: #2A2D36;
+      --accent: #FF7A45;
+      --on-accent: #101114;
+      --run: #5CE0A8;
+      --wait: #F5B952;
+      --err: #FF7D7D;
+      --idle: #A2A8B6;
+    }
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 -apple-system, "Hiragino Sans", sans-serif; }
+  html, body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 15px/1.5 -apple-system, "Hiragino Sans", sans-serif;
+  }
   body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
-  header { display: flex; align-items: center; gap: 8px; padding: 12px 16px 8px; }
-  header b { letter-spacing: .18em; font-size: 11px; color: var(--dim); }
-  .tabs { display: flex; gap: 4px; padding: 0 12px 8px; }
-  .tabs button, .btn { border: 0; background: transparent; color: var(--dim); font: inherit; padding: 8px 12px; border-radius: 8px; }
-  .tabs button.on, .btn.pri { background: var(--muted); color: var(--fg); }
-  .btn.pri { background: #6ee7d2; color: #0b0c0f; font-weight: 600; }
-  .btn.ghost { background: var(--muted); color: var(--fg); }
-  ul { list-style: none; margin: 0; padding: 0 10px 88px; }
-  li { background: var(--card); border-radius: 12px; padding: 12px; margin: 0 0 8px; }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--rail);
+  }
+  header svg { width: 20px; height: 20px; flex: none; }
+  header b {
+    font-family: ui-monospace, "SF Mono", "Cascadia Mono", monospace;
+    letter-spacing: .12em;
+    font-size: 12px;
+    color: var(--fg);
+  }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--line);
+    background: var(--rail);
+  }
+  .tabs button, .btn {
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--dim);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    min-block-size: 36px;
+    padding: 6px 12px;
+    border-radius: 5px;
+  }
+  .tabs button.on {
+    background: var(--muted);
+    border-color: var(--dim);
+    color: var(--fg);
+  }
+  .btn.pri {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 700;
+  }
+  .btn.ghost {
+    border-color: var(--line);
+    background: var(--card);
+    color: var(--fg);
+  }
+  ul { list-style: none; margin: 0; padding: 10px 12px 88px; }
+  li {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+    margin: 0 0 8px;
+  }
   .row { display: flex; align-items: center; gap: 8px; }
-  .dot { width: 8px; height: 8px; border-radius: 99px; background: var(--idle); flex: none; }
+  .dot { width: 7px; height: 7px; border-radius: 99px; background: var(--idle); flex: none; }
   .dot.run { background: var(--run); }
   .dot.wait { background: var(--wait); }
   .dot.err { background: var(--err); }
-  .name { font-weight: 600; }
-  .meta { color: var(--dim); font-size: 12px; }
-  .task { margin: 6px 0 0; font-size: 13px; color: #c9ccd3; }
-  .goal { color: var(--wait); font-size: 12px; margin-top: 4px; }
+  .name { font-weight: 650; }
+  .meta { color: var(--dim); font-size: 12px; font-family: ui-monospace, monospace; }
+  .task { margin: 6px 0 0; font-size: 13px; color: var(--fg); opacity: .88; }
+  .goal { color: var(--wait); font-size: 12px; margin-top: 4px; font-weight: 600; }
   #detail { display: none; position: fixed; inset: 0; background: var(--bg); z-index: 5; padding-top: env(safe-area-inset-top); }
   #detail.on { display: flex; flex-direction: column; }
   #dbody { flex: 1; overflow: auto; padding: 12px; }
-  .bubble { background: var(--card); border-radius: 12px; padding: 10px 12px; margin: 0 0 8px; font-size: 14px; white-space: pre-wrap; }
+  .bubble {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin: 0 0 8px;
+    font-size: 14px;
+    white-space: pre-wrap;
+  }
   .bubble.user { background: var(--muted); }
-  .who { font-size: 11px; color: var(--dim); margin-bottom: 4px; }
-  #composer { display: flex; gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: var(--bg); }
-  #composer input, #sinput { flex: 1; min-width: 0; height: 42px; border: 0; border-radius: 10px; background: var(--muted); color: var(--fg); padding: 0 12px; font: inherit; }
-  .permit { background: #152028; border-radius: 12px; padding: 10px; margin-bottom: 10px; }
-  #sec { display: none; padding: 0 12px 88px; }
+  .who { font-size: 11px; color: var(--dim); margin-bottom: 4px; font-family: ui-monospace, monospace; }
+  #composer {
+    display: flex;
+    gap: 8px;
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line);
+    background: var(--rail);
+  }
+  #composer input, #sinput {
+    flex: 1;
+    min-width: 0;
+    min-block-size: 42px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--card);
+    color: var(--fg);
+    padding: 0 12px;
+    font: inherit;
+  }
+  .permit {
+    background: var(--card);
+    border: 1px solid var(--wait);
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  #sec { display: none; padding: 10px 12px 88px; }
   #sec.on { display: block; }
   .hint { color: var(--dim); font-size: 12px; padding: 8px 16px; }
 </style>
 <body>
   <header>
+    <svg viewBox="0 0 256 256" aria-hidden="true">
+      <rect x="8" y="8" width="240" height="240" rx="52" fill="#14161A"/>
+      <rect x="14" y="14" width="228" height="228" rx="46" fill="none" stroke="#2E323C" stroke-width="6"/>
+      <g fill="#F2F2F0">
+        <rect x="58" y="58" width="34" height="140" rx="9"/>
+        <rect x="164" y="58" width="34" height="140" rx="9"/>
+        <rect x="88" y="114" width="80" height="30"/>
+      </g>
+      <circle cx="128" cy="76" r="17" fill="#FF7A45"/>
+    </svg>
     <b>HISYOCODE</b>
     <span class="meta" id="stat"></span>
   </header>
