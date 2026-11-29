@@ -7,20 +7,27 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub fn format_tokens(value: u64) -> String {
-    const UNITS: [&str; 4] = ["K", "M", "B", "T"];
+    format_token_count(value, &["K", "M", "B", "T"])
+}
+
+pub fn format_usage_tokens(value: u64) -> String {
+    format_token_count(value, &["k", "M", "B", "T", "P", "E"])
+}
+
+fn format_token_count(value: u64, units: &[&str]) -> String {
     if value < 1_000 {
         return value.to_string();
     }
     let mut scaled = value as f64 / 1_000.0;
     let mut unit = 0;
-    while scaled >= 999.5 && unit < UNITS.len() - 1 {
+    while scaled >= 999.5 && unit < units.len() - 1 {
         scaled /= 1_000.0;
         unit += 1;
     }
     let decimals = if scaled >= 100.0 { 0 } else if scaled >= 10.0 { 1 } else { 2 };
     let rounded = format!("{scaled:.decimals$}");
     let number = if decimals == 0 { &rounded } else { rounded.trim_end_matches('0').trim_end_matches('.') };
-    format!("{number}{}", UNITS[unit])
+    format!("{number}{}", units[unit])
 }
 
 pub fn format_context_tokens(value: Option<u64>) -> String {
@@ -39,6 +46,14 @@ pub fn format_context_tokens(value: Option<u64>) -> String {
 
 pub fn format_usd(value: f64) -> String {
     format!("${value:.2}")
+}
+
+pub fn format_usage_usd(value: f64) -> String {
+    if value > 0. && value < 0.01 {
+        "<$0.01".into()
+    } else {
+        format_usd(value)
+    }
 }
 
 pub fn format_percent(share: f64, digits: usize) -> String {
@@ -487,16 +502,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_tokens_and_context_like_t3() {
-        assert_eq!(format_tokens(999), "999");
-        assert_eq!(format_tokens(999_999), "1M");
+    fn formats_usage_tokens_at_three_significant_digits() {
+        for (value, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_234, "1.23k"),
+            (23_141, "23.1k"),
+            (147_633, "148k"),
+            (999_499, "999k"),
+            (999_500, "1M"),
+            (7_595_788, "7.6M"),
+            (u64::MAX, "18.4E"),
+        ] {
+            assert_eq!(format_usage_tokens(value), expected);
+        }
+    }
+
+    #[test]
+    fn formats_context_like_t3() {
+        assert_eq!(format_tokens(1_200), "1.2K");
         assert_eq!(format_context_tokens(Some(9_500)), "9.5k");
         assert_eq!(format_context_tokens(Some(999_500)), "1m");
     }
 
     #[test]
-    fn formats_money_percent_and_caps_context() {
-        assert_eq!(format_usd(1.236), "$1.24");
+    fn formats_usage_usd_with_cents_and_subcent_amounts() {
+        assert_eq!(format_usage_usd(0.), "$0.00");
+        assert_eq!(format_usage_usd(0.0001), "<$0.01");
+        assert_eq!(format_usage_usd(0.0099), "<$0.01");
+        assert_eq!(format_usage_usd(0.01), "$0.01");
+        assert_eq!(format_usage_usd(2.7205506), "$2.72");
+        assert_eq!(format_usage_usd(1.236), "$1.24");
+    }
+
+    #[test]
+    fn formats_percent_and_caps_context() {
         assert_eq!(format_percent(0.0001, 1), "<0.1%");
         assert_eq!(used_percentage(110, Some(100)), Some(100.0));
         assert_eq!(used_percentage(1, Some(0)), None);

@@ -13,7 +13,7 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::usage::{format_tokens, format_usd};
+use hisyocode_core::usage::{format_usage_tokens, format_usage_usd};
 use hisyocode_core::usage_history::{
     self, day_label, Day, LimitCache, Project, ThreadUsage, Totals, UsageReport, UsageThread,
 };
@@ -649,10 +649,8 @@ fn amount(totals: &Totals, exact: bool) -> String {
     if exact {
         let precision = format!("{cost:.10}");
         format!("${}", precision.trim_end_matches('0').trim_end_matches('.'))
-    } else if cost > 0. && cost < 0.01 {
-        "<$0.01".into()
     } else {
-        format_usd(cost)
+        format_usage_usd(cost)
     }
 }
 
@@ -698,7 +696,7 @@ impl Metric {
             let digits = if peak > 0. && peak < 0.04 { 4 } else { 2 };
             format!("${value:.digits$}")
         } else {
-            format_tokens(value.round() as u64)
+            format_usage_tokens(value.round() as u64)
         }
     }
 }
@@ -734,6 +732,8 @@ fn track_hover(
     }
 }
 
+const HOVER_TIP_GAP: Pixels = px(6.);
+
 fn hover_tip_origin(
     anchor: Bounds<Pixels>,
     area: Bounds<Pixels>,
@@ -741,7 +741,7 @@ fn hover_tip_origin(
     beside: bool,
     mouse: Point<Pixels>,
 ) -> Point<Pixels> {
-    let gap = px(6.);
+    let gap = HOVER_TIP_GAP;
     let (x, y) = if beside {
         let right = anchor.right() + gap;
         let x = if right + panel.width <= area.right() {
@@ -765,8 +765,8 @@ fn hover_tip_origin(
     )
 }
 
-fn defer_hover_tip(
-    text: SharedString,
+fn defer_hover_tip<T: IntoElement>(
+    content: impl Fn(Pixels) -> T,
     anchor: Bounds<Pixels>,
     plot: Option<Bounds<Pixels>>,
     window: &mut Window,
@@ -777,37 +777,47 @@ fn defer_hover_tip(
     if !theme::hover_tooltips_visible(cx) || !anchor.intersect(&visible).contains(&mouse) {
         return;
     }
-    let area = plot.map_or(visible, |plot| plot.intersect(&visible));
+    let mut area = plot.map_or(visible, |plot| plot.intersect(&visible));
     if area.is_empty() {
         return;
     }
-    let max_width = area.size.width.min(px(360.));
-    let space = size(AvailableSpace::Definite(max_width), AvailableSpace::MaxContent);
-    let build_panel = || {
-        let panel = theme::tooltip_panel()
-            .max_w(max_width)
-            .debug_selector(|| "usage-hover-tip".into());
-        if plot.is_some() {
-            panel.flex().flex_col().gap(px(2.)).children(
-                text.split("\n\n").map(|section| div().child(section.to_owned())),
-            )
-        } else {
-            panel.child(text.clone())
-        }
+    let max_width = if plot.is_some() {
+        window.viewport_size().width
+    } else {
+        area.size.width.min(px(360.))
     };
-    let line_height = theme::text_units(if plot.is_some() { 14. } else { 16. });
-    let mut panel = build_panel().line_height(line_height).into_any_element();
+    let width = if plot.is_some() {
+        AvailableSpace::MaxContent
+    } else {
+        AvailableSpace::Definite(max_width)
+    };
+    let space = size(width, AvailableSpace::MaxContent);
+    let line_height = theme::text_units(16.).to_pixels(window.rem_size());
+    let build_panel = |scale| {
+        let row_height = line_height * scale;
+        theme::tooltip_panel()
+            .max_w(max_width)
+            .text_size(theme::TEXT_XS * scale)
+            .line_height(row_height)
+            .debug_selector(|| "usage-hover-tip".into())
+            .child(content(row_height))
+    };
+    let mut panel = build_panel(1.).into_any_element();
     let mut measured = panel.layout_as_root(space, window, cx);
     if measured.height > area.size.height {
         // Dense days can contain several providers. Fit all values into the visible plot.
-        let scale = (area.size.height - px(12.)).max(px(1.)) / measured.height;
-        panel = build_panel()
+        let padding = 2. * theme::SP_1_5 + px(2.);
+        let scale = (area.size.height - padding).max(px(1.)) / (measured.height - padding);
+        panel = build_panel(scale)
             .max_h(area.size.height)
             .overflow_hidden()
-            .text_size(theme::TEXT_XS * scale)
-            .line_height(line_height * scale)
             .into_any_element();
         measured = panel.layout_as_root(space, window, cx);
+    }
+    let side_space = (area.right() - anchor.right()).max(anchor.left() - area.left());
+    if plot.is_some() && measured.width + HOVER_TIP_GAP > side_space {
+        area.origin.x = px(0.);
+        area.size.width = max_width;
     }
     let origin = hover_tip_origin(anchor, area, measured, plot.is_some(), mouse);
     window.defer_draw(panel, origin, 0);
@@ -824,12 +834,12 @@ fn trend(
     let stats = [
         (
             "入力",
-            format_tokens(total.tokens.input),
+            format_usage_tokens(total.tokens.input),
             total.tokens.input.to_string(),
         ),
         (
             "キャッシュ",
-            format_tokens(total.cached()),
+            format_usage_tokens(total.cached()),
             format!(
                 "読み込み {} / 書き込み {}",
                 total.tokens.cached_input, total.tokens.cache_write
@@ -837,7 +847,7 @@ fn trend(
         ),
         (
             "出力",
-            format_tokens(total.tokens.output),
+            format_usage_tokens(total.tokens.output),
             total.tokens.output.to_string(),
         ),
         ("コスト", amount(total, false), exact_cost(total)),
@@ -848,7 +858,7 @@ fn trend(
         if hovered == Some(target) {
             let tip: SharedString = tip.into();
             cards = cards.on_children_prepainted(move |bounds, window, cx| {
-                defer_hover_tip(tip.clone(), bounds[index], None, window, cx);
+                defer_hover_tip(|_| tip.clone(), bounds[index], None, window, cx);
             });
         }
         cards = cards.child(
@@ -865,20 +875,25 @@ fn trend(
                         .child(label),
                 )
                 .child(
-                    theme::single_line(value)
-                        .text_size(theme::text_units(17.))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .when_some(
-                    (label == "コスト").then(|| cost_note(total)).flatten(),
-                    |stat, note| {
-                        stat.child(
-                            div()
-                                .text_size(theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[1]))
-                                .child(note),
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_1()
+                        .child(
+                            theme::single_line(value)
+                                .text_size(theme::text_units(17.))
+                                .font_weight(FontWeight::SEMIBOLD),
                         )
-                    },
+                        .when_some(
+                            (label == "コスト").then(|| cost_note(total)).flatten(),
+                            |line, note| {
+                                line.child(
+                                    theme::single_line(note)
+                                        .text_size(theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.fg[1])),
+                                )
+                            },
+                        ),
                 ),
         );
     }
@@ -1032,9 +1047,19 @@ fn chart(
     for (index, day) in report.days.iter().enumerate() {
         let target = UsageHover::Day(day.index);
         if hovered == Some(target) {
-            let tip = day_tip(day);
+            let day = Day {
+                index: day.index,
+                total: day.total.clone(),
+                providers: day.providers.clone(),
+            };
             plot = plot.on_children_prepainted(move |bounds, window, cx| {
-                defer_hover_tip(tip.clone(), bounds[index + 1], Some(bounds[0]), window, cx);
+                defer_hover_tip(
+                    |row_height| day_tip(&day, row_height, theme),
+                    bounds[index + 1],
+                    Some(bounds[0]),
+                    window,
+                    cx,
+                );
             });
         }
         plot = plot.child(day_bar(day, metric, axis, theme).on_hover(track_hover(cx, target)));
@@ -1050,19 +1075,109 @@ fn chart(
     )
 }
 
-fn day_tip(day: &Day) -> SharedString {
+fn day_tip(day: &Day, row_height: Pixels, theme: Theme) -> Div {
+    // Day indices count from the local date 1970-01-01, a Thursday.
+    let weekdays = ["木", "金", "土", "日", "月", "火", "水"];
+    let date = format!(
+        "{} ({})",
+        day_label(day.index),
+        weekdays[day.index.rem_euclid(7) as usize],
+    );
+    let header = div().font_weight(FontWeight::SEMIBOLD).child(date);
+    let tip = div().flex().flex_col().gap(row_height / 4.).child(header);
     if day.providers.is_empty() {
-        return format!("{} · 記録なし", day_label(day.index)).into();
+        return tip.child(div().text_color(rgb(theme.fg[1])).child("記録なし"));
     }
-    let mut tip = format!("{}\n{}", day_label(day.index), exact(&day.total));
-    for (provider, totals) in &day.providers {
-        tip.push_str(&format!(
-            "\n\n{}\n{}",
-            provider_label(provider),
-            exact(totals)
-        ));
-    }
-    tip.into()
+
+    let rows: Vec<_> = day
+        .providers
+        .iter()
+        .map(|(provider, totals)| (Some(provider.as_str()), totals))
+        .chain((day.providers.len() > 1).then_some((None, &day.total)))
+        .collect();
+    let providers = div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(div().h(row_height))
+        .children(rows.iter().map(|(provider, _)| {
+            let name = div().h(row_height).flex().items_center().gap_1().min_w_0();
+            match provider {
+                Some(provider) => name
+                    .debug_selector(|| format!("usage-tip-provider-{provider}"))
+                    .child(theme::dot(provider_color(provider, theme)))
+                    .children(crate::ui::provider_logo(provider, row_height * 0.75))
+                    .child(theme::single_line(provider_label(provider).to_owned())),
+                None => name
+                    .debug_selector(|| "usage-tip-total".into())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("合計"),
+            }
+        }));
+    type TokenCount = fn(&Totals) -> u64;
+    let token_columns: [(&str, TokenCount); 4] = [
+        ("入力", |totals| totals.tokens.input),
+        ("キャッシュ読込", |totals| totals.tokens.cached_input),
+        ("キャッシュ書込", |totals| totals.tokens.cache_write),
+        ("出力", |totals| totals.tokens.output),
+    ];
+    let table = div()
+        .flex()
+        .gap_2()
+        .child(providers)
+        .children(
+            token_columns
+                .into_iter()
+                .filter(|(_, value)| value(&day.total) != 0)
+                .map(|(label, value)| {
+                    day_tip_column(
+                        day.index,
+                        label,
+                        &rows,
+                        |totals| format_usage_tokens(value(totals)),
+                        theme,
+                    )
+                }),
+        )
+        .when(
+            day.total.unpriced || day.total.cost.is_some_and(|cost| cost != 0.),
+            |table| {
+                table.child(day_tip_column(
+                    day.index,
+                    "費用",
+                    &rows,
+                    |totals| amount(totals, false),
+                    theme,
+                ))
+            },
+        );
+    tip.child(table)
+}
+
+fn day_tip_column(
+    day: i64,
+    label: &str,
+    rows: &[(Option<&str>, &Totals)],
+    value: impl Fn(&Totals) -> String,
+    theme: Theme,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .text_right()
+        .child(
+            div()
+                .debug_selector(|| format!("usage-tip-column-{day}-{label}"))
+                .text_color(rgb(theme.fg[1]))
+                .child(label.to_owned()),
+        )
+        .children(rows.iter().map(|(provider, totals)| {
+            div().font_family(theme::font_mono())
+                .when(provider.is_none(), |cell| cell.font_weight(FontWeight::SEMIBOLD))
+                .child(value(totals))
+        }))
 }
 
 fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful<Div> {
@@ -1209,7 +1324,7 @@ fn breakdown(
             }
             .into();
             table = table.on_children_prepainted(move |bounds, window, cx| {
-                defer_hover_tip(tip.clone(), bounds[index + 1], None, window, cx);
+                defer_hover_tip(|_| tip.clone(), bounds[index + 1], None, window, cx);
             });
         }
         let mut line = table_row()
@@ -1235,9 +1350,9 @@ fn breakdown(
                         )
                     }),
             )
-            .child(cell(format_tokens(totals.tokens.input), 58.))
-            .child(cell(format_tokens(totals.cached()), 66.))
-            .child(cell(format_tokens(totals.tokens.output), 58.))
+            .child(cell(format_usage_tokens(totals.tokens.input), 58.))
+            .child(cell(format_usage_tokens(totals.cached()), 66.))
+            .child(cell(format_usage_tokens(totals.tokens.output), 58.))
             .child(
                 div()
                     .w(relative(116. / 430.))
@@ -1281,19 +1396,54 @@ fn breakdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hisyocode_core::session::TokenUsage;
 
     #[gpui::test]
-    fn chart_hover_updates_and_flips_at_the_right_edge(cx: &mut gpui::TestAppContext) {
+    fn chart_hover_shows_provider_rows_and_flips_at_the_right_edge(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
+            let claude = Totals {
+                tokens: TokenUsage {
+                    input: 102,
+                    cached_input: 7_595_788,
+                    cache_write: 147_633,
+                    output: 23_141,
+                    ..TokenUsage::default()
+                },
+                cost: Some(2.7205506),
+                estimated: true,
+                ..Totals::default()
+            };
+            let codex = Totals {
+                tokens: TokenUsage {
+                    input: 800,
+                    output: 96,
+                    ..TokenUsage::default()
+                },
+                unpriced: true,
+                ..Totals::default()
+            };
+            let mut days: Vec<_> = (20_000..20_007)
+                .map(|index| Day { index, ..Day::default() })
+                .collect();
+            days[0].total = claude.clone();
+            days[0].providers.insert("claude".into(), claude);
+            days[6].total = Totals {
+                tokens: TokenUsage {
+                    input: 1_600,
+                    output: 192,
+                    ..TokenUsage::default()
+                },
+                ..codex.clone()
+            };
+            days[6].providers =
+                BTreeMap::from([("claude".into(), codex.clone()), ("codex".into(), codex)]);
             let mut root = RootView::new();
             root.usage_page.open = true;
             root.usage_page.busy = true;
             root.usage_page.data = Some(PageData {
                 reports: [
                     Some(UsageReport {
-                        days: (20_000..20_007)
-                            .map(|index| Day { index, ..Day::default() })
-                            .collect(),
+                        days,
                         ..UsageReport::default()
                     }),
                     None,
@@ -1321,7 +1471,23 @@ mod tests {
         move_to(cx, first.center());
         assert_eq!(hovered(cx), Some(UsageHover::Day(20_000)));
         let tip = cx.debug_bounds("usage-hover-tip").unwrap();
-        assert!(tip.left() > first.right());
+        assert!(
+            tip.left() > first.right(),
+            "first={first:?}, tip={tip:?}, plot={plot:?}"
+        );
+        assert!(cx.debug_bounds("usage-tip-provider-claude").is_some());
+        assert!(cx.debug_bounds("usage-tip-provider-codex").is_none());
+        assert!(cx.debug_bounds("usage-tip-total").is_none());
+        for selector in [
+            "usage-tip-column-20000-入力",
+            "usage-tip-column-20000-キャッシュ読込",
+            "usage-tip-column-20000-キャッシュ書込",
+            "usage-tip-column-20000-出力",
+            "usage-tip-column-20000-費用",
+        ] {
+            let column = cx.debug_bounds(selector).unwrap();
+            assert!(column.left() >= tip.left() && column.right() <= tip.right());
+        }
 
         move_to(cx, last.center());
         assert_eq!(hovered(cx), Some(UsageHover::Day(20_006)));
@@ -1329,9 +1495,26 @@ mod tests {
         assert!(tip.right() < last.left());
         assert!(tip.left() >= plot.left() && tip.right() <= plot.right());
         assert!(tip.top() >= plot.top() && tip.bottom() <= plot.bottom());
+        let claude = cx.debug_bounds("usage-tip-provider-claude").unwrap();
+        let codex = cx.debug_bounds("usage-tip-provider-codex").unwrap();
+        let total = cx.debug_bounds("usage-tip-total").unwrap();
+        assert!(claude.bottom() <= codex.top() && codex.bottom() <= total.top());
+        assert!(cx.debug_bounds("usage-tip-column-20006-キャッシュ読込").is_none());
+        assert!(cx.debug_bounds("usage-tip-column-20006-キャッシュ書込").is_none());
+        assert!(cx.debug_bounds("usage-tip-column-20006-費用").is_some());
 
         move_to(cx, point(last.center().x, plot.bottom() + px(4.)));
         assert_eq!(hovered(cx), None);
+
+        cx.simulate_resize(size(px(720.), px(480.)));
+        draw(cx);
+        let first = cx.debug_bounds("usage-day-20000").unwrap();
+        move_to(cx, point(first.center().x, first.top() + px(4.)));
+        assert_eq!(hovered(cx), Some(UsageHover::Day(20_000)));
+        let tip = cx.debug_bounds("usage-hover-tip").unwrap();
+        assert!(tip.left() >= px(0.) && tip.right() <= px(720.));
+        assert!(tip.top() >= px(0.) && tip.bottom() <= px(480.));
+        assert!(cx.debug_bounds("usage-tip-column-20000-費用").unwrap().right() <= tip.right());
     }
 }
 
