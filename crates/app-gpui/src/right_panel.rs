@@ -53,6 +53,7 @@ pub(super) struct RightPanel {
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
+    filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
     prompts: PromptPanel,
 }
@@ -68,8 +69,7 @@ struct PromptPanel {
 
 #[derive(Clone, PartialEq, Eq)]
 struct HookSource {
-    thread: String,
-    provider: session_hooks::Provider,
+    thread: Option<(String, session_hooks::Provider)>,
     location: Location,
     cwd: Option<PathBuf>,
 }
@@ -261,15 +261,28 @@ impl RootView {
     }
 
     fn hook_source(&self) -> Option<HookSource> {
-        if self.panel_tab() != Some(PanelTab::Hooks) || self.selected_remote().is_some() {
+        if self.panel_tab() != Some(PanelTab::Hooks) || self.terminal_remote()
+            || self.composer_remote().is_some()
+            || self.displaying_hermes() || self.displaying_web_plugin()
+        {
             return None;
         }
-        let session = self.panel_session()?;
+        if let Some(session) = self.panel_session() {
+            return Some(HookSource {
+                thread: Some((
+                    session.id.0.clone(),
+                    session_hooks::Provider::for_agent(&session.agent)?,
+                )),
+                location: self.live.session_location(session),
+                cwd: session.cwd.clone(),
+            });
+        }
+        let cwd = self.current_workspace().map(|workspace| workspace.folder.as_str())
+            .unwrap_or_else(|| self.new_thread.cwd.trim());
         Some(HookSource {
-            thread: session.id.0.clone(),
-            provider: session_hooks::Provider::for_agent(&session.agent)?,
-            location: self.live.session_location(session),
-            cwd: session.cwd.clone(),
+            thread: None,
+            location: self.composer_location(),
+            cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
         })
     }
 
@@ -287,12 +300,21 @@ impl RootView {
         }
         state.source = source.clone();
         let Some(source) = source else { return };
+        let home = self.term_base.clone();
+        let filesystems = self.right_panel.filesystems.clone();
         let mut reader = state.reader.take().unwrap_or_default();
         state.reading = true;
         cx.spawn(async move |view, cx| {
             let query = source.clone();
             let (reader, rows) = cx.background_executor().spawn(async move {
-                let rows = reader.read(query.provider, &query.location, query.cwd.as_deref());
+                let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
+                let providers = query.thread.as_ref().map_or(
+                    session_hooks::Provider::ALL.as_slice(),
+                    |(_, provider)| std::slice::from_ref(provider),
+                );
+                let rows = filesystems.resolve(home, &query.location).map_or_else(Vec::new, |fs| {
+                    reader.read(providers, &fs, &query.location, query.cwd.as_deref())
+                });
                 (reader, rows)
             }).await;
             let _ = view.update(cx, |root, cx| {
@@ -303,7 +325,7 @@ impl RootView {
                 if current.as_ref() == Some(&source) {
                     state.source = current;
                     state.rows = rows;
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 } else {
                     root.sync_session_hooks(cx);
                 }
@@ -323,6 +345,7 @@ impl RootView {
                 let source = hook.source.to_string_lossy().into_owned();
                 div()
                     .id(("session-hook", index))
+                    .debug_selector(move || format!("session-hook-{index}"))
                     .flex_shrink_0()
                     .py_1()
                     .text_size(crate::theme::TEXT_XS)
@@ -364,13 +387,17 @@ impl RootView {
         }
         let Some(source) = source else { return };
         let home = self.term_base.clone();
+        let filesystems = self.right_panel.filesystems.clone();
         let mut reader = state.reader.take().unwrap_or_default();
         state.reading = true;
         cx.spawn(async move |view, cx| {
             let query = source.clone();
             let (reader, data) = cx.background_executor().spawn(async move {
                 let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
-                let data = reader.read(&home, &query);
+                let data = filesystems.resolve(home.clone(), &query.location).map_or_else(
+                    Prompts::default,
+                    |fs| reader.read(&home, &query, &fs),
+                );
                 (reader, data)
             }).await;
             let _ = view.update(cx, |root, cx| {
@@ -385,7 +412,7 @@ impl RootView {
                 state.checked_at = Some(Instant::now());
                 if state.data != data {
                     state.data = data;
-                    cx.notify();
+                    root.notify_right_panel(cx);
                 }
             });
         }).detach();
@@ -1253,10 +1280,101 @@ mod tests {
     use hisyocode_core::{event_replay, session::{AgentKind, TurnStatus}};
     use std::fs;
 
+    const WSL_HOME: &str = "/home/fixture";
+    const WSL_PROJECT: &str = "/home/fixture/project";
+
+    fn wsl_session(id: &str) -> Session {
+        hisyocode_core::session::from_agent(&hisyocode_core::scan::Agent {
+            runtime: "claude".into(),
+            session_id: id.into(),
+            name: "WSL fixture".into(),
+            cwd: WSL_PROJECT.into(),
+            path: format!(r"\\wsl.localhost\Ubuntu\home\fixture\.claude\projects\fixture\{id}.jsonl"),
+            ..Default::default()
+        })
+    }
+
+    #[gpui::test]
+    fn hooks_tab_paints_wsl_user_and_project_hooks_when_the_background_read_finishes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let host = tempfile::tempdir().unwrap();
+        let wsl_root = host.path().join("Ubuntu");
+        let user = wsl_root.join("home/fixture");
+        let project = user.join("project");
+        let user_settings = user.join(".claude/settings.json");
+        let project_settings = project.join(".claude/settings.json");
+        fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        let write_claude_hook = |path: &Path, event: &str, matcher: &str, command: &str| {
+            let settings = serde_json::json!({
+                "hooks": {(event): [{
+                    "matcher": matcher,
+                    "hooks": [{"type": "command", "command": command}]
+                }]}
+            });
+            fs::write(path, settings.to_string()).unwrap();
+        };
+        write_claude_hook(&user_settings, "PreToolUse", "Bash", "fixture-user");
+        write_claude_hook(&project_settings, "PostToolUse", "", "fixture-project");
+        for (base, command) in [(&user, "fixture-cursor-user"), (&project, "fixture-cursor-project")] {
+            fs::create_dir_all(base.join(".cursor")).unwrap();
+            let hooks = serde_json::json!({"hooks":{"beforeShellExecution":[{"command":command}]}});
+            fs::write(base.join(".cursor/hooks.json"), hooks.to_string()).unwrap();
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![wsl_session("wsl-hooks")]);
+            root.term_base = Some(host.path().to_owned());
+            root.right_panel.filesystems.remember_wsl("Ubuntu", wsl_root, WSL_HOME);
+            root.show_panel_tab(PanelTab::Prompts);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        view.update(cx, |root, cx| {
+            root.select_key(&ThreadKey("claude/wsl-hooks".into()));
+            root.show_panel_tab(PanelTab::Hooks);
+            cx.notify();
+        });
+        assert!(cx.debug_bounds("session-hook-0").is_none());
+        view.read_with(cx, |root, _| assert!(root.right_panel.hooks.reading));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-hook-0").is_some());
+        assert!(cx.debug_bounds("session-hook-1").is_some());
+        view.read_with(cx, |root, _| {
+            let rows = &root.right_panel.hooks.rows;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].source, user_settings);
+            assert_eq!(rows[0].event, "PreToolUse");
+            assert_eq!(rows[0].matcher.as_deref(), Some("Bash"));
+            assert_eq!(rows[0].action, "fixture-user");
+            assert_eq!(rows[1].source, project_settings);
+            assert_eq!(rows[1].event, "PostToolUse");
+            assert_eq!(rows[1].action, "fixture-project");
+        });
+
+        view.update(cx, |root, cx| {
+            root.new_thread.open = true;
+            root.new_thread.location = Location::Wsl { distro: "Ubuntu".into() };
+            root.new_thread.cwd = WSL_PROJECT.into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            let rows = &root.right_panel.hooks.rows;
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[2].action, "fixture-cursor-user");
+            assert_eq!(rows[3].action, "fixture-cursor-project");
+        });
+        assert!(cx.debug_bounds("session-hook-3").is_some());
+    }
+
     #[gpui::test]
     fn prompts_tab_renders_and_expands_sections_for_the_selected_thread(cx: &mut gpui::TestAppContext) {
         const ID: &str = "aab13313-1331-4a31-8133-aabbccddeeff";
-        let home = temp_home("session-prompts");
+        let host = tempfile::tempdir().unwrap();
+        let wsl_root = host.path().join("Ubuntu");
+        let home = wsl_root.join("home/fixture");
         let project = home.join("project");
         fs::create_dir_all(&project).unwrap();
         fs::write(project.join("CLAUDE.md"), "# Project instructions\nUse the fixture.").unwrap();
@@ -1267,24 +1385,23 @@ mod tests {
             "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"injected context\"}}\n",
         )).unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut selected = session(ID, "Fixture", TurnStatus::Completed);
-            selected.agent = AgentKind::Claude;
-            selected.cwd = Some(project.clone());
             let other = session("other", "Other", TurnStatus::Completed);
-            let mut root = RootView::with_sessions(vec![selected, other]);
-            root.term_base = Some(home.clone());
+            let mut root = RootView::with_sessions(vec![wsl_session(ID), other]);
+            root.term_base = Some(host.path().to_owned());
+            root.right_panel.filesystems.remember_wsl("Ubuntu", wsl_root, WSL_HOME);
             root.list.select(0);
             root.show_panel_tab(PanelTab::Hooks);
             root
         });
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(gpui::size(px(1200.), px(720.)));
-        draw(cx);
-        let tab = cx.debug_bounds("right-panel-tab-9").unwrap().center();
-        cx.simulate_click(tab, gpui::Modifiers::default());
-        draw(cx);
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Prompts);
+            cx.notify();
+        });
+        assert!(cx.debug_bounds("prompt-instructions").is_none());
+        view.read_with(cx, |root, _| assert!(root.right_panel.prompts.reading));
         cx.run_until_parked();
-        draw(cx);
         assert!(cx.debug_bounds("prompt-instructions").is_some());
         assert!(cx.debug_bounds("prompt-turns").is_some());
         for (header, body) in [("prompt-file", "prompt-file-text"), ("prompt-turn", "prompt-turn-text")] {
@@ -1311,7 +1428,6 @@ mod tests {
             assert!(data.instructions.is_empty());
             assert!(data.turns.is_empty());
         });
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[gpui::test]

@@ -322,7 +322,8 @@ pub fn from_agent(agent: &Agent) -> Session {
         agent: agent_kind(&agent.runtime),
         title: nonempty(&agent.name),
         cwd: nonempty(&agent.cwd).map(PathBuf::from),
-        location: None,
+        location: crate::agent::location::unc_linux(&agent.path)
+            .map(|(distro, _)| crate::agent::location::Location::Wsl { distro }),
         git: None,
         parent: nonempty(&agent.parent_id).map(SessionId),
         model: ModelSelection {
