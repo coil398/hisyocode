@@ -557,7 +557,7 @@ impl CaretBlink {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompositionEndKind {
     Commit,
     Cancel,
@@ -917,6 +917,21 @@ impl RootView {
     }
 
     pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
+        let ended = self.text_input.composition_ended;
+        let swallowed = self.ime_commit_key_inner(key, cx);
+        if key == "enter" && self.input_target() == Some(InputField::Composer) {
+            let since = ended.map_or_else(|| "none".to_string(), |(_, kind, at)| format!(
+                "{kind:?}:{}ms", cx.background_executor().now().saturating_duration_since(at).as_millis()));
+            hisyocode_core::dlog::kv("ime.enter", &[
+                ("composing", if self.is_composing() { "1" } else { "0" }),
+                ("ended", &since),
+                ("swallowed", if swallowed { "1" } else { "0" }),
+            ]);
+        }
+        swallowed
+    }
+
+    fn ime_commit_key_inner(&mut self, key: &str, cx: &Context<Self>) -> bool {
         // 変換確定の Enter や変換取消の Escape 直後にプラットフォームから追従キーが届く場合を抑止する。
         let Some((field, kind, at)) = self.text_input.composition_ended else {
             return false;
@@ -947,6 +962,9 @@ impl RootView {
     }
 
     fn note_composition_end(&mut self, field: InputField, kind: CompositionEndKind, cx: &Context<Self>) {
+        if field == InputField::Composer {
+            hisyocode_core::dlog::kv("ime.end", &[("kind", &format!("{kind:?}"))]);
+        }
         self.text_input.composition_ended = Some((field, kind, cx.background_executor().now()));
     }
 
