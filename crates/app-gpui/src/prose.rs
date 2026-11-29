@@ -364,7 +364,7 @@ impl Element for Prose {
         let mut links = Vec::new();
         let mut link_ranges = rich.line.links.iter().enumerate().peekable();
         let mut start = 0;
-        let (turn, item) = rich.span.id_key();
+        let (turn, item) = rich.span.id_key()?;
         let line_offset = rich.line.offset;
         for (index, line) in state.lines.borrow().iter().enumerate() {
             let end = start + line.len();

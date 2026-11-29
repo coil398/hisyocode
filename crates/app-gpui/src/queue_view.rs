@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, ClickEvent, Context, Div, SharedString, Stateful, div, px, rgb};
+use gpui::{
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, SharedString, Stateful, div, px, rgb,
+};
 use hisyocode_core::{queue::QueueItem, threads::ThreadKey};
 
-use super::{RootView, Theme};
-use crate::theme;
+use super::{RootView, Theme, TranscriptMessage, TranscriptText};
+use crate::{theme, ui};
 
 impl RootView {
     fn toggle_queue(&mut self, key: &ThreadKey) {
@@ -125,10 +127,48 @@ impl RootView {
         let row_key = key.clone();
         let sending = self.refresh.queue_sending_id() == Some(id.as_ref());
         let editing = editing == Some(&id);
-        let preview = RootView::one_line(&item.text, 160);
+        let preview: Arc<str> = RootView::one_line(&item.text, 160).into();
+        let selection = TranscriptText::new(
+            TranscriptMessage::QueueItem(key.clone(), id.clone()),
+            preview.clone(),
+            cx,
+        );
+        let span = selection.span(0..preview.len());
+        let preview = theme::single_line_with_paint(
+            preview.into(),
+            move |bounds, line, visible_len, window, cx| {
+                span.paint_single_line(bounds, line, visible_len, window, cx);
+            },
+        );
         let row_group = SharedString::from(format!("queue-row-{id}"));
         let row_group_name = row_group.clone();
         let image_count = item.images.len();
+        let copy_id = id.clone();
+        let copy = ui::icon_button(
+            SharedString::from(format!("queue-copy-{id}")),
+            ui::Icon::Copy,
+            "コピー",
+            ui::ButtonVariant::Ghost,
+            false,
+            true,
+            theme,
+        )
+        .debug_selector(move || format!("queue.copy-{copy_id}"))
+        .on_click(cx.listener({
+            let id = id.clone();
+            move |root, _: &ClickEvent, _, cx| {
+                if let Some(item) = root
+                    .queue_items()
+                    .iter()
+                    .find(|item| item.id == id.as_ref())
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(item.text.clone()));
+                    root.fill.note("コピーした");
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }));
         div()
             .id(row_group.clone())
             .group(row_group.clone())
@@ -152,7 +192,8 @@ impl RootView {
                 )
             })
             .child(
-                theme::single_line(preview)
+                selection
+                    .wrap(preview, cx)
                     .id("queue-preview")
                     .debug_selector(move || row_group_name.to_string().into())
                     .flex_1(),
@@ -166,16 +207,17 @@ impl RootView {
                 )
             })
             .when(sending, |row| row.child("送信中…"))
-            .when(!sending, |row| {
-                row.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1()
-                        .invisible()
-                        .group_hover(row_group, |style| style.visible())
-                        .children(
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .invisible()
+                    .group_hover(row_group, |style| style.visible())
+                    .child(copy)
+                    .when(!sending, |actions| {
+                        actions.children(
                             [
                                 ("queue-send", "➤", "今すぐ送る", "queue.sendNow", true),
                                 ("queue-edit", "✎", "編集", "queue.edit", true),
@@ -224,9 +266,9 @@ impl RootView {
                                         })
                                 },
                             ),
-                        ),
-                )
-            })
+                        )
+                    }),
+            )
     }
 }
 
@@ -315,5 +357,91 @@ mod tests {
         cx.simulate_click(edit_btn, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
         view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "二番目"));
+    }
+
+    #[gpui::test]
+    fn queue_copy_button_copies_the_full_text_and_shows_notice(cx: &mut gpui::TestAppContext) {
+        let message = format!("一行目\n\n  {}", "長い文".repeat(80));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = crate::root::test_session("queue-copy", "キュー", TurnStatus::Running);
+            let key = ThreadKey::of(&session);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.queue.enqueue(key.clone(), "別の文", 1).unwrap();
+            root.queue.enqueue(key.clone(), &message, 1).unwrap();
+            root.queue.hold(&key);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let row = cx.debug_bounds("queue-row-q1").unwrap().center();
+        cx.simulate_mouse_move(row, None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let copy = cx.debug_bounds("queue.copy-q1").unwrap().center();
+        cx.simulate_click(copy, gpui::Modifiers::default());
+
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(message.as_str())
+            );
+        });
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.fill.status.as_deref(), Some("コピーした"));
+        });
+    }
+
+    #[gpui::test]
+    fn queue_rows_support_drag_selection_and_keyboard_copy(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = crate::root::test_session("queue-select", "キュー", TurnStatus::Running);
+            let key = ThreadKey::of(&session);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.queue.enqueue(key.clone(), "通常の行", 1).unwrap();
+            let front = root.queue.enqueue(key.clone(), "先頭の行", 1).unwrap();
+            root.queue.send_now(&front.id).unwrap();
+            root.queue.hold(&key);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        for (selector, expected, with_preview) in [
+            ("queue-row-q0", "通常の行", false),
+            ("queue-row-q1", "先頭の行", true),
+        ] {
+            if with_preview {
+                view.update(cx, |root, cx| {
+                    root.file_view = Some(hisyocode_core::file_view::TextFile {
+                        path: "preview.txt".into(),
+                        text: "ファイルの本文".into(),
+                        kind: hisyocode_core::file_view::Kind::Text,
+                    });
+                    cx.notify();
+                });
+                cx.update(|window, cx| window.draw(cx).clear());
+                assert!(view.read_with(cx, |root, _| root.file_view.is_some()));
+            }
+            let bounds = cx.debug_bounds(selector).unwrap();
+            let y = bounds.center().y;
+            let start = gpui::point(bounds.left() + px(1.), y);
+            let end = gpui::point(bounds.right() - px(1.), y);
+            let modifiers = gpui::Modifiers::default();
+            cx.simulate_mouse_move(start, None, modifiers);
+            cx.simulate_mouse_down(start, gpui::MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(end, gpui::MouseButton::Left, modifiers);
+            cx.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
+            cx.simulate_keystrokes("ctrl-c");
+            cx.update(|_, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some(expected)
+                );
+            });
+        }
     }
 }

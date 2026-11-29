@@ -5409,7 +5409,7 @@ impl RootView {
             session_list::transcript_rows(session, self.expand_all_tools, hit, self.selected_work_logs())
         });
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
-            .track_focus(&self.transcript_focus(cx)).tab_group()
+            .tab_group()
             .flex().flex_col().flex_1().items_center().relative()
             .w_full().min_w_0().min_h_0();
 
@@ -7228,6 +7228,7 @@ impl Render for RootView {
             })
             .when(!self.settings.open && self.usage_page.open, |view| view.child(self.render_usage(cx)))
             .when(!self.settings.open && !self.usage_page.open, |view| {
+                let transcript_focus = self.transcript_focus(cx);
                 let header_data = self.thread_header_data();
                 view.child(
                     div()
@@ -7247,6 +7248,7 @@ impl Render for RootView {
                                 .child({
                                     let web_full = self.displaying_web_plugin() && !file_open;
                                     div().id("conversation-content").flex().flex_col()
+                                        .track_focus(&transcript_focus)
                                         .flex_1().min_h_0()
                                         .when(!web_full, |chat| chat.overflow_y_scroll())
                                         .when(file_open, |chat| chat.child(self.render_file_view(cx)))
