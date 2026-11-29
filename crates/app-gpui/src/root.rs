@@ -6053,7 +6053,6 @@ impl RootView {
     fn render_thread_info_card(
         &self,
         data: &ThreadHeaderData<'_>,
-        max_height: Option<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ThreadHeaderData { session, remote, live, agent, limits, usage } = data;
@@ -6085,7 +6084,6 @@ impl RootView {
         crate::ui::popover_surface(theme).id("thread-info-card")
             .debug_selector(|| "thread-info-card".into())
             .w(px(THREAD_INFO_WIDTH)).max_w_full().min_h_0().max_h_full()
-            .when_some(max_height, |card, height| card.max_h(height))
             .overflow_y_scroll().p(crate::theme::SP_3).flex().flex_col().gap_2()
             .text_size(crate::theme::TEXT_XS)
             .when(visible(ThreadInfoItem::Identity), |panel| panel.child(div()
@@ -7459,13 +7457,11 @@ impl Render for RootView {
         let viewport_height = window.viewport_size().height;
         let widths = self.window_widths(window);
         let content_width = widths.content;
-        let composer_column = || div().flex().flex_col().w_full().min_w_0().mx_auto()
-            .max_w(crate::theme::CHAT_W + crate::theme::SP_4 * 2.).px(crate::theme::SP_4);
+        let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
         self.resize_project_terminal(window, widths.conversation);
         let file_open = self.file_view().is_some();
         let show_info = self.show_thread_info_card();
-        let info_column = widths.info_column;
-        let wide_info = info_column > 0.;
+        let wide_info = widths.conversation >= THREAD_INFO_WIDE;
         let sidebar_layout = self.cached_sidebar_layout();
         let views = self.window_regions.as_ref().unwrap().clone();
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && !file_open && !self.displaying_web_plugin())
@@ -7653,8 +7649,7 @@ impl Render for RootView {
                                         .when(file_open, |chat| chat.child(self.render_file_view(cx)))
                                         .when(web_full, |chat| chat.child(self.render_web_plugin_body(cx)))
                                         .when_some(detail, |chat, detail| {
-                                            chat.child(div().flex().flex_1().min_h_0().min_w_0().overflow_hidden()
-                                                .when(!wide_info, |area| area.flex_col())
+                                            chat.child(div().flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
                                                 .when(show_info && !wide_info, |area| area.child(
                                                     div().flex().flex_col().items_end().flex_shrink_0().px_4().pt_2()
                                                         .child(crate::settings::control_button("thread-info-chip",
@@ -7665,15 +7660,17 @@ impl Render for RootView {
                                                                     root.project_git.picker = false;
                                                                 }
                                                                 cx.notify();
-                                                            })))
-                                                        .when(self.thread_info_chip_open, |stack| stack.pt_2().gap_2()
-                                                            .child(self.render_thread_info_card(&header_data, Some(viewport_height * 0.35), cx))),
+                                                            }))),
                                                 ))
-                                                .child(detail)
-                                                .when(wide_info, |area| area.child(
-                                                    div().w(px(info_column)).flex_shrink_0().h_full().min_h_0().pr_4().py_3()
-                                                        .child(self.render_thread_info_card(&header_data, None, cx)),
-                                                )))
+                                                .child(div().relative().flex().flex_col().flex_1().min_h_0()
+                                                    .child(detail)
+                                                    .when(show_info && (wide_info || self.thread_info_chip_open), |area| area.child(
+                                                        div().absolute().left_4().right_4().bottom_3()
+                                                            .top(if wide_info { crate::theme::SP_3 } else { crate::theme::SP_2 })
+                                                            .flex().justify_end().items_start()
+                                                            .when(!wide_info, |overlay| overlay.max_h(viewport_height * 0.35))
+                                                            .child(self.render_thread_info_card(&header_data, cx)),
+                                                    ))))
                                         })
                                         .when(!web_full, |chat| chat.child(self.render_project_terminal(window, cx)))
                                 })
@@ -8295,7 +8292,71 @@ mod tests {
     }
 
     #[gpui::test]
-    fn floating_thread_info_reserves_space_and_persists_switches(cx: &mut gpui::TestAppContext) {
+    fn transcript_and_composer_share_the_centered_column(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = work_log_test_root(TurnStatus::Completed);
+            root.fill.sidebar.width = 280;
+            let items = &mut root.list.selected_session_mut().unwrap().turns[0].items;
+            items.insert(0, TurnItem::UserMessage { text: "質問".into() });
+            items.push(TurnItem::AssistantMessage { text: "回答".into() });
+            root
+        });
+        for virtualized in [false, true] {
+            if virtualized {
+                view.update(cx, |root, cx| {
+                    let turn = &mut root.list.selected_session_mut().unwrap().turns[0];
+                    turn.items.splice(0..0, (0..33).map(|index| TurnItem::AssistantMessage {
+                        text: format!("前の発言 {index}"),
+                    }));
+                    cx.notify();
+                });
+            }
+            for width in [1000., 1430., 1900.] {
+                cx.simulate_resize(size(px(width), px(700.)));
+                for panel_open in [false, true] {
+                    for card_visible in [false, true] {
+                        view.update(cx, |root, cx| {
+                            root.fill.prefs.right_panel.open = panel_open;
+                            root.fill.prefs.right_panel.tab = PanelTab::Diff;
+                            root.fill.prefs.thread_info.visible = card_visible;
+                            root.thread_info_chip_open = true;
+                            cx.notify();
+                        });
+                        cx.update(crate::ui_diagnostics::draw_for_bounds);
+                        let state = (virtualized, width, panel_open, card_visible);
+                        assert_eq!(view.read_with(cx, |root, _| root.detail_list_key.is_some()), virtualized);
+                        let detail = cx.debug_bounds("detail").unwrap();
+                        let main_right = if panel_open {
+                            cx.debug_bounds("right-panel").unwrap().left()
+                        } else {
+                            px(width)
+                        };
+                        assert!((detail.right() - main_right).abs() <= px(1.), "{state:?}");
+                        if card_visible {
+                            let card = cx.debug_bounds("thread-info-card").unwrap();
+                            assert!((card.right() - (detail.right() - crate::theme::SP_4)).abs() <= px(1.), "{state:?}");
+                        }
+                        let composer = cx.debug_bounds("composer").unwrap();
+                        let expected_width = (detail.size.width - crate::theme::SP_4 * 2.).min(crate::theme::CHAT_W);
+                        assert!((composer.size.width - expected_width).abs() <= px(1.), "{state:?}");
+                        assert!((composer.center().x - detail.center().x).abs() <= px(1.), "{state:?}");
+                        for selector in ["transcript-rows", "work-log", "user-message-bubble"] {
+                            let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}: {state:?}"));
+                            assert!((row.right() - composer.right()).abs() <= px(1.), "{selector}: {state:?}");
+                            if selector == "user-message-bubble" {
+                                assert!(row.left() > composer.left(), "{state:?}");
+                            } else {
+                                assert!((row.left() - composer.left()).abs() <= px(1.), "{selector}: {state:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn floating_thread_info_overlays_transcript_and_persists_switches(cx: &mut gpui::TestAppContext) {
         let home = temp_home("thread-info");
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("float-card", "会話", TurnStatus::Completed);
@@ -8319,8 +8380,8 @@ mod tests {
         let detail = cx.debug_bounds("detail").unwrap();
         assert!(cx.debug_bounds("thread-info-identity").is_some());
         assert!(cx.debug_bounds("chip-cwd-project").is_some());
-        assert!(cx.debug_bounds("transcript-rows").unwrap().right() <= card.left());
-        assert!(detail.right() <= card.left());
+        assert!(cx.debug_bounds("transcript-rows").unwrap().right() > card.left());
+        assert!(card.right() <= detail.right());
         assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
         cx.simulate_keystrokes("escape");
         draw(cx);
@@ -8331,7 +8392,7 @@ mod tests {
         assert!(cx.debug_bounds("thread-info-card").unwrap().size.height < card.size.height);
         assert_eq!(cx.debug_bounds("detail").unwrap(), detail);
         click(cx, "thread-info-toggle-visible");
-        assert!(cx.debug_bounds("detail").unwrap().right() > card.left());
+        assert_eq!(cx.debug_bounds("detail").unwrap(), detail);
         assert!(!view.read_with(cx, |root, _| root.show_thread_info_card()));
         view.update(cx, |root, _| drop(root.state_writer.take()));
         let saved = hisyocode_core::ui_prefs::load(&home).thread_info;
@@ -8424,7 +8485,8 @@ mod tests {
         assert!(card.contains(&cx.debug_bounds("thread-info-model-test-model").unwrap().center()));
         assert!(cx.debug_bounds("context-usage-bar").is_some());
         assert!(cx.debug_bounds("chip-cwd-header-project").is_some());
-        assert!(card.bottom() <= cx.debug_bounds("detail").unwrap().top());
+        assert!(card.top() >= cx.debug_bounds("detail").unwrap().top());
+        assert_eq!(cx.debug_bounds("detail").unwrap().top(), chip.bottom());
         cx.simulate_click(branch.center(), gpui::Modifiers::default());
         draw(cx);
         view.read_with(cx, |root, _| {
