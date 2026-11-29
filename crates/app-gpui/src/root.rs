@@ -406,6 +406,9 @@ pub struct RootView {
     link_menu: Option<link_menu::LinkContextMenu>,
     pub palette: Palette,
     palette_scroll: gpui::ScrollHandle,
+    slash_scroll: gpui::ScrollHandle,
+    slash_highlight: usize,
+    slash_draft: String,
     palette_shortcuts: BTreeMap<String, String>,
     pub sidebar: Sidebar,
     app_update: app_update::AppUpdate,
@@ -663,6 +666,9 @@ impl RootView {
             link_menu: None,
             palette: Palette::new(),
             palette_scroll: gpui::ScrollHandle::new(),
+            slash_scroll: gpui::ScrollHandle::new(),
+            slash_highlight: 0,
+            slash_draft: String::new(),
             palette_shortcuts: BTreeMap::new(),
             sidebar: Sidebar::empty(),
             app_update: app_update::AppUpdate::default(),
@@ -909,6 +915,9 @@ impl RootView {
         }
         if normalized == "escape" && self.input_target() == Some(InputField::Composer) && self.queue_editing.is_some() {
             self.cancel_queue_edit();
+            return Ok(());
+        }
+        if normalized == "enter" && self.apply_highlighted_completion() {
             return Ok(());
         }
         if let Some(command) = self.lookup_key(keystroke) {
@@ -1451,7 +1460,7 @@ impl RootView {
             "cursor.up" => {
                 if self.palette.open {
                     self.palette.move_up();
-                } else {
+                } else if !self.move_slash_highlight(-1) {
                     self.move_selection(-1);
                 }
                 Ok(())
@@ -1459,7 +1468,7 @@ impl RootView {
             "cursor.down" => {
                 if self.palette.open {
                     self.palette.move_down();
-                } else {
+                } else if !self.move_slash_highlight(1) {
                     self.move_selection(1);
                 }
                 Ok(())
@@ -1473,13 +1482,7 @@ impl RootView {
                 Ok(())
             }
             "focus.next" => {
-                let completion = self.composer.completions(&self.slash_skills).next();
-                if let Some((command, _)) = completion {
-                    if command.starts_with('$') {
-                        self.composer.apply_dollar(&command);
-                    } else {
-                        self.composer.apply_slash(&command);
-                    }
+                if self.apply_highlighted_completion() {
                     return Ok(());
                 }
                 return self.cycle_focus();
@@ -3118,6 +3121,63 @@ impl RootView {
         self.select_key(&keys[next]);
         self.marked.clear();
         self.focus = Focus::List;
+    }
+
+    fn reset_slash_highlight(&mut self) {
+        self.slash_highlight = 0;
+        self.slash_scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    fn update_slash_draft(&mut self) {
+        if self.slash_draft != self.composer.draft {
+            self.slash_draft.clone_from(&self.composer.draft);
+            self.reset_slash_highlight();
+        }
+    }
+
+    fn slash_keys_active(&self) -> bool {
+        self.focus == Focus::Composer && !self.new_thread.open
+            && !self.displaying_hermes() && !self.displaying_web_plugin()
+            && !self.palette.open && !self.settings.open && !self.usage_page.open
+            && self.pending_confirm.is_none() && self.composer_menu.is_none()
+    }
+
+    fn move_slash_highlight(&mut self, delta: i32) -> bool {
+        if !self.slash_keys_active() {
+            return false;
+        }
+        let count = self.composer.completions(&self.slash_skills).count();
+        if count == 0 {
+            return false;
+        }
+        self.update_slash_draft();
+        self.slash_highlight = self.slash_highlight.min(count - 1)
+            .saturating_add_signed(delta as isize).min(count - 1);
+        self.slash_scroll.scroll_to_item(self.slash_highlight);
+        true
+    }
+
+    fn apply_highlighted_completion(&mut self) -> bool {
+        if !self.slash_keys_active() {
+            return false;
+        }
+        let items: Vec<_> = self.composer.completions(&self.slash_skills).collect();
+        if items.is_empty() {
+            return false;
+        }
+        self.update_slash_draft();
+        self.apply_completion(&items[self.slash_highlight.min(items.len() - 1)].0);
+        true
+    }
+
+    fn apply_completion(&mut self, command: &str) {
+        if command.starts_with('$') {
+            self.composer.apply_dollar(command);
+        } else {
+            self.composer.apply_slash(command);
+        }
+        self.slash_draft.clear();
+        self.reset_slash_highlight();
     }
 
     fn extend_selection(&mut self, delta: i32) {
@@ -6811,14 +6871,88 @@ impl RootView {
             .into_any())
     }
 
-    fn render_slash(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let items: Vec<_> = self.composer.completions(&self.slash_skills).take(6).collect();
+    fn render_slash(
+        &mut self,
+        max_height: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let items: Vec<_> = self.composer.completions(&self.slash_skills).collect();
         if items.is_empty() {
+            if !self.slash_draft.is_empty() {
+                self.slash_draft.clear();
+                self.reset_slash_highlight();
+            }
             return None;
         }
+        self.update_slash_draft();
         let theme = Theme::current();
+        let highlight = self.slash_highlight.min(items.len() - 1);
+        let row_height = crate::theme::CONTROL_H.to_pixels(window.rem_size());
+        let list = div()
+            .id("slash-completion-rows")
+            .max_h((row_height * 10.).min(max_height))
+            .overflow_y_scroll()
+            .track_scroll(&self.slash_scroll)
+            .debug_selector(|| "slash-completion-list".into())
+            .children(
+                items.into_iter()
+                    .enumerate()
+                    .map(|(index, (command, description))| {
+                        let apply_command = command.clone();
+                        div()
+                            .id(("slash-item", index))
+                            .debug_selector(move || format!("slash-item-{index}"))
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .h(crate::theme::CONTROL_H)
+                            .px(crate::theme::SP_2_5)
+                            .rounded(crate::theme::R_SM)
+                            .bg(rgb(if index == highlight {
+                                theme.bg[2]
+                            } else {
+                                theme.card
+                            }))
+                            .hover(|style| style.bg(rgb(theme.bg[2])))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                root.apply_completion(&apply_command);
+                                root.focus = Focus::Composer;
+                                root.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family(crate::theme::font_mono())
+                                    .text_size(crate::theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[0]))
+                                    .child(SharedString::from(command)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(crate::theme::TEXT_XS)
+                                            .text_color(rgb(theme.fg[1]))
+                                            .child(SharedString::from(description)),
+                                    )
+                                    .when(index == highlight, |row| {
+                                        row.child(crate::ui::kbd_badge("Tab", theme))
+                                    }),
+                            )
+                    }),
+            );
         Some(crate::ui::popover_surface(theme)
             .id("slash-completions")
+            .debug_selector(|| "slash-completions-popup".into())
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -6826,64 +6960,18 @@ impl RootView {
             .max_w(crate::theme::WIDE_W)
             .p_1()
             .gap_0p5()
-            .children(items.into_iter().enumerate().map(|(index, (command, description))| {
-                let apply_command = command.clone();
-                div()
-                    .id(("slash-item", index))
-                    .debug_selector(move || format!("slash-item-{index}"))
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .h(crate::theme::CONTROL_H)
-                    .px(crate::theme::SP_2_5)
-                    .rounded(crate::theme::R_SM)
-                    .bg(rgb(if index == 0 { theme.bg[2] } else { theme.card }))
-                    .hover(|style| style.bg(rgb(theme.bg[2])))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                        if apply_command.starts_with('$') {
-                            root.composer.apply_dollar(&apply_command);
-                        } else {
-                            root.composer.apply_slash(&apply_command);
-                        }
-                        root.focus = Focus::Composer;
-                        root.ensure_focus(cx).focus(window);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .font_family(crate::theme::font_mono())
-                            .text_size(crate::theme::TEXT_XS)
-                            .text_color(rgb(theme.fg[0]))
-                            .child(SharedString::from(command)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(crate::theme::TEXT_XS)
-                                    .text_color(rgb(theme.fg[1]))
-                                    .child(SharedString::from(description)),
-                            )
-                            .when(index == 0, |row| row.child(crate::ui::kbd_badge("Tab", theme))),
-                    )
-            }))
+            .child(list)
             .into_any())
     }
 
     fn render_composer_popups(
-        &self,
+        &mut self,
         width: gpui::Pixels,
-        max_height: gpui::Pixels,
+        viewport_height: gpui::Pixels,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let slash = self.render_slash(cx);
+    ) -> Option<gpui::AnyElement> {
+        let slash = self.render_slash(viewport_height * 0.5, window, cx);
         let suggestions = self.render_suggestions(cx);
         if slash.is_none() && suggestions.is_none() {
             return None;
@@ -6892,12 +6980,20 @@ impl RootView {
             gpui::deferred(gpui::anchored()
                 .anchor(gpui::Corner::BottomLeft)
                 .snap_to_window_with_margin(crate::theme::SP_2)
-                .child(div().id("composer-popups").flex().flex_col().w(width)
-                    .max_h(max_height).overflow_y_scroll()
-                    .children(slash)
-                    .children(suggestions)))
+                .child(
+                    div()
+                        .id("composer-popups")
+                        .flex()
+                        .flex_col()
+                        .w(width)
+                        .children(slash)
+                        .when_some(suggestions, |popup, suggestions| {
+                            popup.child(div().id("composer-suggestions").max_h(viewport_height * 0.18)
+                                .overflow_y_scroll().child(suggestions))
+                        }),
+                ))
                 .with_priority(1),
-        ))
+        ).into_any())
     }
 
 }
@@ -7488,6 +7584,10 @@ impl Render for RootView {
             .when(!self.settings.open && self.usage_page.open, |view| view.child(self.render_usage(cx)))
             .when(!self.settings.open && !self.usage_page.open, |view| {
                 let transcript_focus = self.transcript_focus(cx);
+                let composer_popups = (!self.new_thread.open && !self.displaying_hermes()
+                    && !self.displaying_web_plugin())
+                    .then(|| self.render_composer_popups(px(content_width), viewport_height, window, cx))
+                    .flatten();
                 let header_data = self.thread_header_data();
                 view.child(
                     div()
@@ -7539,8 +7639,7 @@ impl Render for RootView {
                                 })
                                 .when(!self.displaying_web_plugin(), |area| {
                                     area.child(composer_column().relative().min_h_0()
-                                        .when(!self.displaying_hermes(), |stack| stack.children(
-                                            self.render_composer_popups(px(content_width), viewport_height * 0.18, cx)))
+                                        .children(composer_popups)
                                         .child(div().id("composer-dock").flex().flex_col().min_h_0().overflow_y_scroll()
                                             .when(!self.displaying_hermes(), |dock| dock.child(
                                                 div().id("composer-context").flex().flex_col().flex_shrink_0()
@@ -11823,6 +11922,80 @@ mod tests {
                 root.composer.draft
             );
         });
+    }
+
+    #[gpui::test]
+    fn slash_completion_wheel_scrolls_past_ten_rows(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.slash_skills = (0..20)
+                .map(|index| (format!("skill-{index:02}"), format!("説明 {index}")))
+                .collect();
+            root.composer.set_draft("/");
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let list = cx.debug_bounds("slash-completion-list").unwrap();
+        let row_height = cx.debug_bounds("slash-item-0").unwrap().size.height;
+        assert_eq!(list.size.height, row_height * 10.);
+        let position = list.center();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let row = cx.debug_bounds("slash-item-15").expect("row 15 should be visible after scrolling");
+        let list = cx.debug_bounds("slash-completion-list").unwrap();
+        assert!(row.top() >= list.top() && row.bottom() <= list.bottom());
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "/"));
+    }
+
+    #[gpui::test]
+    fn slash_completion_down_keeps_highlighted_row_visible(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.slash_skills = (0..20)
+                .map(|index| (format!("skill-{index:02}"), format!("説明 {index}")))
+                .collect();
+            root.composer.set_draft("/");
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        for _ in 0..15 {
+            cx.simulate_keystrokes("down");
+            cx.update(|window, cx| window.draw(cx).clear());
+        }
+        let row = cx.debug_bounds("slash-item-15").expect("highlighted row should be rendered");
+        let list = cx.debug_bounds("slash-completion-list").unwrap();
+        assert!(row.top() >= list.top() && row.bottom() <= list.bottom());
+    }
+
+    #[gpui::test]
+    fn slash_completion_wheel_does_not_scroll_transcript(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session_with_user("slash-scroll", "本文\n".repeat(80).as_str())]);
+            root.list.select(0);
+            root.slash_skills = (0..20)
+                .map(|index| (format!("skill-{index:02}"), format!("説明 {index}")))
+                .collect();
+            root.composer.set_draft("/");
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let before = view.read_with(cx, |root, _| root.detail_scroll.offset());
+        let list = cx.debug_bounds("slash-completion-list").unwrap();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-300.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let after = view.read_with(cx, |root, _| root.detail_scroll.offset());
+        assert_eq!(after, before);
     }
 
     #[gpui::test]
