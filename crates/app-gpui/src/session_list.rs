@@ -1311,6 +1311,8 @@ fn error_text(class: &ErrorClass, message: &str) -> String {
     let label = error_class_label(class);
     if message.is_empty() {
         label.to_string()
+    } else if label.is_empty() {
+        message.to_string()
     } else {
         format!("{label} {message}")
     }
@@ -1319,7 +1321,7 @@ fn error_text(class: &ErrorClass, message: &str) -> String {
 fn error_class_label(class: &ErrorClass) -> &'static str {
     match class {
         ErrorClass::UsageLimit => "usage_limit",
-        ErrorClass::Provider => "provider",
+        ErrorClass::Provider => "",
         ErrorClass::Transport => "transport",
         ErrorClass::Permission => "permission",
         ErrorClass::Unknown => "unknown",

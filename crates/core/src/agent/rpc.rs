@@ -119,6 +119,10 @@ impl RpcClient {
         lock(&self.shared.incoming_rx).take()
     }
 
+    pub fn pid(&self) -> u32 {
+        self.proc.pid()
+    }
+
     pub fn malformed_count(&self) -> u64 {
         self.shared.malformed.load(Ordering::Relaxed)
     }

@@ -15,7 +15,7 @@
 //! `session/fork` に触れるが、リクエスト形が公式スキーマに無いので fork は未実装。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -522,9 +522,12 @@ fn start_live(
     let pump_rpc = Arc::clone(&rpc);
     let pump_state = Arc::clone(&state);
     let pump_events = events.clone();
+    let pid = rpc.pid();
+    let location = params.location.clone();
+    let provider = profile.id;
     if let Err(error) = thread::Builder::new()
         .name(format!("{}-acp-pump", profile.id))
-        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events))
+        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, provider, pid, location))
     {
         return Err(rpc.failed_start(AgentError::Io { message: error.to_string() }));
     }
@@ -823,6 +826,9 @@ fn pump(
     rpc: Arc<RpcClient>,
     state: Arc<Mutex<LiveState>>,
     events: Sender<AgentEvent>,
+    provider: &'static str,
+    pid: u32,
+    location: location::Location,
 ) {
     for item in incoming {
         match item {
@@ -893,13 +899,15 @@ fn pump(
                 state.loading.take();
                 let unexpected = !state.stopped;
                 if unexpected {
-                    let message = if stderr_tail.is_empty() {
-                        "acp agent exited".into()
+                    let reason = if !stderr_tail.trim().is_empty() {
+                        Some(bound(&stderr_tail, ITEM_TEXT_MAX_BYTES))
+                    } else if provider == "agy" {
+                        agy_exit_reason(pid, &location)
                     } else {
-                        bound(&stderr_tail, ITEM_TEXT_MAX_BYTES)
+                        None
                     };
                     let _ = events.send(AgentEvent::Error {
-                        message,
+                        message: acp_exit_message(code, reason.as_deref()),
                         fatal: true,
                     });
                 }
@@ -909,6 +917,69 @@ fn pump(
             }
         }
     }
+}
+
+fn agy_exit_reason(pid: u32, location: &location::Location) -> Option<String> {
+    let home = crate::sys::home_dir();
+    let log_dir = home.join(".gemini/antigravity-cli/log");
+    match location {
+        location::Location::Native => agy_log_reason(&log_dir, pid),
+        location::Location::Wsl { distro } if cfg!(windows) => {
+            let output = match crate::sys::cmd("wsl.exe")
+                .args(["-d", distro, "--exec", "sh", "-lc", &format!("cat ~/.gemini/antigravity-cli/log/acp-server-*-{pid}.log 2>/dev/null | tail -n 80")])
+                .output() { Ok(output) if output.status.success() => output, _ => return None };
+            agy_reason_from_log(&String::from_utf8_lossy(&output.stdout))
+        }
+        location::Location::Wsl { .. } => {
+            let wsl_home = std::env::var_os("HOME").map(PathBuf::from)?;
+            agy_log_reason(&wsl_home.join(".gemini/antigravity-cli/log"), pid)
+        }
+    }
+}
+
+fn latest_agy_log(dir: &Path, pid: u32) -> Option<PathBuf> {
+    let suffix = format!("-{pid}.log");
+    std::fs::read_dir(dir).ok()?.filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("acp-server-") && entry.file_name().to_string_lossy().ends_with(&suffix))
+        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+        .map(|entry| entry.path())
+}
+
+fn strip_glog_prefix(line: &str) -> String {
+    // glog format: E1129 12:34:56.123456 12345 file.cc:12] message
+    line.split_once("] ").map_or(line, |(_, message)| message).trim().to_string()
+}
+
+fn acp_exit_message(code: Option<i32>, reason: Option<&str>) -> String {
+    let mut message = match code {
+        Some(code) => format!("エージェントが終了（コード {code}）"),
+        None => "エージェントが終了".into(),
+    };
+    if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+        let reason = if reason.to_ascii_lowercase().contains("no space left on device") {
+            "ディスクの空きがありません".to_string()
+        } else {
+            bound(reason, ITEM_TEXT_MAX_BYTES)
+        };
+        message.push_str("：");
+        message.push_str(&reason);
+    }
+    message
+}
+
+fn agy_log_reason(dir: &Path, pid: u32) -> Option<String> {
+    let path = latest_agy_log(dir, pid)?;
+    let log = match std::fs::read_to_string(path) { Ok(log) => log, Err(_) => return None };
+    agy_reason_from_log(&log)
+}
+
+fn agy_reason_from_log(log: &str) -> Option<String> {
+    let errors: Vec<&str> = log.lines().filter(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('E') || trimmed.starts_with('F')
+    }).collect();
+    let reason = errors.iter().rev().take(5).rev().map(|line| strip_glog_prefix(line)).collect::<Vec<_>>().join("\n");
+    if reason.trim().is_empty() { None } else { Some(reason) }
 }
 
 fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
@@ -1401,7 +1472,24 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::mpsc;
-    #[cfg(unix)]
+    #[test]
+    fn agy_closed_exit_uses_pid_log_reason_and_localizes_disk_full() {
+        let dir = std::env::temp_dir().join(format!("hisyocode-agy-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("acp-server-20261129_120000-4242.log");
+        fs::write(&path, "I1129 12:00:00.000000 4242 start.cc:1] starting\nE1129 12:00:01.000000 4242 disk.cc:2] no space left on device\n").unwrap();
+        let reason = agy_log_reason(&dir, 4242).unwrap();
+        assert_eq!(reason, "no space left on device");
+        assert_eq!(acp_exit_message(Some(2), Some(&reason)), "エージェントが終了（コード 2）：ディスクの空きがありません");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_agy_closed_exit_uses_stderr_reason() {
+        assert_eq!(acp_exit_message(Some(7), Some("connection reset")), "エージェントが終了（コード 7）：connection reset");
+        assert_eq!(acp_exit_message(Some(7), None), "エージェントが終了（コード 7）");
+    }
+
     use std::fs;
     #[cfg(unix)]
     use std::time::Duration;
