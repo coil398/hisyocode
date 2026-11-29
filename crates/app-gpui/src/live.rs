@@ -1182,7 +1182,7 @@ pub(crate) mod tests {
         };
         assert!(rows[0].starts_with("上限  5h 60%"));
         assert!(rows[1].contains("1.5k / 200k（1%）"));
-        assert!(rows[1].contains("累計 入力 1.2K / 出力 200 / キャッシュ 300"));
+        assert!(rows[1].contains("累計 入力 1.2k / 出力 200 / キャッシュ 300"));
         assert_eq!(rows[2], "コスト  未計算");
     }
 

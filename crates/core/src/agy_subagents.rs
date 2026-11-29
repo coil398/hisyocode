@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::Status;
 use crate::agent::location::{self, Location};
-use crate::session::{Timestamp, TurnItem};
+use crate::session::{Timestamp, TokenUsage, TurnItem};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Child {
@@ -47,12 +47,21 @@ pub struct Transcript {
     pub updated_at: Option<Timestamp>,
     pub steps: u64,
     pub items: Vec<TurnItem>,
+    usage: Vec<UsageStep>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UsageStep {
+    pub at_ms: Timestamp,
+    pub model: Option<String>,
+    pub tokens: TokenUsage,
 }
 
 pub struct Reader {
     brain: PathBuf,
     parent_id: Uuid,
     transcripts: BTreeMap<Uuid, CachedTranscript>,
+    usage_only: bool,
 }
 
 #[derive(Clone)]
@@ -77,58 +86,24 @@ impl Reader {
             brain: home.join(".gemini/antigravity-cli/brain"),
             parent_id,
             transcripts: BTreeMap::new(),
+            usage_only: false,
         })
+    }
+
+    pub(crate) fn open_usage(home: &Path, location: &Location, parent_id: &str) -> Result<Self, String> {
+        let mut reader = Self::open(home, location, parent_id)?;
+        reader.usage_only = true;
+        Ok(reader)
     }
 
     pub fn read(&mut self) -> io::Result<Vec<Child>> {
         let _span = crate::dlog::slow("agy.subagents.read");
         let started = Instant::now();
-        let directory = self
-            .brain
-            .join(self.parent_id.to_string())
-            .join(".system_generated/subagents");
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
         let mut children = Vec::new();
-        let mut skipped = 0;
         let mut cached = BTreeMap::new();
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json")
-                || !entry.file_type()?.is_file()
-            {
-                continue;
-            }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| Uuid::parse_str(stem).ok())
-            else {
-                continue;
-            };
-            let descriptor: Descriptor = match fs::read(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
-            {
-                Ok(descriptor) => descriptor,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-            if descriptor.conversation_id != id.to_string() {
-                skipped += 1;
-                continue;
-            }
-            let path = self
-                .brain
-                .join(&descriptor.conversation_id)
-                .join(".system_generated/logs/transcript.jsonl");
-            let transcript = match self.read_child(id, &path, &mut cached) {
+        let (descriptors, skipped) = self.descriptors(self.parent_id)?;
+        for (id, descriptor) in descriptors {
+            let transcript = match self.read_cached(id, &mut cached) {
                 Ok(transcript) => transcript,
                 Err(error) => {
                     crate::dlog::err("agy.subagents.transcript", &format!("child={id} {error}"));
@@ -173,13 +148,75 @@ impl Reader {
         Ok(children)
     }
 
-    fn read_child(
+    pub(crate) fn read_usage(&mut self, mut record: impl FnMut(&UsageStep)) {
+        let mut pending = vec![self.parent_id];
+        let mut visited = std::collections::BTreeSet::new();
+        let mut cached = BTreeMap::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match self.read_cached(id, &mut cached) {
+                Ok(transcript) => transcript.usage.iter().for_each(&mut record),
+                Err(error) => crate::dlog::err("agy.usage.transcript", &format!("conversation={id} {error}")),
+            }
+            match self.descriptors(id) {
+                Ok((children, skipped)) => {
+                    pending.extend(children.into_iter().map(|(child, _)| child));
+                    if skipped > 0 {
+                        crate::dlog::kv("agy.usage.descriptors_skipped", &[
+                            ("conversation", &id.to_string()),
+                            ("count", &skipped.to_string()),
+                        ]);
+                    }
+                }
+                Err(error) => crate::dlog::err("agy.usage.subagents", &format!("conversation={id} {error}")),
+            }
+        }
+        self.transcripts = cached;
+    }
+
+    fn descriptors(&self, id: Uuid) -> io::Result<(Vec<(Uuid, Descriptor)>, usize)> {
+        let directory = self.brain.join(id.to_string()).join(".system_generated/subagents");
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(error) => return Err(error),
+        };
+        let mut children = Vec::new();
+        let mut skipped = 0;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json")
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+                .and_then(|stem| Uuid::parse_str(stem).ok())
+            else {
+                continue;
+            };
+            let descriptor = fs::read(&path)
+                .and_then(|bytes| serde_json::from_slice::<Descriptor>(&bytes).map_err(io::Error::from));
+            match descriptor {
+                Ok(descriptor) if descriptor.conversation_id == id.to_string() => {
+                    children.push((id, descriptor));
+                }
+                _ => skipped += 1,
+            }
+        }
+        Ok((children, skipped))
+    }
+
+    fn read_cached(
         &self,
         id: Uuid,
-        path: &Path,
         cache: &mut BTreeMap<Uuid, CachedTranscript>,
     ) -> io::Result<Arc<Transcript>> {
-        let meta = match fs::symlink_metadata(path) {
+        let path = self.brain.join(id.to_string()).join(".system_generated/logs/transcript.jsonl");
+        let meta = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => meta,
             Ok(_) => return Ok(Arc::default()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Arc::default()),
@@ -195,7 +232,16 @@ impl Reader {
             cache.insert(id, previous.clone());
             return Ok(previous.transcript.clone());
         }
-        let transcript = Arc::new(read_transcript(File::open(path)?)?);
+        let started = Instant::now();
+        let transcript = Arc::new(read_transcript(File::open(path)?, self.usage_only)?);
+        if self.usage_only {
+            crate::dlog::kv("agy.usage.read", &[
+                ("conversation", &id.to_string()),
+                ("bytes", &size.to_string()),
+                ("steps", &transcript.usage.len().to_string()),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+        }
         if let Some(modified) = modified {
             cache.insert(
                 id,
@@ -239,20 +285,38 @@ struct Step {
 }
 
 #[derive(Deserialize)]
+struct UsageFields {
+    #[serde(rename = "type")]
+    kind: String,
+    created_at: Option<String>,
+    model: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct ToolCall {
     name: String,
 }
 
-fn read_transcript(file: File) -> io::Result<Transcript> {
+fn read_transcript(file: File, usage_only: bool) -> io::Result<Transcript> {
     let mut out = Transcript::default();
     let mut saw_system = false;
     let mut saw_planner = false;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? != 0 {
+        // agy が追記中の行は次の読み込みで拾う。
+        if usage_only {
+            if let Some(usage) = parse_usage(&line) {
+                out.usage.push(usage);
+            }
+            line.clear();
+            continue;
+        }
         let parsed = serde_json::from_slice::<Step>(&line);
         line.clear();
-        // agy が追記中の行は次の読み込みで拾う。
         let Ok(step) = parsed else { continue };
         let at = step
             .created_at
@@ -288,6 +352,25 @@ fn read_transcript(file: File) -> io::Result<Transcript> {
         }
     }
     Ok(out)
+}
+
+fn parse_usage(line: &[u8]) -> Option<UsageStep> {
+    let fields: UsageFields = serde_json::from_slice(line).ok()?;
+    if fields.kind != "PLANNER_RESPONSE" {
+        return None;
+    }
+    let at_ms = crate::scan::datetime_ms(fields.created_at.as_deref()?)?;
+    let tokens = TokenUsage {
+        input: fields.input_tokens.unwrap_or_default(),
+        cached_input: fields.cache_read_tokens.unwrap_or_default(),
+        output: fields.output_tokens.unwrap_or_default(),
+        ..TokenUsage::default()
+    };
+    (tokens != TokenUsage::default()).then_some(UsageStep {
+        at_ms,
+        model: fields.model.filter(|model| !model.trim().is_empty()),
+        tokens,
+    })
 }
 
 #[cfg(test)]

@@ -47,6 +47,7 @@ impl PriceMemo {
         let rates = rates();
         let model = &session.model.model;
         let tier = &session.model.service_tier;
+        let provider = crate::session_list::runtime_name(&session.agent);
         if let Some(last) = &self.last {
             let same_rates = match (&last.rates, &rates) {
                 (Some(before), Some(after)) => Arc::ptr_eq(before, after),
@@ -68,8 +69,8 @@ impl PriceMemo {
             }
         }
         let breakdown = Arc::new(match &history {
-            Some(history) => history.breakdown(tier.as_deref(), &prefs, rates.as_deref()),
-            None => ThreadBreakdown::from_session(session, &prefs, rates.as_deref()),
+            Some(history) => history.breakdown(provider, tier.as_deref(), &prefs, rates.as_deref()),
+            None => ThreadBreakdown::from_session(session, provider, &prefs, rates.as_deref()),
         });
         self.last = Some(Quote {
             id: session.id.0.clone(), model: model.clone(), tier: tier.clone(),

@@ -663,7 +663,7 @@ impl Page {
             Self::General => &[
                 Group("表示", &[
                     Row("theme", "テーマ", ""),
-                    Row("color-theme", "カラーセット", "ベースとアクセントの色合い"),
+                    Row("color-theme", "カラーセット", ""),
                     Row("text-size", "文字の大きさ", ""),
                     Row("language", "言語", ""),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
@@ -672,10 +672,10 @@ impl Page {
                     Row("features.toggleAutoWorktree", "worktree を自動で作る", "新規スレッドを別の worktree で開始"),
                     Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
                     Row("titles.setInstructions", "タイトルの指示文", ""),
-                    Row("features.toggleWorking", "実行中の見出し", "会話に現在の作業を表示"),
+                    Row("features.toggleWorking", "実行中の見出し", ""),
                     Row("features.toggleSendKey", "Shift+Enter で送信", "オフなら Enter で送信、Shift+Enter で改行"),
                     Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
-                    Row("features.toggleSuggest", "次の入力を提案", "エージェントの質問を候補に表示"),
+                    Row("features.toggleSuggest", "次の入力を提案", ""),
                     Row("features.toggleAutoSettle", "自動完了", "応答後に自動で完了"),
                     Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
                     Row("compact-threshold", "圧縮を始める使用率", ""),
@@ -696,11 +696,11 @@ impl Page {
                     Row("provider-versions", "プロバイダーのバージョン", ""),
                 ]),
                 Group("プロジェクト", &[
-                    Row("project-providers", "プロバイダーの有効・無効", "このプロジェクトで使うエージェント"),
+                    Row("project-providers", "プロバイダーの有効・無効", ""),
                 ]),
                 Group("モデル", &[
                     Row("model-visibility", "モデルの表示・非表示", ""),
-                    Row("model-prices", "モデルの価格", "概算コストの単価"),
+                    Row("model-prices", "モデルの価格", ""),
                 ]),
             ],
             Self::Plugins => &[
@@ -719,18 +719,18 @@ impl Page {
             ],
             Self::Permissions => &[
                 Group("新規スレッド", &[
-                    Row("default-permission", "既定の承認方法", "対応プロバイダーに適用"),
+                    Row("default-permission", "既定の承認方法", ""),
                 ]),
             ],
             Self::Keys => &[
                 Group("ショートカット", &[
-                    Row("keys.reset", "キー割り当ての初期化", "既定に戻す"),
+                    Row("keys.reset", "キー割り当ての初期化", ""),
                     Row("keys.list", "キー割り当て", ""),
                 ]),
             ],
             Self::Connection => &[
                 Group("接続サーバー", &[
-                    Row("server", "接続サーバー", "他端末からこの PC へ接続"),
+                    Row("server", "接続サーバー", ""),
                     Row("listen-scope", "接続できる端末", ""),
                     Row("listen-address", "待ち受けアドレス", ""),
                     Row("share-qr", "接続用 QR", ""),
@@ -741,14 +741,14 @@ impl Page {
                     Row("linked-pcs", "つないだ PC", ""),
                 ]),
             ],
-            Self::Sharing => &[Group("", &[Row("mcp", "外部アプリ（MCP）", "")])],
+            Self::Sharing => &[Group("", &[Row("mcp", "外部アプリの接続", "")])],
             Self::Data => &[
                 Group("会話履歴", &[
                     Row("history", "会話の記録", ""),
                     Row("thread.export", "会話の書き出し", "選択中の会話を Markdown で保存"),
                 ]),
-                Group("使用量", &[
-                    Row("usage", "使用量の集計", ""),
+                Group("", &[
+                    Row("usage", "使用量", ""),
                 ]),
             ],
             Self::About => &[
@@ -767,7 +767,7 @@ impl Page {
                     Row("running-servers", "起動中のサーバー", ""),
                     Row("schedule", "予定", "アクションの定期実行"),
                     Row("issues", "Issue", ""),
-                    Row("settings.resetProject", "プロジェクト設定を戻す", "上書き設定を解除"),
+                    Row("settings.resetProject", "プロジェクト設定を戻す", ""),
                 ]),
             ],
         }
@@ -1326,7 +1326,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             cx.notify();
                         }))))
                 .when(!can_issue && settings.link_url.is_none(), |row| row.child(
-                    setting_value("同じネットワークで起動すると表示", theme)))
+                    setting_value("接続サーバーを「同じネットワーク」で起動", theme)))
                 .into_any_element()
         }
         "linked-pcs" => {
@@ -1383,10 +1383,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
         }
         "usage" => {
-            if !root.list.sessions.is_empty() {
-                details = details.child(hint(root.usage_by_model_text(), theme));
-            }
-            details = details.child(hint(crate::root::usage_summary(&root.list.sessions), theme));
+            details = details.child(hint(root.settings_usage_summary(), theme)
+                .debug_selector(|| "settings-usage-summary".into()));
             crate::root::command_button(cx, "usage.open", "使用量を開く", theme).into_any_element()
         }
         "version" => {
@@ -1468,7 +1466,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     if !subtitle.is_empty() {
                         subtitle.push_str(" · ");
                     }
-                    subtitle.push_str(&format!("設定が競合（{}を使用）", flag.source.label()));
+                    subtitle.push_str(&format!("設定が競合 · {}", flag.source.label()));
                 } else if flag.source != Layer::Default {
                     if !subtitle.is_empty() {
                         subtitle.push_str(" · ");

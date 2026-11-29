@@ -302,7 +302,7 @@ impl Sidebar {
             undos.push(self.store.delete(key.clone(), self.now_ms));
             ops.push(PendingOp::Delete { key: key.clone() });
         }
-        self.commit_all(undos, ops, "削除（ログは残る）");
+        self.commit_all(undos, ops, "一覧から削除した");
     }
 
     pub fn settle_range(&mut self, sessions: &[Session], keys: &[ThreadKey]) -> Result<(), String> {

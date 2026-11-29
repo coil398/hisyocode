@@ -415,9 +415,8 @@ pub(crate) fn element(
     reach = reach.when_some(settings.error.as_ref(), |parent, error| parent.child(line(error.clone(), theme)))
         .when(!settings.lan || settings.share_host().is_some(), |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", url.clone(), theme, cx)))
         .when(mcp.use_https && !settings.lan && mcp.tailnet.is_some(), |parent| parent
-            .child(line("Tailscale Serve で tailnet に HTTPS 公開", theme))
             .child(copy_row("mcp-serve".into(), "この PC のターミナルで実行", serve_command, theme, cx)))
-        .child(line("OAuth は HTTPS か localhost が必要。HTTP 接続はトークンを使う", theme));
+        .when(!oauth_available, |parent| parent.child(line("HTTP でつなぐにはトークンを発行", theme)));
 
     let apps = card(theme).child(div().flex().items_center().justify_between().gap_2()
         .child(title("つなぐアプリ"))
@@ -492,7 +491,7 @@ pub(crate) fn element(
         tokens = tokens
             .child(copy_row(
                 "mcp-token-once".into(),
-                "この画面で一度だけ表示",
+                "閉じる前にトークンをコピー",
                 token.clone(),
                 theme,
                 cx,

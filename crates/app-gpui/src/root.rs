@@ -256,6 +256,7 @@ struct HeaderContextUsage {
 
 struct ThreadHeaderUsage {
     context: Option<HeaderContextUsage>,
+    agy_tokens: Option<u64>,
     breakdown: Option<Arc<ThreadBreakdown>>,
     turns: usize,
     lines: Vec<String>,
@@ -5803,11 +5804,12 @@ impl RootView {
     ) -> ThreadHeaderUsage {
         use hisyocode_core::usage::used_percentage;
         let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
+        let provider = session_list::runtime_name(&session.agent);
         let breakdown = match remote {
             Some(_) => self.refresh.remote_usage.as_ref().filter(|(loaded, _)| *loaded == key).map(|(_, usage)| usage),
             None => self.refresh.usage_for(&key),
         }.cloned().or_else(|| (!self.desktop_services).then(|| Arc::new(
-            ThreadBreakdown::from_session(session, &ModelPrefs::default(), None)
+            ThreadBreakdown::from_session(session, provider, &ModelPrefs::default(), None)
         )));
         let context = session.context.as_ref().map(|context| {
             let max = crate::live::context_window_max(Some(context), session.model.model.as_deref())
@@ -5838,12 +5840,18 @@ impl RootView {
             lines.push(tokens);
         }
         if let Some(snapshot) = limits {
+            if let Some(plan) = snapshot.plan.as_deref().filter(|plan| !plan.is_empty()) {
+                lines.push(format!("{} {plan}", session_list::agent_label(&session.agent)));
+            }
             for limit in &snapshot.windows {
                 let reset = self.thread_rate_limit_reset(limit);
                 lines.push(format!("{} 残り {}%{reset}", limit.label, hisyocode_core::usage::remaining_percent(limit)));
             }
         }
-        ThreadHeaderUsage { context, breakdown, turns: session.turns.len(), lines }
+        let agy_tokens = breakdown.as_ref().filter(|usage| {
+            hisyocode_core::usage_history::is_agy(provider) && !usage.models.is_empty()
+        }).map(|usage| usage.total.token_count());
+        ThreadHeaderUsage { context, agy_tokens, breakdown, turns: session.turns.len(), lines }
     }
 
     fn render_header_usage(&self, data: &ThreadHeaderUsage, theme: Theme) -> Option<impl IntoElement> {
@@ -5854,15 +5862,19 @@ impl RootView {
             let context_label = context.max.map_or(used.clone(), |max| format!("{used} / {}", format_context_tokens(Some(max))));
             row = row.child(div().flex_shrink_0().child(context_label))
                 .children(Self::render_context_usage_bar(context, theme));
+        } else if let Some(total) = data.agy_tokens {
+            use hisyocode_core::usage::format_tokens;
+            row = row.child(div().flex_shrink_0().child(format!("{} トークン", format_tokens(total))));
         }
         let price = data.breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total));
-        let has_usage = data.context.is_some() || price.is_some();
+        let has_tokens = data.context.is_some() || data.agy_tokens.is_some();
+        let has_usage = has_tokens || price.is_some();
         if let Some(price) = price {
-            row = row.when(data.context.is_some(), |row| row.child("·"))
+            row = row.when(has_tokens, |row| row.child("·"))
                 .child(div().flex_shrink_0().child(price));
         }
         let model = self.current_model_label();
-        if !has_usage && model.is_none() {
+        if !has_usage && model.is_none() && data.lines.is_empty() {
             return None;
         }
         Some(div().id("header-usage").flex().flex_col().gap_1()
@@ -6850,22 +6862,6 @@ pub fn window_title(session_title: Option<&str>) -> String {
     }
 }
 
-pub fn usage_summary(sessions: &[Session]) -> String {
-    use hisyocode_core::usage::format_tokens;
-    let mut input = 0u64;
-    let mut cached = 0u64;
-    let mut output = 0u64;
-    for session in sessions {
-        input += session.usage.input;
-        cached += session.usage.cached_input;
-        output += session.usage.output;
-    }
-    format!(
-        "入力 {}・キャッシュ読込 {}・出力 {}（{} スレッド）",
-        format_tokens(input), format_tokens(cached), format_tokens(output), sessions.len()
-    )
-}
-
 pub fn usage_limited(session: &Session) -> bool {
     session.turns.iter().rev().any(|turn| {
         matches!(turn.status, TurnStatus::Failed(ErrorClass::UsageLimit))
@@ -7504,7 +7500,10 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
-                if !root.settings.open && ticks % 2 == 0 && (root.usage_page.open || root.show_thread_info_cost()) {
+                if ticks % 2 == 0 && (root.usage_page.open
+                    || root.settings.open && root.settings.page() == crate::settings::Page::Data
+                    || !root.settings.open && root.show_thread_info_cost())
+                {
                     root.refresh_usage(cx);
                     if root.usage_page.open {
                         cx.notify();
@@ -7785,7 +7784,7 @@ mod tests {
         draw(cx);
         let card = cx.debug_bounds("context-gauge-hover").unwrap();
         for label in ["コンテキスト 23450 / 100000 トークン (23.4%)", "自動圧縮 80000 トークン",
-            "入力 12000・出力 320", "5 時間 残り 68%", "週間 残り 90%（リセット あと 7 日）",
+            "入力 12,000・出力 320", "5 時間 残り 68%", "週間 残り 90%（リセット あと 7 日）",
             "スレッドの費用 $0.44"] {
             let bounds = cx.debug_bounds(label).unwrap_or_else(|| panic!("missing row: {label}"));
             assert!(card.contains(&bounds.center()), "{label}");
@@ -11220,7 +11219,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_summary_and_limit_and_folder_open() {
+    fn usage_limit_and_folder_open() {
         let mut limited = session_with_user("lim-1", "help");
         limited.turns[0].status = TurnStatus::Failed(ErrorClass::UsageLimit);
         limited.turns[0].items.push(TurnItem::Error {
@@ -11230,9 +11229,6 @@ mod tests {
         limited.usage.input = 10;
         limited.usage.output = 2;
         assert!(usage_limited(&limited));
-        let summary = usage_summary(std::slice::from_ref(&limited));
-        assert!(summary.contains("入力 10"), "{summary}");
-        assert!(summary.contains("出力 2"), "{summary}");
 
         let dir = std::env::temp_dir().join(format!(
             "hisyocode-open-{}-{}",

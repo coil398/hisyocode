@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -11,11 +11,12 @@ use gpui::{
 use hisyocode_core::agent::{
     location::Location, Availability, LocatedLimit, RateLimitSnapshot, RateWindow, UsageState,
 };
-use hisyocode_core::session::Session;
+use hisyocode_core::session::{AgentKind, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::usage::{format_tokens, format_usd};
+use hisyocode_core::usage::{format_exact_tokens, format_tokens, format_usd, quote_usage};
 use hisyocode_core::usage_history::{
-    self, day_label, Day, LimitCache, Project, ThreadUsage, Totals, UsageReport, UsageThread,
+    self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
+    UsageReport, UsageThread,
 };
 use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
 
@@ -35,6 +36,7 @@ pub(super) struct UsagePage {
     hovered: Option<UsageHover>,
     scroll: ScrollHandle,
     data: Option<PageData>,
+    pub(super) agy: Arc<Mutex<AgyCache>>,
     busy: bool,
     next_refresh: Option<Instant>,
     limits: LimitCache,
@@ -82,16 +84,18 @@ enum UsageHover {
 
 struct PageData {
     reports: [Option<UsageReport>; 2],
+    summary: ModelSummary,
     local: Arc<LocalUsage>,
     revision: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LocalUsage {
     threads: Vec<Source>,
     skipped: usize,
 }
 
+#[derive(Clone)]
 struct Source {
     key: ThreadKey,
     title: String,
@@ -101,6 +105,7 @@ struct Source {
     location: Location,
     remote: Option<String>,
     usage: Arc<ThreadUsage>,
+    agy_id: Option<String>,
 }
 
 impl Source {
@@ -114,6 +119,7 @@ impl Source {
             location: session.location.clone().unwrap_or_default(),
             remote: None,
             usage,
+            agy_id: None,
         }
     }
 
@@ -183,15 +189,19 @@ fn load_local(home: &Path) -> LocalUsage {
                 continue;
             }
         };
+        let agy_id = (usage_history::is_agy(runtime_name(&session.agent)) && session.id.0 != id)
+            .then(|| session.id.0.clone());
         session.id.0 = id;
         if session.title.is_none() {
             session.title = hisyocode_core::titles::suggest(&session);
         }
-        local.threads.push(Source::from_session(
+        let mut source = Source::from_session(
             &session,
             ThreadKey::of(&session),
             Arc::new(usage),
-        ));
+        );
+        source.agy_id = agy_id;
+        local.threads.push(source);
     }
     local
 }
@@ -230,9 +240,11 @@ impl RootView {
             self.refresh_limit_cache(home, cx);
         }
         self.refresh_limit_probes(cx);
-        let show_cost = self.show_thread_info_cost();
+        let show_cost = !self.settings.open && self.show_thread_info_cost();
         let page = &mut self.usage_page;
-        if !(page.open || show_cost) || self.settings.open || page.busy || page.limit_cache_loading {
+        let summary_open = self.desktop_services && self.settings.open
+            && self.settings.page() == crate::settings::Page::Data;
+        if !(page.open || summary_open || show_cost) || page.busy || (page.limit_cache_loading && !summary_open) {
             return;
         }
         let revision = self.refresh.revision;
@@ -245,9 +257,14 @@ impl RootView {
             return;
         }
         page.busy = true;
+        let agy = page.agy.clone();
         let home = self.term_base.clone().filter(|_| self.desktop_services);
         let now = self.sidebar.now_ms;
         let workspaces = self.workspaces.clone();
+        let opencode_usage: BTreeMap<_, _> = self.list.sessions.iter()
+            .filter(|session| session.agent == AgentKind::OpenCode && session.usage != TokenUsage::default())
+            .map(|session| (ThreadKey::of(session), (session.usage.clone(), session.model.clone())))
+            .collect();
         let remote: Vec<_> = self
             .remotes
             .iter()
@@ -276,9 +293,20 @@ impl RootView {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let local = cached_local.unwrap_or_else(|| {
+                    let mut local = cached_local.unwrap_or_else(|| {
                         Arc::new(home.as_deref().map(load_local).unwrap_or_default())
                     });
+                    if let Some(home) = home.as_deref() {
+                        for source in &mut Arc::make_mut(&mut local).threads {
+                            if let Some(native_id) = source.agy_id.as_deref() {
+                                let records = agy.lock().unwrap().read(home, &source.location, native_id);
+                                source.usage = Arc::new(ThreadUsage {
+                                    records,
+                                    limits: source.usage.limits.clone(),
+                                });
+                            }
+                        }
+                    }
                     let prefs = home
                         .as_deref()
                         .map(model_prefs::load_from)
@@ -290,6 +318,22 @@ impl RootView {
                         .chain(&remote)
                         .map(|source| (source, source.project(&workspaces)))
                         .collect();
+                    let mut summary = ModelSummary::collect(
+                        sources.iter().map(|(source, project)| source.thread(project)),
+                        &prefs,
+                        rates.as_deref(),
+                    );
+                    // 設定では、OpenCode のネイティブ履歴から一覧に補われた使用量も集計する。
+                    for source in &local.threads {
+                        let Some((usage, model)) = opencode_usage.get(&source.key) else { continue };
+                        let extra = usage.saturating_sub(&source.usage.tokens());
+                        if extra != TokenUsage::default() {
+                            let quote = model.model.as_deref().and_then(|id| {
+                                quote_usage(rates.as_deref(), id, &extra, model.service_tier.as_deref(), &prefs, None)
+                            });
+                            summary.add(model.model.as_deref(), &extra, quote);
+                        }
+                    }
                     let reports = [7, 30].map(|days| {
                         UsageReport::collect(
                             sources
@@ -318,6 +362,7 @@ impl RootView {
                     );
                     PageData {
                         reports,
+                        summary,
                         local,
                         revision,
                     }
@@ -337,6 +382,18 @@ impl RootView {
 
     pub(super) fn today_usage(&self) -> Option<&Totals> {
         self.usage_page.data.as_ref()?.reports[0].as_ref()?.days.last().map(|day| &day.total)
+    }
+
+    pub(crate) fn saved_usage_summary(&self) -> Option<&ModelSummary> {
+        self.usage_page.data.as_ref().map(|data| &data.summary)
+    }
+
+    pub(crate) fn settings_usage_summary(&self) -> String {
+        if self.desktop_services && self.saved_usage_summary().is_none() {
+            "集計中…".to_owned()
+        } else {
+            self.usage_by_model_text()
+        }
     }
 
     fn refresh_limit_cache(&mut self, home: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -676,16 +733,19 @@ fn exact_cost(totals: &Totals) -> String {
     cost_note(totals).map_or_else(|| value.clone(), |note| format!("{value}（{note}）"))
 }
 
-fn exact(totals: &Totals) -> String {
-    format!(
-        "入力 {} · キャッシュ {}（読み込み {} / 書き込み {}） · 出力 {}\nコスト {}",
-        totals.tokens.input,
-        totals.cached(),
-        totals.tokens.cached_input,
-        totals.tokens.cache_write,
-        totals.tokens.output,
-        exact_cost(totals),
-    )
+fn exact(totals: &Totals, show_cost: bool) -> String {
+    let mut text = format!(
+        "入力 {} · キャッシュ {}（読み込み {} / 書き込み {}） · 出力 {}",
+        format_exact_tokens(totals.tokens.input),
+        format_exact_tokens(totals.cached()),
+        format_exact_tokens(totals.tokens.cached_input),
+        format_exact_tokens(totals.tokens.cache_write),
+        format_exact_tokens(totals.tokens.output),
+    );
+    if show_cost {
+        text.push_str(&format!("\nコスト {}", exact_cost(totals)));
+    }
+    text
 }
 
 impl Metric {
@@ -831,20 +891,20 @@ fn trend(
         (
             "入力",
             format_tokens(total.tokens.input),
-            total.tokens.input.to_string(),
+            format_exact_tokens(total.tokens.input),
         ),
         (
             "キャッシュ",
             format_tokens(total.cached()),
             format!(
                 "読み込み {} / 書き込み {}",
-                total.tokens.cached_input, total.tokens.cache_write
+                format_exact_tokens(total.tokens.cached_input), format_exact_tokens(total.tokens.cache_write)
             ),
         ),
         (
             "出力",
             format_tokens(total.tokens.output),
-            total.tokens.output.to_string(),
+            format_exact_tokens(total.tokens.output),
         ),
         ("コスト", amount(total, false), exact_cost(total)),
     ];
@@ -1060,12 +1120,13 @@ fn day_tip(day: &Day) -> SharedString {
     if day.providers.is_empty() {
         return format!("{} · 記録なし", day_label(day.index)).into();
     }
-    let mut tip = format!("{}\n{}", day_label(day.index), exact(&day.total));
+    let show_cost = day.total.cost.is_some() || day.providers.keys().any(|provider| !usage_history::is_agy(provider));
+    let mut tip = format!("{}\n{}", day_label(day.index), exact(&day.total, show_cost));
     for (provider, totals) in &day.providers {
         tip.push_str(&format!(
             "\n\n{}\n{}",
             provider_label(provider),
-            exact(totals)
+            exact(totals, totals.cost.is_some() || !usage_history::is_agy(provider))
         ));
     }
     tip.into()
@@ -1207,11 +1268,12 @@ fn breakdown(
     let mut table = card(theme).flex().flex_col().child(header);
     for (index, row) in rows.into_iter().enumerate() {
         let totals = row.totals;
+        let show_cost = totals.cost.is_some() || !row.provider.is_some_and(usage_history::is_agy);
         let target = UsageHover::Row(index);
         if hovered == Some(target) {
             let tip: SharedString = match row.detail {
-                Some(detail) => format!("{}\n{detail}\n{}", row.name, exact(totals)),
-                None => format!("{}\n{}", row.name, exact(totals)),
+                Some(detail) => format!("{}\n{detail}\n{}", row.name, exact(totals, show_cost)),
+                None => format!("{}\n{}", row.name, exact(totals, show_cost)),
             }
             .into();
             table = table.on_children_prepainted(move |bounds, window, cx| {
@@ -1254,7 +1316,7 @@ fn breakdown(
                         div()
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .child(amount(totals, false)),
+                            .child(if show_cost { amount(totals, false) } else { String::new() }),
                     )
                     .when_some(cost_note(totals), |value, note| {
                         value.child(
@@ -1304,6 +1366,7 @@ mod tests {
                     }),
                     None,
                 ],
+                summary: ModelSummary::default(),
                 local: Arc::default(),
                 revision: 0,
             });
@@ -1579,6 +1642,58 @@ mod limit_tests {
     use hisyocode_core::agent::ThreadEvent;
     use hisyocode_core::event_replay::ThreadMeta;
 
+    #[gpui::test]
+    fn settings_usage_renders_antigravity_counts_and_omits_empty_models(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, ThreadId};
+
+        let home = super::super::tests::temp_home("settings-usage");
+        let id = "h-settings-agy";
+        let native_id = "11111111-1111-4111-8111-111111111111";
+        let agy = home.join(".gemini/antigravity-cli/brain").join(native_id).join(".system_generated/logs");
+        std::fs::create_dir_all(&agy).unwrap();
+        std::fs::write(agy.join("transcript.jsonl"), include_str!("../../core/tests/fixtures/usage/agy-parent.jsonl")).unwrap();
+        event_replay::save_meta(&home, &ThreadMeta {
+            thread_id: id.into(), agent: "agy".into(), cwd: None,
+            location: Some(Location::Native), title: Some("Antigravity".into()),
+            native_session_id: Some(native_id.into()), model: None, parent: None,
+        }).unwrap();
+        event_replay::append(&home, &ThreadEvent {
+            thread_id: ThreadId(id.into()),
+            seq: 1, at_ms: 1_795_950_000_000,
+            event: AgentEvent::Started { native_session_id: native_id.into(), model: "unused".into() },
+        }).unwrap();
+
+        let sessions = crate::session_list::load_owned(&home, None).sessions;
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(sessions);
+            root.term_base = Some(home.clone());
+            root.desktop_services = true;
+            root.list.select(0);
+            root.settings.open = true;
+            root.settings.select_page(crate::settings::Page::Data);
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        assert!(cx.debug_bounds("settings-usage-summary").is_some());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.usage_by_model_text(), concat!(
+                "モデル別\n",
+                "agy-unpriced · 入力 12.0k · キャッシュ 320 · 出力 10\n",
+                "gemini-fixture · 入力 1.2k · キャッシュ 3.0k · 出力 60\n",
+                "合計 · 入力 13.2k · キャッシュ 3.3k · 出力 70",
+            ));
+            let key = root.selected_key().unwrap();
+            assert_eq!(root.refresh.agy_usage_for(&key), Some(&TokenUsage {
+                input: 13_200, cached_input: 3320, output: 70, ..TokenUsage::default()
+            }));
+        });
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn limit_rows_keep_the_latest_snapshot_per_provider_and_location() {
         let mut meta: ThreadMeta = serde_json::from_str(include_str!(
@@ -1697,6 +1812,7 @@ mod limit_tests {
                     }),
                     None,
                 ],
+                summary: ModelSummary::default(),
                 local: Arc::default(),
                 revision: 0,
             });

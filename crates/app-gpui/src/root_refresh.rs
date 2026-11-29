@@ -21,6 +21,7 @@ pub(super) struct RefreshState {
     remote_price_busy: bool,
     pub remote_usage: Option<(ThreadKey, Arc<ThreadBreakdown>)>,
     pub usage: Option<Arc<ThreadBreakdown>>,
+    agy_usage_checked: Option<std::time::Instant>,
     pub compact_threshold: Option<u64>,
     thresholds: Arc<Mutex<Thresholds>>,
     frame_busy: bool,
@@ -336,11 +337,16 @@ impl RootView {
         let key = ThreadKey::of(session);
         let revision = self.refresh.revision;
         let has_rates = crate::usage_pricing::rates().is_some();
+        let provider = session_list::runtime_name(&session.agent).to_owned();
+        let is_agy = hisyocode_core::usage_history::is_agy(&provider);
         if self
             .refresh
             .detail
             .as_ref()
             .is_some_and(|(loaded, rev)| *loaded == key && *rev == revision && self.refresh.detail_has_rates == has_rates)
+            && (!is_agy || self.refresh.agy_usage_checked.is_some_and(|checked| {
+                checked.elapsed() < std::time::Duration::from_secs(10)
+            }))
         {
             return;
         }
@@ -349,15 +355,36 @@ impl RootView {
             .refresh
             .home
             .clone()
+            .or_else(|| self.term_base.clone())
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let session = session.clone();
         let prices = self.refresh.prices.clone();
         let thresholds = self.refresh.thresholds.clone();
+        let agy = self.usage_page.agy.clone();
+        let agy_source = is_agy.then(|| (
+            self.live.session_location(&session),
+            self.live.thread_info(&session.id.0).and_then(|thread| thread.native_session_id.clone()),
+        ));
         cx.spawn(async move |this, cx| {
             let (usage, threshold) = cx
                 .background_executor()
                 .spawn(async move {
                     let prefs = hisyocode_core::model_prefs::load_from(&home);
+                    if let Some((location, id)) = agy_source {
+                        use hisyocode_core::usage_history::ThreadUsage;
+                        let id = id.or_else(|| hisyocode_core::event_replay::native_session_id(&home, &session.id.0));
+                        let usage = id.and_then(|id| {
+                            let records = agy.lock().unwrap().read(&home, &location, &id);
+                            if records.is_empty() {
+                                return None;
+                            }
+                            let rates = crate::usage_pricing::rates();
+                            let breakdown = ThreadUsage { records, limits: None }
+                                .breakdown(provider.as_str(), None, &prefs, rates.as_deref());
+                            Some(Arc::new(breakdown))
+                        });
+                        return (usage, None);
+                    }
                     let history = usage_view::load_thread_usage(&home, &session.id.0).ok()
                         .filter(|(replayed, _)| session.usage == replayed.usage)
                         .map(|(_, history)| Arc::new(history));
@@ -383,7 +410,7 @@ impl RootView {
                             hisyocode_core::usage::claude_threshold(window, max)
                         })
                     })();
-                    (usage, threshold)
+                    (Some(usage), threshold)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -392,7 +419,8 @@ impl RootView {
                 if root.selected_key().as_ref() == Some(&key) {
                     root.refresh.detail = Some((key, revision));
                     root.refresh.detail_has_rates = has_rates;
-                    root.refresh.usage = Some(usage);
+                    root.refresh.usage = usage;
+                    root.refresh.agy_usage_checked = is_agy.then(std::time::Instant::now);
                     root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
                 }

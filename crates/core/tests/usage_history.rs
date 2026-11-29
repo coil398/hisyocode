@@ -1,16 +1,82 @@
 use hisyocode_core::agent::{AgentEvent, ThreadEvent, UsageState};
+use hisyocode_core::agent::location::Location;
 use hisyocode_core::event_replay::ThreadMeta;
 use hisyocode_core::model_prefs::{ModelPrefs, ModelPrice};
 use hisyocode_core::session::TokenUsage;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{quote_usage, PriceSource};
 use hisyocode_core::usage_history::{
-    day_label, from_events, inherited_prefix, limit_display, merge_limit, Project, ThreadUsage,
-    UsageReport, UsageThread,
+    day_label, from_events, inherited_prefix, limit_display, merge_limit, AgyCache, ModelSummary,
+    Project, ThreadUsage, UsageReport, UsageThread,
 };
 use serde_json::Value;
 
 const NOW: u64 = 1_795_953_600_000;
+
+#[test]
+fn antigravity_parent_and_subagent_count_by_thread_day_and_model() {
+    const PARENT: &str = "11111111-1111-4111-8111-111111111111";
+    const CHILD: &str = "22222222-2222-4222-8222-222222222222";
+    let home = tempfile::tempdir().unwrap();
+    let brain = home.path().join(".gemini/antigravity-cli/brain");
+    let path = |id: &str| brain.join(id).join(".system_generated/logs/transcript.jsonl");
+    for (id, fixture) in [
+        (PARENT, include_str!("fixtures/usage/agy-parent.jsonl")),
+        (CHILD, include_str!("fixtures/usage/agy-child.jsonl")),
+    ] {
+        let file = path(id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, fixture.trim_end()).unwrap();
+    }
+    let descriptors = brain.join(PARENT).join(".system_generated/subagents");
+    std::fs::create_dir_all(&descriptors).unwrap();
+    std::fs::write(descriptors.join(format!("{CHILD}.json")), serde_json::json!({
+        "conversationId": CHILD,
+        "subagentDescriptor": {"role": "Auditor"},
+        "state": "SUBAGENT_STATE_DEAD"
+    }).to_string()).unwrap();
+    let key = ThreadKey("other:agy/h-parent".into());
+    let project = project("ws", "Project");
+    let table = serde_json::json!({
+        "gemini/gemini-fixture": {
+            "input_cost_per_token": 0.0001, "output_cost_per_token": 0.0002,
+            "cache_read_input_token_cost": 0.00001
+        }
+    });
+    let mut prefs = ModelPrefs::default();
+    prefs.prices.insert("agy-unpriced".into(), ModelPrice {
+        input: "1000".into(), output: "2000".into(), cache_read: None, cache_write: None,
+    });
+    let mut cache = AgyCache::default();
+    let read = |cache: &mut AgyCache| ThreadUsage {
+        records: cache.read(home.path(), &Location::Native, PARENT),
+        limits: None,
+    };
+    let usage = read(&mut cache);
+    let report = UsageReport::collect(
+        [source(&key, "agy", &project, &usage)], 2, NOW, |_| Some(0), &prefs, Some(&table),
+    ).unwrap();
+    assert_eq!(report.days[0].providers["agy"].tokens.input, 1200);
+    assert_eq!(report.days[1].providers["agy"].tokens.input, 12700);
+    assert_eq!(report.models.len(), 3);
+    assert_eq!(report.models[&("agy".into(), "gemini-fixture".into())].cached(), 3480);
+    assert_eq!(report.models[&("agy".into(), "agy-unpriced".into())].cost, None);
+    assert_eq!(report.models[&("agy".into(), "不明".into())].tokens.output, 3);
+    assert_eq!(report.threads[&key].1.tokens.output, 93);
+    assert_cost(report.total.cost, 0.2408);
+
+    let totals = usage.totals("agy", None, &prefs, Some(&table));
+    let summary = ModelSummary::collect([source(&key, "agy", &project, &usage)], &prefs, Some(&table));
+    assert_eq!(totals.tokens, report.total.tokens);
+    assert_eq!(summary.total.tokens, report.total.tokens);
+    assert_eq!(summary.total.cost, report.total.cost);
+    assert_eq!(read(&mut cache).records.len(), 4);
+
+    use std::io::Write;
+    let mut child = std::fs::OpenOptions::new().append(true).open(path(CHILD)).unwrap();
+    writeln!(child, r#"3,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T00:06:00Z","model":"gemini-fixture","output_tokens":8}}"#).unwrap();
+    assert_eq!(read(&mut cache).totals("agy", None, &prefs, Some(&table)).tokens.output, 101);
+}
 
 fn load_fixture(name: &str) -> (ThreadMeta, Vec<ThreadEvent>) {
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/usage");
