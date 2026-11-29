@@ -44,7 +44,7 @@ use super::rpc::{Incoming, RpcClient, RpcError, WireStyle};
 use super::{
     prompt::PromptPart,
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
-    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemOutcome, ItemPhase,
+    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, HookStatus, ItemKind, ItemOutcome, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
     TurnOutcome,
 };
@@ -781,6 +781,40 @@ enum Mapped {
     Ignore,
 }
 
+fn map_hook(method: &str, params: &Value) -> Mapped {
+    let run = &params["run"];
+    let (Some(id), Some(event)) = (run["id"].as_str(), run["eventName"].as_str()) else {
+        return Mapped::Ignore;
+    };
+    let mut event = bound(event, DETAIL_MAX_BYTES);
+    if let Some(first) = event.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let turn_id = params["turnId"].as_str().unwrap_or("");
+    let phase = if method == "hook/started" { ItemPhase::Started } else { ItemPhase::Completed };
+    let status = match run["status"].as_str() {
+        Some("running") => HookStatus::Running,
+        Some("completed") => HookStatus::Succeeded,
+        Some("blocked") => HookStatus::Blocked,
+        Some("failed") => HookStatus::Failed,
+        Some("stopped") => HookStatus::Stopped,
+        _ => HookStatus::Unknown,
+    };
+    let label = run["statusMessage"].as_str().filter(|text| !text.is_empty())
+        .or_else(|| run["sourcePath"].as_str()).unwrap_or("");
+    let output = run["entries"].as_array().into_iter().flatten()
+        .filter_map(|entry| entry["text"].as_str()).collect::<Vec<_>>().join("\n");
+    Mapped::Event(AgentEvent::Item {
+        item_id: format!("codex-hook:{turn_id}:{id}"),
+        turn_id: turn_id.to_owned(),
+        phase,
+        kind: ItemKind::Hook { event, label: bound(label, DETAIL_MAX_BYTES), status },
+        text: bound(&output, DETAIL_MAX_BYTES),
+        exit_code: None,
+        outcome: None,
+    })
+}
+
 fn map_notification(method: &str, params: &Value) -> Mapped {
     match method {
         "turn/started" => {
@@ -792,6 +826,7 @@ fn map_notification(method: &str, params: &Value) -> Mapped {
             }
         }
         "turn/completed" => map_turn_completed(params),
+        "hook/started" | "hook/completed" => map_hook(method, params),
         "item/started" => map_item(params, ItemPhase::Started),
         "item/completed" => map_item(params, ItemPhase::Completed),
         "item/agentMessage/delta" => map_delta(params, DeltaStream::Message),
@@ -1596,6 +1631,42 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn maps_hook_notifications_and_keeps_repeated_runs_in_one_turn() {
+        use crate::agent::{ThreadEvent, ThreadId};
+        use crate::session::TurnItem;
+        let hook = |method, status, output| {
+            let Mapped::Event(event) = map_notification(method, &json!({
+                "threadId": "native", "turnId": "turn",
+                "run": {
+                    "id": "pre_tool_use:0:/tmp/hooks.json", "eventName": "preToolUse",
+                    "handlerType": "command", "executionMode": "sync", "scope": "turn",
+                    "sourcePath": "/tmp/hooks.json", "source": "user", "displayOrder": 0,
+                    "status": status, "startedAt": 10, "entries": output,
+                },
+            })) else { panic!("hook notification was ignored") };
+            event
+        };
+        let events = [
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            hook("hook/started", "running", json!([])),
+            hook("hook/completed", "completed", json!([])),
+            hook("hook/started", "running", json!([])),
+            hook("hook/completed", "blocked", json!([{ "kind": "feedback", "text": "denied" }])),
+        ].into_iter().enumerate().map(|(i, event)| ThreadEvent {
+            thread_id: ThreadId("app".into()), seq: i as u64, at_ms: i as u64, event,
+        }).collect::<Vec<_>>();
+        let session = crate::event_replay::session_from_events("app", None, &events);
+        let [TurnItem::Hook(first), TurnItem::Hook(second)] = session.turns[0].items.as_slice()
+            else { panic!("expected two completed hook runs") };
+        assert_eq!(first.event, "PreToolUse");
+        assert_eq!(first.label, "/tmp/hooks.json");
+        assert_eq!(first.status, HookStatus::Succeeded);
+        assert_eq!(first.exit_code, None);
+        assert_eq!(second.status, HookStatus::Blocked);
+        assert_eq!(second.output, "denied");
+    }
+
     #[test]
     fn rate_limit_probe_uses_the_selected_wsl_launch() {
         for distro in ["Ubuntu", "Debian"] {

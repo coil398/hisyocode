@@ -367,6 +367,8 @@ pub(crate) fn replay_events(
     let mut turns: Vec<Turn> = Vec::new();
     let mut turn_index: BTreeMap<String, usize> = BTreeMap::new();
     let mut items: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // item_id -> (turn_pos, item_pos)
+    let mut hook_runs: BTreeMap<&str, std::collections::VecDeque<(usize, usize)>> = BTreeMap::new();
+    let mut hook_preamble: Option<usize> = None;
     let mut reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     let mut last_started = None;
     let mut revert_index = BTreeMap::new();
@@ -409,20 +411,15 @@ pub(crate) fn replay_events(
             }
             AgentEvent::TurnStarted { turn_id } => {
                 last_started = Some(turn_id.as_str());
-                let index = turns.len() as u32;
-                turn_index.insert(turn_id.clone(), turns.len());
-                revert_index.insert(turn_id.as_str(), turns.len());
-                turns.push(Turn {
-                    index,
-                    status: TurnStatus::Running,
-                    started_at: Some(ev.at_ms),
-                    completed_at: None,
-                    items: Vec::new(),
-                    usage: None,
-                    tool_updates: Default::default(),
-                    reported_usage: Vec::new(),
-                    checkpoint: None,
-                });
+                // A provider can report startup hooks before it announces the turn.
+                let pos = hook_preamble.take().unwrap_or(turns.len());
+                turn_index.insert(turn_id.clone(), pos);
+                revert_index.insert(turn_id.as_str(), pos);
+                if pos < turns.len() {
+                    turns[pos].status = TurnStatus::Running;
+                } else {
+                    turns.push(new_turn(pos, ev.at_ms, TurnStatus::Running));
+                }
             }
             AgentEvent::TurnCompleted { turn_id, outcome } => {
                 let pos = if let Some(pos) = legacy_claude_turn.take() {
@@ -474,12 +471,17 @@ pub(crate) fn replay_events(
                 }
                 if let Some(&pos) = revert_index.get(before_turn_id.as_str()) {
                     turns.truncate(pos);
+                    hook_preamble = hook_preamble.filter(|index| *index < pos);
                     if let Some(stamps) = &mut usage_stamps {
                         stamps.truncate(pos);
                     }
                     revert_index.retain(|_, index| *index < pos);
                     turn_index.retain(|_, index| *index < pos);
                     items.retain(|_, (index, _)| *index < pos);
+                    hook_runs.retain(|_, runs| {
+                        runs.retain(|(index, _)| *index < pos);
+                        !runs.is_empty()
+                    });
                     reasoning_prefixes.retain(|(index, _), _| *index < pos);
                     pending.clear();
                     pending_attachments.clear();
@@ -488,6 +490,52 @@ pub(crate) fn replay_events(
                     last_started = None;
                     context = None;
                     context_updated_at = None;
+                }
+            }
+            AgentEvent::Item {
+                turn_id, item_id, phase, kind: ItemKind::Hook { event, label, status },
+                text, exit_code, ..
+            } => {
+                let key = item_id.as_str();
+                let previous = hook_runs.get_mut(key).and_then(|runs| match phase {
+                    ItemPhase::Started => None,
+                    ItemPhase::Updated => runs.front().copied(),
+                    ItemPhase::Completed => runs.pop_front(),
+                });
+                if let Some((pos, slot)) = previous {
+                    if let TurnItem::Hook(run) = &mut turns[pos].items[slot] {
+                        run.status = *status;
+                        run.exit_code = *exit_code;
+                        if !text.is_empty() {
+                            run.output.clone_from(text);
+                        }
+                    }
+                } else {
+                    let pos = if let Some(&pos) = turn_index.get(turn_id) {
+                        pos
+                    } else if let Some(pos) = hook_preamble {
+                        pos
+                    } else if turns.is_empty() || matches!(event.as_str(), "SessionStart" | "Setup") {
+                        let pos = turns.len();
+                        let mut turn = new_turn(pos, ev.at_ms, TurnStatus::Completed);
+                        turn.items.append(&mut pending_attachments);
+                        turns.push(turn);
+                        hook_preamble = Some(pos);
+                        pos
+                    } else {
+                        turns.len() - 1
+                    };
+                    let slot = turns[pos].items.len();
+                    turns[pos].items.push(TurnItem::Hook(crate::session::HookRun {
+                        event: event.clone(), label: label.clone(), status: *status,
+                        exit_code: *exit_code, output: text.clone(),
+                    }));
+                    if *phase != ItemPhase::Completed {
+                        hook_runs.entry(key).or_default().push_back((pos, slot));
+                    }
+                }
+                if hook_runs.get(key).is_some_and(|runs| runs.is_empty()) {
+                    hook_runs.remove(key);
                 }
             }
             AgentEvent::Item {
@@ -736,6 +784,12 @@ pub(crate) fn replay_events(
                 }
             }
             AgentEvent::Exited { .. } => {
+                hook_preamble = None;
+                for (pos, slot) in std::mem::take(&mut hook_runs).into_values().flatten() {
+                    if let TurnItem::Hook(run) = &mut turns[pos].items[slot] {
+                        run.status = crate::agent::HookStatus::Unknown;
+                    }
+                }
                 pending.clear();
                 close_open_turns(&mut turns, Some(ev.at_ms));
             }
@@ -817,9 +871,14 @@ fn ensure_turn(
     if !turn_id.is_empty() {
         turn_index.insert(turn_id.to_string(), pos);
     }
-    turns.push(Turn {
-        index: pos as u32,
-        status: TurnStatus::Running,
+    turns.push(new_turn(pos, at, TurnStatus::Running));
+    pos
+}
+
+fn new_turn(index: usize, at: Timestamp, status: TurnStatus) -> Turn {
+    Turn {
+        index: index as u32,
+        status,
         started_at: Some(at),
         completed_at: None,
         items: Vec::new(),
@@ -827,8 +886,7 @@ fn ensure_turn(
         tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
-    });
-    pos
+    }
 }
 
 fn upsert_item(
@@ -901,6 +959,7 @@ fn new_item(
             deletions: None,
         },
         ItemKind::ToolCall | ItemKind::FileRead => TurnItem::OtherTool { name: text.to_string() },
+        ItemKind::Hook { .. } => unreachable!("hooks are replayed with their own lifecycle"),
         ItemKind::Plan => TurnItem::Plan { steps: parse_plan_steps(text) },
         ItemKind::Other { name } => TurnItem::OtherTool { name: name.clone() },
     }

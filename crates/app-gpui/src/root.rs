@@ -8213,6 +8213,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hook_output_expands_inside_the_work_log(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("hook-log", "フック", TurnStatus::Completed);
+            row.turns[0].items.push(TurnItem::Hook(hisyocode_core::session::HookRun {
+                event: "PreToolUse".into(), label: "PreToolUse:Bash".into(),
+                status: hisyocode_core::agent::HookStatus::Blocked, exit_code: Some(2),
+                output: "blocked by hook".into(),
+            }));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        assert!(cx.debug_bounds("tool-row").is_none());
+
+        let work = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(work, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-code").is_none());
+        let hook = cx.debug_bounds("tool-row").unwrap().center();
+        cx.simulate_click(hook, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-code").is_some());
+    }
+
+    #[gpui::test]
     fn virtual_work_log_remeasures_disclosures_and_follows_the_bottom(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("virtual-work", "作業", TurnStatus::Running);
