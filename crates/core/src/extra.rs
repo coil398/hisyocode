@@ -1,4 +1,7 @@
+use crate::agent::{ApprovalDecision, ApprovalKind, SessionStatus, Supervisor, ThreadInfo};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -404,108 +407,280 @@ pub fn whip_bump() -> u32 {
     n
 }
 
+pub(crate) fn enqueue_secretary_op(op: Value) -> Result<(), String> {
+    append_to_inbox(
+        &crate::secretary::home_dir().join("inbox.jsonl"),
+        &op.to_string(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn append_to_inbox(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(format!("{body}\n").as_bytes())
+}
+
 pub fn drain_inbox() {
-    let path = crate::secretary::home_dir().join("inbox.jsonl");
-    // 先に rename で切り出す: 処理中のクラッシュや新規追記で op を失わない。
-    // 対象がまだ見つからない op は回数上限つきで inbox.jsonl に戻す
-    // (起動直後 last_list が空の間に来た op も捨てない)。
-    let drain = crate::secretary::home_dir().join("inbox.draining.jsonl");
-    if fs::rename(&path, &drain).is_err() {
-        return;
+    if get().secretary {
+        drain_secretary_queue(None);
     }
-    let raw = fs::read_to_string(&drain).unwrap_or_default();
-    let agents = crate::scan::last_list();
-    let mut keep: Vec<String> = Vec::new();
-    let mut requeue = |v: &serde_json::Value| {
-        if !v.is_object() {
-            return;
+}
+
+pub(crate) fn drain_secretary_queue(supervisor: Option<&Supervisor>) {
+    let home = crate::secretary::home_dir();
+    let path = home.join("inbox.jsonl");
+    let drain = home.join("inbox.draining.jsonl");
+    let result = drain_secretary_batch(supervisor, &path, &drain);
+    if let Err(error) = result {
+        crate::dlog::err("secretary.queue", &error.to_string());
+    }
+}
+
+fn drain_secretary_batch(
+    supervisor: Option<&Supervisor>,
+    path: &std::path::Path,
+    drain: &std::path::Path,
+) -> std::io::Result<()> {
+    if !drain.try_exists()? {
+        match fs::rename(path, drain) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
         }
-        let tries = v.get("tries").and_then(|x| x.as_u64()).unwrap_or(0);
-        if tries < 30 {
-            let mut nv = v.clone();
-            nv["tries"] = serde_json::json!(tries + 1);
-            keep.push(nv.to_string());
-        }
-    };
+    }
+    let raw = fs::read_to_string(drain)?;
+    let started = std::time::Instant::now();
+    let threads = supervisor.map_or_else(Vec::new, Supervisor::list);
+    let mut scanned = None;
+    let mut sent = BTreeSet::new();
+    let mut keep = Vec::new();
     for line in raw.lines() {
-        let v: serde_json::Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let mut value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => {
+                crate::dlog::kv("secretary.op", &[("status", "invalid_json")]);
+                continue;
+            }
         };
-        let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("");
-        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
-        let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-        let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("allow");
-        match op {
-            "send" | "whip" => {
-                let Some(s) = agents.iter().find(|s| s.id == id || s.name == id || s.session_id == id) else {
-                    requeue(&v);
-                    continue;
-                };
-                let body = if op == "whip" {
-                    "やれ。止まらず続けて。"
+        let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+        let op = field("op");
+        let id = field("id");
+        let text = field("text");
+        let action = value
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("allow");
+        let mut retry = false;
+        let result = match op {
+            "assign" if supervisor.is_none() => crate::work::assign(id, text).map(|_| "ok".into()),
+            "send" | "permit" | "whip" | "assign" => {
+                let target = if op == "assign" { text } else { id };
+                if target.is_empty() {
+                    Err("エージェントがない".into())
+                } else if let Some((supervisor, thread)) =
+                    supervisor.zip(find_owned_thread(&threads, target))
+                {
+                    let ordinary_send = matches!(op, "send" | "assign");
+                    let busy = matches!(
+                        thread.status,
+                        SessionStatus::Running | SessionStatus::WaitingApproval
+                    );
+                    if ordinary_send && (busy || sent.contains(&thread.thread_id.0)) {
+                        keep.push(value.to_string());
+                        log_secretary_op(op, target, "waiting");
+                        continue;
+                    }
+                    let result = run_owned_op(supervisor, thread, op, id, text, action);
+                    if matches!(op, "send" | "assign" | "whip") && result.is_ok() {
+                        sent.insert(&thread.thread_id.0);
+                    }
+                    result
                 } else {
-                    text
-                };
-                let _ = crate::send::send(crate::send::SendReq {
-                    runtime: s.runtime.clone(),
-                    session_id: s.session_id.clone(),
-                    cwd: s.cwd.clone(),
-                    text: body.into(),
-                    mode: if op == "whip" { "now".into() } else { String::new() },
-                    client_id: String::new(),
-                });
-                audit(op, id);
+                    let agents = scanned.get_or_insert_with(|| {
+                        if supervisor.is_some() {
+                            crate::scan::collect()
+                        } else {
+                            crate::scan::last_list()
+                        }
+                    });
+                    if let Some(agent) = agents.iter().find(|agent| {
+                        agent.id == target || agent.name == target || agent.session_id == target
+                    }) {
+                        run_terminal_op(agent, op, id, text, action)
+                    } else {
+                        retry = true;
+                        Err("エージェントがない".into())
+                    }
+                }
             }
-            "permit" => {
-                let Some(s) = agents.iter().find(|s| s.id == id || s.name == id || s.session_id == id) else {
-                    requeue(&v);
-                    continue;
-                };
-                let _ = crate::permit::decide(crate::permit::DecideReq {
-                    runtime: s.runtime.clone(),
-                    session_id: s.session_id.clone(),
-                    cwd: s.cwd.clone(),
-                    action: action.into(),
-                    call_id: s.permit.call_id.clone(),
-                });
-                audit("permit", id);
-            }
-            "note" => {
-                let _ = crate::secretary::note(id.into(), text.into());
-            }
+            "note" => crate::secretary::note(id.into(), text.into()).map(|()| "ok".into()),
             "job-add" => {
-                let _ = crate::work::add(if id.is_empty() { text } else { id }, text);
+                crate::work::add(if id.is_empty() { text } else { id }, text);
+                Ok("ok".into())
             }
-            "assign" => {
-                let _ = crate::work::assign(id, text);
-            }
-            "job-done" => {
-                let _ = crate::work::done(id);
-            }
+            "job-done" => crate::work::done(id).map(|_| "ok".into()),
             "issue" => {
                 let title = if id.is_empty() { text } else { id };
-                let _ = crate::feedback::create(title.into(), text.into(), vec![]);
+                let result = crate::feedback::create(title.into(), text.into(), vec![]);
                 audit("issue", title);
+                result.map(|_| "ok".into())
             }
             "bug" => {
                 let title = if id.is_empty() { text } else { id };
-                let url = crate::feedback::report_bug(title.into(), text.into(), vec![]).unwrap_or_default();
-                audit("bug", if url.is_empty() { title } else { url.as_str() });
+                let result = crate::feedback::report_bug(title.into(), text.into(), vec![]);
+                audit("bug", result.as_deref().unwrap_or(title));
+                result.map(|_| "ok".into())
             }
-            _ => {}
+            _ => {
+                crate::dlog::kv("secretary.op", &[("status", "unknown_op")]);
+                continue;
+            }
+        };
+        let target = match op {
+            "send" | "permit" | "whip" => id,
+            "assign" => text,
+            _ => "",
+        };
+        let tries = value.get("tries").and_then(Value::as_u64).unwrap_or(0);
+        if retry && tries < 30 {
+            log_secretary_op(op, target, "retry");
+            value["tries"] = json!(tries + 1);
+            keep.push(value.to_string());
+        } else {
+            log_secretary_op(
+                op,
+                target,
+                result
+                    .as_deref()
+                    .unwrap_or(if retry { "target_missing" } else { "error" }),
+            );
         }
     }
     if !keep.is_empty() {
-        // 追記側は同じファイルに append するので、戻すのも append でぶつけない
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-            use std::io::Write;
-            for l in &keep {
-                let _ = writeln!(f, "{l}");
+        append_to_inbox(path, &keep.join("\n"))?;
+    }
+    fs::remove_file(drain)?;
+    crate::dlog::kv(
+        "secretary.queue",
+        &[
+            ("read", &raw.lines().count().to_string()),
+            ("pending", &keep.len().to_string()),
+            ("ms", &started.elapsed().as_millis().to_string()),
+        ],
+    );
+    Ok(())
+}
+
+const WHIP_TEXT: &str = "やれ。止まらず続けて。";
+
+fn find_owned_thread<'a>(threads: &'a [ThreadInfo], id: &str) -> Option<&'a ThreadInfo> {
+    if let Some(thread) = threads.iter().find(|thread| thread.thread_id.0 == id) {
+        return Some(thread);
+    }
+    let mut matching = threads
+        .iter()
+        .filter(|thread| thread.native_session_id.as_deref() == Some(id));
+    let thread = matching.next()?;
+    matching.next().is_none().then_some(thread)
+}
+
+fn run_owned_op(
+    supervisor: &Supervisor,
+    thread: &ThreadInfo,
+    op: &str,
+    id: &str,
+    text: &str,
+    action: &str,
+) -> Result<String, String> {
+    let thread_id = &thread.thread_id;
+    let job_prompt;
+    let body = match op {
+        "permit" => {
+            let pending = supervisor.pending_requests(thread_id);
+            let [request] = pending.as_slice() else {
+                return Err("承認の対象が一つに決まらない".into());
+            };
+            if matches!(request.kind, ApprovalKind::UserInput { .. }) {
+                return Err("入力待ち".into());
             }
+            let decision = match action {
+                "allow" | "once" => ApprovalDecision::Accept,
+                "always" => ApprovalDecision::AcceptForSession,
+                "deny" => ApprovalDecision::Decline,
+                _ => return Err("この操作は未対応".into()),
+            };
+            supervisor
+                .approve(thread_id, &request.id, decision)
+                .map_err(|error| error.to_string())?;
+            return Ok("sent".into());
+        }
+        "assign" => {
+            let job = crate::work::mark_assigned(id, text)?;
+            job_prompt = crate::work::prompt(&job);
+            &job_prompt
+        }
+        "whip" if thread.status == SessionStatus::Running => {
+            supervisor
+                .steer(thread_id, WHIP_TEXT)
+                .map_err(|error| error.to_string())?;
+            return Ok("sent".into());
+        }
+        "whip" => WHIP_TEXT,
+        _ => text.trim(),
+    };
+    if body.is_empty() {
+        return Err("空".into());
+    }
+    supervisor
+        .send(thread_id, body)
+        .map_err(|error| error.to_string())?;
+    Ok("sent".into())
+}
+
+fn run_terminal_op(
+    agent: &crate::scan::Agent,
+    op: &str,
+    id: &str,
+    text: &str,
+    action: &str,
+) -> Result<String, String> {
+    match op {
+        "permit" => {
+            let result = crate::permit::decide(crate::permit::DecideReq {
+                runtime: agent.runtime.clone(),
+                session_id: agent.session_id.clone(),
+                cwd: agent.cwd.clone(),
+                action: action.into(),
+                call_id: agent.permit.call_id.clone(),
+            });
+            audit(op, id);
+            result.map(|_| "sent".into())
+        }
+        "assign" => crate::work::assign(id, text).map(|_| "ok".into()),
+        _ => {
+            let whip = op == "whip";
+            let result = crate::send::send(crate::send::SendReq {
+                runtime: agent.runtime.clone(),
+                session_id: agent.session_id.clone(),
+                cwd: agent.cwd.clone(),
+                text: if whip { WHIP_TEXT } else { text }.into(),
+                mode: if whip { "now".into() } else { String::new() },
+                client_id: String::new(),
+            });
+            audit(op, id);
+            result
         }
     }
-    let _ = fs::remove_file(&drain);
+}
+
+fn log_secretary_op(op: &str, agent: &str, status: &str) {
+    crate::dlog::kv(
+        "secretary.op",
+        &[("op", op), ("agent", agent), ("status", status)],
+    );
 }
 
 fn home() -> PathBuf {

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -42,13 +45,230 @@ pub fn root() -> PathBuf {
     crate::secretary::home_dir().join("skills")
 }
 
+const MANIFEST: &str = ".bundled-skills.json";
+static SYNC: Mutex<()> = Mutex::new(());
+
+const BUNDLED: &[(&str, &str)] = &[
+    (
+        "hisyocode-bug/SKILL.md",
+        include_str!("../secretary-agent/skills/bug/SKILL.md"),
+    ),
+    (
+        "hisyocode-db/SKILL.md",
+        include_str!("../secretary-agent/skills/db/SKILL.md"),
+    ),
+    (
+        "hisyocode-extend/SKILL.md",
+        include_str!("../secretary-agent/skills/extend/SKILL.md"),
+    ),
+    (
+        "hisyocode-guide/SKILL.md",
+        include_str!("../secretary-agent/skills/guide/SKILL.md"),
+    ),
+    (
+        "hisyocode-guide/docs/usage.md",
+        include_str!("../secretary-agent/skills/guide/docs/usage.md"),
+    ),
+    (
+        "hisyocode-inspect/SKILL.md",
+        include_str!("../secretary-agent/skills/inspect/SKILL.md"),
+    ),
+    (
+        "hisyocode-memory/SKILL.md",
+        include_str!("../secretary-agent/skills/memory/SKILL.md"),
+    ),
+    (
+        "hisyocode-ops/SKILL.md",
+        include_str!("../secretary-agent/skills/ops/SKILL.md"),
+    ),
+    (
+        "hisyocode-voice/SKILL.md",
+        include_str!("../secretary-agent/skills/voice/SKILL.md"),
+    ),
+];
+
+// Match the original bytes of samples installed before the manifest existed.
+const LEGACY_SAMPLES: &[(&str, &str)] = &[
+    (
+        "fleet-glance/SKILL.md",
+        "6a0d58613ed77d1cc3ef2b2665ed0e167e21a27e98e2e5e12438e9431767e23f",
+    ),
+    (
+        "fleet-glance/SKILL.md",
+        "bdb2bbe4091d9f4157490489b3931d654fb5d2b5bcd93c6372d894c445c24418",
+    ),
+    (
+        "fleet-glance/docs/board.md",
+        "6736d2727dbcd967380724fe0d20806c7d2d1ba701ae6293cad707946d36db7b",
+    ),
+    (
+        "fleet-glance/docs/board.md",
+        "eaa261887fd2415e56d4caed3b57acc9cb56401b402ca1d19d774e152b19c4ac",
+    ),
+    (
+        "fleet-glance/docs/colors.html",
+        "4f43400cbd4bec9aad784db86771dd241d001bf7b360498d7d65da2bdbe79b7d",
+    ),
+    (
+        "fleet-glance/docs/colors.html",
+        "a87fc3c7973f59382a6a1eae745fec7e6db944e40423b45cd6eaa3f0c9755234",
+    ),
+    (
+        "fleet-glance/docs/overview.md",
+        "01d1b52cb20e4cf3eff2918f24728d9ebbacbb52effb21301e979ad4ace46900",
+    ),
+    (
+        "fleet-glance/docs/overview.md",
+        "287e640ce81a19a02749f8f3b152952a38f7282397a3fb9161fe48caab35c4fe",
+    ),
+    (
+        "fleet-glance/docs/これは何.md",
+        "2a949a775dd5807ea8463b3cd07513174cd9968f35b99d9767315d188b8d9548",
+    ),
+    (
+        "fleet-glance/docs/これは何.md",
+        "e077c97bb42af5b7d9ef3be32d823d7b1823140e5e37ed8e10f7fcd2d6547e76",
+    ),
+    (
+        "hisyocode-guide/docs/使い方.md",
+        "850f929ca443f7f1e9a7478f66c1ea753203ce469c9c900f4f856021a53a79c4",
+    ),
+    (
+        "how-to/SKILL.md",
+        "6610f89778f8c7d4fc1a624046b784f12f882da749d439c88c7e551dbff708f0",
+    ),
+    (
+        "how-to/docs/format.html",
+        "1cbe45f97ad73ed02a26efbb39e6d55b2b6bfe2847d0ee7c1f42b9840ed9029b",
+    ),
+    (
+        "how-to/docs/format.html",
+        "3e6e8946a78c5b12353174d7fc003e1ee957a48ce94da961bceba9992e6505f1",
+    ),
+    (
+        "how-to/docs/guide.md",
+        "2e6f644db4232e7329ddcd3ca59b967ab19336839d4f86d1e67e751059ed7428",
+    ),
+    (
+        "how-to/docs/作り方.md",
+        "daa12d726a79efea1754b4cf527ca6dcd2bbe664a14d487a32693c26f27df1f0",
+    ),
+    (
+        "voice-talk/SKILL.md",
+        "81404a0a11537808c42f947152a67f21354d02d83cdf59a0fb43a119181ba8d9",
+    ),
+    (
+        "voice-talk/SKILL.md",
+        "f889d23796d0069d865bee09c1aed45e772f136226cd6acf533e939d0528160d",
+    ),
+    (
+        "voice-talk/docs/usage.md",
+        "f2a290c951f6c74e03233286134431b793cbbd036ea9f2d3846ac4f52dda155f",
+    ),
+    (
+        "voice-talk/docs/使い方.md",
+        "69c390e67410651aaee83fc5266d1cc70453f7cd73f9972204db4f47164243fb",
+    ),
+];
+
 pub fn ensure() -> Result<PathBuf, String> {
     let dir = root();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    seed_if_empty(&dir)?;
-    seed_guide(&dir)?;
-    seed_bug(&dir)?;
+    if !dir.join(MANIFEST).is_file() {
+        sync_bundled()?;
+    }
     Ok(dir)
+}
+
+pub(crate) fn sync_bundled() -> Result<(), String> {
+    let _guard = SYNC.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = root();
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let manifest = dir.join(MANIFEST);
+    let previous = match fs::read(&manifest) {
+        Ok(raw) => Some(
+            serde_json::from_slice::<BTreeSet<String>>(&raw)
+                .map_err(|error| format!("{}: {error}", manifest.display()))?,
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut installed = BTreeSet::new();
+    for &(rel, body) in BUNDLED {
+        let Some(path) = managed_path(&dir, rel, true).map_err(|error| error.to_string())? else {
+            continue;
+        };
+        if !fs::read(&path).is_ok_and(|existing| existing == body.as_bytes()) {
+            crate::events::save_atomic(path.parent().unwrap(), &path, body.as_bytes())
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        installed.insert(rel.to_owned());
+    }
+
+    if let Some(previous) = &previous {
+        for rel in previous.difference(&installed) {
+            if let Some(path) = managed_path(&dir, rel, false).map_err(|error| error.to_string())? {
+                fs::remove_file(path).map_err(|error| error.to_string())?;
+            }
+        }
+    } else {
+        for &(rel, digest) in LEGACY_SAMPLES {
+            let Some(path) = managed_path(&dir, rel, false).map_err(|error| error.to_string())?
+            else {
+                continue;
+            };
+            let body = fs::read(&path).map_err(|error| error.to_string())?;
+            if format!("{:x}", Sha256::digest(body)) == digest {
+                fs::remove_file(path).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+
+    if previous.as_ref() != Some(&installed) {
+        let bytes = serde_json::to_vec_pretty(&installed).map_err(|error| error.to_string())?;
+        crate::events::save_atomic(&dir, &manifest, &bytes).map_err(str::to_owned)?;
+    }
+    Ok(())
+}
+
+// Only manage regular files below real directories, including when pruning a manifest.
+fn managed_path(dir: &Path, rel: &str, create: bool) -> std::io::Result<Option<PathBuf>> {
+    let mut path = dir.to_owned();
+    let mut parts = Path::new(rel).components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Ok(None);
+        };
+        path.push(name);
+        let file = parts.peek().is_none();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if if file { meta.is_file() } else { meta.is_dir() } => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound && create => {
+                if !file {
+                    fs::create_dir_all(&path)?;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((path != dir).then_some(path))
+}
+
+pub(crate) fn enabled_skill_files() -> Result<Vec<PathBuf>, String> {
+    let dir = ensure()?;
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)
+        .map_err(|error| error.to_string())?
+        .flatten()
+    {
+        let path = entry.path().join("SKILL.md");
+        if fs::read_to_string(&path).is_ok_and(|raw| parse_frontmatter(&raw).enabled) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
 }
 
 pub fn list() -> Result<Vec<Skill>, String> {
@@ -373,11 +593,7 @@ fn write_group(dest_root: &Path, files: Vec<SkillFileIn>) -> Result<(), String> 
 
 fn read_skill(dir: &Path) -> Option<Skill> {
     let md = dir.join("SKILL.md");
-    let raw = if md.exists() {
-        fs::read_to_string(&md).ok()?
-    } else {
-        String::new()
-    };
+    let raw = fs::read_to_string(&md).ok()?;
     let fm = parse_frontmatter(&raw);
     let id = dir.file_name()?.to_str()?.to_string();
     let mut docs = Vec::new();
@@ -692,143 +908,4 @@ fn replace_wrap(s: &str, delim: &str, open: &str, close: &str) -> String {
         out.push_str(p);
     }
     out
-}
-
-fn seed_guide(dir: &Path) -> Result<(), String> {
-    let g = dir.join("hisyocode-guide");
-    fs::create_dir_all(g.join("docs")).map_err(|e| e.to_string())?;
-    let skill = g.join("SKILL.md");
-    fs::write(
-        &skill,
-        include_str!("../secretary-agent/skills/guide/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(g.join("docs/使い方.md"));
-    fs::write(
-        g.join("docs/usage.md"),
-        include_str!("../secretary-agent/skills/guide/docs/usage.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn seed_bug(dir: &Path) -> Result<(), String> {
-    let g = dir.join("hisyocode-bug");
-    fs::create_dir_all(&g).map_err(|e| e.to_string())?;
-    fs::write(
-        g.join("SKILL.md"),
-        include_str!("../secretary-agent/skills/bug/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn seed_if_empty(dir: &Path) -> Result<(), String> {
-    let fleet = dir.join("fleet-glance");
-    if !fleet.join("SKILL.md").exists() {
-        fs::create_dir_all(fleet.join("docs")).map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("SKILL.md"),
-            "---\nname: 一覧の答え方\ndescription: エージェントの状態を聞かれたとき、待ちを先に言う\n---\n\n待ちがいるときは名前と最後の一文を先に出す。実行中はタスク名だけ。聞かれていない件数は言わない。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("docs/overview.md"),
-            "# これは見本\n\n秘書に渡す手順の例。\n\n1. 左でこのスキルを選ぶ\n2. 「秘書に渡す」が ON か確認する\n3. 右下の秘書に「エージェントどう？」と聞く\n\n待ちのエージェントを先に答える手順。不要なら OFF にするか削除。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("docs/board.md"),
-            "# 一覧\n\n左がセッション。色は状態。行をクリックするとログと会話。\n\n- 実行中: 今動いている\n- 待ち: 入力待ち。先に見る\n- 監視: 結果や変化を待っているだけ\n- 待機: 起動したまま止まっている\n- 完了: 終わった\n- エラー: 落ちた\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            fleet.join("docs/colors.html"),
-            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>状態の色</title>
-<style>
-:root{color-scheme:light dark;--bg:#F9F9F7;--fg:#1D1F23;--line:#DCDCD6;--run:#1E694C;--wait:#205C7D;--watch:#7D5010;--idle:#545861;--done:#335484;--err:#AB3039}
-@media (prefers-color-scheme:dark){:root{--bg:#1B1C20;--fg:#E8EAEE;--line:#2F323A;--run:#74C99E;--wait:#82BEDC;--watch:#DFB76D;--idle:#A4A9B5;--done:#9EB5DA;--err:#EA8A8A}}
-html,body{margin:0;background:var(--bg);color:var(--fg)}
-body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
-h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
-table{border-collapse:collapse;width:100%}
-th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
-.d{display:inline-block;width:.7em;height:.7em;border-radius:99px;margin-right:.5em;vertical-align:middle}
-</style></head><body>
-<h1>状態の色</h1>
-<table>
-<tr><th>状態</th><th>意味</th></tr>
-<tr><td><span class="d" style="background:var(--run)"></span>実行中</td><td>今動いている</td></tr>
-<tr><td><span class="d" style="background:var(--wait)"></span>待ち</td><td>入力待ち。先に見る</td></tr>
-<tr><td><span class="d" style="background:var(--watch)"></span>監視</td><td>結果や変化を待っているだけ</td></tr>
-<tr><td><span class="d" style="background:var(--idle)"></span>待機</td><td>起動したまま止まっている</td></tr>
-<tr><td><span class="d" style="background:var(--done)"></span>完了</td><td>終わった</td></tr>
-<tr><td><span class="d" style="background:var(--err)"></span>エラー</td><td>落ちた</td></tr>
-</table>
-</body></html>"#,
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        let _ = fs::remove_file(fleet.join("docs/これは何.md"));
-        if !fleet.join("docs/overview.md").exists() {
-            let _ = fs::create_dir_all(fleet.join("docs"));
-            let _ = fs::write(
-                fleet.join("docs/overview.md"),
-                "# これは見本\n\n秘書に渡す手順の例。ON にして右下の秘書に「エージェントどう？」と聞いてみる。\n",
-            );
-        }
-    }
-    let howto = dir.join("how-to");
-    if !howto.join("SKILL.md").exists() {
-        fs::create_dir_all(howto.join("docs")).map_err(|e| e.to_string())?;
-        fs::write(
-            howto.join("SKILL.md"),
-            "---\nname: スキルの作り方\ndescription: 自分の手順書を足すときの見本\n---\n\nスキルの作り方を聞かれたら、フォルダに SKILL.md を置いて画面にドロップする、と短く案内する。docs は人が読む。秘書が読むのは SKILL.md だけ。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            howto.join("docs/guide.md"),
-            "# 自分のスキルを足す\n\n1. フォルダを作る\n2. 中に SKILL.md を書く\n3. スキル画面にドロップする\n4. ON にして秘書に話しかけて試す\n\nSKILL.md の例:\n\n```\n---\nname: レビュー\ndescription: コードを見る順番\n---\n\n大きい差分から見る。テストが落ちていたら先にそれを言う。\n```\n\n人が読む説明を足すなら docs/ に .md か .html を置く。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            howto.join("docs/format.html"),
-            r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="color-scheme" content="light dark"><title>フォルダの中身</title>
-<style>
-:root{color-scheme:light dark;--bg:#F9F9F7;--card:#FFFFFF;--log:#F3F3EF;--fg:#1D1F23;--muted:#4C5058;--line:#DCDCD6}
-@media (prefers-color-scheme:dark){:root{--bg:#1B1C20;--card:#212328;--log:#131417;--fg:#E8EAEE;--muted:#B6BAC4;--line:#2F323A}}
-html,body{margin:0;background:var(--bg);color:var(--fg)}
-body{font:15px/1.6 "Hiragino Sans","Yu Gothic UI",sans-serif;padding:28px 32px 48px}
-h1{font-size:1.4rem;margin:0 0 1rem;font-weight:700}
-p{color:var(--muted)}
-code{font-family:ui-monospace,SFMono-Regular,monospace;font-size:.86em;background:var(--log);border:1px solid var(--line);padding:.1em .35em;border-radius:3px}
-pre{background:var(--card);border:1px solid var(--line);padding:12px 14px;border-radius:8px;overflow:auto}
-pre code{background:none;border:0;padding:0}
-</style></head><body>
-<h1>フォルダの中身</h1>
-<p>このフォルダをスキル画面にドロップすると追加できる。</p>
-<pre><code>my-skill/
-  SKILL.md
-  docs/notes.md
-  docs/diagram.html</code></pre>
-<p><code>SKILL.md</code> が秘書への手順。<code>docs</code> は人がこの画面で読む説明。</p>
-</body></html>"#,
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let voice = dir.join("voice-talk");
-    if !voice.join("SKILL.md").exists() {
-        fs::create_dir_all(voice.join("docs")).map_err(|e| e.to_string())?;
-        fs::write(
-            voice.join("SKILL.md"),
-            "---\nname: 会話\ndescription: 声で話すときの返事の型。口で言う文と作業を分ける\n---\n\nユーザーが声で話しているときは、画面に出す文と口に出す文を分ける。\n\n口に出す文は <say>ここ</say>。40 字以内。ですます調。箇条書き・記号・英語のタグは入れない。数字は日本語で読む。\n\n作業が必要なら <do>コマンド</do> を別に付ける。口では作業の結果だけ言う。\n\nコマンド:\n- send:エージェント ID:本文 … そのエージェントに送る\n- permit:エージェント ID:allow または deny … 承認・拒否\n- whip:エージェント ID … やれと送る\n\nエージェントの状態を聞かれたら待ちを先に言う。分からないエージェント ID は作らない。\n",
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(
-            voice.join("docs/usage.md"),
-            "# 会話モード\n\n秘書画面か右下のマイクを押す。話し終えて止めると文字になる。返事は macOS が読み上げる。\n\nもう一度押すと終わる。\n",
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }

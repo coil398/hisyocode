@@ -1,12 +1,14 @@
 ---
-name: エージェントの操作
-description: 艦隊の状態を見て、送る・承認・鞭・起動・仕事を振る
+name: hisyocode-ops
+description: 秘書からエージェントの状況を見たり、指示を送ったり、承認に答えたりする。
 ---
 
-エージェントを聞かれたら先に `hisyocode fleet`。待ちと permit があるものを先に言う。
+`hisyocode fleet` で状況を確認。入力や承認を待つものから伝える。ID は一覧にある値を使う。
 
-秘書は一人。具体的な作業は空きエージェントに `hisyocode assign`。空きがなければ仕事を open のままにする。
+操作はユーザーが指示したときだけ。返信に操作タグを付ける。
 
-送る・認める・やれ・起動は、ユーザーがはっきり言ったときだけ。ID は fleet の値をそのまま使う。
+- 送信 `<do>send:ID:本文</do>`
+- 承認・拒否 `<do>permit:ID:allow</do>` または `<do>permit:ID:deny</do>`
+- 作業を促す `<do>whip:ID</do>`
 
-起動の runtime は claude / codex / opencode / grok / cursor。cwd は実在するパス。
+秘書のワーカーが動く環境で仕事を割り振るなら、`hisyocode jobs` で `open` の仕事を確認し、`hisyocode assign '<仕事ID>' '<エージェントID>'`。空きがなければ仕事はそのまま。

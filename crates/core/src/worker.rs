@@ -54,6 +54,34 @@ pub fn start(sink: std::sync::Arc<dyn Fn(WorkerEvent) + Send + Sync>) {
         .spawn(move || dispatch_loop(sink));
 }
 
+pub fn start_secretary_queue(supervisor: crate::agent::Supervisor) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("hisyocode-secretary".into())
+        .spawn(move || {
+            crate::dlog::kv("secretary.queue.start", &[]);
+            loop {
+                secretary_queue_tick(&supervisor);
+                sleep_ms(2_000);
+            }
+        })?;
+    Ok(())
+}
+
+fn secretary_queue_tick(supervisor: &crate::agent::Supervisor) {
+    if !crate::extra::get().secretary {
+        return;
+    }
+    if let Err(error) = crate::pi::write_owned_fleet(&supervisor.list()) {
+        crate::dlog::err("secretary.fleet", &error);
+    }
+    let pending = !crate::send::list().is_empty();
+    if pending {
+        crate::scan::collect();
+        crate::send::flush();
+    }
+    crate::extra::drain_secretary_queue(Some(supervisor));
+}
+
 fn scan_loop(sink: Sink) {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let _watcher = crate::watch::start_events(tx);
@@ -404,4 +432,128 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{
+        location::Location, AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule,
+        FakeScript, ProviderId, StartParams, Supervisor, TurnOutcome,
+    };
+
+    #[test]
+    fn secretary_queue_runs_cli_notes_and_agent_tags_after_reenabled() {
+        let home = crate::secretary::ensure().unwrap();
+        assert!(crate::test_home::isolated(&home));
+        let mut script = FakeScript::new("secretary-native");
+        script.rules.push(FakeRule {
+            text: "要確認: 本文".into(),
+            events: vec![
+                AgentEvent::Approval {
+                    request: ApprovalRequest {
+                        id: "secretary-approval".into(),
+                        turn_id: "turn-1".into(),
+                        item_id: None,
+                        kind: ApprovalKind::Other {
+                            summary: "fixture".into(),
+                        },
+                        detail: None,
+                    },
+                },
+                AgentEvent::ApprovalResolved {
+                    approval_id: "secretary-approval".into(),
+                    decision: None,
+                },
+            ],
+        });
+        script.rules.push(FakeRule {
+            text: "やれ。止まらず続けて。".into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "whip".into(),
+                outcome: TurnOutcome::Completed,
+            }],
+        });
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let (events, observed) = std::sync::mpsc::channel();
+        supervisor.subscribe(Arc::new(move |event| {
+            let _ = events.send(event.clone());
+        }));
+        let thread = supervisor
+            .start(
+                &ProviderId("fake".into()),
+                StartParams {
+                    cwd: home.clone(),
+                    additional_folders: Vec::new(),
+                    model: None,
+                    permission_mode: crate::session::PermissionMode::Supervised,
+                    initial_prompt: None,
+                    resume_native_id: None,
+                    fork_from_native_id: None,
+                    effort: None,
+                    location: Location::Native,
+                },
+            )
+            .unwrap();
+        let original = crate::extra::get();
+        crate::extra::save(crate::extra::Features {
+            secretary: false,
+            ..original.clone()
+        })
+        .unwrap();
+
+        crate::extra::enqueue_secretary_op(serde_json::json!({
+            "op": "note", "id": "memory", "text": "キューの確認用メモ",
+        }))
+        .unwrap();
+        crate::secretary::enqueue_do(&format!("send:{}:要確認: 本文", thread.0)).unwrap();
+        secretary_queue_tick(&supervisor);
+        assert!(supervisor.pending_requests(&thread).is_empty());
+        assert!(home.join("inbox.jsonl").is_file());
+
+        crate::extra::save(original).unwrap();
+        secretary_queue_tick(&supervisor);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !matches!(
+            observed
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .event,
+            AgentEvent::Approval { .. }
+        ) {}
+        assert!(!home.join("inbox.jsonl").exists());
+        assert!(std::fs::read_to_string(home.join("memories/MEMORY.md"))
+            .unwrap()
+            .contains("キューの確認用メモ"));
+
+        crate::secretary::enqueue_do(&format!("permit:{}:allow", thread.0)).unwrap();
+        crate::secretary::enqueue_do(&format!("whip:{}", thread.0)).unwrap();
+        secretary_queue_tick(&supervisor);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut approved = false;
+        loop {
+            let event = observed
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            match event.event {
+                AgentEvent::ApprovalResolved { approval_id, .. } => {
+                    approved = approval_id == "secretary-approval";
+                }
+                AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "whip" => break,
+                _ => {}
+            }
+        }
+        assert!(approved);
+        let fleet = std::fs::read_to_string(home.join("state/fleet.json")).unwrap();
+        assert!(fleet.contains(&thread.0));
+        let log = crate::dlog::tail(100);
+        assert!(log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|event| event["kind"] == "secretary.op"
+                && event["op"] == "permit"
+                && event["status"] == "sent"));
+        assert!(!log.contains("キューの確認用メモ"));
+    }
 }

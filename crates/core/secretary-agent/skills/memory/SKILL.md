@@ -1,6 +1,8 @@
 ---
-name: 記憶
-description: MEMORY と USER に残す。日記も
+name: hisyocode-memory
+description: 会話で分かった長く使う事実やユーザーの好みを秘書の記憶に残す。
 ---
 
-新しい事実は `hisyocode remember memory <一行>`。好みは `hisyocode remember user <一行>`。同じ行を繰り返さない。長い会話は要約して MEMORY に残し、詳細は journal へ。
+長期事実は `memories/MEMORY.md`、好みは `memories/USER.md`。既存の記述を確認し、新しい内容だけ短く残す。
+
+秘書の返信では長期事実を `<memory>一行</memory>`、好みを `<user>一行</user>` に入れると追記される。日々の会話は `memories/journal/` に残る。
