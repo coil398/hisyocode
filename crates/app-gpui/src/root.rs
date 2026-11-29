@@ -6625,6 +6625,7 @@ impl Render for RootView {
         self.sync_project_git(cx);
         self.sync_browser_ports(cx);
         self.sync_agy_subagents(cx);
+        self.sync_session_hooks(cx);
         self.sync_github(cx);
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();

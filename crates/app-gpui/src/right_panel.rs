@@ -13,6 +13,7 @@ use hisyocode_core::{
     agent::location::Location,
     file_view, project_files, project_ports,
     session::{Session, Timestamp, TurnItem},
+    session_hooks::{self, Hook},
     subagents::{self, agy},
     terminal::ProjectDirectory,
     thread_details::{self, ArtifactSource},
@@ -25,7 +26,7 @@ use crate::ui::{icon_button, ButtonVariant, Icon};
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 8] = [
+const TABS: [(PanelTab, &str); 9] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Browser, "ブラウザ"),
@@ -34,6 +35,7 @@ const TABS: [(PanelTab, &str); 8] = [
     (PanelTab::Issue, "Issue"),
     (PanelTab::Pull, "PR"),
     (PanelTab::Actions, "Actions"),
+    (PanelTab::Hooks, "フック"),
 ];
 
 #[derive(Default)]
@@ -45,6 +47,23 @@ pub(super) struct RightPanel {
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
+    hooks: HookPanel,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HookSource {
+    thread: String,
+    provider: session_hooks::Provider,
+    location: Location,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct HookPanel {
+    source: Option<HookSource>,
+    reader: Option<session_hooks::Reader>,
+    reading: bool,
+    rows: Vec<Hook>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -118,6 +137,7 @@ impl RootView {
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
+            PanelTab::Hooks => self.render_hooks_tab(theme),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
         };
         div()
@@ -199,6 +219,80 @@ impl RootView {
         } else {
             self.list.selected_session()
         }
+    }
+
+    fn hook_source(&self) -> Option<HookSource> {
+        if self.panel_tab() != Some(PanelTab::Hooks) || self.selected_remote().is_some() {
+            return None;
+        }
+        let session = self.panel_session()?;
+        Some(HookSource {
+            thread: session.id.0.clone(),
+            provider: session_hooks::Provider::for_agent(&session.agent)?,
+            location: self.live.session_location(session),
+            cwd: session.cwd.clone(),
+        })
+    }
+
+    pub(super) fn sync_session_hooks(&mut self, cx: &mut Context<Self>) {
+        let source = self.hook_source();
+        let state = &mut self.right_panel.hooks;
+        if state.source == source {
+            return;
+        }
+        state.rows.clear();
+        if state.reading {
+            // Retry for the current selection once the cache returns.
+            state.source = None;
+            return;
+        }
+        state.source = source.clone();
+        let Some(source) = source else { return };
+        let mut reader = state.reader.take().unwrap_or_default();
+        state.reading = true;
+        cx.spawn(async move |view, cx| {
+            let query = source.clone();
+            let (reader, rows) = cx.background_executor().spawn(async move {
+                let rows = reader.read(query.provider, &query.location, query.cwd.as_deref());
+                (reader, rows)
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                let current = root.hook_source();
+                let state = &mut root.right_panel.hooks;
+                state.reader = Some(reader);
+                state.reading = false;
+                if current.as_ref() == Some(&source) {
+                    state.source = current;
+                    state.rows = rows;
+                    cx.notify();
+                } else {
+                    root.sync_session_hooks(cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn render_hooks_tab(&self, theme: Theme) -> AnyElement {
+        panel_scroll("session-hooks").children(self.right_panel.hooks.rows.iter()
+            .enumerate().map(|(index, hook)| {
+                let heading = match &hook.matcher {
+                    Some(matcher) => format!("{} · {}", hook.event, matcher),
+                    None => hook.event.clone(),
+                };
+                let action = hook.action.lines().next().unwrap_or_default();
+                let action = hisyocode_core::agent::bound(action, 160);
+                let source = hook.source.to_string_lossy().into_owned();
+                div()
+                    .id(("session-hook", index))
+                    .flex_shrink_0()
+                    .py_1()
+                    .text_size(crate::theme::TEXT_XS)
+                    .child(single_line(heading).text_color(rgb(theme.fg[0])))
+                    .child(single_line(action).text_color(rgb(theme.fg[1])))
+                    .child(single_line(source.clone()).text_color(rgb(theme.fg[1])))
+                    .tooltip(crate::theme::tooltip(format!("{}\n{}", hook.action, source)))
+            }))
+            .into_any_element()
     }
 
     fn agy_source(&self) -> Option<AgySource> {

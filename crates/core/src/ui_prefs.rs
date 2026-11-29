@@ -30,6 +30,7 @@ pub enum PanelTab {
     Browser,
     Artifacts,
     Subagents,
+    Hooks,
     Issue,
     Pull,
     Actions,
