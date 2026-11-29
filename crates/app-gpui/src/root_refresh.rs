@@ -1,7 +1,9 @@
 use super::*;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
+use hisyocode_core::event_replay::{History, TurnStub};
 use hisyocode_core::{diff_comments, extra, project_meta, settings_layers};
 
 #[derive(Default)]
@@ -14,6 +16,11 @@ pub(super) struct RefreshState {
     home: Option<PathBuf>,
     detail_busy: bool,
     detail: Option<(ThreadKey, u64)>,
+    history: Option<WindowedHistory>,
+    window: Range<usize>,
+    history_selected: bool,
+    palette_history: Option<(String, bool)>,
+    palette_history_busy: bool,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_price_busy: bool,
@@ -46,12 +53,33 @@ fn acp_lost_turn(session: &Session) -> bool {
 struct OwnedWatcher {
     _watcher: hisyocode_core::watch::OwnedEventWatcher,
     results: mpsc::Receiver<SessionList>,
+    histories: Arc<Mutex<OwnedHistories>>,
+}
+
+#[derive(Default)]
+struct OwnedHistories {
+    entries: BTreeMap<String, OwnedEntry>,
+    selected: Option<String>,
+}
+
+struct OwnedEntry {
+    history: History,
+    stamp: HistoryStamp,
+    summary: Session,
+    reconnectable: bool,
+}
+
+struct WindowedHistory {
+    key: ThreadKey,
+    stubs: BTreeMap<usize, TurnStub>,
+    query: hisyocode_core::search::Query,
+    archived_hits: Vec<hisyocode_core::search::SessionHit>,
 }
 
 #[derive(PartialEq, Eq)]
 struct HistoryStamp {
-    log: Option<(u64, std::time::SystemTime)>,
-    meta: Option<(u64, std::time::SystemTime)>,
+    log: Option<(u64, std::time::SystemTime, u64)>,
+    meta: Option<(u64, std::time::SystemTime, u64)>,
     pending: Option<BTreeSet<String>>,
 }
 
@@ -59,7 +87,11 @@ impl HistoryStamp {
     fn read(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Self {
         let stamp = |path: Result<PathBuf, &'static str>| {
             let meta = std::fs::metadata(path.ok()?).ok()?;
-            Some((meta.len(), meta.modified().ok()?))
+            #[cfg(unix)]
+            let file = std::os::unix::fs::MetadataExt::ino(&meta);
+            #[cfg(windows)]
+            let file = std::os::windows::fs::MetadataExt::creation_time(&meta);
+            Some((meta.len(), meta.modified().ok()?, file))
         };
         Self {
             log: stamp(hisyocode_core::events::log_path(home, id)),
@@ -72,37 +104,50 @@ impl HistoryStamp {
 impl OwnedWatcher {
     fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
         let (finished, results) = mpsc::channel();
-        let mut cache = BTreeMap::<String, (HistoryStamp, Session, bool)>::new();
+        let histories = Arc::new(Mutex::new(OwnedHistories::default()));
+        let watched = histories.clone();
         let mut first = true;
         let watcher = hisyocode_core::watch::start_owned(home.clone(), move || {
             let started = std::time::Instant::now();
-            let mut next = BTreeMap::new();
+            let mut cache = watched.lock().unwrap();
+            let ids = hisyocode_core::event_replay::list_thread_ids(&home);
+            let previous = cache.entries.len();
+            cache.entries.retain(|id, _| ids.binary_search(id).is_ok());
             let mut replayed = 0;
-            for id in hisyocode_core::event_replay::list_thread_ids(&home) {
+            for id in ids {
                 let stamp = HistoryStamp::read(&home, &id, supervisor.as_ref());
-                let entry = match cache.remove(&id) {
-                    Some(entry) if entry.0 == stamp => Some(entry),
-                    _ => {
-                        replayed += 1;
-                        session_list::load_owned_thread(&home, &id, supervisor.as_ref())
-                            .map(|(session, reconnectable)| (stamp, session, reconnectable))
-                    }
-                };
-                if let Some(entry) = entry {
-                    next.insert(id, entry);
+                let old = cache.entries.get_mut(&id);
+                if old.as_ref().is_some_and(|entry| entry.stamp == stamp) {
+                    continue;
                 }
+                let mut entry = old.map_or_else(|| History::new(&home, &id), |old| {
+                    std::mem::replace(&mut old.history, History::new(&home, &id))
+                });
+                if let Err(error) = entry.refresh() {
+                    hisyocode_core::dlog::err("app.owned.read", &error);
+                    if let Some(old) = cache.entries.get_mut(&id) {
+                        old.history = entry;
+                    }
+                    continue;
+                }
+                replayed += 1;
+                let summary = entry.summary(supervisor.as_ref());
+                let (mut summary, reconnectable) = session_list::finish_owned_thread(&home, &id, summary);
+                if summary.turns.len() > 1 {
+                    summary.turns = summary.turns.pop().into_iter().collect();
+                }
+                cache.entries.insert(id, OwnedEntry { history: entry, stamp, summary, reconnectable });
             }
-            let changed = std::mem::take(&mut first) || replayed != 0 || !cache.is_empty();
-            cache = next;
+            let changed = std::mem::take(&mut first) || replayed != 0 || previous != cache.entries.len();
             if !changed {
                 return true;
             }
-            let mut list = SessionList::new(Vec::with_capacity(cache.len()));
-            for (_, session, reconnectable) in cache.values() {
-                if *reconnectable {
-                    list.reconnectable.insert(ThreadKey::of(session));
+            let mut list = SessionList::new(Vec::with_capacity(cache.entries.len()));
+            for entry in cache.entries.values() {
+                if entry.reconnectable {
+                    list.reconnectable.insert(ThreadKey::of(&entry.summary));
                 }
-                list.sessions.push(session.clone());
+                list.sessions.push(entry.summary.clone());
             }
             hisyocode_core::dlog::kv("app.owned.load", &[
                 ("n", &list.sessions.len().to_string()),
@@ -112,7 +157,7 @@ impl OwnedWatcher {
             finished.send(list).is_ok()
         })?;
         hisyocode_core::dlog::kv("app.owned.watch", &[("root", &watcher.root().to_string_lossy())]);
-        Ok(Self { _watcher: watcher, results })
+        Ok(Self { _watcher: watcher, results, histories })
     }
 }
 
@@ -188,13 +233,12 @@ impl RootView {
             if let Some(index) = self.list.index_of(&key) {
                 self.list.select(index);
                 if let Some(detail) = old.take_detail() {
-                    if ThreadKey::of(&detail) == key && old.selected_summary() == self.list.selected_summary() {
+                    if ThreadKey::of(&detail) == key {
                         self.list.set_detail(detail);
                     }
                 }
             }
         }
-        self.refresh_find();
         if first {
             let lost: Vec<_> = self.list.sessions.iter()
                 .filter(|session| acp_lost_turn(session))
@@ -288,6 +332,117 @@ impl RootView {
         cx.notify();
     }
 
+    pub(super) fn history_stubs(&self) -> Option<&BTreeMap<usize, TurnStub>> {
+        let history = self.refresh.history.as_ref()?;
+        (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
+    }
+
+    pub(super) fn archived_find_hits(&mut self) -> &[hisyocode_core::search::SessionHit] {
+        let Some(history) = &self.refresh.history else { return &[] };
+        if !self.find.open || self.list.selected_session().is_none_or(|session| ThreadKey::of(session) != history.key) {
+            return &[];
+        }
+        let query = hisyocode_core::search::Query::parse(&self.find.query);
+        if query != history.query && !query.terms.is_empty() {
+            self.refresh.detail = None;
+            return &[];
+        }
+        if query.terms.is_empty() { &[] } else { &history.archived_hits }
+    }
+
+    pub(super) fn request_history_window(&mut self, window: Range<usize>, cx: &mut Context<Self>) {
+        let end = self.list.selected_session().map_or(0, |session| {
+            session.turns.len().saturating_sub(hisyocode_core::event_replay::RECENT_TURNS)
+        });
+        let window = if window.start >= end { 0..0 } else { window.start..window.end.min(end) };
+        if self.refresh.detail_busy || self.refresh.window == window {
+            return;
+        }
+        self.refresh.window = window;
+        self.refresh.detail = None;
+        self.refresh_detail(cx);
+    }
+
+    fn release_history(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.refresh.history_selected) {
+            return;
+        }
+        self.refresh.history = None;
+        self.refresh.detail = None;
+        self.refresh.window = 0..0;
+        self.list.take_detail();
+        self.markdown_cache.borrow_mut().retain_turns(|_| false);
+        if let Some(watcher) = &self.refresh.owned_watcher {
+            let histories = watcher.histories.clone();
+            self.refresh.detail_busy = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().spawn(async move {
+                    let mut cache = histories.lock().unwrap();
+                    if let Some(entry) = cache.selected.take().and_then(|id| cache.entries.get_mut(&id)) {
+                        entry.history.deselect();
+                    }
+                }).await;
+                let _ = this.update(cx, |root, cx| {
+                    root.refresh.detail_busy = false;
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+
+    /// Explicit commands can read complete history without keeping it in the view.
+    pub(super) fn owned_history_for(&self, session: &Session) -> Option<Session> {
+        let home = self.owned_history_home()?;
+        // Membership is tracked in the displayed summaries, including while the watcher is busy.
+        let key = ThreadKey::of(session);
+        if key.0.starts_with('@') || self.provisional_owned.contains_key(&session.id.0)
+            || self.fresh_launches.contains_key(&key) || self.list.index_of(&key).is_none() {
+            return None;
+        }
+        session_list::load_thread(home, &session.id.0, self.live.supervisor_handle().as_ref())
+    }
+
+    pub(super) fn owned_history_home(&self) -> Option<&Path> {
+        self.refresh.owned_watcher.as_ref()?;
+        self.refresh.home.as_deref()
+    }
+
+    pub(super) fn refresh_palette_history(&mut self, cx: &mut Context<Self>) {
+        if !self.palette.open || self.palette.argument.is_some() || self.palette.query.trim().is_empty() {
+            self.refresh.palette_history = None;
+            return;
+        }
+        let Some(home) = self.owned_history_home().map(Path::to_owned) else { return };
+        let query = (self.palette.query.clone(), self.palette.threads_only);
+        if self.refresh.palette_history_busy || self.refresh.palette_history.as_ref() == Some(&query) {
+            return;
+        }
+        self.refresh.palette_history_busy = true;
+        self.refresh.palette_history = Some(query.clone());
+        let (mut palette, sessions, now_ms, store) = (
+            self.palette.clone(), self.list.sessions.clone(), self.sidebar.now_ms, self.sidebar.store.clone(),
+        );
+        cx.spawn(async move |this, cx| {
+            let items = cx.background_executor().spawn(async move {
+                palette.refresh_with(&sessions, now_ms, Some(&store), |session| {
+                    session_list::load_thread(&home, &session.id.0, None)
+                });
+                palette.items
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                root.refresh.palette_history_busy = false;
+                if root.palette.open && root.palette.argument.is_none()
+                    && root.palette.query == query.0 && root.palette.threads_only == query.1
+                {
+                    let selected = root.palette.selected_item().and_then(|item| items.iter().position(|found| found.id == item.id));
+                    root.palette.items = items;
+                    root.palette.selected = selected.unwrap_or(0);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     pub(super) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
         if !self.desktop_services || self.refresh.detail_busy {
             return;
@@ -298,7 +453,10 @@ impl RootView {
         }) {
             return;
         }
-        let Some(session) = self.list.selected_session() else {
+        let Some(session) = self.list.selected_session().filter(|_| {
+            self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
+        }) else {
+            self.release_history(cx);
             return;
         };
         let key = ThreadKey::of(session);
@@ -317,15 +475,49 @@ impl RootView {
             .home
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
-        let session = session.clone();
+        let histories = self.refresh.owned_watcher.as_ref().map(|watcher| watcher.histories.clone());
+        self.refresh.history_selected = histories.is_some();
+        let window = self.refresh.history.as_ref().filter(|history| history.key == key)
+            .map_or(0..0, |_| self.refresh.window.clone());
+        let window_after = window.clone();
+        let thread = session.id.0.clone();
+        let session = if histories.is_some() { None } else { Some(session.clone()) };
+        let supervisor = self.live.supervisor_handle();
+        let query = hisyocode_core::search::Query::parse(if self.find.open { &self.find.query } else { "" });
+        let background_key = key.clone();
         let prices = self.refresh.prices.clone();
         let thresholds = self.refresh.thresholds.clone();
         cx.spawn(async move |this, cx| {
-            let (price, threshold) = cx
+            let (detail, price, threshold) = cx
                 .background_executor()
                 .spawn(async move {
+                    let detail = histories.and_then(|histories| {
+                        let mut cache = histories.lock().unwrap();
+                        if cache.selected.as_deref() != Some(&thread) {
+                            if let Some(old) = cache.selected.replace(thread.clone()) {
+                                if let Some(entry) = cache.entries.get_mut(&old) {
+                                    entry.history.deselect();
+                                }
+                            }
+                        }
+                        let entry = cache.entries.get_mut(&thread)?;
+                        if let Err(error) = entry.history.refresh().and_then(|_| entry.history.set_window(window.clone())) {
+                            hisyocode_core::dlog::err("app.owned.window", &error);
+                            return None;
+                        }
+                        let archived_hits = entry.history.search_archived(query.clone()).unwrap_or_else(|error| {
+                            hisyocode_core::dlog::err("app.owned.find", &error);
+                            Vec::new()
+                        });
+                        let (session, stubs) = entry.history.snapshot(supervisor.as_ref());
+                        let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
+                        Some((session, WindowedHistory { key: background_key, stubs, query, archived_hits }))
+                    });
+                    let Some(session) = detail.as_ref().map(|(session, _)| session).or(session.as_ref()) else {
+                        return (None, None, None);
+                    };
                     let prefs = hisyocode_core::model_prefs::load_from(&home);
-                    let price = prices.lock().unwrap().get(&session, prefs);
+                    let price = prices.lock().unwrap().get(session, prefs);
                     let threshold = (|| {
                         if session.agent != AgentKind::Claude {
                             return None;
@@ -347,14 +539,24 @@ impl RootView {
                             hisyocode_core::usage::claude_threshold(window, max)
                         })
                     })();
-                    (price, threshold)
+                    (detail, price, threshold)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
                 let _span = ui_diagnostics::span("owned.detail.apply");
                 root.refresh.detail_busy = false;
-                if root.selected_key().as_ref() == Some(&key) {
+                if root.selected_key().as_ref() == Some(&key)
+                    && root.remote_selected.is_none() && !root.displaying_hermes() && !root.displaying_web_plugin()
+                {
                     root.refresh.detail = Some((key, revision));
+                    if let Some((session, history)) = detail {
+                        root.refresh.window = window_after;
+                        root.list.set_detail(session);
+                        root.markdown_cache.borrow_mut()
+                            .retain_turns(|turn| !history.stubs.contains_key(&(turn as usize)));
+                        root.refresh.history = Some(history);
+                        root.refresh_find();
+                    }
                     root.refresh.price = price;
                     root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
@@ -1089,6 +1291,93 @@ mod owned_watch_tests {
     use hisyocode_core::event_replay::{self, MetaHint};
     use std::io::Write;
     use std::time::Duration;
+
+    #[gpui::test]
+    fn scrolling_owned_history_loads_old_turns_and_evicts_them_on_return(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-scroll".into());
+        for turn in 0..40 {
+            let turn_id = format!("turn-{turn}");
+            let events = [
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "prompt".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage, text: format!("scroll-fixture-{turn}"),
+                    exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ];
+            for (index, event) in events.into_iter().enumerate() {
+                let seq = turn * 3 + index as u64 + 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            }
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..4 {
+                cx.update(|window, cx| window.draw(cx).clear());
+                cx.run_until_parked();
+            }
+        };
+        settle(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.history_stubs().unwrap().contains_key(&0));
+            assert!(root.list.selected_session().unwrap().turns[0].items.is_empty());
+        });
+
+        let detail = cx.debug_bounds("detail").unwrap();
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: detail.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(8192.))),
+            ..Default::default()
+        });
+        settle(cx);
+        view.read_with(cx, |root, _| {
+            let session = root.list.selected_session().unwrap();
+            assert_eq!(session.turns[0].items, [TurnItem::UserMessage { text: "scroll-fixture-0".into() }]);
+            assert!(session.turns[20].items.is_empty());
+        });
+
+        view.update(cx, |root, cx| {
+            root.detail_list.scroll_to(gpui::ListOffset {
+                item_ix: root.detail_list.item_count(), offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        settle(cx);
+        view.read_with(cx, |root, _| {
+            let session = root.list.selected_session().unwrap();
+            assert!(session.turns[0].items.is_empty());
+            assert!(!session.turns[39].items.is_empty());
+        });
+
+        view.update(cx, |root, cx| {
+            root.find.open = true;
+            root.find.query = "scroll-fixture-20".into();
+            root.refresh_find();
+            cx.notify();
+        });
+        settle(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.find.current().unwrap().turn, 20);
+            let session = root.list.selected_session().unwrap();
+            assert!(!session.turns[20].items.is_empty());
+            assert_eq!(root.detail_list_hit, Some((20, 0)));
+        });
+    }
 
     #[test]
     fn app_watcher_loads_owned_history_and_ignores_provider_roots() {

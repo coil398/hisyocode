@@ -176,9 +176,17 @@ pub fn replay_with_supervisor(
     let events = events::load(base, thread_id).map_err(|e| e.to_string())?;
     let meta = load_meta(base, thread_id);
     let mut session = session_from_events(thread_id, meta.as_ref(), &events);
+    finish_replay(base, thread_id, supervisor, &mut session, |_| true);
+    Ok(session)
+}
+
+fn finish_replay(
+    base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session,
+    materialized: impl Fn(usize) -> bool,
+) {
     if session.agent == AgentKind::Claude && session.id.0 != thread_id
-        && (session.title.is_none() || session.turns.iter().any(|turn| {
-            !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. }))
+        && (session.title.is_none() || session.turns.iter().enumerate().any(|(pos, turn)| {
+            materialized(pos) && !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. }))
         }))
     {
         if let Some(cwd) = session.cwd.as_ref() {
@@ -189,8 +197,8 @@ pub fn replay_with_supervisor(
                     session.title = native.first().and_then(|turn| crate::titles::from_prompt(&turn.prompt));
                 }
                 if native.len() == session.turns.len() {
-                    for (turn, native) in session.turns.iter_mut().zip(native) {
-                        if !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. })) {
+                    for (pos, (turn, native)) in session.turns.iter_mut().zip(native).enumerate() {
+                        if materialized(pos) && !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. })) {
                             turn.prepend_user_message(native.prompt);
                         }
                     }
@@ -199,14 +207,18 @@ pub fn replay_with_supervisor(
         }
     }
     #[cfg(windows)]
-    if needs_legacy_codex_location(&session, thread_id) {
+    if needs_legacy_codex_location(session, thread_id) {
         let roots = crate::scan::roots(base).into_iter().filter_map(|root| {
             if root.runtime != "codex" { return None; }
             let (distro, _) = location::unc_linux(&root.path.to_string_lossy())?;
             Some((Location::Wsl { distro }, root.path))
         });
-        restore_legacy_codex_location(&mut session, roots);
+        restore_legacy_codex_location(session, roots);
     }
+    finish_status(thread_id, supervisor, session);
+}
+
+fn finish_status(thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session) {
     let pending = supervisor.and_then(|supervisor| supervisor.pending_ids(&crate::agent::ThreadId(thread_id.into())));
     if let Some(pending) = pending {
         session.pending_approvals.retain(|request| pending.contains(&request.call_id));
@@ -219,7 +231,6 @@ pub fn replay_with_supervisor(
         session.pending_approvals.clear();
         close_open_turns(&mut session.turns, None);
     }
-    Ok(session)
 }
 
 #[cfg(any(windows, test))]
@@ -353,31 +364,194 @@ pub(crate) fn replay_events(
     events: &[ThreadEvent],
     mut usage_stamps: Option<&mut Vec<Option<UsageStamp>>>,
 ) -> Session {
-    let agent = meta.map(|m| agent_kind(&m.agent)).unwrap_or(AgentKind::Other("unknown".into()));
-    let is_claude = agent == AgentKind::Claude;
-    let mut title = meta.and_then(|m| m.title.clone());
-    let mut model = meta.and_then(|m| m.model.clone());
-    let mut native = meta.and_then(|m| m.native_session_id.clone());
-    let mut started_at = events.first().map(|e| e.at_ms);
-    let mut updated_at = events.last().map(|e| e.at_ms);
-    let mut context = None;
-    let mut context_updated_at = None;
-    let mut pending: BTreeMap<String, ApprovalRequest> = BTreeMap::new();
-    let mut approval_items: BTreeMap<String, String> = BTreeMap::new(); // approval_id -> item_id
-    let mut turns: Vec<Turn> = Vec::new();
-    let mut turn_index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut items: BTreeMap<String, (usize, usize)> = BTreeMap::new(); // item_id -> (turn_pos, item_pos)
-    let mut reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-    let mut last_started = None;
-    let mut revert_index = BTreeMap::new();
-    let mut legacy_claude_turn = None;
-    let mut subagent_items = BTreeMap::new();
-    let mut pending_details = Vec::new();
-    let mut pending_attachments = Vec::new();
+    let mut replay = ReplayState::new(thread_id, meta);
+    for event in events {
+        replay.apply(event, usage_stamps.as_deref_mut(), None);
+    }
+    replay.into_session()
+}
 
-    for (index, ev) in events.iter().enumerate() {
+mod body;
+mod history;
+use body::{Change, Index as BodyIndex, Record};
+pub use history::{History, TurnStub, RECENT_TURNS};
+
+struct ReplayState {
+    session: Session,
+    native: Option<String>,
+    native_from_event: bool,
+    native_seed_used: bool,
+    title_from_event: bool,
+    prompt_title: Option<String>,
+    model_from_event: bool,
+    pending: BTreeMap<String, ApprovalRequest>,
+    approval_items: BTreeMap<String, String>,
+    turn_index: BTreeMap<String, usize>,
+    items: BTreeMap<String, (usize, usize)>,
+    reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>>,
+    last_started: Option<String>,
+    revert_index: BTreeMap<String, usize>,
+    legacy_claude_turn: Option<usize>,
+    subagent_items: BTreeMap<String, (usize, usize)>,
+    pending_details: Vec<(TurnItem, Option<Record>)>,
+    pending_attachments: Vec<(TurnItem, Option<Record>)>,
+    fatal_status: Option<(usize, TurnStatus)>,
+    index: usize,
+}
+
+impl ReplayState {
+    fn new(thread_id: &str, meta: Option<&ThreadMeta>) -> Self {
+        Self {
+            session: Session {
+                id: SessionId(thread_id.to_owned()),
+                agent: meta.map(|m| agent_kind(&m.agent)).unwrap_or(AgentKind::Other("unknown".into())),
+                title: meta.and_then(|m| m.title.clone()),
+                cwd: meta.and_then(|m| m.cwd.as_ref().map(PathBuf::from)),
+                location: meta.and_then(|m| m.location.clone()).or_else(|| {
+                    let (distro, _) = location::unc_linux(meta?.cwd.as_deref()?)?;
+                    Some(Location::Wsl { distro })
+                }),
+                git: None,
+                parent: meta.and_then(|m| m.parent.clone()).map(SessionId),
+                model: ModelSelection {
+                    model: meta.and_then(|m| m.model.clone()),
+                    effort: None,
+                    service_tier: None,
+                },
+                turns: Vec::new(),
+                pending_approvals: Vec::new(),
+                usage: TokenUsage::default(),
+                context: None,
+                context_updated_at: None,
+                started_at: None,
+                updated_at: None,
+            },
+            native: meta.and_then(|m| m.native_session_id.clone()),
+            native_from_event: false,
+            native_seed_used: false,
+            title_from_event: false,
+            prompt_title: None,
+            model_from_event: false,
+            pending: BTreeMap::new(),
+            approval_items: BTreeMap::new(),
+            turn_index: BTreeMap::new(),
+            items: BTreeMap::new(),
+            reasoning_prefixes: BTreeMap::new(),
+            last_started: None,
+            revert_index: BTreeMap::new(),
+            legacy_claude_turn: None,
+            subagent_items: BTreeMap::new(),
+            pending_details: Vec::new(),
+            pending_attachments: Vec::new(),
+            fatal_status: None,
+            index: 0,
+        }
+    }
+
+    fn into_session(mut self) -> Session {
+        if let Some(native) = self.native {
+            self.session.id.0 = native;
+        }
+        self.session.pending_approvals = self.pending.into_values().collect();
+        self.session
+    }
+
+    fn rebase_meta(&mut self, seed: Self) {
+        self.session.agent = seed.session.agent;
+        self.session.cwd = seed.session.cwd;
+        self.session.location = seed.session.location;
+        self.session.parent = seed.session.parent;
+        if !self.native_from_event {
+            self.native = seed.native;
+        }
+        if !self.title_from_event {
+            self.session.title = seed.session.title.or_else(|| self.prompt_title.clone());
+        }
+        if !self.model_from_event {
+            self.session.model.model = seed.session.model.model;
+        }
+    }
+
+    fn header(&self) -> Session {
+        let session = &self.session;
+        Session {
+            id: self.native.as_ref().map_or_else(|| session.id.clone(), |id| SessionId(id.clone())),
+            agent: session.agent.clone(),
+            title: session.title.clone(),
+            cwd: session.cwd.clone(),
+            location: session.location.clone(),
+            git: session.git.clone(),
+            parent: session.parent.clone(),
+            model: session.model.clone(),
+            turns: Vec::new(),
+            pending_approvals: self.pending.values().cloned().collect(),
+            usage: session.usage.clone(),
+            context: session.context.clone(),
+            context_updated_at: session.context_updated_at,
+            started_at: session.started_at,
+            updated_at: session.updated_at,
+        }
+    }
+
+    fn content_target(&self, event: &AgentEvent) -> [Option<usize>; 2] {
+        let last = || self.session.turns.len().checked_sub(1);
+        let pos = match event {
+            AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => {
+                let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
+                self.turn_index.get(id).copied()
+            }
+            AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { .. } } => {
+                self.legacy_claude_turn.or_else(|| self.turn_index.get(turn_id).copied())
+            }
+            AgentEvent::Subagent { id, started, .. } => {
+                self.subagent_items.get(id).map(|&(pos, _)| pos).filter(|&pos| pos < self.session.turns.len())
+                    .or_else(|| if *started { last() } else { None })
+            }
+            AgentEvent::Approval { .. } | AgentEvent::Error { .. } | AgentEvent::Attachment { .. } => last(),
+            AgentEvent::ApprovalResolved { approval_id, decision } => {
+                let command = if matches!(decision, Some(ApprovalDecision::Decline)) {
+                    self.approval_items.get(approval_id).and_then(|id| self.items.get(id)).map(|&(pos, _)| pos)
+                } else {
+                    None
+                };
+                return [last(), command];
+            }
+            _ => None,
+        };
+        [pos, None]
+    }
+
+    fn apply(&mut self, ev: &ThreadEvent, mut usage_stamps: Option<&mut Vec<Option<UsageStamp>>>,
+        journal: Option<(Record, &mut BodyIndex)>,
+    ) {
+        let (source, mut body_index) = journal.map_or((None, None), |(source, body)| (Some(source), Some(body)));
+        let mut record = |pos, change| {
+            if let Some((source, journal)) = source.zip(body_index.as_deref_mut()) {
+                journal.record(pos, source, change);
+            }
+        };
+        let index = self.index;
+        self.index += 1;
+        let Self {
+            session, native, pending, approval_items, turn_index, items, reasoning_prefixes,
+            last_started, revert_index, legacy_claude_turn, subagent_items, pending_details,
+            pending_attachments, fatal_status, native_from_event, native_seed_used,
+            title_from_event, prompt_title, model_from_event, ..
+        } = self;
+        let Session {
+            agent, title, model: ModelSelection { model, .. }, started_at, updated_at, context,
+            context_updated_at, turns, usage: total_usage, ..
+        } = session;
+        let is_claude = *agent == AgentKind::Claude;
+        started_at.get_or_insert(ev.at_ms);
+
         let prev_turns = turns.len();
-        updated_at = Some(ev.at_ms);
+        *updated_at = Some(ev.at_ms);
+        if let Some((pos, status)) = fatal_status.take() {
+            if matches!(ev.event, AgentEvent::Exited { .. }) {
+                turns[pos].status = status;
+            }
+        }
         match &ev.event {
             AgentEvent::Started {
                 native_session_id,
@@ -386,32 +560,32 @@ pub(crate) fn replay_events(
                 // 再開したプロセスに、以前の承認やターン内 ID を引き継がない。
                 pending.clear();
                 approval_items.clear();
-                close_open_turns(&mut turns, None);
+                close_open_turns(turns, None);
                 turn_index.clear();
                 items.clear();
                 reasoning_prefixes.clear();
-                last_started = None;
-                legacy_claude_turn = None;
-                if started_at.is_none() {
-                    started_at = Some(ev.at_ms);
-                }
+                *last_started = None;
+                *legacy_claude_turn = None;
                 if !native_session_id.is_empty() {
-                    native = Some(native_session_id.clone());
+                    *native = Some(native_session_id.clone());
+                    *native_from_event = true;
                 }
                 if !ev_model.is_empty() {
-                    model = Some(ev_model.clone());
+                    *model = Some(ev_model.clone());
+                    *model_from_event = true;
                 }
             }
             AgentEvent::Title { title: next } => {
                 if !next.trim().is_empty() {
-                    title = Some(next.clone());
+                    *title = Some(next.clone());
+                    *title_from_event = true;
                 }
             }
             AgentEvent::TurnStarted { turn_id } => {
-                last_started = Some(turn_id.as_str());
+                *last_started = Some(turn_id.clone());
                 let index = turns.len() as u32;
                 turn_index.insert(turn_id.clone(), turns.len());
-                revert_index.insert(turn_id.as_str(), turns.len());
+                revert_index.insert(turn_id.clone(), turns.len());
                 turns.push(Turn {
                     index,
                     status: TurnStatus::Running,
@@ -427,6 +601,7 @@ pub(crate) fn replay_events(
             AgentEvent::TurnCompleted { turn_id, outcome } => {
                 let pos = if let Some(pos) = legacy_claude_turn.take() {
                     // Old Claude logs use the session ID for output and the result UUID for completion.
+                    *native_seed_used |= !*native_from_event;
                     if let Some(native) = native.as_deref() {
                         turn_index.remove(native);
                     }
@@ -447,9 +622,9 @@ pub(crate) fn replay_events(
                     });
                     turns.len() - 1
                 }) };
-                revert_index.insert(turn_id.as_str(), pos);
+                revert_index.insert(turn_id.clone(), pos);
                 if is_claude {
-                    last_started = None;
+                    *last_started = None;
                 }
                 let turn = &mut turns[pos];
                 turn.completed_at = Some(ev.at_ms);
@@ -459,10 +634,8 @@ pub(crate) fn replay_events(
                     TurnOutcome::Failed { message } => {
                         let class = crate::scan::classify_error(message);
                         if !turn.items.iter().any(|item| matches!(item, TurnItem::Error { message: previous, .. } if previous == message)) {
-                            turn.items.push(TurnItem::Error {
-                                class: class.clone(),
-                                message: message.clone(),
-                            });
+                            turn.items.push(pushed_item(ev).unwrap());
+                            record(pos, Change::Push);
                         }
                         TurnStatus::Failed(class)
                     }
@@ -470,9 +643,13 @@ pub(crate) fn replay_events(
             }
             AgentEvent::TurnReverted { before_turn_id, native_session_id } => {
                 if let Some(id) = native_session_id {
-                    native = Some(id.clone());
+                    *native = Some(id.clone());
+                    *native_from_event = true;
                 }
                 if let Some(&pos) = revert_index.get(before_turn_id.as_str()) {
+                    for turn in &turns[pos..] {
+                        replace_usage(total_usage, turn.usage.as_ref(), None);
+                    }
                     turns.truncate(pos);
                     if let Some(stamps) = &mut usage_stamps {
                         stamps.truncate(pos);
@@ -484,10 +661,10 @@ pub(crate) fn replay_events(
                     pending.clear();
                     pending_attachments.clear();
                     approval_items.clear();
-                    legacy_claude_turn = None;
-                    last_started = None;
-                    context = None;
-                    context_updated_at = None;
+                    *legacy_claude_turn = None;
+                    *last_started = None;
+                    *context = None;
+                    *context_updated_at = None;
                 }
             }
             AgentEvent::Item {
@@ -499,13 +676,17 @@ pub(crate) fn replay_events(
                 exit_code,
                 outcome,
             } => {
-                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started);
-                let pos = ensure_turn(&mut turns, &mut turn_index, turn_id, ev.at_ms);
+                *native_seed_used |= !*native_from_event && last_started.is_some();
+                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
+                let pos = ensure_turn(turns, turn_index, turn_id, ev.at_ms);
                 if is_claude && last_started.is_none() {
-                    legacy_claude_turn = Some(pos);
+                    *legacy_claude_turn = Some(pos);
                 }
-                if title.is_none() && matches!(kind, ItemKind::UserMessage) {
-                    title = crate::titles::from_prompt(text);
+                if prompt_title.is_none() && matches!(kind, ItemKind::UserMessage) {
+                    *prompt_title = crate::titles::from_prompt(text);
+                    if title.is_none() {
+                        title.clone_from(prompt_title);
+                    }
                 }
                 if is_claude {
                     let pending = match kind {
@@ -517,12 +698,7 @@ pub(crate) fn replay_events(
                         items.insert(item_id.clone(), slot);
                     }
                 }
-                let (first, remaining) = if matches!(kind, ItemKind::FileChange) {
-                    text.split_once('\n').unwrap_or((text, ""))
-                } else {
-                    (text.as_str(), "")
-                };
-                for (part, mut text) in std::iter::once(first).chain(remaining.lines()).enumerate() {
+                for (part, text) in item_parts(kind, text).enumerate() {
                     let indexed;
                     let item_id = if part == 0 {
                         item_id.as_str()
@@ -531,75 +707,46 @@ pub(crate) fn replay_events(
                         &indexed
                     };
                     let turn = &mut turns[pos];
-                    if matches!(kind, ItemKind::Reasoning) {
-                        if let Some(prefix) = items.get(item_id).filter(|(turn, _)| *turn == pos)
-                            .and_then(|slot| reasoning_prefixes.get(slot))
-                        {
-                            // A final snapshot can repeat text already displayed before a tool.
-                            for &part in prefix {
-                                if let TurnItem::Reasoning { text: previous } = &turn.items[part] {
-                                    text = text.strip_prefix(previous.as_str()).unwrap_or("");
-                                }
-                            }
-                        }
-                    }
-                    let slot = upsert_item(turn, &mut items, item_id, pos, kind, text,
-                        *phase, *exit_code, *outcome);
-                    if crate::tool_view::is_tool(&turn.items[slot]) {
-                        let operation = match kind {
-                            ItemKind::FileRead => Some(ToolOperation::Read),
-                            ItemKind::Command | ItemKind::FileChange => None,
-                            _ => turn.tool_updates.get(&slot).and_then(|update| update.operation),
-                        };
-                        turn.tool_updates.insert(slot, ToolUpdate {
-                            order: index,
-                            finished: *phase == ItemPhase::Completed || outcome.is_some(),
-                            operation,
-                            outcome: *outcome,
-                        });
+                    let previous = items.get(item_id).filter(|(turn, _)| *turn == pos);
+                    let prefix = previous
+                        .filter(|_| matches!(kind, ItemKind::Reasoning))
+                        .and_then(|slot| reasoning_prefixes.get(slot))
+                        .map(Vec::as_slice);
+                    let text = strip_reasoning_prefix(turn, text, prefix);
+                    let slot = item_slot(turn, items, item_id, pos);
+                    apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), index);
+                    if source.is_some() {
+                        record(pos, Change::Item { slot, part, prefix: prefix.map(Box::from) });
                     }
                 }
             }
-            AgentEvent::Subagent { id, title, status, summary, started } => {
-                use crate::session::TurnItem::ProviderSubagent;
-                use crate::subagents::{Report, Status};
-                let slot = subagent_items.get(id).copied().and_then(|(turn, item): (usize, usize)| {
-                    turns.get_mut(turn)?.items.get_mut(item)
+            AgentEvent::Subagent { id, started, .. } => {
+                let previous = subagent_items.get(id).copied();
+                let updated = previous.is_some_and(|(pos, slot)| {
+                    turns.get_mut(pos).and_then(|turn| turn.items.get_mut(slot))
+                        .is_some_and(|item| update_subagent(item, ev))
                 });
-                if let Some(ProviderSubagent(report)) = slot {
-                    if title.is_some() {
-                        report.title.clone_from(title);
-                    }
-                    if report.status != *status || *status == Status::Running {
-                        report.updated_at = ev.at_ms;
-                    }
-                    report.status = *status;
-                    if !summary.is_empty() {
-                        report.summary.clone_from(summary);
-                    }
+                if updated {
+                    let (pos, slot) = previous.unwrap();
+                    record(pos, Change::Subagent(slot));
                 } else if *started {
-                    let item = ProviderSubagent(Report {
-                        id: id.clone(),
-                        title: title.clone(),
-                        status: *status,
-                        summary: summary.clone(),
-                        started_at: (*status == Status::Running).then_some(ev.at_ms),
-                        updated_at: ev.at_ms,
-                    });
+                    let item = pushed_item(ev).unwrap();
                     if let Some(pos) = turns.len().checked_sub(1) {
                         subagent_items.insert(id.clone(), (pos, turns[pos].items.len()));
                         turns[pos].items.push(item);
+                        record(pos, Change::Push);
                     } else {
-                        pending_details.push(item);
+                        pending_details.push((item, source));
                     }
                 }
             }
-            AgentEvent::Attachment { path } => {
-                let item = TurnItem::Attachment { path: path.clone() };
-                if let Some(turn) = turns.last_mut().filter(|turn| turn.status.is_active()) {
-                    turn.items.push(item);
+            AgentEvent::Attachment { .. } => {
+                let item = pushed_item(ev).unwrap();
+                if let Some(pos) = turns.len().checked_sub(1).filter(|&pos| turns[pos].status.is_active()) {
+                    turns[pos].items.push(item);
+                    record(pos, Change::Push);
                 } else {
-                    pending_attachments.push(item);
+                    pending_attachments.push((item, source));
                 }
             }
             AgentEvent::Delta {
@@ -608,10 +755,11 @@ pub(crate) fn replay_events(
                 stream,
                 text,
             } => {
-                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started);
-                let pos = ensure_turn(&mut turns, &mut turn_index, turn_id, ev.at_ms);
+                *native_seed_used |= !*native_from_event && last_started.is_some();
+                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
+                let pos = ensure_turn(turns, turn_index, turn_id, ev.at_ms);
                 if is_claude && last_started.is_none() {
-                    legacy_claude_turn = Some(pos);
+                    *legacy_claude_turn = Some(pos);
                 }
                 let item_id = if is_claude && item_id.len() == 36
                     && item_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -621,7 +769,7 @@ pub(crate) fn replay_events(
                         DeltaStream::UserMessage => item_id,
                         DeltaStream::Reasoning => "legacy-claude-thought",
                         // Old Claude JSON-input chunks repeated the tool arguments as output.
-                        DeltaStream::CommandOutput => continue,
+                        DeltaStream::CommandOutput => return,
                     }
                 } else { item_id };
                 let turn = &mut turns[pos];
@@ -638,18 +786,9 @@ pub(crate) fn replay_events(
                         items.remove(item_id);
                     }
                 }
-                let slot = apply_delta(turn, &mut items, item_id, pos, *stream, text);
-                if *stream == DeltaStream::CommandOutput {
-                    let update = turn.tool_updates.entry(slot).or_insert(ToolUpdate {
-                        order: index,
-                        finished: false,
-                        operation: None,
-                        outcome: None,
-                    });
-                    if !update.finished {
-                        update.order = index;
-                    }
-                }
+                let slot = item_slot(turn, items, item_id, pos);
+                apply_delta_content(turn, slot, *stream, text, index);
+                record(pos, Change::Delta(slot));
             }
             AgentEvent::Approval { request } => {
                 pending.insert(request.id.clone(), map_approval(request, ev.at_ms));
@@ -657,9 +796,8 @@ pub(crate) fn replay_events(
                     approval_items.insert(request.id.clone(), item_id.clone());
                 }
                 if let Some(pos) = turns.len().checked_sub(1) {
-                    turns[pos].items.push(TurnItem::OtherTool {
-                        name: format!("承認 {}", approval_label(request)),
-                    });
+                    turns[pos].items.push(pushed_item(ev).unwrap());
+                    record(pos, Change::Push);
                     if !matches!(turns[pos].status, TurnStatus::Completed | TurnStatus::Failed(_)) {
                         turns[pos].status = TurnStatus::WaitingApproval;
                     }
@@ -671,17 +809,13 @@ pub(crate) fn replay_events(
                     if let Some(item_id) = approval_items.get(approval_id) {
                         if let Some((turn_pos, item_pos)) = items.get(item_id).copied() {
                             mark_command_rejected(&mut turns[turn_pos].items[item_pos]);
+                            record(turn_pos, Change::Reject(item_pos));
                         }
                     }
                 }
                 if let Some(pos) = turns.len().checked_sub(1) {
-                    turns[pos].items.push(TurnItem::OtherTool {
-                        name: if matches!(decision, Some(ApprovalDecision::Decline)) {
-                            "承認を拒否".into()
-                        } else {
-                            "承認した".into()
-                        },
-                    });
+                    turns[pos].items.push(pushed_item(ev).unwrap());
+                    record(pos, Change::Push);
                     if pending.is_empty() && matches!(turns[pos].status, TurnStatus::WaitingApproval) {
                         turns[pos].status = TurnStatus::Running;
                     }
@@ -696,7 +830,8 @@ pub(crate) fn replay_events(
                     reasoning: next.reasoning,
                 };
                 if let Some(turn) = turns.last_mut() {
-                    turn.usage = Some(usage.clone());
+                    replace_usage(total_usage, turn.usage.as_ref(), Some(&usage));
+                    turn.usage = Some(usage);
                     if let Some(stamps) = &mut usage_stamps {
                         stamps.resize_with(turns.len(), || None);
                         stamps[turns.len() - 1] = Some(UsageStamp { at_ms: ev.at_ms, model: model.clone(), event_index: index });
@@ -704,7 +839,7 @@ pub(crate) fn replay_events(
                 }
             }
             AgentEvent::ReportedUsage { records } => {
-                let pos = ensure_turn(&mut turns, &mut turn_index, "", ev.at_ms);
+                let pos = ensure_turn(turns, turn_index, "", ev.at_ms);
                 turns[pos].reported_usage = records.clone();
                 if let Some(stamps) = &mut usage_stamps {
                     stamps.resize_with(turns.len(), || None);
@@ -712,90 +847,67 @@ pub(crate) fn replay_events(
                 }
             }
             AgentEvent::ContextWindow { context: next } => {
-                context_updated_at = Some(ev.at_ms);
-                context = Some(next.clone());
+                *context_updated_at = Some(ev.at_ms);
+                *context = Some(next.clone());
             }
             AgentEvent::ContextCompacted { context: compacted } => {
                 if context_updated_at.is_none_or(|at| at < ev.at_ms) {
-                    context_updated_at = Some(ev.at_ms);
-                    context = compacted.clone();
+                    *context_updated_at = Some(ev.at_ms);
+                    *context = compacted.clone();
                 }
             }
             AgentEvent::Error { message, fatal } => {
-                let process_exited = *fatal && events.get(index + 1)
-                    .is_some_and(|next| matches!(next.event, AgentEvent::Exited { .. }));
+                let pos = turns.len().checked_sub(1);
                 if let Some(turn) = turns.last_mut() {
                     let class = crate::scan::classify_error(message);
-                    turn.items.push(TurnItem::Error {
-                        class: class.clone(),
-                        message: message.clone(),
-                    });
-                    if *fatal && !process_exited {
-                        turn.status = TurnStatus::Failed(class);
+                    turn.items.push(pushed_item(ev).unwrap());
+                    record(pos.unwrap(), Change::Push);
+                    if *fatal {
+                        *fatal_status = pos.map(|pos| (pos, std::mem::replace(&mut turn.status, TurnStatus::Failed(class))));
                     }
                 }
             }
             AgentEvent::Exited { .. } => {
                 pending.clear();
-                close_open_turns(&mut turns, Some(ev.at_ms));
+                close_open_turns(turns, Some(ev.at_ms));
             }
             _ => {}
         }
         if !pending_details.is_empty() {
             if let Some(turn) = turns.first_mut() {
-                for item in pending_details.drain(..) {
+                for (item, origin) in pending_details.drain(..) {
                     if let TurnItem::ProviderSubagent(report) = &item {
                         subagent_items.insert(report.id.clone(), (0, turn.items.len()));
                     }
                     turn.items.push(item);
+                    if let Some((source, journal)) = origin.zip(body_index.as_deref_mut()) {
+                        journal.record(0, source, Change::Push);
+                    }
                 }
             }
         }
         if !pending_attachments.is_empty() && turns.len() > prev_turns {
-            if let Some(turn) = turns.last_mut() {
-                turn.items.splice(0..0, pending_attachments.drain(..));
-            }
+            let pos = turns.len() - 1;
+            turns[pos].items.splice(0..0, pending_attachments.drain(..).enumerate().map(|(slot, (item, origin))| {
+                if let Some((source, journal)) = origin.zip(body_index.as_deref_mut()) {
+                    journal.record(pos, source, Change::PrependAttachment(slot));
+                }
+                item
+            }));
         }
     }
+}
 
-    let usage = turns.iter().filter_map(|turn| turn.usage.as_ref()).fold(
-        TokenUsage { input: 0, cached_input: 0, cache_write: 0, output: 0, reasoning: 0 },
-        |mut total, next| {
-            total.input += next.input;
-            total.cached_input += next.cached_input;
-            total.cache_write += next.cache_write;
-            total.output += next.output;
-            total.reasoning += next.reasoning;
-            total
-        },
-    );
-
-    let cwd = meta.and_then(|m| m.cwd.as_ref().map(PathBuf::from));
-    let location = meta.and_then(|meta| meta.location.clone()).or_else(|| {
-        let (distro, _) = location::unc_linux(meta?.cwd.as_deref()?)?;
-        Some(Location::Wsl { distro })
-    });
-    let id = SessionId(native.unwrap_or_else(|| thread_id.to_string()));
-    Session {
-        id,
-        agent,
-        title,
-        cwd,
-        location,
-        git: None,
-        parent: meta.and_then(|m| m.parent.clone()).map(crate::session::SessionId),
-        model: ModelSelection {
-            model,
-            effort: None,
-            service_tier: None,
-        },
-        turns,
-        pending_approvals: pending.into_values().collect(),
-        usage,
-        context,
-        context_updated_at,
-        started_at,
-        updated_at,
+fn replace_usage(total: &mut TokenUsage, before: Option<&TokenUsage>, after: Option<&TokenUsage>) {
+    if let Some(before) = before {
+        total.input -= before.input;
+        total.cached_input -= before.cached_input;
+        total.cache_write -= before.cache_write;
+        total.output -= before.output;
+        total.reasoning -= before.reasoning;
+    }
+    if let Some(after) = after {
+        total.add(after);
     }
 }
 
@@ -831,30 +943,93 @@ fn ensure_turn(
     pos
 }
 
-fn upsert_item(
-    turn: &mut Turn,
-    items: &mut BTreeMap<String, (usize, usize)>,
-    item_id: &str,
-    turn_pos: usize,
-    kind: &ItemKind,
-    text: &str,
-    phase: ItemPhase,
-    exit_code: Option<i32>,
-    outcome: Option<ItemOutcome>,
-) -> usize {
-    if let Some((pos, item_pos)) = items.get(item_id).copied() {
-        if pos == turn_pos && item_pos < turn.items.len() {
-            update_item(&mut turn.items[item_pos], kind, text, phase, exit_code, outcome);
-            return item_pos;
+fn item_parts<'a>(kind: &ItemKind, text: &'a str) -> impl Iterator<Item = &'a str> {
+    let (first, remaining) = if matches!(kind, ItemKind::FileChange) {
+        text.split_once('\n').unwrap_or((text, ""))
+    } else {
+        (text, "")
+    };
+    std::iter::once(first).chain(remaining.lines())
+}
+
+fn strip_reasoning_prefix<'a>(turn: &Turn, mut text: &'a str, prefix: Option<&[usize]>) -> &'a str {
+    // A final snapshot can repeat text already displayed before a tool.
+    for &part in prefix.unwrap_or_default() {
+        if let TurnItem::Reasoning { text: previous } = &turn.items[part] {
+            text = text.strip_prefix(previous.as_str()).unwrap_or("");
         }
     }
-    let item = new_item(kind, text, phase, exit_code, outcome);
-    let item_pos = turn.items.len();
-    turn.items.push(item);
-    if !item_id.is_empty() {
-        items.insert(item_id.to_string(), (turn_pos, item_pos));
+    text
+}
+
+fn item_slot(turn: &Turn, items: &mut BTreeMap<String, (usize, usize)>, id: &str, pos: usize) -> usize {
+    if let Some(&(_, slot)) = items.get(id).filter(|&&(turn_pos, slot)| turn_pos == pos && slot < turn.items.len()) {
+        return slot;
     }
-    item_pos
+    let slot = turn.items.len();
+    if !id.is_empty() {
+        items.insert(id.to_owned(), (pos, slot));
+    }
+    slot
+}
+
+fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
+    update: (ItemPhase, Option<i32>, Option<ItemOutcome>), index: usize,
+) {
+    let (phase, exit_code, outcome) = update;
+    if let Some(item) = turn.items.get_mut(slot) {
+        update_item(item, kind, text, phase, exit_code, outcome);
+    } else {
+        turn.items.push(new_item(kind, text, phase, exit_code, outcome));
+    }
+    if crate::tool_view::is_tool(&turn.items[slot]) {
+        let operation = match kind {
+            ItemKind::FileRead => Some(ToolOperation::Read),
+            ItemKind::Command | ItemKind::FileChange => None,
+            _ => turn.tool_updates.get(&slot).and_then(|update| update.operation),
+        };
+        turn.tool_updates.insert(slot, ToolUpdate {
+            order: index,
+            finished: phase == ItemPhase::Completed || outcome.is_some(),
+            operation,
+            outcome,
+        });
+    }
+}
+
+fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
+    use crate::subagents::{Report, Status};
+    Some(match &ev.event {
+        AgentEvent::Subagent { id, title, status, summary, .. } => TurnItem::ProviderSubagent(Report {
+            id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),
+            started_at: (*status == Status::Running).then_some(ev.at_ms), updated_at: ev.at_ms,
+        }),
+        AgentEvent::Attachment { path } => TurnItem::Attachment { path: path.clone() },
+        AgentEvent::Approval { request } => TurnItem::OtherTool { name: format!("承認 {}", approval_label(request)) },
+        AgentEvent::ApprovalResolved { decision, .. } => TurnItem::OtherTool {
+            name: if matches!(decision, Some(ApprovalDecision::Decline)) { "承認を拒否" } else { "承認した" }.into(),
+        },
+        AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { message }, .. } | AgentEvent::Error { message, .. } => {
+            TurnItem::Error { class: crate::scan::classify_error(message), message: message.clone() }
+        }
+        _ => return None,
+    })
+}
+
+fn update_subagent(item: &mut TurnItem, ev: &ThreadEvent) -> bool {
+    let (TurnItem::ProviderSubagent(report), AgentEvent::Subagent { title, status, summary, .. }) = (item, &ev.event)
+    else { return false };
+    if title.is_some() {
+        report.title.clone_from(title);
+    }
+    if report.status != *status || *status == crate::subagents::Status::Running {
+        report.updated_at = ev.at_ms;
+    }
+    report.status = *status;
+    if !summary.is_empty() {
+        report.summary.clone_from(summary);
+    }
+    true
 }
 
 fn command_end(phase: ItemPhase, exit_code: Option<i32>, outcome: Option<ItemOutcome>) -> CommandEnd {
@@ -1008,38 +1183,32 @@ fn update_item(
     }
 }
 
-fn apply_delta(
-    turn: &mut Turn,
-    items: &mut BTreeMap<String, (usize, usize)>,
-    item_id: &str,
-    turn_pos: usize,
-    stream: DeltaStream,
-    text: &str,
-) -> usize {
-    if let Some((pos, item_pos)) = items.get(item_id).copied() {
-        if pos == turn_pos && item_pos < turn.items.len() {
-            append_delta(&mut turn.items[item_pos], stream, text);
-            return item_pos;
+fn apply_delta_content(turn: &mut Turn, slot: usize, stream: DeltaStream, text: &str, index: usize) {
+    if let Some(item) = turn.items.get_mut(slot) {
+        append_delta(item, stream, text);
+    } else {
+        let mut item = match stream {
+            DeltaStream::Message => TurnItem::AssistantMessage { text: String::new() },
+            DeltaStream::UserMessage => TurnItem::UserMessage { text: String::new() },
+            DeltaStream::Reasoning => TurnItem::Reasoning { text: String::new() },
+            DeltaStream::CommandOutput => TurnItem::Command {
+                command: String::new(),
+                exit_code: None,
+                output: Some(String::new()),
+                end: crate::session::CommandEnd::Unspecified,
+            },
+        };
+        append_delta(&mut item, stream, text);
+        turn.items.push(item);
+    }
+    if stream == DeltaStream::CommandOutput {
+        let update = turn.tool_updates.entry(slot).or_insert(ToolUpdate {
+            order: index, finished: false, operation: None, outcome: None,
+        });
+        if !update.finished {
+            update.order = index;
         }
     }
-    let mut item = match stream {
-        DeltaStream::Message => TurnItem::AssistantMessage { text: String::new() },
-        DeltaStream::UserMessage => TurnItem::UserMessage { text: String::new() },
-        DeltaStream::Reasoning => TurnItem::Reasoning { text: String::new() },
-        DeltaStream::CommandOutput => TurnItem::Command {
-            command: String::new(),
-            exit_code: None,
-            output: Some(String::new()),
-            end: crate::session::CommandEnd::Unspecified,
-        },
-    };
-    append_delta(&mut item, stream, text);
-    let item_pos = turn.items.len();
-    turn.items.push(item);
-    if !item_id.is_empty() {
-        items.insert(item_id.to_string(), (turn_pos, item_pos));
-    }
-    item_pos
 }
 
 fn append_delta(item: &mut TurnItem, stream: DeltaStream, text: &str) {
@@ -1578,6 +1747,12 @@ mod tests {
             include_str!("../tests/fixtures/claude/windows-owned-user.jsonl")).unwrap();
 
         let session = replay(&home, id).unwrap();
+        let mut history = History::new(&home, id);
+        history.refresh().unwrap();
+        let hits = history.search_archived(crate::search::Query::parse("ほかには何もしないで")).unwrap();
+        assert_eq!(hits.iter().map(|hit| (hit.turn, hit.item)).collect::<Vec<_>>(), [(0, 0)]);
+        history.set_window(0..0).unwrap();
+        assert_eq!(history.snapshot(None).0, session);
         assert_eq!(session.title.as_deref(), Some("このフォルダで echo claude-ok > claude.txt を実行して。ほかには何もしないで。"));
         assert_eq!(session.turns.len(), 1);
         assert_eq!(session.turns[0].status, TurnStatus::Completed);
@@ -1593,6 +1768,8 @@ mod tests {
             event: AgentEvent::TurnReverted { before_turn_id: ids[0].clone(), native_session_id: Some(new_id.into()) },
         }, None).unwrap();
         let rewound = replay(&home, id).unwrap();
+        assert!(history.refresh().unwrap());
+        assert_eq!(history.snapshot(None).0, rewound);
         assert!(rewound.turns.is_empty());
         assert_eq!(rewound.id.0, new_id);
         assert!(turn_ids(&home, id).is_empty());

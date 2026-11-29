@@ -84,6 +84,13 @@ impl MarkdownCache {
         }
     }
 
+    pub(crate) fn retain_turns(&mut self, keep: impl Fn(u32) -> bool) {
+        if self.models.keys().any(|&(turn, _)| !keep(turn)) {
+            self.generation += 1;
+            self.models.retain(|&(turn, _), _| keep(turn));
+        }
+    }
+
     pub(crate) fn display_text(
         &self,
         thread: &ThreadKey,

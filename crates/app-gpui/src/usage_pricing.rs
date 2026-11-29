@@ -34,10 +34,22 @@ struct Quote {
     id: String,
     model: Option<String>,
     tier: Option<String>,
-    usage: Vec<(Option<TokenUsage>, Vec<ReportedUsage>)>,
+    turns: Vec<TurnQuote>,
     prefs: ModelPrefs,
     rates: Option<Arc<Value>>,
-    price: Option<f64>,
+}
+
+struct TurnQuote {
+    usage: Option<TokenUsage>,
+    reported: Vec<ReportedUsage>,
+    cumulative: CumulativePrice,
+}
+
+#[derive(Clone, Copy)]
+enum CumulativePrice {
+    Empty,
+    Known(f64),
+    Unknown,
 }
 
 impl PriceMemo {
@@ -45,48 +57,54 @@ impl PriceMemo {
         let rates = rates();
         let model = &session.model.model;
         let tier = &session.model.service_tier;
-        if let Some(last) = &self.last {
+        let reusable = self.last.as_ref().is_some_and(|last| {
             let same_rates = match (&last.rates, &rates) {
                 (Some(before), Some(after)) => Arc::ptr_eq(before, after),
                 (None, None) => true,
                 _ => false,
             };
-            if last.id == session.id.0 && &last.model == model && &last.tier == tier
-                && last.prefs == prefs && same_rates && last.usage.len() == session.turns.len()
-                && last.usage.iter().zip(&session.turns).all(|((usage, reported), turn)| {
-                    usage == &turn.usage && reported == &turn.reported_usage
-                })
-            {
-                return last.price;
-            }
-        }
-        let price = price(session, &prefs, rates.as_deref());
-        self.last = Some(Quote {
-            id: session.id.0.clone(), model: model.clone(), tier: tier.clone(),
-            usage: session.turns.iter().map(|turn| (turn.usage.clone(), turn.reported_usage.clone())).collect(),
-            prefs, rates, price,
+            last.id == session.id.0 && &last.model == model && &last.tier == tier
+                && last.prefs == prefs && same_rates
         });
-        price
+        if !reusable {
+            self.last = Some(Quote {
+                id: session.id.0.clone(), model: model.clone(), tier: tier.clone(),
+                turns: Vec::new(), prefs, rates,
+            });
+        }
+        let quote = self.last.as_mut().unwrap();
+        let unchanged = quote.turns.iter().zip(&session.turns)
+            .take_while(|(cached, turn)| cached.usage == turn.usage && cached.reported == turn.reported_usage)
+            .count();
+        quote.turns.truncate(unchanged);
+        let mut cumulative = quote.turns.last().map_or(CumulativePrice::Empty, |turn| turn.cumulative);
+        for turn in &session.turns[unchanged..] {
+            for (model, usage, reported) in hisyocode_core::usage::turn_usage_parts(turn, model.as_deref()) {
+                if matches!(cumulative, CumulativePrice::Unknown) {
+                    break;
+                }
+                let cost = model.and_then(|model| hisyocode_core::usage::price_usage(
+                    quote.rates.as_deref(), model, &usage, tier.as_deref(), &quote.prefs, reported,
+                ));
+                cumulative = match (cumulative, cost) {
+                    (CumulativePrice::Known(total), Some(cost)) => CumulativePrice::Known(total + cost),
+                    (CumulativePrice::Empty, Some(cost)) => CumulativePrice::Known(cost),
+                    _ => CumulativePrice::Unknown,
+                };
+            }
+            quote.turns.push(TurnQuote {
+                usage: turn.usage.clone(), reported: turn.reported_usage.clone(), cumulative,
+            });
+        }
+        match cumulative {
+            CumulativePrice::Known(cost) => Some(cost),
+            _ => None,
+        }
     }
 }
 
 pub(crate) fn rates() -> Option<Arc<Value>> {
     RATES.lock().unwrap_or_else(|error| error.into_inner()).clone()
-}
-
-fn price(session: &Session, prefs: &ModelPrefs, rates: Option<&Value>) -> Option<f64> {
-    use hisyocode_core::usage::{price_usage, turn_usage_parts};
-    let model = session.model.model.as_deref();
-    let tier = session.model.service_tier.as_deref();
-    let mut total = 0.0;
-    let mut found = false;
-    for turn in &session.turns {
-        for (model, usage, reported) in turn_usage_parts(turn, model) {
-            total += price_usage(rates, model?, &usage, tier, prefs, reported)?;
-            found = true;
-        }
-    }
-    found.then_some(total)
 }
 
 fn refresh() {
@@ -139,4 +157,51 @@ fn write_cache(path: &PathBuf, bytes: &[u8]) {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::{AgentEvent, ThreadEvent, ThreadId};
+    use hisyocode_core::event_replay::{self, History};
+
+    #[test]
+    fn incremental_price_survives_eviction_replacement_and_revert() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "price-test";
+        let mut seq = 0;
+        let mut append = |event| {
+            seq += 1;
+            event_replay::append(home.path(), &ThreadEvent {
+                thread_id: ThreadId(id.into()), seq, at_ms: seq, event,
+            }).unwrap();
+        };
+        let prefs: ModelPrefs = serde_json::from_value(serde_json::json!({
+            "prices": {"fixture-price": {"input": "1", "output": "2"}}
+        })).unwrap();
+        append(AgentEvent::Started { native_session_id: id.into(), model: "fixture-price".into() });
+        let usage = |input| AgentEvent::Usage { usage: TokenUsage { input, ..Default::default() } };
+        for index in 0..8 {
+            append(AgentEvent::TurnStarted { turn_id: index.to_string() });
+            append(usage(1_000_000));
+        }
+        let mut history = History::new(home.path(), id);
+        history.refresh().unwrap();
+        history.set_window(0..0).unwrap();
+        let (session, stubs) = history.snapshot(None);
+        assert!(stubs.contains_key(&0));
+        let mut memo = PriceMemo::default();
+        assert_eq!(memo.get(&session, prefs.clone()), Some(8.));
+
+        append(usage(2_000_000));
+        history.refresh().unwrap();
+        history.set_window(0..2).unwrap();
+        assert_eq!(memo.get(&history.snapshot(None).0, prefs.clone()), Some(9.));
+
+        append(AgentEvent::TurnReverted { before_turn_id: "5".into(), native_session_id: None });
+        history.refresh().unwrap();
+        let (session, _) = history.snapshot(None);
+        assert_eq!(session.usage.input, 5_000_000);
+        assert_eq!(memo.get(&session, prefs), Some(5.));
+    }
 }

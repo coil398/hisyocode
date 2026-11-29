@@ -23,6 +23,7 @@ serde_json.workspace = true
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
 
 # macOS では Metal シェーダーを実行時に組む。ビルドに Xcode 本体（metal コンパイラ）を要らなくする。
 [target.'cfg(target_os = "macos")'.dependencies]

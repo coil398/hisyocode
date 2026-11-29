@@ -1551,9 +1551,10 @@ impl RootView {
 
     pub(crate) fn refresh_find(&mut self) {
         let _span = ui_diagnostics::span("transcript.find");
+        let archived = self.archived_find_hits().to_vec();
         let cache = self.markdown_cache.borrow();
         let visible = self.find.open.then_some(&*cache);
-        self.find.refresh_with_cache(self.list.selected_session(), visible);
+        self.find.refresh_with_archived(self.list.selected_session(), visible, archived);
     }
 
     fn on_window_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -1699,10 +1700,10 @@ impl RootView {
             .find(|row| row.id.0 == provider)
             .map(|row| row.capabilities)
             .unwrap_or_else(Capabilities::none);
-        let session = self
-            .list
-            .selected_session_mut()
-            .ok_or_else(|| "未選択".to_string())?;
+        let selected = self.list.selected_session().ok_or("未選択")?;
+        // The edit can fall back to an earlier user turn and operates on the full transcript.
+        let mut full = self.owned_history_for(selected);
+        let session = full.as_mut().or_else(|| self.list.selected_session_mut()).ok_or("未選択")?;
         let got = hisyocode_core::edit::from_turn(session, turn, caps, &provider)?;
         self.composer.set_draft(got.text);
         self.focus = Focus::Composer;
@@ -1717,7 +1718,9 @@ impl RootView {
         let mut source = self.composer.draft.clone();
         if source.trim().is_empty() {
             let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
-            let turn = session.turns.iter().map(|item| item.index).max().unwrap_or(0);
+            let full = self.owned_history_for(session);
+            let session = full.as_ref().unwrap_or(session);
+            let turn = session.turns.last().map_or(0, |turn| turn.index);
             let (_, text) = hisyocode_core::edit::user_text(session, turn)?;
             source = text;
         }
@@ -2373,20 +2376,18 @@ impl RootView {
     }
 
     fn cite_current(&mut self) -> Result<(), String> {
+        let selected = self.list.selected_session().ok_or("未選択")?;
+        let full = self.owned_history_for(selected);
+        let session = full.as_ref().unwrap_or(selected);
         if let Some(hit) = self.find.current() {
-            if let Some(session) = self.list.selected_session() {
-                if let Some(turn) = session.turns.iter().find(|turn| turn.index == hit.turn) {
-                    if let Some(item) = turn.items.get(hit.item) {
-                        if let Some(text) = session_list::item_text(item) {
-                            self.composer.cite(&text);
-                            self.focus = Focus::Composer;
-                            return Ok(());
-                        }
-                    }
-                }
+            if let Some(text) = session.turns.iter().find(|turn| turn.index == hit.turn)
+                .and_then(|turn| turn.items.get(hit.item)).and_then(session_list::item_text)
+            {
+                self.composer.cite(&text);
+                self.focus = Focus::Composer;
+                return Ok(());
             }
         }
-        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
         let text = session
             .turns
             .iter()
@@ -3592,9 +3593,9 @@ impl RootView {
     }
 
     pub fn usage_banner(&self) -> Option<&'static str> {
-        self.list
-            .selected_session()
-            .and_then(|session| usage_limited(session).then_some("要対応 · 利用上限"))
+        (self.list.selected_session().is_some_and(usage_limited)
+            || self.history_stubs().is_some_and(|stubs| stubs.values().any(|turn| turn.usage_limited)))
+            .then_some("要対応 · 利用上限")
     }
 
     pub(crate) fn frame_data(&self) -> &refresh::FrameData {
@@ -4012,7 +4013,8 @@ impl RootView {
             .find_thread(&session.id.0)
             .ok_or_else(|| "起動中のセッションだけで使える".to_string())?;
         let instructions = hisyocode_core::titles::load_instructions(&hisyocode_core::sys::home_dir());
-        let prompt = hisyocode_core::titles::request_prompt(session, &instructions);
+        let full = self.owned_history_for(session);
+        let prompt = hisyocode_core::titles::request_prompt(full.as_ref().unwrap_or(session), &instructions);
         self.live.send_to(&thread_id, &prompt)?;
         self.last_copied = Some("タイトルの再生成を依頼した".into());
         self.fill.note("タイトルの再生成を依頼した");
@@ -4987,6 +4989,13 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript.rows");
+        if let [session_list::TranscriptRow::History(pos)] = rows {
+            let stub = self.history_stubs().and_then(|stubs| stubs.get(pos));
+            let theme = Theme::current();
+            return div().min_h(px(56.)).text_color(rgb(theme.fg[2]))
+                .child(SharedString::from(stub.and_then(|stub| stub.title.clone()).unwrap_or_default()))
+                .into_any_element();
+        }
         let Some(session) = self.transcript_session() else {
             return div().into_any_element();
         };
@@ -5014,12 +5023,18 @@ impl RootView {
         };
         let thread_key = ThreadKey::of(session);
         let cache = self.markdown_cache.borrow();
+        let stubs = self.history_stubs();
         let finding =
             self.remote_selected.is_none() && self.find.open && !self.find.query.trim().is_empty();
         rows.iter()
             .map(|row| {
                 let mut hasher = DefaultHasher::new();
                 match row {
+                    session_list::TranscriptRow::History(pos) => {
+                        pos.hash(&mut hasher);
+                        stubs.and_then(|stubs| stubs.get(pos))
+                            .and_then(|stub| stub.title.as_ref()).hash(&mut hasher);
+                    }
                     session_list::TranscriptRow::Item(turn_index, item_index) => {
                         let turn = &session.turns[*turn_index];
                         let key = (turn.index, *item_index);
@@ -5134,12 +5149,37 @@ impl RootView {
         }
     }
 
+    fn prefetch_detail_history(&mut self, hit: Option<(u32, usize)>, cx: &mut Context<Self>) {
+        let Some(stubs) = self.history_stubs() else { return };
+        if let Some((turn, _)) = hit.filter(|hit| Some(*hit) != self.detail_list_hit) {
+            let pos = turn as usize;
+            if stubs.contains_key(&pos) {
+                self.request_history_window(pos.saturating_sub(2)..pos.saturating_add(3), cx);
+                return;
+            }
+        }
+        let top = self.detail_list.logical_scroll_top().item_ix;
+        if top >= self.detail_list.item_count() {
+            self.request_history_window(0..0, cx);
+            return;
+        }
+        let first = top.saturating_sub(1);
+        let Some(row) = self.detail_rows.get(first) else { return };
+        let bottom = self.detail_list.viewport_bounds().bottom();
+        let last = (first..self.detail_rows.len()).take_while(|&ix|
+            ix == first || self.detail_list.bounds_for_item(ix + 1).is_some_and(|bounds| bounds.top() < bottom)
+        ).last().unwrap_or(first);
+        let from = row.turn_pos().saturating_sub(2);
+        let to = self.detail_rows[last].turn_pos().saturating_add(3);
+        self.request_history_window(from..to, cx);
+    }
+
     fn render_detail(&mut self, content_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript");
         let key = self.displayed_key();
         let hit = self.transcript_hit();
         let rows = self.transcript_session().map_or_else(Vec::new, |session| {
-            session_list::transcript_rows(session, self.expand_all_tools, hit, &self.work_log_expansion)
+            session_list::windowed_rows(session, self.expand_all_tools, hit, &self.work_log_expansion, self.history_stubs())
         });
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .track_focus(&self.transcript_focus(cx)).tab_group()
@@ -5149,7 +5189,9 @@ impl RootView {
         // Keep the same scroll container for this thread once it has grown into a list.
         let offset: f32 = self.detail_scroll.offset().y.into();
         let max: f32 = self.detail_scroll.max_offset().height.into();
-        let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key);
+        let windowed = self.history_stubs().is_some();
+        let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key)
+            || self.history_stubs().is_some_and(|stubs| !stubs.is_empty());
         let stamps = if virtualized {
             self.detail_row_stamps(&rows, hit)
         } else {
@@ -5173,6 +5215,22 @@ impl RootView {
                 }
             } else if rows_changed {
                 let old = &self.detail_rows;
+                let top = self.detail_list.logical_scroll_top();
+                let restore = windowed.then(|| {
+                    let previous = old.get(top.item_ix.checked_sub(1)?)?;
+                    let pos = previous.turn_pos();
+                    let first = rows.partition_point(|row| row.turn_pos() < pos);
+                    let tail = rows.get(first..)?;
+                    if tail.first()?.turn_pos() != pos {
+                        return None;
+                    }
+                    let same = tail.iter().take_while(|row| row.turn_pos() == pos)
+                        .position(|row| row.same_slot(previous));
+                    Some(gpui::ListOffset {
+                        item_ix: first + same.unwrap_or(0) + 1,
+                        offset_in_item: same.map_or(px(0.), |_| top.offset_in_item),
+                    })
+                }).flatten();
                 let prefix = old.iter().zip(&rows).take_while(|(a, b)| a.same_slot(b)).count();
                 let suffix = if prefix < old.len() || prefix < rows.len() {
                     let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
@@ -5182,6 +5240,9 @@ impl RootView {
                 } else {
                     0
                 };
+                if let Some(top) = restore {
+                    self.detail_list.scroll_to(top);
+                }
                 for index in 0..prefix {
                     if self.detail_row_stamps.get(index) != stamps.get(index) {
                         Self::invalidate_detail_list_row(&self.detail_list, index + 1);
@@ -5213,14 +5274,19 @@ impl RootView {
                 self.detail_row_stamps = stamps;
             }
             if hit != self.detail_list_hit {
-                self.detail_list_hit = hit;
                 if let Some(hit) = hit {
                     if let Some(index) = self.transcript_session().and_then(|session|
                         self.detail_rows.iter().position(|row| row.matches(session, hit)))
                     {
                         self.detail_list.scroll_to(gpui::ListOffset { item_ix: index + 1, offset_in_item: px(0.) });
+                        self.detail_list_hit = Some(hit);
                     }
+                } else {
+                    self.detail_list_hit = None;
                 }
+            }
+            if windowed {
+                self.prefetch_detail_history(hit, cx);
             }
             self.detail_follow.keep_offset.set(false);
             away = self.detail_list.logical_scroll_top().item_ix < self.detail_list.item_count();
@@ -6632,6 +6698,7 @@ impl Render for RootView {
         self.sidebar.sync_clock();
         self.refresh_usage(cx);
         self.refresh_detail(cx);
+        self.refresh_palette_history(cx);
         Theme::set_light(self.settings.light);
         Theme::set_preset(self.settings.theme_preset);
         self.open_pending_folder(cx);

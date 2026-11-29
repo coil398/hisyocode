@@ -38,7 +38,11 @@ pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_c
 }
 
 pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<(Session, bool)> {
-    let mut session = event_replay::replay_with_supervisor(home, id, supervisor).ok()?;
+    let session = event_replay::replay_with_supervisor(home, id, supervisor).ok()?;
+    Some(finish_owned_thread(home, id, session))
+}
+
+pub(super) fn finish_owned_thread(home: &Path, id: &str, mut session: Session) -> (Session, bool) {
     if session.title.is_none() {
         session.title = hisyocode_core::titles::suggest(&session);
     }
@@ -63,7 +67,7 @@ pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyo
     let reconnectable = session.id.0 != id && session.cwd.is_some()
         && matches!(runtime_name(&session.agent), "agy" | "opencode" | "grok" | "cursor" | "devin");
     session.id.0 = id.to_owned();
-    Some((session, reconnectable))
+    (session, reconnectable)
 }
 
 pub struct SessionList {
@@ -101,10 +105,6 @@ impl SessionList {
             Some((loaded, detail)) if *loaded == index => Some(detail),
             _ => self.sessions.get(index),
         }
-    }
-
-    pub(crate) fn selected_summary(&self) -> Option<&Session> {
-        self.sessions.get(self.selected?)
     }
 
     pub fn selected_session_mut(&mut self) -> Option<&mut Session> {
@@ -196,6 +196,7 @@ pub(crate) enum TranscriptRow {
     WorkLog { turn: usize, range: Range<usize>, open: bool },
     WorkMore { turn: usize, start: usize, hidden: usize },
     WorkItem(usize, usize),
+    History(usize),
 }
 
 impl TranscriptRow {
@@ -208,6 +209,14 @@ impl TranscriptRow {
             (Self::WorkMore { turn, start, .. }, Self::WorkMore { turn: other_turn, start: other_start, .. }) =>
                 turn == other_turn && start == other_start,
             _ => self == other,
+        }
+    }
+
+    pub(crate) fn turn_pos(&self) -> usize {
+        match self {
+            Self::Item(turn, _) | Self::WorkItem(turn, _) | Self::History(turn)
+            | Self::Attachments { turn, .. } | Self::WorkLog { turn, .. }
+            | Self::WorkMore { turn, .. } => *turn,
         }
     }
 
@@ -233,8 +242,24 @@ pub(crate) fn transcript_rows(
     find_hit: Option<(u32, usize)>,
     work_log_expansion: &BTreeMap<(u32, usize), WorkLogExpansion>,
 ) -> Vec<TranscriptRow> {
+    windowed_rows(session, expand_all, find_hit, work_log_expansion, None)
+}
+
+pub(super) fn windowed_rows(
+    session: &Session,
+    expand_all: bool,
+    find_hit: Option<(u32, usize)>,
+    work_log_expansion: &BTreeMap<(u32, usize), WorkLogExpansion>,
+    stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>,
+) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
     for (turn_index, turn) in session.turns.iter().enumerate() {
+        if let Some(stub) = stubs.and_then(|stubs| stubs.get(&turn_index)) {
+            if stub.items != 0 {
+                rows.push(TranscriptRow::History(turn_index));
+            }
+            continue;
+        }
         for segment in timeline_segments(&turn.items) {
             match segment {
                 TimelineSegment::Item(index) => rows.push(TranscriptRow::Item(turn_index, index)),
@@ -336,6 +361,7 @@ pub(crate) fn render_rows(
                     move |root| root.show_all_work_log_entries(key),
                 ))
             }
+            TranscriptRow::History(_) => unreachable!("history placeholders are rendered by the virtual list"),
             TranscriptRow::WorkItem(turn_index, index) => {
                 let turn = &session.turns[*turn_index];
                 let index = *index;
@@ -1624,6 +1650,117 @@ impl Render for SessionList {
 
 #[cfg(test)]
 mod tool_filter_tests {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    #[ignore]
+    fn measure_long_session_update() {
+        use hisyocode_core::{agent::AgentEvent, event_replay, events};
+        use std::fs;
+        use std::time::Instant;
+
+        fn allocated() -> usize {
+            #[repr(C)]
+            struct MallInfo {
+                arena: usize, ordblks: usize, smblks: usize, hblks: usize,
+                hblkhd: usize, usmblks: usize, fsmblks: usize, uordblks: usize,
+                fordblks: usize, keepcost: usize,
+            }
+            extern "C" { fn mallinfo2() -> MallInfo; }
+            let info = unsafe { mallinfo2() };
+            info.uordblks + info.hblkhd
+        }
+        fn report(label: &str, mut samples: [Vec<f64>; 4]) {
+            for values in &mut samples {
+                values.remove(0);
+                values.sort_by(f64::total_cmp);
+            }
+            eprintln!("{label} median_ms={:?} p95_ms={:?}",
+                samples.each_ref().map(|s| (s[14] + s[15]) / 2.0),
+                samples.each_ref().map(|s| s[28]));
+        }
+        let source = PathBuf::from(std::env::var_os("HISTORY_BENCH_HOME").unwrap());
+        let id = "h-22f4cab700000001";
+        let log = events::log_path(&source, id).unwrap();
+        let input_len = fs::metadata(&log).unwrap().len();
+        let home = tempfile::tempdir().unwrap();
+        let destination = events::log_path(home.path(), id).unwrap();
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::copy(log, &destination).unwrap();
+        if let Ok(meta) = fs::read(event_replay::meta_path(&source, id).unwrap()) {
+            fs::write(event_replay::meta_path(home.path(), id).unwrap(), meta).unwrap();
+        }
+        let mut samples = std::array::from_fn(|_| Vec::new());
+        let mut counts = (0, 0, 0);
+        let mut resident = 0;
+        for _ in 0..31 {
+            let memory = allocated();
+            let start = Instant::now();
+            let events = events::load(home.path(), id).unwrap();
+            let read = start.elapsed();
+            let meta = event_replay::load_meta(home.path(), id);
+            let session = event_replay::session_from_events(id, meta.as_ref(), &events);
+            let replay = start.elapsed();
+            let count = transcript_rows(&session, false, None, &BTreeMap::new()).len();
+            let rows = start.elapsed();
+            counts = (events.len(), session.turns.len(), count);
+            drop(events);
+            resident = allocated().saturating_sub(memory);
+            std::hint::black_box(&session);
+            for (samples, duration) in samples.iter_mut().zip([read, replay-read, rows-replay, rows]) {
+                samples.push(duration.as_secs_f64() * 1000.);
+            }
+        }
+        eprintln!("input_bytes={input_len} counts={counts:?} full_resident={resident}");
+        report("full", samples);
+
+        let (next, mut delta) = {
+            let records = events::load(home.path(), id).unwrap();
+            let mut sample = records.iter().rev().find(|event| {
+                matches!(&event.event, AgentEvent::Delta { text, .. } if !text.is_empty() && text.len() < 128)
+            }).unwrap().clone();
+            let last_turn = records.iter().rev().find_map(|event| match &event.event {
+                AgentEvent::TurnStarted { turn_id } => Some(turn_id),
+                _ => None,
+            }).unwrap();
+            if let AgentEvent::Delta { turn_id, .. } = &mut sample.event {
+                turn_id.clone_from(last_turn);
+            }
+            (records.last().unwrap().seq + 1, sample)
+        };
+        let memory = allocated();
+        let mut history = event_replay::History::new(home.path(), id);
+        let start = Instant::now();
+        history.refresh().unwrap();
+        let cold = start.elapsed();
+        let sidebar_resident = allocated().saturating_sub(memory);
+        history.set_window(0..0).unwrap();
+        let mut detail = history.snapshot(None);
+        std::hint::black_box(&detail);
+        let selected_resident = allocated().saturating_sub(memory);
+        let mut samples = std::array::from_fn(|_| Vec::new());
+        let mut delta_bytes = 0;
+        for seq in next..next + 31 {
+            delta.seq = seq;
+            let end = fs::metadata(&destination).unwrap().len();
+            events::append(home.path(), &delta).unwrap();
+            delta_bytes = fs::metadata(&destination).unwrap().len() - end;
+            let start = Instant::now();
+            assert!(history.refresh().unwrap());
+            let tail = start.elapsed();
+            detail = history.snapshot(None);
+            let snapshot = start.elapsed();
+            let rows = windowed_rows(&detail.0, false, None, &BTreeMap::new(), Some(&detail.1));
+            std::hint::black_box(rows);
+            let elapsed = start.elapsed();
+            for (samples, duration) in samples.iter_mut().zip([tail, snapshot-tail, elapsed-snapshot, elapsed]) {
+                samples.push(duration.as_secs_f64() * 1000.);
+            }
+        }
+        eprintln!("delta_bytes={delta_bytes} cold_ms={} sidebar_resident={sidebar_resident} selected_resident={selected_resident} stubs={}",
+            cold.as_secs_f64() * 1000., detail.1.len());
+        report("tail", samples);
+    }
+
     use super::*;
     use hisyocode_core::session::PlanStepStatus;
 

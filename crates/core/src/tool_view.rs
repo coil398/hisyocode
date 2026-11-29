@@ -46,7 +46,26 @@ impl Activity<'_> {
 
 /// Prefer a tool still in flight, then the last completed one, by update order.
 pub fn current_activity(turn: &Turn, range: Range<usize>) -> Option<Activity<'_>> {
-    let mut latest: Option<(_, &TurnItem, _)> = None;
+    let (index, running) = latest_activity_item(turn, range)?;
+    let item = &turn.items[index];
+    let operation_override = turn.tool_updates.get(&index).and_then(|update| update.operation);
+    let (operation, target) = match item {
+        TurnItem::Command { command, .. } => (Operation::Command, command.as_str().into()),
+        TurnItem::FileChange { path, .. } => (Operation::Edit, path.to_string_lossy()),
+        TurnItem::McpCall { server, tool } => (Operation::Tool, format!("{server} / {tool}").into()),
+        TurnItem::OtherTool { name } => {
+            // Older ACP logs stored the read location as an untyped tool title.
+            let is_path = name.starts_with(['/', '\\']) || name.starts_with("<home>/")
+                || name.as_bytes().get(1..3).is_some_and(|prefix| matches!(prefix, b":\\" | b":/"));
+            (if is_path { Operation::Read } else { Operation::Tool }, name.as_str().into())
+        }
+        _ => return None,
+    };
+    Some(Activity { operation: operation_override.unwrap_or(operation), target, running })
+}
+
+pub(crate) fn latest_activity_item(turn: &Turn, range: Range<usize>) -> Option<(usize, bool)> {
+    let mut latest = None;
     for (offset, item) in turn.items.get(range.clone())?.iter().enumerate() {
         let index = range.start + offset;
         if !is_tool(item) {
@@ -62,24 +81,11 @@ pub fn current_activity(turn: &Turn, range: Range<usize>) -> Option<Activity<'_>
             continue;
         }
         let rank = (running, update.is_some(), update.map_or(index, |update| update.order), index);
-        if latest.as_ref().is_none_or(|(previous, ..)| rank > *previous) {
-            latest = Some((rank, item, update.and_then(|update| update.operation)));
+        if latest.is_none_or(|previous| rank > previous) {
+            latest = Some(rank);
         }
     }
-    let (rank, item, operation_override) = latest?;
-    let (operation, target) = match item {
-        TurnItem::Command { command, .. } => (Operation::Command, command.as_str().into()),
-        TurnItem::FileChange { path, .. } => (Operation::Edit, path.to_string_lossy()),
-        TurnItem::McpCall { server, tool } => (Operation::Tool, format!("{server} / {tool}").into()),
-        TurnItem::OtherTool { name } => {
-            // Older ACP logs stored the read location as an untyped tool title.
-            let is_path = name.starts_with(['/', '\\']) || name.starts_with("<home>/")
-                || name.as_bytes().get(1..3).is_some_and(|prefix| matches!(prefix, b":\\" | b":/"));
-            (if is_path { Operation::Read } else { Operation::Tool }, name.as_str().into())
-        }
-        _ => return None,
-    };
-    Some(Activity { operation: operation_override.unwrap_or(operation), target, running: rank.0 })
+    latest.map(|(running, _, _, index)| (index, running))
 }
 
 pub fn activity_counts(turn: &Turn) -> (usize, usize) {

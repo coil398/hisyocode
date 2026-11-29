@@ -680,7 +680,14 @@ impl RootView {
         let agy_children: Vec<_> = agy.children.iter()
             .filter(|child| known_ids.insert(child.id.as_str()))
             .collect();
-        let reports: Vec<_> = subagents::reports(parent)
+        let stubs = self.history_stubs();
+        let reports: Vec<_> = parent.turns.iter().enumerate().flat_map(|(pos, turn)| {
+            stubs.and_then(|stubs| stubs.get(&pos)).into_iter().flat_map(|stub| &stub.reports)
+                .chain(turn.items.iter().filter_map(|item| match item {
+                    TurnItem::ProviderSubagent(report) => Some(report),
+                    _ => None,
+                }))
+        })
             .filter(|report| !known_ids.contains(report.id.as_str()))
             .collect();
         if children.is_empty() && reports.is_empty() && agy_children.is_empty() {

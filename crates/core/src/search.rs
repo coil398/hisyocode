@@ -222,6 +222,14 @@ pub fn search_in(
     now: u64,
     store: Option<&MetaStore>,
 ) -> Results {
+    search_in_with(sessions, query, recent, now, store, |_| None)
+}
+
+/// Load conversation text only for sessions that need a message lookup.
+pub fn search_in_with(
+    sessions: &[Session], query: &Query, recent: &Recents, now: u64, store: Option<&MetaStore>,
+    load: impl Fn(&Session) -> Option<Session>,
+) -> Results {
     if query.terms.is_empty() {
         return Results {
             metadata: Vec::new(),
@@ -241,7 +249,8 @@ pub fn search_in(
                 field,
             });
         } else if messages_ok {
-            if let Some(field) = match_message(session, query) {
+            let content = load(session);
+            if let Some(field) = match_message(content.as_ref().unwrap_or(session), query) {
                 messages.push(Found {
                     session: index,
                     field,
@@ -559,11 +568,15 @@ pub struct SessionHit {
 
 /// 選択中スレッドの会話・コマンド出力・差分要約から、クエリに合う項目をすべて返す。
 pub fn hits_in_session(session: &Session, query: &Query) -> Vec<SessionHit> {
+    hits_in_turns(&session.turns, query)
+}
+
+pub(crate) fn hits_in_turns(turns: &[crate::session::Turn], query: &Query) -> Vec<SessionHit> {
     if query.terms.is_empty() {
         return Vec::new();
     }
     let mut hits = Vec::new();
-    for turn in &session.turns {
+    for turn in turns {
         for (item, entry) in turn.items.iter().enumerate() {
             let Some(text) = searchable_text(entry) else {
                 continue;
