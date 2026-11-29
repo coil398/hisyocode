@@ -2243,7 +2243,7 @@ mod owned_watch_tests {
             at_ms: 121,
             event: AgentEvent::Item {
                 turn_id: "turn-39".into(), item_id: "late-reply".into(), phase: ItemPhase::Completed,
-                kind: ItemKind::AssistantMessage, text: "late reply".into(),
+                kind: ItemKind::AgentMessage, text: "late reply".into(),
                 exit_code: None, outcome: None,
             },
         }).unwrap();

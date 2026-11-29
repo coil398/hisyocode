@@ -1803,7 +1803,7 @@ mod tool_filter_tests {
             let meta = event_replay::load_meta(home.path(), id);
             let session = event_replay::session_from_events(id, meta.as_ref(), &events);
             let replay = start.elapsed();
-            let count = transcript_rows(&session, false, None, &BTreeMap::new()).len();
+            let count = transcript_rows(&session, false, None, None).len();
             let rows = start.elapsed();
             counts = (events.len(), session.turns.len(), count);
             drop(events);
@@ -1852,7 +1852,7 @@ mod tool_filter_tests {
             let tail = start.elapsed();
             detail = history.snapshot(None);
             let snapshot = start.elapsed();
-            let rows = windowed_rows(&detail.0, false, None, &BTreeMap::new(), Some(&detail.1));
+            let rows = windowed_rows(&detail.0, false, None, None, Some(&detail.1));
             std::hint::black_box(rows);
             let elapsed = start.elapsed();
             for (samples, duration) in samples.iter_mut().zip([tail, snapshot-tail, elapsed-snapshot, elapsed]) {

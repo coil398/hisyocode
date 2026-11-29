@@ -366,14 +366,11 @@ impl RootView {
             }))
     }
     fn resource_thread_title<'a>(&'a self, agent: &'a AgentProcess) -> Option<&'a str> {
-        let id = agent
-            .native_session_id
-            .as_deref()
-            .unwrap_or_else(|| agent.thread.as_str());
         self.list
             .sessions
             .iter()
-            .find(|session| session.id.0 == id)
+            .find(|session| session.id.0 == agent.thread.as_str()
+                || agent.native_session_id.as_deref() == Some(session.id.0.as_str()))
             .map(|session| self.presented_title(session))
             .or(agent.title.as_deref())
     }
