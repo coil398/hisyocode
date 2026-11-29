@@ -7412,7 +7412,7 @@ impl Render for RootView {
             self.refresh_provider_status(cx);
         }
         self.sync_empty_composer();
-        self.sync_webview_state();
+        self.sync_webview_state(window, cx);
         self.sidebar.sync_clock();
         self.refresh_usage(cx);
         self.refresh_detail(cx);

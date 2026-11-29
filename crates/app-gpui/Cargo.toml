@@ -28,6 +28,8 @@ tempfile = "3"
 # macOS では Metal シェーダーを実行時に組む。ビルドに Xcode 本体（metal コンパイラ）を要らなくする。
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { workspace = true, features = ["runtime_shaders"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSView", "NSWindow"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

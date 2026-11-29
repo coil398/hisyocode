@@ -1,8 +1,13 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{px, Bounds, Pixels, Window};
+use gpui::{px, App, Bounds, Pixels, WeakEntity, Window};
+use hisyocode_core::{dlog, sidebar_plugins};
+
+use crate::root::RootView;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WebBounds {
@@ -23,10 +28,55 @@ impl WebBounds {
     }
 }
 
-struct PluginWebView {
+#[derive(Clone, PartialEq)]
+struct Placement {
+    id: String,
     url: String,
+    bounds: WebBounds,
+    bg_color: u32,
+}
+
+enum Command {
+    Navigate(String),
+    Reload,
+    Back,
+    Forward,
+    Remove,
+}
+
+#[derive(Default)]
+struct Pending {
+    placement: Option<Placement>,
+    commands: Vec<(String, Command)>,
+    dirty: bool,
+    scheduled: bool,
+}
+
+impl Pending {
+    fn place(&mut self, placement: Option<Placement>) {
+        if self.placement != placement {
+            self.placement = placement;
+            self.dirty = true;
+        }
+    }
+
+    fn schedule(&mut self) -> bool {
+        if !self.dirty || self.scheduled {
+            return false;
+        }
+        self.scheduled = true;
+        true
+    }
+
+    fn command(&mut self, id: &str, command: Command) {
+        self.commands.push((id.to_owned(), command));
+        self.dirty = true;
+    }
+}
+
+struct PluginWebView {
     visible: bool,
-    last_bounds: Option<WebBounds>,
+    bounds: WebBounds,
     #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
     native: wry::WebView,
     #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
@@ -36,18 +86,25 @@ struct PluginWebView {
 }
 
 #[derive(Default)]
-pub(crate) struct WebViewHost {
-    data_dir: PathBuf,
+struct WebViews {
     active_id: Option<String>,
-    visible: bool,
     views: BTreeMap<String, PluginWebView>,
-    pending_urls: BTreeMap<String, String>,
-    nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
-    errors: BTreeMap<String, String>,
     #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
     context: Option<wry::WebContext>,
     #[cfg(all(windows, not(test)))]
     clipped_hwnd: Option<isize>,
+}
+
+#[derive(Default)]
+pub(crate) struct WebViewHost {
+    data_dir: PathBuf,
+    pending: Pending,
+    // The foreground task owns the views while calling native code, which may pump messages.
+    views: Option<WebViews>,
+    urls: BTreeMap<String, String>,
+    nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
+    errors: BTreeMap<String, &'static str>,
+    stopped: bool,
 }
 
 impl WebViewHost {
@@ -66,314 +123,478 @@ impl WebViewHost {
 
     #[cfg(test)]
     pub(crate) fn active_id(&self) -> Option<&str> {
-        self.active_id.as_deref()
+        self.views.as_ref()?.active_id.as_deref()
     }
 
     #[cfg(test)]
     pub(crate) fn is_visible(&self) -> bool {
-        self.visible
+        self.active_id()
+            .and_then(|id| self.views.as_ref()?.views.get(id))
+            .is_some_and(|view| view.visible)
     }
 
     pub(crate) fn current_url(&self, id: &str) -> Option<&str> {
-        self.pending_urls
-            .get(id)
-            .map(String::as_str)
-            .or_else(|| self.views.get(id).map(|v| v.url.as_str()))
+        self.urls.get(id).map(String::as_str)
     }
 
     #[cfg(test)]
     pub(crate) fn last_bounds(&self, id: &str) -> Option<WebBounds> {
-        self.views.get(id).and_then(|v| v.last_bounds)
+        self.views.as_ref()?.views.get(id).map(|view| view.bounds)
     }
 
-    pub(crate) fn error(&self, id: &str) -> Option<&str> {
-        self.errors.get(id).map(String::as_str)
+    pub(crate) fn error(&self, id: &str) -> Option<&'static str> {
+        self.errors.get(id).copied()
     }
 
     #[cfg(test)]
     pub(crate) fn has_view(&self, id: &str) -> bool {
-        self.views.contains_key(id)
+        self.views
+            .as_ref()
+            .is_some_and(|views| views.views.contains_key(id))
     }
 
-    pub(crate) fn sync_active(
-        &mut self,
-        id: &str,
-        url: &str,
-        bounds: Bounds<Pixels>,
-        window: &Window,
-        bg_color: u32,
-    ) {
-        if bounds.size.width <= px(1.) || bounds.size.height <= px(1.) {
-            self.hide_all();
-            return;
-        }
-        let rect = WebBounds::from_gpui(bounds);
-        let initial_url = self
-            .pending_urls
-            .remove(id)
-            .unwrap_or_else(|| url.to_owned());
-
-        for (other_id, entry) in &mut self.views {
-            if other_id != id && entry.visible {
-                entry.visible = false;
-                #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-                let _ = entry.native.set_visible(false);
-            }
-        }
-
-        self.active_id = Some(id.to_owned());
-
-        if let Some(entry) = self.views.get_mut(id) {
-            #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-            {
-                if entry.last_bounds != Some(rect) {
-                    if let Err(error) = entry.native.set_bounds(wry_rect(rect)) {
-                        hisyocode_core::dlog::err("webview.bounds", &error.to_string());
-                    }
-                    entry.last_bounds = Some(rect);
-                }
-                if !entry.visible {
-                    let _ = entry.native.set_visible(true);
-                    entry.visible = true;
-                }
-            }
-            #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
-            {
-                entry.last_bounds = Some(rect);
-                entry.visible = true;
-                let _ = (window, bg_color, initial_url);
-            }
-            self.visible = true;
-            return;
-        }
-
-        if self.errors.contains_key(id) {
-            self.visible = false;
-            return;
-        }
-
-        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-        {
-            #[cfg(windows)]
-            ensure_clip_children(window, &mut self.clipped_hwnd);
-
-            if self.context.is_none() {
-                if !self.data_dir.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(&self.data_dir);
-                    self.context = Some(wry::WebContext::new(Some(self.data_dir.clone())));
-                } else {
-                    self.context = Some(wry::WebContext::default());
-                }
-            }
-            let nav_updates = Arc::clone(&self.nav_updates);
-            let plugin_id = id.to_owned();
-            let bg = (
-                ((bg_color >> 16) & 0xff) as u8,
-                ((bg_color >> 8) & 0xff) as u8,
-                (bg_color & 0xff) as u8,
-                255,
-            );
-            let builder = wry::WebViewBuilder::new_with_web_context(
-                self.context.as_mut().expect("webview context"),
-            )
-            .with_url(&initial_url)
-            .with_bounds(wry_rect(rect))
-            .with_visible(true)
-            .with_focused(false)
-            .with_clipboard(true)
-            .with_background_color(bg)
-            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
-            .with_on_page_load_handler(move |_event, next_url| {
-                if next_url.starts_with("http://") || next_url.starts_with("https://") {
-                    if let Ok(mut guard) = nav_updates.lock() {
-                        guard.insert(plugin_id.clone(), next_url);
-                    }
-                }
-            });
-            match builder.build_as_child(window) {
-                Ok(native) => {
-                    self.errors.remove(id);
-                    self.views.insert(
-                        id.to_owned(),
-                        PluginWebView {
-                            url: initial_url,
-                            visible: true,
-                            last_bounds: Some(rect),
-                            native,
-                        },
-                    );
-                    self.visible = true;
-                }
-                Err(error) => {
-                    hisyocode_core::dlog::err("webview.build", &error.to_string());
-                    self.errors.insert(
-                        id.to_owned(),
-                        "アプリ内ブラウザを起動できない（WebView2 等を確認）".into(),
-                    );
-                    self.visible = false;
-                }
-            }
-        }
-
-        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
-        {
-            let _ = (window, bg_color);
-            self.errors.remove(id);
-            self.views.insert(
-                id.to_owned(),
-                PluginWebView {
-                    url: initial_url.clone(),
-                    visible: true,
-                    last_bounds: Some(rect),
-                    history: vec![initial_url],
-                    history_index: 0,
-                },
-            );
-            self.visible = true;
-        }
+    pub(crate) fn place(&mut self, id: &str, url: &str, bounds: Bounds<Pixels>, bg_color: u32) {
+        self.pending.place(
+            (bounds.size.width > px(1.) && bounds.size.height > px(1.)).then(|| Placement {
+                id: id.to_owned(),
+                url: url.to_owned(),
+                bounds: WebBounds::from_gpui(bounds),
+                bg_color,
+            }),
+        );
     }
 
     pub(crate) fn hide_all(&mut self) {
-        self.visible = false;
-        for entry in self.views.values_mut() {
-            if entry.visible {
-                entry.visible = false;
-                #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-                let _ = entry.native.set_visible(false);
-            }
-        }
+        self.pending.place(None);
     }
 
-    pub(crate) fn navigate(&mut self, id: &str, url: &str) -> Result<(), String> {
+    pub(crate) fn navigate(&mut self, id: &str, url: &str) {
         self.errors.remove(id);
-        self.pending_urls.remove(id);
-        let Some(entry) = self.views.get_mut(id) else {
-            self.pending_urls.insert(id.to_owned(), url.to_owned());
-            return Ok(());
-        };
-        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-        {
-            entry.native.load_url(url).map_err(|e| {
-                hisyocode_core::dlog::err("webview.load_url", &e.to_string());
-                "ページを開けない".to_string()
-            })?;
-            entry.url = url.to_owned();
-        }
-        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
-        {
-            entry.url = url.to_owned();
-            if entry.history.get(entry.history_index).map(String::as_str) != Some(url) {
-                entry.history.truncate(entry.history_index + 1);
-                entry.history.push(url.to_owned());
-                entry.history_index = entry.history.len() - 1;
-            }
-        }
-        Ok(())
+        self.urls.insert(id.to_owned(), url.to_owned());
+        self.pending.command(id, Command::Navigate(url.to_owned()));
     }
 
-    pub(crate) fn reload(&mut self, id: &str) -> Result<(), String> {
-        let had_error = self.errors.remove(id).is_some();
-        let Some(entry) = self.views.get_mut(id) else {
-            let _ = had_error;
-            return Ok(());
-        };
-        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-        {
-            entry.native.reload().map_err(|e| {
-                hisyocode_core::dlog::err("webview.reload", &e.to_string());
-                "再読み込みできない".to_string()
-            })?;
-        }
-        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
-        {
-            let _ = entry;
-        }
-        Ok(())
+    pub(crate) fn reload(&mut self, id: &str) {
+        self.errors.remove(id);
+        self.pending.command(id, Command::Reload);
     }
 
-    pub(crate) fn go_back(&mut self, id: &str) -> Result<(), String> {
-        let Some(entry) = self.views.get_mut(id) else {
-            return Ok(());
-        };
-        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-        {
-            entry
-                .native
-                .evaluate_script("window.history.back()")
-                .map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
-        {
-            if entry.history_index > 0 {
-                entry.history_index -= 1;
-                entry.url = entry.history[entry.history_index].clone();
-                if let Ok(mut guard) = self.nav_updates.lock() {
-                    guard.insert(id.to_owned(), entry.url.clone());
-                }
-            }
-        }
-        Ok(())
+    pub(crate) fn go_back(&mut self, id: &str) {
+        self.pending.command(id, Command::Back);
     }
 
-    pub(crate) fn go_forward(&mut self, id: &str) -> Result<(), String> {
-        let Some(entry) = self.views.get_mut(id) else {
-            return Ok(());
-        };
-        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
-        {
-            entry
-                .native
-                .evaluate_script("window.history.forward()")
-                .map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
-        {
-            if entry.history_index + 1 < entry.history.len() {
-                entry.history_index += 1;
-                entry.url = entry.history[entry.history_index].clone();
-                if let Ok(mut guard) = self.nav_updates.lock() {
-                    guard.insert(id.to_owned(), entry.url.clone());
-                }
-            }
-        }
-        Ok(())
+    pub(crate) fn go_forward(&mut self, id: &str) {
+        self.pending.command(id, Command::Forward);
     }
 
-    pub(crate) fn take_nav_updates(&mut self) -> Vec<(String, String)> {
-        let mut map = match self.nav_updates.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if map.is_empty() {
-            return Vec::new();
-        }
-        let updates: Vec<(String, String)> = std::mem::take(&mut *map).into_iter().collect();
-        drop(map);
-        for (id, url) in &updates {
-            if let Some(entry) = self.views.get_mut(id) {
-                entry.url = url.clone();
+    pub(crate) fn take_nav_updates(&mut self) -> BTreeMap<String, String> {
+        let mut updates = std::mem::take(
+            &mut *self
+                .nav_updates
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        );
+        updates.retain(|id, url| {
+            let Some(current) = self.urls.get_mut(id) else {
+                return false;
+            };
+            // A newer navigation requested by the UI takes precedence over a page-load event.
+            if self.pending.commands.iter().any(|(pending_id, command)| {
+                pending_id == id && matches!(command, Command::Navigate(_))
+            }) {
+                return false;
             }
-        }
+            current.clone_from(url);
+            true
+        });
         updates
     }
 
     pub(crate) fn remove(&mut self, id: &str) {
-        self.pending_urls.remove(id);
+        self.urls.remove(id);
         self.errors.remove(id);
-        if self.active_id.as_deref() == Some(id) {
-            self.active_id = None;
-            self.visible = false;
+        self.pending.command(id, Command::Remove);
+        if self.pending.placement.as_ref().is_some_and(|p| p.id == id) {
+            self.hide_all();
         }
-        self.views.remove(id);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.active_id = None;
-        self.visible = false;
-        self.pending_urls.clear();
-        self.errors.clear();
-        self.views.clear();
+        self.stopped = true;
+        self.pending = Pending::default();
+        self.views = None;
     }
+
+    pub(crate) fn schedule(
+        host: &Rc<RefCell<Self>>,
+        root: WeakEntity<RootView>,
+        window: &Window,
+        cx: &App,
+    ) {
+        {
+            let mut host = host.borrow_mut();
+            if host.stopped || !host.pending.schedule() {
+                return;
+            }
+        }
+
+        let host = Rc::downgrade(host);
+        let window = window.window_handle();
+        let mut app = cx.to_async();
+        // GPUI defer/on_next_frame callbacks still borrow App. A foreground task runs on the
+        // UI thread without that borrow, including while WebView2 waits and dispatches messages.
+        cx.foreground_executor()
+            .spawn(async move {
+                let Some(host) = host.upgrade() else {
+                    return;
+                };
+                let (mut views, placement, commands, data_dir, errors) = {
+                    let mut host = host.borrow_mut();
+                    if host.stopped {
+                        return;
+                    }
+                    host.pending.dirty = false;
+                    (
+                        host.views.take().unwrap_or_default(),
+                        host.pending.placement.clone(),
+                        std::mem::take(&mut host.pending.commands),
+                        host.data_dir.clone(),
+                        host.errors.clone(),
+                    )
+                };
+
+                views.apply(&host, commands, placement.as_ref(), data_dir, |p| {
+                    if host.borrow().pending.placement.as_ref() != Some(p) {
+                        return None;
+                    }
+                    let parent = window
+                        .update(&mut app, |_, window, cx| {
+                            let root = root.upgrade()?;
+                            root.read(cx)
+                                .can_show_webview(&p.id)
+                                .then(|| native_parent(window))
+                        })
+                        .ok()
+                        .flatten();
+                    if parent.is_none() {
+                        host.borrow_mut().hide_all();
+                    }
+                    parent
+                });
+
+                {
+                    let mut host = host.borrow_mut();
+                    if host.stopped {
+                        return;
+                    }
+                    host.views = Some(views);
+                    host.pending.scheduled = false;
+                }
+                let _ = window.update(&mut app, |_, window, cx| {
+                    let _ = root.update(cx, |root, cx| {
+                        let nav_changed = root.sync_webview_nav_updates();
+                        if nav_changed || host.borrow().errors != errors {
+                            cx.notify();
+                        }
+                        Self::schedule(&host, cx.weak_entity(), window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn report_error(&mut self, id: &str, operation: &str, detail: &str, message: &'static str) {
+        dlog::kv(
+            "webview.error",
+            &[("plugin", id), ("operation", operation), ("error", detail)],
+        );
+        self.errors.insert(id.to_owned(), message);
+    }
+}
+
+impl WebViews {
+    fn apply(
+        &mut self,
+        host: &RefCell<WebViewHost>,
+        commands: Vec<(String, Command)>,
+        placement: Option<&Placement>,
+        data_dir: PathBuf,
+        mut current_parent: impl FnMut(&Placement) -> Option<NativeParent>,
+    ) {
+        let placement = placement.filter(|p| current_parent(p).is_some());
+        self.active_id = placement.map(|p| p.id.clone());
+        self.views.retain(|id, view| {
+            if Some(id) == self.active_id.as_ref() {
+                return true;
+            }
+            if let Err(error) = view.set_visible(false) {
+                host.borrow_mut()
+                    .report_error(id, "hide", &error, "ブラウザを閉じられない");
+                return false;
+            }
+            true
+        });
+
+        for (id, command) in commands {
+            match command {
+                Command::Remove => {
+                    self.views.remove(&id);
+                    host.borrow_mut().errors.remove(&id);
+                    continue;
+                }
+                Command::Navigate(_) | Command::Reload => {
+                    host.borrow_mut().errors.remove(&id);
+                }
+                Command::Back | Command::Forward => {}
+            }
+            let Some(view) = self.views.get_mut(&id) else {
+                continue;
+            };
+            let nav_updates = Arc::clone(&host.borrow().nav_updates);
+            if let Err(error) = view.command(&id, command, &nav_updates) {
+                self.views.remove(&id);
+                host.borrow_mut()
+                    .report_error(&id, "navigation", &error, "ページを開けない");
+            }
+        }
+
+        let Some(placement) = placement else {
+            return;
+        };
+        let id = &placement.id;
+        if host.borrow().errors.contains_key(id) {
+            return;
+        }
+        if !self.views.contains_key(id) {
+            let Some(parent) = current_parent(placement) else {
+                return;
+            };
+            let (url, nav_updates) = {
+                let host = host.borrow();
+                (
+                    host.current_url(id).unwrap_or(&placement.url).to_owned(),
+                    Arc::clone(&host.nav_updates),
+                )
+            };
+            match self.create(&parent, data_dir, placement, &url, nav_updates) {
+                Ok(view) => {
+                    self.views.insert(id.clone(), view);
+                    host.borrow_mut().urls.entry(id.clone()).or_insert(url);
+                }
+                Err((operation, detail, message)) => {
+                    host.borrow_mut()
+                        .report_error(id, operation, &detail, message);
+                    return;
+                }
+            }
+        }
+
+        if let Some(view) = self.views.get_mut(id) {
+            let result = view
+                .set_bounds(placement.bounds)
+                .map_err(|error| ("bounds", error))
+                .and_then(|()| {
+                    view.set_visible(current_parent(placement).is_some())
+                        .map_err(|error| ("visibility", error))
+                });
+            if let Err((operation, error)) = result {
+                self.views.remove(id);
+                host.borrow_mut()
+                    .report_error(id, operation, &error, "ブラウザを表示できない");
+            }
+        }
+    }
+
+    fn create(
+        &mut self,
+        parent: &NativeParent,
+        data_dir: PathBuf,
+        placement: &Placement,
+        url: &str,
+        nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
+    ) -> Result<PluginWebView, (&'static str, String, &'static str)> {
+        let url = sidebar_plugins::validate_web_url(url)
+            .map_err(|message| ("url", message, "URL が正しくない"))?;
+        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+        {
+            let handle = parent
+                .as_ref()
+                .map_err(|error| ("parent", error.to_string(), "ブラウザを表示できない"))?;
+            #[cfg(windows)]
+            ensure_clip_children(handle, &mut self.clipped_hwnd)
+                .map_err(|error| ("parent.style", error, "ブラウザを表示できない"))?;
+
+            if self.context.is_none() && !data_dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(&data_dir).map_err(|error| {
+                    ("profile", error.to_string(), "ブラウザの保存先を開けない")
+                })?;
+            }
+            let context = self.context.get_or_insert_with(|| {
+                let data_dir = (!data_dir.as_os_str().is_empty()).then_some(data_dir);
+                wry::WebContext::new(data_dir)
+            });
+            let plugin_id = placement.id.clone();
+            let bg = (
+                ((placement.bg_color >> 16) & 0xff) as u8,
+                ((placement.bg_color >> 8) & 0xff) as u8,
+                (placement.bg_color & 0xff) as u8,
+                255,
+            );
+            dlog::kv("webview.create", &[("plugin", &placement.id)]);
+            let native = wry::WebViewBuilder::new_with_web_context(context)
+                .with_url(&url)
+                .with_bounds(wry_rect(placement.bounds))
+                .with_visible(false)
+                .with_focused(false)
+                .with_clipboard(true)
+                .with_background_color(bg)
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
+                .with_on_page_load_handler(move |_event, next_url| {
+                    if next_url.starts_with("http://") || next_url.starts_with("https://") {
+                        if let Ok(mut guard) = nav_updates.lock() {
+                            guard.insert(plugin_id.clone(), next_url);
+                        }
+                    }
+                })
+                .build_as_child(handle)
+                .map_err(|error| ("build", error.to_string(), "ブラウザを起動できない"))?;
+            Ok(PluginWebView {
+                visible: false,
+                bounds: placement.bounds,
+                native,
+            })
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
+        {
+            let _ = (parent, data_dir, nav_updates);
+            Ok(PluginWebView {
+                visible: false,
+                bounds: placement.bounds,
+                history: vec![url],
+                history_index: 0,
+            })
+        }
+    }
+}
+
+impl PluginWebView {
+    fn set_visible(&mut self, visible: bool) -> Result<(), String> {
+        if self.visible != visible {
+            #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+            self.native
+                .set_visible(visible)
+                .map_err(|error| error.to_string())?;
+            self.visible = visible;
+        }
+        Ok(())
+    }
+
+    fn set_bounds(&mut self, bounds: WebBounds) -> Result<(), String> {
+        if self.bounds != bounds {
+            #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+            self.native
+                .set_bounds(wry_rect(bounds))
+                .map_err(|error| error.to_string())?;
+            self.bounds = bounds;
+        }
+        Ok(())
+    }
+
+    fn command(
+        &mut self,
+        id: &str,
+        command: Command,
+        nav_updates: &Mutex<BTreeMap<String, String>>,
+    ) -> Result<(), String> {
+        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+        {
+            let _ = (id, nav_updates);
+            match command {
+                Command::Navigate(url) => self.native.load_url(&url),
+                Command::Reload => self.native.reload(),
+                Command::Back => self.native.evaluate_script("window.history.back()"),
+                Command::Forward => self.native.evaluate_script("window.history.forward()"),
+                Command::Remove => Ok(()),
+            }
+            .map_err(|error| error.to_string())
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
+        {
+            match command {
+                Command::Navigate(url) => {
+                    if self.history[self.history_index] != url {
+                        self.history.truncate(self.history_index + 1);
+                        self.history.push(url);
+                        self.history_index = self.history.len() - 1;
+                    }
+                    return Ok(());
+                }
+                Command::Back if self.history_index > 0 => self.history_index -= 1,
+                Command::Forward if self.history_index + 1 < self.history.len() => {
+                    self.history_index += 1;
+                }
+                _ => return Ok(()),
+            }
+            if let Ok(mut guard) = nav_updates.lock() {
+                guard.insert(id.to_owned(), self.history[self.history_index].clone());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+type NativeParent = Result<ParentHandle, raw_window_handle::HandleError>;
+
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+struct ParentHandle {
+    raw: raw_window_handle::RawWindowHandle,
+    #[cfg(target_os = "macos")]
+    _view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    #[cfg(target_os = "macos")]
+    _window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+fn native_parent(window: &Window) -> NativeParent {
+    let raw = raw_window_handle::HasWindowHandle::window_handle(window)?.as_raw();
+    #[cfg(windows)]
+    return Ok(ParentHandle { raw });
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{HandleError, RawWindowHandle};
+        let RawWindowHandle::AppKit(handle) = raw else {
+            return Err(HandleError::NotSupported);
+        };
+        // GPUI's handle points to a live NSView while the Window is borrowed.
+        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
+            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()) }
+                .ok_or(HandleError::Unavailable)?;
+        let window = view.window().ok_or(HandleError::Unavailable)?;
+        Ok(ParentHandle {
+            raw,
+            _view: view,
+            _window: window,
+        })
+    }
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+impl raw_window_handle::HasWindowHandle for ParentHandle {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        // The AppKit objects are retained by self. Win32 handles may be invalidated by the OS.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.raw) })
+    }
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
+struct NativeParent;
+
+#[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
+fn native_parent(_: &Window) -> NativeParent {
+    NativeParent
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
@@ -385,30 +606,35 @@ fn wry_rect(bounds: WebBounds) -> wry::Rect {
 }
 
 #[cfg(all(windows, not(test)))]
-fn ensure_clip_children(window: &Window, clipped: &mut Option<isize>) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
+fn ensure_clip_children(parent: &ParentHandle, clipped: &mut Option<isize>) -> Result<(), String> {
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_CLIPCHILDREN,
     };
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
+    let RawWindowHandle::Win32(win32) = parent.raw else {
+        return Err("expected a Win32 window".into());
     };
     let raw = win32.hwnd.get();
     if *clipped == Some(raw) {
-        return;
+        return Ok(());
     }
     let hwnd = raw as HWND;
     unsafe {
+        SetLastError(0);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if style == 0 && GetLastError() != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
         let flag = WS_CLIPCHILDREN as isize;
         if (style & flag) == 0 {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style | flag);
+            SetLastError(0);
+            if SetWindowLongPtrW(hwnd, GWL_STYLE, style | flag) == 0 && GetLastError() != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
         }
     }
     *clipped = Some(raw);
+    Ok(())
 }

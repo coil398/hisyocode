@@ -3009,6 +3009,8 @@ dependencies = [
  "hisyocode-core",
  "hisyocode-server",
  "image",
+ "objc2",
+ "objc2-app-kit",
  "pulldown-cmark",
  "raw-window-handle",
  "rustls",

@@ -1,9 +1,11 @@
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::panic::PanicHookInfo;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +17,57 @@ const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 static WRITE: Mutex<()> = Mutex::new(());
 static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn install_panic_hook() {
+    install_panic_hook_at(dir());
+}
+
+fn install_panic_hook_at(dir: PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        record_panic(&dir, info);
+        default_hook(info);
+    }));
+}
+
+fn record_panic(dir: &Path, info: &PanicHookInfo<'_>) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let pid = std::process::id();
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    let message = info.payload_as_str().unwrap_or("<non-string panic payload>");
+    let location = info.location().map_or_else(
+        || "<unknown>".into(),
+        |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+    );
+    let backtrace = Backtrace::force_capture();
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+
+    // A panic can interrupt logging itself or abort before any buffered output is flushed.
+    // Append a complete JSON line without taking the logger's locks or running log rotation.
+    let mut line = json!({
+        "kind": "panic", "at": now.as_millis(), "pid": pid, "thread": name,
+        "message": message, "location": location, "backtrace": backtrace.to_string(),
+    })
+    .to_string();
+    line.push('\n');
+    let log_path = dir.join(format!("{}.jsonl", day(now)));
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.sync_all();
+    }
+
+    let crash_path = dir.join(format!("crash-{}-{pid}.txt", now.as_nanos()));
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).create_new(true).open(crash_path) {
+        let _ = writeln!(
+            file,
+            "panic in {name} (pid {pid}) at {location}\n{message}\n\n{backtrace}"
+        );
+        let _ = file.sync_all();
+    }
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -152,7 +205,9 @@ pub(crate) fn feedback_tail(n: usize) -> String {
 
 fn feedback_log_line(line: &str) -> bool {
     serde_json::from_str::<Value>(line).is_ok_and(|entry| {
-        entry["kind"].as_str().is_some_and(|kind| !kind.starts_with("ime."))
+        entry["kind"].as_str().is_some_and(|kind| {
+            !matches!(kind, "panic" | "webview.error") && !kind.starts_with("ime.")
+        })
     })
 }
 
@@ -303,9 +358,11 @@ fn write_line(v: &Value) {
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = dir();
     let _ = fs::create_dir_all(&dir);
-    let path = dir.join(format!("{}.jsonl", day()));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let path = dir.join(format!("{}.jsonl", day(now)));
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{s}");
+        s.push('\n');
+        let _ = f.write_all(s.as_bytes());
     }
 }
 
@@ -325,24 +382,20 @@ fn now_ms() -> u128 {
 }
 
 #[cfg(windows)]
-fn day() -> String {
+fn day(_: Duration) -> String {
     "log".into()
 }
 
-#[cfg(not(windows))]
-fn day() -> String {
-    static DAY: Mutex<Option<(u128, String)>> = Mutex::new(None);
-    let utc_day = now_ms() / 86_400_000;
-    let mut cached = DAY.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some((_, name)) = cached.as_ref().filter(|(day, _)| *day == utc_day) {
-        return name.clone();
+#[cfg(unix)]
+fn day(now: Duration) -> String {
+    let seconds = now.as_secs() as libc::time_t;
+    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // gmtime_r initializes the caller-owned result on success.
+    if unsafe { libc::gmtime_r(&seconds, utc.as_mut_ptr()) }.is_null() {
+        return "log".into();
     }
-    let name = crate::sys::cmd("date").arg("-u").arg("+%Y-%m-%d").output().ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        .filter(|date| date.len() == 10)
-        .unwrap_or_else(|| "log".into());
-    *cached = Some((utc_day, name.clone()));
-    name
+    let utc = unsafe { utc.assume_init() };
+    format!("{:04}-{:02}-{:02}", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday)
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -381,6 +434,56 @@ mod tests {
         assert!(!feedback_log_line(r#"{"kind":"ime.input","symbols":"！？"}"#));
         assert!(!feedback_log_line(r#"{"kind":"ime.key","event":"enter"}"#));
         assert!(!feedback_log_line(r#"{"kind":"ime.input","symbols":""#));
+        assert!(!feedback_log_line(r#"{"kind":"webview.error","error":"/private/test"}"#));
+    }
+
+    #[test]
+    fn panic_hook_records_abort() {
+        const CHILD_LOG_DIR: &str = "HISYOCODE_TEST_PANIC_LOG_DIR";
+        const MESSAGE: &str = "panic from callback in /private/test\nsecond line";
+        if let Some(dir) = std::env::var_os(CHILD_LOG_DIR) {
+            install_panic_hook_at(dir.into());
+            let _logging = WRITE.lock().unwrap();
+            extern "C" fn callback() {
+                panic!("{MESSAGE}");
+            }
+            callback();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dlog::tests::panic_hook_records_abort", "--test-threads=1", "--nocapture"])
+            .env(CHILD_LOG_DIR, dir.path())
+            .env("RUST_BACKTRACE", "0")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!child.status.success());
+        assert!(String::from_utf8_lossy(&child.stderr).contains(MESSAGE));
+
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap()
+            .map(|entry| entry.unwrap().path()).collect();
+        let log = files.iter().find(|path| path.extension().is_some_and(|ext| ext == "jsonl")).unwrap();
+        let content = fs::read_to_string(log).unwrap();
+        let line = content.lines().next().unwrap();
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["kind"], "panic");
+        assert_eq!(record["message"], MESSAGE);
+        assert_eq!(record["thread"], "dlog::tests::panic_hook_records_abort");
+        let location = record["location"].as_str().unwrap();
+        assert!(location.contains("dlog.rs:"));
+        let backtrace = record["backtrace"].as_str().unwrap();
+        assert!(backtrace.contains("callback"), "{backtrace}");
+        assert!(!feedback_log_line(line));
+
+        let crash = files.iter().filter(|path| {
+            path.file_name().unwrap().to_string_lossy().starts_with("crash-")
+        }).any(|path| {
+            let report = fs::read_to_string(path).unwrap();
+            report.contains(MESSAGE) && report.contains(location) && report.contains(backtrace)
+        });
+        assert!(crash, "missing matching crash report");
     }
 
     #[test]

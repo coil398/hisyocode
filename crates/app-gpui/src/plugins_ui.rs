@@ -206,11 +206,18 @@ impl RootView {
         changed
     }
 
-    pub(crate) fn sync_webview_state(&mut self) {
+    pub(crate) fn can_show_webview(&self, id: &str) -> bool {
+        self.plugins.selected.as_deref() == Some(id)
+            && self.displaying_web_plugin()
+            && !self.web_plugin_obstructed()
+    }
+
+    pub(crate) fn sync_webview_state(&mut self, window: &gpui::Window, cx: &Context<Self>) {
         self.sync_webview_nav_updates();
         if !self.displaying_web_plugin() || self.web_plugin_obstructed() {
             self.plugins.webview.borrow_mut().hide_all();
         }
+        crate::webview::WebViewHost::schedule(&self.plugins.webview, cx.weak_entity(), window, cx);
     }
 
     pub(super) fn leave_plugin(&mut self) {
@@ -266,7 +273,7 @@ impl RootView {
         self.plugins.page_editing = None;
         if let Some(raw_url) = target_url {
             let valid = sidebar_plugins::validate_web_url(raw_url)?;
-            self.plugins.webview.borrow_mut().navigate(&desc.id, &valid)?;
+            self.plugins.webview.borrow_mut().navigate(&desc.id, &valid);
             self.plugins.page_url_draft = valid;
         } else {
             let existing = self
@@ -387,7 +394,7 @@ impl RootView {
         self.save_plugins_config()?;
         self.plugins.url_drafts.insert(id.to_owned(), url.clone());
         if self.plugins.webview.borrow().current_url(id) != Some(url.as_str()) {
-            let _ = self.plugins.webview.borrow_mut().navigate(id, &url);
+            self.plugins.webview.borrow_mut().navigate(id, &url);
         }
         if self.plugins.selected.as_deref() == Some(id) {
             self.plugins.page_url_draft = url;
@@ -411,7 +418,7 @@ impl RootView {
             .url_drafts
             .insert(id.to_owned(), default_url.clone());
         if !default_url.is_empty() {
-            let _ = self.plugins.webview.borrow_mut().navigate(id, &default_url);
+            self.plugins.webview.borrow_mut().navigate(id, &default_url);
         }
         if self.plugins.selected.as_deref() == Some(id) {
             self.plugins.page_url_draft = default_url;
@@ -469,7 +476,7 @@ impl RootView {
     pub(super) fn navigate_plugin_url_draft(&mut self) -> Result<(), String> {
         let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
         let url = sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)?;
-        self.plugins.webview.borrow_mut().navigate(&id, &url)?;
+        self.plugins.webview.borrow_mut().navigate(&id, &url);
         self.plugins.page_url_draft = url;
         self.plugins.page_editing = None;
         self.plugins.bookmarks_open = false;
@@ -479,27 +486,26 @@ impl RootView {
 
     fn plugin_go_back(&mut self) -> Result<(), String> {
         let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
-        self.plugins.webview.borrow_mut().go_back(&id)?;
-        self.sync_webview_nav_updates();
+        self.plugins.webview.borrow_mut().go_back(&id);
         Ok(())
     }
 
     fn plugin_go_forward(&mut self) -> Result<(), String> {
         let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
-        self.plugins.webview.borrow_mut().go_forward(&id)?;
-        self.sync_webview_nav_updates();
+        self.plugins.webview.borrow_mut().go_forward(&id);
         Ok(())
     }
 
     fn plugin_reload(&mut self) -> Result<(), String> {
         let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
-        self.plugins.webview.borrow_mut().reload(&id)
+        self.plugins.webview.borrow_mut().reload(&id);
+        Ok(())
     }
 
     fn plugin_go_home(&mut self) -> Result<(), String> {
         let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
         let url = self.plugin_url(&id).ok_or("URL がない")?;
-        self.plugins.webview.borrow_mut().navigate(&id, &url)?;
+        self.plugins.webview.borrow_mut().navigate(&id, &url);
         self.plugins.page_url_draft = url;
         self.plugins.page_editing = None;
         self.plugins.bookmarks_open = false;
@@ -1285,7 +1291,7 @@ impl RootView {
             .ok()
             .or_else(|| self.plugin_url(&id))
             .unwrap_or_default();
-        let webview_error = self.plugins.webview.borrow().error(&id).map(str::to_owned);
+        let webview_error = self.plugins.webview.borrow().error(&id);
         let obstructed = self.web_plugin_obstructed();
         let host_label = sidebar_plugins::host_label(&target_url);
 
@@ -1406,8 +1412,9 @@ impl RootView {
                     .child(fallback),
             );
 
-        if !obstructed && !target_url.is_empty() {
+        if !obstructed && webview_error.is_none() && !target_url.is_empty() {
             let webview = Rc::clone(&self.plugins.webview);
+            let root = cx.weak_entity();
             let canvas_id = id.clone();
             let canvas_url = target_url;
             let bg = theme.bg[1];
@@ -1419,10 +1426,11 @@ impl RootView {
                     .inset_0()
                     .child(
                         gpui::canvas(
-                            move |bounds, window, _| {
+                            move |bounds, window, cx| {
                                 webview
                                     .borrow_mut()
-                                    .sync_active(&canvas_id, &canvas_url, bounds, window, bg);
+                                    .place(&canvas_id, &canvas_url, bounds, bg);
+                                crate::webview::WebViewHost::schedule(&webview, root, window, cx);
                             },
                             |_, (), _, _| {},
                         )
@@ -2194,6 +2202,96 @@ mod tests {
         (home, view, cx)
     }
 
+    fn draw_webview_frame(cx: &mut gpui::VisualTestContext) {
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn webview_applies_only_after_layout_and_reuses_the_view(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggle:muse").unwrap();
+            root.dispatch("plugin.select:muse").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("plugin-webview-canvas").is_some());
+        assert!(!view.read_with(cx, |root, _| root.plugins.webview.borrow().has_view("muse")));
+
+        // A change before the posted task runs must cancel the queued show.
+        view.update(cx, |root, cx| {
+            root.dispatch("palette.open").unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |root, _| root.plugins.webview.borrow().has_view("muse")));
+
+        cx.simulate_keystrokes("escape");
+        draw_webview_frame(cx);
+        let first_bounds = view.read_with(cx, |root, _| {
+            root.plugins.webview.borrow().last_bounds("muse").unwrap()
+        });
+        view.update(cx, |root, cx| {
+            root.select_plugin_with_url("muse", Some("https://muse.ai/board")).unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+
+        cx.simulate_resize(gpui::size(px(1250.), px(950.)));
+        draw(cx);
+        assert_eq!(view.read_with(cx, |root, _| {
+            root.plugins.webview.borrow().last_bounds("muse")
+        }), Some(first_bounds));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            let webview = root.plugins.webview.borrow();
+            assert!(webview.is_visible());
+            assert_ne!(webview.last_bounds("muse"), Some(first_bounds));
+        });
+
+        // A replacement view would have lost the original page in its history.
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.back").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        assert_eq!(view.read_with(cx, |root, _| {
+            root.plugins.webview.borrow().current_url("muse").map(str::to_owned)
+        }).as_deref(), Some("https://muse.ai"));
+    }
+
+    #[gpui::test]
+    fn webview_reports_invalid_saved_url_and_recovers(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggle:muse").unwrap();
+            root.plugins.config.state_mut("muse").url = Some("https://[".into());
+            root.dispatch("plugin.select:muse").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.read_with(cx, |root, _| {
+            let webview = root.plugins.webview.borrow();
+            assert_eq!(webview.error("muse"), Some("URL が正しくない"));
+            assert!(!webview.has_view("muse"));
+        });
+
+        view.update(cx, |root, cx| {
+            root.select_plugin_with_url("muse", Some("https://muse.ai")).unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.read_with(cx, |root, _| {
+            let webview = root.plugins.webview.borrow();
+            assert!(webview.is_visible());
+            assert!(webview.error("muse").is_none());
+        });
+    }
+
     #[gpui::test]
     fn disconnected_plugins_stay_hidden_and_connected_appear_in_sidebar(
         cx: &mut gpui::TestAppContext,
@@ -2364,12 +2462,12 @@ mod tests {
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
         });
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw_webview_frame(cx);
 
         let click = |cx: &mut gpui::VisualTestContext, selector| {
             let position = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_click(position, gpui::Modifiers::default());
-            cx.update(|window, cx| window.draw(cx).clear());
+            draw_webview_frame(cx);
         };
         let assert_muse_visible = |cx: &mut gpui::VisualTestContext| {
             assert!(cx.debug_bounds("plugin-page-body").is_some());
@@ -2388,14 +2486,14 @@ mod tests {
                 root.select_key(&key);
                 cx.notify();
             });
-            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            draw_webview_frame(cx);
         };
         let open_file = |cx: &mut gpui::VisualTestContext| {
             view.update(cx, |root, cx| {
                 root.load_file_view(&file).unwrap();
                 cx.notify();
             });
-            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            draw_webview_frame(cx);
             assert!(cx.debug_bounds("file-view").is_some());
             view.read_with(cx, |root, _| {
                 assert_eq!(root.file_view().map(|open| &open.path), Some(&file));
@@ -2429,7 +2527,7 @@ mod tests {
         let url = cx.debug_bounds("plugin-page-url").unwrap().center();
         cx.simulate_mouse_down(url, gpui::MouseButton::Right, gpui::Modifiers::default());
         cx.simulate_mouse_up(url, gpui::MouseButton::Right, gpui::Modifiers::default());
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw_webview_frame(cx);
         assert!(cx.debug_bounds("text-context-menu").is_some());
         assert!(cx.debug_bounds("plugin-page-body").is_some());
         view.read_with(cx, |root, _| {
@@ -2438,7 +2536,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("escape");
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw_webview_frame(cx);
         assert!(view.read_with(cx, |root, _| root.context_menu.is_none()));
         assert_muse_visible(cx);
     }
@@ -2486,11 +2584,11 @@ mod tests {
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
         });
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw_webview_frame(cx);
 
         let row = cx.debug_bounds("plugin-row-muse").unwrap().center();
         cx.simulate_click(row, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
 
         for selector in [
             "plugin-page-header",
@@ -2523,14 +2621,14 @@ mod tests {
 
         let url_box = cx.debug_bounds("plugin-page-url").unwrap().center();
         cx.simulate_click(url_box, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         #[cfg(target_os = "macos")]
         cx.simulate_keystrokes("cmd-a");
         #[cfg(not(target_os = "macos"))]
         cx.simulate_keystrokes("ctrl-a");
         cx.simulate_input("https://muse.ai/board/1");
         cx.simulate_keystrokes("enter");
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
 
         view.read_with(cx, |root, _| {
             let wv = root.plugins.webview.borrow();
@@ -2541,7 +2639,7 @@ mod tests {
             root.dispatch("plugin.back").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert_eq!(root.plugins.webview.borrow().current_url("muse"), Some("https://muse.ai"));
         });
@@ -2550,7 +2648,7 @@ mod tests {
             root.dispatch("plugin.forward").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert_eq!(
                 root.plugins.webview.borrow().current_url("muse"),
@@ -2562,7 +2660,7 @@ mod tests {
             root.dispatch("plugin.reload").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert_eq!(
                 root.plugins.webview.borrow().current_url("muse"),
@@ -2574,7 +2672,7 @@ mod tests {
             root.dispatch("plugin.home").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert_eq!(root.plugins.webview.borrow().current_url("muse"), Some("https://muse.ai"));
             assert!(root.plugins.webview.borrow().is_visible());
@@ -2584,7 +2682,7 @@ mod tests {
             root.dispatch("plugin.toggleBookmarks").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         assert!(cx.debug_bounds("plugin-bookmarks-popover").is_some());
         view.read_with(cx, |root, _| {
             assert!(root.plugins.bookmarks_open);
@@ -2596,7 +2694,7 @@ mod tests {
                 .unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert!(!root.plugins.bookmarks_open);
             let wv = root.plugins.webview.borrow();
@@ -2608,7 +2706,7 @@ mod tests {
             root.dispatch("settings.open").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert!(!root.plugins.webview.borrow().is_visible());
         });
@@ -2617,7 +2715,7 @@ mod tests {
             root.dispatch("settings.close").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert!(root.plugins.webview.borrow().is_visible());
         });
@@ -2626,13 +2724,13 @@ mod tests {
             root.dispatch("palette.open").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert!(!root.plugins.webview.borrow().is_visible());
         });
 
         cx.simulate_keystrokes("escape");
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert!(root.plugins.webview.borrow().is_visible());
         });
@@ -2641,7 +2739,7 @@ mod tests {
             root.select_key(&key);
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             assert!(!root.plugins.webview.borrow().is_visible());
         });
@@ -2650,7 +2748,7 @@ mod tests {
             root.dispatch("plugin.select:muse").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        draw_webview_frame(cx);
         view.read_with(cx, |root, _| {
             let wv = root.plugins.webview.borrow();
             assert!(wv.is_visible());

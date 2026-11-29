@@ -6,6 +6,7 @@
 mod test_home;
 
 fn main() {
+    hisyocode_core::dlog::install_panic_hook();
     #[cfg(windows)]
     if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
         // GPUI 0.2.2 は DirectComposition を topmost=true で作成するため、

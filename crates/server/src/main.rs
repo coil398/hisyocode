@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() {
+    hisyocode_core::dlog::install_panic_hook();
     let stop = install_ctrl_stop();
     if let Err(err) = serve(stop) {
         eprintln!("{err}");
