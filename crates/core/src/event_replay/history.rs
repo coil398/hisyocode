@@ -833,6 +833,52 @@ mod tests {
     }
 
     #[test]
+    fn evicted_turn_restores_late_hooks_and_automatic_compaction() {
+        let (home, path, mut history) = fixture();
+        let hook = |phase, status, text: &str| AgentEvent::Item {
+            turn_id: "startup".into(),
+            item_id: "startup-hook".into(),
+            phase,
+            kind: ItemKind::Hook { event: "SessionStart".into(), label: "hook".into(), status },
+            text: text.into(),
+            exit_code: None,
+            outcome: None,
+        };
+        let mut input = vec![
+            AgentEvent::Attachment { path: "input.png".into() },
+            hook(ItemPhase::Started, crate::agent::HookStatus::Running, ""),
+            AgentEvent::TurnStarted { turn_id: "first".into() },
+            AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::CacheCompactionStarted,
+        ];
+        for index in 0..RECENT_TURNS + 2 {
+            let turn_id = format!("later-{index}");
+            input.push(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            input.push(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed });
+        }
+        input.push(hook(ItemPhase::Updated, crate::agent::HookStatus::Running, "late hook output"));
+        input.push(AgentEvent::Exited { code: None });
+        let records: Vec<_> = input.into_iter().enumerate().map(|(index, event)| {
+            let seq = index as u64 + 1;
+            ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event }
+        }).collect();
+
+        for record in &records {
+            append(&path, std::slice::from_ref(record));
+            history.refresh().unwrap();
+        }
+        let (visible, stubs) = history.snapshot(None);
+        assert!(stubs.contains_key(&0));
+        assert!(visible.turns[0].items.is_empty());
+        let restored = expanded(&history, &path);
+        assert_eq!(restored, replay(home.path(), ID).unwrap());
+        let [TurnItem::Attachment { .. }, TurnItem::Hook(run), TurnItem::Notice { .. }] =
+            restored.turns[0].items.as_slice() else { panic!("missing restored startup items") };
+        assert_eq!(run.output, "late hook output");
+        assert_eq!(run.status, crate::agent::HookStatus::Unknown);
+    }
+
+    #[test]
     fn partial_append_truncate_and_rotate_rebuild_the_cursor() {
         let (home, path, mut history) = fixture();
         let records = events();

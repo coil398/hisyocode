@@ -2194,6 +2194,7 @@ mod owned_watch_tests {
             assert!(root.list.selected_session().unwrap().turns[0].items.is_empty());
         });
 
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let detail = cx.debug_bounds("detail").unwrap();
         cx.simulate_event(gpui::ScrollWheelEvent {
             position: detail.center(),
@@ -2205,6 +2206,7 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert_eq!(session.turns[0].items, [TurnItem::UserMessage { text: "scroll-fixture-0".into() }]);
             assert!(session.turns[20].items.is_empty());
+            assert!(root.detail_rows.contains(&session_list::TranscriptRow::Item(0, 0)));
         });
 
         view.update(cx, |root, cx| {
@@ -2218,6 +2220,7 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert!(session.turns[0].items.is_empty());
             assert!(!session.turns[39].items.is_empty());
+            assert!(root.detail_rows.contains(&session_list::TranscriptRow::History(0)));
         });
 
         view.update(cx, |root, cx| {
@@ -2233,6 +2236,29 @@ mod owned_watch_tests {
             assert!(!session.turns[20].items.is_empty());
             assert_eq!(root.detail_list_hit, Some((20, 0)));
         });
+
+        event_replay::append(home.path(), &ThreadEvent {
+            thread_id: id,
+            seq: 121,
+            at_ms: 121,
+            event: AgentEvent::Item {
+                turn_id: "turn-39".into(), item_id: "late-reply".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AssistantMessage, text: "late reply".into(),
+                exit_code: None, outcome: None,
+            },
+        }).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            view.update(cx, |root, cx| root.poll_owned_list(cx));
+            settle(cx);
+            if view.read_with(cx, |root, _| {
+                root.detail_rows.contains(&session_list::TranscriptRow::Item(39, 1))
+            }) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "appended event did not invalidate the transcript");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
