@@ -12,39 +12,17 @@ use gpui::{
 };
 use hisyocode_core::project_files::{self, Entry, GitFiles, GitStatus, SearchIndex};
 use hisyocode_core::watch::ProjectWatcher;
-use serde::{Deserialize, Serialize};
 
 use super::{input_field, right_panel::PanelTab, Focus, InputField, RootView, Theme};
 
 const REMOTE: &str = "つないだ PC のファイルは未対応";
 pub(super) const MIN_WIDTH: f32 = 248.;
-const DEFAULT_WIDTH: f32 = 360.;
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-struct Preferences {
-    #[serde(skip)]
-    open: bool,
-    #[serde(skip)]
-    tab: PanelTab,
-    width: f32,
-}
-
-impl Default for Preferences {
-    fn default() -> Self {
-        Self {
-            open: false,
-            tab: PanelTab::Files,
-            width: DEFAULT_WIDTH,
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct ProjectFiles {
-    preferences: BTreeMap<String, Preferences>,
     active: Option<Tree>,
     revision: u64,
-    drag: Option<(String, Pixels, f32)>,
+    drag: Option<(Pixels, f32)>,
     pub(super) opened_project: Option<String>,
 }
 
@@ -159,61 +137,39 @@ fn append_rows(parent: &Path, listings: &Listings, rows: &mut Vec<Entry>) {
     }
 }
 
-impl ProjectFiles {
-    pub(super) fn load(home: &Path) -> Self {
-        let preferences = std::fs::read(home.join(".hisyocode/project-files.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self {
-            preferences,
-            ..Self::default()
-        }
-    }
-
-    fn save(&self, home: &Path) -> Result<(), String> {
-        let dir = home.join(".hisyocode");
-        let bytes = serde_json::to_vec(&self.preferences).map_err(|err| err.to_string())?;
-        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-        let tmp = dir.join(format!(".project-files-{}.tmp", std::process::id()));
-        std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
-        std::fs::rename(tmp, dir.join("project-files.json")).map_err(|err| err.to_string())
-    }
-}
-
 fn max_width(chat_width: f32) -> f32 {
     (chat_width - 320.).max(MIN_WIDTH)
 }
 
 impl RootView {
-    fn right_panel_key(&self) -> String {
-        self.terminal_project().map(|project| project.key())
-            .unwrap_or_else(|_| self.selected_remote().map_or_else(String::new, |(remote, _)| remote.section()))
-    }
-
     pub(super) fn panel_tab(&self) -> Option<PanelTab> {
-        let prefs = self.project_files.preferences.get(&self.right_panel_key())?;
+        let prefs = &self.fill.prefs.right_panel;
         prefs.open.then_some(prefs.tab)
     }
 
     pub(super) fn right_panel_width(&self, chat_width: f32) -> f32 {
-        self.project_files.preferences.get(&self.right_panel_key())
-            .filter(|prefs| prefs.open)
-            .map_or(0., |prefs| prefs.width.clamp(MIN_WIDTH, max_width(chat_width)))
+        let prefs = &self.fill.prefs.right_panel;
+        if prefs.open {
+            (prefs.width as f32).clamp(MIN_WIDTH, max_width(chat_width))
+        } else {
+            0.
+        }
     }
 
-    fn save_project_files(&self) -> Result<(), String> {
-        if let Some(home) = self.term_base.as_ref() {
-            self.project_files.save(home)?;
+    fn save_right_panel(&mut self) {
+        if self.state_writer.is_some() {
+            if let Err(error) = self.save_ui_preferences() {
+                self.last_error = Some(error);
+            }
         }
-        Ok(())
     }
 
     pub(super) fn show_panel_tab(&mut self, tab: PanelTab) {
-        let key = self.right_panel_key();
-        let prefs = self.project_files.preferences.entry(key).or_default();
-        prefs.open = true;
-        prefs.tab = tab;
+        if self.panel_tab() != Some(tab) {
+            self.fill.prefs.right_panel.open = true;
+            self.fill.prefs.right_panel.tab = tab;
+            self.save_right_panel();
+        }
         if tab == PanelTab::Files && self.terminal_project().is_ok() {
             self.composer_menu = None;
             self.focus = Focus::Files;
@@ -223,15 +179,14 @@ impl RootView {
     }
 
     pub(super) fn toggle_right_panel(&mut self) {
-        let key = self.right_panel_key();
-        let tab = self.project_files.preferences.entry(key.clone()).or_default().tab;
-        if self.panel_tab().is_some() {
-            self.project_files.preferences.get_mut(&key).unwrap().open = false;
+        if self.fill.prefs.right_panel.open {
+            self.fill.prefs.right_panel.open = false;
+            self.save_right_panel();
             if matches!(self.focus, Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch) {
                 self.focus_composer();
             }
         } else {
-            self.show_panel_tab(tab);
+            self.show_panel_tab(self.fill.prefs.right_panel.tab);
         }
     }
 
@@ -255,12 +210,7 @@ impl RootView {
         {
             self.close_file_view();
         }
-        let open_project = project.zip(key).filter(|(_, key)| {
-            self.project_files
-                .preferences
-                .get(key)
-                .is_some_and(|prefs| prefs.open && prefs.tab == PanelTab::Files)
-        });
+        let open_project = project.zip(key).filter(|_| self.panel_tab() == Some(PanelTab::Files));
         let Some((project, key)) = open_project else {
             self.project_files.active = None;
             if matches!(self.focus, Focus::Files | Focus::FileFilter) {
@@ -599,11 +549,11 @@ impl RootView {
     }
 
     pub(super) fn begin_right_panel_drag(&mut self, position: Pixels, width: f32) {
-        self.project_files.drag = Some((self.right_panel_key(), position, width));
+        self.project_files.drag = Some((position, width));
     }
 
     pub(super) fn drag_project_files(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
-        let Some((key, start, width)) = &self.project_files.drag else {
+        let Some((start, width)) = self.project_files.drag else {
             return false;
         };
         if !event.dragging() {
@@ -612,17 +562,14 @@ impl RootView {
         }
         let viewport = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
         let available = viewport - self.sidebar_width(viewport);
-        let next = width + f32::from(*start - event.position.x);
-        self.project_files.preferences.entry(key.clone()).or_default().width =
-            next.clamp(MIN_WIDTH, max_width(available));
+        let next = width + f32::from(start - event.position.x);
+        self.fill.prefs.right_panel.width = next.clamp(MIN_WIDTH, max_width(available)).round() as u32;
         true
     }
 
     pub(super) fn finish_project_files_drag(&mut self) {
         if self.project_files.drag.take().is_some() {
-            if let Err(err) = self.save_project_files() {
-                self.last_error = Some(err);
-            }
+            self.save_right_panel();
         }
     }
 
@@ -940,27 +887,54 @@ impl RootView {
 mod tests {
     use super::*;
 
-    #[test]
-    fn legacy_file_open_is_ignored_and_panel_width_survives_restart() {
-        let home = super::super::tests::temp_home("right-panel-prefs");
-        let path = home.join(".hisyocode/project-files.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, r#"{"":{"open":true,"width":321.0,"diff_width":380.0}}"#).unwrap();
+    #[gpui::test]
+    fn right_panel_preferences_survive_thread_switch_and_restart(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{session::TurnStatus, threads::ThreadKey, ui_prefs};
+        use super::super::tests::session;
 
-        let mut root = RootView::with_sessions(Vec::new());
-        root.project_files = ProjectFiles::load(&home);
-        assert_eq!(root.panel_tab(), None);
-        root.show_panel_tab(PanelTab::Diff);
-        assert_eq!(root.right_panel_width(1000.), 321.);
-        root.show_panel_tab(PanelTab::Browser);
-        assert_eq!(root.right_panel_width(1000.), 321.);
-        assert_eq!(root.right_panel_width(450.), MIN_WIDTH);
-        root.project_files.preferences.get_mut("").unwrap().width = 440.;
-        root.project_files.save(&home).unwrap();
-        root.project_files = ProjectFiles::load(&home);
-        assert_eq!(root.panel_tab(), None);
-        root.show_panel_tab(PanelTab::Files);
-        assert_eq!(root.right_panel_width(1000.), 440.);
+        let home = super::super::tests::temp_home("right-panel-prefs");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let sessions = ["one", "two"].map(|id| {
+                let mut row = session(id, id, TurnStatus::Completed);
+                row.cwd = Some(home.join(id));
+                row
+            });
+            let mut root = RootView::with_sessions(sessions.into());
+            root.fill.prefs = ui_prefs::load(&home);
+            root.start_state_writer(home.clone());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Subagents);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let start = cx.debug_bounds("right-panel-resize").unwrap().center();
+        let end = gpui::point(start.x - px(80.), start.y);
+        cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui::MouseMoveEvent {
+            position: end, pressed_button: Some(MouseButton::Left), ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent { position: end, click_count: 1, ..Default::default() });
+        view.update(cx, |root, _| {
+            root.select_key(&ThreadKey::of(&root.list.sessions[1]));
+            assert_eq!(root.panel_tab(), Some(PanelTab::Subagents));
+            assert_eq!(root.right_panel_width(1000.), 440.);
+            assert_eq!(root.right_panel_width(450.), MIN_WIDTH);
+            drop(root.state_writer.take());
+        });
+
+        let mut restored = RootView::with_sessions(Vec::new());
+        restored.fill.prefs = ui_prefs::load(&home);
+        assert_eq!(restored.panel_tab(), Some(PanelTab::Subagents));
+        assert_eq!(restored.right_panel_width(1000.), 440.);
+        restored.start_state_writer(home.clone());
+        restored.toggle_right_panel();
+        drop(restored.state_writer.take());
+        restored.fill.prefs = ui_prefs::load(&home);
+        assert_eq!(restored.panel_tab(), None);
+        restored.toggle_right_panel();
+        assert_eq!(restored.panel_tab(), Some(PanelTab::Subagents));
+        assert_eq!(restored.right_panel_width(1000.), 440.);
         std::fs::remove_dir_all(home).unwrap();
     }
 

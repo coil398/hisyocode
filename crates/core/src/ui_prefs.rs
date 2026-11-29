@@ -21,6 +21,38 @@ pub struct NewThreadChoice {
     pub permission: crate::session::PermissionMode,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelTab {
+    #[default]
+    Files,
+    Diff,
+    Browser,
+    Artifacts,
+    Subagents,
+    Issue,
+    Pull,
+    Actions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RightPanel {
+    pub open: bool,
+    pub tab: PanelTab,
+    pub width: u32,
+}
+
+impl Default for RightPanel {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tab: PanelTab::Files,
+            width: 360,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
     /// 実行中の見出しを出す。
@@ -36,6 +68,8 @@ pub struct UiPrefs {
     pub last_folder: Option<FolderChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread: Option<NewThreadChoice>,
+    #[serde(default)]
+    pub right_panel: RightPanel,
 }
 
 impl Default for UiPrefs {
@@ -46,6 +80,7 @@ impl Default for UiPrefs {
             settings_page: String::new(),
             last_folder: None,
             new_thread: None,
+            right_panel: RightPanel::default(),
         }
     }
 }

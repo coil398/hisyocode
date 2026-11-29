@@ -282,16 +282,13 @@ pub fn thread_id_for(base: &Path, session_id: &str) -> Option<String> {
     if log_path(base, session_id).map(|path| path.is_file()).unwrap_or(false) {
         return Some(session_id.to_string());
     }
-    for id in list_thread_ids(base) {
-        let by_meta = load_meta(base, &id).and_then(|meta| meta.native_session_id);
-        if by_meta.as_deref() == Some(session_id) {
-            return Some(id);
-        }
-        if by_meta.is_none() && started_native(base, &id).as_deref() == Some(session_id) {
-            return Some(id);
-        }
-    }
-    None
+    list_thread_ids(base).into_iter()
+        .find(|id| native_session_id(base, id).as_deref() == Some(session_id))
+}
+
+pub fn native_session_id(base: &Path, thread_id: &str) -> Option<String> {
+    load_meta(base, thread_id).and_then(|meta| meta.native_session_id)
+        .or_else(|| started_native(base, thread_id))
 }
 
 fn started_native(base: &Path, thread_id: &str) -> Option<String> {
