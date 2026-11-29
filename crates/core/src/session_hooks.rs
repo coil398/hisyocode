@@ -37,6 +37,16 @@ impl Provider {
             _ => None,
         }
     }
+
+    pub fn for_id(id: &str) -> Option<Self> {
+        match id {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "cursor" => Some(Self::Cursor),
+            "agy" | "antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]

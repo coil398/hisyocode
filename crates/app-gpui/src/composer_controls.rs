@@ -37,7 +37,7 @@ pub(super) struct FreshThread {
     pub(super) open: bool,
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
-    provider: Option<ProviderId>,
+    pub(super) provider: Option<ProviderId>,
     pub(super) location: Location,
     pub(super) remote: Option<String>,
     previous_composer: Option<Composer>,

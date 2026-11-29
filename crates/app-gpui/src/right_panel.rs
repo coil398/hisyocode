@@ -110,7 +110,8 @@ struct PromptPanel {
 
 #[derive(Clone, PartialEq, Eq)]
 struct HookSource {
-    thread: Option<(String, session_hooks::Provider)>,
+    thread: Option<String>,
+    provider: session_hooks::Provider,
     location: Location,
     cwd: Option<PathBuf>,
 }
@@ -364,19 +365,20 @@ impl RootView {
             return None;
         }
         if let Some(session) = self.panel_session() {
+            let provider = session_hooks::Provider::for_agent(&session.agent)?;
             return Some(HookSource {
-                thread: Some((
-                    session.id.0.clone(),
-                    session_hooks::Provider::for_agent(&session.agent)?,
-                )),
+                thread: Some(session.id.0.clone()),
+                provider,
                 location: self.live.session_location(session),
                 cwd: session.cwd.clone(),
             });
         }
         let cwd = self.current_workspace().map(|workspace| workspace.folder.as_str())
             .unwrap_or_else(|| self.new_thread.cwd.trim());
+        let provider = session_hooks::Provider::for_id(self.composer_provider()?.as_str())?;
         Some(HookSource {
             thread: None,
+            provider,
             location: self.composer_location(),
             cwd: (!cwd.is_empty()).then(|| PathBuf::from(cwd)),
         })
@@ -405,12 +407,8 @@ impl RootView {
             let query = source.clone();
             let (reader, rows) = cx.background_executor().spawn(async move {
                 let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
-                let providers = query.thread.as_ref().map_or(
-                    session_hooks::Provider::ALL.as_slice(),
-                    |(_, provider)| std::slice::from_ref(provider),
-                );
                 let rows = filesystems.resolve(home, &query.location).map_or_else(Vec::new, |fs| {
-                    let rows = reader.read(providers, &fs, &query.location, query.cwd.as_deref());
+                    let rows = reader.read(std::slice::from_ref(&query.provider), &fs, &query.location, query.cwd.as_deref());
                     hooks::prepare_rows(rows, &fs, &query.location, query.cwd.as_deref())
                 });
                 (reader, rows)
@@ -1431,6 +1429,9 @@ mod tests {
         };
         write_claude_hook(&user_settings, "PreToolUse", "Bash", "fixture-user");
         write_claude_hook(&project_settings, "PostToolUse", "", "fixture-project");
+        let codex_home = host.path().join(".codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(codex_home.join("config.toml"), "notify = [\"fixture-codex\"]").unwrap();
         for (base, command) in [(&user, "fixture-cursor-user"), (&project, "fixture-cursor-project")] {
             fs::create_dir_all(base.join(".cursor")).unwrap();
             let hooks = serde_json::json!({"hooks":{"beforeShellExecution":[{"command":command}]}});
@@ -1438,7 +1439,22 @@ mod tests {
         }
 
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(vec![wsl_session("wsl-hooks")]);
+            let mut codex = session("codex-hooks", "Codex fixture", TurnStatus::Completed);
+            codex.agent = AgentKind::Codex;
+            codex.cwd = Some(host.path().to_owned());
+            let mut root = RootView::with_sessions(vec![wsl_session("wsl-hooks"), codex]);
+            root.models.entries.push(hisyocode_core::model_catalog::ModelList {
+                provider: "codex".into(),
+                location: Location::Native,
+                models: vec![hisyocode_core::model_catalog::Model {
+                    id: "test".into(),
+                    name: "Test".into(),
+                    ..Default::default()
+                }],
+                state: hisyocode_core::model_catalog::ModelState::Ready,
+                failure: None,
+                fetched_at_ms: None,
+            });
             root.term_base = Some(host.path().to_owned());
             root.right_panel.filesystems.remember_wsl("Ubuntu", wsl_root, WSL_HOME);
             root.show_panel_tab(PanelTab::Prompts);
@@ -1455,6 +1471,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("session-hook-0").is_some());
         assert!(cx.debug_bounds("session-hook-1").is_some());
+        assert!(cx.debug_bounds("hook-provider-toggle").is_none());
         view.read_with(cx, |root, _| {
             let rows = &root.right_panel.hooks.rows;
             assert_eq!(rows.len(), 2);
@@ -1469,18 +1486,32 @@ mod tests {
 
         view.update(cx, |root, cx| {
             root.new_thread.open = true;
-            root.new_thread.location = Location::Wsl { distro: "Ubuntu".into() };
-            root.new_thread.cwd = WSL_PROJECT.into();
+            root.new_thread.location = Location::Native;
+            root.new_thread.cwd = host.path().to_string_lossy().into_owned();
+            root.new_thread.provider = Some(hisyocode_core::agent::ProviderId("codex".into()));
             cx.notify();
         });
         cx.run_until_parked();
         view.read_with(cx, |root, _| {
             let rows = &root.right_panel.hooks.rows;
-            assert_eq!(rows.len(), 4);
-            assert_eq!(rows[2].hook.action, "fixture-cursor-user");
-            assert_eq!(rows[3].hook.action, "fixture-cursor-project");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].hook.provider, session_hooks::Provider::Codex);
+            assert_eq!(rows[0].hook.action, "fixture-codex");
         });
-        assert!(cx.debug_bounds("session-hook-3").is_some());
+
+        view.update(cx, |root, cx| {
+            root.new_thread.open = false;
+            root.new_thread.provider = None;
+            root.select_key(&ThreadKey("codex/codex-hooks".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            let rows = &root.right_panel.hooks.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].hook.provider, session_hooks::Provider::Codex);
+            assert_eq!(rows[0].hook.action, "fixture-codex");
+        });
     }
 
     #[gpui::test]

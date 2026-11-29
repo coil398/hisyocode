@@ -393,7 +393,9 @@ impl RootView {
         let (stats, unmatched) = attribute_firings(rows, provider, firings);
         let has_records = matches!(provider, Some(Provider::Claude | Provider::Codex));
         let mut body = panel_scroll("session-hooks").pt_2().gap_2();
-        for (provider, events) in groups(rows) {
+        let provider_groups = groups(rows);
+        let multiple_providers = provider_groups.len() > 1;
+        for (provider, events) in provider_groups {
             let (logo, name) = match provider {
                 Provider::Claude => ("claude", "Claude"),
                 Provider::Codex => ("codex", "Codex"),
@@ -410,17 +412,20 @@ impl RootView {
                 .flex_col()
                 .flex_shrink_0()
                 .min_w_0()
-                .rounded(R_SM)
-                .border_1()
-                .border_color(rgb(theme.line))
-                .bg(rgb(theme.card))
-                .child(
-                    disclosure("hook-provider-toggle", key, open, theme, cx)
-                        .children(ui::provider_logo(logo, px(14.)))
-                        .child(single_line(name).flex_1().text_color(rgb(theme.fg[0])))
-                        .child(ui::kbd_badge(count.to_string(), theme)),
-                );
-            if open {
+                .when(multiple_providers, |group| {
+                    group
+                        .rounded(R_SM)
+                        .border_1()
+                        .border_color(rgb(theme.line))
+                        .bg(rgb(theme.card))
+                        .child(
+                            disclosure("hook-provider-toggle", key, open, theme, cx)
+                                .children(ui::provider_logo(logo, px(14.)))
+                                .child(single_line(name).flex_1().text_color(rgb(theme.fg[0])))
+                                .child(ui::kbd_badge(count.to_string(), theme)),
+                        )
+                });
+            if open || !multiple_providers {
                 for ((_, event), event_rows) in events {
                     let key = Disclosure::Event(provider, event.to_owned());
                     let open = !panel.toggled.contains(&key);
@@ -1186,15 +1191,9 @@ mod tests {
         cx.simulate_click(run, gpui::Modifiers::default());
         draw(cx);
         assert!(cx.debug_bounds("hook-run-output").is_some());
-        let expanded_height = cx.debug_bounds("hook-provider").unwrap().size.height;
         let event = cx.debug_bounds("hook-event-toggle").unwrap().center();
         cx.simulate_click(event, gpui::Modifiers::default());
         draw(cx);
-        let event_collapsed_height = cx.debug_bounds("hook-provider").unwrap().size.height;
-        assert!(event_collapsed_height < expanded_height);
-        let provider = cx.debug_bounds("hook-provider-toggle").unwrap().center();
-        cx.simulate_click(provider, gpui::Modifiers::default());
-        draw(cx);
-        assert!(cx.debug_bounds("hook-provider").unwrap().size.height < event_collapsed_height);
+        assert!(cx.debug_bounds("hook-provider-toggle").is_none());
     }
 }
