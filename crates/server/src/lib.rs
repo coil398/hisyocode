@@ -63,6 +63,7 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.answerInput",
     "agent.setGoal",
     "agent.compact",
+    "agent.compactAfterCacheExpiry",
     "agent.revert",
     "agent.setName",
     "agent.clear",
@@ -162,6 +163,7 @@ impl<B: Backend> Loopback<B> {
             | "agent.answerInput"
             | "agent.setGoal"
             | "agent.compact"
+            | "agent.compactAfterCacheExpiry"
             | "agent.revert"
             | "agent.setName"
             | "agent.clear"
@@ -994,6 +996,7 @@ mod tests {
                 "agent.answerInput",
                 "agent.setGoal",
                 "agent.compact",
+                "agent.compactAfterCacheExpiry",
                 "agent.revert",
                 "agent.setName",
                 "agent.clear",

@@ -1192,6 +1192,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
     match item {
         TurnItem::UserMessage { text }
         | TurnItem::AssistantMessage { text }
+        | TurnItem::Notice { text }
         | TurnItem::Reasoning { text } => Some(text.clone()),
         TurnItem::Command {
             command,

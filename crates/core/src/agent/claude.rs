@@ -576,7 +576,8 @@ fn start_live(
         started: false,
         fatal_seen: false,
         interrupt_requested: false,
-        slash_commands: Vec::new(),
+        // On resume, init (and its command list) arrives only after the first input.
+        slash_commands: params.resume_native_id.is_some().then(|| "compact".into()).into_iter().collect(),
         model_ledger: None,
         context,
         reported_usage: Vec::new(),

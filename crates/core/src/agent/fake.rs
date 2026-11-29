@@ -219,7 +219,7 @@ impl Live for FakeLive {
     fn compact(&self) -> Result<(), AgentError> {
         self.running()?;
         self.record(FakeOp::Compact);
-        Ok(())
+        self.dispatch(CmdKind::Compact)
     }
 
     fn revert(&self, before_turn_id: &str) -> Result<(), AgentError> {
@@ -320,6 +320,7 @@ impl Drop for FakeLive {
 
 enum CmdKind {
     Send(String),
+    Compact,
     Steer(String),
     Interrupt,
     Respond { approval_id: String },
@@ -388,6 +389,13 @@ fn worker(script: FakeScript, events: Sender<AgentEvent>, cmds: Receiver<Cmd>, r
                         waiting = next;
                     }
                     other => waiting = other,
+                }
+            }
+            CmdKind::Compact => {
+                if let Some(rule) = script.rules.iter().find(|rule| rule.text == "/compact") {
+                    let (now, next) = split_on_approval(rule.events.clone());
+                    emit_all(&events, now, &mut turn_id);
+                    waiting = next;
                 }
             }
             CmdKind::Send(text) => {

@@ -1158,9 +1158,16 @@ impl RootView {
                 target.and_then(|target| {
                     let client = self.live.client();
                     let options = self.thread_turn_options(&item.thread);
+                    let session = if self.selected_key().as_ref() == Some(key) {
+                        self.list.selected_session()
+                    } else {
+                        self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
+                    };
+                    let cutoff = self.cache_compact_cutoff(session, &item.text);
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {
-                        target.send(client.as_ref(), &text, &images, options).map(|()| QueueDelivery::Sent)
+                        target.send(client.as_ref(), &text, &images, options, cutoff)
+                            .map(|(_, compact_error)| QueueDelivery::Sent(compact_error))
                     })
                 })
             }

@@ -394,6 +394,39 @@ impl Supervisor {
         self.running(thread_id)?.compact()
     }
 
+    /// Returns the event cursor when compaction started. Start errors appear in the transcript.
+    pub fn compact_after_cache_expiry(
+        &self, thread_id: &ThreadId, idle_cutoff_ms: u64,
+    ) -> Result<Option<u64>, AgentError> {
+        let (live, provider, seq) = {
+            let mut guard = self.lock();
+            let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            // The UI can still be showing the old turn when the queue releases the next prompt.
+            if session.status != SessionStatus::Idle || session.ring.iter().rev()
+                .take_while(|event| event.at_ms >= idle_cutoff_ms)
+                .any(|event| matches!(event.event, AgentEvent::TurnCompleted { .. }))
+            {
+                return Ok(None);
+            }
+            session.status = SessionStatus::Running;
+            (Arc::clone(&session.live), session.provider.clone(), session.seq)
+        };
+        deliver(&self.inner, thread_id, &provider, AgentEvent::CacheCompactionStarted);
+        if let Err(error) = live.compact() {
+            deliver(&self.inner, thread_id, &provider, AgentEvent::Error {
+                message: format!("圧縮できなかった（{error}）"),
+                fatal: false,
+            });
+            deliver(&self.inner, thread_id, &provider, AgentEvent::Status {
+                status: super::RunStatus::Idle,
+            });
+            return Ok(None);
+        }
+        Ok(Some(seq))
+    }
+
     pub fn revert(&self, thread_id: &ThreadId, before_turn_id: &str) -> Result<(), AgentError> {
         let (provider, params, native_id, title, old_live) = {
             let guard = self.lock();
@@ -1119,7 +1152,7 @@ fn apply(session: &mut SessionRec, event: &AgentEvent) {
         AgentEvent::Status { status } if !session.status.is_exited() => {
             session.status = SessionStatus::from_run(*status);
         }
-        AgentEvent::TurnStarted { .. } if !session.status.is_exited() => {
+        AgentEvent::TurnStarted { .. } | AgentEvent::CacheCompactionStarted if !session.status.is_exited() => {
             session.status = SessionStatus::Running;
         }
         AgentEvent::Approval { request } => {

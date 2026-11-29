@@ -347,6 +347,16 @@ impl AgentClient for RemoteAgent {
         self.call::<Value>("agent.compact", json!({"threadId":id.0}))
             .map(|_| ())
     }
+
+    fn compact_after_cache_expiry(&self, id: &ThreadId, idle_cutoff_ms: u64) -> Result<Option<u64>, String> {
+        #[derive(serde::Deserialize)]
+        struct CompactStart {
+            cursor: Option<u64>,
+        }
+        let start: CompactStart =
+            self.call("agent.compactAfterCacheExpiry", json!({"threadId": id.0, "idleCutoffMs": idle_cutoff_ms}))?;
+        Ok(start.cursor)
+    }
     fn revert(&self, id: &ThreadId, before_turn_id: &str) -> Result<(), String> {
         self.call::<Value>("agent.revert", json!({"threadId":id.0,"beforeTurnId":before_turn_id}))
             .map(|_| ())

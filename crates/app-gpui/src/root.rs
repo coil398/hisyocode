@@ -44,7 +44,8 @@ enum LocalSendTarget {
 impl LocalSendTarget {
     fn send(
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
-    ) -> Result<(), String> {
+        idle_cutoff_ms: Option<u64>,
+    ) -> Result<(ThreadId, Option<String>), String> {
         let (thread, options) = match self {
             Self::Active(thread) => (thread, options),
             Self::Saved { home, session, permission } => {
@@ -52,12 +53,13 @@ impl LocalSendTarget {
                 (thread, TurnOptions::default())
             }
         };
-        LivePanel::send_input_with_options(client, &thread, text, images, &options)
+        let compact_error = LivePanel::send_existing_input(client, &thread, text, images, &options, idle_cutoff_ms)?;
+        Ok((thread, compact_error))
     }
 }
 
 enum QueueDelivery {
-    Sent,
+    Sent(Option<String>),
     Steered,
     Interrupted,
     Ready,
@@ -2102,6 +2104,7 @@ impl RootView {
         }
         let key = self.selected_key().ok_or("未選択")?;
         let target = self.local_send_target(&text)?;
+        let cutoff = self.cache_compact_cutoff(self.list.selected_session(), &text);
         if self.thread_send_pending(&key) {
             return Err("送信中".into());
         }
@@ -2112,12 +2115,15 @@ impl RootView {
         let send_key = key.clone();
         let job = refresh::ThreadJob::spawn("supervisor.send", move || {
             let started = std::time::Instant::now();
-            let result = target.send(client.as_ref(), &text, &images, options);
+            let result = target.send(client.as_ref(), &text, &images, options, cutoff);
             hisyocode_core::dlog::kv("operation.done", &[
                 ("span", "supervisor.send"), ("ms", &started.elapsed().as_millis().to_string()),
             ]);
-            result?;
+            let (_, compact_error) = result?;
             Ok(Box::new(move |root: &mut RootView| {
+                if let Some(error) = compact_error {
+                    root.fill.note(error);
+                }
                 if root.displayed_key().as_ref() == Some(&send_key)
                     && root.composer.draft == draft && root.composer.attachments == attachments
                 {
@@ -2140,12 +2146,33 @@ impl RootView {
             return Err("ブランチを切り替え中".into());
         }
         let options = self.composer_turn_options();
-        let (thread, options_applied_on_resume) = self.prepare_local_send(text, &options)?;
-        self.live.selected_thread = self.live.threads.iter().position(|info| info.thread_id == thread);
-        let options = if options_applied_on_resume { TurnOptions::default() } else { options };
-        self.live.send_parts_with_options(text, images, &options)?;
+        let target = self.local_send_target(text)?;
+        let cutoff = self.cache_compact_cutoff(self.list.selected_session(), text);
+        let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff)?;
+        if let Some(error) = compact_error {
+            self.fill.note(error);
+        }
         self.live.refresh();
+        self.live.selected_thread = self.live.threads.iter().position(|info| info.thread_id == thread);
         Ok(())
+    }
+
+    fn cache_compact_cutoff(&self, session: Option<&Session>, text: &str) -> Option<u64> {
+        if parse_slash(text).is_some() {
+            return None;
+        }
+        let session = session?;
+        let context = session.context.as_ref()?;
+        let last_activity = session.turns.iter().rev().find_map(|turn| {
+            let has_response = turn.usage.is_some() || turn.items.iter().any(|item| {
+                matches!(item, TurnItem::AssistantMessage { .. } | TurnItem::Reasoning { .. })
+                    || hisyocode_core::tool_view::is_tool(item)
+            });
+            turn.completed_at.filter(|_| has_response)
+        })?;
+        self.fill.prefs.cache_compact.expired_cache_cutoff(
+            session_list::runtime_name(&session.agent), context.used, last_activity, crate::sidebar::now_ms(),
+        )
     }
 
     fn local_send_target(&self, text: &str) -> Result<LocalSendTarget, String> {
@@ -2180,14 +2207,6 @@ impl RootView {
             usage: Default::default(), context: None, context_updated_at: None, started_at: None, updated_at: None,
         };
         Ok(LocalSendTarget::Saved { home, session: Box::new(session), permission })
-    }
-
-    fn prepare_local_send(&mut self, text: &str, options: &TurnOptions) -> Result<(ThreadId, bool), String> {
-        match self.local_send_target(text)? {
-            LocalSendTarget::Active(thread) => Ok((thread, false)),
-            LocalSendTarget::Saved { home, session, permission } =>
-                self.live.resume_session_with_options(&home, &session, options, permission).map(|id| (id, true)),
-        }
     }
 
     pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
@@ -2475,7 +2494,7 @@ impl RootView {
         &mut self, item: QueueItem, result: Result<QueueDelivery, String>,
     ) {
         log_queue_send(&item, match &result {
-            Ok(QueueDelivery::Sent) => "sent",
+            Ok(QueueDelivery::Sent(_)) => "sent",
             Ok(QueueDelivery::Steered) => "steered",
             Ok(QueueDelivery::Interrupted) => "interrupted",
             Ok(QueueDelivery::Ready) => "idle",
@@ -2487,7 +2506,13 @@ impl RootView {
             self.queue_send_now_held.remove(&item.thread);
         }
         match result {
-            Ok(QueueDelivery::Sent | QueueDelivery::Steered) => {
+            Ok(QueueDelivery::Sent(compact_error)) => {
+                let _ = self.queue.remove(&item.id);
+                if let Some(error) = compact_error {
+                    self.fill.note(error);
+                }
+            }
+            Ok(QueueDelivery::Steered) => {
                 let _ = self.queue.remove(&item.id);
             }
             Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => self.queue.defer_send_now(&item.id),
@@ -2736,14 +2761,19 @@ impl RootView {
         let slash = parse_slash(&draft);
         let compact = matches!(&slash, Some(SlashOp::Compact));
         let options = self.composer_turn_options();
+        let input = if slash.is_some() { &draft } else { &text };
+        let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
         self.queue_remote(move || {
             let input = if slash.is_some() { &draft } else { &text };
-            LivePanel::send_input_with_options(&agent, &thread, input, &images, &options)?;
+            let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff)?;
             Ok(Box::new(move |root| {
                 if root.composer.draft == draft && root.composer.attachments == attachments {
                     root.composer.take_sent()?;
                 }
                 if compact { root.last_compact = Some("圧縮した".into()); }
+                if let Some(error) = compact_error {
+                    root.fill.note(error);
+                }
                 root.fill.announce(hisyocode_core::announce::sent());
                 if open_new {
                     root.open_new_thread()?;
@@ -2759,39 +2789,31 @@ impl RootView {
             return Err("この画面では停止できない".into());
         }
         if self.displaying_hermes() { return self.interrupt_hermes(); }
-        let Some((remote, thread)) = self.selected_remote() else {
+        let (key, thread, client): (_, _, std::sync::Arc<dyn AgentClient>) = if let Some((remote, thread)) = self.selected_remote() {
+            (remote.key(thread).0, thread.clone(), std::sync::Arc::new(remote.agent()))
+        } else {
             self.select_local_control_target()?;
             let thread = self.live.selected_thread().ok_or("未選択")?.thread_id.clone();
-            let key = (thread.0.clone(), stop);
-            if self.thread_controls.contains_key(&key) {
-                return Ok(());
-            }
-            let client = self.live.client();
-            let (done, result) = std::sync::mpsc::channel();
-            let action = if stop { "stop" } else { "interrupt" };
-            std::thread::Builder::new().name(format!("thread-{action}")).spawn(move || {
-                let started = std::time::Instant::now();
-                let outcome = if stop { client.stop(&thread) } else { client.interrupt(&thread) };
-                hisyocode_core::dlog::kv("thread.control", &[
-                    ("thread", &thread.0), ("action", action),
-                    ("elapsed_ms", &started.elapsed().as_millis().to_string()),
-                    ("result", outcome.as_ref().map_or_else(|error| error.as_str(), |_| "ok")),
-                ]);
-                let _ = done.send(outcome);
-            }).map_err(|error| error.to_string())?;
-            self.thread_controls.insert(key, result);
-            return Ok(());
+            (thread.0.clone(), thread, self.live.client())
         };
-        let agent = remote.agent();
-        let thread = thread.clone();
-        self.queue_remote(move || {
-            if stop {
-                agent.stop(&thread)?;
-            } else {
-                agent.interrupt(&thread)?;
-            }
-            Ok(Box::new(|_| Ok(())))
-        })
+        let key = (key, stop);
+        if self.thread_controls.contains_key(&key) {
+            return Ok(());
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        let action = if stop { "stop" } else { "interrupt" };
+        std::thread::Builder::new().name(format!("thread-{action}")).spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = if stop { client.stop(&thread) } else { client.interrupt(&thread) };
+            hisyocode_core::dlog::kv("thread.control", &[
+                ("thread", &thread.0), ("action", action),
+                ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ("result", outcome.as_ref().map_or_else(|error| error.as_str(), |_| "ok")),
+            ]);
+            let _ = done.send(outcome);
+        }).map_err(|error| error.to_string())?;
+        self.thread_controls.insert(key, result);
+        Ok(())
     }
 
     fn finish_thread_controls(&mut self) -> bool {
@@ -4449,8 +4471,11 @@ impl RootView {
                 None => continue,
             };
             if hisyocode_core::extra::should_auto_compact(true, threshold, used, max, already) {
-                if let Some(thread_id) = self.live.find_thread(&session.id.0) {
-                    targets.push((session.id.0.clone(), thread_id));
+                if let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| {
+                    thread.status == hisyocode_core::agent::SessionStatus::Idle
+                        && !self.thread_send_pending(&ThreadKey::of(session))
+                }) {
+                    targets.push((session.id.0.clone(), thread.thread_id.clone()));
                 }
             } else if !already {
                 continue;
@@ -10979,6 +11004,95 @@ mod tests {
                     AgentEvent::Item { text, .. } if text == "change direction"));
             }
             assert_eq!(root.queue.list(&key), [first]);
+        }
+    }
+
+    #[test]
+    fn existing_send_waits_for_cache_compaction_and_sends_after_failure() {
+        use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, ItemKind, SessionStatus, StartParams, TurnOutcome};
+        use hisyocode_core::session::ContextWindow;
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        for outcome in [TurnOutcome::Completed, TurnOutcome::Failed { message: "圧縮のテストエラー".into() }] {
+            let mut script = FakeScript::new("native-cache");
+            script.provider_id = Some("claude".into());
+            script.rules.push(FakeRule {
+                text: "/compact".into(),
+                events: vec![
+                    AgentEvent::TurnStarted { turn_id: "compact".into() },
+                    AgentEvent::Item {
+                        turn_id: "compact".into(), item_id: "compact-command".into(),
+                        phase: hisyocode_core::agent::ItemPhase::Completed, kind: ItemKind::UserMessage,
+                        text: "/compact".into(), exit_code: None, outcome: None,
+                    },
+                    AgentEvent::Approval { request: ApprovalRequest {
+                        id: "compact-gate".into(), turn_id: "compact".into(),
+                        item_id: None, kind: ApprovalKind::Other { summary: "hold compaction".into() }, detail: None,
+                    } },
+                    AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: outcome.clone() },
+                ],
+            });
+            script.rules.push(FakeRule {
+                text: "続きの質問".into(),
+                events: vec![AgentEvent::TurnCompleted { turn_id: "send".into(), outcome: TurnOutcome::Completed }],
+            });
+            let mut root = RootView::with_sessions(Vec::new());
+            root.live = LivePanel::fake(script);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+                cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
+                permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+                initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+                effort: None, location: Location::Native,
+            }).unwrap();
+            let mut history = session(&thread.0, "cache", TurnStatus::Completed);
+            history.agent = AgentKind::Claude;
+            history.context = Some(ContextWindow { used: 250_000, max: None, auto_compact_threshold: None });
+            history.turns[0].items.push(TurnItem::AssistantMessage { text: "前の応答".into() });
+            history.turns[0].completed_at = Some(crate::sidebar::now_ms() - 61 * 60_000);
+            root.list = SessionList::new(vec![history]);
+            root.list.select(0);
+            root.live.refresh();
+            root.desktop_services = true;
+            root.composer.set_draft("続きの質問");
+            let key = root.selected_key().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let subscription = supervisor.subscribe(Arc::new(move |event| {
+                if !matches!(&event.event, AgentEvent::Title { .. })
+                    && !matches!(&event.event, AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "/compact")
+                {
+                    let _ = tx.send(event.event.clone());
+                }
+            }));
+            root.send_composer_inner(false).unwrap();
+            assert!(root.thread_send_pending(&key));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::CacheCompactionStarted);
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                AgentEvent::TurnStarted { turn_id } if turn_id == "compact"));
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), AgentEvent::Approval { .. }));
+            assert!(root.is_selected_busy());
+            assert!(matches!(supervisor.status(&thread), Some(SessionStatus::Running | SessionStatus::WaitingApproval)));
+            assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "prompt sent during compaction");
+            supervisor.approve(&thread, "compact-gate", ApprovalDecision::Accept).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                AgentEvent::TurnCompleted { turn_id: "compact".into(), outcome: outcome.clone() });
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } if text == "続きの質問"));
+            refresh::wait_agent_jobs(&mut root);
+            assert!(!root.thread_send_pending(&key));
+            assert!(root.composer.draft.is_empty());
+            assert!(root.fill.status.is_none());
+
+            let events = supervisor.events_since(&thread, 0).unwrap().events;
+            let transcript = hisyocode_core::event_replay::session_from_events(&thread.0, None, &events);
+            let items = transcript.turns.iter().flat_map(|turn| &turn.items).collect::<Vec<_>>();
+            assert!(!items.iter().any(|item| matches!(item, TurnItem::UserMessage { text } if text == "/compact")));
+            assert_eq!(items.iter().filter(|item| matches!(item, TurnItem::Notice { text }
+                if text == "キャッシュが切れていたので先に圧縮")).count(), 1);
+            assert_eq!(items.iter().filter(|item| matches!(item, TurnItem::Error { message, .. }
+                if message == "圧縮のテストエラー")).count(), usize::from(matches!(outcome, TurnOutcome::Failed { .. })));
+            supervisor.unsubscribe(subscription);
         }
     }
 

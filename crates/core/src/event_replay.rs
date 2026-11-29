@@ -376,6 +376,7 @@ pub(crate) fn replay_events(
     let mut subagent_items = BTreeMap::new();
     let mut pending_details = Vec::new();
     let mut pending_attachments = Vec::new();
+    let mut cache_compacting = false;
 
     for (index, ev) in events.iter().enumerate() {
         let prev_turns = turns.len();
@@ -422,6 +423,7 @@ pub(crate) fn replay_events(
                 }
             }
             AgentEvent::TurnCompleted { turn_id, outcome } => {
+                cache_compacting = false;
                 let pos = if let Some(pos) = legacy_claude_turn.take() {
                     // Old Claude logs use the session ID for output and the result UUID for completion.
                     if let Some(native) = native.as_deref() {
@@ -547,6 +549,11 @@ pub(crate) fn replay_events(
                 exit_code,
                 outcome,
             } => {
+                if cache_compacting && (matches!(kind, ItemKind::UserMessage) && text == "/compact"
+                    || matches!(kind, ItemKind::Other { name } if name == "contextCompaction"))
+                {
+                    continue;
+                }
                 let turn_id = output_turn_id(turn_id, native.as_deref(), last_started);
                 let pos = ensure_turn(&mut turns, &mut turn_index, turn_id, ev.at_ms);
                 if is_claude && last_started.is_none() {
@@ -769,21 +776,38 @@ pub(crate) fn replay_events(
                     context = compacted.clone();
                 }
             }
+            AgentEvent::CacheCompactionStarted => {
+                cache_compacting = true;
+                let pos = turns.len().checked_sub(1).unwrap_or_else(|| {
+                    let id = format!("cache-compact-{}", ev.seq);
+                    let pos = ensure_turn(&mut turns, &mut turn_index, &id, ev.at_ms);
+                    turns[pos].status = TurnStatus::Completed;
+                    pos
+                });
+                turns[pos].items.push(TurnItem::Notice {
+                    text: "キャッシュが切れていたので先に圧縮".into(),
+                });
+            }
             AgentEvent::Error { message, fatal } => {
                 let process_exited = *fatal && events.get(index + 1)
                     .is_some_and(|next| matches!(next.event, AgentEvent::Exited { .. }));
                 if let Some(turn) = turns.last_mut() {
                     let class = crate::scan::classify_error(message);
-                    turn.items.push(TurnItem::Error {
-                        class: class.clone(),
-                        message: message.clone(),
-                    });
+                    if !cache_compacting || !turn.items.iter().any(|item|
+                        matches!(item, TurnItem::Error { message: previous, .. } if previous == message)
+                    ) {
+                        turn.items.push(TurnItem::Error {
+                            class: class.clone(),
+                            message: message.clone(),
+                        });
+                    }
                     if *fatal && !process_exited {
                         turn.status = TurnStatus::Failed(class);
                     }
                 }
             }
             AgentEvent::Exited { .. } => {
+                cache_compacting = false;
                 hook_preamble = None;
                 for (pos, slot) in std::mem::take(&mut hook_runs).into_values().flatten() {
                     if let TurnItem::Hook(run) = &mut turns[pos].items[slot] {
@@ -792,6 +816,9 @@ pub(crate) fn replay_events(
                 }
                 pending.clear();
                 close_open_turns(&mut turns, Some(ev.at_ms));
+            }
+            AgentEvent::Status { status: crate::agent::RunStatus::Idle } => {
+                cache_compacting = false;
             }
             _ => {}
         }

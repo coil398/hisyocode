@@ -125,6 +125,18 @@ impl RootView {
             "thread.snoozeUntilReset" => self.snooze_until_reset(),
             "features.toggleWorking" => self.toggle_working(),
             "features.toggleSendKey" => self.toggle_send_key(),
+            "features.toggleCacheCompact" => {
+                self.fill.prefs.cache_compact.enabled ^= true;
+                self.save_ui_preferences()
+            }
+            "features.toggleCodexCacheCompact" => {
+                self.fill.prefs.cache_compact.codex_enabled ^= true;
+                self.save_ui_preferences()
+            }
+            "features.toggleOpenCodeCacheCompact" => {
+                self.fill.prefs.cache_compact.opencode_enabled ^= true;
+                self.save_ui_preferences()
+            }
             "detail.cards" => self.refresh_detail_cards(),
             "preset.save" => self.save_preset(),
             "preset.apply" => self.apply_preset(),
