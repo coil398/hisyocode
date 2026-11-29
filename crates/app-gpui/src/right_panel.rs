@@ -696,7 +696,7 @@ impl RootView {
                 subagent_row(
                     ("child-thread", index),
                     self.presented_title(child),
-                    &session_list::agent_label(&child.agent),
+                    (session_list::runtime_name(&child.agent), &session_list::agent_label(&child.agent)),
                     status,
                     elapsed(
                         status,
@@ -726,7 +726,7 @@ impl RootView {
             let row = subagent_row(
                     ("provider-child", index),
                     title,
-                    &session_list::agent_label(&parent.agent),
+                    (session_list::runtime_name(&parent.agent), &session_list::agent_label(&parent.agent)),
                     status,
                     elapsed(status, report.started_at, Some(report.updated_at)),
                     &report.summary,
@@ -754,13 +754,13 @@ impl RootView {
             let transcript = &child.transcript;
             let title = [&child.role, &child.type_name, &child.id].into_iter()
                 .map(|label| label.trim()).find(|label| !label.is_empty()).unwrap_or(&child.id);
-            let provider = transcript.model.as_deref().unwrap_or("Antigravity");
+            let model = transcript.model.as_deref().unwrap_or("Antigravity");
             let activity = transcript.items.last().and_then(session_list::item_text).unwrap_or_default();
             let key = (parent_key.clone(), child.id.clone());
             let expanded = self.right_panel.expanded.contains(&key);
             let id = child.id.clone();
             let row = subagent_row(
-                gpui::SharedString::from(format!("agy-child-{id}")), title, provider, status,
+                gpui::SharedString::from(format!("agy-child-{id}")), title, ("agy", model), status,
                 elapsed(status, transcript.started_at, transcript.updated_at), &activity, theme,
             )
             .debug_selector(move || format!("agy-child-{id}"))
@@ -922,7 +922,7 @@ fn artifact_row(
 fn subagent_row(
     id: impl Into<gpui::ElementId>,
     title: &str,
-    provider: &str,
+    (provider_id, provider_label): (&str, &str),
     status: session_list::RowStatus,
     elapsed: String,
     activity: &str,
@@ -949,8 +949,9 @@ fn subagent_row(
                 .flex()
                 .items_center()
                 .gap_2()
+                .children(crate::ui::provider_logo(provider_id, px(14.)))
                 .child(
-                    single_line(format!("{provider} · {elapsed}"))
+                    single_line(format!("{provider_label} · {elapsed}"))
                         .flex_1()
                         .text_size(crate::theme::TEXT_XS)
                         .text_color(rgb(theme.fg[1])),

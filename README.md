@@ -35,3 +35,8 @@ Rust は stable。gpui は新しい toolchain が要る。1.85 では足りな�
 バージョンは [semver](https://semver.org/lang/ja/)。正本はルート [Cargo.toml](./Cargo.toml) の `[workspace.package] version`。今は `0.8.63`。0.x は追加も直しも基本 PATCH。まとまった機能だけ MINOR。[変更](./CHANGELOG.md)。
 
 遠隔の待ち受けは IP とポートの HTTP。このサーバーは TLS を終端しない。HTTPS は `tailscale serve` か、自分のプロキシと証明書で手前に置く。平文の HTTP は、この PC、LAN、tailnet のように信頼できるネットワークだけで使う。
+
+## アイコン
+
+- 操作アイコンは Lucide（ISC、Feather 由来の部分は MIT）。[ライセンス](./crates/app-gpui/assets/icons/LICENSE-lucide)
+- プロバイダーのロゴは Lobe Icons（MIT、© LobeHub）。[ライセンス](./crates/app-gpui/assets/providers/LICENSE-lobe-icons)

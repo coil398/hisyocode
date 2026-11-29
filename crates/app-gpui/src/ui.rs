@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use gpui::{
-    div, prelude::*, px, rgb, svg, AssetSource, Div, ElementId, FontWeight, Pixels, SharedString,
+    div, img, prelude::*, px, rgb, svg, AssetSource, Div, ElementId, FontWeight, Pixels, SharedString,
     Stateful, Svg,
 };
 
@@ -66,18 +66,54 @@ lucide_icons! {
 
 pub struct IconAssets;
 
+struct ProviderAsset {
+    id: &'static str,
+    path: &'static str,
+    bytes: &'static [u8],
+    color: bool,
+}
+
+macro_rules! provider_assets {
+    ($($id:literal => $name:literal, $color:literal);+ $(;)?) => {
+        const PROVIDER_ASSETS: &[ProviderAsset] = &[
+            $(ProviderAsset {
+                id: $id,
+                path: concat!("providers/", $name, ".svg"),
+                bytes: include_bytes!(concat!("../assets/providers/", $name, ".svg")),
+                color: $color,
+            }),+
+        ];
+    };
+}
+
+provider_assets! {
+    "claude" => "claude-color", true;
+    "codex" => "codex-color", true;
+    "cursor" => "cursor", false;
+    "grok" => "grok", false;
+    "agy" => "antigravity-color", true;
+    "devin" => "devin", false;
+    "opencode" => "opencode", false;
+    "hermes" => "nousresearch", false;
+}
+
+impl IconAssets {
+    fn entries() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+        ICON_ASSETS.iter().map(|(icon, bytes)| (icon.path(), *bytes))
+            .chain(PROVIDER_ASSETS.iter().map(|asset| (asset.path, asset.bytes)))
+    }
+}
+
 impl AssetSource for IconAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        Ok(ICON_ASSETS
-            .iter()
-            .find(|(icon, _)| icon.path() == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+        Ok(Self::entries()
+            .find(|(asset, _)| *asset == path)
+            .map(|(_, bytes)| Cow::Borrowed(bytes)))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(ICON_ASSETS
-            .iter()
-            .map(|(icon, _)| icon.path())
+        Ok(Self::entries()
+            .map(|(path, _)| path)
             .filter(|asset| asset.starts_with(path))
             .map(SharedString::from)
             .collect())
@@ -86,6 +122,49 @@ impl AssetSource for IconAssets {
 
 pub fn icon(icon: Icon, size: Pixels, color: u32) -> Svg {
     svg().path(icon.path()).size(size).flex_shrink_0().text_color(rgb(color))
+}
+
+fn provider_asset(provider_id: &str) -> Option<&'static ProviderAsset> {
+    let id = match provider_id {
+        "antigravity" => "agy",
+        "Hermes" => "hermes",
+        id => id,
+    };
+    PROVIDER_ASSETS.iter().find(|asset| asset.id == id)
+}
+
+pub fn provider_logo(provider_id: &str, size: Pixels) -> Option<Div> {
+    let asset = provider_asset(provider_id)?;
+    let logo = div().size(size).flex_shrink_0();
+    Some(if asset.color {
+        logo.child(img(asset.path).size_full())
+    } else {
+        logo.child(svg().path(asset.path).size_full().text_color(rgb(Theme::current().fg[0])))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn provider_logos_resolve_to_embedded_assets() {
+    let assets = IconAssets;
+    for (id, name) in [
+        ("claude", "claude-color"),
+        ("codex", "codex-color"),
+        ("cursor", "cursor"),
+        ("grok", "grok"),
+        ("agy", "antigravity-color"),
+        ("antigravity", "antigravity-color"),
+        ("devin", "devin"),
+        ("opencode", "opencode"),
+        ("Hermes", "nousresearch"),
+        ("hermes", "nousresearch"),
+    ] {
+        let path = provider_asset(id).expect(id).path;
+        assert_eq!(path, format!("providers/{name}.svg"));
+        let bytes = assets.load(path).unwrap().expect(path);
+        assert!(bytes.starts_with(b"<svg"), "{path}");
+    }
+    assert!(provider_logo("unknown", px(14.)).is_none());
 }
 
 pub fn icon_button(

@@ -3233,6 +3233,9 @@ impl RootView {
                             ))
                             .child(
                                 div().flex().items_center().gap_1()
+                                    .children(session.and_then(|session| crate::ui::provider_logo(
+                                        session_list::runtime_name(&session.agent), px(14.),
+                                    )).map(|logo| logo.debug_selector(|| format!("thread-provider-logo-{}", key.0))))
                                     .child(crate::theme::single_line(meta).flex_1()
                                         .text_size(crate::theme::TEXT_MICRO)
                                         .text_color(rgb(theme.fg[1])))
@@ -5200,10 +5203,14 @@ impl RootView {
             Some(_) => None,
             None => session.and_then(|session| self.live.thread_info(&session.id.0)),
         };
-        let provider = session.map(|session| session_list::agent_label(&session.agent))
-            .or_else(|| live_thread.map(|info| crate::live::provider_label(info.provider.as_str()).to_owned()));
+        let agent = session.map(|session| {
+            (session_list::runtime_name(&session.agent), session_list::agent_label(&session.agent))
+        }).or_else(|| live_thread.map(|info| {
+            let id = info.provider.as_str();
+            (id, crate::live::provider_label(id).to_owned())
+        }));
         let usage = remote.map_or(&self.live.usage, |(remote, _)| &remote.panel.usage);
-        let limits = provider.as_deref().and_then(|provider| {
+        let limits = agent.as_ref().and_then(|(_, provider)| {
             usage.iter().find_map(|(id, usage)| match usage {
                 hisyocode_core::agent::UsageState::Known { snapshot, .. }
                     if crate::live::provider_label(id.as_str()).eq_ignore_ascii_case(provider) => Some(snapshot),
@@ -5287,7 +5294,7 @@ impl RootView {
                                     .child(gpui::anchored().anchor(gpui::Corner::TopRight)
                                         .snap_to_window_with_margin(crate::theme::SP_2)
                                         .child(self.render_thread_info(session, remote,
-                                            live_thread.map(|info| &info.location), provider, limits, cx))),
+                                            live_thread.map(|info| &info.location), agent, limits, cx))),
                             ).with_priority(1))
                         })),
             )
@@ -5299,7 +5306,7 @@ impl RootView {
         session: Option<&Session>,
         remote: Option<(&RemotePanel, &ThreadId)>,
         live_location: Option<&Location>,
-        agent: Option<String>,
+        agent: Option<(&str, String)>,
         limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -5309,8 +5316,8 @@ impl RootView {
             Some((remote, _)) => location.map_or_else(|| remote.remote.name.clone(), |loc| remote.location_label(loc)),
             None => crate::live::location_label(location.unwrap_or(&Location::Native)),
         };
-        let identity = match agent {
-            Some(agent) => format!("{agent} · {location_name}"),
+        let identity = match &agent {
+            Some((_, agent)) => format!("{agent} · {location_name}"),
             None => location_name,
         };
         let cwd = session.and_then(|session| session.cwd.as_ref());
@@ -5331,7 +5338,9 @@ impl RootView {
             .debug_selector(|| "thread-info-popover".into())
             .w(px(320.)).p(crate::theme::SP_3).flex().flex_col().gap_2()
             .text_size(crate::theme::TEXT_XS)
-            .child(crate::theme::single_line(identity))
+            .child(div().flex().items_center().gap_1().min_w_0()
+                .children(agent.and_then(|(id, _)| crate::ui::provider_logo(id, px(14.))))
+                .child(crate::theme::single_line(identity)))
             .when_some(cwd.filter(|cwd| !cwd.as_os_str().is_empty()), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
                 let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
@@ -6142,6 +6151,15 @@ pub(crate) fn toolbar_button(
     tooltip: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
+    toolbar_button_shell(id, label, tooltip, theme).child(crate::theme::single_line(label.to_owned()))
+}
+
+fn toolbar_button_shell(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    tooltip: &str,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
     div().id(id).when_some(toolbar_button_tooltip(label, tooltip), |button, tip| {
         button.tooltip(crate::theme::tooltip(tip.to_owned()))
     })
@@ -6150,7 +6168,6 @@ pub(crate) fn toolbar_button(
         .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-        .child(crate::theme::single_line(label.to_owned()))
 }
 
 fn thread_header_context(
@@ -6958,6 +6975,34 @@ pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn sidebar_and_composer_show_provider_logos(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("agy-logos", "親スレッド", TurnStatus::Completed);
+            parent.agent = AgentKind::Other("agy".into());
+            let mut child = session("claude-logos", "子スレッド", TurnStatus::Completed);
+            child.agent = AgentKind::Claude;
+            child.parent = Some(parent.id.clone());
+            let parent_key = ThreadKey::of(&parent);
+            let mut root = RootView::with_sessions(vec![parent, child]);
+            root.list.select(0);
+            root.open_children.insert(parent_key, true);
+            root
+        });
+        cx.simulate_resize(size(px(1000.), px(640.)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        for (container, selector) in [
+            ("thread-other:agy/agy-logos", "thread-provider-logo-other:agy/agy-logos"),
+            ("thread-claude/claude-logos", "thread-provider-logo-claude/claude-logos"),
+            ("composer-model", "composer-provider-logo"),
+        ] {
+            let logo = cx.debug_bounds(selector).expect(selector);
+            assert_eq!(logo.size, size(px(14.), px(14.)), "{selector}");
+            assert!(cx.debug_bounds(container).expect(container).contains(&logo.center()));
+        }
+    }
+
     #[gpui::test]
     fn lucide_icons_render_and_existing_threads_keep_git_controls_in_info(cx: &mut gpui::TestAppContext) {
         use gpui::{AssetSource, Image, ImageFormat};

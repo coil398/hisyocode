@@ -257,7 +257,7 @@ impl RootView {
                         model_anchor.set(bounds.first().copied());
                     })
                     .child(
-                        toolbar_button(
+                        toolbar_button_shell(
                             "composer-model",
                             &model_trigger,
                             &format!(
@@ -266,8 +266,14 @@ impl RootView {
                             ),
                             theme,
                         )
+                        .debug_selector(|| "composer-model".into())
                         .min_w_0()
                         .max_w(px(if compact { 174. } else { 252. }))
+                        .gap_1()
+                        .children(provider.as_ref()
+                            .and_then(|id| crate::ui::provider_logo(id.as_str(), px(14.)))
+                            .map(|logo| logo.debug_selector(|| "composer-provider-logo".into())))
+                        .child(crate::theme::single_line(model_trigger))
                         .when_some(effort, |button, effort| {
                             button
                                 .gap_2()
@@ -615,6 +621,7 @@ impl RootView {
                                         .tooltip(crate::theme::tooltip(
                                             entry.disabled.as_deref().unwrap_or(label).to_string(),
                                         ))
+                                        .children(crate::ui::provider_logo(id.as_str(), px(14.)))
                                         .child(div().flex().flex_col().flex_1().min_w_0()
                                             .child(crate::theme::single_line(label.to_owned()))
                                             .when_some(entry.disabled.clone().filter(|_| entry.missing), |col, note| {
@@ -658,6 +665,12 @@ impl RootView {
                             .min_h_0()
                             .gap_1()
                             .p_2()
+                            .when_some(tab.as_ref().filter(|_| !show_provider), |pane, id| {
+                                pane.child(div().flex().items_center().gap_1().min_w_0().flex_shrink_0()
+                                    .text_size(crate::theme::TEXT_XS)
+                                    .children(crate::ui::provider_logo(id.as_str(), px(14.)))
+                                    .child(crate::theme::single_line(crate::live::provider_label(id.as_str()).to_owned())))
+                            })
                             .child(self.render_picker_field(
                                 "model-picker-search",
                                 "モデルを検索",
@@ -734,9 +747,10 @@ impl RootView {
                             .child(crate::theme::single_line(item.model.display_name().to_owned()))
                             .when(show_provider, |row| {
                                 row.child(
-                                    crate::theme::single_line(crate::live::provider_label(item.provider.as_str()).to_owned())
-                                    .text_color(rgb(theme.fg[2]))
-                                    .text_size(crate::theme::TEXT_MICRO),
+                                    div().flex().items_center().gap_1().min_w_0()
+                                        .text_color(rgb(theme.fg[2])).text_size(crate::theme::TEXT_MICRO)
+                                        .children(crate::ui::provider_logo(item.provider.as_str(), px(12.)))
+                                        .child(crate::theme::single_line(crate::live::provider_label(item.provider.as_str()).to_owned())),
                                 )
                             }),
                     )

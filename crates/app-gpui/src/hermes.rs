@@ -494,7 +494,11 @@ impl RootView {
                             .gap_1()
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .children(crate::ui::provider_logo("hermes", px(14.)))
                                     .child("Hermes をつなぐ"),
                             )
                             .child(
@@ -691,6 +695,7 @@ impl RootView {
                     .text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.fg[1]))
                     .child(crate::theme::dot(theme.status_bar(tone.tone())))
+                    .children(crate::ui::provider_logo("hermes", px(14.)))
                     .child(crate::theme::single_line(activity.unwrap_or_else(|| format!(
                         "{} · {} · {}",
                         row.source_label(),
