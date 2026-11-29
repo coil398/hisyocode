@@ -1,4 +1,5 @@
 use super::{string, values};
+use crate::agent::{ApprovalKind, ApprovalRequest};
 use crate::session::{
     AgentKind, CommandEnd, ModelSelection, Session, SessionId, ToolOperation,
     ToolUpdate, Turn, TurnItem, TurnStatus,
@@ -301,6 +302,73 @@ pub struct Detail {
     last_event: Option<(String, u64)>,
 }
 
+pub struct DetailDisplay {
+    pub generation: u64,
+    pub session: Session,
+    pub has_older: bool,
+    pub prompt_count: usize,
+    pub prompt: Option<PromptDisplay>,
+}
+
+pub struct PromptDisplay {
+    pub choices: Vec<String>,
+    steps: Vec<ApprovalRequest>,
+    summary: ApprovalRequest,
+}
+
+impl PromptDisplay {
+    pub fn request(&self, step: usize) -> &ApprovalRequest {
+        self.steps.get(step).unwrap_or(&self.summary)
+    }
+
+    pub fn question_count(&self) -> usize {
+        self.steps.len()
+    }
+}
+
+impl From<&Prompt> for PromptDisplay {
+    fn from(prompt: &Prompt) -> Self {
+        let request = |text| ApprovalRequest {
+            id: prompt.id.clone(),
+            turn_id: String::new(),
+            item_id: None,
+            kind: if prompt.clarify {
+                ApprovalKind::UserInput {
+                    prompt: text,
+                    questions: Vec::new(),
+                }
+            } else {
+                ApprovalKind::Command {
+                    command: text,
+                    cwd: String::new(),
+                }
+            },
+            detail: prompt.detail.clone(),
+        };
+        let steps = prompt
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let mut text = question.title.clone();
+                if prompt.questions.len() > 1 {
+                    text = format!("{} / {} {text}", index + 1, prompt.questions.len());
+                }
+                if !question.choices.is_empty() {
+                    text.push('\n');
+                    text.push_str(&question.choices.join(" / "));
+                }
+                request(text)
+            })
+            .collect();
+        Self {
+            choices: prompt.choices.clone(),
+            steps,
+            summary: request(prompt.title.clone()),
+        }
+    }
+}
+
 impl Detail {
     pub(super) fn new(id: String) -> Self {
         Self {
@@ -356,6 +424,17 @@ impl Detail {
             context_updated_at: None,
             started_at: None,
             updated_at: row.map(|row| row.activity),
+        }
+    }
+
+    pub(super) fn display(&self, generation: u64) -> DetailDisplay {
+        let _span = crate::dlog::slow("hermes.history");
+        DetailDisplay {
+            generation,
+            session: self.session(None),
+            has_older: self.older.is_some(),
+            prompt_count: self.prompts.len(),
+            prompt: self.prompts.first().map(PromptDisplay::from),
         }
     }
 
@@ -833,6 +912,27 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn display_prepares_each_clarification_question_in_order() {
+        let mut detail = Detail::new("session".into());
+        detail.snapshot(&json!({"prompts": [
+            {"kind": "clarify", "prompt_id": "first", "questions": [
+                {"question": "色", "choices": ["赤", "青"]},
+                {"question": "形", "choices": ["丸", "四角"]}
+            ]},
+            {"kind": "approval", "prompt_id": "second", "command": "test"}
+        ]}));
+        let display = detail.display(2);
+        assert_eq!(display.prompt_count, 2);
+        let prompt = display.prompt.unwrap();
+        assert_eq!(prompt.question_count(), 2);
+        assert_eq!(prompt.request(0).id, "first");
+        assert!(matches!(&prompt.request(0).kind,
+            ApprovalKind::UserInput { prompt, .. } if prompt == "1 / 2 色\n赤 / 青"));
+        assert!(matches!(&prompt.request(1).kind,
+            ApprovalKind::UserInput { prompt, .. } if prompt == "2 / 2 形\n丸 / 四角"));
+    }
 
     #[test]
     fn reasoning_and_tool_activity_survive_live_replay_and_history() {

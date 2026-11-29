@@ -287,17 +287,26 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
         ["latest", "active"]
     );
     let mut selected = None;
-    peer.action(Action::Open("active".into()), &mut selected)
+    peer.action(Action::Open { id: "active".into(), generation: 1 }, &mut selected)
         .unwrap();
     peer.action(Action::Older("active".into()), &mut selected)
         .unwrap();
-    let session = peer.detail.as_ref().unwrap().session(None);
+    let details: Vec<_> = receiver.try_iter().filter_map(|update| match update {
+        Update::Detail(detail) => Some(detail),
+        _ => None,
+    }).collect();
+    assert_eq!(details.len(), 3);
+    assert!(details.iter().all(|detail| detail.generation == 1));
+    assert!(details[0].has_older);
+    let latest = details.last().unwrap();
+    assert!(!latest.has_older);
+    let session = &latest.session;
     assert!(matches!(
         &session.turns[0].items[..],
         [
-            crate::session::TurnItem::UserMessage { .. },
+            crate::session::TurnItem::UserMessage { text },
             crate::session::TurnItem::AssistantMessage { .. }
-        ]
+        ] if text == "saved first"
     ));
 
     peer.action(
@@ -367,8 +376,22 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
     assert!(live.iter().any(|item| matches!(item, crate::session::TurnItem::Command { output:Some(output), .. } if output == "done")));
     assert!(live.iter().any(|item| matches!(item, crate::session::TurnItem::AssistantMessage { text } if text == "final")));
 
-    peer.action(Action::Create, &mut selected).unwrap();
-    assert_eq!(selected.as_deref(), Some("new"));
+    peer.action(Action::Create { generation: 2 }, &mut selected).unwrap();
+    assert_eq!(selected, Some(("new".into(), 2)));
+    let mut created = false;
+    let mut saw_created_detail = false;
+    for update in receiver.try_iter() {
+        match update {
+            Update::Created { id, generation: 2 } if id == "new" => created = true,
+            Update::Detail(detail) if detail.session.id.0 == "new" => {
+                assert!(created);
+                assert_eq!(detail.generation, 2);
+                saw_created_detail = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_created_detail);
     gateway.join().unwrap();
 }
 
@@ -477,7 +500,7 @@ fn refresh_action_reloads_sessions_and_open_transcript() {
     let mut peer = Peer::new(&mut wire, &stop, &sender);
     peer.initialize().unwrap();
     let mut selected = None;
-    peer.action(Action::Open("s1".into()), &mut selected).unwrap();
+    peer.action(Action::Open { id: "s1".into(), generation: 1 }, &mut selected).unwrap();
     let _ = receiver.try_iter().count();
 
     peer.action(Action::Refresh, &mut selected).unwrap();
@@ -486,7 +509,7 @@ fn refresh_action_reloads_sessions_and_open_transcript() {
     for update in receiver.try_iter() {
         match update {
             Update::Sessions(rows) if rows.len() == 2 => saw_rows = true,
-            Update::Detail(detail) if detail.session(None).turns[0].items.len() == 2 => saw_detail = true,
+            Update::Detail(detail) if detail.session.turns[0].items.len() == 2 => saw_detail = true,
             _ => {}
         }
     }
