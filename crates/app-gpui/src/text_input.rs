@@ -1712,6 +1712,15 @@ impl RootView {
     }
 
     pub(super) fn on_text_edit_key(&mut self, stroke: &str, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.focus == Focus::Composer
+            && matches!(stroke, "up" | "down")
+            && (!self.composer.slash_completions(&self.slash_skills).is_empty()
+                || !self.composer.dollar_completions(&self.slash_skills).is_empty())
+        {
+            self.move_slash_highlight(if stroke == "up" { -1 } else { 1 });
+            cx.notify();
+            return true;
+        }
         if stroke == "escape"
             && (self.text_input.menu.take().is_some() || self.link_menu.take().is_some())
         {
