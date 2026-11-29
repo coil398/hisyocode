@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, SharedString};
 use hisyocode_core::agent::{ApprovalKind, ApprovalRequest};
 use hisyocode_core::hermes::{
-    self, Action, Capabilities, Client, Config, Detail, SessionRow, Status, Update,
+    self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
 
@@ -15,8 +15,9 @@ pub(crate) struct HermesPanel {
     status: Option<Status>,
     caps: Capabilities,
     rows: Vec<SessionRow>,
-    detail: Option<Detail>,
-    transcript: Option<Session>,
+    detail: Option<Box<DetailDisplay>>,
+    next_generation: u64,
+    selection_generation: u64,
     loading_transcript: bool,
     pub(super) selected: Option<String>,
     pub(crate) editing: Option<InputField>,
@@ -28,7 +29,6 @@ pub(crate) struct HermesPanel {
     pub(super) panel_scroll: gpui::ScrollHandle,
     sending: bool,
     creating: bool,
-    approval: Option<ApprovalRequest>,
     pub(super) approval_answer_pending: bool,
     answers: Vec<String>,
 }
@@ -67,9 +67,7 @@ impl HermesPanel {
 
     fn clear_detail(&mut self) {
         self.detail = None;
-        self.transcript = None;
         self.loading_transcript = false;
-        self.approval = None;
         self.approval_answer_pending = false;
         self.answers.clear();
     }
@@ -99,81 +97,64 @@ impl HermesPanel {
     }
 
     pub(super) fn transcript(&self) -> Option<&Session> {
-        self.transcript.as_ref()
+        self.detail.as_ref().map(|detail| &detail.session)
     }
 
     pub(super) fn can_interrupt(&self) -> bool {
         self.caps.interrupt && matches!(self.status, Some(Status::Connected(_)))
     }
 
-    fn refresh_detail(&mut self) {
-        self.transcript = self
-            .detail
-            .as_ref()
-            .map(|detail| detail.session(self.row(&detail.id)));
-        self.approval = self
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.prompts.first())
-            .map(|prompt| {
-                let question = if let Some(question) = prompt.questions.get(self.answers.len()) {
-                    let mut text = question.title.clone();
-                    if prompt.questions.len() > 1 {
-                        text = format!(
-                            "{} / {} {text}",
-                            self.answers.len() + 1,
-                            prompt.questions.len()
-                        );
-                    }
-                    if !question.choices.is_empty() {
-                        text.push_str(&format!(
-                            "
-{}",
-                            question.choices.join(" / ")
-                        ));
-                    }
-                    text
-                } else {
-                    prompt.title.clone()
-                };
-                ApprovalRequest {
-                    id: prompt.id.clone(),
-                    turn_id: String::new(),
-                    item_id: None,
-                    kind: if prompt.clarify {
-                        ApprovalKind::UserInput {
-                            prompt: question,
-                            questions: Vec::new(),
-                        }
-                    } else {
-                        ApprovalKind::Command {
-                            command: question,
-                            cwd: String::new(),
-                        }
-                    },
-                    detail: prompt.detail.clone(),
-                }
-            });
+    fn next_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+
+    fn apply_detail(&mut self, detail: Box<DetailDisplay>) -> bool {
+        if detail.generation != self.selection_generation
+            || self.selected.as_ref() != Some(&detail.session.id.0)
+        {
+            return false;
+        }
+        let old = self.detail.as_ref().and_then(|detail| detail.prompt.as_ref());
+        if old.map(|prompt| &prompt.request(0).id)
+            != detail.prompt.as_ref().map(|prompt| &prompt.request(0).id)
+        {
+            self.approval_answer_pending = false;
+            self.answers.clear();
+        }
+        self.loading_transcript = false;
+        self.detail = Some(detail);
+        true
+    }
+
+    fn apply_transcript_metadata(&mut self) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        let row = self.rows.iter().find(|row| row.id == detail.session.id.0);
+        detail.session.title = row.map(|row| row.title.clone());
+        detail.session.model.model = row.and_then(|row| row.model.clone());
+        detail.session.updated_at = row.map(|row| row.activity);
     }
 
     pub(super) fn approval(&self) -> Option<&ApprovalRequest> {
-        self.approval
-            .as_ref()
+        self.detail.as_ref()?.prompt.as_ref()
             .filter(|_| matches!(self.status, Some(Status::Connected(_))))
+            .map(|prompt| prompt.request(self.answers.len()))
     }
 
     pub(super) fn prompt_choices(&self) -> Option<&[String]> {
         self.detail
             .as_ref()?
-            .prompts
-            .first()
+            .prompt
+            .as_ref()
             .map(|prompt| prompt.choices.as_slice())
     }
 
     pub(super) fn prompt_count(&self) -> usize {
         self.detail
             .as_ref()
-            .map_or(0, |detail| detail.prompts.len())
+            .map_or(0, |detail| detail.prompt_count)
     }
 
     pub(super) fn can_compose(&self) -> bool {
@@ -285,15 +266,19 @@ impl RootView {
         }
     }
 
-    fn select_hermes(&mut self, id: String, request: bool) -> Result<(), String> {
-        if request {
+    fn select_hermes(&mut self, id: String, created: Option<u64>) -> Result<(), String> {
+        let generation = if let Some(generation) = created {
+            generation
+        } else {
+            let generation = self.hermes.next_generation();
             // A disconnected listing still identifies which conversation to reopen.
             self.hermes
                 .client
                 .as_ref()
                 .ok_or("Hermes に未接続")?
-                .send(Action::Open(id.clone()))?;
-        }
+                .send(Action::Open { id: id.clone(), generation })?;
+            generation
+        };
         if self.hermes.selected.as_ref() != Some(&id) {
             self.hermes.clear_detail();
         }
@@ -303,7 +288,8 @@ impl RootView {
             self.close_new_thread();
         }
         self.hermes.selected = Some(id);
-        self.hermes.loading_transcript = request && self.hermes.transcript.is_none();
+        self.hermes.selection_generation = generation;
+        self.hermes.loading_transcript = created.is_none() && self.hermes.detail.is_none();
         self.remote_selected = None;
         self.list.selected = None;
         self.live.selected_thread = None;
@@ -328,7 +314,7 @@ impl RootView {
         if updates.is_empty() {
             return;
         }
-        let mut refresh_detail = false;
+        let mut refresh_metadata = false;
         for update in updates {
             match update {
                 Update::Status(status) => {
@@ -342,27 +328,12 @@ impl RootView {
                 Update::Capabilities(caps) => self.hermes.caps = caps,
                 Update::Sessions(rows) => {
                     self.hermes.rows = rows;
-                    refresh_detail = true;
+                    refresh_metadata = true;
                 }
-                Update::Detail(detail) if self.hermes.selected.as_ref() == Some(&detail.id) => {
-                    self.hermes.loading_transcript = false;
-                    let old = self
-                        .hermes
-                        .detail
-                        .as_ref()
-                        .and_then(|d| d.prompts.first())
-                        .map(|p| &p.id);
-                    if old != detail.prompts.first().map(|p| &p.id) {
-                        self.hermes.approval_answer_pending = false;
-                        self.hermes.answers.clear();
-                    }
-                    self.hermes.detail = Some(detail);
-                    refresh_detail = true;
-                }
-                Update::Detail(_) => {}
-                Update::Created(id) => {
+                Update::Detail(detail) => refresh_metadata |= self.hermes.apply_detail(detail),
+                Update::Created { id, generation } => {
                     self.hermes.creating = false;
-                    self.last_error = self.select_hermes(id, false).err();
+                    self.last_error = self.select_hermes(id, Some(generation)).err();
                 }
                 Update::Accepted { session, text } => {
                     self.hermes.sending = false;
@@ -383,8 +354,8 @@ impl RootView {
                 }
             }
         }
-        if refresh_detail {
-            self.hermes.refresh_detail();
+        if refresh_metadata {
+            self.hermes.apply_transcript_metadata();
         }
         cx.notify();
     }
@@ -439,14 +410,13 @@ impl RootView {
                 .hermes
                 .detail
                 .as_ref()
-                .and_then(|detail| detail.prompts.first())
-                .is_some_and(|prompt| answers.len() < prompt.questions.len())
+                .and_then(|detail| detail.prompt.as_ref())
+                .is_some_and(|prompt| answers.len() < prompt.question_count())
         {
             self.hermes.answers = answers;
             if !answer.is_empty() {
                 self.composer.set_draft("");
             }
-            self.hermes.refresh_detail();
             return Ok(());
         }
         self.hermes.action(Action::Respond {
@@ -898,7 +868,7 @@ impl RootView {
                         .map(|at| self.elapsed_label(at, super::live_duration::Format::Clock))),
             )
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                root.last_error = root.select_hermes(id.clone(), true).err();
+                root.last_error = root.select_hermes(id.clone(), None).err();
                 cx.notify();
             }))
             .into_any_element()
@@ -1289,7 +1259,7 @@ impl RootView {
                 .hermes
                 .detail
                 .as_ref()
-                .is_some_and(|detail| detail.older.is_some())
+                .is_some_and(|detail| detail.has_older)
                 && self.hermes.caps.transcript;
             let can_stop = self.progress_turn().is_none()
                 && self.hermes.can_interrupt()
@@ -1442,7 +1412,7 @@ impl RootView {
         let Some(id) = &self.hermes.selected else {
             return div().into_any_element();
         };
-        let Some(session) = &self.hermes.transcript else {
+        let Some(session) = self.hermes.transcript() else {
             let label = match &self.hermes.status {
                 Some(Status::Connected(_)) if !self.hermes.caps.transcript => "この Hermes では履歴を表示できない".into(),
                 Some(Status::Connected(_)) if self.hermes.loading_transcript => "読み込み中…".into(),
@@ -1465,7 +1435,7 @@ impl RootView {
                 self.hermes
                     .detail
                     .as_ref()
-                    .is_some_and(|detail| detail.older.is_some())
+                    .is_some_and(|detail| detail.has_older)
                     && self.hermes.caps.transcript,
                 |body| {
                     body.child(
@@ -1537,7 +1507,8 @@ impl RootView {
         if !self.hermes.caps.create || self.hermes.creating {
             return Ok(());
         }
-        self.hermes.action(Action::Create)?;
+        let generation = self.hermes.next_generation();
+        self.hermes.action(Action::Create { generation })?;
         self.hermes.creating = true;
         Ok(())
     }
@@ -1600,6 +1571,51 @@ mod tests {
             activity,
             tool_activity: None,
         }
+    }
+
+    #[test]
+    fn hermes_detail_rejects_old_generations_and_other_targets() {
+        let mut panel = HermesPanel::new();
+        let first = panel.next_generation();
+        panel.selected = Some("a".into());
+        panel.selection_generation = first;
+        let detail = |id, generation| {
+            Box::new(DetailDisplay {
+                generation,
+                session: hisyocode_core::event_replay::session_from_events(id, None, &[]),
+                has_older: generation == first,
+                prompt_count: 0,
+                prompt: None,
+            })
+        };
+        assert!(panel.apply_detail(detail("a", first)));
+
+        panel.selected = Some("b".into());
+        panel.selection_generation = panel.next_generation();
+        panel.clear_detail();
+        assert!(!panel.apply_detail(detail("a", first)));
+
+        panel.selected = Some("a".into());
+        panel.selection_generation = panel.next_generation();
+        panel.loading_transcript = true;
+        assert!(!panel.apply_detail(detail("a", first)));
+        assert!(!panel.apply_detail(detail("b", panel.selection_generation)));
+        assert!(panel.loading_transcript);
+        assert!(panel.transcript().is_none());
+
+        assert!(panel.apply_detail(detail("a", panel.selection_generation)));
+        assert!(!panel.loading_transcript);
+        assert!(!panel.detail.as_ref().unwrap().has_older);
+        panel.rows = vec![hermes_row("a", "新しい題名", "gui", 3_000)];
+        panel.apply_transcript_metadata();
+        let transcript = panel.transcript().unwrap();
+        assert_eq!(transcript.title.as_deref(), Some("新しい題名"));
+        assert_eq!(transcript.model.model.as_deref(), Some("gpt-5"));
+        assert_eq!(transcript.updated_at, Some(3_000));
+
+        panel.selected = None;
+        panel.clear_detail();
+        assert!(!panel.apply_detail(detail("a", panel.selection_generation)));
     }
 
     #[gpui::test]

@@ -3078,14 +3078,17 @@ impl RootView {
         for panel in &mut self.remotes {
             let models_needed = model_remote.as_deref() == Some(panel.remote.id.as_str());
             if let Some(poll) = panel.begin_poll(now, models_needed) {
-                let remote = panel.remote.clone();
+                let id = poll.remote_id.clone();
+                let generation = poll.generation;
                 cx.spawn(async move |this, cx| {
                     let result = cx.background_executor().spawn(async move { poll.fetch() }).await;
                     let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
                     let _ = this.update(cx, |root, cx| {
                         let notify = root.refresh.frame.features.notify;
-                        if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote == remote) {
-                            panel.finish_poll(result, now, notify);
+                        let changed = root.remotes.iter_mut()
+                            .find(|panel| panel.remote.id == id)
+                            .is_some_and(|panel| panel.finish_poll(generation, result, now, notify));
+                        if changed {
                             cx.notify();
                         }
                     });

@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::agent::{
-    ApprovalDecision, EventWindow, PromptPart, ProviderId, ProviderInfo, StartParams, ThreadEvent,
-    ThreadId, ThreadInfo, UsageState,
+    ApprovalDecision, ApprovalRequest, EventWindow, PromptPart, ProviderId, ProviderInfo,
+    StartParams, ThreadEvent, ThreadId, ThreadInfo, UsageState,
 };
 use hisyocode_core::event_replay::ThreadMeta;
 use hisyocode_core::links::Remote;
@@ -18,6 +19,7 @@ use hisyocode_core::model_catalog::ModelCatalog;
 use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
+use hisyocode_core::usage_history::ThreadUsage;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -152,6 +154,7 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hisyocode_core::agent::{AgentEvent, ApprovalKind, SessionStatus};
 
     #[test]
     fn https_origin_uses_port_443_by_default() {
@@ -164,6 +167,224 @@ mod tests {
         let mut response = std::io::Cursor::new(bytes.to_vec());
         assert_eq!(read_response(&mut response, "接続に失敗").unwrap(), json!({"ok":true}));
     }
+
+    fn window(
+        id: &str,
+        pending: usize,
+        truncated: bool,
+        events: Vec<(u64, AgentEvent)>,
+    ) -> (ThreadInfo, EventWindow) {
+        let thread_id = ThreadId(id.into());
+        let info = ThreadInfo {
+            thread_id: thread_id.clone(),
+            provider: ProviderId("codex".into()),
+            native_session_id: None,
+            status: SessionStatus::Idle,
+            pending_approvals_count: pending,
+            started_at_ms: 0,
+            location: Location::Native,
+            supports_images: false,
+            prompt_title: None,
+        };
+        let events = events
+            .into_iter()
+            .map(|(seq, event)| ThreadEvent {
+                thread_id: thread_id.clone(),
+                seq,
+                at_ms: seq,
+                event,
+            })
+            .collect();
+        (info, EventWindow { events, truncated })
+    }
+
+    fn turn(id: &str) -> AgentEvent {
+        AgentEvent::TurnStarted { turn_id: id.into() }
+    }
+
+    fn approval(id: &str) -> AgentEvent {
+        AgentEvent::Approval {
+            request: ApprovalRequest {
+                id: id.into(),
+                turn_id: "turn".into(),
+                item_id: None,
+                kind: ApprovalKind::Command {
+                    command: "test".into(),
+                    cwd: String::new(),
+                },
+                detail: None,
+            },
+        }
+    }
+
+    #[test]
+    fn history_diffs_keep_thread_and_approval_order_and_replace_truncated_windows() {
+        let mut worker = RemoteHistoryWorker::default();
+        let a = ThreadId("a".into());
+        let b = ThreadId("b".into());
+        let initial = worker.apply(
+            "pc",
+            vec![
+                window(
+                    "b",
+                    2,
+                    false,
+                    vec![(1, turn("turn")), (2, approval("z")), (3, approval("a"))],
+                ),
+                window("a", 1, false, vec![(1, approval("middle"))]),
+            ],
+        );
+        assert_eq!(
+            initial
+                .threads
+                .iter()
+                .map(|info| &info.thread_id)
+                .collect::<Vec<_>>(),
+            [&b, &a]
+        );
+        assert_eq!(
+            initial
+                .pending
+                .iter()
+                .map(|(_, request)| request.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z", "middle"]
+        );
+        assert_eq!(initial.changed[&b].latest_turn_id.as_deref(), Some("turn"));
+        assert_eq!(initial.changed[&b].session.id.0, "@pc:b");
+        assert_eq!(worker.cursor(&b), 3);
+
+        let unchanged = worker.apply(
+            "pc",
+            vec![window("b", 2, false, vec![]), window("a", 1, false, vec![])],
+        );
+        assert!(unchanged.changed.is_empty());
+        assert_eq!(unchanged.pending, initial.pending);
+
+        let appended = worker.apply(
+            "pc",
+            vec![window(
+                "b",
+                1,
+                false,
+                vec![(
+                    4,
+                    AgentEvent::ApprovalResolved {
+                        approval_id: "a".into(),
+                        decision: None,
+                    },
+                )],
+            )],
+        );
+        assert_eq!(appended.removed, [a]);
+        assert_eq!(appended.pending[0].1.id, "z");
+        assert_eq!(appended.changed[&b].latest_turn_id.as_deref(), Some("turn"));
+        assert_eq!(worker.cursor(&b), 4);
+
+        let truncated = worker.apply("pc", vec![window("b", 1, true, vec![(9, turn("tail"))])]);
+        assert!(truncated.pending.is_empty());
+        assert_eq!(
+            truncated.changed[&b].latest_turn_id.as_deref(),
+            Some("tail")
+        );
+        assert_eq!(worker.cursor(&b), 9);
+        assert_eq!(worker.threads[&b].events.len(), 1);
+
+        let mut renamed = window("b", 0, false, vec![]);
+        renamed.0.prompt_title = Some("名前を変更".into());
+        let renamed = worker.apply("pc", vec![renamed]);
+        assert_eq!(
+            renamed.changed[&b].session.title.as_deref(),
+            Some("名前を変更")
+        );
+        assert_eq!(renamed.changed[&b].latest_turn_id.as_deref(), Some("tail"));
+
+        let empty_window = worker.apply("pc", vec![window("b", 0, true, vec![])]);
+        assert!(empty_window.changed[&b].latest_turn_id.is_none());
+        assert_eq!(worker.cursor(&b), 0);
+    }
+
+    #[test]
+    fn reconnect_retains_display_and_cursor_and_relink_rejects_old_poll() {
+        let remote = Remote {
+            id: "pc".into(),
+            name: "PC".into(),
+            origin: "http://localhost".into(),
+            token: String::new(),
+        };
+        let mut panel = RemotePanel::new(remote.clone());
+        let generation = panel.generation;
+        let thread = ThreadId("b".into());
+        let poll = panel.begin_poll(0, false).unwrap();
+        let history = poll.history_worker.lock().unwrap().apply(
+            "pc",
+            vec![window(
+                "b",
+                1,
+                false,
+                vec![(1, turn("turn")), (2, approval("a"))],
+            )],
+        );
+        assert!(panel.finish_poll(
+            generation,
+            Ok(RemoteSnapshot {
+                catalog: None,
+                models: None,
+                history,
+                usage: None,
+            }),
+            0,
+            false
+        ));
+        assert!(panel.begin_poll(1_000, false).is_some());
+        assert!(panel.finish_poll(generation, Err("切断".into()), 1_000, false));
+        assert!(!panel.connected());
+        assert_eq!(panel.panel.last_error.as_deref(), Some("切断"));
+        let cached = panel.session_ref(&thread).unwrap();
+        assert!(panel.begin_poll(1_999, false).is_none());
+        let reconnect = panel.begin_poll(2_000, false).unwrap();
+        let history = {
+            let mut worker = reconnect.history_worker.lock().unwrap();
+            assert_eq!(worker.cursor(&thread), 2);
+            worker.apply("pc", vec![window("b", 1, false, vec![])])
+        };
+        let snapshot = RemoteSnapshot {
+            catalog: None,
+            models: None,
+            history,
+            usage: None,
+        };
+        assert!(panel.finish_poll(generation, Ok(snapshot), 2_000, false));
+        assert!(panel.connected());
+        assert!(panel.panel.last_error.is_none());
+        assert!(Arc::ptr_eq(&cached, &panel.session_ref(&thread).unwrap()));
+        assert_eq!(panel.panel.pending[0].1.id, "a");
+
+        let mut relinked = RemotePanel::new(remote);
+        let current = relinked.begin_poll(0, false).unwrap();
+        let stale = poll
+            .history_worker
+            .lock()
+            .unwrap()
+            .apply("pc", vec![window("b", 0, false, vec![(3, turn("old"))])]);
+        assert!(!relinked.finish_poll(
+            generation,
+            Ok(RemoteSnapshot {
+                catalog: None,
+                models: None,
+                history: stale,
+                usage: None,
+            }),
+            3_000,
+            false
+        ));
+        assert!(!relinked.finish_poll(generation, Err("old".into()), 3_000, false));
+        assert!(relinked.refreshing);
+        assert!(relinked.session(&thread).is_none());
+        assert!(relinked.panel.last_error.is_none());
+        assert_eq!(current.history_worker.lock().unwrap().cursor(&thread), 0);
+    }
+
 }
 
 pub struct RemoteAgent {
@@ -433,33 +654,147 @@ pub(crate) struct RemotePanel {
     pub models: ModelCatalog,
     refresh_models: bool,
     pub state: RemoteState,
-    history: HashMap<ThreadId, RemoteHistory>,
+    displays: HashMap<ThreadId, RemoteThreadDisplay>,
+    // 履歴を読むのはバックグラウンドの RemotePoll だけ。
+    history_worker: Arc<Mutex<RemoteHistoryWorker>>,
+    generation: u64,
     refreshing: bool,
     next_poll_ms: u64,
 }
 
+#[derive(Default)]
 struct RemoteHistory {
     events: Vec<ThreadEvent>,
-    session: std::sync::Arc<Session>,
-    usage: std::sync::Arc<hisyocode_core::usage_history::ThreadUsage>,
+    title: Option<String>,
+    approvals: Option<Vec<ApprovalRequest>>,
+}
+
+#[derive(Default)]
+struct RemoteHistoryWorker {
+    threads: HashMap<ThreadId, RemoteHistory>,
+}
+
+struct RemoteThreadDisplay {
+    session: Arc<Session>,
+    usage: Arc<ThreadUsage>,
+    latest_turn_id: Option<String>,
+}
+
+struct RemoteHistoryDiff {
+    threads: Vec<ThreadInfo>,
+    changed: HashMap<ThreadId, RemoteThreadDisplay>,
+    removed: Vec<ThreadId>,
+    pending: Vec<(ThreadId, ApprovalRequest)>,
+}
+
+impl RemoteHistoryWorker {
+    fn cursor(&self, id: &ThreadId) -> u64 {
+        self.threads
+            .get(id)
+            .and_then(|entry| entry.events.last())
+            .map_or(0, |event| event.seq)
+    }
+
+    fn apply(
+        &mut self,
+        remote_id: &str,
+        windows: Vec<(ThreadInfo, EventWindow)>,
+    ) -> RemoteHistoryDiff {
+        let _span = hisyocode_core::dlog::slow("remote.history");
+        let mut diff = RemoteHistoryDiff {
+            threads: Vec::with_capacity(windows.len()),
+            changed: HashMap::new(),
+            removed: Vec::new(),
+            pending: Vec::new(),
+        };
+        let mut previous = std::mem::take(&mut self.threads);
+        for (info, window) in windows {
+            let id = &info.thread_id;
+            let old = previous.remove(id);
+            let title_changed = info.prompt_title.as_ref().is_some_and(|title| {
+                old.as_ref().and_then(|entry| entry.title.as_ref()) != Some(title)
+            });
+            let events_changed = window.truncated || !window.events.is_empty();
+            let rebuild = old.is_none() || events_changed || title_changed;
+            let mut entry = old.unwrap_or_default();
+            if events_changed {
+                if window.truncated {
+                    entry.events.clear();
+                }
+                entry.events.extend(window.events);
+                entry.approvals = None;
+            }
+            if rebuild {
+                diff.changed.insert(id.clone(), entry.replay(remote_id, &info));
+            }
+            if info.pending_approvals_count > 0 {
+                let approvals = entry
+                    .approvals
+                    .get_or_insert_with(|| crate::live::pending_approvals(&entry.events));
+                diff.pending
+                    .extend(approvals.iter().cloned().map(|request| (id.clone(), request)));
+            }
+            self.threads.insert(id.clone(), entry);
+            diff.threads.push(info);
+        }
+        diff.removed.extend(previous.into_keys());
+        diff
+    }
+}
+
+impl RemoteHistory {
+    fn replay(&mut self, remote_id: &str, info: &ThreadInfo) -> RemoteThreadDisplay {
+        let _span = hisyocode_core::dlog::slow("remote.history.replay");
+        let id = &info.thread_id.0;
+        let meta = ThreadMeta {
+            thread_id: id.clone(),
+            agent: info.provider.0.clone(),
+            cwd: None,
+            location: Some(info.location.clone()),
+            title: info.prompt_title.clone().or_else(|| self.title.clone()),
+            native_session_id: None,
+            model: None,
+            parent: None,
+        };
+        let (mut session, usage) =
+            hisyocode_core::usage_history::from_events(id, Some(&meta), &self.events, 0);
+        if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
+            session.title = hisyocode_core::titles::suggest(&session);
+        }
+        session.id.0 = format!("@{remote_id}:{id}");
+        self.title.clone_from(&session.title);
+        let latest_turn_id = hisyocode_core::event_replay::visible_turn_ids(
+            &self.events,
+            session.agent == hisyocode_core::session::AgentKind::Claude,
+        )
+        .pop();
+        RemoteThreadDisplay {
+            session: Arc::new(session),
+            usage: Arc::new(usage),
+            latest_turn_id,
+        }
+    }
 }
 
 pub(crate) struct RemotePoll {
     agent: RemoteAgent,
     catalog: bool,
     models: Option<(Option<u64>, bool)>,
-    cursors: HashMap<ThreadId, u64>,
+    pub remote_id: String,
+    pub generation: u64,
+    history_worker: Arc<Mutex<RemoteHistoryWorker>>,
 }
 
 pub(crate) struct RemoteSnapshot {
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
-    threads: Vec<(ThreadInfo, EventWindow)>,
+    history: RemoteHistoryDiff,
     usage: Option<Vec<(ProviderId, UsageState)>>,
 }
 
 impl RemotePoll {
     pub fn fetch(self) -> Result<RemoteSnapshot, String> {
+        let mut history = self.history_worker.lock().unwrap();
         let threads = self.agent.list()?;
         let catalog = if self.catalog {
             Some((self.agent.providers()?, self.agent.locations()?))
@@ -469,7 +804,7 @@ impl RemotePoll {
         let threads = threads
             .into_iter()
             .map(|info| {
-                let seq = self.cursors.get(&info.thread_id).copied().unwrap_or(0);
+                let seq = history.cursor(&info.thread_id);
                 let window = self.agent.events_since(&info.thread_id, seq)?;
                 Ok((info, window))
             })
@@ -477,12 +812,19 @@ impl RemotePoll {
         let models = self.models.map(|(after, refresh)| {
             self.agent.call("agent.models", json!({ "after": after, "refresh": refresh }))
         });
-        Ok(RemoteSnapshot { catalog, models, threads, usage: self.agent.usage().ok() })
+        let usage = self.agent.usage().ok();
+        Ok(RemoteSnapshot {
+            catalog,
+            models,
+            history: history.apply(&self.remote_id, threads),
+            usage,
+        })
     }
 }
 
 impl RemotePanel {
     pub fn new(remote: Remote) -> Self {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
         let panel =
             LivePanel::without_refresh(Box::new(RemoteAgent::new(&remote.origin, &remote.token)));
         Self {
@@ -491,7 +833,9 @@ impl RemotePanel {
             models: ModelCatalog { refreshing: true, ..ModelCatalog::default() },
             refresh_models: false,
             state: RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 },
-            history: HashMap::new(),
+            displays: HashMap::new(),
+            history_worker: Arc::default(),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             refreshing: false,
             next_poll_ms: 0,
         }
@@ -526,11 +870,11 @@ impl RemotePanel {
     }
 
     pub fn session(&self, thread: &ThreadId) -> Option<&Session> {
-        self.history.get(thread).map(|entry| entry.session.as_ref())
+        self.displays.get(thread).map(|entry| entry.session.as_ref())
     }
 
-    pub(super) fn usage_history(&self, thread: &ThreadId) -> Option<std::sync::Arc<hisyocode_core::usage_history::ThreadUsage>> {
-        self.history.get(thread).map(|entry| entry.usage.clone())
+    pub(super) fn usage_history(&self, thread: &ThreadId) -> Option<Arc<ThreadUsage>> {
+        self.displays.get(thread).map(|entry| entry.usage.clone())
     }
 
     pub(crate) fn thread_status(&self, thread: &ThreadId) -> crate::session_list::RowStatus {
@@ -553,13 +897,12 @@ impl RemotePanel {
         }
     }
 
-    pub fn session_ref(&self, thread: &ThreadId) -> Option<std::sync::Arc<Session>> {
-        self.history.get(thread).map(|entry| entry.session.clone())
+    pub fn session_ref(&self, thread: &ThreadId) -> Option<Arc<Session>> {
+        self.displays.get(thread).map(|entry| entry.session.clone())
     }
 
     pub fn latest_turn_id(&self, thread: &ThreadId) -> Option<String> {
-        let entry = self.history.get(thread)?;
-        hisyocode_core::event_replay::visible_turn_ids(&entry.events, entry.session.agent == hisyocode_core::session::AgentKind::Claude).pop()
+        self.displays.get(thread)?.latest_turn_id.clone()
     }
 
     pub fn refresh_models(&mut self) {
@@ -585,20 +928,22 @@ impl RemotePanel {
                 (!catalog && self.models.revision != 0).then_some(self.models.revision),
                 refresh,
             )),
-            cursors: self
-                .history
-                .iter()
-                .filter_map(|(id, entry)| Some((id.clone(), entry.events.last()?.seq)))
-                .collect(),
+            remote_id: self.remote.id.clone(),
+            generation: self.generation,
+            history_worker: self.history_worker.clone(),
         })
     }
 
     pub fn finish_poll(
         &mut self,
+        generation: u64,
         snapshot: Result<RemoteSnapshot, String>,
         now: u64,
         notify: bool,
-    ) {
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
         self.refreshing = false;
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
@@ -619,7 +964,7 @@ impl RemotePanel {
                     entry.state = hisyocode_core::model_catalog::ModelState::Unavailable;
                 }
                 self.models.revision = 0;
-                return;
+                return true;
             }
         };
         self.state = RemoteState::Connected;
@@ -636,60 +981,14 @@ impl RemotePanel {
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
         }
-        let mut history = HashMap::new();
-        let mut pending = Vec::new();
-        self.panel.threads.clear();
-        for (info, window) in snapshot.threads {
-            let id = &info.thread_id;
-            let previous = self.history.remove(id);
-            let entry = match previous {
-                Some(entry) if window.events.is_empty() && info.prompt_title.as_ref().is_none_or(|title| {
-                    entry.session.title.as_ref() == Some(title)
-                }) => entry,
-                previous => {
-                    let (mut events, previous_title) = previous.map(|entry| {
-                        (entry.events, entry.session.title.clone())
-                    }).unwrap_or_default();
-                    if window.truncated {
-                        events.clear();
-                    }
-                    events.extend(window.events);
-                    let meta = ThreadMeta {
-                        thread_id: id.0.clone(),
-                        agent: info.provider.0.clone(),
-                        cwd: None,
-                        location: Some(info.location.clone()),
-                        title: info.prompt_title.clone().or(previous_title),
-                        native_session_id: None,
-                        model: None,
-                        parent: None,
-                    };
-                    let (mut session, usage) =
-                        hisyocode_core::usage_history::from_events(&id.0, Some(&meta), &events, 0);
-                    if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
-                        session.title = hisyocode_core::titles::suggest(&session);
-                    }
-                    session.id.0 = self.key(id).0;
-                    RemoteHistory {
-                        events,
-                        session: std::sync::Arc::new(session),
-                        usage: std::sync::Arc::new(usage),
-                    }
-                }
-            };
-            if info.pending_approvals_count > 0 {
-                pending.extend(
-                    crate::live::pending_approvals(&entry.events)
-                        .into_iter()
-                        .map(|request| (id.clone(), request)),
-                );
-            }
-            history.insert(id.clone(), entry);
-            self.panel.threads.push(info);
+        for id in snapshot.history.removed {
+            self.displays.remove(&id);
         }
-        self.history = history;
-        self.panel.pending = pending;
+        self.displays.extend(snapshot.history.changed);
+        self.panel.threads = snapshot.history.threads;
+        self.panel.pending = snapshot.history.pending;
         self.panel.enable_os_notify(notify);
         self.panel.emit_notices(&format!("{}: ", self.remote.name));
+        true
     }
 }

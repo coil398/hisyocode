@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use transport::{Connection, Error, Frame, Rpc};
 
-pub use view::{filter_rows, sidebar_rows, sidebar_rows_slice, source_counts, Detail, Prompt, SessionRow};
+pub use view::{filter_rows, sidebar_rows, sidebar_rows_slice, source_counts, Detail, DetailDisplay, Prompt, SessionRow};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -165,11 +165,11 @@ impl Status {
 }
 
 pub enum Action {
-    Open(String),
+    Open { id: String, generation: u64 },
     Close,
     Older(String),
     Refresh,
-    Create,
+    Create { generation: u64 },
     Submit {
         session: String,
         text: String,
@@ -186,8 +186,8 @@ pub enum Update {
     Status(Status),
     Capabilities(Capabilities),
     Sessions(Vec<SessionRow>),
-    Detail(Detail),
-    Created(String),
+    Detail(Box<DetailDisplay>),
+    Created { id: String, generation: u64 },
     Accepted { session: String, text: String },
     Error(String),
 }
@@ -268,7 +268,7 @@ fn run(config: Config, actions: Receiver<Action>, updates: Sender<Update>, stop:
                     .remaining(began.elapsed())
                     .min(Duration::from_millis(100)),
             ) {
-                Ok(Action::Open(id)) => selected = Some(id),
+                Ok(Action::Open { id, generation }) => selected = Some((id, generation)),
                 Ok(Action::Close) => selected = None,
                 Ok(_) => {
                     let _ = updates.send(Update::Error("Hermes に未接続".into()));
@@ -304,8 +304,10 @@ fn run(config: Config, actions: Receiver<Action>, updates: Sender<Update>, stop:
                             ("elapsed_ms", &started.elapsed().as_millis().to_string()),
                         ],
                     );
-                    if let Some(id) = &selected {
-                        let action = peer.action(Action::Open(id.clone()), &mut selected);
+                    if let Some((id, generation)) = &selected {
+                        let action = peer.action(
+                            Action::Open { id: id.clone(), generation: *generation }, &mut selected,
+                        );
                         peer.report(action)?;
                     }
                     peer.run(&actions, &mut selected)
@@ -342,6 +344,7 @@ struct Peer<'a> {
     rows: HashMap<String, SessionRow>,
     submissions: HashMap<u64, (String, String)>,
     detail: Option<Detail>,
+    selection_generation: u64,
     ready: bool,
     profile: String,
     refresh_list: bool,
@@ -359,6 +362,7 @@ impl<'a> Peer<'a> {
             rows: HashMap::new(),
             submissions: HashMap::new(),
             detail: None,
+            selection_generation: 0,
             ready: false,
             profile: String::new(),
             refresh_list: false,
@@ -400,7 +404,7 @@ impl<'a> Peer<'a> {
     fn run(
         &mut self,
         actions: &Receiver<Action>,
-        selected: &mut Option<String>,
+        selected: &mut Option<(String, u64)>,
     ) -> Result<(), Error> {
         let mut next_live = Instant::now() + Duration::from_secs(2);
         let mut next_stored = Instant::now() + Duration::from_secs(25);
@@ -421,11 +425,11 @@ impl<'a> Peer<'a> {
                 if stored {
                     next_stored = Instant::now() + Duration::from_secs(25);
                 }
-                if let Some(id) = selected.as_ref().filter(|id| {
+                if let Some((id, _)) = selected.as_ref().filter(|(id, _)| {
                     self.detail.as_ref().is_some_and(|detail| !detail.attached)
                         && self
                             .rows
-                            .get(*id)
+                            .get(id)
                             .is_some_and(|row| row.running || row.waiting)
                 }) {
                     let result = self.attach(id);
@@ -511,7 +515,7 @@ impl<'a> Peer<'a> {
         self.detail_dirty = false;
         self.last_detail = Instant::now();
         if let Some(detail) = &self.detail {
-            self.update(Update::Detail(detail.clone()));
+            self.update(Update::Detail(Box::new(detail.display(self.selection_generation))));
         }
     }
 
@@ -599,14 +603,15 @@ impl<'a> Peer<'a> {
         Ok(())
     }
 
-    fn action(&mut self, action: Action, selected: &mut Option<String>) -> Result<(), Error> {
+    fn action(&mut self, action: Action, selected: &mut Option<(String, u64)>) -> Result<(), Error> {
         match action {
-            Action::Open(id) => {
-                *selected = Some(id.clone());
+            Action::Open { id, generation } => {
+                *selected = Some((id.clone(), generation));
                 if self.detail.as_ref().is_none_or(|detail| detail.id != id) {
                     self.detach()?;
                     self.detail = Some(Detail::new(id.clone()));
                 }
+                self.selection_generation = generation;
                 if self.caps.transcript {
                     self.history(false)?;
                 } else {
@@ -631,7 +636,7 @@ impl<'a> Peer<'a> {
                     self.history(false)?;
                 }
             }
-            Action::Create if self.caps.create => {
+            Action::Create { generation } if self.caps.create => {
                 let mut params =
                     json!({"source":"gui","client":client_identity(self.caps.client_kind)});
                 if self.caps.create_request_id {
@@ -640,11 +645,12 @@ impl<'a> Peer<'a> {
                 let reply = self.call("session.create", params)?;
                 let id = string(&reply["session_id"]).ok_or(Error::Rpc(-32603))?;
                 self.detach()?;
-                *selected = Some(id.clone());
+                *selected = Some((id.clone(), generation));
                 let mut detail = Detail::new(id.clone());
                 detail.snapshot(&reply);
                 self.detail = Some(detail);
-                self.update(Update::Created(id));
+                self.selection_generation = generation;
+                self.update(Update::Created { id, generation });
                 self.publish_detail();
                 if self.caps.transcript {
                     self.history(false)?;
