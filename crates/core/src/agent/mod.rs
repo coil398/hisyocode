@@ -496,6 +496,8 @@ pub trait Adapter: Send + Sync {
 ///
 /// 子プロセスを持つ実装は `Drop` でそのプロセスを止める。`stop` 済みなら `Drop` は重ねて止めない。
 pub trait Live: Send + Sync {
+    /// The owned child PID and, for a WSL launch, its Linux PID once available.
+    fn process_ids(&self) -> Option<(u32, Option<u32>)> { None }
     fn native_session_id(&self) -> Option<String>;
     fn supports_images(&self) -> bool { false }
     /// ターンを始める。

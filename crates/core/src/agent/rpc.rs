@@ -89,6 +89,10 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
+    pub(super) fn process_ids(&self) -> (u32, Option<u32>) {
+        self.proc.process_ids()
+    }
+
     pub fn spawn(spec: &LaunchSpec, style: WireStyle) -> Result<Self, AgentError> {
         let proc = Arc::new(ChildProc::spawn(spec)?);
         let lines = proc

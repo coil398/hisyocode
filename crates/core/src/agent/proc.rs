@@ -12,6 +12,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -27,6 +28,10 @@ const READER_JOIN_BOUND: Duration = Duration::from_secs(2);
 
 /// `stderr_tail` が保持する生バイト数。
 pub const STDERR_TAIL_BYTES: usize = 16 * 1024;
+
+const WSL_PID_PREFIX: &[u8] = b"__HISYOCODE_WSL_PID__=";
+#[cfg(windows)]
+const WSL_PID_EXEC: &str = r#"printf '__HISYOCODE_WSL_PID__=%s\n' "$$" >&2; exec "$0" "$@""#;
 
 const KILL_REAP_BOUND: Duration = Duration::from_secs(5);
 
@@ -61,6 +66,7 @@ struct ChildSlot {
 struct ProcShared {
     pid: u32,
     wsl: bool,
+    guest_pid: AtomicU32,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<ChildSlot>,
     stderr: Mutex<Vec<u8>>,
@@ -109,6 +115,19 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
 
 impl ChildProc {
     pub fn spawn(spec: &LaunchSpec) -> Result<Self, AgentError> {
+        #[cfg(windows)]
+        let instrumented = if spec.program.eq_ignore_ascii_case("wsl.exe") {
+            let mut spec = spec.clone();
+            if let Some(script) = spec.args.iter_mut().find(|arg| arg.as_str() == location::LOGIN_EXEC) {
+                // The login shell uses exec, so this PID survives into the provider.
+                *script = WSL_PID_EXEC.into();
+            }
+            Some(spec)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let spec = instrumented.as_ref().unwrap_or(spec);
         let mut command = crate::sys::cmd(&spec.program);
         location::apply_to_command(spec, &mut command);
         command
@@ -137,6 +156,7 @@ impl ChildProc {
         let shared = Arc::new(ProcShared {
             pid,
             wsl: spec.program.eq_ignore_ascii_case("wsl.exe"),
+            guest_pid: AtomicU32::new(0),
             stdin: Mutex::new(Some(stdin)),
             child: Mutex::new(ChildSlot { child: Some(child), code: None }),
             stderr: Mutex::new(Vec::new()),
@@ -173,6 +193,11 @@ impl ChildProc {
 
     pub fn pid(&self) -> u32 {
         self.shared.pid
+    }
+
+    pub(super) fn process_ids(&self) -> (u32, Option<u32>) {
+        let guest = self.shared.guest_pid.load(Ordering::Relaxed);
+        (self.pid(), (guest != 0).then_some(guest))
     }
 
     pub fn is_alive(&self) -> bool {
@@ -381,6 +406,11 @@ fn stderr_loop(shared: Arc<ProcShared>, mut stderr: ChildStderr) {
             Ok(n) => {
                 let mut tail = lock(&shared.stderr);
                 tail.extend_from_slice(&buf[..n]);
+                if shared.wsl && shared.guest_pid.load(Ordering::Relaxed) == 0 {
+                    if let Some(pid) = take_guest_pid(&mut tail) {
+                        shared.guest_pid.store(pid, Ordering::Relaxed);
+                    }
+                }
                 if tail.len() > STDERR_TAIL_BYTES {
                     let extra = tail.len() - STDERR_TAIL_BYTES;
                     tail.drain(..extra);
@@ -388,6 +418,26 @@ fn stderr_loop(shared: Arc<ProcShared>, mut stderr: ChildStderr) {
             }
         }
     }
+}
+
+fn take_guest_pid(tail: &mut Vec<u8>) -> Option<u32> {
+    let start = tail.windows(WSL_PID_PREFIX.len()).position(|bytes| bytes == WSL_PID_PREFIX)?;
+    let body = start + WSL_PID_PREFIX.len();
+    let end = body + tail[body..].iter().position(|&byte| byte == b'\n')?;
+    let pid = std::str::from_utf8(&tail[body..end]).ok()?.trim_end_matches('\r').parse().ok()?;
+    tail.drain(start..=end);
+    Some(pid)
+}
+
+#[test]
+fn wsl_pid_marker_can_span_stderr_chunks() {
+    let mut tail = b"startup warning\n__HISYOCODE_WSL_".to_vec();
+    assert_eq!(take_guest_pid(&mut tail), None);
+    tail.extend(b"PID__=12");
+    assert_eq!(take_guest_pid(&mut tail), None);
+    tail.extend(b"34\r\nprovider warning");
+    assert_eq!(take_guest_pid(&mut tail), Some(1234));
+    assert_eq!(tail, b"startup warning\nprovider warning");
 }
 
 fn read_item<R: BufRead>(reader: &mut R, max: usize) -> io::Result<ReadItem> {

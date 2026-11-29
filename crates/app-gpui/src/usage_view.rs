@@ -457,8 +457,12 @@ impl RootView {
             .border_t_1()
             .border_color(rgb(theme.line))
             .when(collapsed, |row| row.flex_col())
+            .when(!collapsed, |row| row.flex_wrap())
             .child(settings)
             .child(usage)
+            .when(self.fill.prefs.show_resources && hisyocode_core::resources::Sampler::SUPPORTED, |row| {
+                row.child(self.resource_footer(collapsed, theme, cx))
+            })
     }
 
     pub(super) fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement {

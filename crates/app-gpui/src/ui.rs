@@ -42,6 +42,7 @@ macro_rules! lucide_icons {
 }
 
 lucide_icons! {
+    Activity => "activity",
     ArrowDown => "arrow-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",

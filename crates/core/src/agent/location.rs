@@ -68,7 +68,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 /// `bash -lc` に渡す固定スクリプト。利用者の値は後続の argv であり、この文字列には混ぜない。
-const LOGIN_EXEC: &str = r#"exec "$0" "$@""#;
+pub(super) const LOGIN_EXEC: &str = r#"exec "$0" "$@""#;
 #[cfg(any(windows, all(test, target_os = "linux")))]
 const LOGIN_PATH_SCRIPT: &str = r#"
 shell=$(getent passwd "$(id -un)" | cut -d: -f7)
@@ -791,7 +791,7 @@ fn parse_state(token: &str) -> DistroState {
     }
 }
 
-fn is_internal_distro(name: &str) -> bool {
+pub(crate) fn is_internal_distro(name: &str) -> bool {
     name.eq_ignore_ascii_case("docker-desktop") || name.eq_ignore_ascii_case("docker-desktop-data")
 }
 
@@ -991,7 +991,7 @@ pub(crate) fn capture_wsl(args: &[String]) -> Result<Vec<u8>, LocationError> {
 }
 
 #[cfg(windows)]
-fn capture_wsl_with_timeout(args: &[String], timeout: std::time::Duration) -> Result<Vec<u8>, LocationError> {
+pub(crate) fn capture_wsl_with_timeout(args: &[String], timeout: std::time::Duration) -> Result<Vec<u8>, LocationError> {
     use std::process::Stdio;
     use std::thread;
     use std::time::{Duration, Instant};
