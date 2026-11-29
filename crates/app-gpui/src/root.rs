@@ -41,12 +41,17 @@ enum LocalSendTarget {
 impl LocalSendTarget {
     fn send(
         self, client: &dyn AgentClient, text: &str, images: &[std::path::PathBuf], options: TurnOptions,
+        reason: &str,
     ) -> Result<(), String> {
         let (thread, options) = match self {
             Self::Active(thread) => (thread, options),
             Self::Saved { home, session, permission } => {
-                let thread = LivePanel::resume_session_in(client, &home, &session, &options, permission)?;
-                (thread, TurnOptions::default())
+                let result = LivePanel::resume_session_in(client, &home, &session, &options, permission);
+                hisyocode_core::dlog::kv("agent.resume", &[
+                    ("thread", &session.id.0), ("provider", session_list::runtime_name(&session.agent)),
+                    ("reason", reason), ("result", if result.is_ok() { "connected" } else { "failed" }),
+                ]);
+                (result?, TurnOptions::default())
             }
         };
         LivePanel::send_input_with_options(client, &thread, text, images, &options)
@@ -2052,7 +2057,7 @@ impl RootView {
         let send_key = key.clone();
         let job = refresh::ThreadJob::spawn("supervisor.send", move || {
             let started = std::time::Instant::now();
-            let result = target.send(client.as_ref(), &text, &images, options);
+            let result = target.send(client.as_ref(), &text, &images, options, "composer_send");
             hisyocode_core::dlog::kv("operation.done", &[
                 ("span", "supervisor.send"), ("ms", &started.elapsed().as_millis().to_string()),
             ]);

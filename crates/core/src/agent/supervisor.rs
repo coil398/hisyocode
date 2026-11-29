@@ -167,10 +167,11 @@ impl Supervisor {
     pub fn resume_owned(
         &self,
         provider: &ProviderId,
-        params: StartParams,
+        mut params: StartParams,
         thread: ThreadId,
         seq: u64,
     ) -> Result<ThreadId, AgentError> {
+        params.initial_prompt = None;
         self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None)
     }
 
@@ -1487,6 +1488,20 @@ mod tests {
         );
         assert!(fake.calls().is_empty());
         assert!(sup.list().is_empty());
+    }
+
+    #[test]
+    fn resume_owned_attaches_without_submitting_an_initial_prompt() {
+        let (fake, sup) = boot(FakeScript::new("native-r"));
+        let mut params = params();
+        params.resume_native_id = Some("native-r".into());
+        params.initial_prompt = Some("previous user message".into());
+        let thread = ThreadId("h-restored".into());
+
+        sup.resume_owned(&provider(), params, thread.clone(), 42).unwrap();
+
+        assert_eq!(fake.calls(), [FakeOp::Start(Location::Native)]);
+        assert_eq!(sup.status(&thread), Some(SessionStatus::Idle));
     }
 
     #[test]

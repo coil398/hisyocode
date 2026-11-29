@@ -240,7 +240,7 @@ impl RootView {
                 .map(ThreadKey::of)
                 .collect();
             for key in lost {
-                self.reconnect_acp(&key, cx);
+                self.reconnect_acp(&key, "startup_interrupted_turn", cx);
             }
         }
         if first && self.term_base.is_some() {
@@ -272,11 +272,11 @@ impl RootView {
         self.refresh.last_connection_selection = key.clone();
         // 開いたスレッドの接続が切れていれば、操作を待たずにつなぎ直す。
         if let Some(key) = key {
-            self.reconnect_acp(&key, cx);
+            self.reconnect_acp(&key, "thread_selected", cx);
         }
     }
 
-    pub(super) fn reconnect_acp(&mut self, key: &ThreadKey, cx: &mut Context<Self>) {
+    fn reconnect_acp(&mut self, key: &ThreadKey, reason: &'static str, cx: &mut Context<Self>) {
         if !self.can_reconnect_acp(key) {
             return;
         }
@@ -303,8 +303,8 @@ impl RootView {
                 }
                 supervisor.resume_owned(&provider, params, id.clone(), seq).map_err(|error| error.to_string())
             })();
-            hisyocode_core::dlog::kv("agent.acp.reconnect", &[
-                ("thread", &id.0), ("provider", &provider.0),
+            hisyocode_core::dlog::kv("agent.resume", &[
+                ("thread", &id.0), ("provider", &provider.0), ("reason", reason),
                 ("result", if result.is_ok() { "connected" } else { "failed" }),
                 ("elapsed_ms", &started.elapsed().as_millis().to_string()),
             ]);
@@ -785,7 +785,8 @@ impl Drop for StateWriter {
 impl RootView {
     pub(super) fn start_state_writer(&mut self, home: PathBuf) {
         let queue_loaded = match QueueStore::load(&home) {
-            Ok(queue) => {
+            Ok(mut queue) => {
+                queue.hold_all();
                 self.queue = queue;
                 true
             }
@@ -1151,7 +1152,7 @@ impl RootView {
                     let options = self.thread_turn_options(&item.thread);
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {
-                        target.send(client.as_ref(), &text, &images, options).map(|()| QueueDelivery::Sent)
+                        target.send(client.as_ref(), &text, &images, options, "queue_send").map(|()| QueueDelivery::Sent)
                     })
                 })
             }
@@ -1265,6 +1266,90 @@ mod queue_tests {
     }
 
     #[gpui::test]
+    fn restart_restores_claude_history_without_sending_the_saved_prompt(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{ItemPhase, RunStatus};
+
+        for completed in [true, false] {
+            let home = super::super::tests::temp_home("claude-restart");
+            let thread = ThreadId("h-claude-restart".into());
+            let turn_id = "claude-before-restart-2".to_string();
+            let native = "native-claude";
+            let hint = MetaHint {
+                agent: "claude".into(),
+                cwd: Some(home.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let events = [
+                AgentEvent::Started { native_session_id: native.into(), model: "claude-opus-5-5".into() },
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: format!("{turn_id}-user"),
+                    phase: ItemPhase::Completed, kind: ItemKind::UserMessage, text: MESSAGE.into(),
+                    exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+                AgentEvent::Status { status: RunStatus::Idle },
+            ];
+            for (index, event) in events.into_iter().take(if completed { 5 } else { 3 }).enumerate() {
+                let seq = index as u64 + 1;
+                event_replay::persist(&home, &ThreadEvent {
+                    thread_id: thread.clone(), seq, at_ms: seq, event,
+                }, Some(&hint)).unwrap();
+            }
+            let saved = session_list::load_thread(&home, &thread.0, None).unwrap();
+            let key = ThreadKey::of(&saved);
+            let mut queue = QueueStore::default();
+            let item = queue.enqueue(key.clone(), MESSAGE, 3).unwrap();
+            queue.save(&home).unwrap();
+
+            let mut script = FakeScript::new(native);
+            script.provider_id = Some("claude".into());
+            script.rules.push(FakeRule {
+                text: MESSAGE.into(),
+                events: vec![AgentEvent::TurnStarted { turn_id: "explicit-send".into() }],
+            });
+            let view = cx.new(|_| {
+                let mut root = RootView::with_sessions(Vec::new());
+                root.live = LivePanel::fake(script);
+                root.start_state_writer(home.clone());
+                root.start_owned_list(home.clone(), Instant::now());
+                root.term_base = Some(home.clone());
+                root
+            });
+            view.update(cx, |root, cx| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while root.list.sessions.is_empty() {
+                    root.poll_owned_list(cx);
+                    assert!(Instant::now() < deadline, "owned history did not load");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(root.selected_key().is_none());
+                root.flush_queue_background(cx);
+                root.select_key(&key);
+                let turn = &root.list.selected_session().unwrap().turns[0];
+                assert_eq!(turn.status, if completed { TurnStatus::Completed } else { TurnStatus::Interrupted });
+                root.reconnect_selected_acp(cx);
+                root.flush_queue_background(cx);
+                wait_agent_jobs(root);
+
+                let supervisor = root.live.supervisor_handle().unwrap();
+                assert_eq!(supervisor.status(&thread), None, "startup must not launch Claude or start a turn");
+                assert_eq!(root.queue.list(&key).as_slice(), std::slice::from_ref(&item));
+
+                let (tx, rx) = mpsc::channel();
+                supervisor.subscribe(Arc::new(move |record| { let _ = tx.send(record.event.clone()); }));
+                root.dispatch("queue.sendNow").unwrap();
+                wait_agent_jobs(root);
+                expect_prompt(&rx);
+                expect_event(&rx, |event| matches!(event, AgentEvent::TurnStarted { .. }));
+                root.state_writer.take();
+                root.refresh.owned_watcher.take();
+            });
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[gpui::test]
     fn queue_flush_sends_front_on_the_next_tick_after_reconnect(cx: &mut gpui::TestAppContext) {
         let (mut root, key, events) = queued_root(TurnStatus::Completed);
         let thread = resume(&root);
@@ -1351,7 +1436,7 @@ mod queue_tests {
         root.list.reconnectable.insert(key.clone());
         let view = cx.new(|_| root);
         view.update(cx, |root, cx| {
-            root.reconnect_acp(&key, cx);
+            root.reconnect_selected_acp(cx);
             root.composer.set_draft(MESSAGE);
             root.dispatch("composer.send").unwrap();
             root.flush_queue_background(cx);
@@ -1380,7 +1465,7 @@ mod queue_tests {
         root.list.sessions.push(super::super::test_session("other", "other", TurnStatus::Completed));
         let view = cx.new(|_| root);
         view.update(cx, |root, cx| {
-            root.reconnect_acp(&key, cx);
+            root.reconnect_selected_acp(cx);
             assert!(root.refresh.reconnecting.contains_key(&key));
             root.composer.set_draft(MESSAGE);
             root.dispatch("composer.send").unwrap();

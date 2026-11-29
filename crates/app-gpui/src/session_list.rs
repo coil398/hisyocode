@@ -359,10 +359,8 @@ fn interrupted_message_index(turn: &hisyocode_core::session::Turn) -> Option<usi
     if turn.status != TurnStatus::Interrupted {
         return None;
     }
-    let (index, item) = turn.items.iter().enumerate().rev()
-        .find(|(_, item)| shows_in_detail(item) && !tool_view::is_tool(item)
-            && !matches!(item, TurnItem::Error { .. } | TurnItem::Reasoning { .. } | TurnItem::Attachment { .. }))?;
-    matches!(item, TurnItem::AssistantMessage { .. }).then_some(index)
+    turn.items.iter().rposition(|item| matches!(item,
+        TurnItem::UserMessage { .. } | TurnItem::AssistantMessage { .. }))
 }
 
 fn append_turn_item<E: ParentElement>(
@@ -401,12 +399,11 @@ fn append_turn_item<E: ParentElement>(
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
                         .child(stacked_text(&decode_message_entities(text), theme, find_query)))));
             }
-            let speaker = if mine {
-                "あなた"
-            } else if interrupted {
-                "アシスタント · 中断"
-            } else {
-                "アシスタント"
+            let speaker = match (mine, interrupted) {
+                (true, true) => "あなた · 中断",
+                (true, false) => "あなた",
+                (false, true) => "アシスタント · 中断",
+                (false, false) => "アシスタント",
             };
             let short = attachments.len() <= 1
                 && message.is_some_and(|message| matches!(
@@ -1639,7 +1636,7 @@ mod tool_filter_tests {
     }
 
     #[test]
-    fn interrupted_label_targets_only_the_last_partial_reply() {
+    fn interrupted_label_targets_the_last_message() {
         let mut session = crate::root::test_session("partial", "中断の例", TurnStatus::Interrupted);
         let turn = &mut session.turns[0];
         turn.items = vec![
@@ -1652,7 +1649,7 @@ mod tool_filter_tests {
         assert_eq!(interrupted_message_index(turn), None);
         turn.status = TurnStatus::Interrupted;
         turn.items.pop();
-        assert_eq!(interrupted_message_index(turn), None);
+        assert_eq!(interrupted_message_index(turn), Some(1));
     }
 
     #[test]

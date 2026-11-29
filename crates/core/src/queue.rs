@@ -163,7 +163,7 @@ impl QueueStore {
         self.prune(thread);
     }
 
-    /// サーバ起動時。中身のある列だけ held にする。
+    /// 中身のある列だけ held にする。
     pub fn hold_all(&mut self) {
         for queue in self.threads.values_mut() {
             if !queue.items.is_empty() {
