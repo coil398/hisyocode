@@ -17,5 +17,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 dirs = "6"
 notify = "8"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [patch.crates-io]
 xattr = { path = "third_party/xattr" }
