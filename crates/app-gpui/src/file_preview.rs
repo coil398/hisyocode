@@ -1,22 +1,66 @@
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
     div, img, list, px, rgb, uniform_list, AnyElement, ClickEvent, Context, HighlightStyle,
-    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, ObjectFit,
-    ScrollStrategy, StyledText, UniformListScrollHandle,
+    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, MouseButton, ObjectFit,
+    ScrollHandle, ScrollStrategy, SharedString, StyledText, UniformListScrollHandle,
 };
 use hisyocode_core::file_view::{self, Kind};
+use hisyocode_core::threads::ThreadKey;
+
+use crate::theme;
+use crate::ui::{self, ButtonVariant, Icon};
 
 use super::{RootView, Theme};
 
-pub(super) struct PreviewLines {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FileTabScope {
+    Thread(ThreadKey),
+    Draft(String),
+    Plugin(String),
+    Unselected,
+}
+
+#[derive(Default)]
+pub(super) struct FileTabs {
+    files: Vec<Rc<FilePreview>>,
+    active: Option<usize>,
+    scroll: ScrollHandle,
+}
+
+impl FileTabs {
+    fn select(&mut self, active: Option<usize>) {
+        self.active = active;
+        if let Some(index) = active {
+            self.scroll.scroll_to_item(index);
+        }
+    }
+
+    fn close(&mut self, index: usize) {
+        self.files.remove(index);
+        self.select(match self.active {
+            Some(active) if active == index => {
+                self.files.len().checked_sub(1).map(|last| index.min(last))
+            }
+            Some(active) if active > index => Some(active - 1),
+            active => active,
+        });
+    }
+}
+
+struct FilePreview {
+    file: file_view::TextFile,
+    lines: PreviewLines,
+}
+
+struct PreviewLines {
     ranges: Vec<Range<usize>>,
     widest: usize,
     prose: ListState,
     fenced: Vec<bool>,
-    revision: u64,
     code_scroll: UniformListScrollHandle,
     target: Option<usize>,
 }
@@ -28,7 +72,6 @@ impl Default for PreviewLines {
             widest: 0,
             prose: ListState::new(0, ListAlignment::Top, px(200.)),
             fenced: Vec::new(),
-            revision: 0,
             code_scroll: UniformListScrollHandle::default(),
             target: None,
         }
@@ -37,7 +80,6 @@ impl Default for PreviewLines {
 
 impl PreviewLines {
     fn set_text(&mut self, text: &str, markdown: bool) {
-        self.revision += 1;
         self.ranges.clear();
         self.fenced.clear();
         let mut fence = None;
@@ -82,6 +124,28 @@ impl PreviewLines {
 }
 
 impl RootView {
+    fn file_tab_scope(&self) -> FileTabScope {
+        if self.new_thread.open {
+            FileTabScope::Draft(self.new_thread.cwd.clone())
+        } else if let Some(key) = self.displayed_key() {
+            FileTabScope::Thread(key)
+        } else if let Some(id) = self.plugins.selected.as_ref() {
+            FileTabScope::Plugin(id.clone())
+        } else {
+            FileTabScope::Unselected
+        }
+    }
+
+    fn active_file_preview(&self) -> Option<&Rc<FilePreview>> {
+        let tabs = self.file_tabs.get(&self.file_tab_scope())?;
+        tabs.active.map(|index| &tabs.files[index])
+    }
+
+    /// 選択中のファイル。会話タブを表示している間は空。
+    pub fn file_view(&self) -> Option<&file_view::TextFile> {
+        self.active_file_preview().map(|preview| &preview.file)
+    }
+
     pub(crate) fn load_file_view(&mut self, path: &Path) -> Result<(), String> {
         self.load_file_view_at(path, None)
     }
@@ -104,41 +168,150 @@ impl RootView {
     }
 
     fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
-        let mut file = file_view::load(path)?;
+        let path = std::path::absolute(path).map_err(|err| err.to_string())?;
+        let scope = self.file_tab_scope();
+        let existing = self.file_tabs.get(&scope)
+            .and_then(|tabs| tabs.files.iter().position(|preview| preview.file.path == path));
+        let mut file = file_view::load(&path)?;
         if file.kind == Kind::Pdf {
-            file.text = file_view::open_external(path)?;
+            file.text = file_view::open_external(&path)?;
         }
-        self.file_lines.set_text(&file.text, markdown_path(path));
-        self.file_lines.code_scroll = UniformListScrollHandle::default();
-        self.file_lines.target = line.map(|line| line.saturating_sub(1).min(self.file_lines.ranges.len() - 1));
-        if let Some(index) = self.file_lines.target {
+        let mut lines = PreviewLines::default();
+        lines.set_text(&file.text, markdown_path(&path));
+        lines.target = line.map(|line| line.saturating_sub(1).min(lines.ranges.len() - 1));
+        if let Some(index) = lines.target {
             if is_prose(&file) {
-                self.file_lines.prose.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+                lines.prose.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
             } else {
-                self.file_lines.code_scroll.scroll_to_item_strict(index, ScrollStrategy::Center);
+                lines.code_scroll.scroll_to_item_strict(index, ScrollStrategy::Center);
             }
         }
-        self.file_view = Some(file);
-        self.project_files.opened_project = None;
+        let tabs = self.file_tabs.entry(scope).or_default();
+        let preview = Rc::new(FilePreview { file, lines });
+        let index = existing.unwrap_or(tabs.files.len());
+        if existing.is_some() {
+            tabs.files[index] = preview;
+        } else {
+            tabs.files.push(preview);
+        }
+        tabs.select(Some(index));
         Ok(())
     }
 
-    pub(super) fn close_file_view(&mut self) {
-        self.file_view = None;
-        self.file_lines.ranges.clear();
-        self.project_files.opened_project = None;
+    pub(super) fn show_conversation(&mut self) {
+        if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
+            tabs.select(None);
+        }
+        self.focus_composer();
+    }
+
+    pub(super) fn close_active_file_tab(&mut self) {
+        if let Some(index) = self.file_tabs.get(&self.file_tab_scope()).and_then(|tabs| tabs.active) {
+            self.close_file_tab(index);
+        }
+    }
+
+    fn close_file_tab(&mut self, index: usize) {
+        if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
+            let closing_active = tabs.active == Some(index);
+            tabs.close(index);
+            if closing_active {
+                self.focus_composer();
+            }
+        }
+    }
+
+    pub(super) fn cycle_file_tabs(&mut self, backwards: bool) {
+        if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
+            let current = tabs.active.map_or(0, |index| index + 1);
+            let count = tabs.files.len() + 1;
+            let next = (current + if backwards { count - 1 } else { 1 }) % count;
+            tabs.select(next.checked_sub(1));
+            self.focus_composer();
+        }
+    }
+
+    pub(super) fn render_file_tabs(&self, title: Option<&str>, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current();
+        let tabs = self.file_tabs.get(&self.file_tab_scope());
+        let active = tabs.and_then(|tabs| tabs.active);
+        div()
+            .id("main-pane-tabs")
+            .flex().items_center().flex_shrink_0().w_full().min_w_0().gap_1().px_2().py_1()
+            .border_b_1().border_color(rgb(theme.line))
+            .child(
+                ui::button_shell("conversation-tab", ButtonVariant::Ghost, active.is_none(), true, theme)
+                    .debug_selector(|| "conversation-tab".into())
+                    .h(theme::CONTROL_SM_H).px_2().text_size(theme::TEXT_XS).flex_shrink_0()
+                    .max_w(gpui::relative(0.5))
+                    .child(ui::icon(Icon::MessageSquare, px(14.), theme.fg[1]))
+                    .child("会話")
+                    .when_some(title, |tab, title| {
+                        tab.tooltip(theme::tooltip(title.to_owned()))
+                            .child(theme::single_line(title.to_owned()).text_color(rgb(theme.fg[2])))
+                    })
+                    .on_click(cx.listener(|root, _, window, cx| {
+                        root.show_conversation();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })),
+            )
+            .when_some(tabs, |strip, tabs| {
+                strip.child(
+                    div().id("open-file-tabs").flex().flex_1().min_w_0().gap_1().overflow_x_scroll()
+                        .track_scroll(&tabs.scroll)
+                        .children(tabs.files.iter().enumerate().map(|(index, preview)| {
+                            let path = &preview.file.path;
+                            let group: SharedString = format!("file-tab-{index}").into();
+                            ui::button_shell(("file-tab", index), ButtonVariant::Ghost, active == Some(index), true, theme)
+                                .debug_selector({
+                                    let group = group.clone();
+                                    move || group.to_string()
+                                })
+                                .group(group.clone())
+                                .h(theme::CONTROL_SM_H).min_w_0().max_w(px(180.)).px_2()
+                                .text_size(theme::TEXT_XS).flex_shrink_0()
+                                .tooltip(theme::tooltip(path.display().to_string()))
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    let scope = root.file_tab_scope();
+                                    if let Some(tabs) = root.file_tabs.get_mut(&scope) {
+                                        tabs.select(Some(index));
+                                    }
+                                    root.focus_composer();
+                                    root.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                }))
+                                .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
+                                    root.close_file_tab(index);
+                                    cx.stop_propagation();
+                                    root.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                }))
+                                .child(ui::icon(Icon::File, px(14.), theme.fg[1]))
+                                .child(theme::single_line(file_name(path)))
+                                .child(ui::icon_close_button(("file-tab-close", index), theme)
+                                    .size(px(20.))
+                                    .invisible().group_hover(group, |style| style.visible())
+                                    .debug_selector(move || format!("file-tab-close-{index}"))
+                                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                                        root.close_file_tab(index);
+                                        cx.stop_propagation();
+                                        root.ensure_focus(cx).focus(window);
+                                        cx.notify();
+                                    })))
+                        })),
+                )
+            })
     }
 
     pub(super) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(file) = &self.file_view else {
+        let Some(preview) = self.active_file_preview() else {
             return div().into_any_element();
         };
+        let FilePreview { file, lines } = preview.as_ref();
         let theme = Theme::current();
         let path = file.path.display().to_string();
-        let name = file
-            .path
-            .file_name()
-            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        let name = file_name(&file.path);
         let content = match file.kind {
             Kind::Image => img(file.path.clone())
                 .size_full()
@@ -146,19 +319,20 @@ impl RootView {
                 .into_any_element(),
             Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
-                let digits = self.file_lines.ranges.len().to_string().len();
-                list(self.file_lines.prose.clone(), cx.processor(move |root, index: usize, _, _| {
-                    let Some(line) = root.file_view.as_ref().zip(root.file_lines.ranges.get(index))
-                        .and_then(|(file, range)| file.text.get(range.clone())) else {
+                let digits = lines.ranges.len().to_string().len();
+                let preview = preview.clone();
+                list(lines.prose.clone(), move |index, _, _| {
+                    let FilePreview { file, lines } = preview.as_ref();
+                    let Some(line) = lines.ranges.get(index).and_then(|range| file.text.get(range.clone())) else {
                         return div().into_any_element();
                     };
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
-                        .when(root.file_lines.target == Some(index), |row| row
+                        .when(lines.target == Some(index), |row| row
                             .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
                         .child(div().text_right().text_color(rgb(theme.fg[2]))
                             .w(px((digits as f32 + 1.5) * 8.)).flex_shrink_0()
                             .child((index + 1).to_string()))
-                        .child(if root.file_lines.fenced[index] {
+                        .child(if lines.fenced[index] {
                             div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
                                 .font_family(crate::theme::font_mono()).whitespace_nowrap()
                                 .child(line.replace('\t', "    ")).into_any_element()
@@ -166,27 +340,26 @@ impl RootView {
                             div().flex_1().min_w_0().child(crate::prose::Prose::new(line, Vec::new())).into_any_element()
                         })
                         .into_any_element()
-                }))
+                })
                 .text_size(crate::theme::TEXT_XS).flex_1().w_full().min_h_0().into_any_element()
             }
             Kind::Text | Kind::Html => {
-                let digits = self.file_lines.ranges.len().to_string().len();
+                let digits = lines.ranges.len().to_string().len();
                 let syntax = if file.kind == Kind::Text {
                     Syntax::for_path(&file.path)
                 } else {
                     None
                 };
+                let preview = preview.clone();
                 uniform_list(
-                    ("file-preview-lines", self.file_lines.revision),
-                    self.file_lines.ranges.len(),
-                    cx.processor(move |this, range: Range<usize>, _, _| {
-                        let Some(file) = &this.file_view else {
-                            return Vec::new();
-                        };
+                    std::sync::Arc::<Path>::from(file.path.as_path()),
+                    lines.ranges.len(),
+                    move |range, _, _| {
+                        let FilePreview { file, lines } = preview.as_ref();
                         range
                             .filter_map(|index| {
                                 let line =
-                                    file.text.get(this.file_lines.ranges.get(index)?.clone())?;
+                                    file.text.get(lines.ranges.get(index)?.clone())?;
                                 let line = if line.contains('\t') {
                                     line.replace('\t', "    ")
                                 } else {
@@ -202,7 +375,7 @@ impl RootView {
                                         .gap_3()
                                         .pr_3()
                                         .h(px(19.))
-                                        .when(this.file_lines.target == Some(index), |row| row
+                                        .when(lines.target == Some(index), |row| row
                                             .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
                                         .child(
                                             div()
@@ -218,10 +391,10 @@ impl RootView {
                                 )
                             })
                             .collect()
-                    }),
+                    },
                 )
-                .track_scroll(self.file_lines.code_scroll.clone())
-                .with_width_from_item(Some(self.file_lines.widest))
+                .track_scroll(lines.code_scroll.clone())
+                .with_width_from_item(Some(lines.widest))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .font_family(crate::theme::font_mono())
                 .text_size(crate::theme::TEXT_XS)
@@ -233,6 +406,7 @@ impl RootView {
         };
         div()
             .id("file-view")
+            .debug_selector(|| "file-view".into())
             .flex()
             .flex_col()
             .flex_1()
@@ -253,7 +427,7 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .child(
-                        crate::theme::single_line(self.file_lines.target.map_or_else(
+                        crate::theme::single_line(lines.target.map_or_else(
                             || name.clone(), |index| format!("{name}:{}", index + 1),
                         ))
                             .id("file-preview-name")
@@ -263,18 +437,17 @@ impl RootView {
                     )
                     .child(super::command_button(cx, "composer.citePreview", "プレビュー注釈を入れる", theme))
                     .child(super::command_button(cx, "file.openEditor", "エディタで開く", theme))
-                    .child(
-                        super::toolbar_button("file-view-close", "×", "ファイルを閉じる", theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                let _ = this.dispatch("file.close");
-                                this.ensure_focus(cx).focus(window);
-                                cx.notify();
-                            })),
-                    ),
             )
             .child(content)
             .into_any_element()
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn markdown_path(path: &Path) -> bool {
@@ -397,6 +570,120 @@ impl Syntax {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn file_tabs_switch_and_close_without_losing_the_conversation(cx: &mut gpui::TestAppContext) {
+        use super::super::right_panel::PanelTab;
+        use super::super::tests::{session, temp_home};
+        use hisyocode_core::{session::TurnStatus, threads::ThreadKey};
+
+        let dir = temp_home("file-tabs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("one.txt");
+        let second = dir.join("two.rs");
+        std::fs::write(&first, "first file").unwrap();
+        std::fs::write(&second, "fn second() {}").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut first_thread = session("file-tabs-one", "最初の会話", TurnStatus::Completed);
+            first_thread.cwd = Some(dir.clone());
+            let second_thread = session("file-tabs-two", "別の会話", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![first_thread, second_thread]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Files);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(position, gpui::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear());
+        };
+        let active = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone()))
+        };
+        let open_tabs = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |root, _| {
+                root.file_tabs.get(&root.file_tab_scope()).map_or(0, |tabs| tabs.files.len())
+            })
+        };
+
+        let initial_detail = cx.debug_bounds("detail").unwrap();
+        assert!(cx.debug_bounds("conversation-tab").is_some());
+        assert_eq!(open_tabs(cx), 0);
+        click(cx, "project-file-0");
+        assert_eq!(active(cx).as_ref(), Some(&first));
+        assert!(cx.debug_bounds("file-tab-0").is_some());
+        assert!(cx.debug_bounds("file-view").is_some());
+        assert!(cx.debug_bounds("composer.citePreview").is_some());
+        assert!(cx.debug_bounds("file.openEditor").is_some());
+        assert_eq!(open_tabs(cx), 1);
+
+        cx.simulate_resize(gpui::size(px(1500.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        click(cx, "conversation-tab");
+        assert!(active(cx).is_none());
+        let restored_detail = cx.debug_bounds("detail").unwrap();
+        assert!(restored_detail.size.width > initial_detail.size.width);
+        assert!(cx.debug_bounds("composer").is_some());
+        assert!(cx.debug_bounds("file-tab-0").is_some());
+        click(cx, "file-tab-0");
+        assert_eq!(active(cx).as_ref(), Some(&first));
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(active(cx).is_none());
+        assert_eq!(open_tabs(cx), 1);
+
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(active(cx).as_ref(), Some(&first));
+        cx.simulate_keystrokes("ctrl-w");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(active(cx).is_none());
+        assert_eq!(open_tabs(cx), 0);
+
+        click(cx, "project-file-0");
+        click(cx, "project-file-1");
+        click(cx, "project-file-1");
+        assert_eq!(active(cx).as_ref(), Some(&second));
+        assert!(cx.debug_bounds("file-tab-1").is_some());
+        assert_eq!(open_tabs(cx), 2);
+        cx.simulate_keystrokes("escape");
+        assert!(active(cx).is_none());
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        assert_eq!(active(cx).as_ref(), Some(&second));
+
+        for index in [1, 0] {
+            view.update(cx, |root, cx| {
+                root.select_key(&ThreadKey::of(&root.list.sessions[index]));
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            if index == 1 {
+                assert!(active(cx).is_none());
+                assert_eq!(open_tabs(cx), 0);
+            }
+        }
+        assert_eq!(active(cx).as_ref(), Some(&second));
+        assert!(cx.debug_bounds("file-tab-1").is_some());
+
+        let position = cx.debug_bounds("file-tab-0").unwrap().center();
+        cx.simulate_mouse_down(position, MouseButton::Middle, gpui::Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Middle, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(active(cx).as_ref(), Some(&second));
+        assert_eq!(open_tabs(cx), 1);
+
+        let position = cx.debug_bounds("file-tab-0").unwrap().center();
+        cx.simulate_event(gpui::MouseMoveEvent { position, ..Default::default() });
+        cx.update(|window, cx| window.draw(cx).clear());
+        click(cx, "file-tab-close-0");
+        assert!(active(cx).is_none());
+        assert_eq!(open_tabs(cx), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn japanese_markdown_lines_wrap_outside_code_fences() {

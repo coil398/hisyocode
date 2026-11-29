@@ -179,7 +179,7 @@ impl RootView {
             || self.usage_page.open
             || self.palette.open
             || self.pending_confirm.is_some()
-            || self.file_view.is_some()
+            || self.file_view().is_some()
             || self.workspace_editor.is_some()
             || self.thread_context.is_some()
             || self.link_menu.is_some()
@@ -258,7 +258,6 @@ impl RootView {
         self.live.selected_thread = None;
         self.marked.clear();
         self.find.close();
-        self.close_file_view();
         self.composer_menu = None;
         self.thread_actions_open = false;
         self.plugins.bookmarks_open = false;

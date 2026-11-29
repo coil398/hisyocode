@@ -401,8 +401,7 @@ impl RootView {
         let q = query(self);
         let (path, note) = q.split_once(' ').unwrap_or((q.as_str(), ""));
         let path = if path.trim().is_empty() {
-            self.file_view
-                .as_ref()
+            self.file_view()
                 .map(|file| file.path.display().to_string())
                 .unwrap_or_default()
         } else {
@@ -693,8 +692,7 @@ impl RootView {
     fn open_in_editor(&mut self) -> Result<(), String> {
         let raw = query(self);
         let path = if raw.trim().is_empty() {
-            self.file_view
-                .as_ref()
+            self.file_view()
                 .map(|file| file.path.clone())
                 .ok_or("ファイルがない")?
         } else {

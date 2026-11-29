@@ -1260,7 +1260,7 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let terminal_open = self.project_terminal_open();
-        let file_open = self.file_view.is_some();
+        let file_open = self.file_view().is_some();
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
             .text_size(px(26.)).child(self.current_workspace()

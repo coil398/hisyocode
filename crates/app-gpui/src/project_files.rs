@@ -23,7 +23,6 @@ pub(super) struct ProjectFiles {
     active: Option<Tree>,
     revision: u64,
     drag: Option<(Pixels, f32)>,
-    pub(super) opened_project: Option<String>,
 }
 
 type Listings = BTreeMap<PathBuf, Result<Vec<Entry>, String>>;
@@ -218,14 +217,6 @@ impl RootView {
     pub(super) fn sync_project_files(&mut self, cx: &mut Context<Self>) {
         let project = self.terminal_project().ok();
         let key = project.as_ref().map(|project| project.key());
-        if self
-            .project_files
-            .opened_project
-            .as_ref()
-            .is_some_and(|opened| Some(opened) != key.as_ref())
-        {
-            self.close_file_view();
-        }
         let open_project = project.zip(key).filter(|_| self.panel_tab() == Some(PanelTab::Files));
         let Some((project, key)) = open_project else {
             self.project_files.active = None;
@@ -467,7 +458,7 @@ impl RootView {
             if let Some(tree) = &mut self.project_files.active {
                 tree.menu = None;
             }
-            self.focus_composer();
+            self.show_conversation();
             return Some(Ok(()));
         }
         if self.focus == Focus::FileFilter && stroke == "backspace" {
@@ -544,9 +535,7 @@ impl RootView {
             }
         } else {
             let path = tree.root.as_ref().map_err(Clone::clone)?.join(&entry.path);
-            let key = tree.key.clone();
             self.load_file_view(&path)?;
-            self.project_files.opened_project = Some(key);
         }
         Ok(())
     }
@@ -732,6 +721,7 @@ impl RootView {
         let entry = entry.clone();
         div()
             .id(("project-file", index))
+            .debug_selector(move || format!("project-file-{index}"))
             .relative()
             .flex()
             .items_center()

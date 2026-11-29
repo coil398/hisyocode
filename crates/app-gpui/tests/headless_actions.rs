@@ -294,17 +294,17 @@ fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
         model.dispatch("palette.open").unwrap();
         model.palette.query = outside.display().to_string();
         model.dispatch("file.open").unwrap();
-        let view = model.file_view.as_ref().expect("file view");
+        let view = model.file_view().expect("file view");
         assert_eq!(view.text, "hello-out");
         assert_eq!(view.kind, hisyocode_core::file_view::Kind::Text);
         model.dispatch("file.close").unwrap();
-        assert!(model.file_view.is_none());
+        assert!(model.file_view().is_none());
 
         let html = home.dir.join("page.html");
         std::fs::write(&html, "<h1>Hi</h1><script>alert(1)</script><p>ok</p>").unwrap();
         model.palette.query = html.display().to_string();
         model.dispatch("file.open").unwrap();
-        let view = model.file_view.as_ref().expect("html view");
+        let view = model.file_view().expect("html view");
         assert_eq!(view.kind, hisyocode_core::file_view::Kind::Html);
         assert_eq!(view.text, "Hi\nok");
         assert!(!view.text.contains("alert"));
