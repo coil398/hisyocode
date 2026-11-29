@@ -53,7 +53,7 @@ impl Render for WindowRegion {
             match self.kind {
                 RegionKind::Composer => root.render_composer_editor(window, cx),
                 RegionKind::Transcript => {
-                    root.render_detail(px(root.window_widths(window).transcript), cx)
+                    root.render_detail(px(root.window_widths(window).content), cx)
                 }
                 RegionKind::Sidebar => {
                     let _span = ui_diagnostics::span("render.sidebar");
@@ -86,8 +86,6 @@ pub(super) struct WindowWidths {
     pub(super) panel: f32,
     pub(super) conversation: f32,
     pub(super) content: f32,
-    pub(super) info_column: f32,
-    pub(super) transcript: f32,
 }
 
 impl RootView {
@@ -117,21 +115,14 @@ impl RootView {
         let chat = available - sidebar;
         let panel = self.right_panel_width(chat);
         let conversation = chat - panel;
-        let content = (conversation - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
-        let info_column = if self.show_thread_info_card() && conversation >= THREAD_INFO_WIDE {
-            THREAD_INFO_WIDTH + f32::from(crate::theme::SP_4)
-        } else {
-            0.
-        };
-        let transcript = (conversation - info_column - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
+        let gutter = f32::from(crate::theme::SP_4) * 2.;
+        let content = (conversation - gutter).clamp(0., f32::from(crate::theme::CHAT_W));
         WindowWidths {
             available,
             sidebar,
             panel,
             conversation,
             content,
-            info_column,
-            transcript,
         }
     }
 
