@@ -135,6 +135,7 @@ mod tests {
                     text: user.to_string(),
                 }],
                 usage: None,
+                user_message_sends: Default::default(),
                 tool_updates: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,

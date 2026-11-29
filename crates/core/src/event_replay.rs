@@ -176,31 +176,31 @@ pub fn replay_with_supervisor(
     let events = events::load(base, thread_id).map_err(|e| e.to_string())?;
     let meta = load_meta(base, thread_id);
     let mut session = session_from_events(thread_id, meta.as_ref(), &events);
-    finish_replay(base, thread_id, supervisor, &mut session, |_| true);
+    let legacy_end = session.turns.iter().position(has_user_message).unwrap_or(session.turns.len());
+    let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
+        .map(|event| event.seq);
+    finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true);
     Ok(session)
 }
 
 fn finish_replay(
     base: &Path, thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session,
-    materialized: impl Fn(usize) -> bool,
+    process_started_seq: Option<u64>, legacy_end: usize, materialized: impl Fn(usize) -> bool,
 ) {
     if session.agent == AgentKind::Claude && session.id.0 != thread_id
-        && (session.title.is_none() || session.turns.iter().enumerate().any(|(pos, turn)| {
-            materialized(pos) && !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. }))
-        }))
+        && (session.title.is_none() || (0..legacy_end).any(&materialized))
     {
         if let Some(cwd) = session.cwd.as_ref() {
             if let Ok(native) = crate::agent::claude::native_turns(
                 base, &session.location.clone().unwrap_or_default(), cwd, &session.id.0,
             ) {
                 if session.title.is_none() {
-                    session.title = native.first().and_then(|turn| crate::titles::from_prompt(&turn.prompt));
+                    session.title = native.iter().find(|turn| crate::scan::injected_user_turn(&turn.prompt).is_none())
+                        .and_then(|turn| crate::titles::from_prompt(&turn.prompt));
                 }
-                if native.len() == session.turns.len() {
-                    for (pos, (turn, native)) in session.turns.iter_mut().zip(native).enumerate() {
-                        if materialized(pos) && !turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. })) {
-                            turn.prepend_user_message(native.prompt);
-                        }
+                for pos in (0..legacy_end).filter(|&pos| materialized(pos)) {
+                    if let Some(prompt) = legacy_native_prompt(&session.turns, pos, &native) {
+                        session.turns[pos].prepend_user_message(prompt.to_owned());
                     }
                 }
             }
@@ -215,12 +215,40 @@ fn finish_replay(
         });
         restore_legacy_codex_location(session, roots);
     }
-    finish_status(thread_id, supervisor, session);
+    finish_status(thread_id, supervisor, session, process_started_seq);
 }
 
-fn finish_status(thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session) {
-    let pending = supervisor.and_then(|supervisor| supervisor.pending_ids(&crate::agent::ThreadId(thread_id.into())));
-    if let Some(pending) = pending {
+fn has_user_message(turn: &Turn) -> bool {
+    turn.items.iter().any(|item| matches!(item, TurnItem::UserMessage { .. }))
+}
+
+fn legacy_native_prompt<'a>(
+    turns: &[Turn], pos: usize, native: &'a [crate::agent::claude::NativeTurn],
+) -> Option<&'a str> {
+    // Legacy logs start a turn with its first output, after Claude records the prompt.
+    let start = turns[pos].started_at?;
+    let prior = pos.checked_sub(1).and_then(|pos| turns[pos].completed_at.or(turns[pos].started_at));
+    let prompt = native.iter().rev().find(|turn| {
+        turn.at_ms.is_some_and(|at| at <= start && prior.is_none_or(|prior| at > prior))
+    }).or_else(|| {
+        // Preserve recovery for a single old turn whose native record has no timestamp.
+        match native {
+            [only] if turns.len() == 1 && only.at_ms.is_none() && turns[pos].completed_at.is_some() => Some(only),
+            _ => None,
+        }
+    })?;
+    crate::scan::injected_user_turn(&prompt.prompt).is_none().then_some(&prompt.prompt)
+}
+
+fn finish_status(
+    thread_id: &str, supervisor: Option<&crate::agent::Supervisor>, session: &mut Session, process_started_seq: Option<u64>,
+) {
+    let live = supervisor.and_then(|supervisor| supervisor.history_state(&crate::agent::ThreadId(thread_id.into())));
+    if let Some((pending, resumed_after)) = live {
+        if session.agent == AgentKind::Claude && resumed_after.is_some_and(|seq| process_started_seq.unwrap_or(0) <= seq) {
+            // Claude can send Running and startup hooks before publishing Started.
+            close_open_turns(&mut session.turns, None);
+        }
         session.pending_approvals.retain(|request| pending.contains(&request.call_id));
         if session.pending_approvals.is_empty() {
             if let Some(turn) = session.turns.last_mut().filter(|turn| turn.status == TurnStatus::WaitingApproval) {
@@ -401,10 +429,11 @@ struct ReplayState {
     turn_index: BTreeMap<String, usize>,
     items: BTreeMap<String, (usize, usize)>,
     hook_runs: BTreeMap<String, std::collections::VecDeque<PendingHook>>,
-    hook_preamble: Option<usize>,
+    hook_preamble: Option<(String, usize)>,
     cache_compacting: bool,
     reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>>,
     last_started: Option<String>,
+    process_started_seq: Option<u64>,
     revert_index: BTreeMap<String, usize>,
     legacy_claude_turn: Option<usize>,
     subagent_items: BTreeMap<String, (usize, usize)>,
@@ -456,6 +485,7 @@ impl ReplayState {
             cache_compacting: false,
             reasoning_prefixes: BTreeMap::new(),
             last_started: None,
+            process_started_seq: None,
             revert_index: BTreeMap::new(),
             legacy_claude_turn: None,
             subagent_items: BTreeMap::new(),
@@ -512,8 +542,14 @@ impl ReplayState {
     }
 
     fn hook_target(&self, turn_id: &str, event: &str) -> Option<usize> {
-        self.turn_index.get(turn_id).copied().or(self.hook_preamble)
+        let claude = self.session.agent == AgentKind::Claude;
+        self.turn_index.get(turn_id).copied().or_else(|| {
+            self.hook_preamble.as_ref().filter(|(id, _)| !claude || id == turn_id).map(|(_, pos)| *pos)
+        })
             .or_else(|| {
+                if claude && !turn_id.is_empty() {
+                    return None;
+                }
                 let pos = self.session.turns.len().checked_sub(1)?;
                 match event {
                     "SessionStart" | "Setup" => None,
@@ -578,7 +614,7 @@ impl ReplayState {
         };
         let Self {
             session, native, pending, approval_items, turn_index, items, reasoning_prefixes,
-            last_started, revert_index, legacy_claude_turn, subagent_items, pending_details,
+            last_started, process_started_seq, revert_index, legacy_claude_turn, subagent_items, pending_details,
             pending_attachments, fatal_status, native_from_event, native_seed_used,
             title_from_event, prompt_title, model_from_event, hook_runs, hook_preamble, cache_compacting, ..
         } = self;
@@ -602,11 +638,12 @@ impl ReplayState {
                 model: ev_model,
             } => {
                 // 再開したプロセスに、以前の承認やターン内 ID を引き継がない。
+                *process_started_seq = Some(ev.seq);
                 pending.clear();
                 approval_items.clear();
                 close_open_turns(turns, None);
                 turn_index.clear();
-                items.clear();
+                items.retain(|id, _| is_claude && claude_provider_item(id));
                 reasoning_prefixes.clear();
                 *last_started = None;
                 *legacy_claude_turn = None;
@@ -626,9 +663,21 @@ impl ReplayState {
                 }
             }
             AgentEvent::TurnStarted { turn_id } => {
+                if is_claude && turn_index.contains_key(turn_id) {
+                    return;
+                }
                 *last_started = Some(turn_id.clone());
                 // A provider can report startup hooks before it announces the turn.
-                let pos = hook_preamble.take().unwrap_or(turns.len());
+                let pos = hook_preamble.take()
+                    .filter(|(id, pos)| !is_claude || (id.is_empty() || id == turn_id) && *pos + 1 == turns.len())
+                    .map_or(turns.len(), |(_, pos)| pos);
+                if is_claude {
+                    close_open_turns(&mut turns[..pos], None);
+                    *legacy_claude_turn = None;
+                    if let Some(native) = native.as_deref() {
+                        turn_index.remove(native);
+                    }
+                }
                 turn_index.insert(turn_id.clone(), pos);
                 revert_index.insert(turn_id.clone(), pos);
                 if pos < turns.len() {
@@ -645,7 +694,7 @@ impl ReplayState {
                     if let Some(native) = native.as_deref() {
                         turn_index.remove(native);
                     }
-                    items.clear();
+                    items.retain(|id, _| claude_provider_item(id));
                     pos
                 } else { *turn_index.entry(turn_id.clone()).or_insert_with(|| {
                     let index = turns.len() as u32;
@@ -656,6 +705,7 @@ impl ReplayState {
                         completed_at: None,
                         items: Vec::new(),
                         usage: None,
+                        user_message_sends: Default::default(),
                         tool_updates: Default::default(),
                         reported_usage: Vec::new(),
                         checkpoint: None,
@@ -691,7 +741,7 @@ impl ReplayState {
                         replace_usage(total_usage, turn.usage.as_ref(), None);
                     }
                     turns.truncate(pos);
-                    *hook_preamble = hook_preamble.filter(|index| *index < pos);
+                    *hook_preamble = hook_preamble.take().filter(|(_, index)| *index < pos);
                     if let Some(stamps) = &mut usage_stamps {
                         stamps.truncate(pos);
                     }
@@ -713,7 +763,7 @@ impl ReplayState {
                 }
             }
             AgentEvent::Item {
-                item_id, phase, kind: ItemKind::Hook { .. }, ..
+                turn_id, item_id, phase, kind: ItemKind::Hook { .. }, ..
             } => {
                 let previous = hook_runs.get_mut(item_id).and_then(|runs| match phase {
                     ItemPhase::Started => None,
@@ -727,7 +777,7 @@ impl ReplayState {
                     let pos = hook_target.unwrap_or_else(|| {
                         let pos = turns.len();
                         turns.push(new_turn(pos, ev.at_ms, TurnStatus::Completed));
-                        *hook_preamble = Some(pos);
+                        *hook_preamble = Some((turn_id.clone(), pos));
                         pos
                     });
                     // The normal pending-attachment splice runs after this item.
@@ -748,11 +798,11 @@ impl ReplayState {
                     hook_runs.remove(item_id);
                 }
             }
-            AgentEvent::Item { kind: ItemKind::HookContext { .. }, .. } => {
+            AgentEvent::Item { turn_id, kind: ItemKind::HookContext { .. }, .. } => {
                 let pos = hook_target.unwrap_or_else(|| {
                     let pos = turns.len();
                     turns.push(new_turn(pos, ev.at_ms, TurnStatus::Completed));
-                    *hook_preamble = Some(pos);
+                    *hook_preamble = Some((turn_id.clone(), pos));
                     pos
                 });
                 let item = pushed_item(ev).unwrap();
@@ -778,7 +828,10 @@ impl ReplayState {
                 }
                 *native_seed_used |= !*native_from_event && last_started.is_some();
                 let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
-                let pos = ensure_turn(turns, turn_index, turn_id, ev.at_ms);
+                if is_claude && replayed_claude_item(items, turns, turn_index, item_id, turn_id) {
+                    return;
+                }
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev.at_ms, is_claude);
                 if is_claude && last_started.is_none() {
                     *legacy_claude_turn = Some(pos);
                 }
@@ -815,6 +868,11 @@ impl ReplayState {
                     let text = strip_reasoning_prefix(turn, text, prefix);
                     let slot = item_slot(turn, items, item_id, pos);
                     apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), index);
+                    if matches!(kind, ItemKind::UserMessage) {
+                        if let Some(id) = item_id.strip_prefix(crate::agent::SEND_ITEM_PREFIX) {
+                            turn.user_message_sends.insert(slot, id.to_owned());
+                        }
+                    }
                     if source.is_some() {
                         record(pos, Change::Item { slot, part, prefix: prefix.map(Box::from) });
                     }
@@ -857,7 +915,10 @@ impl ReplayState {
             } => {
                 *native_seed_used |= !*native_from_event && last_started.is_some();
                 let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
-                let pos = ensure_turn(turns, turn_index, turn_id, ev.at_ms);
+                if is_claude && replayed_claude_item(items, turns, turn_index, item_id, turn_id) {
+                    return;
+                }
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev.at_ms, is_claude);
                 if is_claude && last_started.is_none() {
                     *legacy_claude_turn = Some(pos);
                 }
@@ -1035,6 +1096,24 @@ fn replace_usage(total: &mut TokenUsage, before: Option<&TokenUsage>, after: Opt
     }
 }
 
+fn ensure_output_turn(
+    turns: &mut Vec<Turn>, turn_index: &mut BTreeMap<String, usize>,
+    hook_preamble: &mut Option<(String, usize)>, id: &str, at: Timestamp, claude: bool,
+) -> usize {
+    if claude && !id.is_empty() && !turn_index.contains_key(id)
+        && hook_preamble.as_ref().is_some_and(|(hook_id, pos)| {
+            hook_id.is_empty() && *pos + 1 == turns.len()
+        })
+    {
+        // Notification turns have no TurnStarted, so their first output claims the preamble.
+        let (_, pos) = hook_preamble.take().unwrap();
+        turn_index.insert(id.to_owned(), pos);
+        turns[pos].status = TurnStatus::Running;
+        return pos;
+    }
+    ensure_turn(turns, turn_index, id, at)
+}
+
 fn ensure_turn(
     turns: &mut Vec<Turn>,
     turn_index: &mut BTreeMap<String, usize>,
@@ -1065,6 +1144,7 @@ fn new_turn(index: usize, at: Timestamp, status: TurnStatus) -> Turn {
         completed_at: None,
         items: Vec::new(),
         usage: None,
+        user_message_sends: Default::default(),
         tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
@@ -1099,6 +1179,19 @@ fn item_slot(turn: &Turn, items: &mut BTreeMap<String, (usize, usize)>, id: &str
         items.insert(id.to_owned(), (pos, slot));
     }
     slot
+}
+
+fn claude_provider_item(id: &str) -> bool {
+    id.starts_with("msg_") || id.starts_with("toolu_") || id.starts_with(crate::agent::SEND_ITEM_PREFIX)
+}
+
+fn replayed_claude_item(
+    items: &BTreeMap<String, (usize, usize)>, turns: &[Turn],
+    turn_index: &BTreeMap<String, usize>, item_id: &str, turn_id: &str,
+) -> bool {
+    claude_provider_item(item_id) && items.get(item_id).is_some_and(|&(owner, _)| {
+        turn_index.get(turn_id) != Some(&owner) || !turns[owner].status.is_active()
+    })
 }
 
 fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
@@ -2585,6 +2678,7 @@ mod tests {
             completed_at: None,
             items: vec![TurnItem::UserMessage { text: "hi".into() }],
             usage: None,
+            user_message_sends: Default::default(),
             tool_updates: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,

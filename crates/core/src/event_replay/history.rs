@@ -168,6 +168,7 @@ impl History {
             } = read_records(&mut file, 0, version.len)?;
         }
         let changed = rebuild || seed.is_some() || !events.is_empty();
+        let records_read = events.len();
         if rebuild {
             self.replay = ReplayState::new(&self.id, meta.as_ref());
             self.usage_stamps.clear();
@@ -176,6 +177,7 @@ impl History {
             self.stubs.clear();
             self.resident.clear();
             events.sort_by_key(|(event, _)| event.seq);
+            events.dedup_by(|(a, _), (b, _)| a.seq == b.seq && a.event == b.event);
         } else if let Some(seed) = seed {
             self.replay.rebase_meta(seed);
         }
@@ -223,6 +225,7 @@ impl History {
                 &[
                     ("thread", &self.id),
                     ("records", &events.len().to_string()),
+                    ("duplicate_seqs", &(records_read - events.len()).to_string()),
                     ("bytes", &offset.to_string()),
                 ],
             );
@@ -325,6 +328,7 @@ impl History {
             });
         let mut file = None;
         let mut native_prompts = None;
+        let legacy_end = self.legacy_prompt_end();
         let mut hits = Vec::new();
         for &pos in self.stubs.keys() {
             let revision = self.body.revision(pos);
@@ -341,7 +345,7 @@ impl History {
                     .restore(pos, file.as_mut().unwrap(), &self.replay.session.turns[pos])
                     .map_err(|error| error.to_string())?;
                 let session = &self.replay.session;
-                if session.agent == AgentKind::Claude && !self.stubs[&pos].user_message {
+                if session.agent == AgentKind::Claude && pos < legacy_end {
                     let prompts = native_prompts.get_or_insert_with(|| {
                         let (Some(cwd), Some(native)) = (&session.cwd, &self.replay.native) else {
                             return None;
@@ -353,10 +357,9 @@ impl History {
                             native,
                         )
                         .ok()
-                        .filter(|native| native.len() == session.turns.len())
                     });
-                    if let Some(native) = prompts {
-                        turn.prepend_user_message(native[pos].prompt.clone());
+                    if let Some(prompt) = prompts.as_ref().and_then(|native| legacy_native_prompt(&session.turns, pos, native)) {
+                        turn.prepend_user_message(prompt.to_owned());
                     }
                 }
                 let found = search::hits_in_turns(std::slice::from_ref(&turn), &search.query);
@@ -473,6 +476,7 @@ impl History {
                     completed_at: turn.completed_at,
                     items: Vec::new(),
                     usage: turn.usage.clone(),
+                    user_message_sends: Default::default(),
                     tool_updates: Default::default(),
                     reported_usage: Vec::new(),
                     checkpoint: None,
@@ -542,12 +546,13 @@ impl History {
                 completed_at: turn.completed_at,
                 items,
                 usage: turn.usage.clone(),
+                user_message_sends: Default::default(),
                 tool_updates,
                 reported_usage: Vec::new(),
                 checkpoint: None,
             });
         }
-        finish_replay(&self.base, &self.id, supervisor, &mut session, |_| false);
+        finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, 0, |_| false);
         session
     }
 
@@ -561,10 +566,20 @@ impl History {
     ) -> (Session, BTreeMap<usize, TurnStub>) {
         let mut session = self.replay.header();
         session.turns.clone_from(&self.replay.session.turns);
-        finish_replay(&self.base, &self.id, supervisor, &mut session, |pos| {
+        finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, self.legacy_prompt_end(), |pos| {
             !self.stubs.contains_key(&pos)
         });
         (session, self.stubs.clone())
+    }
+
+    fn legacy_prompt_end(&self) -> usize {
+        if self.replay.session.agent != AgentKind::Claude {
+            return 0;
+        }
+        let turns = &self.replay.session.turns;
+        turns.iter().enumerate().position(|(pos, turn)| {
+            self.stubs.get(&pos).map_or_else(|| has_user_message(turn), |stub| stub.user_message)
+        }).unwrap_or(turns.len())
     }
 }
 

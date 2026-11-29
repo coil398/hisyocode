@@ -208,6 +208,7 @@ mod tests {
                 completed_at: None,
                 items,
                 usage: None,
+                user_message_sends: Default::default(),
                 tool_updates: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,

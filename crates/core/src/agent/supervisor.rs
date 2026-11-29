@@ -98,6 +98,7 @@ struct SessionRec {
     prompt_title: Option<String>,
     available_commands: Option<Vec<SlashCommand>>,
     started_at_ms: Timestamp,
+    resumed_after: Option<u64>,
     location: Location,
     seq: u64,
     cleared_after: u64,
@@ -280,10 +281,10 @@ impl Supervisor {
         let native_session_id = stored.resume_native_id.clone();
         let id = {
             let mut guard = self.lock();
-            let (id, seq) = match launch_id {
-                LaunchId::New => (next_thread_id(&mut guard), 0),
-                LaunchId::Reserved(id) => (id, 0),
-                LaunchId::Restored(id, seq) => (id, seq),
+            let (id, seq, resumed_after) = match launch_id {
+                LaunchId::New => (next_thread_id(&mut guard), 0, None),
+                LaunchId::Reserved(id) => (id, 0, None),
+                LaunchId::Restored(id, seq) => (id, seq, Some(seq)),
             };
             let rejection = if guard.closed {
                 Some("shutdown")
@@ -311,6 +312,7 @@ impl Supervisor {
                 prompt_title,
                 available_commands: None,
                 started_at_ms: now_ms(),
+                resumed_after,
                 location,
                 seq,
                 cleared_after: 0,
@@ -776,9 +778,13 @@ impl Supervisor {
     }
 
     pub fn pending_ids(&self, thread_id: &ThreadId) -> Option<BTreeSet<String>> {
+        self.history_state(thread_id).map(|(pending, _)| pending)
+    }
+
+    pub(crate) fn history_state(&self, thread_id: &ThreadId) -> Option<(BTreeSet<String>, Option<u64>)> {
         let guard = self.lock();
         find(&guard.sessions, thread_id).filter(|session| !session.status.is_exited())
-            .map(|session| session.pending.keys().cloned().collect())
+            .map(|session| (session.pending.keys().cloned().collect(), session.resumed_after))
     }
 
     pub fn pending_requests(&self, thread_id: &ThreadId) -> Vec<super::ApprovalRequest> {

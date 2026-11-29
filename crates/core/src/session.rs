@@ -77,6 +77,8 @@ pub struct Turn {
     pub started_at: Option<Timestamp>,
     pub completed_at: Option<Timestamp>,
     pub items: Vec<TurnItem>,
+    #[serde(skip)]
+    pub user_message_sends: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_updates: BTreeMap<usize, ToolUpdate>,
     pub usage: Option<TokenUsage>,
@@ -107,6 +109,8 @@ pub(crate) enum ToolOperation {
 impl Turn {
     pub(crate) fn prepend_user_message(&mut self, text: String) {
         self.items.insert(0, TurnItem::UserMessage { text });
+        self.user_message_sends = std::mem::take(&mut self.user_message_sends).into_iter()
+            .map(|(index, id)| (index + 1, id)).collect();
         self.tool_updates = std::mem::take(&mut self.tool_updates).into_iter()
             .map(|(index, update)| (index + 1, update)).collect();
     }
@@ -850,6 +854,7 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 completed_at,
                 items,
                 usage,
+                user_message_sends: Default::default(),
                 tool_updates: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
@@ -1016,6 +1021,7 @@ fn turn_from_group(
         completed_at,
         items,
         usage: None,
+        user_message_sends: Default::default(),
         tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
@@ -1087,6 +1093,7 @@ fn synthetic_turn(index: u32, at: u64, items: Vec<TurnItem>) -> Turn {
         completed_at: None,
         items,
         usage: None,
+        user_message_sends: Default::default(),
         tool_updates: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
