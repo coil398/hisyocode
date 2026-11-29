@@ -49,6 +49,12 @@ impl FindBar {
     pub(crate) fn refresh_with_cache(
         &mut self, session: Option<&Session>, cache: Option<&MarkdownCache>,
     ) {
+        self.refresh_with_archived(session, cache, Vec::new());
+    }
+
+    pub(crate) fn refresh_with_archived(
+        &mut self, session: Option<&Session>, cache: Option<&MarkdownCache>, archived: Vec<SessionHit>,
+    ) {
         let query = Query::parse(&self.query);
         self.hits = match session {
             Some(session) if !query.terms.is_empty() => hits_in_session(session, &query),
@@ -76,8 +82,9 @@ impl FindBar {
                     }
                 }
             }
-            self.hits.sort_by_key(|hit| (hit.turn, hit.item));
         }
+        self.hits.extend(archived);
+        self.hits.sort_by_key(|hit| (hit.turn, hit.item));
         if self.hits.is_empty() {
             self.index = 0;
         } else if self.index >= self.hits.len() {

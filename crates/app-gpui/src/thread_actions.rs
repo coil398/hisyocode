@@ -326,6 +326,8 @@ impl RootView {
     pub(super) fn export_thread(&mut self) -> Result<(), String> {
         let key = self.displayed_key().ok_or("未選択")?;
         let session = self.sidebar_session(&key).ok_or("会話を読み込んでいない")?;
+        let full = self.owned_history_for(session);
+        let session = full.as_ref().unwrap_or(session);
         let mut text = format!("# {}\n", self.presented_title(session));
         for turn in &session.turns {
             for item in &turn.items {
@@ -384,7 +386,8 @@ impl RootView {
             effort: None,
             location: location.clone(),
         };
-        let plan = handoff::plan(session, &provider.0, caps, Budget::default());
+        let full = (!caps.fork).then(|| self.owned_history_for(session)).flatten();
+        let plan = handoff::plan(full.as_ref().unwrap_or(session), &provider.0, caps, Budget::default());
         let thread = if caps.fork {
             params.fork_from_native_id = Some(native_id.ok_or("会話 ID がない")?);
             let supervisor = self.live.supervisor_handle().ok_or("会話をフォークできない")?;

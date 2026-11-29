@@ -1,0 +1,914 @@
+use super::*;
+use crate::search::{self, Query, SessionHit};
+use std::fs::{File, Metadata};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::time::SystemTime;
+
+pub const RECENT_TURNS: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnStub {
+    pub items: usize,
+    pub title: Option<String>,
+    pub usage_limited: bool,
+    pub reports: Vec<crate::subagents::Report>,
+    user_message: bool,
+    attachment: Option<std::path::PathBuf>,
+    timed_out: bool,
+    child_preview: Option<TurnItem>,
+}
+
+struct LogVersion {
+    identity: (u64, u64),
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl LogVersion {
+    fn read(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            identity: file_identity(file, &meta)?,
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(_: &File, meta: &Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File, _: &Metadata) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber.into(),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+/// A reducer and cursor for a single append-only log. Turn positions and usage
+/// survive eviction so appends have the same semantics as a cold replay.
+pub struct History {
+    base: PathBuf,
+    id: String,
+    meta: Option<ThreadMeta>,
+    version: Option<LogVersion>,
+    offset: u64,
+    anchor: Vec<u8>,
+    seq: Option<u64>,
+    replay: ReplayState,
+    usage_stamps: Vec<Option<UsageStamp>>,
+    body: BodyIndex,
+    stubs: BTreeMap<usize, TurnStub>,
+    resident: std::collections::BTreeSet<usize>,
+    keep: Range<usize>,
+    selected: bool,
+    search: Option<ArchivedSearch>,
+}
+
+struct ArchivedSearch {
+    query: Query,
+    hits: BTreeMap<usize, (usize, Vec<SessionHit>)>,
+}
+
+impl History {
+    pub fn new(base: &Path, id: &str) -> Self {
+        Self {
+            base: base.to_owned(),
+            id: id.to_owned(),
+            meta: None,
+            version: None,
+            offset: 0,
+            anchor: Vec::new(),
+            seq: None,
+            replay: ReplayState::new(id, None),
+            usage_stamps: Vec::new(),
+            body: BodyIndex::default(),
+            stubs: BTreeMap::new(),
+            resident: Default::default(),
+            keep: 0..0,
+            selected: false,
+            search: None,
+        }
+    }
+
+    /// Read complete JSONL records since the previous cursor. A writer can have
+    /// written the JSON but not its terminating newline when the watcher fires.
+    pub fn refresh(&mut self) -> Result<bool, String> {
+        self.refresh_log().map_err(|error| {
+            self.version = None;
+            format!("{}: {error}", self.id)
+        })
+    }
+
+    fn refresh_log(&mut self) -> io::Result<bool> {
+        let _timer = crate::dlog::slow("events.tail");
+        let path = log_path(&self.base, &self.id).map_err(io::Error::other)?;
+        let mut file = File::open(path)?;
+        let version = LogVersion::read(&file)?;
+        let meta = load_meta(&self.base, &self.id);
+        let seed = (self.meta != meta).then(|| ReplayState::new(&self.id, meta.as_ref()));
+        let mut rebuild = seed.as_ref().is_some_and(|seed| {
+            (seed.session.agent == AgentKind::Claude)
+                != (self.replay.session.agent == AgentKind::Claude)
+                || (self.replay.native_seed_used
+                    && self
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.native_session_id.as_ref())
+                        != seed.native.as_ref())
+        }) || self.version.as_ref().is_none_or(|previous| {
+            previous.identity != version.identity
+                || version.len < previous.len
+                || (version.len == previous.len && version.modified != previous.modified)
+        });
+        if !rebuild
+            && seed.is_none()
+            && self
+                .version
+                .as_ref()
+                .is_some_and(|previous| version.len == previous.len)
+        {
+            return Ok(false);
+        }
+        if !rebuild {
+            // Detect an in-place truncate followed by a fast regrowth.
+            rebuild = !self.anchor_matches(&mut file)?;
+        }
+        let start = if rebuild { 0 } else { self.offset };
+        let Records {
+            mut events,
+            mut offset,
+            mut anchor,
+        } = read_records(&mut file, start, version.len)?;
+        if !rebuild
+            && (events.windows(2).any(|pair| pair[0].0.seq >= pair[1].0.seq)
+                || events
+                    .first()
+                    .is_some_and(|event| self.seq.is_some_and(|seq| event.0.seq <= seq)))
+        {
+            rebuild = true;
+            Records {
+                events,
+                offset,
+                anchor,
+            } = read_records(&mut file, 0, version.len)?;
+        }
+        let changed = rebuild || seed.is_some() || !events.is_empty();
+        if rebuild {
+            self.replay = ReplayState::new(&self.id, meta.as_ref());
+            self.usage_stamps.clear();
+            self.body = BodyIndex::default();
+            self.search = None;
+            self.stubs.clear();
+            self.resident.clear();
+            events.sort_by_key(|(event, _)| event.seq);
+        } else if let Some(seed) = seed {
+            self.replay.rebase_meta(seed);
+        }
+        for (event, source) in &events {
+            // A late update needs only the body of the affected turn.
+            for pos in self
+                .replay
+                .content_target(&event.event)
+                .into_iter()
+                .flatten()
+            {
+                self.restore(pos, &mut file)?;
+            }
+            if matches!(event.event, AgentEvent::Exited { .. }) {
+                let hook_turns: Vec<_> = self.replay.hook_runs.values().flatten().map(|&(pos, _)| pos).collect();
+                for pos in hook_turns {
+                    self.restore(pos, &mut file)?;
+                }
+            }
+            let before = self.replay.session.turns.len();
+            let source = Record {
+                order: self.replay.index,
+                ..*source
+            };
+            self.replay
+                .apply(event, Some(&mut self.usage_stamps), Some((source, &mut self.body)));
+            let after = self.replay.session.turns.len();
+            if after < before {
+                self.body.truncate(after);
+                if let Some(search) = &mut self.search {
+                    search.hits.split_off(&after);
+                }
+                self.stubs.split_off(&after);
+                self.resident.split_off(&after);
+            } else {
+                self.resident.extend(before..after);
+            }
+        }
+        for pos in self.recent() {
+            self.restore(pos, &mut file)?;
+        }
+        if rebuild {
+            crate::dlog::kv(
+                "events.reload",
+                &[
+                    ("thread", &self.id),
+                    ("records", &events.len().to_string()),
+                    ("bytes", &offset.to_string()),
+                ],
+            );
+        }
+        if let Some((last, _)) = events.last() {
+            self.seq = Some(last.seq);
+        } else if rebuild {
+            self.seq = None;
+        }
+        if offset != start || rebuild {
+            self.anchor = anchor;
+        }
+        self.offset = offset;
+        self.version = Some(version);
+        self.meta = meta;
+        self.evict();
+        Ok(changed)
+    }
+
+    /// Keep a scroll window in addition to the recent streaming turns.
+    pub fn set_window(&mut self, keep: Range<usize>) -> Result<(), String> {
+        if self.version.is_none() {
+            self.refresh()?;
+        }
+        let was_selected = std::mem::replace(&mut self.selected, true);
+        let recent = self.recent();
+        let result = if self.stubs.range(keep.clone()).next().is_some()
+            || self.stubs.range(recent.clone()).next().is_some()
+        {
+            let _timer = crate::dlog::slow("events.history.window");
+            self.open_indexed().and_then(|mut file| {
+                for pos in keep.clone().chain(recent) {
+                    self.restore(pos, &mut file)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if result.is_ok() {
+            self.keep = keep;
+        } else {
+            self.selected = was_selected;
+        }
+        self.evict();
+        result
+    }
+
+    fn open_indexed(&self) -> Result<File, String> {
+        let mut file =
+            File::open(log_path(&self.base, &self.id)?).map_err(|error| error.to_string())?;
+        let version = LogVersion::read(&file).map_err(|error| error.to_string())?;
+        if self.version.as_ref().is_none_or(|before| {
+            before.identity != version.identity
+                || version.len < before.len
+                || (version.len == before.len && version.modified != before.modified)
+        }) || !self
+            .anchor_matches(&mut file)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("event history changed".into());
+        }
+        Ok(file)
+    }
+
+    fn anchor_matches(&self, file: &mut File) -> io::Result<bool> {
+        let mut bytes = [0; 128];
+        let bytes = &mut bytes[..self.anchor.len()];
+        file.seek(SeekFrom::Start(self.offset - bytes.len() as u64))?;
+        file.read_exact(bytes)?;
+        Ok(bytes == self.anchor)
+    }
+
+    fn restore(&mut self, pos: usize, file: &mut File) -> io::Result<()> {
+        if self.stubs.contains_key(&pos) {
+            let turn = self
+                .body
+                .restore(pos, file, &self.replay.session.turns[pos])?;
+            self.replay.session.turns[pos] = turn;
+            self.stubs.remove(&pos);
+            self.resident.insert(pos);
+        }
+        Ok(())
+    }
+
+    pub fn search_archived(&mut self, query: Query) -> Result<Vec<SessionHit>, String> {
+        if query.terms.is_empty() || self.stubs.is_empty() {
+            self.search = None;
+            return Ok(Vec::new());
+        }
+        let _timer = crate::dlog::slow("events.history.find");
+        let mut search = self
+            .search
+            .take()
+            .filter(|search| search.query == query)
+            .unwrap_or_else(|| ArchivedSearch {
+                query,
+                hits: BTreeMap::new(),
+            });
+        let mut file = None;
+        let mut native_prompts = None;
+        let mut hits = Vec::new();
+        for &pos in self.stubs.keys() {
+            let revision = self.body.revision(pos);
+            if search
+                .hits
+                .get(&pos)
+                .is_none_or(|(before, _)| *before != revision)
+            {
+                if file.is_none() {
+                    file = Some(self.open_indexed()?);
+                }
+                let mut turn = self
+                    .body
+                    .restore(pos, file.as_mut().unwrap(), &self.replay.session.turns[pos])
+                    .map_err(|error| error.to_string())?;
+                let session = &self.replay.session;
+                if session.agent == AgentKind::Claude && !self.stubs[&pos].user_message {
+                    let prompts = native_prompts.get_or_insert_with(|| {
+                        let (Some(cwd), Some(native)) = (&session.cwd, &self.replay.native) else {
+                            return None;
+                        };
+                        crate::agent::claude::native_turns(
+                            &self.base,
+                            &session.location.clone().unwrap_or_default(),
+                            cwd,
+                            native,
+                        )
+                        .ok()
+                        .filter(|native| native.len() == session.turns.len())
+                    });
+                    if let Some(native) = prompts {
+                        turn.prepend_user_message(native[pos].prompt.clone());
+                    }
+                }
+                let found = search::hits_in_turns(std::slice::from_ref(&turn), &search.query);
+                search.hits.insert(pos, (revision, found));
+            }
+            hits.extend(search.hits[&pos].1.iter().cloned());
+        }
+        self.search = Some(search);
+        Ok(hits)
+    }
+
+    pub fn deselect(&mut self) {
+        self.selected = false;
+        self.search = None;
+        self.keep = 0..0;
+        self.evict();
+    }
+
+    fn recent(&self) -> Range<usize> {
+        let turns = &self.replay.session.turns;
+        // Keep the streaming tail ready for the next delta even when the thread is in the sidebar.
+        let count = if self.selected {
+            RECENT_TURNS
+        } else {
+            usize::from(turns.last().is_some_and(|turn| turn.status.is_active()))
+        };
+        turns.len().saturating_sub(count)..turns.len()
+    }
+
+    fn evict(&mut self) {
+        let recent = self.recent();
+        let evict: Vec<_> = self
+            .resident
+            .range(..recent.start)
+            .copied()
+            .filter(|pos| !self.keep.contains(pos))
+            .collect();
+        for pos in evict {
+            self.resident.remove(&pos);
+            let turn = &mut self.replay.session.turns[pos];
+            let title = turn.items.iter().find_map(|item| match item {
+                TurnItem::UserMessage { text } => crate::titles::from_prompt(text),
+                _ => None,
+            });
+            let usage_limited = turn.items.iter().any(|item| {
+                matches!(
+                    item,
+                    TurnItem::Error {
+                        class: crate::session::ErrorClass::UsageLimit,
+                        ..
+                    }
+                )
+            });
+            let reports = turn
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    TurnItem::ProviderSubagent(report) => Some(report.clone()),
+                    _ => None,
+                })
+                .collect();
+            let user_message = turn
+                .items
+                .iter()
+                .any(|item| matches!(item, TurnItem::UserMessage { .. }));
+            let attachment = turn.items.iter().find_map(|item| match item {
+                TurnItem::Attachment { path } => Some(path.clone()),
+                _ => None,
+            });
+            let timed_out = turn.items.iter().any(
+                |item| matches!(item, TurnItem::Error { message, .. } if message == "timeout"),
+            );
+            let child_preview = self
+                .replay
+                .session
+                .parent
+                .as_ref()
+                .and_then(|_| child_preview(turn));
+            self.stubs.insert(
+                pos,
+                TurnStub {
+                    items: turn.items.len(),
+                    title,
+                    usage_limited,
+                    reports,
+                    user_message,
+                    attachment,
+                    timed_out,
+                    child_preview,
+                },
+            );
+            turn.items = Vec::new();
+            turn.tool_updates.clear();
+        }
+    }
+
+    /// Project the fields needed to list or reconnect a thread.
+    pub fn summary(&self, supervisor: Option<&crate::agent::Supervisor>) -> Session {
+        let mut session = self.replay.header();
+        let turns = &self.replay.session.turns;
+        // OpenCode's separate usage database maps timestamps onto the original turn boundaries.
+        if session.agent == AgentKind::OpenCode && turns.len() > 1 {
+            session
+                .turns
+                .extend(turns[..turns.len() - 1].iter().map(|turn| Turn {
+                    index: turn.index,
+                    status: turn.status.clone(),
+                    started_at: turn.started_at,
+                    completed_at: turn.completed_at,
+                    items: Vec::new(),
+                    usage: turn.usage.clone(),
+                    tool_updates: Default::default(),
+                    reported_usage: Vec::new(),
+                    checkpoint: None,
+                }));
+        }
+        if let Some(turn) = self.replay.session.turns.last() {
+            let stub = self.stubs.get(&(self.replay.session.turns.len() - 1));
+            let mut items = Vec::new();
+            let mut tool_updates = BTreeMap::new();
+            if stub.is_some_and(|stub| stub.user_message)
+                || turn
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, TurnItem::UserMessage { .. }))
+            {
+                items.push(TurnItem::UserMessage {
+                    text: String::new(),
+                });
+            }
+            if let Some(path) = stub.and_then(|stub| stub.attachment.as_ref()).or_else(|| {
+                turn.items.iter().find_map(|item| match item {
+                    TurnItem::Attachment { path } => Some(path),
+                    _ => None,
+                })
+            }) {
+                items.push(TurnItem::Attachment { path: path.clone() });
+            }
+            if stub.is_some_and(|stub| stub.timed_out)
+                || turn.items.iter().any(
+                    |item| matches!(item, TurnItem::Error { message, .. } if message == "timeout"),
+                )
+            {
+                let message = "timeout".to_owned();
+                items.push(TurnItem::Error {
+                    class: crate::scan::classify_error(&message),
+                    message,
+                });
+            }
+            if let Some((index, _)) = turn
+                .status
+                .is_active()
+                .then(|| crate::tool_view::latest_activity_item(turn, 0..turn.items.len()))
+                .flatten()
+            {
+                if let Some(update) = turn.tool_updates.get(&index) {
+                    tool_updates.insert(items.len(), *update);
+                }
+                items.push(tool_preview(&turn.items[index]));
+            }
+            if let Some(preview) = stub
+                .and_then(|stub| stub.child_preview.clone())
+                .or_else(|| {
+                    self.replay
+                        .session
+                        .parent
+                        .as_ref()
+                        .and_then(|_| child_preview(turn))
+                })
+            {
+                // The child row takes its preview from the last displayable item.
+                items.push(preview);
+            }
+            session.turns.push(Turn {
+                index: turn.index,
+                status: turn.status.clone(),
+                started_at: turn.started_at,
+                completed_at: turn.completed_at,
+                items,
+                usage: turn.usage.clone(),
+                tool_updates,
+                reported_usage: Vec::new(),
+                checkpoint: None,
+            });
+        }
+        finish_replay(&self.base, &self.id, supervisor, &mut session, |_| false);
+        session
+    }
+
+    pub fn thread_usage(&self) -> crate::usage_history::ThreadUsage {
+        crate::usage_history::ThreadUsage::from_stamps(&self.replay.session, &self.usage_stamps, 0)
+    }
+
+    pub fn snapshot(
+        &self,
+        supervisor: Option<&crate::agent::Supervisor>,
+    ) -> (Session, BTreeMap<usize, TurnStub>) {
+        let mut session = self.replay.header();
+        session.turns.clone_from(&self.replay.session.turns);
+        finish_replay(&self.base, &self.id, supervisor, &mut session, |pos| {
+            !self.stubs.contains_key(&pos)
+        });
+        (session, self.stubs.clone())
+    }
+}
+
+fn tool_preview(item: &TurnItem) -> TurnItem {
+    match item {
+        TurnItem::Command {
+            command,
+            exit_code,
+            end,
+            ..
+        } => TurnItem::Command {
+            command: command.clone(),
+            exit_code: *exit_code,
+            end: *end,
+            output: None,
+        },
+        _ => item.clone(),
+    }
+}
+
+fn child_preview(turn: &Turn) -> Option<TurnItem> {
+    let item = turn.items.iter().rev().find(|item| {
+        !matches!(
+            item,
+            TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
+        )
+    })?;
+    let text = match item {
+        TurnItem::AssistantMessage { text }
+        | TurnItem::Reasoning { text }
+        | TurnItem::UserMessage { text } => text,
+        // A non-tool display item must not replace the active tool in the sidebar.
+        TurnItem::Command { command, .. } => command,
+        TurnItem::OtherTool { name } => name,
+        TurnItem::Error { message, .. } => message,
+        TurnItem::FileChange { path, .. } => {
+            return Some(TurnItem::AssistantMessage {
+                text: path.display().to_string(),
+            })
+        }
+        TurnItem::McpCall { server, tool } => {
+            return Some(TurnItem::AssistantMessage {
+                text: format!("{server} / {tool}"),
+            })
+        }
+        TurnItem::Plan { .. } => return Some(item.clone()),
+        _ => return None,
+    };
+    let line = text.lines().next().unwrap_or_default();
+    let end = line
+        .char_indices()
+        .nth(256)
+        .map_or(line.len(), |(offset, _)| offset);
+    Some(TurnItem::AssistantMessage {
+        text: line[..end].to_owned(),
+    })
+}
+
+struct Records {
+    events: Vec<(ThreadEvent, Record)>,
+    offset: u64,
+    anchor: Vec<u8>,
+}
+
+fn read_records(file: &mut File, start: u64, end: u64) -> io::Result<Records> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end - start));
+    let mut events = Vec::new();
+    let mut line = Vec::new();
+    let mut offset = start;
+    let mut anchor = Vec::new();
+    loop {
+        line.clear();
+        let len = reader.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        if let Ok(event) = serde_json::from_slice(&line) {
+            events.push((
+                event,
+                Record {
+                    offset,
+                    len,
+                    order: 0,
+                },
+            ));
+        }
+        offset += len as u64;
+        anchor.clear();
+        anchor.extend_from_slice(&line[line.len().saturating_sub(128)..]);
+    }
+    Ok(Records {
+        events,
+        offset,
+        anchor,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::{ApprovalKind, ApprovalRequest, ThreadId};
+    use crate::subagents::Status;
+    use std::io::Write;
+
+    const ID: &str = "history";
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, History) {
+        let home = tempfile::tempdir().unwrap();
+        let path = log_path(home.path(), ID).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        File::create(&path).unwrap();
+        let history = History::new(home.path(), ID);
+        (home, path, history)
+    }
+
+    fn append(path: &Path, records: &[ThreadEvent]) {
+        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        for event in records {
+            serde_json::to_writer(&mut file, event).unwrap();
+            writeln!(file).unwrap();
+        }
+    }
+
+    fn events() -> Vec<ThreadEvent> {
+        let item = |id: &str, kind: ItemKind, text: &str| AgentEvent::Item {
+            turn_id: "native".into(),
+            item_id: id.into(),
+            phase: ItemPhase::Completed,
+            kind,
+            text: text.into(),
+            exit_code: None,
+            outcome: None,
+        };
+        let delta = |id: &str, stream, text: &str| AgentEvent::Delta {
+            turn_id: "native".into(),
+            item_id: id.into(),
+            stream,
+            text: text.into(),
+        };
+        let mut events = vec![
+            AgentEvent::Started {
+                native_session_id: "native".into(),
+                model: "model".into(),
+            },
+            AgentEvent::Attachment {
+                path: "old.png".into(),
+            },
+        ];
+        for index in 0..12 {
+            let turn_id = format!("turn-{index}");
+            events.extend([
+                AgentEvent::TurnStarted {
+                    turn_id: turn_id.clone(),
+                },
+                item("prompt", ItemKind::UserMessage, &format!("prompt {index}")),
+                delta("reason", DeltaStream::Reasoning, "first"),
+                item(&format!("command-{index}"), ItemKind::Command, "echo test"),
+                delta("reason", DeltaStream::Reasoning, "second"),
+                item("reason", ItemKind::Reasoning, "firstsecond"),
+                item("files", ItemKind::FileChange, "one.rs\ntwo.rs"),
+                AgentEvent::Usage {
+                    usage: TokenUsage {
+                        input: index + 1,
+                        ..Default::default()
+                    },
+                },
+            ]);
+            if index == 0 {
+                events.push(AgentEvent::Subagent {
+                    id: "child".into(),
+                    title: None,
+                    status: Status::Running,
+                    summary: String::new(),
+                    started: true,
+                });
+                events.push(AgentEvent::Approval {
+                    request: ApprovalRequest {
+                        id: "approve-command".into(),
+                        item_id: Some("command-0".into()),
+                        kind: ApprovalKind::Command {
+                            command: "echo test".into(),
+                            cwd: "/tmp".into(),
+                        },
+                        turn_id: turn_id.clone(),
+                        detail: None,
+                    },
+                });
+            }
+            events.push(AgentEvent::TurnCompleted {
+                turn_id,
+                outcome: TurnOutcome::Completed,
+            });
+        }
+        events.extend([
+            AgentEvent::Subagent {
+                id: "child".into(),
+                title: Some("child ended".into()),
+                status: Status::Completed,
+                summary: "late result".into(),
+                started: false,
+            },
+            AgentEvent::ApprovalResolved {
+                approval_id: "approve-command".into(),
+                decision: Some(ApprovalDecision::Decline),
+            },
+            AgentEvent::Delta {
+                turn_id: "turn-0".into(),
+                item_id: "command-0".into(),
+                stream: DeltaStream::CommandOutput,
+                text: "late output".into(),
+            },
+            AgentEvent::TurnReverted {
+                before_turn_id: "turn-7".into(),
+                native_session_id: Some("reverted".into()),
+            },
+            AgentEvent::TurnStarted {
+                turn_id: "new".into(),
+            },
+            AgentEvent::Error {
+                message: "fatal".into(),
+                fatal: true,
+            },
+            AgentEvent::Exited { code: Some(1) },
+        ]);
+        events
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| ThreadEvent {
+                thread_id: ThreadId(ID.into()),
+                seq: i as u64 + 1,
+                at_ms: i as u64 + 1,
+                event,
+            })
+            .collect()
+    }
+
+    fn expanded(history: &History, path: &Path) -> Session {
+        let (mut session, stubs) = history.snapshot(None);
+        let mut file = File::open(path).unwrap();
+        for pos in stubs.into_keys() {
+            session.turns[pos] = history
+                .body
+                .restore(pos, &mut file, &session.turns[pos])
+                .unwrap();
+        }
+        session
+    }
+
+    #[test]
+    fn incremental_append_matches_full_replay_across_fixture_chunkings() {
+        let actual: Vec<ThreadEvent> = include_str!("../../tests/fixtures/agy/progress.jsonl")
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        for (records, sizes) in [(events(), [1, 7, 29]), (actual, [53, 137, 431])] {
+            for size in sizes {
+                let (home, path, mut history) = fixture();
+                for chunk in records.chunks(size) {
+                    append(&path, chunk);
+                    assert!(history.refresh().unwrap());
+                    let expected = replay(home.path(), ID).unwrap();
+                    assert_eq!(
+                        expanded(&history, &path),
+                        expected,
+                        "chunk={size} seq={}",
+                        chunk.last().unwrap().seq
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partial_append_truncate_and_rotate_rebuild_the_cursor() {
+        let (home, path, mut history) = fixture();
+        let records = events();
+        append(&path, &records[..12]);
+        assert!(history.refresh().unwrap());
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        serde_json::to_writer(&mut file, &records[12]).unwrap();
+        assert!(!history.refresh().unwrap());
+        writeln!(file).unwrap();
+        drop(file);
+        assert!(history.refresh().unwrap());
+        assert_eq!(expanded(&history, &path), replay(home.path(), ID).unwrap());
+
+        fs::write(&path, "").unwrap();
+        append(&path, &records[15..18]);
+        assert!(history.refresh().unwrap());
+        assert_eq!(expanded(&history, &path), replay(home.path(), ID).unwrap());
+
+        let rotated = path.with_extension("rotating");
+        File::create(&rotated).unwrap();
+        append(&rotated, &records[20..]);
+        fs::rename(rotated, &path).unwrap();
+        assert!(history.refresh().unwrap());
+        assert_eq!(expanded(&history, &path), replay(home.path(), ID).unwrap());
+    }
+
+    #[test]
+    fn scroll_restores_only_requested_turns_and_eviction_preserves_usage_and_find() {
+        let (home, path, mut history) = fixture();
+        let records = events();
+        let end = records
+            .iter()
+            .position(|event| matches!(event.event, AgentEvent::TurnReverted { .. }))
+            .unwrap();
+        append(&path, &records[..end - 3]);
+        assert!(history.refresh().unwrap());
+        let saved = replay(home.path(), ID).unwrap();
+        assert!(history.resident.is_empty());
+        assert_eq!(history.summary(None).usage.input, 78);
+
+        history.set_window(0..3).unwrap();
+        let (visible, stubs) = history.snapshot(None);
+        assert_eq!(visible.turns[..3], saved.turns[..3]);
+        assert_eq!(stubs.keys().copied().collect::<Vec<_>>(), [3, 4, 5, 6, 7]);
+        let usage_before = visible
+            .turns
+            .iter()
+            .map(|turn| (&turn.usage, &turn.reported_usage))
+            .collect::<Vec<_>>();
+
+        history.set_window(4..7).unwrap();
+        let (visible_after, stubs) = history.snapshot(None);
+        assert!(stubs.contains_key(&0));
+        assert_eq!(visible_after.turns[4..7], saved.turns[4..7]);
+        assert_eq!(visible_after.usage, visible.usage);
+        assert_eq!(
+            visible_after
+                .turns
+                .iter()
+                .map(|turn| (&turn.usage, &turn.reported_usage))
+                .collect::<Vec<_>>(),
+            usage_before
+        );
+        let query = Query::parse("late output");
+        assert!(history.search_archived(query.clone()).unwrap().is_empty());
+
+        append(&path, &records[end - 3..end]);
+        assert!(history.refresh().unwrap());
+        assert_eq!(history.search_archived(query).unwrap()[0].turn, 0);
+        assert_eq!(
+            history.snapshot(None).1[&0].reports[0].status,
+            Status::Completed
+        );
+        assert_eq!(expanded(&history, &path), replay(home.path(), ID).unwrap());
+        history.deselect();
+        assert!(history.resident.is_empty());
+        assert_eq!(history.summary(None).usage, saved.usage);
+    }
+}

@@ -101,6 +101,13 @@ impl Palette {
     }
 
     pub fn refresh(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+        self.refresh_with(sessions, now_ms, store, |_| None);
+    }
+
+    pub(super) fn refresh_with(
+        &mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
+        load: impl Fn(&Session) -> Option<Session>,
+    ) {
         self.items = if let Some((id, hint)) = self.argument {
             let label = commands()
                 .iter()
@@ -108,7 +115,7 @@ impl Palette {
                 .map_or(id, |(_, label)| *label);
             vec![command_item(id, label, "接続", Some(hint), format!("{id}:{}", self.query.trim()))]
         } else {
-            collect(&self.query, sessions, now_ms, store)
+            collect_with(&self.query, sessions, now_ms, store, load)
         };
         if self.threads_only {
             self.items.retain(|item| item.thread_key.is_some());
@@ -459,7 +466,15 @@ fn match_rank(haystack: &str, needle: &str) -> Option<u8> {
         .all(|ch| chars.any(|candidate| candidate == ch)).then_some(3)
 }
 
+#[cfg(test)]
 fn collect(query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) -> Vec<PaletteItem> {
+    collect_with(query, sessions, now_ms, store, |_| None)
+}
+
+fn collect_with(
+    query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
+    load: impl Fn(&Session) -> Option<Session>,
+) -> Vec<PaletteItem> {
     let needle = query.trim().to_lowercase();
     for (command, label) in [("remote.link", "他の PC をつなぐ"), ("remote.unlink", "他の PC を外す")] {
         for prefix in [command, label] {
@@ -514,7 +529,7 @@ fn collect(query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaSt
         }
     } else {
         let status_filter = matches!(needle.as_str(), "要対応" | "実行中" | "完了").then_some(needle.as_str());
-        let results = search::search_in(sessions, &Query::parse(query), &Recents::default(), now_ms, store);
+        let results = search::search_in_with(sessions, &Query::parse(query), &Recents::default(), now_ms, store, load);
         let by_id = sessions_by_key.iter().filter(|(key, session)| {
             match_rank(&key.0, &needle).is_some()
                 || match_rank(&session.id.0, &needle).is_some()

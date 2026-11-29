@@ -17,6 +17,7 @@ use crate::usage::{self, PriceSource, UsageQuote};
 
 const DAY_SECONDS: i64 = 86_400;
 
+#[derive(Clone, PartialEq)]
 pub struct UsageRecord {
     at_ms: Timestamp,
     model: Option<String>,
@@ -48,7 +49,7 @@ impl UsageRecord {
         })
     }
 
-    fn quote(
+    pub fn quote(
         &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
     ) -> Option<UsageQuote> {
         let model = self.model.as_deref().unwrap_or("不明");
@@ -85,7 +86,10 @@ impl ThreadBreakdown {
     }
 
     fn add(&mut self, record: &UsageRecord, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) {
-        let quote = record.quote(provider, tier, prefs, rates);
+        self.add_quote(record, record.quote(provider, tier, prefs, rates));
+    }
+
+    pub fn add_quote(&mut self, record: &UsageRecord, quote: Option<UsageQuote>) {
         self.total.add(&record.usage, quote);
         self.models.entry(record.model.clone().filter(|model| !model.is_empty()))
             .or_default().add(&record.usage, quote);
@@ -93,6 +97,26 @@ impl ThreadBreakdown {
 }
 
 impl ThreadUsage {
+    pub fn from_session(session: &Session) -> Self {
+        let records = session.turns.iter()
+            .flat_map(|turn| UsageRecord::for_turn(turn, session.model.model.as_deref(), 0))
+            .collect();
+        Self { records, limits: None }
+    }
+
+    pub(crate) fn from_stamps(
+        session: &Session, stamps: &[Option<event_replay::UsageStamp>], inherited: usize,
+    ) -> Self {
+        let mut records = Vec::new();
+        for (turn, stamp) in session.turns.iter().zip(stamps) {
+            let Some(stamp) = stamp.as_ref().filter(|stamp| stamp.event_index >= inherited) else {
+                continue;
+            };
+            records.extend(UsageRecord::for_turn(turn, stamp.model.as_deref(), stamp.at_ms));
+        }
+        Self { records, limits: None }
+    }
+
     pub fn breakdown(&self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) -> ThreadBreakdown {
         let mut breakdown = ThreadBreakdown::default();
         for record in &self.records {
@@ -235,13 +259,7 @@ pub fn from_events(
 ) -> (Session, ThreadUsage) {
     let mut stamps = Vec::new();
     let session = event_replay::replay_events(id, meta, events, Some(&mut stamps));
-    let mut records = Vec::new();
-    for (turn, stamp) in session.turns.iter().zip(stamps) {
-        let Some(stamp) = stamp.filter(|stamp| stamp.event_index >= inherited) else {
-            continue;
-        };
-        records.extend(UsageRecord::for_turn(turn, stamp.model.as_deref(), stamp.at_ms));
-    }
+    let mut usage = ThreadUsage::from_stamps(&session, &stamps, inherited);
     let limits = events
         .iter()
         .filter_map(|record| match &record.event {
@@ -253,7 +271,8 @@ pub fn from_events(
             snapshot: snapshot.clone(),
             at_ms,
         });
-    (session, ThreadUsage { records, limits })
+    usage.limits = limits;
+    (session, usage)
 }
 
 /// フォークにコピーされた履歴は、元のログと一致する先頭部分で判別する。

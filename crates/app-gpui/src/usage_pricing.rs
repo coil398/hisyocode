@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hisyocode_core::model_prefs::ModelPrefs;
-use hisyocode_core::session::{ReportedUsage, Session, TokenUsage};
-use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage};
+use hisyocode_core::session::Session;
+use hisyocode_core::usage::UsageQuote;
+use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage, UsageRecord};
 use serde_json::Value;
 
 const URL: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -33,51 +34,52 @@ pub(crate) struct PriceMemo {
 
 struct Quote {
     id: String,
-    model: Option<String>,
+    provider: String,
     tier: Option<String>,
-    usage: Vec<(Option<TokenUsage>, Vec<ReportedUsage>)>,
+    records: Vec<(UsageRecord, Option<UsageQuote>)>,
     prefs: ModelPrefs,
     rates: Option<Arc<Value>>,
-    history: Option<Arc<ThreadUsage>>,
     breakdown: Arc<ThreadBreakdown>,
 }
 
 impl PriceMemo {
     pub fn get(&mut self, session: &Session, history: Option<Arc<ThreadUsage>>, prefs: ModelPrefs) -> Arc<ThreadBreakdown> {
         let rates = rates();
-        let model = &session.model.model;
         let tier = &session.model.service_tier;
         let provider = crate::session_list::runtime_name(&session.agent);
-        if let Some(last) = &self.last {
+        let reusable = self.last.as_ref().is_some_and(|last| {
             let same_rates = match (&last.rates, &rates) {
                 (Some(before), Some(after)) => Arc::ptr_eq(before, after),
                 (None, None) => true,
                 _ => false,
             };
-            let same_history = match (&last.history, &history) {
-                (Some(before), Some(after)) => Arc::ptr_eq(before, after),
-                (None, None) => true,
-                _ => false,
-            };
-            if last.id == session.id.0 && &last.model == model && &last.tier == tier
-                && last.prefs == prefs && same_rates && same_history && last.usage.len() == session.turns.len()
-                && last.usage.iter().zip(&session.turns).all(|((usage, reported), turn)| {
-                    usage == &turn.usage && reported == &turn.reported_usage
-                })
-            {
-                return last.breakdown.clone();
-            }
+            last.id == session.id.0 && last.provider == provider && &last.tier == tier
+                && last.prefs == prefs && same_rates
+        });
+        if !reusable {
+            self.last = Some(Quote {
+                id: session.id.0.clone(), provider: provider.to_owned(), tier: tier.clone(),
+                records: Vec::new(), prefs, rates, breakdown: Arc::default(),
+            });
         }
-        let breakdown = Arc::new(match &history {
-            Some(history) => history.breakdown(provider, tier.as_deref(), &prefs, rates.as_deref()),
-            None => ThreadBreakdown::from_session(session, provider, &prefs, rates.as_deref()),
-        });
-        self.last = Some(Quote {
-            id: session.id.0.clone(), model: model.clone(), tier: tier.clone(),
-            usage: session.turns.iter().map(|turn| (turn.usage.clone(), turn.reported_usage.clone())).collect(),
-            prefs, rates, history, breakdown: breakdown.clone(),
-        });
-        breakdown
+        let quote = self.last.as_mut().unwrap();
+        let history = history.unwrap_or_else(|| Arc::new(ThreadUsage::from_session(session)));
+        let unchanged = quote.records.iter().zip(&history.records)
+            .take_while(|((previous, _), next)| previous == *next).count();
+        if unchanged == quote.records.len() && unchanged == history.records.len() {
+            return quote.breakdown.clone();
+        }
+        quote.records.truncate(unchanged);
+        quote.records.extend(history.records[unchanged..].iter().map(|record| {
+            let cost = record.quote(provider, tier.as_deref(), &quote.prefs, quote.rates.as_deref());
+            (record.clone(), cost)
+        }));
+        let mut breakdown = ThreadBreakdown::default();
+        for (record, cost) in &quote.records {
+            breakdown.add_quote(record, *cost);
+        }
+        quote.breakdown = Arc::new(breakdown);
+        quote.breakdown.clone()
     }
 }
 
@@ -135,4 +137,52 @@ fn write_cache(path: &PathBuf, bytes: &[u8]) {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::{AgentEvent, ThreadEvent, ThreadId};
+    use hisyocode_core::event_replay::{self, History};
+    use hisyocode_core::session::TokenUsage;
+
+    #[test]
+    fn incremental_price_survives_eviction_replacement_and_revert() {
+        let home = tempfile::tempdir().unwrap();
+        let id = "price-test";
+        let mut seq = 0;
+        let mut append = |event| {
+            seq += 1;
+            event_replay::append(home.path(), &ThreadEvent {
+                thread_id: ThreadId(id.into()), seq, at_ms: seq, event,
+            }).unwrap();
+        };
+        let prefs: ModelPrefs = serde_json::from_value(serde_json::json!({
+            "prices": {"fixture-price": {"input": "1", "output": "2"}}
+        })).unwrap();
+        append(AgentEvent::Started { native_session_id: id.into(), model: "fixture-price".into() });
+        let usage = |input| AgentEvent::Usage { usage: TokenUsage { input, ..Default::default() } };
+        for index in 0..8 {
+            append(AgentEvent::TurnStarted { turn_id: index.to_string() });
+            append(usage(1_000_000));
+        }
+        let mut history = History::new(home.path(), id);
+        history.refresh().unwrap();
+        history.set_window(0..0).unwrap();
+        let (session, stubs) = history.snapshot(None);
+        assert!(stubs.contains_key(&0));
+        let mut memo = PriceMemo::default();
+        assert_eq!(memo.get(&session, Some(Arc::new(history.thread_usage())), prefs.clone()).total.cost, Some(8.));
+
+        append(usage(2_000_000));
+        history.refresh().unwrap();
+        history.set_window(0..2).unwrap();
+        assert_eq!(memo.get(&history.snapshot(None).0, Some(Arc::new(history.thread_usage())), prefs.clone()).total.cost, Some(9.));
+
+        append(AgentEvent::TurnReverted { before_turn_id: "5".into(), native_session_id: None });
+        history.refresh().unwrap();
+        let (session, _) = history.snapshot(None);
+        assert_eq!(session.usage.input, 5_000_000);
+        assert_eq!(memo.get(&session, Some(Arc::new(history.thread_usage())), prefs).total.cost, Some(5.));
+    }
 }
