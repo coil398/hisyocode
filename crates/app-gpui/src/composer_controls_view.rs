@@ -1,6 +1,6 @@
 //! 入力欄のフッター、選択用ポップオーバー、新規画面。
 
-use gpui::{anchored, deferred, uniform_list, Corner, Pixels};
+use gpui::{anchored, deferred, uniform_list, Corner, ListSizingBehavior, Pixels};
 use hisyocode_core::model_catalog::ModelState;
 use hisyocode_core::workspaces::Workspace;
 
@@ -1196,19 +1196,49 @@ impl RootView {
         let location = self.folder_browser_location();
         let current = folder.directory();
         let rows: Vec<_> = folder.rows(&self.picker.query).into_iter().cloned().collect();
-        let recent_height = if recent.is_empty() { 0. } else { 24. + 32. * recent.len().min(4) as f32 };
-        let list_limit = max_height.map_or(px(192.), |height| {
+        let has_rows = !folder.loading() && !rows.is_empty();
+        let list_height = max_height.map(|height| {
+            let recent_height = if recent.is_empty() { 0. } else { 24. + 32. * recent.len().min(4) as f32 };
             (height - px(160. + recent_height)).clamp(px(32.), px(360.))
         });
-        // 行数で全体の高さが変わらないよう、一覧の高さは固定する。
-        let list_height = list_limit;
         let message = if folder.loading() {
             Some("読み込み中…")
         } else {
             folder.error.as_deref()
         };
+        let list = div().id("folder-browser-list").debug_selector(|| "folder-browser-list".into())
+            .flex().flex_col()
+            .when_some(list_height, |list, height| list.h(height).flex_shrink_0())
+            .when(list_height.is_none(), |list| list.flex_1().min_h(crate::theme::CONTROL_H))
+            .when(!has_rows, |list| list.child(
+                div().id("folder-browser-empty")
+                    .when_some(message, |empty, message| empty.child(subdued(message.to_owned(), theme))),
+            ))
+            .when(has_rows, |list| {
+                list.child(uniform_list(
+                    "folder-browser-rows",
+                    rows.len(),
+                    cx.processor(move |root, range: std::ops::Range<usize>, _, cx| {
+                        range.filter_map(|index| rows.get(index).cloned().map(|row| {
+                            menu_row(("folder-browser-row", index), theme)
+                                .debug_selector(move || format!("folder-browser-row-{index}"))
+                                .cursor_pointer()
+                                .when(root.picker.folder.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
+                                .child(crate::theme::single_line(row.name.clone()).flex_1())
+                                .when(row.git, |row| row.child(subdued("Git", theme)))
+                                .on_click(cx.listener(move |root, event: &ClickEvent, _, cx| {
+                                    root.click_folder_row(index, &row, event.click_count(), cx);
+                                    cx.notify();
+                                }))
+                        })).collect()
+                    }),
+                ).with_sizing_behavior(ListSizingBehavior::Auto)
+                    .track_scroll(folder.scroll.clone()).flex_1().min_h_0())
+            });
         div().id(id).debug_selector(move || id.into())
-            .w_full().min_w_0().flex_shrink_0().flex().flex_col().p_2().gap_1()
+            .w_full().min_w_0().flex().flex_col().p_2().gap_1()
+            .when(list_height.is_some(), |menu| menu.flex_shrink_0())
+            .when(list_height.is_none(), |menu| menu.flex_1().py_1())
             .child(self.render_picker_field(
                 "folder-picker-path",
                 "パスを入力して Enter",
@@ -1216,9 +1246,11 @@ impl RootView {
                 cx,
             ))
             .when(!recent.is_empty(), |menu| menu
-                .child(subdued("最近のフォルダ", theme))
-                .child(div().id("recent-folders").flex().flex_col()
-                    .max_h(px(128.)).overflow_y_scroll()
+                .child(div().flex_shrink_0().child(subdued("最近のフォルダ", theme)))
+                .child(div().id("recent-folders").flex().flex_col().flex_shrink_0()
+                    .when(list_height.is_some(), |list| list.max_h(px(128.)))
+                    .when(list_height.is_none(), |list| list.max_h(crate::theme::text_units(64.)))
+                    .overflow_y_scroll()
                     .children(recent.into_iter().enumerate().map(|(index, folder)| {
                         menu_row(("recent-folder", index), theme)
                             .debug_selector(move || format!("recent-folder-{index}"))
@@ -1247,35 +1279,13 @@ impl RootView {
                             })),
                 )
             })
-            .when(folder.loading() || rows.is_empty(), |menu| menu.child(
-                div().id("folder-browser-empty").h(list_height).flex_shrink_0()
-                    .when_some(message, |list, message| list.child(subdued(message.to_owned(), theme))),
-            ))
-            .when_some(message.filter(|_| !folder.loading() && !rows.is_empty()), |menu, message| {
-                menu.child(subdued(message.to_owned(), theme))
+            .when_some(message.filter(|_| has_rows), |menu, message| {
+                menu.child(div().flex_shrink_0().child(subdued(message.to_owned(), theme)))
             })
-            .when(!folder.loading() && !rows.is_empty(), |menu| {
-                menu.child(uniform_list(
-                    "folder-browser-rows",
-                    rows.len(),
-                    cx.processor(move |root, range: std::ops::Range<usize>, _, cx| {
-                        range.filter_map(|index| rows.get(index).cloned().map(|row| {
-                            menu_row(("folder-browser-row", index), theme)
-                                .cursor_pointer()
-                                .when(root.picker.folder.highlight == Some(index), |row| row.bg(rgb(theme.bg[2])))
-                                .child(crate::theme::single_line(row.name.clone()).flex_1())
-                                .when(row.git, |row| row.child(subdued("Git", theme)))
-                                .on_click(cx.listener(move |root, event: &ClickEvent, _, cx| {
-                                    root.click_folder_row(index, &row, event.click_count(), cx);
-                                    cx.notify();
-                                }))
-                        })).collect()
-                    }),
-                ).track_scroll(folder.scroll.clone()).h(list_height).flex_shrink_0())
-            })
+            .child(list)
             .when_some(current.filter(|_| !folder.loading()), |menu, current| {
                 let path = current.to_owned();
-                menu.child(div().flex().justify_end().child(
+                menu.child(div().flex().justify_end().flex_shrink_0().child(
                     toolbar_button("folder-browser-use", "このフォルダを使う", &path, theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.select_browser_folder(path.clone());
