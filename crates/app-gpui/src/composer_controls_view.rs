@@ -99,6 +99,14 @@ enum PermissionDisplay {
     Overflow,
 }
 
+fn permission_icon(mode: &PermissionMode) -> Icon {
+    match mode {
+        PermissionMode::Supervised => Icon::Shield,
+        PermissionMode::AutoEdits | PermissionMode::Auto => Icon::ShieldCheck,
+        PermissionMode::FullAccess => Icon::ShieldAlert,
+    }
+}
+
 fn footer_permission_display(remaining: f32, label_width: f32, hide: bool) -> PermissionDisplay {
     if hide {
         PermissionDisplay::Hidden
@@ -137,18 +145,18 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current();
-        let ready = (!self.composer.draft.trim().is_empty()
-            || !self.composer.attachments.is_empty())
+        let has_prompt = !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty();
+        let ready = has_prompt
             && (!self.new_composer()
                 || (!self.fresh_starting
                     && !self.new_thread.cwd.trim().is_empty()
                     && self.composer_provider().is_some()));
-        let stashed = self.composer.has_prompt_stash();
+        let restore_stash = !has_prompt && self.composer.has_prompt_stash();
         let provider = self.composer_provider();
         let attach_hint = if provider.is_some() && !self.composer_supports_images() {
             hisyocode_core::agent::IMAGE_UNSUPPORTED
         } else {
-            "ファイルを添付"
+            "添付"
         };
         let provider_label = provider
             .as_ref()
@@ -172,7 +180,7 @@ impl RootView {
         let model_width =
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
-        let label_width = text_width(crate::composer::permission_label(&permission), window) + 16.;
+        let label_width = text_width(crate::composer::permission_label(&permission), window) + 38.;
         let permission_display = footer_permission_display(
             width - base_width - model_width,
             label_width,
@@ -186,9 +194,10 @@ impl RootView {
             .w_full()
             .min_w_0()
             .child(
-                toolbar_button("composer-attach", "+", attach_hint, theme).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                icon_button("composer-attach", Icon::Plus, attach_hint, ButtonVariant::Ghost, false, true, theme).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.focus_composer();
+                        this.ensure_focus(cx).focus(window);
                         let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                             files: true,
                             directories: false,
@@ -219,9 +228,11 @@ impl RootView {
                 ),
             )
             .child(div().relative().flex_shrink_0()
-                .child(toolbar_button("composer-actions", "…", "入力欄の操作", theme)
-                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                .child(icon_button("composer-actions", Icon::Ellipsis, "入力欄の操作",
+                    ButtonVariant::Ghost, self.composer_menu == Some(ComposerMenu::Actions), true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.toggle_composer_menu(ComposerMenu::Actions);
+                        root.ensure_focus(cx).focus(window);
                         cx.notify();
                     })))
                 .when(self.composer_menu == Some(ComposerMenu::Actions), |trigger| {
@@ -298,105 +309,103 @@ impl RootView {
                 ),
                 |bar| {
                     bar.child(self.render_permission_trigger(
-                        if permission_display == PermissionDisplay::Icon {
-                            "◈"
-                        } else {
-                            crate::composer::permission_label(&permission)
-                        },
+                        permission_display == PermissionDisplay::Label,
                         ComposerMenu::Approval,
                         cx,
                     ))
                 },
             )
             .when(permission_display == PermissionDisplay::Overflow, |bar| {
-                bar.child(self.render_permission_trigger("…", ComposerMenu::Overflow, cx))
+                bar.child(self.render_permission_trigger(false, ComposerMenu::Overflow, cx))
             })
             .when(self.composer_remote().is_none(), |bar| {
-                let compact_mode = width < 560.;
-                let mode_text = if compact_mode {
-                    "≡"
-                } else {
-                    self.composer.send_mode_label()
-                };
+                let mode = self.composer.send_mode_label();
+                let queue = self.composer.send_mode == "queue";
                 bar.child(
-                    toolbar_button(
+                    icon_button(
                         "send-mode",
-                        mode_text,
-                        &format!("送信方法 · {}", self.composer.send_mode_label()),
+                        if queue { Icon::ListOrdered } else { Icon::Send },
+                        format!("送信方法 · {mode}"),
+                        ButtonVariant::Ghost,
+                        !queue,
+                        true,
                         theme,
                     )
-                    .when(compact_mode, |button| button.text_size(crate::theme::TEXT_BASE))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         let _ = this.dispatch("composer.cycleSendMode");
+                        this.ensure_focus(cx).focus(window);
                         cx.notify();
                     })),
                 )
             })
             .child(
-                toolbar_button(
+                icon_button(
                     "stash-btn",
-                    "↓",
-                    if stashed {
+                    if restore_stash { Icon::ArrowUp } else { Icon::ArrowDown },
+                    if restore_stash {
                         "退避した入力を戻す"
                     } else {
                         "入力を退避"
                     },
-                    theme,
+                    ButtonVariant::Ghost, restore_stash, true, theme,
                 )
-                .text_size(crate::theme::TEXT_BASE)
-                .when(stashed, |button| button.text_color(rgb(theme.accent)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     let _ = this.dispatch("composer.stash");
+                    this.ensure_focus(cx).focus(window);
                     cx.notify();
                 })),
             )
-            .child(
-                toolbar_button(
-                    "composer-send",
-                    "↑",
-                    &format!("送信 · {}", keys::plus("Enter")),
-                    theme,
-                )
-                .text_size(crate::theme::TEXT_BASE)
-                .w(crate::theme::SP_8)
-                .when(ready, |button| {
-                    button
-                        .bg(rgb(theme.accent))
-                        .text_color(rgb(theme.on_accent))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.focus_composer();
-                            let _ = this.dispatch("composer.send");
-                            cx.notify();
-                        }))
-                })
-                .when(!ready, |button| {
-                    button.cursor_default().text_color(rgb(theme.fg[2]))
-                }),
-            )
+            .child(self.render_composer_send(ready, theme, cx))
+    }
+
+    fn render_composer_send(
+        &self,
+        ready: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let interrupt = !ready && !self.new_composer() && self.progress_turn().is_some();
+        let (glyph, tooltip, command) = if interrupt {
+            (Icon::Square, "中断".to_owned(), "thread.interrupt")
+        } else {
+            (Icon::ArrowUp, format!("送信 · {}", keys::plus("Enter")), "composer.send")
+        };
+        icon_button("composer-send", glyph, tooltip, ButtonVariant::Primary, false, ready || interrupt, theme)
+            .debug_selector(|| "composer-send".into())
+            .when(ready || interrupt, |button| {
+                button.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                    root.focus_composer();
+                    let _ = root.dispatch(command);
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                }))
+            })
     }
 
     fn render_permission_trigger(
         &self,
-        label: &str,
+        show_label: bool,
         menu: ComposerMenu,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current();
+        let permission = self.current_permission();
+        let label = crate::composer::permission_label(&permission);
+        let glyph = if menu == ComposerMenu::Overflow { Icon::Ellipsis } else { permission_icon(&permission) };
         div()
             .relative()
             .flex_shrink_0()
             .child(
-                toolbar_button(
+                icon_button(
                     "composer-approval",
-                    label,
-                    &format!(
-                        "承認方法 · {}",
-                        crate::composer::permission_label(&self.current_permission())
-                    ),
-                    theme,
+                    glyph,
+                    format!("承認方法 · {label}"),
+                    ButtonVariant::Ghost, self.composer_menu == Some(menu), true, theme,
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .when(show_label, |button| button.w_auto().px_2().child(label))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.toggle_composer_menu(menu);
+                    this.ensure_focus(cx).focus(window);
                     cx.notify();
                 })),
             )
@@ -1152,7 +1161,7 @@ impl RootView {
                     .pb(crate::theme::SP_6)
                     .flex_shrink_0()
                     .max_w(crate::theme::CHAT_W)
-                    .child(self.render_branch_bar(cx))
+                    .child(self.render_fresh_git_controls(cx))
                     .child(self.render_fresh_context(window, cx))
                     .child(self.render_composer_notices(cx))
                     .child(self.composer.element(
@@ -1243,7 +1252,7 @@ impl RootView {
             )
             .child(div().flex_1())
             .child(self.render_permission_trigger(
-                crate::composer::permission_label(&self.current_permission()),
+                true,
                 ComposerMenu::Approval,
                 cx,
             ))

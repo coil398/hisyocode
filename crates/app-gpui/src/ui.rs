@@ -1,7 +1,10 @@
 //! 共通 UI プリミティブ。色・角丸・文字サイズは `theme` に準拠する。
 
+use std::borrow::Cow;
+
 use gpui::{
-    div, prelude::*, px, rgb, Div, ElementId, FontWeight, SharedString, Stateful,
+    div, prelude::*, px, rgb, svg, AssetSource, Div, ElementId, FontWeight, Pixels, SharedString,
+    Stateful, Svg,
 };
 
 use crate::theme::{
@@ -15,6 +18,108 @@ pub enum ButtonVariant {
     Secondary,
     Ghost,
     Danger,
+}
+
+macro_rules! lucide_icons {
+    ($($icon:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        pub enum Icon {
+            $($icon),+
+        }
+
+        impl Icon {
+            fn path(self) -> &'static str {
+                match self {
+                    $(Self::$icon => concat!("icons/", $name, ".svg")),+
+                }
+            }
+        }
+
+        const ICON_ASSETS: &[(Icon, &[u8])] = &[
+            $((Icon::$icon, include_bytes!(concat!("../assets/icons/", $name, ".svg")))),+
+        ];
+    };
+}
+
+lucide_icons! {
+    ArrowDown => "arrow-down",
+    ArrowUp => "arrow-up",
+    ChevronDown => "chevron-down",
+    ChevronRight => "chevron-right",
+    CircleStop => "circle-stop",
+    Ellipsis => "ellipsis",
+    FileDiff => "file-diff",
+    GitBranch => "git-branch",
+    Info => "info",
+    ListOrdered => "list-ordered",
+    LoaderCircle => "loader-circle",
+    PanelRight => "panel-right",
+    Plus => "plus",
+    Search => "search",
+    Send => "send",
+    Shield => "shield",
+    ShieldAlert => "shield-alert",
+    ShieldCheck => "shield-check",
+    Square => "square",
+    Terminal => "terminal",
+}
+
+pub struct IconAssets;
+
+impl AssetSource for IconAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(ICON_ASSETS
+            .iter()
+            .find(|(icon, _)| icon.path() == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(ICON_ASSETS
+            .iter()
+            .map(|(icon, _)| icon.path())
+            .filter(|asset| asset.starts_with(path))
+            .map(SharedString::from)
+            .collect())
+    }
+}
+
+pub fn icon(icon: Icon, size: Pixels, color: u32) -> Svg {
+    svg().path(icon.path()).size(size).flex_shrink_0().text_color(rgb(color))
+}
+
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    tooltip: impl Into<SharedString>,
+    variant: ButtonVariant,
+    selected: bool,
+    enabled: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    let color = match variant {
+        _ if !enabled => theme.fg[2],
+        ButtonVariant::Primary => theme.on_accent,
+        ButtonVariant::Danger => theme.danger,
+        _ if selected => theme.accent,
+        _ => theme.fg[1],
+    };
+    let pressed_base = if variant == ButtonVariant::Primary { theme.accent } else { theme.bg[2] };
+    button_shell(id, variant, selected, enabled, theme)
+        .size(CONTROL_SM_H)
+        .px_0()
+        .flex_shrink_0()
+        .gap_1()
+        .text_size(TEXT_XS)
+        .text_color(rgb(color))
+        .when(variant == ButtonVariant::Primary, |button| button.rounded_full())
+        .tooltip(theme::tooltip(tooltip.into()))
+        .child(icon(glyph, px(16.), color))
+        .when(enabled, |button| {
+            button.focusable()
+                .focus(move |style| style.border_color(rgb(theme.ring)))
+                .active(move |style| style.bg(Theme::mix(color, pressed_base, 20)))
+        })
 }
 
 fn mix_u32(fg: u32, bg: u32, pct: u32) -> u32 {

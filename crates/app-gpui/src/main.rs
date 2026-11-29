@@ -10,10 +10,12 @@ fn main() {
     if let Some(path) = open_cwd_from_args(std::env::args().skip(1)) {
         unsafe { std::env::set_var("HISYOCODE_OPEN_CWD", path) };
     }
-    gpui::Application::new().run(|cx| {
-        hisyocode::root::open(cx);
-        cx.activate(true);
-    });
+    gpui::Application::new()
+        .with_assets(hisyocode::ui::IconAssets)
+        .run(|cx| {
+            hisyocode::root::open(cx);
+            cx.activate(true);
+        });
 }
 
 fn open_cwd_from_args<I, S>(args: I) -> Option<String>
