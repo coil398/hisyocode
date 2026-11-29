@@ -107,6 +107,9 @@ mod right_panel;
 use right_panel::{PanelTab, RightPanel};
 #[path = "github_panel.rs"]
 mod github_panel;
+#[path = "link_menu.rs"]
+mod link_menu;
+pub(crate) use link_menu::{DragLink, LinkItem};
 
 #[path = "project_files.rs"]
 mod project_files;
@@ -145,6 +148,7 @@ pub enum Focus {
     FileFilter,
     BrowserAddress,
     IssueSearch,
+    HermesPanel,
     LoginTerminal,
     Settings,
     Find,
@@ -158,6 +162,7 @@ impl Focus {
             Self::Palette => "palette",
             Self::Terminal | Self::LoginTerminal => "terminal",
             Self::Files | Self::FileFilter | Self::BrowserAddress | Self::IssueSearch => "files",
+            Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
         }
@@ -268,6 +273,7 @@ pub struct RootView {
     thread_info_open: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     thread_context: Option<(ThreadKey, gpui::Point<gpui::Pixels>)>,
+    link_menu: Option<link_menu::LinkContextMenu>,
     pub palette: Palette,
     palette_scroll: gpui::ScrollHandle,
     palette_shortcuts: BTreeMap<String, String>,
@@ -515,6 +521,7 @@ impl RootView {
             thread_info_open: false,
             thread_submenu: None,
             thread_context: None,
+            link_menu: None,
             palette: Palette::new(),
             palette_scroll: gpui::ScrollHandle::new(),
             palette_shortcuts: BTreeMap::new(),
@@ -674,14 +681,20 @@ impl RootView {
         if let Some(result) = self.handle_web_plugin_page_key(&normalized) {
             return result;
         }
+        if self.focus == Focus::HermesPanel && self.panel_tab() == Some(PanelTab::Hermes) {
+            if let Some(result) = self.handle_hermes_editing_key(&normalized) {
+                return result;
+            }
+        }
         if let Some(result) = self.project_files_key(&normalized) {
             return result;
         }
         if normalized == "escape" && (self.thread_actions_open || self.thread_context.is_some()
-            || self.project_git.picker)
+            || self.link_menu.is_some() || self.project_git.picker)
         {
             self.thread_actions_open = false;
             self.thread_context = None;
+            self.link_menu = None;
             self.project_git.picker = false;
             return Ok(());
         }
@@ -765,23 +778,39 @@ impl RootView {
         Err("unbound".into())
     }
 
+    fn handle_hermes_editing_key(&mut self, key: &str) -> Option<Result<(), String>> {
+        let field = self.hermes.editing?;
+        match key {
+            "escape" => {
+                self.hermes.editing = None;
+                if !self.settings.open {
+                    self.focus_composer();
+                }
+                Some(Ok(()))
+            }
+            "enter" => Some(if self.settings.open {
+                self.dispatch("hermes.save")
+            } else {
+                self.reconnect_hermes()
+            }),
+            "backspace" => {
+                match field {
+                    InputField::HermesHost => self.hermes.host.pop(),
+                    _ => self.hermes.profile.pop(),
+                };
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
     fn handle_settings_key(&mut self, key: &str) -> Result<(), String> {
         if let Some(result) = self.handle_plugin_settings_key(key) {
             return result;
         }
         if self.settings.focused_filter.is_none() && !self.settings.search_focused {
-            if let Some(field) = self.hermes.editing {
-                match key {
-                    "enter" => return self.dispatch("hermes.save"),
-                    "backspace" => {
-                        match field {
-                            InputField::HermesHost => self.hermes.host.pop(),
-                            _ => self.hermes.profile.pop(),
-                        };
-                        return Ok(());
-                    }
-                    _ => {}
-                }
+            if let Some(result) = self.handle_hermes_editing_key(key) {
+                return result;
             }
         }
         match key {
@@ -828,6 +857,7 @@ impl RootView {
         let _span = ui_diagnostics::span(category);
         self.thread_context = None;
         self.thread_submenu = None;
+        self.link_menu = None;
         if command != "detail.actions" {
             self.thread_actions_open = false;
         }
@@ -962,6 +992,9 @@ impl RootView {
             "settings.stop" => self.settings.stop(),
             "hermes.toggle" => self.toggle_hermes(),
             "hermes.save" => self.save_hermes(self.hermes.enabled()),
+            "hermes.reconnect" => self.reconnect_hermes(),
+            "hermes.refresh" => self.refresh_hermes(),
+            "hermes.panel" => self.toggle_hermes_panel(),
             "hermes.create" => self.create_hermes(),
             "hermes.approvalSession" => self.respond_hermes("session".into()),
             "settings.link" => self.settings.issue_link_url(),
@@ -1257,7 +1290,7 @@ impl RootView {
             "focus.prev" => {
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find => Focus::List,
-                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch => Focus::Composer,
+                    Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
             }
@@ -1343,9 +1376,12 @@ impl RootView {
     pub(crate) fn close_overlays(&mut self) {
         self.workspace_editor = None;
         self.composer_menu = None;
+        self.plugins.bookmarks_open = false;
+        self.plugins.page_editing = None;
         self.thread_actions_open = false;
         self.close_thread_info();
         self.thread_context = None;
+        self.link_menu = None;
         self.project_git.picker = false;
         self.clear_diff_comment_target();
         // Esc で詳細カードを閉じる。計画カードは本文の代わりなので残す。
@@ -6592,6 +6628,7 @@ impl Render for RootView {
             self.refresh_provider_status(cx);
         }
         self.sync_empty_composer();
+        self.sync_webview_state();
         self.sidebar.sync_clock();
         self.refresh_usage(cx);
         self.refresh_detail(cx);
@@ -6775,12 +6812,16 @@ impl Render for RootView {
                         .child(self.render_thread_header(&children, px(content_width), cx))
                         .child(
                             div().flex().flex_col().flex_1().min_h_0()
-                                .child(div().id("conversation-content").flex().flex_col()
-                                    .flex_1().min_h_0().overflow_y_scroll()
-                                    .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
-                                    .when(self.displaying_web_plugin(), |chat| chat.child(self.render_web_plugin_body(cx)))
-                                    .children(detail)
-                                    .child(self.render_project_terminal(window, cx)))
+                                .child({
+                                    let web_full = self.displaying_web_plugin() && self.file_view.is_none();
+                                    div().id("conversation-content").flex().flex_col()
+                                        .flex_1().min_h_0()
+                                        .when(!web_full, |chat| chat.overflow_y_scroll())
+                                        .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
+                                        .when(web_full, |chat| chat.child(self.render_web_plugin_body(cx)))
+                                        .children(detail)
+                                        .when(!web_full, |chat| chat.child(self.render_project_terminal(window, cx)))
+                                })
                                 .when(!self.displaying_web_plugin(), |area| {
                                     area.child(composer_column().relative().min_h_0()
                                         .when(!self.displaying_hermes(), |stack| stack.children(
@@ -6870,7 +6911,8 @@ impl Render for RootView {
             })
             .child(crate::mcp_settings::approval(self, theme, cx))
             .child(self.text_mouse_capture(cx))
-            .children(self.render_text_edit_menu(cx));
+            .children(self.render_text_edit_menu(cx))
+            .children(self.render_link_context_menu(cx));
         ui_diagnostics::TimedElement(body.into_element())
     }
 }
@@ -6995,6 +7037,11 @@ pub fn open(cx: &mut App) {
                 root.load_workspaces(&home);
                 root.start_hermes(&home, cx);
                 root.start_plugins(&home);
+                cx.on_app_quit(|root, _| {
+                    root.plugins.webview.borrow_mut().clear();
+                    async {}
+                })
+                .detach();
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
                 root.start_state_writer(home.clone());
                 root.providers = hisyocode_core::project_providers::ProjectProviders::load(&home);
@@ -7060,6 +7107,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     cx.notify();
                 }
                 root.drive_hermes(cx);
+                if root.sync_webview_nav_updates() {
+                    cx.notify();
+                }
                 if !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view.is_none()
                     && root.progress_turn().is_some()
                 {

@@ -3,7 +3,7 @@
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
-    point, px, size, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
+    point, px, size, App, AppContext, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
     div, fill, rgb, AnyElement, ClickEvent, FontStyle, FontWeight,
     HighlightStyle, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, Pixels,
@@ -183,11 +183,16 @@ fn shape(
 }
 
 pub(crate) type OpenLink = Rc<dyn Fn(&Target, &mut Window, &mut App)>;
+pub(crate) type ContextLink =
+    Rc<dyn Fn(&Target, &str, gpui::Point<Pixels>, &mut Window, &mut App)>;
+pub(crate) type BuildLinkDrag = Rc<dyn Fn(&Target, &str) -> crate::root::DragLink>;
 
 pub(crate) struct RichText {
     pub line: Arc<Line>,
     pub span: crate::root::TranscriptSpan,
     pub open: OpenLink,
+    pub context: ContextLink,
+    pub drag: BuildLinkDrag,
     pub mono: SharedString,
     pub theme: Theme,
 }
@@ -359,6 +364,8 @@ impl Element for Prose {
         let mut links = Vec::new();
         let mut link_ranges = rich.line.links.iter().enumerate().peekable();
         let mut start = 0;
+        let (turn, item) = rich.span.id_key();
+        let line_offset = rich.line.offset;
         for (index, line) in state.lines.borrow().iter().enumerate() {
             let end = start + line.len();
             let y = bounds.origin.y + height * index as f32;
@@ -369,11 +376,33 @@ impl Element for Prose {
                 let link_bounds = Bounds::new(point(bounds.origin.x + x, y), size(right - x, height));
                 if clip.intersects(&link_bounds) {
                     let target = target.clone();
+                    let authored = rich.line.text.get(range.clone()).unwrap_or_default().to_owned();
                     let open = rich.open.clone();
+                    let context = rich.context.clone();
                     let span = rich.span.clone();
-                    let mut overlay = div().id(SharedString::from(format!("inline-link-{link_index}-{index}")))
-                        .size_full().cursor_pointer().debug_selector(|| "transcript-link".into())
+                    let ctx_target = target.clone();
+                    let ctx_label = authored.clone();
+                    let drag_item = (rich.drag)(&target, &authored);
+                    let drag_span = span.clone();
+                    let mut overlay = div()
+                        .id(SharedString::from(format!(
+                            "inline-link-{turn}-{item}-{line_offset}-{link_index}-{index}"
+                        )))
+                        .size_full()
+                        .cursor_pointer()
+                        .debug_selector(|| "transcript-link".into())
                         .tooltip(crate::theme::tooltip(target.tooltip()))
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            move |event: &gpui::MouseDownEvent, window, cx| {
+                                context(&ctx_target, &ctx_label, event.position, window, cx);
+                                cx.stop_propagation();
+                            },
+                        )
+                        .on_drag(drag_item, move |drag, _, _, cx| {
+                            drag_span.clear_selection(cx);
+                            cx.new(|_| drag.clone())
+                        })
                         .on_click(move |_: &ClickEvent, window, cx| {
                             if !span.has_selection(cx) {
                                 open(&target, window, cx);

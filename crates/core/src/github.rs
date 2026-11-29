@@ -177,6 +177,8 @@ pub struct Issue {
     pub labels: Vec<Label>,
     pub author: Option<User>,
     pub updated_at: String,
+    #[serde(default)]
+    pub url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -574,9 +576,11 @@ mod tests {
         assert!(issue.author.is_some());
         assert!(!issue.labels.is_empty());
         assert!(issue.updated_at.ends_with('Z'));
+        assert!(!issue.url.is_empty());
         let Data::Issue(view) = parse(&Query::Issue(15179), ISSUE_VIEW).unwrap() else {
             panic!("expected issue")
         };
+        assert_eq!(issue.url, view.url);
         assert_eq!(view.title, issue.title);
         assert!(!view.body.is_empty());
         assert_eq!(view.comments.len(), 2);

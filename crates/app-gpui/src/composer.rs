@@ -478,8 +478,20 @@ impl Composer {
                 composer.hover(|style| style.border_color(rgb(theme.line_strong)))
             })
             .text_color(rgb(theme.fg[0]))
-            .can_drop(move |value, _, _| images_supported && value.downcast_ref::<gpui::ExternalPaths>()
-                .is_some_and(|paths| paths.paths().iter().any(|path| is_image(path))))
+            .drag_over::<crate::root::DragLink>(move |style, _, _, _| {
+                style.border_color(rgb(theme.accent))
+            })
+            .can_drop(move |value, _, _| {
+                value.downcast_ref::<crate::root::DragLink>().is_some()
+                    || (images_supported
+                        && value
+                            .downcast_ref::<gpui::ExternalPaths>()
+                            .is_some_and(|paths| paths.paths().iter().any(|path| is_image(path))))
+            })
+            .on_drop(cx.listener(|root, link: &crate::root::DragLink, window, cx| {
+                root.insert_link_to_composer(&link.text, window, cx);
+                cx.notify();
+            }))
             .on_drop(cx.listener(|root, paths: &gpui::ExternalPaths, _, cx| {
                 if root.composer_supports_images() {
                     root.last_error = root.composer.attach_dropped_images(paths.paths()).err();

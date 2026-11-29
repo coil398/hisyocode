@@ -10,8 +10,8 @@ use hisyocode_core::session::Session;
 use pulldown_cmark::Alignment;
 
 use crate::{
-    prose::{OpenLink, Prose, RichText},
-    root::{RootView, TranscriptMessage, TranscriptText},
+    prose::{BuildLinkDrag, ContextLink, OpenLink, Prose, RichText},
+    root::{LinkItem, RootView, TranscriptMessage, TranscriptText},
     theme::{self, Theme},
     transcript_link::Target,
     transcript_markdown::{Block, Document, Item, Line},
@@ -23,7 +23,29 @@ pub(crate) struct MarkdownView<'a> {
     thread: hisyocode_core::threads::ThreadKey,
     entity: gpui::WeakEntity<RootView>,
     open: OpenLink,
+    context: ContextLink,
+    drag: BuildLinkDrag,
     mono: SharedString,
+}
+
+fn transcript_link_item(
+    target: &Target,
+    authored: &str,
+    cwd: Option<&std::path::Path>,
+    location: &Location,
+) -> LinkItem {
+    let label = target.label(authored);
+    match target {
+        Target::Web(url) => LinkItem::web(label, url.clone()),
+        Target::File { path, line } => LinkItem::file(
+            label,
+            target.tooltip(),
+            path.clone(),
+            *line,
+            cwd.map(std::path::Path::to_path_buf),
+            location.clone(),
+        ),
+    }
 }
 
 impl<'a> MarkdownView<'a> {
@@ -36,6 +58,7 @@ impl<'a> MarkdownView<'a> {
     ) -> Self {
         let entity = cx.entity().downgrade();
         let open_entity = entity.clone();
+        let ctx_entity = entity.clone();
         let cwd = session.cwd.clone();
         let location = session
             .location
@@ -45,26 +68,56 @@ impl<'a> MarkdownView<'a> {
                 Some(Location::Wsl { distro })
             })
             .unwrap_or_default();
+        let open_cwd = cwd.clone();
+        let open_location = location.clone();
         let open = Rc::new(
             move |target: &Target, _: &mut gpui::Window, cx: &mut gpui::App| {
                 let _ = open_entity.update(cx, |root, cx| {
                     root.last_error = match target {
                         Target::Web(url) => hisyocode_core::sys::open_url(url),
-                        Target::File { path, line } => {
-                            root.open_transcript_file(path, *line, cwd.as_deref(), &location)
-                        }
+                        Target::File { path, line } => root.open_transcript_file(
+                            path,
+                            *line,
+                            open_cwd.as_deref(),
+                            &open_location,
+                        ),
                     }
                     .err();
                     cx.notify();
                 });
             },
         );
+        let ctx_cwd = cwd.clone();
+        let ctx_location = location.clone();
+        let context = Rc::new(
+            move |target: &Target,
+                  authored: &str,
+                  position,
+                  _: &mut gpui::Window,
+                  cx: &mut gpui::App| {
+                let item = transcript_link_item(
+                    target,
+                    authored,
+                    ctx_cwd.as_deref(),
+                    &ctx_location,
+                );
+                let _ = ctx_entity.update(cx, |root, cx| {
+                    root.open_link_menu(item, position);
+                    cx.notify();
+                });
+            },
+        );
+        let drag = Rc::new(move |target: &Target, authored: &str| {
+            transcript_link_item(target, authored, cwd.as_deref(), &location).drag()
+        });
         Self {
             theme,
             find_query,
             thread: hisyocode_core::threads::ThreadKey::of(session),
             entity,
             open,
+            context,
+            drag,
             mono,
         }
     }
@@ -158,6 +211,8 @@ impl<'a> MarkdownView<'a> {
                 line: line.clone(),
                 span: selection.span(line.offset..line.offset + line.text.len()),
                 open: self.open.clone(),
+                context: self.context.clone(),
+                drag: self.drag.clone(),
                 mono: self.mono.clone(),
                 theme,
             },

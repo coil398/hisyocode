@@ -252,6 +252,39 @@ pub fn open_url(url: &str) -> Result<(), String> {
     open_impl(OsStr::new(url))
 }
 
+/// Linux などアプリ内埋め込み非対応環境向けに専用ブラウザウィンドウで URL を開く。
+pub fn open_web_app(url: &str, profile_dir: &Path) -> Result<(), String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for bin in [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "brave-browser",
+        ] {
+            if has_bin(bin) {
+                let _ = crate::events::ensure_dir(profile_dir);
+                let app_arg = format!("--app={url}");
+                let profile_arg = format!("--user-data-dir={}", profile_dir.display());
+                if cmd(bin)
+                    .args([app_arg.as_str(), profile_arg.as_str()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let _ = profile_dir;
+    open_url(url)
+}
+
 /// ファイルマネージャで対象を表示する。
 pub fn reveal(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]

@@ -43,7 +43,10 @@ macro_rules! lucide_icons {
 
 lucide_icons! {
     ArrowDown => "arrow-down",
+    ArrowLeft => "arrow-left",
+    ArrowRight => "arrow-right",
     ArrowUp => "arrow-up",
+    Bookmark => "bookmark",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
     CircleStop => "circle-stop",
@@ -59,8 +62,10 @@ lucide_icons! {
     LoaderCircle => "loader-circle",
     PanelRight => "panel-right",
     Plus => "plus",
+    RefreshCw => "refresh-cw",
     Search => "search",
     Send => "send",
+    Settings => "settings",
     Shield => "shield",
     ShieldAlert => "shield-alert",
     ShieldCheck => "shield-check",

@@ -16,7 +16,7 @@ pub struct SessionRow {
     pub running: bool,
     pub waiting: bool,
     pub tool_activity: Option<String>,
-    pub(super) model: Option<String>,
+    pub model: Option<String>,
 }
 
 impl SessionRow {
@@ -38,6 +38,10 @@ impl SessionRow {
         };
         row.apply_liveness(wire);
         Some(row)
+    }
+
+    pub fn is_desktop(&self) -> bool {
+        matches!(self.source.as_str(), "gui" | "desktop")
     }
 
     pub fn source_label(&self) -> &str {
@@ -125,9 +129,16 @@ pub(super) fn has_liveness(wire: &Value) -> bool {
 
 /// Receives the activity-ordered listing, so the newest row stays visible even when idle.
 pub fn sidebar_rows(rows: &[SessionRow]) -> (Vec<&SessionRow>, Vec<&SessionRow>) {
+    let refs: Vec<&SessionRow> = rows.iter().collect();
+    sidebar_rows_slice(&refs)
+}
+
+pub fn sidebar_rows_slice<'a>(
+    rows: &[&'a SessionRow],
+) -> (Vec<&'a SessionRow>, Vec<&'a SessionRow>) {
     let mut visible = Vec::new();
     let mut collapsed = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
+    for (index, &row) in rows.iter().enumerate() {
         if index == 0 || row.running || row.waiting {
             visible.push(row);
         } else {
@@ -135,6 +146,38 @@ pub fn sidebar_rows(rows: &[SessionRow]) -> (Vec<&SessionRow>, Vec<&SessionRow>)
         }
     }
     (visible, collapsed)
+}
+
+pub fn filter_rows<'a>(rows: &'a [SessionRow], filter: &str) -> Vec<&'a SessionRow> {
+    match filter {
+        "" | "all" => rows.iter().collect(),
+        "desktop" => rows.iter().filter(|row| row.is_desktop()).collect(),
+        other => rows.iter().filter(|row| row.source == other).collect(),
+    }
+}
+
+pub fn source_counts(rows: &[SessionRow]) -> Vec<(String, String, usize)> {
+    let mut counts: std::collections::BTreeMap<String, (String, usize)> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let (key, label) = if row.is_desktop() {
+            ("desktop".to_owned(), "Desktop".to_owned())
+        } else if row.source.is_empty() {
+            continue;
+        } else {
+            (row.source.clone(), row.source_label().to_owned())
+        };
+        counts
+            .entry(key)
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((label, 1));
+    }
+    let mut items: Vec<(String, String, usize)> = counts
+        .into_iter()
+        .map(|(key, (label, count))| (key, label, count))
+        .collect();
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    items
 }
 
 #[derive(Clone, Debug)]

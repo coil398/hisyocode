@@ -384,3 +384,112 @@ fn reconnect_deadlines_use_the_injected_clock_and_reset_after_stability() {
     assert_eq!(retry.failed(sec(10), Some(sec(9))), sec(4));
     assert_eq!(retry.failed(sec(45), Some(sec(14))), sec(1));
 }
+
+#[test]
+fn config_source_filter_defaults_to_desktop_and_filters_rows() {
+    let loaded: Config = serde_json::from_str(r#"{"enabled":true,"host":"hermes"}"#).unwrap();
+    assert_eq!(loaded.source_filter, "desktop");
+    assert!(loaded.validate().is_ok());
+
+    let bad = Config {
+        source_filter: "desktop;rm".into(),
+        ..Config::default()
+    };
+    assert!(bad.validate().is_err());
+
+    let read = |id: &str, source: &str| {
+        SessionRow::read(&json!({"session_id": id, "source": source, "started_at": 10})).unwrap()
+    };
+    let rows = vec![
+        read("t1", "telegram"),
+        read("g1", "gui"),
+        read("d1", "desktop"),
+        read("t2", "telegram"),
+        read("c1", "cli"),
+        read("empty", ""),
+    ];
+    fn ids(items: Vec<&SessionRow>) -> Vec<&str> {
+        items.into_iter().map(|r| r.id.as_str()).collect()
+    }
+    assert_eq!(ids(filter_rows(&rows, "desktop")), ["g1", "d1"]);
+    assert_eq!(ids(filter_rows(&rows, "telegram")), ["t1", "t2"]);
+    assert_eq!(
+        ids(filter_rows(&rows, "all")),
+        ["t1", "g1", "d1", "t2", "c1", "empty"]
+    );
+    assert_eq!(
+        ids(filter_rows(&rows, "")),
+        ["t1", "g1", "d1", "t2", "c1", "empty"]
+    );
+    assert_eq!(
+        source_counts(&rows),
+        vec![
+            ("desktop".into(), "Desktop".into(), 2),
+            ("telegram".into(), "Telegram".into(), 2),
+            ("cli".into(), "CLI".into(), 1),
+        ]
+    );
+}
+
+#[test]
+fn refresh_action_reloads_sessions_and_open_transcript() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept_hdr(stream, |_: &Request, mut response: Response| {
+            response
+                .headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, "hermes-gateway-v1".parse().unwrap());
+            Ok(response)
+        })
+        .unwrap();
+
+        event(&mut socket, "gateway.ready", json!({}));
+        rpc(&mut socket, "client.capabilities", json!({"server_requests":true}));
+        rpc(
+            &mut socket,
+            "runtime.describe",
+            json!({"capabilities":["session-transcript-v1"]}),
+        );
+        rpc(&mut socket, "session.list", json!({"sessions":[{"session_id":"s1","source":"gui"}],"next_cursor":null}));
+        rpc(&mut socket, "session.list", json!({"sessions":[]}));
+        rpc(&mut socket, "session.transcript", json!({"rows":[{"role":"user","text":"hi"}],"next_cursor":null}));
+
+        // Action::Refresh: stored + live + transcript
+        rpc(&mut socket, "session.list", json!({"sessions":[{"session_id":"s1","source":"gui"},{"session_id":"s2","source":"telegram"}],"next_cursor":null}));
+        rpc(&mut socket, "session.list", json!({"sessions":[]}));
+        rpc(&mut socket, "session.transcript", json!({"rows":[{"role":"user","text":"hi"},{"role":"assistant","text":"updated"}],"next_cursor":null}));
+    });
+
+    let mut wire = Rpc::connect(
+        TcpStream::connect(addr).unwrap(),
+        addr.port(),
+        "fake",
+        String::new(),
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let stop = AtomicBool::new(false);
+    let mut peer = Peer::new(&mut wire, &stop, &sender);
+    peer.initialize().unwrap();
+    let mut selected = None;
+    peer.action(Action::Open("s1".into()), &mut selected).unwrap();
+    let _ = receiver.try_iter().count();
+
+    peer.action(Action::Refresh, &mut selected).unwrap();
+    let mut saw_rows = false;
+    let mut saw_detail = false;
+    for update in receiver.try_iter() {
+        match update {
+            Update::Sessions(rows) if rows.len() == 2 => saw_rows = true,
+            Update::Detail(detail) if detail.session(None).turns[0].items.len() == 2 => saw_detail = true,
+            _ => {}
+        }
+    }
+    assert!(saw_rows && saw_detail);
+    gateway.join().unwrap();
+}

@@ -1,7 +1,7 @@
 use super::{button, disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme};
 use crate::ui::{icon_button, ButtonVariant, Icon};
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, SharedString};
+use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, SharedString};
 use hisyocode_core::agent::{ApprovalKind, ApprovalRequest};
 use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, Detail, SessionRow, Status, Update,
@@ -24,6 +24,8 @@ pub(crate) struct HermesPanel {
     pub(super) profile: String,
     expanded: bool,
     pub(crate) collapsed: bool,
+    pub(super) panel_dismissed: bool,
+    pub(super) panel_scroll: gpui::ScrollHandle,
     sending: bool,
     creating: bool,
     approval: Option<ApprovalRequest>,
@@ -183,6 +185,16 @@ impl HermesPanel {
     }
 }
 
+struct HermesInputSpec<'a> {
+    field: InputField,
+    id: &'static str,
+    label: &'static str,
+    value: &'a str,
+    placeholder: &'static str,
+    box_bg: u32,
+    focus_target: Focus,
+}
+
 impl RootView {
     pub(super) fn start_hermes(&mut self, home: &std::path::Path, cx: &mut Context<Self>) {
         self.hermes.configure(Config::load(home));
@@ -214,8 +226,38 @@ impl RootView {
             enabled,
             host: self.hermes.host.trim().to_owned(),
             profile: self.hermes.profile.trim().to_owned(),
+            source_filter: self.hermes.config.source_filter.clone(),
         };
         self.apply_hermes_config(next)
+    }
+
+    pub(super) fn reconnect_hermes(&mut self) -> Result<(), String> {
+        self.save_hermes(true)
+    }
+
+    pub(super) fn refresh_hermes(&mut self) -> Result<(), String> {
+        self.hermes.action(Action::Refresh)
+    }
+
+    pub(super) fn open_hermes_panel(&mut self) {
+        self.hermes.panel_dismissed = false;
+        self.show_panel_tab(super::PanelTab::Hermes);
+    }
+
+    pub(super) fn toggle_hermes_panel(&mut self) -> Result<(), String> {
+        self.toggle_panel_tab(super::PanelTab::Hermes)
+    }
+
+    pub(super) fn set_hermes_source_filter(&mut self, filter: &str) -> Result<(), String> {
+        let mut next = self.hermes.config.clone();
+        next.source_filter = filter.trim().to_owned();
+        let home = self
+            .term_base
+            .clone()
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        next.save(&home)?;
+        self.hermes.config.source_filter = next.source_filter;
+        Ok(())
     }
 
     fn apply_hermes_config(&mut self, next: Config) -> Result<(), String> {
@@ -270,6 +312,9 @@ impl RootView {
         self.close_file_view();
         self.composer_menu = None;
         self.thread_actions_open = false;
+        if !self.hermes.panel_dismissed {
+            self.show_panel_tab(super::PanelTab::Hermes);
+        }
         self.focus_composer();
         self.reset_tool_expansion_for_thread();
         Ok(())
@@ -417,68 +462,98 @@ impl RootView {
         Ok(())
     }
 
+    fn render_hermes_input_box(
+        &self,
+        spec: HermesInputSpec<'_>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let editing = self.hermes.editing;
+        let HermesInputSpec {
+            field,
+            id,
+            label,
+            value,
+            placeholder,
+            box_bg,
+            focus_target,
+        } = spec;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_color(rgb(theme.fg[1]))
+                    .text_size(crate::theme::TEXT_XS)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .w_full()
+                    .min_w_0()
+                    .h(crate::theme::CONTROL_H)
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .bg(rgb(box_bg))
+                    .rounded(crate::theme::R_SM)
+                    .border_1()
+                    .cursor_text()
+                    .border_color(rgb(if editing == Some(field) {
+                        theme.ring
+                    } else {
+                        theme.line_strong
+                    }))
+                    .child(div().flex_1().min_w_0().child(input_field(
+                        &self.text_input,
+                        field,
+                        value,
+                        placeholder,
+                        cx,
+                    )))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |root, _, window, cx| {
+                            root.settings.search_focused = false;
+                            root.settings.focused_filter = None;
+                            root.plugins.settings_editing = None;
+                            root.hermes.editing = Some(field);
+                            root.focus = focus_target;
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+
     pub(crate) fn render_hermes_settings(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let editing = self.hermes.editing;
         let input = |field,
                      id: &'static str,
                      label: &'static str,
                      value: &str,
                      placeholder: &'static str,
                      cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_color(rgb(theme.fg[1]))
-                        .text_size(crate::theme::TEXT_XS)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .id(id)
-                        .debug_selector(move || id.into())
-                        .w_full()
-                        .min_w_0()
-                        .h(crate::theme::CONTROL_H)
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .bg(rgb(theme.card))
-                        .rounded(crate::theme::R_SM)
-                        .border_1()
-                        .cursor_text()
-                        .border_color(rgb(if editing == Some(field) {
-                            theme.ring
-                        } else {
-                            theme.line_strong
-                        }))
-                        .child(div().flex_1().min_w_0().child(input_field(
-                            &self.text_input,
-                            field,
-                            value,
-                            placeholder,
-                            cx,
-                        )))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |root, _, window, cx| {
-                                root.settings.search_focused = false;
-                                root.settings.focused_filter = None;
-                                root.plugins.settings_editing = None;
-                                root.hermes.editing = Some(field);
-                                root.focus = Focus::Settings;
-                                root.ensure_focus(cx).focus(window);
-                                cx.notify();
-                            }),
-                        ),
-                )
+            self.render_hermes_input_box(
+                HermesInputSpec {
+                    field,
+                    id,
+                    label,
+                    value,
+                    placeholder,
+                    box_bg: theme.card,
+                    focus_target: Focus::Settings,
+                },
+                theme,
+                cx,
+            )
         };
         let enabled = self.hermes.enabled();
         let dirty = self.hermes.host != self.hermes.config.host
@@ -602,8 +677,11 @@ impl RootView {
 
     pub(super) fn render_hermes_group(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
-        let (visible, collapsed) = hermes::sidebar_rows(&self.hermes.rows);
+        let filtered = hermes::filter_rows(&self.hermes.rows, &self.hermes.config.source_filter);
+        let (visible, collapsed) = hermes::sidebar_rows_slice(&filtered);
+        let other_count = self.hermes.rows.len().saturating_sub(filtered.len());
         let open = !self.hermes.collapsed;
+        let panel_open = self.panel_tab() == Some(super::PanelTab::Hermes);
         div()
             .id("hermes-group")
             .debug_selector(|| "hermes-group".into())
@@ -622,16 +700,32 @@ impl RootView {
                 .when(self.hermes.caps.create && !self.hermes.creating, |row| {
                     row.child(icon_button("hermes-new", Icon::Plus, "Hermes で新規スレッド",
                             ButtonVariant::Ghost, false, true, theme)
-                        .debug_selector(|| "hermes-new".into()).size(px(22.)).invisible()
-                        .group_hover("hermes-header", |style| style.visible())
+                        .debug_selector(|| "hermes-new".into()).size(px(22.))
                         .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                             root.last_error = root.dispatch("hermes.create").err();
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
                         })))
                 })
+                .child(
+                    icon_button(
+                        "hermes-open-panel",
+                        Icon::PanelRight,
+                        "Hermes メニューを開く",
+                        ButtonVariant::Ghost,
+                        panel_open,
+                        true,
+                        theme,
+                    )
+                    .debug_selector(|| "hermes-open-panel".into())
+                    .size(px(22.))
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.dispatch("hermes.panel").err();
+                        cx.notify();
+                    })),
+                )
                 .child(div().px_1().text_size(crate::theme::TEXT_MICRO)
-                    .text_color(rgb(theme.fg[1])).child(self.hermes.rows.len().to_string())))
+                    .text_color(rgb(theme.fg[1])).child(filtered.len().to_string())))
             .when(open, |group| group
             .when(
                 !matches!(self.hermes.status, Some(Status::Connected(_))),
@@ -646,10 +740,50 @@ impl RootView {
                     )
                 },
             )
+            .when(
+                visible.is_empty() && matches!(self.hermes.status, Some(Status::Connected(_))),
+                |group| {
+                    if other_count > 0 && self.hermes.config.source_filter == "desktop" {
+                        group.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .text_size(crate::theme::TEXT_XS)
+                                .text_color(rgb(theme.fg[1]))
+                                .child("Desktop の会話なし")
+                                .child(
+                                    div()
+                                        .id("hermes-show-all-sources")
+                                        .debug_selector(|| "hermes-show-all-sources".into())
+                                        .cursor_pointer()
+                                        .text_color(rgb(theme.accent))
+                                        .child(format!("他経路の会話（{other_count} 件）を見る"))
+                                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                            root.last_error = root.set_hermes_source_filter("all").err();
+                                            root.open_hermes_panel();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    } else {
+                        group.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_size(crate::theme::TEXT_XS)
+                                .text_color(rgb(theme.fg[1]))
+                                .child("セッションなし"),
+                        )
+                    }
+                },
+            )
             .children(
                 visible
                     .into_iter()
-                    .map(|row| self.render_hermes_row(row, theme, cx)),
+                    .map(|row| self.render_hermes_row(row, "hermes-row", false, theme, cx)),
             )
             .when(!collapsed.is_empty(), |group| {
                 group
@@ -677,7 +811,7 @@ impl RootView {
                         group.children(
                             collapsed
                                 .into_iter()
-                                .map(|row| self.render_hermes_row(row, theme, cx)),
+                                .map(|row| self.render_hermes_row(row, "hermes-row", false, theme, cx)),
                         )
                     })
             })
@@ -688,6 +822,8 @@ impl RootView {
     fn render_hermes_row(
         &self,
         row: &SessionRow,
+        id_prefix: &'static str,
+        show_model: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -705,8 +841,30 @@ impl RootView {
             .and_then(crate::session_list::session_activity)
             .map(|activity| activity.label(true))
             .or_else(|| row.tool_activity.clone());
+        let subtitle = activity.unwrap_or_else(|| {
+            if show_model {
+                if let Some(model) = row.model.as_deref().filter(|m| !m.is_empty()) {
+                    return format!(
+                        "{} · {} · {} · {}",
+                        row.source_label(),
+                        row.status_label(),
+                        model,
+                        activity_label(row.activity)
+                    );
+                }
+            }
+            format!(
+                "{} · {} · {}",
+                row.source_label(),
+                row.status_label(),
+                activity_label(row.activity)
+            )
+        });
+        let row_id = format!("{id_prefix}-{id}");
+        let selector = row_id.clone();
         div()
-            .id(SharedString::from(format!("hermes-row-{id}")))
+            .id(SharedString::from(row_id))
+            .debug_selector(move || selector.clone())
             .flex()
             .flex_col()
             .gap_1()
@@ -732,12 +890,7 @@ impl RootView {
                     .text_color(rgb(theme.fg[1]))
                     .child(crate::theme::dot(theme.status_bar(tone.tone())))
                     .children(crate::ui::provider_logo("hermes", px(14.)))
-                    .child(crate::theme::single_line(activity.unwrap_or_else(|| format!(
-                        "{} · {} · {}",
-                        row.source_label(),
-                        row.status_label(),
-                        activity_label(row.activity)
-                    )))),
+                    .child(crate::theme::single_line(subtitle)),
             )
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.last_error = root.select_hermes(id.clone(), true).err();
@@ -782,6 +935,24 @@ impl RootView {
                         _ => self.hermes.label(),
                     }),
             )
+            .when(self.hermes.caps.create && !self.hermes.creating, |bar| {
+                bar.child(dispatch_icon_button(
+                    cx,
+                    "hermes-header-new",
+                    Icon::Plus,
+                    "新しい会話",
+                    "hermes.create",
+                    theme,
+                ))
+            })
+            .child(dispatch_icon_button(
+                cx,
+                "hermes-header-refresh",
+                Icon::RefreshCw,
+                "更新",
+                "hermes.refresh",
+                theme,
+            ))
             .when(
                 self.progress_turn().is_none() && self.hermes.can_interrupt()
                     && row.is_some_and(|row| row.running || row.waiting),
@@ -796,6 +967,468 @@ impl RootView {
                     ))
                 },
             )
+            .child(self.render_right_panel_toggle(cx))
+            .into_any_element()
+    }
+
+    pub(super) fn render_hermes_right_panel(
+        &self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let enabled = self.hermes.enabled();
+        let connected = matches!(self.hermes.status, Some(Status::Connected(_)));
+        let status_dot_color = match &self.hermes.status {
+            Some(Status::Connected(_)) => theme.success,
+            Some(Status::Connecting) => theme.warn,
+            Some(Status::Failed(_)) => theme.danger,
+            None => theme.fg[2],
+        };
+        let dirty = self.hermes.host.trim() != self.hermes.config.host
+            || self.hermes.profile.trim() != self.hermes.config.profile;
+
+        let card = |theme: Theme| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(crate::theme::R_MD)
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(theme.card))
+        };
+
+        let connection_card = card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .children(crate::ui::provider_logo("hermes", px(14.)))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("接続"),
+                            )
+                            .child(crate::theme::dot(status_dot_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(crate::theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[1]))
+                                    .child(crate::theme::single_line(self.hermes.label())),
+                            ),
+                    )
+                    .child(
+                        crate::settings::control_button(
+                            "hermes-panel-toggle",
+                            if enabled { "切断" } else { "接続" },
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.dispatch("hermes.toggle").err();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .w_full()
+                    .child(div().flex_1().min_w_0().child(self.render_hermes_input_box(
+                        HermesInputSpec {
+                            field: InputField::HermesHost,
+                            id: "hermes-panel-host",
+                            label: "SSH ホスト",
+                            value: &self.hermes.host,
+                            placeholder: "hermes",
+                            box_bg: theme.bg[1],
+                            focus_target: Focus::HermesPanel,
+                        },
+                        theme,
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w_0().child(self.render_hermes_input_box(
+                        HermesInputSpec {
+                            field: InputField::HermesProfile,
+                            id: "hermes-panel-profile",
+                            label: "プロファイル",
+                            value: &self.hermes.profile,
+                            placeholder: "既定",
+                            box_bg: theme.bg[1],
+                            focus_target: Focus::HermesPanel,
+                        },
+                        theme,
+                        cx,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .when(dirty, |row| {
+                        row.child(
+                            crate::settings::control_button(
+                                "hermes-panel-save",
+                                "保存して再接続",
+                                true,
+                                theme,
+                            )
+                            .debug_selector(|| "hermes-panel-save".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.reconnect_hermes().err();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(self.hermes.caps.create && !self.hermes.creating, |row| {
+                        row.child(
+                            crate::settings::control_button(
+                                "hermes-panel-create",
+                                "新しい会話",
+                                !dirty,
+                                theme,
+                            )
+                            .debug_selector(|| "hermes-panel-create".into())
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.dispatch("hermes.create").err();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        crate::settings::control_button(
+                            "hermes-panel-reconnect",
+                            "再接続",
+                            false,
+                            theme,
+                        )
+                        .debug_selector(|| "hermes-panel-reconnect".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.dispatch("hermes.reconnect").err();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        crate::settings::control_button(
+                            "hermes-panel-refresh",
+                            "更新",
+                            false,
+                            theme,
+                        )
+                        .debug_selector(|| "hermes-panel-refresh".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.dispatch("hermes.refresh").err();
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        let counts = hermes::source_counts(&self.hermes.rows);
+        let desktop_count = counts
+            .iter()
+            .find(|(key, _, _)| key == "desktop")
+            .map_or(0, |(_, _, count)| *count);
+        let total_count = self.hermes.rows.len();
+        let active_filter = if self.hermes.config.source_filter.is_empty() {
+            "all"
+        } else {
+            self.hermes.config.source_filter.as_str()
+        };
+        let mut filter_chips: Vec<(String, String)> = vec![
+            ("desktop".into(), format!("Desktop ({desktop_count})")),
+            ("all".into(), format!("すべて ({total_count})")),
+        ];
+        for (key, label, count) in &counts {
+            if key != "desktop" {
+                filter_chips.push((key.clone(), format!("{label} ({count})")));
+            }
+        }
+
+        let source_card = card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("経路フィルタ"),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(theme.fg[1]))
+                            .child(format!("全 {total_count} 件")),
+                    ),
+            )
+            .child(div().flex().flex_wrap().gap_1().children(
+                filter_chips.into_iter().map(|(key, label)| {
+                    let selected = active_filter == key;
+                    let btn_id = format!("hermes-source-{key}");
+                    let selector = btn_id.clone();
+                    crate::settings::control_button(btn_id, label, selected, theme)
+                        .debug_selector(move || selector.clone())
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.set_hermes_source_filter(&key).err();
+                            cx.notify();
+                        }))
+                }),
+            ));
+
+        let filtered = hermes::filter_rows(&self.hermes.rows, &self.hermes.config.source_filter);
+        let sessions_body = if filtered.is_empty() {
+            let msg = if !connected {
+                "接続するとセッションが出る"
+            } else if !self.hermes.rows.is_empty() && active_filter != "all" {
+                "この経路のセッションなし"
+            } else {
+                "セッションなし"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1]))
+                        .child(msg),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .when(!self.hermes.rows.is_empty() && active_filter != "all", |row| {
+                            row.child(
+                                crate::settings::control_button(
+                                    "hermes-panel-show-all",
+                                    "すべて表示",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.set_hermes_source_filter("all").err();
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(self.hermes.caps.create && !self.hermes.creating, |row| {
+                            row.child(
+                                crate::settings::control_button(
+                                    "hermes-panel-empty-create",
+                                    "新しい会話",
+                                    true,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.dispatch("hermes.create").err();
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(
+                    filtered
+                        .iter()
+                        .map(|row| self.render_hermes_row(row, "hermes-panel-row", true, theme, cx)),
+                )
+                .into_any_element()
+        };
+
+        let sessions_card = card(theme)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("セッション"),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(theme.fg[1]))
+                            .child(format!("{} 件", filtered.len())),
+                    ),
+            )
+            .child(sessions_body);
+
+        let selected_card = self.hermes.selected.as_ref().map(|id| {
+            let row = self.hermes.row(id);
+            let copy_id = id.clone();
+            let older_id = id.clone();
+            let has_older = self
+                .hermes
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.older.is_some())
+                && self.hermes.caps.transcript;
+            let can_stop = self.progress_turn().is_none()
+                && self.hermes.can_interrupt()
+                && row.is_some_and(|row| row.running || row.waiting);
+            let meta = match row {
+                Some(r) => format!(
+                    "{} · {} · {}",
+                    r.source_label(),
+                    r.status_label(),
+                    r.model.as_deref().filter(|m| !m.is_empty()).unwrap_or("既定モデル")
+                ),
+                None => "選択中".into(),
+            };
+            card(theme)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("開いている会話"),
+                )
+                .child(crate::theme::single_line(self.hermes.title(id).to_owned()))
+                .child(
+                    div()
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[1]))
+                        .child(crate::theme::single_line(meta)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            crate::settings::control_button(
+                                "hermes-panel-copy-id",
+                                "ID をコピー",
+                                false,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                                root.fill.note("ID をコピーした");
+                                cx.notify();
+                            })),
+                        )
+                        .when(has_older, |row| {
+                            row.child(
+                                crate::settings::control_button(
+                                    "hermes-panel-older",
+                                    "前の発言",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error =
+                                        root.hermes.action(Action::Older(older_id.clone())).err();
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(can_stop, |row| {
+                            row.child(
+                                crate::settings::control_button(
+                                    "hermes-panel-interrupt",
+                                    "中断",
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.dispatch("thread.interrupt").err();
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                )
+        });
+
+        let caps = &self.hermes.caps;
+        let cap_text = format!(
+            "作成: {} · 送信: {} · 履歴: {} · 中断: {}",
+            if caps.create { "可" } else { "不可" },
+            if caps.submit { "可" } else { "不可" },
+            if caps.transcript { "可" } else { "不可" },
+            if caps.interrupt { "可" } else { "不可" },
+        );
+        let footer_card = card(theme)
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("ゲートウェイ機能・設定"),
+            )
+            .child(
+                div()
+                    .text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1]))
+                    .child(cap_text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        crate::settings::control_button(
+                            "hermes-panel-settings",
+                            "プラグイン設定",
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.dispatch("plugins.openSettings").err();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        crate::settings::control_button(
+                            "hermes-panel-mcp",
+                            "MCP 共有",
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_plugin_mcp("hermes").err();
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        div()
+            .id("hermes-right-panel")
+            .debug_selector(|| "hermes-right-panel".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.hermes.panel_scroll)
+            .p_3()
+            .gap_3()
+            .child(connection_card)
+            .child(source_card)
+            .child(sessions_card)
+            .children(selected_card)
+            .child(footer_card)
             .into_any_element()
     }
 
@@ -914,5 +1547,138 @@ fn activity_label(at: u64) -> String {
         1..=59 => format!("{minutes}分前"),
         60..=1439 => format!("{}時間前", minutes / 60),
         _ => format!("{}日前", minutes / 1440),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+    use hisyocode_core::hermes::{Config, SessionRow, Status};
+    use hisyocode_core::ui_prefs::PanelTab;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct HermesTempHome {
+        path: PathBuf,
+    }
+
+    impl HermesTempHome {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hisyocode-{tag}-{}-{n}",
+                std::process::id(),
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for HermesTempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn hermes_row(id: &str, title: &str, source: &str, activity: u64) -> SessionRow {
+        SessionRow {
+            id: id.into(),
+            title: title.into(),
+            source: source.into(),
+            model: Some("gpt-5".into()),
+            waiting: false,
+            running: false,
+            activity,
+            tool_activity: None,
+        }
+    }
+
+    #[gpui::test]
+    fn hermes_sidebar_filtering_and_right_panel_controls(cx: &mut gpui::TestAppContext) {
+        let home = HermesTempHome::new("hermes-panel-ui");
+        let dir = home.path.clone();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(dir);
+            root.hermes.config.enabled = true;
+            root.hermes.status = Some(Status::Connected("v0.23.2".into()));
+            root.hermes.caps.create = true;
+            root.hermes.rows = vec![
+                hermes_row("s-tg", "Telegram 会話", "telegram", 3_000),
+                hermes_row("s-gui", "GUI 会話", "gui", 2_000),
+            ];
+            root
+        });
+        cx.simulate_resize(size(px(1200.), px(760.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.hermes.config.source_filter, "desktop");
+        });
+        assert!(cx.debug_bounds("hermes-group").is_some());
+        assert!(cx.debug_bounds("hermes-new").is_some());
+        assert!(cx.debug_bounds("hermes-open-panel").is_some());
+        assert!(cx.debug_bounds("hermes-row-s-gui").is_some());
+        assert!(cx.debug_bounds("hermes-row-s-tg").is_none());
+
+        let open_btn = cx.debug_bounds("hermes-open-panel").unwrap().center();
+        cx.simulate_click(open_btn, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.panel_tab(), Some(PanelTab::Hermes));
+        });
+        for selector in [
+            "right-panel-tab-hermes",
+            "hermes-right-panel",
+            "hermes-source-desktop",
+            "hermes-source-all",
+            "hermes-source-telegram",
+            "hermes-panel-row-s-gui",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+        assert!(cx.debug_bounds("hermes-panel-row-s-tg").is_none());
+
+        let all_btn = cx.debug_bounds("hermes-source-all").unwrap().center();
+        cx.simulate_click(all_btn, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.hermes.config.source_filter, "all");
+        });
+        assert!(cx.debug_bounds("hermes-row-s-tg").is_some());
+        assert!(cx.debug_bounds("hermes-more").is_some());
+        assert!(cx.debug_bounds("hermes-panel-row-s-tg").is_some());
+        assert!(cx.debug_bounds("hermes-panel-row-s-gui").is_some());
+
+        let more_btn = cx.debug_bounds("hermes-more").unwrap().center();
+        cx.simulate_click(more_btn, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("hermes-row-s-gui").is_some());
+
+        let saved_all: Config = serde_json::from_str(
+            &std::fs::read_to_string(home.path.join(".hisyocode/hermes.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_all.source_filter, "all");
+
+        let tg_btn = cx.debug_bounds("hermes-source-telegram").unwrap().center();
+        cx.simulate_click(tg_btn, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.hermes.config.source_filter, "telegram");
+        });
+        assert!(cx.debug_bounds("hermes-panel-row-s-tg").is_some());
+
+        let saved_tg: Config = serde_json::from_str(
+            &std::fs::read_to_string(home.path.join(".hisyocode/hermes.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_tg.source_filter, "telegram");
     }
 }

@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent,
+    div, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent,
 };
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::github::{self, Comment, Data, IssueFilter, Pull, Query, Repository, Run};
 use hisyocode_core::pr_open::CheckState;
 use hisyocode_core::terminal::ProjectDirectory;
 
+use super::link_menu::{with_link_actions, LinkItem};
 use super::right_panel::{panel_scroll, PanelTab};
 use super::{input_field, toolbar_button, Focus, InputField, PendingConfirm, RootView, Theme};
 use crate::{session_list, theme::single_line};
@@ -404,22 +405,26 @@ impl RootView {
     ) -> Option<AnyElement> {
         let pr = self.github.branch_pr()?;
         let number = pr.number;
+        let url = self
+            .github
+            .repo()
+            .map_or_else(|| pr.url.clone(), |repo| pull_url(repo, pr));
+        let item = LinkItem::github("PR", number, &pr.title, url);
         let (symbol, color, _) = check_style(pr.checks_state(), theme);
-        Some(
-            toolbar_button(
-                "github-thread-pr",
-                &format!("PR #{number} {symbol}"),
-                &pr.checks_summary(),
-                theme,
-            )
-            .text_color(rgb(color))
-            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                root.thread_info_open = false;
-                root.show_panel_tab(PanelTab::Pull);
-                root.show_github_detail(Query::Pull(number), cx);
-            }))
-            .into_any_element(),
+        let chip = toolbar_button(
+            "github-thread-pr",
+            &format!("PR #{number} {symbol}"),
+            &pr.checks_summary(),
+            theme,
         )
+        .debug_selector(|| "github-thread-pr".into())
+        .text_color(rgb(color))
+        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+            root.thread_info_open = false;
+            root.show_panel_tab(PanelTab::Pull);
+            root.show_github_detail(Query::Pull(number), cx);
+        }));
+        Some(with_link_actions(chip, item, true, cx).into_any_element())
     }
 
     pub(super) fn render_github_tab(
@@ -642,11 +647,22 @@ impl RootView {
                         user(issue.author.as_ref()),
                         time(&issue.updated_at)
                     );
-                    row(
-                        Query::Issue(issue.number),
-                        format!("#{} {}", issue.number, issue.title),
-                        meta,
-                        theme,
+                    let item = LinkItem::github(
+                        "Issue",
+                        issue.number,
+                        &issue.title,
+                        issue_url(repo, issue),
+                    );
+                    with_link_actions(
+                        row(
+                            Query::Issue(issue.number),
+                            format!("#{} {}", issue.number, issue.title),
+                            meta,
+                            theme,
+                            cx,
+                        ),
+                        item,
+                        false,
                         cx,
                     )
                     .when(!labels.is_empty(), |row| {
@@ -662,12 +678,12 @@ impl RootView {
                     pulls.iter().find(|pr| pr.is_branch(branch))
                 });
                 div()
-                    .children(pinned.into_iter().map(|pr| pull_row(pr, true, theme, cx)))
+                    .children(pinned.into_iter().map(|pr| pull_row(repo, pr, true, theme, cx)))
                     .children(
                         pulls
                             .iter()
                             .filter(|pr| pinned.is_none_or(|current| current.number != pr.number))
-                            .map(|pr| pull_row(pr, false, theme, cx))
+                            .map(|pr| pull_row(repo, pr, false, theme, cx))
                             .collect::<Vec<_>>(),
                     )
             }
@@ -679,11 +695,17 @@ impl RootView {
                         run.event,
                         time(&run.created_at)
                     );
-                    row(
-                        Query::Run(run.database_id),
-                        run.workflow_name.clone(),
-                        meta,
-                        theme,
+                    let item = LinkItem::github_run(&run.workflow_name, run_url(repo, run));
+                    with_link_actions(
+                        row(
+                            Query::Run(run.database_id),
+                            run.workflow_name.clone(),
+                            meta,
+                            theme,
+                            cx,
+                        ),
+                        item,
+                        false,
                         cx,
                     )
                     .child(run_summary(run, self.sidebar.now_ms, theme))
@@ -691,15 +713,26 @@ impl RootView {
             Data::Issue(issue) => {
                 let target = repo.clone();
                 let draft = format!("# {}\n\n{}", issue.title, issue.body);
+                let url = github_web_url(&issue.url, || {
+                    format!("https://{}/issues/{}", repo.slug, issue.number)
+                });
+                let issue_item = LinkItem::github("Issue", issue.number, &issue.title, url);
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .px_1()
                     .pt_2()
-                    .child(heading(format!("#{} {}", issue.number, issue.title)))
+                    .child(detail_link_heading(
+                        ("github-issue-detail", issue.number),
+                        format!("github-issue-detail-{}", issue.number),
+                        format!("#{} {}", issue.number, issue.title),
+                        issue_item.clone(),
+                        theme,
+                        cx,
+                    ))
                     .child(
-                        actions().child(browser(&issue.url, theme, cx)).child(
+                        actions().child(browser(issue_item, theme, cx)).child(
                             toolbar_button(
                                 "github-issue-thread",
                                 "この Issue で新規スレッド",
@@ -720,6 +753,7 @@ impl RootView {
             }
             Data::Pull(detail) => {
                 let pr = &detail.pull;
+                let pr_item = LinkItem::github("PR", pr.number, &pr.title, pull_url(repo, pr));
                 let inline = detail
                     .inline
                     .as_ref()
@@ -756,11 +790,18 @@ impl RootView {
                     .gap_2()
                     .px_1()
                     .pt_2()
-                    .child(heading(format!("#{} {}", pr.number, pr.title)))
+                    .child(detail_link_heading(
+                        ("github-pr-detail", pr.number),
+                        format!("github-pr-detail-{}", pr.number),
+                        format!("#{} {}", pr.number, pr.title),
+                        pr_item.clone(),
+                        theme,
+                        cx,
+                    ))
                     .child(message(&meta, theme))
                     .child(
                         actions()
-                            .child(browser(&pr.url, theme, cx))
+                            .child(browser(pr_item, theme, cx))
                             .child(
                                 toolbar_button(
                                     "github-pr-branch",
@@ -822,6 +863,7 @@ impl RootView {
             }
             Data::Run(detail, log) => {
                 let run = &detail.run;
+                let run_item = LinkItem::github_run(&run.workflow_name, run_url(repo, run));
                 let target = repo.clone();
                 let name = run.workflow_name.clone();
                 let id = run.database_id;
@@ -831,7 +873,14 @@ impl RootView {
                     .gap_2()
                     .px_1()
                     .pt_2()
-                    .child(heading(run.workflow_name.clone()))
+                    .child(detail_link_heading(
+                        ("github-run-detail", id),
+                        format!("github-run-detail-{id}"),
+                        run.workflow_name.clone(),
+                        run_item.clone(),
+                        theme,
+                        cx,
+                    ))
                     .child(message(
                         &format!(
                             "{} · {} · {}",
@@ -844,7 +893,7 @@ impl RootView {
                     .child(run_summary(run, self.sidebar.now_ms, theme))
                     .child(
                         actions()
-                            .child(browser(&run.url, theme, cx))
+                            .child(browser(run_item, theme, cx))
                             .when(run.failed(), |a| {
                                 a.child(
                                     toolbar_button(
@@ -941,7 +990,56 @@ fn row(
         }))
 }
 
+fn github_web_url(url: &str, fallback: impl FnOnce() -> String) -> String {
+    if url.is_empty() {
+        fallback()
+    } else {
+        url.to_owned()
+    }
+}
+
+fn issue_url(repo: &Repository, issue: &github::Issue) -> String {
+    github_web_url(&issue.url, || format!("https://{}/issues/{}", repo.slug, issue.number))
+}
+
+fn pull_url(repo: &Repository, pr: &Pull) -> String {
+    github_web_url(&pr.url, || format!("https://{}/pull/{}", repo.slug, pr.number))
+}
+
+fn run_url(repo: &Repository, run: &Run) -> String {
+    github_web_url(&run.url, || {
+        format!("https://{}/actions/runs/{}", repo.slug, run.database_id)
+    })
+}
+
+fn detail_link_heading(
+    id: (&'static str, u64),
+    selector: String,
+    title: String,
+    item: LinkItem,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> gpui::Stateful<Div> {
+    let tip = item.text.clone();
+    with_link_actions(
+        div()
+            .id(id)
+            .debug_selector(move || selector.clone())
+            .rounded(crate::theme::R_SM)
+            .px_1()
+            .py(px(2.))
+            .cursor_pointer()
+            .hover(|row| row.bg(rgb(theme.bg[2])))
+            .tooltip(crate::theme::tooltip(tip))
+            .child(heading(title)),
+        item,
+        false,
+        cx,
+    )
+}
+
 fn pull_row(
+    repo: &Repository,
     pr: &Pull,
     pinned: bool,
     theme: Theme,
@@ -952,11 +1050,17 @@ fn pull_row(
         meta.push_str(&format!(" · {state}"));
     }
     let (_, color, _) = check_style(pr.checks_state(), theme);
-    row(
-        Query::Pull(pr.number),
-        format!("#{} {}", pr.number, pr.title),
-        meta,
-        theme,
+    let item = LinkItem::github("PR", pr.number, &pr.title, pull_url(repo, pr));
+    with_link_actions(
+        row(
+            Query::Pull(pr.number),
+            format!("#{} {}", pr.number, pr.title),
+            meta,
+            theme,
+            cx,
+        ),
+        item,
+        false,
         cx,
     )
     .when(pinned, |row| row.border_1().border_color(rgb(theme.accent)))
@@ -1047,9 +1151,17 @@ fn actions() -> Div {
     div().flex().flex_wrap().gap_1()
 }
 
-fn browser(url: &str, theme: Theme, cx: &mut Context<RootView>) -> gpui::Stateful<Div> {
-    let url = url.to_owned();
-    toolbar_button("github-browser", "ブラウザで開く", "ブラウザで開く", theme).on_click(
+fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::Stateful<Div> {
+    let url = match &item.kind {
+        super::link_menu::LinkKind::Web { url } => url.clone(),
+        super::link_menu::LinkKind::File { .. } => String::new(),
+    };
+    let tip = if url.is_empty() {
+        "ブラウザで開く".to_owned()
+    } else {
+        url.clone()
+    };
+    let button = toolbar_button("github-browser", "ブラウザで開く", &tip, theme).on_click(
         cx.listener(move |root, _: &ClickEvent, _, cx| {
             root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
                 hisyocode_core::sys::open_url(&url).err()
@@ -1058,7 +1170,8 @@ fn browser(url: &str, theme: Theme, cx: &mut Context<RootView>) -> gpui::Statefu
             };
             cx.notify();
         }),
-    )
+    );
+    with_link_actions(button, item, false, cx)
 }
 
 fn body(text: &str, theme: Theme) -> Option<Div> {
@@ -1185,5 +1298,211 @@ mod tests {
         refresh.busy = false;
         clock += Duration::from_secs(1);
         assert!(refresh.begin(clock, REFRESH_INTERVAL, true));
+    }
+
+    #[gpui::test]
+    fn github_issue_and_pr_rows_support_right_click_menu_and_drag_to_composer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::sidebar::now_ms;
+        use hisyocode_core::session::TurnStatus;
+
+        fn sample_pr() -> Pull {
+            Pull {
+                number: 18,
+                title: "右クリック対応".into(),
+                head_ref_name: "main".into(),
+                author: Some(github::User { login: "bob".into() }),
+                review_decision: None,
+                checks: Vec::new(),
+                url: "https://github.com/coil398/hisyocode/pull/18".into(),
+                is_cross_repository: false,
+            }
+        }
+
+        let dir = std::env::temp_dir().join("hisyocode-gh-link-test");
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session = crate::root::tests::session("gh-1", "GitHub 連携", TurnStatus::Completed);
+            session.cwd = Some(dir.clone());
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            let project = root.github_project().unwrap();
+            let repo = Repository {
+                project: project.clone(),
+                slug: "github.com/coil398/hisyocode".into(),
+                branch: Some("main".into()),
+            };
+            let now = Instant::now();
+            root.github.source = Some(project.clone());
+            root.github.fallback = root.terminal_project().ok().filter(|w| w != &project);
+            root.github.discovery.started = Some(now);
+            root.github.repository = Some(Ok(repo.clone()));
+            root.github.tab = Some(PanelTab::Issue);
+            root.github.shown = Some(Query::Issues(IssueFilter::Open, String::new()));
+            let key = RepoKey::from(&repo);
+            let cache = root.github.cache.entry(key).or_default();
+            cache.insert(
+                Query::Issues(IssueFilter::Open, String::new()),
+                Cached {
+                    refresh: Refresh { started: Some(now), busy: false },
+                    data: Some(Data::Issues(vec![github::Issue {
+                        number: 42,
+                        title: "リンクをドラッグする".into(),
+                        labels: Vec::new(),
+                        author: Some(github::User { login: "alice".into() }),
+                        updated_at: "2026-11-29T10:00:00Z".into(),
+                        url: "https://github.com/coil398/hisyocode/issues/42".into(),
+                    }])),
+                    error: None,
+                },
+            );
+            cache.insert(
+                Query::Pulls,
+                Cached {
+                    refresh: Refresh { started: Some(now), busy: false },
+                    data: Some(Data::Pulls(vec![sample_pr()])),
+                    error: None,
+                },
+            );
+            cache.insert(
+                Query::BranchPull("main".into()),
+                Cached {
+                    refresh: Refresh { started: Some(now), busy: false },
+                    data: Some(Data::Pulls(vec![sample_pr()])),
+                    error: None,
+                },
+            );
+            root.sidebar.now_ms = now_ms();
+            root.show_panel_tab(PanelTab::Issue);
+            root
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(760.)));
+        draw(cx);
+
+        let right_click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let pos = cx.debug_bounds(selector).expect(selector).center();
+            cx.simulate_event(MouseDownEvent {
+                position: pos,
+                button: MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: pos,
+                button: MouseButton::Right,
+                click_count: 1,
+                ..Default::default()
+            });
+            draw(cx);
+        };
+
+        right_click(cx, "github-issue-42");
+        for selector in [
+            "link-context-menu",
+            "link-menu-open",
+            "link-menu-copy",
+            "link-menu-copy-ref",
+            "link-menu-insert",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+
+        let copy_ref = cx.debug_bounds("link-menu-copy-ref").unwrap().center();
+        cx.simulate_click(copy_ref, gpui::Modifiers::default());
+        draw(cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("#42")
+            );
+        });
+
+        right_click(cx, "github-issue-42");
+        let copy_url = cx.debug_bounds("link-menu-copy").unwrap().center();
+        cx.simulate_click(copy_url, gpui::Modifiers::default());
+        draw(cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("https://github.com/coil398/hisyocode/issues/42")
+            );
+        });
+
+        right_click(cx, "github-issue-42");
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        view.read_with(cx, |root, _| assert!(root.link_menu.is_none()));
+
+        right_click(cx, "github-issue-42");
+        let insert_btn = cx.debug_bounds("link-menu-insert").unwrap().center();
+        cx.simulate_click(insert_btn, gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "https://github.com/coil398/hisyocode/issues/42");
+            assert_eq!(root.focus, Focus::Composer);
+        });
+
+        let drag_to_composer = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let start = cx.debug_bounds(selector).expect(selector).center();
+            let mid = gpui::point(start.x + gpui::px(6.), start.y);
+            let end = cx.debug_bounds("composer").unwrap().center();
+            cx.simulate_event(MouseDownEvent {
+                position: start,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position: mid,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            });
+            draw(cx);
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position: end,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            });
+            draw(cx);
+            cx.simulate_event(gpui::MouseUpEvent {
+                position: end,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+            draw(cx);
+        };
+
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Pull);
+            root.github.tab = Some(PanelTab::Pull);
+            root.github.shown = Some(Query::Pulls);
+            cx.notify();
+        });
+        draw(cx);
+        drag_to_composer(cx, "github-pr-18");
+        view.read_with(cx, |root, _| {
+            assert_eq!(
+                root.composer.draft,
+                "https://github.com/coil398/hisyocode/issues/42 https://github.com/coil398/hisyocode/pull/18"
+            );
+            assert_eq!(root.focus, Focus::Composer);
+        });
+
+        view.update(cx, |root, cx| {
+            root.thread_info_open = true;
+            cx.notify();
+        });
+        draw(cx);
+        drag_to_composer(cx, "github-thread-pr");
+        view.read_with(cx, |root, _| {
+            assert!(!root.thread_info_open);
+            assert_eq!(
+                root.composer.draft,
+                "https://github.com/coil398/hisyocode/issues/42 https://github.com/coil398/hisyocode/pull/18 https://github.com/coil398/hisyocode/pull/18"
+            );
+            assert_eq!(root.focus, Focus::Composer);
+        });
     }
 }

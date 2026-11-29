@@ -1,8 +1,10 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, SharedString};
+use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, SharedString};
 use hisyocode_core::sidebar_plugins::{
     self, PluginBookmark, PluginDescriptor, PluginKind, SidebarPluginsConfig, SidebarPosition,
 };
@@ -27,8 +29,8 @@ pub(crate) struct PluginsPanel {
     pub(crate) custom_url: String,
     pub(crate) settings_editing: Option<(InputField, Option<String>)>,
     pub(crate) page_editing: Option<InputField>,
-    pub(crate) probe_status: BTreeMap<String, String>,
-    pub(crate) probe_busy: BTreeSet<String>,
+    pub(crate) bookmarks_open: bool,
+    pub(crate) webview: Rc<RefCell<crate::webview::WebViewHost>>,
     pub(crate) bottom_scroll: gpui::ScrollHandle,
 }
 
@@ -99,6 +101,10 @@ impl RootView {
     pub(super) fn start_plugins(&mut self, home: &Path) {
         self.plugins.descriptors = sidebar_plugins::load_descriptors(home);
         self.plugins.config = sidebar_plugins::load_config(home);
+        self.plugins
+            .webview
+            .borrow_mut()
+            .set_data_dir(home.join(".hisyocode").join("webview"));
         self.hermes.collapsed = self
             .plugins
             .config
@@ -168,12 +174,61 @@ impl RootView {
         self.plugins.config.position == pos && self.has_visible_sidebar_plugins()
     }
 
+    pub(crate) fn web_plugin_obstructed(&self) -> bool {
+        self.settings.open
+            || self.usage_page.open
+            || self.palette.open
+            || self.pending_confirm.is_some()
+            || self.file_view.is_some()
+            || self.workspace_editor.is_some()
+            || self.thread_context.is_some()
+            || self.link_menu.is_some()
+            || self.thread_actions_open
+            || self.thread_info_open
+            || self.composer_menu.is_some()
+            || self.project_git.picker
+            || self.plugins.bookmarks_open
+    }
+
+    pub(crate) fn sync_webview_nav_updates(&mut self) -> bool {
+        let updates = self.plugins.webview.borrow_mut().take_nav_updates();
+        let mut changed = false;
+        if let Some(selected) = self.plugins.selected.as_deref() {
+            if self.plugins.page_editing != Some(InputField::PluginPageUrl) {
+                for (id, url) in updates {
+                    if id == selected && self.plugins.page_url_draft != url {
+                        self.plugins.page_url_draft = url;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn sync_webview_state(&mut self) {
+        self.sync_webview_nav_updates();
+        if !self.displaying_web_plugin() || self.web_plugin_obstructed() {
+            self.plugins.webview.borrow_mut().hide_all();
+        }
+    }
+
     pub(super) fn leave_plugin(&mut self) {
         self.plugins.selected = None;
         self.plugins.page_editing = None;
+        self.plugins.bookmarks_open = false;
+        self.plugins.webview.borrow_mut().hide_all();
     }
 
     pub(super) fn select_plugin(&mut self, id: &str) -> Result<(), String> {
+        self.select_plugin_with_url(id, None)
+    }
+
+    pub(super) fn select_plugin_with_url(
+        &mut self,
+        id: &str,
+        target_url: Option<&str>,
+    ) -> Result<(), String> {
         let desc = self
             .plugins
             .descriptor(id)
@@ -187,6 +242,9 @@ impl RootView {
             self.hermes.collapsed = false;
             self.plugins.config.state_mut("hermes").collapsed = false;
             let _ = self.save_plugins_config();
+            if !self.hermes.panel_dismissed {
+                self.open_hermes_panel();
+            }
             return Ok(());
         }
         self.leave_hermes();
@@ -203,11 +261,25 @@ impl RootView {
         self.close_file_view();
         self.composer_menu = None;
         self.thread_actions_open = false;
-        self.plugins.selected = Some(desc.id.clone());
-        self.plugins.page_url_draft = self.plugin_url(&desc.id).unwrap_or_default();
+        self.plugins.bookmarks_open = false;
         self.plugins.bookmark_title.clear();
         self.plugins.bookmark_url.clear();
         self.plugins.page_editing = None;
+        if let Some(raw_url) = target_url {
+            let valid = sidebar_plugins::validate_web_url(raw_url)?;
+            self.plugins.webview.borrow_mut().navigate(&desc.id, &valid)?;
+            self.plugins.page_url_draft = valid;
+        } else {
+            let existing = self
+                .plugins
+                .webview
+                .borrow()
+                .current_url(&desc.id)
+                .map(str::to_owned);
+            self.plugins.page_url_draft =
+                existing.or_else(|| self.plugin_url(&desc.id)).unwrap_or_default();
+        }
+        self.plugins.selected = Some(desc.id.clone());
         self.focus_composer();
         Ok(())
     }
@@ -270,8 +342,11 @@ impl RootView {
         }
         if next {
             self.plugins.config.hidden = false;
-        } else if self.plugins.selected.as_deref() == Some(id) {
-            self.leave_plugin();
+        } else {
+            self.plugins.webview.borrow_mut().remove(id);
+            if self.plugins.selected.as_deref() == Some(id) {
+                self.leave_plugin();
+            }
         }
         self.save_plugins_config()
     }
@@ -312,12 +387,14 @@ impl RootView {
         self.plugins.config.state_mut(id).url = stored;
         self.save_plugins_config()?;
         self.plugins.url_drafts.insert(id.to_owned(), url.clone());
+        if self.plugins.webview.borrow().current_url(id) != Some(url.as_str()) {
+            let _ = self.plugins.webview.borrow_mut().navigate(id, &url);
+        }
         if self.plugins.selected.as_deref() == Some(id) {
             self.plugins.page_url_draft = url;
             self.plugins.page_editing = None;
         }
         self.plugins.settings_editing = None;
-        self.plugins.probe_status.remove(id);
         self.fill.note("保存した");
         Ok(())
     }
@@ -334,12 +411,14 @@ impl RootView {
         self.plugins
             .url_drafts
             .insert(id.to_owned(), default_url.clone());
+        if !default_url.is_empty() {
+            let _ = self.plugins.webview.borrow_mut().navigate(id, &default_url);
+        }
         if self.plugins.selected.as_deref() == Some(id) {
             self.plugins.page_url_draft = default_url;
             self.plugins.page_editing = None;
         }
         self.plugins.settings_editing = None;
-        self.plugins.probe_status.remove(id);
         self.fill.note("既定に戻した");
         Ok(())
     }
@@ -352,6 +431,96 @@ impl RootView {
     pub(super) fn open_plugin_default_url(&self, id: &str) -> Result<(), String> {
         let url = self.plugin_url(id).ok_or("URL がない")?;
         self.open_plugin_url(&url)
+    }
+
+    pub(super) fn open_plugin_current_url(&self, id: &str) -> Result<(), String> {
+        let url = if self.plugins.selected.as_deref() == Some(id) {
+            sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)
+                .ok()
+                .or_else(|| self.plugin_url(id))
+        } else {
+            self.plugins
+                .webview
+                .borrow()
+                .current_url(id)
+                .map(str::to_owned)
+                .or_else(|| self.plugin_url(id))
+        }
+        .ok_or("URL がない")?;
+        self.open_plugin_url(&url)
+    }
+
+    pub(super) fn open_plugin_web_app(&self, id: &str) -> Result<(), String> {
+        let url = if self.plugins.selected.as_deref() == Some(id) {
+            sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)
+                .ok()
+                .or_else(|| self.plugin_url(id))
+        } else {
+            self.plugin_url(id)
+        }
+        .ok_or("URL がない")?;
+        let profile = self
+            .plugins_home()
+            .join(".hisyocode")
+            .join("linux-web-app")
+            .join(id);
+        hisyocode_core::sys::open_web_app(&url, &profile)
+    }
+
+    pub(super) fn navigate_plugin_url_draft(&mut self) -> Result<(), String> {
+        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let url = sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)?;
+        self.plugins.webview.borrow_mut().navigate(&id, &url)?;
+        self.plugins.page_url_draft = url;
+        self.plugins.page_editing = None;
+        self.plugins.bookmarks_open = false;
+        self.focus_composer();
+        Ok(())
+    }
+
+    fn plugin_go_back(&mut self) -> Result<(), String> {
+        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        self.plugins.webview.borrow_mut().go_back(&id)?;
+        self.sync_webview_nav_updates();
+        Ok(())
+    }
+
+    fn plugin_go_forward(&mut self) -> Result<(), String> {
+        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        self.plugins.webview.borrow_mut().go_forward(&id)?;
+        self.sync_webview_nav_updates();
+        Ok(())
+    }
+
+    fn plugin_reload(&mut self) -> Result<(), String> {
+        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        self.plugins.webview.borrow_mut().reload(&id)
+    }
+
+    fn plugin_go_home(&mut self) -> Result<(), String> {
+        let id = self.plugins.selected.clone().ok_or("プラグインを選ぶ")?;
+        let url = self.plugin_url(&id).ok_or("URL がない")?;
+        self.plugins.webview.borrow_mut().navigate(&id, &url)?;
+        self.plugins.page_url_draft = url;
+        self.plugins.page_editing = None;
+        self.plugins.bookmarks_open = false;
+        Ok(())
+    }
+
+    fn toggle_plugin_bookmarks(&mut self) -> Result<(), String> {
+        self.plugins.bookmarks_open = !self.plugins.bookmarks_open;
+        if self.plugins.bookmarks_open {
+            if let Some(id) = self.plugins.selected.as_deref() {
+                self.plugins.bookmark_url = if !self.plugins.page_url_draft.trim().is_empty() {
+                    self.plugins.page_url_draft.clone()
+                } else {
+                    self.plugin_url(id).unwrap_or_default()
+                };
+            }
+            self.plugins.bookmark_title.clear();
+        }
+        self.plugins.page_editing = None;
+        Ok(())
     }
 
     pub(super) fn add_plugin_bookmark(&mut self) -> Result<(), String> {
@@ -415,41 +584,13 @@ impl RootView {
         sidebar_plugins::remove_custom_manifest(&home, id)?;
         self.plugins.config.plugins.remove(id);
         self.plugins.url_drafts.remove(id);
-        self.plugins.probe_status.remove(id);
+        self.plugins.webview.borrow_mut().remove(id);
         if self.plugins.selected.as_deref() == Some(id) {
             self.leave_plugin();
         }
         self.plugins.descriptors = sidebar_plugins::load_descriptors(&home);
         self.save_plugins_config()?;
         self.fill.note("削除した");
-        Ok(())
-    }
-
-    pub(super) fn probe_plugin(&mut self, id: String, cx: &mut Context<Self>) -> Result<(), String> {
-        let url = self.plugin_url(&id).ok_or("URL がない")?;
-        if self.plugins.probe_busy.contains(&id) {
-            return Ok(());
-        }
-        self.plugins.probe_busy.insert(id.clone());
-        self.plugins
-            .probe_status
-            .insert(id.clone(), "確認中…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { sidebar_plugins::probe_url(&url) })
-                .await;
-            let _ = view.update(cx, |root, cx| {
-                root.plugins.probe_busy.remove(&id);
-                let text = match result {
-                    Ok(code) => format!("応答 {code}"),
-                    Err(err) => err,
-                };
-                root.plugins.probe_status.insert(id, text);
-                cx.notify();
-            });
-        })
-        .detach();
         Ok(())
     }
 
@@ -479,6 +620,11 @@ impl RootView {
             "plugins.position.top" => Some(self.set_plugins_position(SidebarPosition::Top)),
             "plugins.position.bottom" => Some(self.set_plugins_position(SidebarPosition::Bottom)),
             "plugins.position.toggle" => Some(self.toggle_plugins_position()),
+            "plugin.back" => Some(self.plugin_go_back()),
+            "plugin.forward" => Some(self.plugin_go_forward()),
+            "plugin.reload" => Some(self.plugin_reload()),
+            "plugin.home" => Some(self.plugin_go_home()),
+            "plugin.toggleBookmarks" => Some(self.toggle_plugin_bookmarks()),
             "plugin.addCustom" => Some(self.add_custom_plugin()),
             "plugin.addBookmark" => Some(self.add_plugin_bookmark()),
             _ => {
@@ -554,18 +700,15 @@ impl RootView {
         {
             return None;
         }
+        if key == "escape" && (self.plugins.page_editing.is_some() || self.plugins.bookmarks_open) {
+            self.plugins.page_editing = None;
+            self.plugins.bookmarks_open = false;
+            return Some(Ok(()));
+        }
         let field = self.plugins.page_editing?;
         match key {
-            "escape" => {
-                self.plugins.page_editing = None;
-                Some(Ok(()))
-            }
             "enter" => match field {
-                InputField::PluginPageUrl => {
-                    let id = self.plugins.selected.clone()?;
-                    let draft = self.plugins.page_url_draft.clone();
-                    Some(self.save_plugin_url(&id, &draft))
-                }
+                InputField::PluginPageUrl => Some(self.navigate_plugin_url_draft()),
                 InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {
                     Some(self.add_plugin_bookmark())
                 }
@@ -843,6 +986,7 @@ impl RootView {
             let plugin_id = id;
             container = container.children(bookmarks.iter().enumerate().map(|(index, item)| {
                 let target_url = item.url.clone();
+                let open_plugin = plugin_id.clone();
                 let item_id = format!("plugin-bookmark-row-{plugin_id}-{index}");
                 div()
                     .id(SharedString::from(item_id))
@@ -859,10 +1003,12 @@ impl RootView {
                     .text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.fg[1]))
                     .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-                    .child(icon(Icon::ExternalLink, px(12.), theme.fg[1]))
+                    .child(icon(Icon::Bookmark, px(12.), theme.fg[1]))
                     .child(crate::theme::single_line(item.title.clone()).flex_1())
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.last_error = root.open_plugin_url(&target_url).err();
+                        root.last_error = root
+                            .select_plugin_with_url(&open_plugin, Some(&target_url))
+                            .err();
                         cx.notify();
                     }))
             }));
@@ -932,8 +1078,8 @@ impl RootView {
         let Some(desc) = self.plugins.descriptor(&id) else {
             return div().into_any_element();
         };
-        let url = self.plugin_url(&id).unwrap_or_default();
-        let host = sidebar_plugins::host_label(&url);
+        let saved_url = self.plugin_url(&id).unwrap_or_default();
+        let dirty = self.plugins.page_url_draft.trim() != saved_url.trim();
         let logo = desc
             .icon
             .as_deref()
@@ -945,7 +1091,9 @@ impl RootView {
                     .child(icon(Icon::Globe, px(16.), theme.fg[1]))
             });
         let open_id = id.clone();
-        let copy_url = url.clone();
+        let save_id = id.clone();
+        let home_tip = format!("{} のホームへ戻る", desc.name);
+        let editing_url = self.plugins.page_editing == Some(InputField::PluginPageUrl);
 
         div()
             .id("plugin-page-header")
@@ -955,63 +1103,174 @@ impl RootView {
             .items_center()
             .w_full()
             .min_w_0()
-            .gap_2()
-            .px(crate::theme::SP_4)
+            .gap_1()
+            .px(crate::theme::SP_3)
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(theme.line))
-            .child(logo)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(crate::theme::single_line(desc.name.clone())),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme.fg[1]))
-                    .text_size(crate::theme::TEXT_XS)
-                    .child(crate::theme::single_line(host)),
-            )
-            .child(
-                control_button("plugin-page-copy", "URL をコピー", false, theme).on_click(
-                    cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                        root.fill.note("コピーした");
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                control_button("plugin-page-settings", "設定", false, theme).on_click(
-                    cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.last_error = root.dispatch("plugins.openSettings").err();
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                div()
-                    .id("plugin-page-open")
-                    .debug_selector(|| "plugin-page-open".into())
-                    .h(crate::theme::CONTROL_SM_H)
-                    .px_3()
+                    .id("plugin-nav-home")
+                    .debug_selector(|| "plugin-nav-home".into())
+                    .size(crate::theme::CONTROL_SM_H)
                     .rounded(crate::theme::R_SM)
-                    .bg(rgb(theme.accent))
-                    .text_color(rgb(theme.on_accent))
-                    .text_size(crate::theme::TEXT_XS)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .justify_center()
+                    .flex_shrink_0()
                     .cursor_pointer()
-                    .child(icon(Icon::ExternalLink, px(13.), theme.on_accent))
-                    .child("ブラウザで開く")
-                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.last_error = root.open_plugin_default_url(&open_id).err();
+                    .hover(|style| style.bg(rgb(theme.bg[2])))
+                    .tooltip(crate::theme::tooltip(home_tip))
+                    .child(logo)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.dispatch("plugin.home").err();
                         cx.notify();
                     })),
+            )
+            .child(
+                icon_button(
+                    "plugin-nav-back",
+                    Icon::ArrowLeft,
+                    "戻る",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-nav-back".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.dispatch("plugin.back").err();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(
+                    "plugin-nav-forward",
+                    Icon::ArrowRight,
+                    "進む",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-nav-forward".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.dispatch("plugin.forward").err();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(
+                    "plugin-nav-reload",
+                    Icon::RefreshCw,
+                    "再読み込み",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-nav-reload".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.dispatch("plugin.reload").err();
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .id("plugin-page-url")
+                    .debug_selector(|| "plugin-page-url".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h(crate::theme::CONTROL_SM_H)
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(crate::theme::R_SM)
+                    .border_1()
+                    .bg(rgb(theme.card))
+                    .cursor_text()
+                    .border_color(rgb(if editing_url {
+                        theme.ring
+                    } else {
+                        theme.line_strong
+                    }))
+                    .child(div().flex_1().min_w_0().child(input_field(
+                        &self.text_input,
+                        InputField::PluginPageUrl,
+                        &self.plugins.page_url_draft,
+                        "https://...",
+                        cx,
+                    )))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|root, _, window, cx| {
+                            root.plugins.bookmarks_open = false;
+                            root.plugins.page_editing = Some(InputField::PluginPageUrl);
+                            root.focus_composer();
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .when(dirty, |bar| {
+                bar.child(
+                    control_button("plugin-page-url-save", "保存", false, theme)
+                        .debug_selector(|| "plugin-page-url-save".into())
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            let draft = root.plugins.page_url_draft.clone();
+                            root.last_error = root.save_plugin_url(&save_id, &draft).err();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                icon_button(
+                    "plugin-bookmarks-toggle",
+                    Icon::Bookmark,
+                    "ブックマーク",
+                    ButtonVariant::Ghost,
+                    self.plugins.bookmarks_open,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-bookmarks-toggle".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.dispatch("plugin.toggleBookmarks").err();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(
+                    "plugin-page-open",
+                    Icon::ExternalLink,
+                    "外部ブラウザで開く",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-page-open".into())
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.open_plugin_current_url(&open_id).err();
+                    cx.notify();
+                })),
+            )
+            .child(self.render_right_panel_toggle(cx))
+            .child(
+                icon_button(
+                    "plugin-page-settings",
+                    Icon::Settings,
+                    "プラグイン設定",
+                    ButtonVariant::Ghost,
+                    false,
+                    true,
+                    theme,
+                )
+                .debug_selector(|| "plugin-page-settings".into())
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.dispatch("plugins.openSettings").err();
+                    cx.notify();
+                })),
             )
             .into_any_element()
     }
@@ -1024,343 +1283,387 @@ impl RootView {
         let Some(desc) = self.plugins.descriptor(&id) else {
             return div().into_any_element();
         };
-        let url = self.plugin_url(&id).unwrap_or_default();
-        let bookmarks = self
-            .plugins
-            .config
-            .state(&id)
-            .map_or(&[][..], |state| state.bookmarks.as_slice());
-        let dirty = self.plugins.page_url_draft.trim() != url.trim();
-        let custom_saved = desc
-            .default_url
-            .as_deref()
-            .is_some_and(|default| default != url);
-        let probe = self.plugins.probe_status.get(&id).cloned();
+        let target_url = sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)
+            .ok()
+            .or_else(|| self.plugin_url(&id))
+            .unwrap_or_default();
+        let webview_error = self.plugins.webview.borrow().error(&id).map(str::to_owned);
+        let obstructed = self.web_plugin_obstructed();
+        let host_label = sidebar_plugins::host_label(&target_url);
 
-        let save_id = id.clone();
-        let reset_id = id.clone();
-        let probe_id = id.clone();
-        let mcp_id = id.clone();
-
-        let url_card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .bg(rgb(theme.card))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("接続先 URL"),
-                            )
-                            .child(hint(desc.description.clone(), theme)),
-                    )
-                    .when_some(probe, |row, status| {
-                        row.child(hint(status, theme))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("plugin-page-url")
-                            .debug_selector(|| "plugin-page-url".into())
-                            .flex_1()
-                            .min_w_0()
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(
-                                if self.plugins.page_editing == Some(InputField::PluginPageUrl) {
-                                    theme.ring
-                                } else {
-                                    theme.line_strong
-                                },
-                            ))
-                            .child(input_field(
-                                &self.text_input,
-                                InputField::PluginPageUrl,
-                                &self.plugins.page_url_draft,
-                                "https://...",
-                                cx,
-                            ))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.plugins.page_editing = Some(InputField::PluginPageUrl);
-                                    root.focus_composer();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .when(dirty, |row| {
-                        row.child(
-                            control_button("plugin-page-url-save", "保存", true, theme).on_click(
-                                cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    let draft = root.plugins.page_url_draft.clone();
-                                    root.last_error = root.save_plugin_url(&save_id, &draft).err();
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    })
-                    .when(custom_saved, |row| {
-                        row.child(
-                            control_button("plugin-page-url-reset", "既定に戻す", false, theme)
-                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                    root.last_error = root.reset_plugin_url(&reset_id).err();
+        let fallback = if let Some(err) = webview_error {
+            let err_open_id = id.clone();
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .p_4()
+                .rounded(crate::theme::R_MD)
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(theme.card))
+                .child(div().text_color(rgb(theme.danger)).child(err))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            control_button("plugin-webview-retry", "再読み込み", false, theme)
+                                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.dispatch("plugin.reload").err();
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(
-                        control_button("plugin-page-probe", "接続確認", false, theme).on_click(
-                            cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.probe_plugin(probe_id.clone(), cx).err();
+                        .child(
+                            control_button(
+                                "plugin-webview-open-fallback",
+                                "ブラウザで開く",
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_plugin_current_url(&err_open_id).err();
                                 cx.notify();
-                            }),
+                            })),
                         ),
-                    ),
-            );
-
-        let bookmark_card = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(crate::theme::R_MD)
-            .border_1()
-            .border_color(rgb(theme.line))
-            .bg(rgb(theme.card))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("よく使うページ"),
-                    )
-                    .child(hint("ボットやワークスペースの個別 URL を追加するとサイドバーからも開ける", theme)),
-            )
-            .when(!bookmarks.is_empty(), |card| {
-                let bm_plugin = id.clone();
-                card.child(div().flex().flex_col().gap_1().children(bookmarks.iter().enumerate().map(
-                    |(index, item)| {
-                        let open_target = item.url.clone();
-                        let del_plugin = bm_plugin.clone();
-                        div()
-                            .id(("plugin-bookmark", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded(crate::theme::R_SM)
-                            .bg(rgb(theme.bg[1]))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(crate::theme::single_line(item.title.clone()))
-                                    .child(
-                                        div()
-                                            .text_size(crate::theme::TEXT_MICRO)
-                                            .text_color(rgb(theme.fg[1]))
-                                            .child(crate::theme::single_line(item.url.clone())),
-                                    ),
+                )
+                .into_any_element()
+        } else if !crate::webview::WebViewHost::supports_embedded() {
+            let linux_app_id = id.clone();
+            let linux_browser_id = id.clone();
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .p_5()
+                .max_w(px(420.))
+                .rounded(crate::theme::R_MD)
+                .border_1()
+                .border_color(rgb(theme.line))
+                .bg(rgb(theme.card))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(desc.name.clone()),
+                )
+                .child(hint(format!("{host_label} · Linux 版は専用ウィンドウで開く"), theme))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            control_button(
+                                "plugin-linux-open-app",
+                                "専用ウィンドウで開く",
+                                true,
+                                theme,
                             )
-                            .child(
-                                control_button(format!("plugin-bm-open-{index}"), "開く", false, theme)
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.last_error = root.open_plugin_url(&open_target).err();
-                                        cx.notify();
-                                    })),
+                            .debug_selector(|| "plugin-linux-open-app".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_plugin_web_app(&linux_app_id).err();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            control_button(
+                                "plugin-linux-open-browser",
+                                "ブラウザで開く",
+                                false,
+                                theme,
                             )
-                            .child(
-                                icon_close_button(("plugin-bm-del", index), theme)
-                                    .tooltip(crate::theme::tooltip("削除"))
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                        root.last_error =
-                                            root.remove_plugin_bookmark(&del_plugin, index).err();
-                                        cx.notify();
-                                    })),
-                            )
-                    },
-                )))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("plugin-bookmark-title")
-                            .w(px(160.))
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(
-                                if self.plugins.page_editing == Some(InputField::PluginBookmarkTitle)
-                                {
-                                    theme.ring
-                                } else {
-                                    theme.line_strong
-                                },
-                            ))
-                            .child(input_field(
-                                &self.text_input,
-                                InputField::PluginBookmarkTitle,
-                                &self.plugins.bookmark_title,
-                                "名前（任意）",
-                                cx,
-                            ))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.plugins.page_editing =
-                                        Some(InputField::PluginBookmarkTitle);
-                                    root.focus_composer();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("plugin-bookmark-url")
-                            .flex_1()
-                            .min_w_0()
-                            .h(crate::theme::CONTROL_H)
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .bg(rgb(theme.bg[1]))
-                            .cursor_text()
-                            .border_color(rgb(
-                                if self.plugins.page_editing == Some(InputField::PluginBookmarkUrl) {
-                                    theme.ring
-                                } else {
-                                    theme.line_strong
-                                },
-                            ))
-                            .child(input_field(
-                                &self.text_input,
-                                InputField::PluginBookmarkUrl,
-                                &self.plugins.bookmark_url,
-                                "https://...",
-                                cx,
-                            ))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|root, _, window, cx| {
-                                    root.plugins.page_editing = Some(InputField::PluginBookmarkUrl);
-                                    root.focus_composer();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .child(button(
-                        cx,
-                        "plugin-bookmark-add",
-                        "追加",
-                        theme.accent,
-                        theme.on_accent,
-                        "plugin.addBookmark",
-                    )),
-            );
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.open_plugin_current_url(&linux_browser_id).err();
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            hint("読み込み中…", theme).into_any_element()
+        };
 
         let mut body = div()
             .id("plugin-page-body")
             .debug_selector(|| "plugin-page-body".into())
-            .w_full()
-            .max_w(crate::theme::CHAT_W)
-            .mx_auto()
-            .px(crate::theme::SP_4)
-            .py(crate::theme::SP_6)
             .flex()
             .flex_col()
-            .gap_3()
-            .child(url_card)
-            .child(bookmark_card);
-
-        if desc.mcp_client.is_some() {
-            body = body.child(
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .relative()
+            .bg(rgb(theme.bg[1]))
+            .child(
                 div()
+                    .absolute()
+                    .inset_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .justify_center()
                     .p_4()
-                    .rounded(crate::theme::R_MD)
-                    .border_1()
-                    .border_color(rgb(theme.line))
-                    .bg(rgb(theme.card))
+                    .child(fallback),
+            );
+
+        if !obstructed && !target_url.is_empty() {
+            let webview = Rc::clone(&self.plugins.webview);
+            let canvas_id = id.clone();
+            let canvas_url = target_url;
+            let bg = theme.bg[1];
+            body = body.child(
+                div()
+                    .id("plugin-webview-canvas")
+                    .debug_selector(|| "plugin-webview-canvas".into())
+                    .absolute()
+                    .inset_0()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("MCP で hisyocode へつなぐ"),
-                            )
-                            .child(hint(
-                                format!(
-                                    "{} の設定画面へ貼る接続手順を「共有とアクセス」で確認できる",
-                                    desc.name
-                                ),
-                                theme,
-                            )),
-                    )
-                    .child(
-                        control_button("plugin-page-mcp", "MCP 共有を開く", false, theme).on_click(
-                            cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.open_plugin_mcp(&mcp_id).err();
-                                cx.notify();
-                            }),
-                        ),
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                webview
+                                    .borrow_mut()
+                                    .sync_active(&canvas_id, &canvas_url, bounds, window, bg);
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .size_full(),
                     ),
             );
         }
 
+        if self.plugins.bookmarks_open {
+            body = body.child(self.render_plugin_bookmarks_popover(&id, theme, cx));
+        }
+
         body.into_any_element()
+    }
+
+    fn render_plugin_bookmarks_popover(
+        &self,
+        id: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bookmarks = self
+            .plugins
+            .config
+            .state(id)
+            .map_or(&[][..], |state| state.bookmarks.as_slice());
+        let plugin_id = id.to_owned();
+        let list = if bookmarks.is_empty() {
+            hint("ブックマークはまだない", theme).into_any_element()
+        } else {
+            div()
+                .id("plugin-popover-list")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .children(bookmarks.iter().enumerate().map(|(index, item)| {
+                    let open_id = plugin_id.clone();
+                    let open_url = item.url.clone();
+                    let del_id = plugin_id.clone();
+                    div()
+                        .id(("plugin-popover-bookmark", index))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded(crate::theme::R_SM)
+                        .bg(rgb(theme.bg[1]))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.bg[2])))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(crate::theme::single_line(item.title.clone()))
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.fg[1]))
+                                        .child(crate::theme::single_line(item.url.clone())),
+                                ),
+                        )
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root
+                                .select_plugin_with_url(&open_id, Some(&open_url))
+                                .err();
+                            cx.notify();
+                        }))
+                        .child(
+                            icon_close_button(("plugin-bm-del", index), theme)
+                                .tooltip(crate::theme::tooltip("削除"))
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    root.last_error =
+                                        root.remove_plugin_bookmark(&del_id, index).err();
+                                    cx.notify();
+                                })),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .id("plugin-bookmarks-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                root.plugins.bookmarks_open = false;
+                root.plugins.page_editing = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("plugin-bookmarks-popover")
+                    .debug_selector(|| "plugin-bookmarks-popover".into())
+                    .absolute()
+                    .top_2()
+                    .right_3()
+                    .w(px(380.))
+                    .max_w_full()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded(crate::theme::R_MD)
+                    .border_1()
+                    .border_color(rgb(theme.line_strong))
+                    .bg(rgb(theme.card))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("ブックマーク"),
+                            )
+                            .child(
+                                icon_close_button("plugin-bookmarks-close", theme).on_click(
+                                    cx.listener(|root, _: &ClickEvent, _, cx| {
+                                        root.plugins.bookmarks_open = false;
+                                        root.plugins.page_editing = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(rgb(theme.line))
+                            .child(
+                                div()
+                                    .id("plugin-bookmark-title")
+                                    .w(px(110.))
+                                    .h(crate::theme::CONTROL_SM_H)
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(crate::theme::R_SM)
+                                    .border_1()
+                                    .bg(rgb(theme.bg[1]))
+                                    .cursor_text()
+                                    .border_color(rgb(
+                                        if self.plugins.page_editing
+                                            == Some(InputField::PluginBookmarkTitle)
+                                        {
+                                            theme.ring
+                                        } else {
+                                            theme.line_strong
+                                        },
+                                    ))
+                                    .child(input_field(
+                                        &self.text_input,
+                                        InputField::PluginBookmarkTitle,
+                                        &self.plugins.bookmark_title,
+                                        "名前",
+                                        cx,
+                                    ))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|root, _, window, cx| {
+                                            cx.stop_propagation();
+                                            root.plugins.page_editing =
+                                                Some(InputField::PluginBookmarkTitle);
+                                            root.focus_composer();
+                                            root.ensure_focus(cx).focus(window);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("plugin-bookmark-url")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(crate::theme::CONTROL_SM_H)
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(crate::theme::R_SM)
+                                    .border_1()
+                                    .bg(rgb(theme.bg[1]))
+                                    .cursor_text()
+                                    .border_color(rgb(
+                                        if self.plugins.page_editing
+                                            == Some(InputField::PluginBookmarkUrl)
+                                        {
+                                            theme.ring
+                                        } else {
+                                            theme.line_strong
+                                        },
+                                    ))
+                                    .child(input_field(
+                                        &self.text_input,
+                                        InputField::PluginBookmarkUrl,
+                                        &self.plugins.bookmark_url,
+                                        "https://...",
+                                        cx,
+                                    ))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|root, _, window, cx| {
+                                            cx.stop_propagation();
+                                            root.plugins.page_editing =
+                                                Some(InputField::PluginBookmarkUrl);
+                                            root.focus_composer();
+                                            root.ensure_focus(cx).focus(window);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(button(
+                                cx,
+                                "plugin-bookmark-add",
+                                "追加",
+                                theme.accent,
+                                theme.on_accent,
+                                "plugin.addBookmark",
+                            )),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(crate) fn render_plugins_visibility_settings(
@@ -1462,10 +1765,15 @@ impl RootView {
         let toggle_id = desc.id.clone();
         let edit_id = desc.id.clone();
         let save_id = desc.id.clone();
+        let reset_id = desc.id.clone();
         let open_id = desc.id.clone();
         let hide_id = desc.id.clone();
         let mcp_id = desc.id.clone();
         let del_id = desc.id.clone();
+        let custom_saved = desc
+            .default_url
+            .as_deref()
+            .is_some_and(|default| default != saved_url);
         let row_id = format!("settings-row-plugin-{}", desc.id);
         let row_selector = row_id.clone();
         let url_box_id = format!("plugin-url-{}", desc.id);
@@ -1591,6 +1899,20 @@ impl RootView {
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 let draft = root.plugins.url_draft(&save_id).to_owned();
                                 root.last_error = root.save_plugin_url(&save_id, &draft).err();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .when(custom_saved, |row| {
+                        row.child(
+                            control_button(
+                                format!("plugin-reset-{}", desc.id),
+                                "既定に戻す",
+                                false,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.reset_plugin_url(&reset_id).err();
                                 cx.notify();
                             })),
                         )
@@ -2065,6 +2387,187 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("plugin-row-my-docs").is_some());
+    }
+
+    #[gpui::test]
+    fn web_plugin_browser_nav_bookmarks_and_visibility(cx: &mut gpui::TestAppContext) {
+        let session = crate::root::tests::session("s-web", "thread one", TurnStatus::Completed);
+        let key = ThreadKey::of(&session);
+        let (_home, view, cx) = setup_root(cx, vec![session]);
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggle:muse").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let row = cx.debug_bounds("plugin-row-muse").unwrap().center();
+        cx.simulate_click(row, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        for selector in [
+            "plugin-page-header",
+            "plugin-page-url",
+            "plugin-webview-canvas",
+            "plugin-nav-back",
+            "plugin-nav-forward",
+            "plugin-nav-reload",
+            "plugin-nav-home",
+            "plugin-bookmarks-toggle",
+            "plugin-page-open",
+            "plugin-page-settings",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+        for old_selector in ["plugin-page-probe", "plugin-bookmark-add", "plugin-page-mcp"] {
+            assert!(cx.debug_bounds(old_selector).is_none(), "unexpected {old_selector}");
+        }
+
+        view.read_with(cx, |root, _| {
+            let wv = root.plugins.webview.borrow();
+            assert_eq!(wv.active_id(), Some("muse"));
+            assert!(wv.is_visible());
+            assert!(wv.has_view("muse"));
+            assert_eq!(wv.current_url("muse"), Some("https://muse.ai"));
+            assert!(wv.data_dir().ends_with(".hisyocode/webview"));
+            let bounds = wv.last_bounds("muse").expect("muse bounds");
+            assert!(bounds.width > 0.0 && bounds.height > 0.0);
+        });
+
+        let url_box = cx.debug_bounds("plugin-page-url").unwrap().center();
+        cx.simulate_click(url_box, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        #[cfg(target_os = "macos")]
+        cx.simulate_keystrokes("cmd-a");
+        #[cfg(not(target_os = "macos"))]
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("https://muse.ai/board/1");
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        view.read_with(cx, |root, _| {
+            let wv = root.plugins.webview.borrow();
+            assert_eq!(wv.current_url("muse"), Some("https://muse.ai/board/1"));
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.back").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.plugins.webview.borrow().current_url("muse"), Some("https://muse.ai"));
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.forward").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(
+                root.plugins.webview.borrow().current_url("muse"),
+                Some("https://muse.ai/board/1")
+            );
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.reload").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(
+                root.plugins.webview.borrow().current_url("muse"),
+                Some("https://muse.ai/board/1")
+            );
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.home").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.plugins.webview.borrow().current_url("muse"), Some("https://muse.ai"));
+            assert!(root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggleBookmarks").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("plugin-bookmarks-popover").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(root.plugins.bookmarks_open);
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.select_plugin_with_url("muse", "https://muse.ai/saved".into())
+                .unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(!root.plugins.bookmarks_open);
+            let wv = root.plugins.webview.borrow();
+            assert!(wv.is_visible());
+            assert_eq!(wv.current_url("muse"), Some("https://muse.ai/saved"));
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("settings.open").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("settings.close").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("palette.open").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.select_key(&key);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.select:muse").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            let wv = root.plugins.webview.borrow();
+            assert!(wv.is_visible());
+            assert_eq!(wv.current_url("muse"), Some("https://muse.ai/saved"));
+        });
     }
 }
 

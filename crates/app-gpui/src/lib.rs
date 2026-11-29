@@ -24,5 +24,6 @@ mod mcp_settings;
 pub mod sidebar;
 pub mod theme;
 pub mod ui;
+mod webview;
 mod usage_pricing;
 mod ui_diagnostics;

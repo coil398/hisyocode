@@ -6,6 +6,12 @@
 mod test_home;
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none() {
+        // GPUI 0.2.2 は DirectComposition を topmost=true で作成するため、
+        // 埋め込み WebView2 の子 HWND が隠れないよう通常 SwapChain を使う。
+        unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1") };
+    }
     std::thread::spawn(hisyocode_core::release_update::cleanup_backups);
     if let Some(path) = open_cwd_from_args(std::env::args().skip(1)) {
         unsafe { std::env::set_var("HISYOCODE_OPEN_CWD", path) };

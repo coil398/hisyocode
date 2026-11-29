@@ -126,7 +126,7 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             name: "Grok Bot".into(),
             description: "Grok Bot のブラウザページへ接続".into(),
             kind: PluginKind::WebPage,
-            default_url: Some("https://grok.com/bot".into()),
+            default_url: Some("https://grok.com".into()),
             icon: Some("grok".into()),
             mcp_client: Some("grok".into()),
             builtin: true,
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(ids, ["hermes", "muse", "grok-bot"]);
         assert_eq!(list[0].kind, PluginKind::Hermes);
         assert_eq!(list[1].default_url.as_deref(), Some("https://muse.ai"));
-        assert_eq!(list[2].default_url.as_deref(), Some("https://grok.com/bot"));
+        assert_eq!(list[2].default_url.as_deref(), Some("https://grok.com"));
     }
 
     #[test]

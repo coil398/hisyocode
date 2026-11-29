@@ -634,6 +634,18 @@ impl TranscriptSpan {
         self.paint(bounds, Some(TextRows { rows, height }), window, cx);
     }
 
+    pub(crate) fn id_key(&self) -> (u32, usize) {
+        (self.message.1, self.message.2)
+    }
+
+    pub(crate) fn clear_selection(&self, cx: &mut App) {
+        self.entity.update(cx, |root, cx| {
+            root.clear_transcript_selection();
+            root.link_menu = None;
+            cx.notify();
+        });
+    }
+
     pub(crate) fn has_selection(&self, cx: &App) -> bool {
         self.entity.read(cx).transcript_selection(&self.message, &self.layout.borrow().text)
             .is_some_and(|selection| !selection.range().is_empty())
@@ -1081,6 +1093,8 @@ impl RootView {
             Some(InputField::FileFilter)
         } else if self.focus == Focus::Files {
             None
+        } else if self.focus == Focus::HermesPanel && self.panel_tab() == Some(super::PanelTab::Hermes) {
+            self.hermes.editing
         } else if (self.focus == Focus::Terminal && self.project_terminal_open())
             || (self.focus == Focus::LoginTerminal && self.active_login_terminal_ref().is_some()) {
             Some(InputField::Terminal)
@@ -1506,11 +1520,22 @@ impl RootView {
                 self.focus_composer();
                 self.plugins.page_editing = Some(field);
             }
-            InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile => {
+            InputField::SettingsSearch | InputField::SettingsFilter => {
                 self.focus = Focus::Settings;
                 self.settings.search_focused = field == InputField::SettingsSearch;
                 self.settings.focused_filter = filter.map(str::to_owned);
-                self.hermes.editing = matches!(field, InputField::HermesHost | InputField::HermesProfile).then_some(field);
+                self.hermes.editing = None;
+                self.plugins.settings_editing = None;
+            }
+            InputField::HermesHost | InputField::HermesProfile => {
+                self.focus = if self.settings.open {
+                    Focus::Settings
+                } else {
+                    Focus::HermesPanel
+                };
+                self.settings.search_focused = false;
+                self.settings.focused_filter = None;
+                self.hermes.editing = Some(field);
                 self.plugins.settings_editing = None;
             }
             InputField::PluginSettingsUrl | InputField::CustomPluginName | InputField::CustomPluginUrl => {
@@ -1558,6 +1583,7 @@ impl RootView {
         self.ime_key_up();
         self.set_input_selection(field, select, None);
         if event.button == MouseButton::Right {
+            self.link_menu = None;
             self.text_input.menu = Some(EditMenu { field, position: event.position });
             self.text_input.drag = None;
         } else {
@@ -1574,6 +1600,19 @@ impl RootView {
 
     pub(super) fn clear_transcript_selection(&mut self) -> bool {
         self.text_input.transcript.take().is_some()
+    }
+
+    pub(super) fn clear_text_edit_menu(&mut self) {
+        self.text_input.menu = None;
+    }
+
+    pub(super) fn request_reveal_caret(&mut self) {
+        self.text_input.reveal_caret = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_transcript_selection(&self) -> bool {
+        self.text_input.transcript.is_some()
     }
 
     fn transcript_selection(&self, message: &TranscriptMessage, text: &str) -> Option<Selection> {
@@ -1600,7 +1639,10 @@ impl RootView {
         canvas(|_, _, _| (), move |_, (), window, _| {
             let moving = entity.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
+                if phase == DispatchPhase::Capture
+                    && event.pressed_button == Some(MouseButton::Left)
+                    && !cx.has_active_drag()
+                {
                     moving.update(cx, |root, cx| {
                         if root.drag_text_field(event.position) || root.drag_transcript(event.position) {
                             cx.notify();
@@ -1670,7 +1712,9 @@ impl RootView {
     }
 
     pub(super) fn on_text_edit_key(&mut self, stroke: &str, window: &Window, cx: &mut Context<Self>) -> bool {
-        if stroke == "escape" && self.text_input.menu.take().is_some() {
+        if stroke == "escape"
+            && (self.text_input.menu.take().is_some() || self.link_menu.take().is_some())
+        {
             return true;
         }
         if matches!(stroke, "ctrl-c" | "cmd-c")

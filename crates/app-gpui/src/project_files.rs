@@ -180,13 +180,29 @@ impl RootView {
 
     pub(super) fn toggle_right_panel(&mut self) {
         if self.fill.prefs.right_panel.open {
+            if self.panel_tab() == Some(PanelTab::Hermes) || self.displaying_hermes() {
+                self.hermes.panel_dismissed = true;
+            }
             self.fill.prefs.right_panel.open = false;
             self.save_right_panel();
-            if matches!(self.focus, Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch) {
+            if matches!(
+                self.focus,
+                Focus::Files
+                    | Focus::FileFilter
+                    | Focus::BrowserAddress
+                    | Focus::IssueSearch
+                    | Focus::HermesPanel
+            ) {
                 self.focus_composer();
             }
         } else {
-            self.show_panel_tab(self.fill.prefs.right_panel.tab);
+            self.hermes.panel_dismissed = false;
+            let tab = if self.displaying_hermes() {
+                PanelTab::Hermes
+            } else {
+                self.fill.prefs.right_panel.tab
+            };
+            self.show_panel_tab(tab);
         }
     }
 

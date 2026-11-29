@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use transport::{Connection, Error, Frame, Rpc};
 
-pub use view::{sidebar_rows, Detail, Prompt, SessionRow};
+pub use view::{filter_rows, sidebar_rows, sidebar_rows_slice, source_counts, Detail, Prompt, SessionRow};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -23,6 +23,12 @@ pub struct Config {
     pub enabled: bool,
     pub host: String,
     pub profile: String,
+    #[serde(default = "default_source_filter")]
+    pub source_filter: String,
+}
+
+fn default_source_filter() -> String {
+    "desktop".into()
 }
 
 impl Default for Config {
@@ -31,6 +37,7 @@ impl Default for Config {
             enabled: false,
             host: "hermes".into(),
             profile: String::new(),
+            source_filter: default_source_filter(),
         }
     }
 }
@@ -72,6 +79,13 @@ impl Config {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
             return Err("Hermes のプロファイル名を確認");
+        }
+        if !self
+            .source_filter
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("Hermes の経路フィルタを確認");
         }
         Ok(())
     }
@@ -154,6 +168,7 @@ pub enum Action {
     Open(String),
     Close,
     Older(String),
+    Refresh,
     Create,
     Submit {
         session: String,
@@ -608,6 +623,12 @@ impl<'a> Peer<'a> {
             Action::Older(id) => {
                 if self.is_open(&id) && self.caps.transcript {
                     self.history(true)?;
+                }
+            }
+            Action::Refresh => {
+                self.refresh_sessions(true)?;
+                if self.detail.is_some() && self.caps.transcript {
+                    self.history(false)?;
                 }
             }
             Action::Create if self.caps.create => {

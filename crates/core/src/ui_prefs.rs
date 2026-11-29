@@ -33,6 +33,7 @@ pub enum PanelTab {
     Issue,
     Pull,
     Actions,
+    Hermes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

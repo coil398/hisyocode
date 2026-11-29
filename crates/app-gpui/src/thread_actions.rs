@@ -149,6 +149,7 @@ impl RootView {
     pub(super) fn show_thread_context(&mut self, key: ThreadKey, position: Point<Pixels>) {
         self.thread_actions_open = false;
         self.thread_submenu = None;
+        self.link_menu = None;
         self.composer_menu = None;
         self.project_git.picker = false;
         self.thread_context = Some((key, position));

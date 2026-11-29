@@ -252,6 +252,8 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("plugins.toggleVisible", "プラグインの表示を切り替え"),
         ("plugins.toggleCollapsed", "プラグインを折りたたむ・開く"),
         ("plugins.position.toggle", "プラグインの位置を上・下で切り替え"),
+        ("hermes.panel", "Hermes メニューを開く / 閉じる"),
+        ("hermes.reconnect", "Hermes を再接続"),
         ("folder.open", "フォルダを開く"),
         ("files.toggle", "ファイル"),
         ("file.open", "ファイルを開く"),

@@ -19,6 +19,7 @@ use hisyocode_core::{
     threads::ThreadKey,
 };
 
+use super::link_menu::{with_link_actions, LinkItem};
 use super::{input_field, toolbar_button, Focus, InputField, RootView, Theme};
 use crate::{session_list, theme::single_line};
 use crate::ui::{icon_button, ButtonVariant, Icon};
@@ -90,7 +91,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current();
-        let tabs = TABS
+        let mut tabs = TABS
             .into_iter()
             .enumerate()
             .map(|(index, (item, label))| {
@@ -112,6 +113,25 @@ impl RootView {
                     }))
             })
             .collect::<Vec<_>>();
+        if self.hermes.enabled() || self.displaying_hermes() || tab == PanelTab::Hermes {
+            tabs.push(
+                toolbar_button("right-panel-tab-hermes", "Hermes", "Hermes メニュー", theme)
+                    .debug_selector(|| "right-panel-tab-hermes".into())
+                    .text_size(crate::theme::TEXT_XS)
+                    .min_w_0()
+                    .px_1()
+                    .when(tab == PanelTab::Hermes, |button| {
+                        button
+                            .bg(rgb(theme.bg[2]))
+                            .text_color(rgb(theme.fg[0]))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.open_hermes_panel();
+                        cx.notify();
+                    })),
+            );
+        }
         let body = match tab {
             PanelTab::Files => self.render_project_files(cx),
             PanelTab::Diff => self.render_diff_panel(cx),
@@ -119,6 +139,7 @@ impl RootView {
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
+            PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
         };
         div()
             .id("right-panel")
@@ -382,7 +403,15 @@ impl RootView {
             .children(
                 urls.into_iter()
                     .enumerate()
-                    .map(|(index, url)| browser_link(("thread-url", index), url, theme, cx))
+                    .map(|(index, url)| {
+                        browser_link(
+                            ("thread-url", index),
+                            format!("browser-thread-url-{index}"),
+                            url,
+                            theme,
+                            cx,
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
             .child(panel_heading("開発サーバー", theme));
@@ -402,6 +431,7 @@ impl RootView {
                             .map(|port| {
                                 browser_link(
                                     ("local-port", usize::from(*port)),
+                                    format!("browser-local-port-{port}"),
                                     format!("http://localhost:{port}"),
                                     theme,
                                     cx,
@@ -837,14 +867,17 @@ fn panel_heading(text: &'static str, theme: Theme) -> gpui::Div {
 
 fn browser_link(
     id: impl Into<gpui::ElementId>,
+    selector: String,
     url: String,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<gpui::Div> {
     let open = url.clone();
     let copy = url.clone();
-    div()
+    let item = LinkItem::web(url.clone(), url.clone());
+    let row = div()
         .id(id)
+        .debug_selector(move || selector.clone())
         .w_full()
         .flex()
         .items_center()
@@ -852,6 +885,7 @@ fn browser_link(
         .px_2()
         .py_1()
         .rounded(crate::theme::R_SM)
+        .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg[2])))
         .child(
             single_line(url.clone())
@@ -876,7 +910,8 @@ fn browser_link(
                     cx.notify();
                 }),
             ),
-        )
+        );
+    with_link_actions(row, item, false, cx)
 }
 
 fn artifact_row(
