@@ -1321,7 +1321,7 @@ mod tests {
         }
 
         let dir = std::env::temp_dir().join("hisyocode-gh-link-test");
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut session = crate::root::tests::session("gh-1", "GitHub 連携", TurnStatus::Completed);
             session.cwd = Some(dir.clone());

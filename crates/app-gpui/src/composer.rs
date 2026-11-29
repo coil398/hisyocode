@@ -232,30 +232,24 @@ impl Composer {
     }
 
     pub fn slash_completions(&self, skills: &[(String, String)]) -> Vec<(String, String)> {
-        let Some(query) = self.slash_query() else {
-            return Vec::new();
-        };
-        let mut items = vec![
-            ("/goal".to_string(), "目標を書く".to_string()),
-            ("/compact".to_string(), "会話を圧縮する".to_string()),
-            ("/clear".to_string(), "同じスレッドで新しいセッション".to_string()),
-        ];
-        for (id, description) in skills {
-            if id.is_empty() {
-                continue;
-            }
-            items.push((format!("/{id}"), description.clone()));
-        }
-        items
-            .into_iter()
-            .filter(|(command, description)| {
-                let name = command.trim_start_matches('/');
-                query.is_empty()
-                    || name.starts_with(query)
-                    || command.contains(query)
-                    || description.contains(query)
-            })
-            .collect()
+        self.slash_matches(skills).collect()
+    }
+
+    fn slash_matches<'a>(&'a self, skills: &'a [(String, String)]) -> impl Iterator<Item = (String, String)> + 'a {
+        self.slash_query().into_iter().flat_map(move |query| {
+            [
+                ("goal", "目標を書く"),
+                ("compact", "会話を圧縮する"),
+                ("clear", "同じスレッドで新しいセッション"),
+            ].into_iter()
+                .chain(skills.iter().map(|(id, description)| (id.as_str(), description.as_str())))
+                .filter(move |(id, description)| {
+                    !id.is_empty() && (id.contains(query)
+                        || query.strip_prefix('/').is_some_and(|prefix| id.starts_with(prefix))
+                        || description.contains(query))
+                })
+                .map(|(id, description)| (format!("/{id}"), description.to_owned()))
+        })
     }
 
     pub fn apply_slash(&mut self, command: &str) {
@@ -284,22 +278,19 @@ impl Composer {
     }
 
     pub fn dollar_completions(&self, skills: &[(String, String)]) -> Vec<(String, String)> {
-        let Some(query) = self.dollar_query() else {
-            return Vec::new();
-        };
-        skills
-            .iter()
-            .filter(|(id, description)| {
-                if id.is_empty() {
-                    return false;
-                }
-                query.is_empty()
-                    || id.starts_with(query)
-                    || id.contains(query)
-                    || description.contains(query)
-            })
-            .map(|(id, description)| (format!("${id}"), description.clone()))
-            .collect()
+        self.dollar_matches(skills).collect()
+    }
+
+    fn dollar_matches<'a>(&'a self, skills: &'a [(String, String)]) -> impl Iterator<Item = (String, String)> + 'a {
+        self.dollar_query().into_iter().flat_map(move |query| {
+            skills.iter()
+                .filter(move |(id, description)| !id.is_empty() && (id.contains(query) || description.contains(query)))
+                .map(|(id, description)| (format!("${id}"), description.clone()))
+        })
+    }
+
+    pub(crate) fn completions<'a>(&'a self, skills: &'a [(String, String)]) -> impl Iterator<Item = (String, String)> + 'a {
+        self.slash_matches(skills).chain(self.dollar_matches(skills))
     }
 
     pub fn apply_dollar(&mut self, command: &str) {

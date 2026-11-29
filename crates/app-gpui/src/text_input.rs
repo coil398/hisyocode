@@ -1024,6 +1024,7 @@ fn input_field_with_id(
                     }
                     let style = window.text_style();
                     entity.update(cx, |root, cx| {
+                        let input_view = root.input_view_id(Some(field), cx);
                         let input = &mut root.text_input;
                         if std::mem::take(&mut input.reveal_caret) {
                             let scroll = if single_line { &input.single_scroll } else { &input.composer_scroll };
@@ -1044,8 +1045,7 @@ fn input_field_with_id(
                             if next != offset {
                                 scroll.set_offset(next);
                                 // Paint already uses the offset captured in prepaint.
-                                let id = cx.entity_id();
-                                cx.defer(move |cx| cx.notify(id));
+                                cx.defer(move |cx| cx.notify(input_view));
                             }
                         }
                         input.painted = Some(PaintedInput {
@@ -1107,7 +1107,7 @@ impl RootView {
         }
     }
 
-    fn platform_input_target(&self, window: &Window) -> Option<InputField> {
+    pub(super) fn platform_input_target(&self, window: &Window) -> Option<InputField> {
         let focus = self.focus_handle.as_ref()?;
         if !focus.is_focused(window) {
             return None;
@@ -1166,7 +1166,7 @@ impl RootView {
                 let _ = view.update(cx, |root, cx| {
                     root.text_input.caret_timer = None;
                     root.text_input.caret.tick();
-                    cx.notify();
+                    root.notify_text_input(root.text_input.caret.field, cx);
                 });
             }));
         }
@@ -1269,7 +1269,7 @@ impl RootView {
             self.note_composition_end(field, CompositionEndKind::Cancel, cx);
             self.text_input.reveal_caret = true;
             self.reset_text_caret();
-            cx.notify();
+            self.notify_text_input(Some(field), cx);
         }
     }
 
@@ -1435,6 +1435,12 @@ impl RootView {
             .map_or(old_text.len(), |state| state.selection.head.byte);
         self.record_text_history(field, old_text, old_caret, &text);
         self.apply_committed_input(field, text, caret);
+    }
+
+    fn commit_platform_input(&mut self, field: InputField, text: String, caret: usize, cx: &mut Context<Self>) {
+        let focus = self.focus;
+        self.commit_input(field, text, caret);
+        self.notify_text_input((self.focus == focus).then_some(field), cx);
     }
 
     fn apply_committed_input(&mut self, field: InputField, text: String, caret: usize) {
@@ -1940,8 +1946,7 @@ impl EntityInputHandler for RootView {
             if Some(value.field) == target {
                 self.text_input.notify_ime_end(Some(CompositionEndKind::Commit), "unmark_text");
                 self.note_composition_end(value.field, CompositionEndKind::Commit, cx);
-                self.commit_input(value.field, value.text, value.selection.end);
-                cx.notify();
+                self.commit_platform_input(value.field, value.text, value.selection.end, cx);
             } else {
                 self.text_input.notify_ime_end(Some(CompositionEndKind::Cancel), "unmark_unfocused");
             }
@@ -1978,8 +1983,7 @@ impl EntityInputHandler for RootView {
             } else if field == InputField::Composer && !text.is_empty() {
                 self.text_input.notify_ime_end(None, "replace_text");
             }
-            self.commit_input(field, value, start + text.len());
-            cx.notify();
+            self.commit_platform_input(field, value, start + text.len(), cx);
         }
     }
 
@@ -1999,8 +2003,7 @@ impl EntityInputHandler for RootView {
                 let (value, start) = self.edit_input(field, Some(range), "");
                 self.text_input.end_composition(CompositionEndKind::Cancel, "empty_preedit");
                 self.note_composition_end(field, CompositionEndKind::Cancel, cx);
-                self.commit_input(field, value, start);
-                cx.notify();
+                self.commit_platform_input(field, value, start, cx);
             } else {
                 self.cancel_composition(field, cx);
             }
@@ -2026,7 +2029,7 @@ impl EntityInputHandler for RootView {
             marked: start..end,
             selection,
         });
-        cx.notify();
+        self.notify_text_input(Some(field), cx);
     }
 
     fn bounds_for_range(
@@ -2374,7 +2377,7 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(960.), px(720.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let code = cx.debug_bounds("transcript-code-text").unwrap();
         let start = point(code.left() + px(14.), code.top() + px(12.));
         cx.simulate_mouse_move(start, None, gpui::Modifiers::default());
@@ -2731,7 +2734,7 @@ mod tests {
                     }
                     cx.notify();
                 });
-                window.draw(cx).clear();
+                crate::ui_diagnostics::draw_for_bounds(window, cx);
             });
             cx.simulate_keystrokes("x");
             view.read_with(cx, |root, _| {

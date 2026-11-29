@@ -1,0 +1,186 @@
+use super::*;
+use gpui::{AnyElement, AnyView, Entity, WeakEntity};
+
+#[derive(Clone)]
+pub(super) struct WindowRegions {
+    pub(super) composer: Entity<WindowRegion>,
+    pub(super) transcript: AnyView,
+    pub(super) sidebar: Entity<WindowRegion>,
+    pub(super) right_panel: Entity<WindowRegion>,
+}
+
+pub(super) struct WindowRegion {
+    root: WeakEntity<RootView>,
+    kind: RegionKind,
+}
+
+enum RegionKind {
+    Composer,
+    Transcript,
+    Sidebar,
+    RightPanel,
+}
+
+impl WindowRegions {
+    fn new(cx: &mut Context<RootView>) -> Self {
+        let root = cx.weak_entity();
+        let mut region = |kind| {
+            cx.new(|_| WindowRegion {
+                root: root.clone(),
+                kind,
+            })
+        };
+        Self {
+            composer: region(RegionKind::Composer),
+            transcript: AnyView::from(region(RegionKind::Transcript))
+                .cached(div().flex_1().w_full().min_w_0().min_h_0().style().clone()),
+            sidebar: region(RegionKind::Sidebar),
+            right_panel: region(RegionKind::RightPanel),
+        }
+    }
+}
+
+impl Render for WindowRegion {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(root) = self.root.upgrade() else {
+            return gpui::Empty.into_any_element();
+        };
+        root.update(cx, |root, cx| match self.kind {
+            RegionKind::Composer => root.render_composer_editor(window, cx),
+            RegionKind::Transcript => {
+                root.render_detail(px(root.window_widths(window).content), cx)
+            }
+            RegionKind::Sidebar => {
+                let _span = ui_diagnostics::span("render.sidebar");
+                let layout = root.cached_sidebar_layout();
+                let (sections, parents, children) = layout.as_ref();
+                root.render_list(
+                    root.window_widths(window).sidebar,
+                    sections,
+                    parents,
+                    children,
+                    cx,
+                )
+                .into_any_element()
+            }
+            RegionKind::RightPanel => {
+                let _span = ui_diagnostics::span("render.right_panel");
+                root.panel_tab().map_or_else(
+                    || gpui::Empty.into_any_element(),
+                    |tab| root.render_right_panel(tab, root.window_widths(window).panel, cx),
+                )
+            }
+        })
+    }
+}
+
+pub(super) struct WindowWidths {
+    pub(super) available: f32,
+    pub(super) sidebar: f32,
+    pub(super) panel: f32,
+    pub(super) conversation: f32,
+    pub(super) content: f32,
+}
+
+impl RootView {
+    pub(super) fn init_window_regions(&mut self, cx: &mut Context<Self>) {
+        if self.window_regions.is_some() {
+            return;
+        }
+        self.window_regions = Some(WindowRegions::new(cx));
+        // GPUI visits ancestors of a dirty view, so composer edits still pass through
+        // the root layout. The sibling views can replay their cached frames until a
+        // root notification or a change to their bounds invalidates them.
+        cx.observe_self(|root, cx| {
+            root.sidebar_layout_cache = None;
+            root.turn_progress_cache.take();
+            root.fill_panel_cache.take();
+            let views = root.window_regions.as_ref().unwrap();
+            App::notify(cx, views.transcript.entity_id());
+            App::notify(cx, views.sidebar.entity_id());
+            App::notify(cx, views.right_panel.entity_id());
+        })
+        .detach();
+    }
+
+    pub(super) fn window_widths(&self, window: &Window) -> WindowWidths {
+        let available = f32::from(window.viewport_size().width.max(crate::theme::WIDE_W));
+        let sidebar = self.sidebar_width(available);
+        let chat = available - sidebar;
+        let panel = self.right_panel_width(chat);
+        let conversation = chat - panel;
+        let content = (conversation - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
+        WindowWidths {
+            available,
+            sidebar,
+            panel,
+            conversation,
+            content,
+        }
+    }
+
+    pub(super) fn cached_sidebar_layout(&mut self) -> Rc<SidebarLayout> {
+        if let Some(layout) = &self.sidebar_layout_cache {
+            return layout.clone();
+        }
+        let _span = ui_diagnostics::span("render.sidebar.layout");
+        let layout = Rc::new(self.sidebar_layout());
+        self.sidebar_layout_cache = Some(layout.clone());
+        layout
+    }
+
+    pub(super) fn input_view_id(
+        &self,
+        field: Option<InputField>,
+        cx: &Context<Self>,
+    ) -> gpui::EntityId {
+        if field == Some(InputField::Composer) && self.focus == Focus::Composer {
+            if let Some(views) = &self.window_regions {
+                return views.composer.entity_id();
+            }
+        }
+        cx.entity_id()
+    }
+
+    pub(super) fn notify_text_input(&self, field: Option<InputField>, cx: &mut Context<Self>) {
+        let view = self.input_view_id(field, cx);
+        App::notify(cx, view);
+    }
+
+    pub(super) fn notify_composer(&self, cx: &mut Context<Self>) {
+        if let Some(views) = self
+            .window_regions
+            .as_ref()
+            .filter(|_| !self.displaying_hermes() || self.hermes.can_compose())
+        {
+            App::notify(cx, views.composer.entity_id());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_composer_editor(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let _span = ui_diagnostics::span("render.composer");
+        let bar = if self.displaying_hermes() {
+            self.render_hermes_composer_bar(cx)
+        } else {
+            self.render_composer_bar(self.window_widths(window).content, window, cx)
+                .into_any_element()
+        };
+        self.composer
+            .element(
+                &self.text_input,
+                bar,
+                self.focus == Focus::Composer
+                    && window.is_window_active()
+                    && self.composer_menu.is_none(),
+                self.composer_supports_images(),
+                cx,
+            )
+            .into_any_element()
+    }
+}

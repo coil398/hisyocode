@@ -10,6 +10,25 @@ thread_local! {
     static UI: RefCell<Weak<Monitor>> = const { RefCell::new(Weak::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static FRAME_SAMPLE: RefCell<Option<Vec<(&'static str, Duration)>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn measure_frame(draw: impl FnOnce()) -> Vec<(&'static str, Duration)> {
+    FRAME_SAMPLE.with(|sample| *sample.borrow_mut() = Some(Vec::new()));
+    draw();
+    FRAME_SAMPLE.with(|sample| sample.take().unwrap())
+}
+
+#[cfg(test)]
+pub(crate) fn draw_for_bounds(window: &mut gpui::Window, cx: &mut gpui::App) {
+    // GPUI replays cached hit boxes and scene data, but writes debug selectors only during paint.
+    window.refresh();
+    window.draw(cx).clear();
+}
+
 pub(crate) struct Monitor {
     state: Mutex<Heartbeat>,
     log: mpsc::SyncSender<Record>,
@@ -122,7 +141,10 @@ pub(crate) fn beat() {
     });
 }
 
-pub(crate) struct Span(Option<ActiveSpan>);
+pub(crate) struct Span(
+    Option<ActiveSpan>,
+    #[cfg(test)] Option<(&'static str, Instant)>,
+);
 
 struct ActiveSpan {
     monitor: Arc<Monitor>,
@@ -132,7 +154,7 @@ struct ActiveSpan {
 }
 
 pub(crate) fn span(name: &'static str) -> Span {
-    Span(UI.with(|ui| {
+    let active = UI.with(|ui| {
         let monitor = ui.borrow().upgrade()?;
         let previous = std::mem::replace(&mut monitor.state.lock().unwrap().span, name);
         Some(ActiveSpan {
@@ -141,7 +163,12 @@ pub(crate) fn span(name: &'static str) -> Span {
             previous,
             start: Instant::now(),
         })
-    }))
+    });
+    Span(
+        active,
+        #[cfg(test)]
+        FRAME_SAMPLE.with(|sample| sample.borrow().is_some().then(|| (name, Instant::now()))),
+    )
 }
 
 fn span_record(span: &'static str, elapsed: Duration) -> Option<Record> {
@@ -154,6 +181,14 @@ fn span_record(span: &'static str, elapsed: Duration) -> Option<Record> {
 
 impl Drop for Span {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some((name, start)) = self.1 {
+            FRAME_SAMPLE.with(|sample| {
+                if let Some(records) = sample.borrow_mut().as_mut() {
+                    records.push((name, start.elapsed()));
+                }
+            });
+        }
         if let Some(active) = &self.0 {
             active.monitor.state.lock().unwrap().span = active.previous;
             if let Some(record) = span_record(active.name, active.start.elapsed()) {
