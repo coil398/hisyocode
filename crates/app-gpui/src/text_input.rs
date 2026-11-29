@@ -777,6 +777,14 @@ enum CompositionEndKind {
     Cancel,
 }
 
+#[derive(Clone, Copy)]
+struct CompositionEnd {
+    field: InputField,
+    focus: Focus,
+    kind: CompositionEndKind,
+    at: std::time::Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TextSnapshot {
     text: String,
@@ -837,7 +845,7 @@ fn composition_highlights(
 #[derive(Default)]
 pub(crate) struct TextInput {
     composition: Option<Composition>,
-    composition_ended: Option<(InputField, CompositionEndKind, std::time::Instant)>,
+    composition_ended: Option<CompositionEnd>,
     #[cfg(windows)]
     ime_window: Option<windows_sys::Win32::Foundation::HWND>,
     #[cfg(windows)]
@@ -1117,6 +1125,7 @@ impl RootView {
 
     pub(super) fn sync_text_input(&mut self, window: &Window, cx: &mut Context<Self>) {
         let target = self.platform_input_target(window);
+        let active = window.is_window_active();
         #[cfg(windows)]
         self.sync_windows_ime(window, target);
         let filter = match target {
@@ -1124,7 +1133,13 @@ impl RootView {
             Some(InputField::PluginSettingsUrl) => self.plugins.settings_url_filter(),
             _ => None,
         };
-        if self.text_input.target != target || self.text_input.filter.as_deref() != filter {
+        let filter_changed = self.text_input.filter.as_deref() != filter;
+        if self.text_input.composition_ended.is_some_and(|end| {
+            !active || Some(end.field) != target || end.focus != self.focus || filter_changed
+        }) {
+            self.text_input.composition_ended = None;
+        }
+        if self.text_input.target != target || filter_changed {
             self.text_input.target = target;
             self.text_input.filter = filter.map(str::to_owned);
             self.text_input.single_scroll.set_offset(Point::default());
@@ -1157,7 +1172,7 @@ impl RootView {
             _ => true,
         });
         let input = &mut self.text_input;
-        if input.caret.sync(caret_target, window.is_window_active()) {
+        if input.caret.sync(caret_target, active) {
             input.caret_timer = None;
         }
         if input.caret.field.is_some() && input.caret_timer.is_none() {
@@ -1211,8 +1226,9 @@ impl RootView {
         let ended = self.text_input.composition_ended;
         let swallowed = self.ime_commit_key_inner(key);
         if key == "enter" && self.input_target() == Some(InputField::Composer) {
-            let since = ended.map_or_else(|| "none".to_string(), |(_, kind, at)| format!(
-                "{kind:?}:{}ms", cx.background_executor().now().saturating_duration_since(at).as_millis()));
+            let since = ended.map_or_else(|| "none".to_string(), |end| format!(
+                "{:?}:{}ms", end.kind,
+                cx.background_executor().now().saturating_duration_since(end.at).as_millis()));
             hisyocode_core::dlog::kv("ime.enter", &[
                 ("composing", if self.is_composing() { "1" } else { "0" }),
                 ("ended", &since),
@@ -1223,44 +1239,43 @@ impl RootView {
     }
 
     fn ime_commit_key_inner(&mut self, key: &str) -> bool {
-        // 変換確定の Enter や変換取消の Escape は、確定のあとに同じキーの押下として届くことがある。
-        // 描画で UI スレッドが止まると届くまでの時間は伸びるので、時間ではなく次のキーで判定する。
-        // そのキーを離したとき（ime_key_up）か別のキーを押したときに解除する。
-        let Some((field, kind, _)) = self.text_input.composition_ended else {
-            return false;
-        };
-        if self.input_target() != Some(field) {
-            self.text_input.composition_ended = None;
-            return false;
-        }
-        let matches_key = match kind {
-            CompositionEndKind::Commit => key == "enter",
-            CompositionEndKind::Cancel => matches!(key, "enter" | "escape"),
-        };
-        if matches_key {
-            self.text_input.composition_ended = None;
-            return true;
-        }
+        // 確定の Enter は押下が解放よりあとに届くことがある。
+        // 遅延時間にかかわらず、次の非修飾キー押下でガードを使い切る。
         if matches!(key, "shift" | "control" | "alt" | "super" | "meta") {
             return false;
         }
-        self.text_input.composition_ended = None;
-        false
+        let Some(end) = self.text_input.composition_ended.take() else {
+            return false;
+        };
+        if self.input_target() != Some(end.field) || self.focus != end.focus {
+            return false;
+        }
+        match end.kind {
+            CompositionEndKind::Commit => key == "enter",
+            CompositionEndKind::Cancel => matches!(key, "enter" | "escape"),
+        }
     }
 
-    pub(super) fn ime_key_up(&mut self) {
-        self.text_input.composition_ended = None;
+    pub(super) fn ime_cancel_key_up(&mut self) {
+        if self.text_input.composition_ended.is_some_and(|end| end.kind == CompositionEndKind::Cancel) {
+            self.text_input.composition_ended = None;
+        }
     }
 
     fn note_composition_end(&mut self, field: InputField, kind: CompositionEndKind, cx: &Context<Self>) {
         if field == InputField::Composer {
-            hisyocode_core::dlog::kv("ime.end", &[("kind", &format!("{kind:?}"))]);
+            hisyocode_core::dlog::kv("ime.end", &[("end", &format!("{kind:?}"))]);
         }
-        self.text_input.composition_ended = Some((field, kind, cx.background_executor().now()));
+        self.text_input.composition_ended = Some(CompositionEnd {
+            field,
+            focus: self.focus,
+            kind,
+            at: cx.background_executor().now(),
+        });
     }
 
     fn recent_composition_end(&self, field: InputField) -> bool {
-        self.text_input.composition_ended.is_some_and(|(ended_field, _, _)| ended_field == field)
+        self.text_input.composition_ended.is_some_and(|end| end.field == field)
     }
 
     fn cancel_composition(&mut self, field: InputField, cx: &mut Context<Self>) {
@@ -1552,6 +1567,7 @@ impl RootView {
         }
         self.ensure_focus(cx).focus(window);
         if !same_field {
+            self.text_input.composition_ended = None;
             self.text_input.selection = None;
             self.text_input.end_composition(CompositionEndKind::Cancel, "field_changed");
         }
@@ -1580,7 +1596,6 @@ impl RootView {
             self.text_input.end_composition(CompositionEndKind::Commit, "click_commit");
             self.commit_input(field, text, select.head.byte);
         }
-        self.ime_key_up();
         self.set_input_selection(field, select, None);
         if event.button == MouseButton::Right {
             self.link_menu = None;
@@ -1939,8 +1954,8 @@ impl EntityInputHandler for RootView {
         if let Some(value) = self.text_input.composition.take() {
             if Some(value.field) == target {
                 self.text_input.notify_ime_end(Some(CompositionEndKind::Commit), "unmark_text");
-                self.note_composition_end(value.field, CompositionEndKind::Commit, cx);
                 self.commit_input(value.field, value.text, value.selection.end);
+                self.note_composition_end(value.field, CompositionEndKind::Commit, cx);
                 cx.notify();
             } else {
                 self.text_input.notify_ime_end(Some(CompositionEndKind::Cancel), "unmark_unfocused");
@@ -1974,11 +1989,13 @@ impl EntityInputHandler for RootView {
             let (value, start) = self.edit_input(field, range, text);
             if ended_composition {
                 self.text_input.end_composition(CompositionEndKind::Commit, "replace_text");
-                self.note_composition_end(field, CompositionEndKind::Commit, cx);
             } else if field == InputField::Composer && !text.is_empty() {
                 self.text_input.notify_ime_end(None, "replace_text");
             }
             self.commit_input(field, value, start + text.len());
+            if ended_composition {
+                self.note_composition_end(field, CompositionEndKind::Commit, cx);
+            }
             cx.notify();
         }
     }
@@ -1998,8 +2015,8 @@ impl EntityInputHandler for RootView {
             if let Some(range) = range {
                 let (value, start) = self.edit_input(field, Some(range), "");
                 self.text_input.end_composition(CompositionEndKind::Cancel, "empty_preedit");
-                self.note_composition_end(field, CompositionEndKind::Cancel, cx);
                 self.commit_input(field, value, start);
+                self.note_composition_end(field, CompositionEndKind::Cancel, cx);
                 cx.notify();
             } else {
                 self.cancel_composition(field, cx);
@@ -2007,7 +2024,7 @@ impl EntityInputHandler for RootView {
             return;
         }
         if self.composition_for(Some(field)).is_none() {
-            self.ime_key_up();
+            self.text_input.composition_ended = None;
             if self.text_input.composition.is_some() {
                 self.text_input.end_composition(CompositionEndKind::Cancel, "field_changed");
             }
@@ -2515,6 +2532,8 @@ mod tests {
             root.focus = Focus::Composer;
             root
         });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
         let bounds = view.read_with(cx, |root, _| {
             root.text_input.painted.as_ref().unwrap().layout.bounds()
@@ -2560,6 +2579,9 @@ mod tests {
             assert_eq!(input.marked_text_range(window, cx), None);
         });
         cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
         assert_eq!(
             view.read_with(cx, |root, _| root.composer.draft.clone()),
             "🙂 日本語"
@@ -2855,25 +2877,107 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ime_commit_guards_the_confirming_enter_even_after_a_stalled_frame(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+    fn ime_question_mark_commit_swallows_a_keydown_delayed_past_keyup(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = super::super::tests::session("ime-question", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
         let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        let enter_up = gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() };
         cx.update(|window, cx| {
-            input.replace_and_mark_text_in_range(None, "、", None, window, cx);
-            input.replace_text_in_range(None, "、", window, cx);
+            input.replace_and_mark_text_in_range(None, "？", None, window, cx);
         });
-        // 描画で UI スレッドが止まり、確定の Enter が遅れて届く。
-        cx.executor().advance_clock(std::time::Duration::from_millis(300));
-        cx.update(|_, cx| {
-            assert!(view.update(cx, |root, cx| root.ime_commit_key("enter", cx)));
-            view.update(cx, |root, _| root.ime_key_up());
-            // 確定に使ったキーを離したあとの Enter は送信に使う。
+        // 予測候補が開き、最初の Enter で閉じる。IME が処理するので押下は届かない。
+        cx.simulate_event(enter_up.clone());
+        view.read_with(cx, |root, _| {
+            assert!(root.is_composing());
+            assert!(root.composer.draft.is_empty());
+            assert!(root.queue_items().is_empty());
+        });
+        // 二度目の Enter で確定し、解放と遅れて届く押下を順に渡す。
+        cx.update(|window, cx| {
+            input.replace_text_in_range(None, "？", window, cx);
+            input.replace_text_in_range(None, "", window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        cx.simulate_event(enter_up);
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "？");
+            assert!(root.queue_items().is_empty());
+        });
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.queue_items().len(), 1);
+            assert_eq!(root.queue_items()[0].text, "？");
+        });
+    }
+
+    #[gpui::test]
+    fn candidate_click_commit_guards_at_most_one_keydown(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = super::super::tests::session("ime-candidate", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        for (index, preceding_key) in [None, Some("left")].into_iter().enumerate() {
+            cx.update(|window, cx| {
+                window.draw(cx).clear();
+                // 候補のクリックは IME ウィンドウ内で処理され、アプリには確定だけが届く。
+                input.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+                input.replace_text_in_range(None, "日本", window, cx);
+            });
+            if let Some(key) = preceding_key {
+                cx.simulate_keystrokes(key);
+            } else {
+                cx.simulate_keystrokes("enter");
+                view.read_with(cx, |root, _| {
+                    assert_eq!(root.composer.draft, "日本");
+                    assert!(root.queue_items().is_empty());
+                });
+            }
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |root, _| {
+                assert!(root.composer.draft.is_empty());
+                assert_eq!(root.queue_items().len(), index + 1);
+                assert_eq!(root.queue_items()[index].text, "日本");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn ime_commit_guard_clears_when_focus_leaves_the_composer(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        cx.update(|window, cx| {
+            view.update(cx, |root, _| root.focus = Focus::List);
+            window.draw(cx).clear();
+            input.replace_and_mark_text_in_range(None, "仮", None, window, cx);
+            input.replace_text_in_range(None, "仮", window, cx);
+            window.draw(cx).clear();
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.focus, Focus::Composer);
+                assert!(root.recent_composition_end(InputField::Composer));
+            });
+            view.update(cx, |root, _| root.focus = Focus::List);
+            window.draw(cx).clear();
+            view.update(cx, |root, _| root.focus = Focus::Composer);
+            window.draw(cx).clear();
             assert!(!view.update(cx, |root, cx| root.ime_commit_key("enter", cx)));
         });
-        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "、"));
     }
 
     #[gpui::test]

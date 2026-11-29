@@ -7080,7 +7080,7 @@ impl Render for RootView {
             }))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
-                    this.ime_key_up();
+                    this.ime_cancel_key_up();
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
