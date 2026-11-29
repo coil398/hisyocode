@@ -105,6 +105,11 @@ impl SessionConfig {
             .or_else(|| self.legacy_models["currentModelId"].as_str())
     }
 
+    pub(super) fn current_effort(&self) -> Option<&str> {
+        self.select(Selector::Effort)
+            .and_then(|option| option["currentValue"].as_str())
+    }
+
     pub(super) fn models(&self) -> Vec<Model> {
         let current = self.current_model();
         let model = |id: &str, name: &str, group: Option<&str>| Model {

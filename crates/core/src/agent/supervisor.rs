@@ -658,7 +658,7 @@ impl Supervisor {
                 op: "interrupt".to_string(),
             });
         }
-        live.interrupt()
+        live.interrupt_thread(thread_id)
     }
 
     pub fn approve(

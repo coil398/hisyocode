@@ -2,6 +2,7 @@
 """stdio JSON-RPC 2.0 mock of an ACP v1 agent for hisyocode-core tests. No network."""
 import json
 import os
+import signal
 import sys
 
 log_path = os.environ.get("MOCK_LOG")
@@ -27,7 +28,7 @@ def record(obj):
     if not log_path:
         return
     with open(log_path, "a") as handle:
-        handle.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        handle.write(json.dumps({"mock_pid": os.getpid(), **obj}, separators=(",", ":")) + "\n")
 
 
 def ok(msg, result):
@@ -177,6 +178,23 @@ while True:
         text = params["prompt"][0].get("text")
         if text == "provider error":
             err(msg, -32603, "Upstream request failed", {"message": "429 rate limit; upstream timeout"})
+            prompt_active = None
+            continue
+        if text == "ignore cancel":
+            notify_update(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "stuck"},
+            })
+            while True:
+                ignored = read()
+                if ignored is None:
+                    # Closing stdin alone must not let this process exit.
+                    signal.pause()
+                    break
+                record(ignored)
+            break
+        if text == "finish immediately":
+            ok(msg, {"stopReason": "end_turn"})
             prompt_active = None
             continue
         notify_update(sid, {
