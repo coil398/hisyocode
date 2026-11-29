@@ -11,6 +11,7 @@ use hisyocode_core::threads::{
 
 const DAY_MS: u64 = 86_400_000;
 const TOAST_MS: u64 = 5_000;
+pub(crate) const ARCHIVE_SECTION: &str = "archive";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
@@ -366,7 +367,7 @@ impl Sidebar {
                         .collect(),
                 )
             }
-            "archive" | "archived" => (
+            ARCHIVE_SECTION | "archived" => (
                 keys.iter()
                     .map(|key| self.store.archive(key.clone(), self.now_ms))
                     .collect(),
@@ -380,7 +381,7 @@ impl Sidebar {
             "pinned" => "ピン留め",
             "settled" => "完了",
             "snoozed" => "スヌーズ",
-            "archive" | "archived" => "アーカイブ",
+            ARCHIVE_SECTION | "archived" => Self::section_label(ARCHIVE_SECTION),
             _ => "並べ替え",
         };
         self.commit_all(undos, ops, message);
@@ -421,6 +422,7 @@ impl Sidebar {
             "active" => "要対応",
             "snoozed" => "スヌーズ",
             "settled" => "完了",
+            ARCHIVE_SECTION => "アーカイブ",
             _ => "",
         }
     }

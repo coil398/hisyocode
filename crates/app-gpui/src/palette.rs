@@ -204,6 +204,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.snooze", "スヌーズ"),
         ("thread.wake", "スヌーズ解除"),
         ("thread.archive", "アーカイブ"),
+        ("sidebar.openArchive", "アーカイブを開く"),
         ("thread.unarchive", "アーカイブ解除"),
         ("thread.delete", "削除（ログは残る）"),
         ("thread.undo", "操作を取り消す"),

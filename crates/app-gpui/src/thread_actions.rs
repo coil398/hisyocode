@@ -109,7 +109,7 @@ impl RootView {
         menu
     }
 
-    fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
+    pub(super) fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
         self.thread_actions_open = false;
         self.thread_context = None;
         self.thread_submenu = None;

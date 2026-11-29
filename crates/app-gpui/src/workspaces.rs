@@ -293,7 +293,9 @@ impl RootView {
 
     pub(super) fn toggle_sidebar_section(&mut self, section: &str) -> Result<(), String> {
         self.change_workspaces(|workspaces| {
-            if !workspaces.collapsed_sections.remove(section) {
+            if section == crate::sidebar::ARCHIVE_SECTION {
+                workspaces.archive_expanded = !workspaces.archive_expanded;
+            } else if !workspaces.collapsed_sections.remove(section) {
                 workspaces.collapsed_sections.insert(section.to_owned());
             }
         })
@@ -304,6 +306,10 @@ impl RootView {
             return Ok(());
         }
         self.change_workspaces(|workspaces| {
+            if section == crate::sidebar::ARCHIVE_SECTION {
+                workspaces.archive_expanded = true;
+                return;
+            }
             if let Some(id) = workspace_section_id(section) {
                 workspaces.all_collapsed = false;
                 workspaces.collapsed.remove(&id);
