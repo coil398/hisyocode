@@ -938,6 +938,7 @@ fn trend(
                             .items_center()
                             .gap_1()
                             .child(theme::dot(provider_color(provider, theme)))
+                            .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(provider_label(provider).to_owned())
                     })),
             )
@@ -1098,6 +1099,7 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful
 struct Row<'a> {
     name: &'a str,
     detail: Option<&'a str>,
+    provider: Option<&'a str>,
     thread: Option<&'a ThreadKey>,
     totals: &'a Totals,
 }
@@ -1116,6 +1118,7 @@ fn breakdown(
             .map(|(id, totals)| Row {
                 name: provider_label(id),
                 detail: None,
+                provider: Some(id),
                 thread: None,
                 totals,
             })
@@ -1126,6 +1129,7 @@ fn breakdown(
             .map(|((id, model), totals)| Row {
                 name: model,
                 detail: Some(provider_label(id)),
+                provider: Some(id),
                 thread: None,
                 totals,
             })
@@ -1136,6 +1140,7 @@ fn breakdown(
             .map(|(project, totals)| Row {
                 name: &project.name,
                 detail: project.detail.as_deref(),
+                provider: None,
                 thread: None,
                 totals,
             })
@@ -1146,6 +1151,7 @@ fn breakdown(
             .map(|(key, (title, totals))| Row {
                 name: title,
                 detail: None,
+                provider: None,
                 thread: Some(key),
                 totals,
             })
@@ -1213,12 +1219,17 @@ fn breakdown(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(theme::single_line(row.name.to_owned()))
+                    .child(div().flex().items_center().gap_1().min_w_0()
+                        .children(row.provider.filter(|_| group == Breakdown::Provider)
+                            .and_then(|id| crate::ui::provider_logo(id, px(14.))))
+                        .child(theme::single_line(row.name.to_owned())))
                     .when_some(row.detail, |name, detail| {
                         name.child(
-                            theme::single_line(detail.to_owned())
+                            div().flex().items_center().gap_1().min_w_0()
                                 .text_size(theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[1])),
+                                .text_color(rgb(theme.fg[1]))
+                                .children(row.provider.and_then(|id| crate::ui::provider_logo(id, px(12.))))
+                                .child(theme::single_line(detail.to_owned())),
                         )
                     }),
             )
@@ -1480,6 +1491,7 @@ fn limit_card(
                     .child(
                         div().flex().items_center().gap_1p5()
                             .child(theme::dot(provider_color(provider, theme)))
+                            .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(
                                 div().text_size(theme::TEXT_SM).font_weight(FontWeight::SEMIBOLD)
                                     .child(provider_label(provider).to_owned()),

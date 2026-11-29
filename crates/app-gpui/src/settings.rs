@@ -1008,7 +1008,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .unwrap_or_default();
                 div().flex().flex_col().flex_shrink_0()
                     .child(setting_row(
-                        *name, &location_text,
+                        div().flex().items_center().gap_1().min_w_0()
+                            .children(crate::ui::provider_logo(&provider, px(14.)))
+                            .child(*name),
+                        &location_text,
                         div().flex().flex_wrap().justify_end().items_center().gap_2()
                             .child(setting_value(format!("{status_text}{version}"), theme))
                             .when_some(latest, |row, latest| row.child(
@@ -1061,7 +1064,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             );
             details = details.children(root.provider_ids().into_iter().map(|id| {
                 let on = root.providers.is_enabled(&project, &id);
-                setting_row(crate::live::provider_label(&id).to_owned(), "", toggle_switch(format!("provider-toggle-{id}"), crate::live::provider_label(&id), on, theme)
+                let label = crate::live::provider_label(&id).to_owned();
+                setting_row(div().flex().items_center().gap_1().min_w_0()
+                    .children(crate::ui::provider_logo(&id, px(14.))).child(label), "",
+                    toggle_switch(format!("provider-toggle-{id}"), crate::live::provider_label(&id), on, theme)
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.toggle_provider(&id);
                         cx.notify();
@@ -1444,10 +1450,10 @@ fn section_label(text: &'static str, theme: Theme) -> gpui::Div {
         .text_color(rgb(theme.fg[2])).child(text)
 }
 
-fn setting_row(label: impl Into<SharedString>, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
+fn setting_row(label: impl IntoElement, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
     div().flex().flex_shrink_0().w_full().min_w_0().items_center().justify_between().gap_4()
         .min_h(px(if description.is_empty() { 34. } else { 48. })).py_1()
-        .child(div().min_w_0().flex_1().flex().flex_col().whitespace_normal().child(label.into())
+        .child(div().min_w_0().flex_1().flex().flex_col().whitespace_normal().child(label)
             .when(!description.is_empty(), |label| label.child(hint(description.to_owned(), theme))))
         .child(div().w(gpui::relative(0.56)).flex_shrink_0().flex().items_center().justify_end().child(control))
 }
