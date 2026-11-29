@@ -5,7 +5,7 @@ use gpui::{
     AnyView, App, Bounds, ContentMask, Context, Entity, Pixels, Svg, Transformation, Window,
 };
 
-use super::RootView;
+use super::{live_duration::LiveDurations, RootView};
 use crate::ui::{icon, Icon};
 
 const SIZE: Pixels = px(14.);
@@ -43,15 +43,16 @@ impl TurnSpinner {
 }
 
 impl RootView {
+    pub(super) fn can_paint_over_main_view(&self) -> bool {
+        !self.palette.open
+            && self.workspace_editor.is_none()
+            && self.thread_context.is_none()
+            && self.pending_confirm.is_none()
+            && self.settings.mcp.pending.is_none()
+    }
+
     pub(super) fn turn_spinner_icon(&self, color: u32) -> AnyElement {
-        // These overlays paint in the main tree, above the progress row.
-        if let Some(spinner) = self.turn_spinner.as_ref().filter(|_| {
-            !self.palette.open
-                && self.workspace_editor.is_none()
-                && self.thread_context.is_none()
-                && self.pending_confirm.is_none()
-                && self.settings.mcp.pending.is_none()
-        }) {
+        if let Some(spinner) = self.turn_spinner.as_ref().filter(|_| self.can_paint_over_main_view()) {
             return spinner.slot(color).into_any_element();
         }
         icon(Icon::LoaderCircle, SIZE, color).into_any_element()
@@ -73,33 +74,30 @@ fn animated_icon(color: u32) -> AnimationElement<Svg> {
 pub(super) struct TurnSpinnerWindow {
     root: Entity<RootView>,
     spinner: TurnSpinner,
+    durations: LiveDurations,
 }
 
 impl TurnSpinnerWindow {
     pub(super) fn new(root: Entity<RootView>, cx: &mut App) -> Self {
         let spinner = TurnSpinner::default();
-        root.update(cx, |root, _| root.turn_spinner = Some(spinner.clone()));
-        Self { root, spinner }
+        let durations = LiveDurations::new(cx);
+        root.update(cx, |root, _| {
+            root.turn_spinner = Some(spinner.clone());
+            root.live_durations = Some(durations.clone());
+        });
+        Self { root, spinner, durations }
     }
 }
 
 impl Render for TurnSpinnerWindow {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // GPUI invalidates an animated view's ancestors. Paint the icon next to the
-        // cached app view so an animation frame can reuse the app layout and paint.
-        let root = AnyView::from(self.root.clone());
-        let root = if self.spinner.0.get().is_some() {
-            root.cached(
-                div()
-                    .size_full()
-                    .min_w(crate::theme::WIDE_W)
-                    .style()
-                    .clone(),
-            )
-        } else {
-            root
-        };
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the app adjacent to the animation layer so ticks reuse its layout and paint.
+        let root = AnyView::from(self.root.clone()).cached(
+            div().size_full().min_w(crate::theme::WIDE_W).style().clone(),
+        );
         let placement = self.spinner.0.clone();
+        let durations = self.durations.clone();
+        let handle = cx.weak_entity();
         let layer = canvas(
             move |_, window, cx| {
                 let Placement {
@@ -113,12 +111,15 @@ impl Render for TurnSpinnerWindow {
                 });
                 Some((icon, clip))
             },
-            |_, icon, window, cx| {
+            move |_, icon, window, cx| {
                 if let Some((mut icon, clip)) = icon {
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         icon.paint(window, cx);
                     });
                 }
+                durations.paint(window, cx, move |cx| {
+                    let _ = handle.update(cx, |_, cx| cx.notify());
+                });
             },
         )
         .absolute();

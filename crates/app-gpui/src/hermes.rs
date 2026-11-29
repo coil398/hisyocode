@@ -839,7 +839,8 @@ impl RootView {
         } else {
             crate::session_list::RowStatus::Completed
         };
-        let activity = self.hermes.transcript().filter(|session| session.id.0 == id)
+        let transcript = self.hermes.transcript().filter(|session| session.id.0 == id);
+        let activity = transcript
             .and_then(crate::session_list::session_activity)
             .map(|activity| activity.label(true))
             .or_else(|| row.tool_activity.clone());
@@ -892,7 +893,10 @@ impl RootView {
                     .text_color(rgb(theme.fg[1]))
                     .child(crate::theme::dot(theme.status_bar(tone.tone())))
                     .children(crate::ui::provider_logo("hermes", px(14.)))
-                    .child(crate::theme::single_line(subtitle)),
+                    .child(crate::theme::single_line(subtitle))
+                    .children(transcript.filter(|_| row.running)
+                        .and_then(crate::session_list::active_turn_start)
+                        .map(|at| self.elapsed_label(at, super::live_duration::Format::Clock))),
             )
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.last_error = root.select_hermes(id.clone(), true).err();
@@ -1495,6 +1499,7 @@ impl RootView {
                 &self.work_log_expansion,
                 &self.expanded_reasoning,
                 &self.markdown_cache,
+                self.visible_live_durations(),
                 cx,
             ))
             .into_any_element()

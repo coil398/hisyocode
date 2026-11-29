@@ -112,6 +112,8 @@ mod usage_view;
 #[path = "turn_spinner.rs"]
 mod turn_spinner;
 use turn_spinner::{TurnSpinner, TurnSpinnerWindow};
+#[path = "live_duration.rs"]
+pub(crate) mod live_duration;
 
 #[path = "composer_controls.rs"]
 mod composer_controls;
@@ -257,6 +259,7 @@ impl DetailFollow {
 
 pub struct RootView {
     turn_spinner: Option<TurnSpinner>,
+    live_durations: Option<live_duration::LiveDurations>,
     /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
     detail_scroll: gpui::ScrollHandle,
     detail_list: gpui::ListState,
@@ -518,6 +521,7 @@ impl RootView {
         }
         Self {
             turn_spinner: None,
+            live_durations: None,
             title: hisyocode_core::app_name().into(),
             version: hisyocode_core::version().into(),
             list: SessionList::new(sessions),
@@ -3397,6 +3401,11 @@ impl RootView {
                                     .child(crate::theme::single_line(meta).flex_1()
                                         .text_size(crate::theme::TEXT_MICRO)
                                         .text_color(rgb(theme.fg[1])))
+                                    .children(session.filter(|_| status == RowStatus::Running)
+                                        .and_then(session_list::active_turn_start)
+                                        .map(|at| self.elapsed_label(at, live_duration::Format::Clock)
+                                            .text_size(crate::theme::TEXT_MICRO)
+                                            .text_color(rgb(theme.fg[1]))))
                                     .child(session_list::status_badge(status, theme)
                                         .w(session_list::STATUS_SLOT).justify_end()),
                             ),
@@ -5068,7 +5077,7 @@ impl RootView {
             .then_some(self.find.query.as_str());
         session_list::render_rows(
             session, rows, local, self.expand_all_tools, hit, query,
-            &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, cx,
+            &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, self.visible_live_durations(), cx,
         ).into_any_element()
     }
 
@@ -5701,11 +5710,18 @@ impl RootView {
         session?.turns.last().filter(|turn| turn.status.is_active())
     }
 
+    fn visible_live_durations(&self) -> Option<&live_duration::LiveDurations> {
+        self.live_durations.as_ref().filter(|_| self.can_paint_over_main_view())
+    }
+
+    fn elapsed_label(&self, start: u64, format: live_duration::Format) -> gpui::Div {
+        live_duration::label(self.visible_live_durations(), start, format)
+    }
+
     fn render_turn_progress(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        use hisyocode_core::tool_view::{activity_counts, current_activity, elapsed_text};
+        use hisyocode_core::tool_view::{activity_counts, current_activity};
         let turn = self.progress_turn()?;
         let theme = Theme::current();
-        let now = crate::sidebar::now_ms();
         let (files, commands) = activity_counts(turn);
         let activity = current_activity(turn, 0..turn.items.len())
             .map_or_else(|| "作業中".to_owned(), |activity| activity.label(true));
@@ -5713,7 +5729,7 @@ impl RootView {
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
             .child(self.turn_spinner_icon(theme.accent))
-            .when_some(turn.started_at, |row, at| row.child(div().flex_shrink_0().child(elapsed_text(at, now))))
+            .when_some(turn.started_at, |row, at| row.child(self.elapsed_label(at, live_duration::Format::Clock)))
             .child(crate::theme::single_line(activity).flex_1())
             .when(files > 0, |row| row.child(progress_count("turn-files", Icon::FileDiff, files, "編集ファイル", theme)))
             .when(commands > 0, |row| row.child(progress_count("turn-commands", Icon::Terminal, commands, "コマンド", theme)))
@@ -6684,6 +6700,9 @@ impl Render for RootView {
         let _span = ui_diagnostics::span("render.root");
         if let Some(spinner) = &self.turn_spinner {
             spinner.clear();
+        }
+        if let Some(durations) = &self.live_durations {
+            durations.clear();
         }
         let rem = crate::theme::text_rem_size(self.fill.prefs.text_size);
         let previous = window.rem_size();

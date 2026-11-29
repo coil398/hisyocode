@@ -702,12 +702,11 @@ impl RootView {
         }
 
         let elapsed = |status: RowStatus, start: Option<Timestamp>, end: Option<Timestamp>| {
-            let end = if status == RowStatus::Running {
-                Some(self.sidebar.now_ms)
+            if let Some(start) = start.filter(|_| status == RowStatus::Running) {
+                self.elapsed_label(start, super::live_duration::Format::Japanese)
             } else {
-                end
-            };
-            elapsed_time(start, end)
+                div().flex_shrink_0().child(elapsed_time(start, end))
+            }
         };
         let mut children: Vec<_> = children.into_values().collect();
         children.sort_by_key(|(child, _, status)| {
@@ -957,7 +956,7 @@ fn subagent_row(
     title: &str,
     (provider_id, provider_label): (&str, &str),
     status: session_list::RowStatus,
-    elapsed: String,
+    elapsed: gpui::Div,
     activity: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
@@ -983,10 +982,13 @@ fn subagent_row(
                 .gap_2()
                 .children(crate::ui::provider_logo(provider_id, px(14.)))
                 .child(
-                    single_line(format!("{provider_label} · {elapsed}"))
+                    div().flex().items_center().min_w_0().gap_1()
                         .flex_1()
                         .text_size(crate::theme::TEXT_XS)
-                        .text_color(rgb(theme.fg[1])),
+                        .text_color(rgb(theme.fg[1]))
+                        .child(single_line(provider_label.to_owned()))
+                        .child("·")
+                        .child(elapsed),
                 )
                 .child(session_list::status_badge(status, theme)),
         )

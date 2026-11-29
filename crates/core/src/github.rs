@@ -297,6 +297,10 @@ impl Run {
         self.status == "completed" && matches!(self.conclusion.as_str(), "failure" | "timed_out")
     }
 
+    pub fn started_at_ms(&self) -> Option<u64> {
+        crate::scan::datetime_ms(&self.started_at)
+    }
+
     pub fn elapsed_seconds(&self, now_ms: u64) -> Option<u64> {
         if matches!(
             self.status.as_str(),
@@ -304,7 +308,7 @@ impl Run {
         ) {
             return None;
         }
-        let started = crate::scan::datetime_ms(&self.started_at)?;
+        let started = self.started_at_ms()?;
         let ended = if self.status == "completed" {
             crate::scan::datetime_ms(&self.updated_at)?
         } else {
