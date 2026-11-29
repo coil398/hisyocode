@@ -241,25 +241,22 @@ impl RootView {
                             multiple: true,
                             prompt: Some("ファイルを添付".into()),
                         });
+                        let target = this.attachment_target();
+                        let id = this.attachment_jobs.begin(target);
+                        let images_supported = this.composer_supports_images();
                         cx.spawn(async move |this, cx| {
-                            let Ok(result) = paths.await else { return };
+                            let result = match paths.await {
+                                Ok(Ok(Some(paths))) => cx.background_executor().spawn(async move {
+                                    Self::check_attachment_paths(paths, images_supported, false)
+                                }).await,
+                                Ok(Err(error)) => AttachmentResult { error: Some(error.to_string()), ..Default::default() },
+                                _ => AttachmentResult::default(),
+                            };
                             let _ = this.update(cx, |root, cx| {
-                                match result {
-                                    Ok(Some(paths)) => {
-                                        let images_supported = root.composer_supports_images();
-                                        for path in paths {
-                                            if let Err(error) = root.composer.attach_file(&path, images_supported) {
-                                                root.last_error = Some(error);
-                                            }
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => root.last_error = Some(error.to_string()),
-                                }
+                                root.apply_attachment_job(id, result);
                                 cx.notify();
                             });
-                        })
-                        .detach();
+                        }).detach();
                         cx.notify();
                     }),
                 ),
@@ -664,11 +661,10 @@ impl RootView {
         }
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
-        let prefs = model_prefs::load();
-        let rows = self.picker_rows(&tabs, &prefs);
+        let rows = self.current_model_rows();
         let effort_column = self.picker_effort_model(&rows)
             .filter(|(_, row)| !row.model.efforts.is_empty())
-            .map(|(index, row)| self.render_effort_column(index, row, theme, cx));
+            .map(|(index, row)| self.render_effort_column(index, row, rows.clone(), theme, cx));
         let query = &self.picker.query;
         let searching = !query.trim().is_empty();
         let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
@@ -694,6 +690,7 @@ impl RootView {
             })
             .collect();
         let show_provider = searching || self.picker.favorites;
+        let current_rows = rows.clone();
         let list = uniform_list(
             "picker-models",
             rows.len(),
@@ -704,6 +701,7 @@ impl RootView {
                             Self::render_model_row(
                                 index,
                                 row,
+                                current_rows.clone(),
                                 active.as_ref(),
                                 active_model.as_deref(),
                                 highlight,
@@ -870,6 +868,7 @@ impl RootView {
     fn render_model_row(
         index: usize,
         row: PickerRow,
+        current_rows: Arc<Vec<PickerRow>>,
         active: Option<&ProviderId>,
         active_model: Option<&str>,
         highlight: Option<usize>,
@@ -890,8 +889,10 @@ impl RootView {
                 .child(crate::theme::single_line(name.clone()).flex_1())
                 .child(subdued(len.to_string(), theme))
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.activate_model_row(index, row.clone());
-                    cx.notify();
+                    if root.model_rows_current(&current_rows) {
+                        root.activate_model_row(index, row.clone());
+                        cx.notify();
+                    }
                 })),
             PickerRow::Model(item) => {
                 let current = active == Some(&item.provider)
@@ -901,6 +902,7 @@ impl RootView {
                 let favorite = item.favorite;
                 let provider = item.provider.clone();
                 let model = item.model.id.clone();
+                let favorite_rows = current_rows.clone();
                 button
                     .tooltip(crate::theme::tooltip(if enabled {
                         item.model.display_name().to_owned()
@@ -955,12 +957,18 @@ impl RootView {
                                         .on_click(cx.listener(
                                             move |root, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
+                                                if !root.model_rows_current(&favorite_rows) {
+                                                    return;
+                                                }
                                                 let home = hisyocode_core::sys::home_dir();
                                                 root.last_error = model_prefs::toggle_favorite(
                                                     &home,
                                                     root.scoped_model(&provider, &model),
                                                 )
                                                 .err();
+                                                if root.last_error.is_none() {
+                                                    root.settings.data_generation += 1;
+                                                }
                                                 cx.notify();
                                             },
                                         )),
@@ -972,8 +980,10 @@ impl RootView {
                     .when(enabled, |button| {
                         button.cursor_pointer().on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
-                                root.activate_model_row(index, row.clone());
-                                cx.notify();
+                                if root.model_rows_current(&current_rows) {
+                                    root.activate_model_row(index, row.clone());
+                                    cx.notify();
+                                }
                             },
                         ))
                     })
@@ -985,6 +995,7 @@ impl RootView {
         &self,
         row_index: usize,
         row: &ModelRow,
+        current_rows: Arc<Vec<PickerRow>>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1033,10 +1044,13 @@ impl RootView {
                     .when(!can_edit, |row| row.opacity(0.48))
                     .when(can_edit, |button| {
                         let row = row.clone();
+                        let current_rows = current_rows.clone();
                         button.cursor_pointer().on_click(cx.listener(
                             move |root, _: &ClickEvent, _, cx| {
-                                root.pick_model_effort(row_index, &row, index);
-                                cx.notify();
+                                if root.model_rows_current(&current_rows) {
+                                    root.pick_model_effort(row_index, &row, index);
+                                    cx.notify();
+                                }
                             },
                         ))
                     })

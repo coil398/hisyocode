@@ -288,32 +288,48 @@ fn usage_limit_banner_follows_selection(cx: &mut TestAppContext) {
 fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
     let outside = home.dir.join("outside.txt");
+    let html = home.dir.join("page.html");
+    let pdf = home.dir.join("doc.pdf");
     std::fs::write(&outside, "hello-out").unwrap();
+    std::fs::write(&html, "<h1>Hi</h1><script>alert(1)</script><p>ok</p>").unwrap();
+    std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::new());
-    view.update(cx, |model, _cx| {
+    let settle = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+    };
+    view.update(cx, |model, cx| {
         model.dispatch("palette.open").unwrap();
         model.palette.query = outside.display().to_string();
         model.dispatch("file.open").unwrap();
-        let view = model.file_view().expect("file view");
-        assert_eq!(view.text, "hello-out");
-        assert_eq!(view.kind, hisyocode_core::file_view::Kind::Text);
+        cx.notify();
+    });
+    settle(cx);
+    view.update(cx, |model, cx| {
+        let file = model.file_view().expect("file view");
+        assert_eq!(file.text, "hello-out");
+        assert_eq!(file.kind, hisyocode_core::file_view::Kind::Text);
         model.dispatch("file.close").unwrap();
         assert!(model.file_view().is_none());
-
-        let html = home.dir.join("page.html");
-        std::fs::write(&html, "<h1>Hi</h1><script>alert(1)</script><p>ok</p>").unwrap();
         model.palette.query = html.display().to_string();
         model.dispatch("file.open").unwrap();
-        let view = model.file_view().expect("html view");
-        assert_eq!(view.kind, hisyocode_core::file_view::Kind::Html);
-        assert_eq!(view.text, "Hi\nok");
-        assert!(!view.text.contains("alert"));
+        cx.notify();
+    });
+    settle(cx);
+    view.update(cx, |model, cx| {
+        let file = model.file_view().expect("html view");
+        assert_eq!(file.kind, hisyocode_core::file_view::Kind::Html);
+        assert_eq!(file.text, "Hi\nok");
+        assert!(!file.text.contains("alert"));
         model.dispatch("file.close").unwrap();
-
-        let pdf = home.dir.join("doc.pdf");
-        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
         model.palette.query = pdf.display().to_string();
-        assert_eq!(model.dispatch("file.open").unwrap_err(), "外部ビューアがない");
+        model.dispatch("file.open").unwrap();
+        cx.notify();
+    });
+    settle(cx);
+    view.read_with(cx, |model, _| {
+        assert_eq!(model.last_error.as_deref(), Some("外部ビューアがない"));
+        assert!(model.file_view().is_none());
     });
 }
 
@@ -765,7 +781,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         assert_eq!(model.resolved_features().auto_compact_threshold, 80);
         model.dispatch("features.toggleAutoCompact").unwrap();
         assert!(model.resolved_features().auto_compact);
-        model.palette.open(&model.list.sessions, 1, None);
+        model.dispatch("palette.open").unwrap();
         model.palette.query = "70".into();
         model.dispatch("features.setCompactThreshold").unwrap();
         assert_eq!(model.resolved_features().auto_compact_threshold, 70);

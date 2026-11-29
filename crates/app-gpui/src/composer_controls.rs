@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
 use hisyocode_core::agent::{Availability, StartParams};
@@ -40,6 +42,7 @@ pub(super) struct FreshThread {
     pub(super) remote: Option<String>,
     previous_composer: Option<Composer>,
     empty_initialized: bool,
+    waiting_default_permission: bool,
     pub(super) worktree: Option<bool>,
     pub(super) worktree_base: Option<String>,
     pub(super) worktree_branch: Option<String>,
@@ -80,7 +83,7 @@ impl FreshLaunch {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct ProviderTab {
     id: ProviderId,
     disabled: Option<String>,
@@ -124,6 +127,109 @@ pub(super) struct Picker {
     scroll: UniformListScrollHandle,
     folder: FolderBrowser,
     workspace_folder_scroll: ScrollHandle,
+    auto_favorites: bool,
+    focus_effort_pending: bool,
+    model_source: Option<ModelRowsSource>,
+    input_generation: u64,
+    model_job: Option<gpui::Task<()>>,
+    rows: Arc<Vec<PickerRow>>,
+    model_catalog: Option<(Option<String>, u64, Arc<ModelCatalog>)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ModelFilter {
+    location: Location,
+    remote: Option<String>,
+    tabs: Vec<ProviderTab>,
+    tab: Option<ProviderId>,
+    favorites: bool,
+    auto_favorites: bool,
+    query: String,
+    expanded: BTreeSet<String>,
+}
+
+struct ModelRowsSource {
+    target: super::file_preview::FileTabScope,
+    revision: u64,
+    input_generation: u64,
+    prefs: Arc<ModelPrefs>,
+    filter: ModelFilter,
+}
+
+impl PartialEq for ModelRowsSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target && self.revision == other.revision
+            && self.input_generation == other.input_generation && Arc::ptr_eq(&self.prefs, &other.prefs) && self.filter == other.filter
+    }
+}
+
+impl ModelFilter {
+    fn visible_models(&self, catalog: &ModelCatalog, tab: &ProviderTab, prefs: &ModelPrefs) -> Vec<ModelRow> {
+        if tab.disabled.is_some() {
+            return Vec::new();
+        }
+        let target = |id: &str| FavoriteModel {
+            remote: self.remote.clone(),
+            location: self.location.clone(),
+            provider: tab.id.clone(),
+            model: id.to_owned(),
+        };
+        let mut seen = BTreeSet::new();
+        catalog.get(tab.id.as_str(), &self.location).into_iter()
+            .flat_map(|entry| &entry.models)
+            .filter(|model| {
+                !prefs.is_catalog_model_hidden(model, target) && seen.insert(&model.id)
+            })
+            .map(|model| ModelRow {
+                provider: tab.id.clone(),
+                model: model.clone(),
+                favorite: prefs.favorites.contains(&target(&model.id)),
+            })
+            .collect()
+    }
+
+    fn rows(&self, catalog: &ModelCatalog, prefs: &ModelPrefs) -> (bool, Vec<PickerRow>) {
+        let _span = hisyocode_core::dlog::slow("composer.model_picker.rows");
+        let visible = |tab| self.visible_models(catalog, tab, prefs);
+        let favorites = self.favorites || (self.auto_favorites && !prefs.favorites.is_empty()
+            && self.tabs.iter().any(|tab| visible(tab).iter().any(|row| row.favorite)));
+        if !self.query.trim().is_empty() {
+            let models = self.tabs.iter().flat_map(visible).collect();
+            let rows = ranked_models(models, &self.query).into_iter().map(PickerRow::Model).collect();
+            return (favorites, rows);
+        }
+        if favorites {
+            let rows = self.tabs.iter().flat_map(visible).filter(|row| row.favorite)
+                .map(PickerRow::Model).collect();
+            return (favorites, rows);
+        }
+        let Some(tab) = self.tabs.iter().find(|entry| Some(&entry.id) == self.tab.as_ref()) else {
+            return (favorites, Vec::new());
+        };
+        let mut rows = visible(tab);
+        rows.sort_by_key(|row| !row.favorite);
+        let mut groups: Vec<(String, Vec<ModelRow>)> = Vec::new();
+        let mut ungrouped = Vec::new();
+        for row in rows {
+            if let Some(group) = model_group(&row.model, &row.provider).filter(|_| !row.favorite) {
+                if let Some((_, models)) = groups.iter_mut().find(|(name, _)| name == group) {
+                    models.push(row);
+                } else {
+                    groups.push((group.to_string(), vec![row]));
+                }
+            } else {
+                ungrouped.push(PickerRow::Model(row));
+            }
+        }
+        for (name, models) in groups {
+            let expanded = self.expanded.contains(&name);
+            ungrouped.push(PickerRow::Group(name, expanded, models.len()));
+            if expanded {
+                ungrouped.extend(models.into_iter().map(PickerRow::Model));
+            }
+        }
+        (favorites, ungrouped)
+    }
 }
 
 fn provider_disabled(
@@ -252,6 +358,184 @@ fn adjacent_provider(
     tabs[next].cloned()
 }
 
+#[derive(PartialEq, Eq)]
+struct AttachmentTarget {
+    scope: super::file_preview::FileTabScope,
+    location: Location,
+    remote: Option<String>,
+    epoch: u64,
+    queue_edit: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct AttachmentJobs {
+    target: Option<AttachmentTarget>,
+    next_id: u64,
+    pending: std::collections::VecDeque<(u64, Option<AttachmentResult>)>,
+    deferred_send: Option<(&'static str, String)>,
+}
+
+#[derive(Default)]
+struct AttachmentResult {
+    attachments: Vec<Attachment>,
+    error: Option<String>,
+    clear_error: bool,
+    #[cfg(windows)]
+    fallback: Option<(String, String)>,
+}
+
+impl AttachmentJobs {
+    fn reset(&mut self) {
+        self.target = None;
+        self.pending.clear();
+        self.deferred_send = None;
+    }
+
+    fn begin(&mut self, target: AttachmentTarget) -> u64 {
+        if self.target.as_ref() != Some(&target) {
+            self.reset();
+            self.target = Some(target);
+        }
+        self.next_id += 1;
+        self.pending.push_back((self.next_id, None));
+        self.next_id
+    }
+
+    fn finish(&mut self, id: u64, target: &AttachmentTarget, result: AttachmentResult) -> Vec<AttachmentResult> {
+        if self.target.as_ref() != Some(target) {
+            return Vec::new();
+        }
+        let Some((_, slot)) = self.pending.iter_mut().find(|(pending, _)| *pending == id) else {
+            return Vec::new();
+        };
+        *slot = Some(result);
+        let mut ready = Vec::new();
+        while self.pending.front().is_some_and(|(_, slot)| slot.is_some()) {
+            if let Some((_, Some(result))) = self.pending.pop_front() {
+                ready.push(result);
+            }
+        }
+        ready
+    }
+}
+
+impl RootView {
+    fn attachment_target(&self) -> AttachmentTarget {
+        AttachmentTarget {
+            scope: self.file_tab_scope(),
+            location: self.composer_location(),
+            remote: self.composer_remote().map(|remote| remote.remote.id.clone()),
+            epoch: self.composer.attachment_epoch,
+            queue_edit: self.queue_editing.as_ref().map(|edit| edit.id.clone()),
+        }
+    }
+
+    pub(super) fn sync_composer_attachments(&mut self) {
+        if self.attachment_jobs.target.is_some()
+            && self.attachment_jobs.target.as_ref() != Some(&self.attachment_target())
+        {
+            self.attachment_jobs.reset();
+        }
+    }
+
+    pub(super) fn defer_send_for_attachments(&mut self, command: &'static str) -> bool {
+        self.sync_composer_attachments();
+        if self.attachment_jobs.pending.is_empty() {
+            return false;
+        }
+        self.attachment_jobs.deferred_send = Some((command, self.composer.draft.clone()));
+        true
+    }
+
+    fn apply_attachment_job(&mut self, id: u64, result: AttachmentResult) {
+        let target = self.attachment_target();
+        for result in self.attachment_jobs.finish(id, &target, result) {
+            let AttachmentResult { attachments, error, clear_error, #[cfg(windows)] fallback } = result;
+            for attachment in attachments {
+                self.composer.apply_attachment(attachment);
+            }
+            if error.is_some() {
+                self.attachment_jobs.deferred_send = None;
+            }
+            if error.is_some() || clear_error {
+                self.last_error = error;
+            }
+            #[cfg(windows)]
+            if let Some((_, text)) = fallback.filter(|(draft, _)| *draft == self.composer.draft) {
+                self.paste_composer_text(&text);
+            }
+        }
+        if self.attachment_jobs.pending.is_empty() {
+            self.attachment_jobs.target = None;
+            if let Some((command, _)) = self.attachment_jobs.deferred_send.take()
+                .filter(|(_, draft)| *draft == self.composer.draft)
+            {
+                let _ = self.dispatch(command);
+            }
+        }
+    }
+
+    fn check_attachment_paths(paths: Vec<PathBuf>, images_supported: bool, dropped: bool) -> AttachmentResult {
+        let _span = hisyocode_core::dlog::slow("composer.attach.paths");
+        let mut result = AttachmentResult { clear_error: dropped, ..Default::default() };
+        for path in paths.iter().filter(|path| !dropped || crate::composer::is_image(path)) {
+            match Attachment::read(path, images_supported) {
+                Ok(attachment) => result.attachments.push(attachment),
+                Err(error) => result.error = Some(error),
+            }
+        }
+        result
+    }
+
+    pub(crate) fn attach_dropped_images(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let paths = paths.to_vec();
+        self.schedule_attachment(cx, move || Self::check_attachment_paths(paths, true, true));
+    }
+
+    fn schedule_attachment(
+        &mut self, cx: &mut Context<Self>, work: impl FnOnce() -> AttachmentResult + Send + 'static,
+    ) {
+        let target = self.attachment_target();
+        let id = self.attachment_jobs.begin(target);
+        cx.spawn(async move |root, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = root.update(cx, |root, cx| {
+                root.apply_attachment_job(id, result);
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(super) fn attach_clipboard_image(&mut self, image: gpui::Image, cx: &mut Context<Self>) {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let supported = self.composer_supports_images();
+        self.schedule_attachment(cx, move || {
+            match Attachment::save_image(&home, image.format, image.bytes, supported) {
+                Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
+                Err(error) => AttachmentResult { error: Some(error), ..Default::default() },
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    pub(super) fn attach_windows_clipboard_image(
+        &mut self, raw: crate::windows_clipboard::RawImage, fallback: Option<String>, cx: &mut Context<Self>,
+    ) {
+        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let supported = self.composer_supports_images();
+        let draft = self.composer.draft.clone();
+        self.schedule_attachment(cx, move || {
+            let Some(bytes) = raw.into_png() else {
+                return AttachmentResult { fallback: fallback.map(|text| (draft, text)), ..Default::default() };
+            };
+            match Attachment::save_image(&home, gpui::ImageFormat::Png, bytes, supported) {
+                Ok(attachment) => AttachmentResult { attachments: vec![attachment], clear_error: true, ..Default::default() },
+                Err(error) => AttachmentResult { error: Some(error), ..Default::default() },
+            }
+        });
+    }
+}
+
 impl RootView {
     pub(super) fn empty_composer(&self) -> bool {
         !self.new_thread.open
@@ -268,6 +552,12 @@ impl RootView {
             if !self.new_thread.empty_initialized { self.prepare_fresh_context(false); }
         } else {
             self.new_thread.empty_initialized = false;
+        }
+        if self.new_thread.waiting_default_permission {
+            if let Some(permission) = &self.frame_data().default_permission {
+                self.composer.permission = permission.clone();
+                self.new_thread.waiting_default_permission = false;
+            }
         }
     }
 
@@ -581,6 +871,7 @@ impl RootView {
     pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
         if self.new_composer() {
             self.composer.permission = mode;
+            self.new_thread.waiting_default_permission = false;
             self.remember_fresh_choice();
             return;
         }
@@ -657,81 +948,127 @@ impl RootView {
         }
     }
 
-    fn visible_models(&self, tab: &ProviderTab, prefs: &ModelPrefs) -> Vec<ModelRow> {
-        if tab.disabled.is_some() {
-            return Vec::new();
+    fn model_filter(&self, tabs: Vec<ProviderTab>) -> ModelFilter {
+        ModelFilter {
+            location: self.composer_location(),
+            remote: self.composer_remote().map(|remote| remote.remote.id.clone()),
+            tabs,
+            tab: self.picker.tab.clone().or_else(|| self.composer_provider()),
+            favorites: self.picker.favorites,
+            auto_favorites: self.picker.auto_favorites,
+            query: self.picker.query.clone(),
+            expanded: self.picker.expanded.clone(),
         }
-        let mut seen = BTreeSet::new();
-        self.composer_catalog()
-            .get(tab.id.as_str(), &self.composer_location())
-            .into_iter()
-            .flat_map(|entry| &entry.models)
-            .filter(|model| {
-                !prefs.is_catalog_model_hidden(model, |id| self.scoped_model(&tab.id, id))
-                    && seen.insert(&model.id)
-            })
-            .map(|model| ModelRow {
-                provider: tab.id.clone(),
-                model: model.clone(),
-                favorite: prefs
-                    .favorites
-                    .contains(&self.scoped_model(&tab.id, &model.id)),
-            })
-            .collect()
     }
 
-    fn picker_rows(&self, tabs: &[ProviderTab], prefs: &ModelPrefs) -> Vec<PickerRow> {
-        if !self.picker.query.trim().is_empty() {
-            let models = tabs
-                .iter()
-                .flat_map(|tab| self.visible_models(tab, prefs))
-                .collect();
-            return ranked_models(models, &self.picker.query)
-                .into_iter()
-                .map(PickerRow::Model)
-                .collect();
+    fn model_rows_source(&self) -> Option<ModelRowsSource> {
+        if self.composer_menu != Some(ComposerMenu::Model) || self.picker.location_open {
+            return None;
         }
-        if self.picker.favorites {
-            return tabs
-                .iter()
-                .flat_map(|tab| self.visible_models(tab, prefs))
-                .filter(|row| row.favorite)
-                .map(PickerRow::Model)
-                .collect();
+        let (generation, prefs) = self.frame_data().model_prefs.as_ref()?;
+        if *generation != self.settings.data_generation {
+            return None;
         }
-        let tab = self.picker.tab.clone().or_else(|| self.composer_provider());
-        let Some(tab) = tabs.iter().find(|entry| Some(&entry.id) == tab.as_ref()) else {
-            return Vec::new();
+        Some(ModelRowsSource {
+            target: self.file_tab_scope(),
+            revision: self.composer_catalog().revision,
+            input_generation: self.picker.input_generation,
+            prefs: prefs.clone(),
+            filter: self.model_filter(self.composer_provider_tabs()),
+        })
+    }
+
+    fn model_rows_current(&self, rows: &Arc<Vec<PickerRow>>) -> bool {
+        Arc::ptr_eq(rows, &self.picker.rows)
+            && self.picker.model_source.as_ref().is_some_and(|source| {
+                self.model_rows_source().as_ref() == Some(source)
+            })
+            && self.picker.model_job.is_none()
+    }
+
+    fn current_model_rows(&self) -> Arc<Vec<PickerRow>> {
+        if self.model_rows_current(&self.picker.rows) {
+            self.picker.rows.clone()
+        } else {
+            Arc::default()
+        }
+    }
+
+    pub(super) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.model_rows_source() else {
+            self.picker.model_job = None;
+            self.picker.model_source = None;
+            return;
         };
-        let mut rows = self.visible_models(tab, prefs);
-        rows.sort_by_key(|row| !row.favorite);
-        let mut groups: Vec<(String, Vec<ModelRow>)> = Vec::new();
-        let mut ungrouped = Vec::new();
-        for row in rows {
-            if let Some(group) = model_group(&row.model, &row.provider).filter(|_| !row.favorite) {
-                if let Some((_, models)) = groups.iter_mut().find(|(name, _)| name == group) {
-                    models.push(row);
-                } else {
-                    groups.push((group.to_string(), vec![row]));
+        if self.picker.model_source.as_ref() == Some(&source) {
+            return;
+        }
+        let catalog = self.picker.model_catalog.as_ref().filter(|(remote, revision, _)| {
+            remote == &source.filter.remote && *revision == source.revision
+        }).map_or_else(|| Arc::new(self.composer_catalog().clone()), |(_, _, catalog)| catalog.clone());
+        self.picker.model_catalog = Some((source.filter.remote.clone(), source.revision, catalog.clone()));
+        let debounce = !source.filter.query.is_empty()
+            && self.picker.model_source.as_ref().is_none_or(|old| old.filter.query != source.filter.query);
+        self.picker.model_source = self.model_rows_source();
+        self.picker.model_job = Some(cx.spawn(async move |root, cx| {
+            let executor = cx.background_executor().clone();
+            if debounce {
+                executor.timer(Duration::from_millis(40)).await;
+            }
+            let ((favorites, rows), source) = executor.spawn(async move {
+                (source.filter.rows(&catalog, &source.prefs), source)
+            }).await;
+            let _ = root.update(cx, |root, cx| {
+                if root.model_rows_source().as_ref() != Some(&source) {
+                    // The inputs can change before the next render schedules their replacement.
+                    if root.picker.model_source.as_ref() == Some(&source) {
+                        root.picker.model_source = None;
+                        root.picker.model_job = None;
+                        cx.notify();
+                    }
+                    return;
                 }
-            } else {
-                ungrouped.push(PickerRow::Model(row));
-            }
-        }
-        for (name, models) in groups {
-            let expanded = self.picker.expanded.contains(&name);
-            ungrouped.push(PickerRow::Group(name, expanded, models.len()));
-            if expanded {
-                ungrouped.extend(models.into_iter().map(PickerRow::Model));
-            }
-        }
-        ungrouped
+                if root.picker.auto_favorites {
+                    root.picker.auto_favorites = false;
+                    root.picker.favorites = favorites;
+                    if favorites {
+                        root.picker.tab = None;
+                    }
+                }
+                let selected = root.picker.highlight.and_then(|index| root.picker.rows.get(index));
+                root.picker.highlight = selected.and_then(|old| rows.iter().position(|row| match (old, row) {
+                    (PickerRow::Model(a), PickerRow::Model(b)) => a.provider == b.provider && a.model.id == b.model.id,
+                    (PickerRow::Group(a, ..), PickerRow::Group(b, ..)) => a == b,
+                    _ => false,
+                }));
+                root.picker.model_source = root.model_rows_source();
+                let rows = Arc::new(rows);
+                root.picker.rows = rows.clone();
+                root.picker.model_job = None;
+                if std::mem::take(&mut root.picker.focus_effort_pending) {
+                    root.focus_model_effort(&rows);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    #[cfg(test)]
+    fn picker_rows(&self, tabs: &[ProviderTab], prefs: &ModelPrefs) -> Vec<PickerRow> {
+        self.model_filter(tabs.to_vec()).rows(self.composer_catalog(), prefs).1
+    }
+
+    #[cfg(test)]
+    fn visible_models(&self, tab: &ProviderTab, prefs: &ModelPrefs) -> Vec<ModelRow> {
+        self.model_filter(Vec::new()).visible_models(self.composer_catalog(), tab, prefs)
     }
 
     pub(crate) fn focus_composer(&mut self) {
         if self.composer_menu == Some(ComposerMenu::Folder) {
             self.picker.folder = FolderBrowser::default();
         }
+        self.picker.model_job = None;
+        self.picker.model_source = None;
         self.composer_menu = None;
         self.focus = Focus::Composer;
     }
@@ -746,18 +1083,8 @@ impl RootView {
         self.picker = Picker::default();
         if menu == ComposerMenu::Model {
             self.picker.tab = self.composer_provider();
-            if self.new_composer() {
-                let prefs = model_prefs::load();
-                self.picker.favorites = !prefs.favorites.is_empty()
-                    && self.composer_provider_tabs().iter().any(|tab| {
-                        self.visible_models(tab, &prefs)
-                            .iter()
-                            .any(|row| row.favorite)
-                    });
-                if self.picker.favorites {
-                    self.picker.tab = None;
-                }
-            }
+            self.settings.data_generation += 1;
+            self.picker.auto_favorites = self.new_composer();
             if let Some(group) = self.current_model().zip(self.composer_provider())
                 .and_then(|(model, provider)| model_group(model, &provider))
             {
@@ -781,6 +1108,8 @@ impl RootView {
     }
 
     fn browse_provider(&mut self, provider: Option<ProviderId>) {
+        self.picker.input_generation += 1;
+        self.picker.auto_favorites = false;
         self.picker.favorites = provider.is_none();
         self.picker.tab = provider;
         self.picker.query.clear();
@@ -794,6 +1123,7 @@ impl RootView {
     fn activate_model_row(&mut self, index: usize, row: PickerRow) -> bool {
         match row {
             PickerRow::Group(name, expanded, _) => {
+                self.picker.input_generation += 1;
                 if expanded {
                     self.picker.expanded.remove(&name);
                 } else {
@@ -906,6 +1236,7 @@ impl RootView {
         if self.composer_menu == Some(ComposerMenu::Folder) {
             self.picker.folder.edit_query();
         }
+        self.picker.input_generation += 1;
         self.picker.query = query;
         self.picker.selected_all = false;
         self.picker.highlight = None;
@@ -1013,7 +1344,7 @@ impl RootView {
             .and_then(|number| number.parse::<usize>().ok())
             .filter(|number| (1..=9).contains(number))
         {
-            let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+            let rows = self.current_model_rows();
             if let Some(index) = jump_row(&rows, number) {
                 self.activate_model_row(index, rows[index].clone());
                 self.picker.scroll.scroll_to_item(index, ScrollStrategy::Center);
@@ -1027,7 +1358,7 @@ impl RootView {
                 _ => return false,
             },
             PickerFocus::Effort => {
-                let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+                let rows = self.current_model_rows();
                 let target = self.picker_effort_model(&rows);
                 let efforts = target.map_or(&[][..], |(_, row)| row.model.efforts.as_slice());
                 match key {
@@ -1062,7 +1393,7 @@ impl RootView {
                 }
                 "up" | "down" | "enter" | "right" | "tab" => {
                     let rows =
-                        self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
+                        self.current_model_rows();
                     let index = self.picker.highlight.filter(|index| *index < rows.len());
                     match key {
                         "up" | "down" if !rows.is_empty() => {
@@ -1110,6 +1441,7 @@ impl RootView {
             self.focus_composer();
             return Ok(());
         }
+        self.attachment_jobs.reset();
         self.cancel_queue_edit();
         self.close_overlays();
         self.find.close();
@@ -1157,11 +1489,13 @@ impl RootView {
                 }
             }
         }
+        let default_permission = self.frame_data().default_permission.clone();
+        let waiting_default_permission = !use_saved_model && default_permission.is_none();
         let (model, effort, permission) = if let Some(saved) = saved.filter(|_| use_saved_model) {
             provider = saved.provider.clone();
             (saved.model.clone(), saved.effort.clone(), saved.permission.clone())
         } else {
-            (old_model, old_effort, hisyocode_core::defaults::load(&hisyocode_core::sys::home_dir()).permission_mode())
+            (old_model, old_effort, default_permission.unwrap_or(PermissionMode::Supervised))
         };
         if open {
             self.composer.set_draft("");
@@ -1170,6 +1504,7 @@ impl RootView {
         self.new_thread = FreshThread {
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
+            waiting_default_permission,
             ..FreshThread::default()
         };
         self.composer.set_model(model);
@@ -1202,10 +1537,12 @@ impl RootView {
     }
 
     pub(crate) fn close_new_thread(&mut self) {
+        self.attachment_jobs.reset();
         if let Some(previous) = self.new_thread.previous_composer.take() {
             self.composer = previous;
         }
         self.new_thread.open = false;
+        self.new_thread.waiting_default_permission = false;
         if let Some(key) = self.displayed_key() {
             self.restore_failed_fresh_draft(&key);
         }
@@ -1670,8 +2007,11 @@ impl RootView {
         if self.composer_menu != Some(ComposerMenu::Model) {
             self.toggle_composer_menu(ComposerMenu::Model);
         }
-        let rows = self.picker_rows(&self.composer_provider_tabs(), &model_prefs::load());
-        self.focus_model_effort(&rows);
+        if self.model_rows_current(&self.picker.rows) {
+            self.focus_model_effort(&self.picker.rows.clone());
+        } else {
+            self.picker.focus_effort_pending = true;
+        }
     }
 }
 
@@ -1705,6 +2045,106 @@ mod tests {
     use super::*;
     use hisyocode_core::agent::FakeScript;
     use hisyocode_core::model_catalog::{ModelList, ModelState};
+
+    fn complete_model_picker_fixture(root: &mut RootView, prefs: ModelPrefs) {
+        root.refresh.frame.model_prefs = Some((root.settings.data_generation, Arc::new(prefs)));
+        let source = root.model_rows_source().unwrap();
+        let (_, rows) = source.filter.rows(root.composer_catalog(), &source.prefs);
+        root.picker.model_source = Some(source);
+        root.picker.rows = Arc::new(rows);
+    }
+
+    #[test]
+    fn attachment_jobs_apply_in_request_order_and_do_not_touch_a_replaced_draft() {
+        let target = |epoch| AttachmentTarget {
+            scope: super::super::file_preview::FileTabScope::Unselected,
+            location: Location::Native, remote: None, epoch, queue_edit: None,
+        };
+        let make = |name: &str| AttachmentResult {
+            attachments: vec![Attachment { path: name.into(), bytes: 1 }],
+            ..Default::default()
+        };
+        let mut jobs = AttachmentJobs::default();
+        let first = jobs.begin(target(1));
+        let second = jobs.begin(target(1));
+        assert!(jobs.finish(second, &target(1), make("second")).is_empty());
+        let ordered = jobs.finish(first, &target(1), make("first"));
+        assert_eq!(ordered.into_iter().map(|outcome| outcome.attachments[0].path.clone()).collect::<Vec<_>>(),
+            [PathBuf::from("first"), PathBuf::from("second")]);
+        let previous = jobs.begin(target(1));
+        let current = jobs.begin(target(2));
+        assert!(jobs.finish(previous, &target(2), make("obsolete")).is_empty());
+        let outcome = jobs.finish(current, &target(2), make("current"));
+        assert_eq!(outcome[0].attachments[0].path, PathBuf::from("current"));
+    }
+
+    #[gpui::test]
+    fn send_waits_for_earlier_attachment_validation(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("instruction.txt");
+        std::fs::write(&path, "detail").unwrap();
+        let view = cx.new(|_| {
+            let row = super::super::tests::session("attach-and-send", "添付", TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.composer.set_draft("添付を読んでください");
+            root
+        });
+        view.update(cx, |root, cx| {
+            let path = path.clone();
+            root.schedule_attachment(cx, move || RootView::check_attachment_paths(vec![path], true, false));
+            root.dispatch("composer.send").unwrap();
+            assert!(root.queue_items().is_empty());
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            let items = root.queue_items();
+            assert_eq!(items.len(), 1);
+            assert!(items[0].text.contains(path.to_str().unwrap()));
+            assert!(root.composer.attachments.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn model_picker_only_activates_rows_from_the_current_query(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor();
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            catalog(&mut root, "codex", Location::Native, vec![
+                model("first-model", "First Model", true),
+                model("second-model", "Second Model", false),
+            ]);
+            root.open_model_picker();
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.set_picker_query("first".into());
+            root.sync_settings_data(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| root.sync_model_picker(cx));
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        let old = view.update(cx, |root, cx| {
+            let rows = root.current_model_rows();
+            assert_eq!(rows.len(), 1);
+            root.set_picker_query("second".into());
+            assert!(!root.model_rows_current(&rows));
+            root.handle_key("ctrl-1").unwrap();
+            assert!(root.composer.model.is_none());
+            root.sync_model_picker(cx);
+            rows
+        });
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert!(!root.model_rows_current(&old));
+            root.handle_key("ctrl-1").unwrap();
+            assert_eq!(root.composer.model.as_deref(), Some("second-model"));
+        });
+    }
 
     fn model(id: &str, name: &str, is_default: bool) -> Model {
         Model {
@@ -1920,6 +2360,7 @@ mod tests {
         assert_eq!(root.picker.tab.as_ref(), Some(&opencode));
         assert_eq!(root.composer_provider().as_ref(), Some(&codex));
         root.type_text("opencode");
+        complete_model_picker_fixture(&mut root, ModelPrefs::default());
         root.handle_key("ctrl-1").unwrap();
         assert_eq!(root.composer_provider().as_ref(), Some(&opencode));
         assert_eq!(root.focus, Focus::Composer);
@@ -1968,6 +2409,7 @@ mod tests {
         ]);
         root.open_model_picker();
         root.browse_provider(Some(ProviderId("codex".into())));
+        complete_model_picker_fixture(&mut root, ModelPrefs::default());
         root.handle_key("down").unwrap();
         root.handle_key("enter").unwrap();
         assert_eq!(root.composer_menu, Some(ComposerMenu::Model));
@@ -1986,6 +2428,7 @@ mod tests {
         };
         assert_eq!(preview(&root), ("gpt-6-sol".into(), codex_levels.map(str::to_owned).to_vec()));
         root.browse_provider(Some(claude));
+        complete_model_picker_fixture(&mut root, ModelPrefs::default());
         assert_eq!(preview(&root), ("opus".into(), opus_levels.map(str::to_owned).to_vec()));
         assert_eq!(root.current_model_id().as_deref(), Some("gpt-6-sol"));
         root.handle_key("enter").unwrap();
@@ -2024,6 +2467,7 @@ mod tests {
         );
         root.toggle_composer_menu(ComposerMenu::Model);
         let provider = ProviderId("codex".into());
+        root.browse_provider(Some(provider.clone()));
         let mut prefs = ModelPrefs::default();
         prefs
             .favorites
@@ -2338,6 +2782,7 @@ mod tests {
         root.select_browser_folder(folder.to_str().unwrap().to_owned());
         assert!(root.live.threads.is_empty());
         root.toggle_composer_menu(ComposerMenu::Model);
+        complete_model_picker_fixture(&mut root, ModelPrefs::default());
         root.composer.set_draft("選択中は送らない");
         root.handle_key("ctrl-enter").unwrap();
         assert!(root.live.threads.is_empty());

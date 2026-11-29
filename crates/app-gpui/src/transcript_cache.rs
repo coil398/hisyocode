@@ -13,6 +13,7 @@ use crate::{
 };
 
 type MessageKey = (u32, usize);
+pub(crate) type SearchText = HashMap<MessageKey, Arc<Message>>;
 
 pub(crate) struct Message {
     pub source: Arc<str>,
@@ -29,7 +30,7 @@ struct Deferred {
 pub(crate) struct MarkdownCache {
     thread: Option<ThreadKey>,
     generation: u64,
-    models: HashMap<MessageKey, Arc<Message>>,
+    models: Arc<SearchText>,
     busy: bool,
     mono: OnceCell<SharedString>,
 }
@@ -73,7 +74,7 @@ impl MarkdownCache {
         if self.thread.as_ref() != Some(&thread) {
             self.thread = Some(thread);
             self.generation += 1;
-            self.models.clear();
+            self.models = Arc::default();
             // At most one background batch even when switching threads during a parse.
         }
         Frame {
@@ -87,20 +88,21 @@ impl MarkdownCache {
     pub(crate) fn retain_turns(&mut self, keep: impl Fn(u32) -> bool) {
         if self.models.keys().any(|&(turn, _)| !keep(turn)) {
             self.generation += 1;
-            self.models.retain(|&(turn, _), _| keep(turn));
+            Arc::make_mut(&mut self.models).retain(|&(turn, _), _| keep(turn));
         }
     }
 
-    pub(crate) fn display_text(
-        &self,
-        thread: &ThreadKey,
-        key: MessageKey,
-        source: &str,
-    ) -> Option<&str> {
-        if self.thread.as_ref() != Some(thread) {
-            return None;
-        }
-        let model = self.models.get(&key)?;
+    pub(crate) fn search_text(&self, thread: &ThreadKey) -> Option<Arc<SearchText>> {
+        (self.thread.as_ref() == Some(thread)).then(|| self.models.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display_text(&self, thread: &ThreadKey, key: MessageKey, source: &str) -> Option<&str> {
+        (self.thread.as_ref() == Some(thread)).then(|| Self::search_display_text(&self.models, key, source)).flatten()
+    }
+
+    pub(crate) fn search_display_text<'a>(models: &'a SearchText, key: MessageKey, source: &str) -> Option<&'a str> {
+        let model = models.get(&key)?;
         (*model.source == *source).then_some(&model.document.plain)
     }
 
@@ -127,7 +129,7 @@ impl MarkdownCache {
             frame.parses -= 1;
             frame.changed = true;
             let message = build(source.into());
-            self.models.insert(key, message.clone());
+            Arc::make_mut(&mut self.models).insert(key, message.clone());
             return Some(message);
         }
         if !self.busy && frame.deferred.len() < 8 {
@@ -184,7 +186,7 @@ impl MarkdownCache {
                             _ => false,
                         };
                         if unchanged {
-                            cache.models.insert(key, message);
+                            Arc::make_mut(&mut cache.models).insert(key, message);
                         }
                     }
                 }

@@ -17,6 +17,52 @@ pub struct Attachment {
     pub bytes: u64,
 }
 
+impl Attachment {
+    pub(crate) fn read(path: &Path, images_supported: bool) -> Result<Self, String> {
+        if !images_supported && is_image(path) {
+            return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
+        }
+        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがない".to_string())?;
+        if !meta.is_file() {
+            return Err("添付はファイルのみ".into());
+        }
+        let bytes = meta.len();
+        if bytes > ATTACH_MAX_BYTES {
+            return Err("添付が大きすぎる".into());
+        }
+        Ok(Self { path: path.to_path_buf(), bytes })
+    }
+
+    pub(crate) fn save_image(
+        home: &Path, format: gpui::ImageFormat, bytes: Vec<u8>, images_supported: bool,
+    ) -> Result<Self, String> {
+        let _span = hisyocode_core::dlog::slow("composer.clipboard.save");
+        if !images_supported {
+            return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
+        }
+        let extension = match format {
+            gpui::ImageFormat::Svg => "svg",
+            format => format.mime_type().trim_start_matches("image/"),
+        };
+        if bytes.is_empty() {
+            return Err("画像が空".into());
+        }
+        if bytes.len() as u64 > ATTACH_MAX_BYTES {
+            return Err("画像が大きすぎる".into());
+        }
+        let dir = home.join(".hisyocode").join("attachments");
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map_err(|err| err.to_string())?.as_nanos();
+        let path = dir.join(format!("clipboard-{}-{clock}.{extension}", std::process::id()));
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+        std::fs::write(&path, &bytes).map_err(|err| err.to_string())?;
+        hisyocode_core::dlog::kv("composer.clipboard_image", &[
+            ("format", extension), ("bytes", &bytes.len().to_string()),
+        ]);
+        Ok(Self { path, bytes: bytes.len() as u64 })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptStash {
     pub draft: String,
@@ -35,6 +81,7 @@ pub struct Composer {
     history_index: Option<usize>,
     stash: Option<String>,
     prompt_stash: Option<PromptStash>,
+    pub(crate) attachment_epoch: u64,
 }
 
 impl Default for Composer {
@@ -50,6 +97,7 @@ impl Default for Composer {
             history_index: None,
             stash: None,
             prompt_stash: None,
+            attachment_epoch: 0,
         }
     }
 }
@@ -77,77 +125,16 @@ impl Composer {
         self.stash = None;
     }
 
+    #[cfg(test)]
     pub fn attach(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
-        let path = path.as_ref();
-        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがない".to_string())?;
-        if !meta.is_file() {
-            return Err("添付はファイルのみ".into());
-        }
-        let bytes = meta.len();
-        if bytes > ATTACH_MAX_BYTES {
-            return Err("添付が大きすぎる".into());
-        }
-        if self.attachments.iter().any(|item| item.path == path) {
-            return Ok(());
-        }
-        self.attachments.push(Attachment {
-            path: path.to_path_buf(),
-            bytes,
-        });
+        self.apply_attachment(Attachment::read(path.as_ref(), true)?);
         Ok(())
     }
 
-    pub(super) fn attach_file(&mut self, path: &Path, images_supported: bool) -> Result<(), String> {
-        if !images_supported && is_image(path) {
-            return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
+    pub(crate) fn apply_attachment(&mut self, attachment: Attachment) {
+        if !self.attachments.iter().any(|item| item.path == attachment.path) {
+            self.attachments.push(attachment);
         }
-        self.attach(path)
-    }
-
-    pub(super) fn attach_clipboard(
-        &mut self,
-        home: &Path,
-        item: &gpui::ClipboardItem,
-        images_supported: bool,
-    ) -> Result<bool, String> {
-        let Some(image) = item.entries().iter().find_map(|entry| match entry {
-            gpui::ClipboardEntry::Image(image) => Some(image),
-            _ => None,
-        }) else { return Ok(false) };
-        if !images_supported {
-            return Err(hisyocode_core::agent::IMAGE_UNSUPPORTED.into());
-        }
-        let extension = match image.format {
-            gpui::ImageFormat::Svg => "svg",
-            format => format.mime_type().trim_start_matches("image/"),
-        };
-        if image.bytes.is_empty() {
-            return Err("画像が空".into());
-        }
-        if image.bytes.len() as u64 > ATTACH_MAX_BYTES {
-            return Err("画像が大きすぎる".into());
-        }
-        let dir = home.join(".hisyocode").join("attachments");
-        let clock = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map_err(|err| err.to_string())?.as_nanos();
-        let path = dir.join(format!("clipboard-{}-{clock}.{extension}", std::process::id()));
-        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-        std::fs::write(&path, &image.bytes).map_err(|err| err.to_string())?;
-        self.attach(path)?;
-        hisyocode_core::dlog::kv("composer.clipboard_image", &[
-            ("format", extension), ("bytes", &image.bytes.len().to_string()),
-        ]);
-        Ok(true)
-    }
-
-    pub(super) fn attach_dropped_images(&mut self, paths: &[PathBuf]) -> Result<(), String> {
-        let mut result = Ok(());
-        for path in paths.iter().filter(|path| is_image(path)) {
-            if let Err(error) = self.attach(path) {
-                result = Err(error);
-            }
-        }
-        result
     }
 
     pub fn detach(&mut self, path: &Path) {
@@ -287,6 +274,7 @@ impl Composer {
         }
         self.draft.clear();
         self.attachments.clear();
+        self.attachment_epoch += 1;
         self.history_index = None;
         self.stash = None;
         Ok(message)
@@ -357,6 +345,7 @@ impl Composer {
         });
         self.draft.clear();
         self.attachments.clear();
+        self.attachment_epoch += 1;
         self.history_index = None;
         Ok(())
     }
@@ -373,6 +362,7 @@ impl Composer {
         }
         self.draft = stashed.draft;
         self.attachments = stashed.attachments;
+        self.attachment_epoch += 1;
         self.history_index = None;
         Ok(())
     }
@@ -443,7 +433,7 @@ impl Composer {
             }))
             .on_drop(cx.listener(|root, paths: &gpui::ExternalPaths, _, cx| {
                 if root.composer_supports_images() {
-                    root.last_error = root.composer.attach_dropped_images(paths.paths()).err();
+                    root.attach_dropped_images(paths.paths(), cx);
                 }
                 root.focus_composer();
                 cx.notify();
@@ -481,7 +471,7 @@ impl Composer {
     }
 }
 
-fn is_image(path: &Path) -> bool {
+pub(crate) fn is_image(path: &Path) -> bool {
     hisyocode_core::agent::mime_of(path).is_some()
 }
 
@@ -655,13 +645,15 @@ mod tests {
         let mut composer = Composer::new();
         composer.set_draft("既存の入力");
         let text = gpui::ClipboardItem::new_string("貼り付ける文字".into());
-        assert!(!composer.attach_clipboard(&home, &text, true).unwrap());
+        assert!(text.entries().iter().all(|entry| !matches!(entry, gpui::ClipboardEntry::Image(_))));
         assert_eq!(text.text().as_deref(), Some("貼り付ける文字"));
-        assert!(composer.attach_clipboard(&home, &gpui::ClipboardItem::new_image(&image), true).unwrap());
+        composer.apply_attachment(Attachment::save_image(&home, image.format, image.bytes.clone(), true).unwrap());
         let pasted = composer.image_paths()[0].clone();
         assert!(pasted.starts_with(home.join(".hisyocode/attachments")));
         assert_eq!(std::fs::read(&pasted).unwrap(), image.bytes);
-        composer.attach_dropped_images(&[drop_image.clone(), drop_text]).unwrap();
+        for path in [drop_image.clone(), drop_text].iter().filter(|path| is_image(path)) {
+            composer.apply_attachment(Attachment::read(path, true).unwrap());
+        }
         assert_eq!(composer.prompt_text(), "既存の入力");
         assert_eq!(composer.image_paths(), [pasted.clone(), drop_image.clone()]);
         composer.detach(&pasted);
@@ -672,14 +664,13 @@ mod tests {
     fn unsupported_provider_rejects_images_but_keeps_file_and_text_input() {
         let home = std::env::temp_dir();
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
-        let clipboard = gpui::ClipboardItem::new_image(&image);
         let file = temp_file("provider-note.txt", b"text");
         let hint = hisyocode_core::agent::IMAGE_UNSUPPORTED;
         let mut composer = Composer::new();
-        assert_eq!(composer.attach_clipboard(&home, &clipboard, false), Err(hint.into()));
-        assert_eq!(composer.attach_file(Path::new("shot.png"), false), Err(hint.into()));
+        assert_eq!(Attachment::save_image(&home, image.format, image.bytes, false), Err(hint.into()));
+        assert_eq!(Attachment::read(Path::new("shot.png"), false), Err(hint.into()));
         assert!(composer.attachments.is_empty());
-        composer.attach_file(&file, false).unwrap();
+        composer.apply_attachment(Attachment::read(&file, false).unwrap());
         assert!(composer.image_paths().is_empty());
         assert!(composer.prompt_text().contains("provider-note.txt"));
         std::fs::remove_file(file).unwrap();

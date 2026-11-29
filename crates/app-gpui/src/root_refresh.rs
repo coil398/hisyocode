@@ -21,8 +21,7 @@ pub(super) struct RefreshState {
     history: Option<WindowedHistory>,
     window: Range<usize>,
     history_selected: bool,
-    palette_history: Option<(String, bool)>,
-    palette_history_busy: bool,
+    palette_history: Option<(u64, u64)>,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_price_busy: bool,
@@ -114,8 +113,8 @@ struct OwnedEntry {
 struct WindowedHistory {
     key: ThreadKey,
     stubs: BTreeMap<usize, TurnStub>,
-    query: hisyocode_core::search::Query,
-    archived_hits: Vec<hisyocode_core::search::SessionHit>,
+    find_query: String,
+    archived_hits: Arc<[hisyocode_core::search::SessionHit]>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -212,6 +211,8 @@ pub(crate) struct FrameData {
     pub comments: Vec<diff_comments::DiffComment>,
     pub key_bindings: keys::UserKeys,
     pub settings: crate::settings::PanelData,
+    pub model_prefs: Option<(u64, Arc<ModelPrefs>)>,
+    pub default_permission: Option<hisyocode_core::session::PermissionMode>,
 }
 
 impl RootView {
@@ -270,6 +271,9 @@ impl RootView {
         let selected = self.selected_key();
         let mut old = std::mem::replace(&mut self.list, next);
         self.refresh.revision += 1;
+        if self.palette.open && self.palette.argument.is_none() {
+            self.palette.invalidate_search();
+        }
         self.reconcile_owned_list();
         if let Some(key) = selected {
             if let Some(index) = self.list.index_of(&key) {
@@ -372,17 +376,27 @@ impl RootView {
         (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
     }
 
-    pub(super) fn archived_find_hits(&mut self) -> &[hisyocode_core::search::SessionHit] {
-        let Some(history) = &self.refresh.history else { return &[] };
+    pub(crate) fn find_target(&self) -> Option<(ThreadKey, u64)> {
+        let session = self.list.selected_session().filter(|_| {
+            self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
+        })?;
+        Some((ThreadKey::of(session), self.refresh.revision))
+    }
+
+    pub(crate) fn archived_find_hits(&mut self) -> Arc<[hisyocode_core::search::SessionHit]> {
+        let Some(history) = &self.refresh.history else { return Arc::default() };
         if !self.find.open || self.list.selected_session().is_none_or(|session| ThreadKey::of(session) != history.key) {
-            return &[];
+            return Arc::default();
         }
-        let query = hisyocode_core::search::Query::parse(&self.find.query);
-        if query != history.query && !query.terms.is_empty() {
+        let query = self.find.query.trim();
+        if query.is_empty() {
+            return Arc::default();
+        }
+        if query != history.find_query {
             self.refresh.detail = None;
-            return &[];
+            return Arc::default();
         }
-        if query.terms.is_empty() { &[] } else { &history.archived_hits }
+        history.archived_hits.clone()
     }
 
     pub(super) fn request_history_window(&mut self, window: Range<usize>, cx: &mut Context<Self>) {
@@ -442,40 +456,82 @@ impl RootView {
         self.refresh.home.as_deref()
     }
 
-    pub(super) fn refresh_palette_history(&mut self, cx: &mut Context<Self>) {
-        if !self.palette.open || self.palette.argument.is_some() || self.palette.query.trim().is_empty() {
-            self.refresh.palette_history = None;
+    pub(crate) fn refresh_palette_history(&mut self, cx: &mut Context<Self>) {
+        if !self.palette.open || self.palette.argument.is_some() {
             return;
         }
-        let Some(home) = self.owned_history_home().map(Path::to_owned) else { return };
-        let query = (self.palette.query.clone(), self.palette.threads_only);
-        if self.refresh.palette_history_busy || self.refresh.palette_history.as_ref() == Some(&query) {
+        if self.refresh.palette_history.is_some_and(|(generation, revision)|
+            generation == self.palette.generation && revision != self.refresh.revision)
+        {
+            self.palette.invalidate_search();
+        }
+        let generation = self.palette.generation;
+        let revision = self.refresh.revision;
+        if self.refresh.palette_history == Some((generation, revision)) {
             return;
         }
-        self.refresh.palette_history_busy = true;
-        self.refresh.palette_history = Some(query.clone());
-        let (mut palette, sessions, now_ms, store) = (
-            self.palette.clone(), self.list.sessions.clone(), self.sidebar.now_ms, self.sidebar.store.clone(),
-        );
-        cx.spawn(async move |this, cx| {
-            let items = cx.background_executor().spawn(async move {
-                palette.refresh_with(&sessions, now_ms, Some(&store), |session| {
+        self.refresh.palette_history = Some((generation, revision));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.palette.cancelled = Some(cancelled.clone());
+        self.palette.job = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+            let Ok(Some((query, threads_only, sessions, now_ms, store, home, shortcut_focus))) = this.update(cx, |root, _| {
+                if !root.palette.open || root.palette.generation != generation || root.refresh.revision != revision {
+                    return None;
+                }
+                Some((
+                    root.palette.query.clone(), root.palette.threads_only, root.list.sessions.clone(),
+                    root.sidebar.now_ms, root.sidebar.store.clone(),
+                    root.owned_history_home().filter(|_| !root.palette.query.trim().is_empty()).map(Path::to_owned),
+                    root.palette.shortcut_focus,
+                ))
+            }) else { return };
+            let archived = home.is_some();
+            let worker = cx.background_executor().clone();
+            let (items, shortcuts, inputs) = worker.spawn(async move {
+                let mut items = crate::palette::collect_with(&query, &sessions, now_ms, Some(&store), |_| None);
+                if threads_only {
+                    items.retain(|item| item.thread_key.is_some());
+                }
+                let shortcuts = shortcut_focus.map(keys::shortcut_labels);
+                (items, shortcuts, (query, sessions, store, home))
+            }).await;
+            let applied = this.update(cx, |root, cx| {
+                if root.refresh.revision == revision && root.palette.apply(generation, items) {
+                    if let Some(shortcuts) = shortcuts {
+                        root.palette_shortcuts = shortcuts;
+                        root.palette.shortcut_focus = None;
+                    }
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }).unwrap_or(false);
+            if !archived || !applied {
+                return;
+            }
+            let (query, sessions, store, home) = inputs;
+            let items = worker.spawn(async move {
+                let _span = hisyocode_core::dlog::slow("palette.history");
+                let home = home.expect("archived palette search has a home");
+                let mut items = crate::palette::collect_with(&query, &sessions, now_ms, Some(&store), |session| {
+                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        return None;
+                    }
                     session_list::load_thread(&home, &session.id.0, None)
                 });
-                palette.items
+                if threads_only {
+                    items.retain(|item| item.thread_key.is_some());
+                }
+                items
             }).await;
             let _ = this.update(cx, |root, cx| {
-                root.refresh.palette_history_busy = false;
-                if root.palette.open && root.palette.argument.is_none()
-                    && root.palette.query == query.0 && root.palette.threads_only == query.1
-                {
-                    let selected = root.palette.selected_item().and_then(|item| items.iter().position(|found| found.id == item.id));
-                    root.palette.items = items;
-                    root.palette.selected = selected.unwrap_or(0);
+                if root.refresh.revision == revision && root.palette.apply(generation, items) {
+                    cx.notify();
                 }
-                cx.notify();
             });
-        }).detach();
+        }));
     }
 
     pub(super) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
@@ -530,7 +586,7 @@ impl RootView {
         ));
         let session = histories.is_none().then(|| session.clone());
         let supervisor = self.live.supervisor_handle();
-        let query = hisyocode_core::search::Query::parse(if self.find.open { &self.find.query } else { "" });
+        let find_query = if self.find.open { self.find.query.trim().to_owned() } else { String::new() };
         let background_key = key.clone();
         let prices = self.refresh.prices.clone();
         let thresholds = self.refresh.thresholds.clone();
@@ -552,7 +608,8 @@ impl RootView {
                             hisyocode_core::dlog::err("app.owned.window", &error);
                             return None;
                         }
-                        let archived_hits = entry.history.search_archived(query.clone()).unwrap_or_else(|error| {
+                        let query = hisyocode_core::search::Query::parse(&find_query);
+                        let archived_hits = entry.history.search_archived(query).unwrap_or_else(|error| {
                             hisyocode_core::dlog::err("app.owned.find", &error);
                             Vec::new()
                         });
@@ -560,7 +617,7 @@ impl RootView {
                         let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                         let usage = (!is_agy && session.parent.is_none())
                             .then(|| entry.history.thread_usage());
-                        Some(((session, WindowedHistory { key: background_key, stubs, query, archived_hits }), usage))
+                        Some(((session, WindowedHistory { key: background_key, stubs, find_query, archived_hits: archived_hits.into() }), usage))
                     });
                     let (detail, replay_usage) = loaded.map_or((None, None), |(detail, usage)| (Some(detail), usage));
                     let Some(session) = detail.as_ref().map(|(session, _)| session).or(session.as_ref()) else {
@@ -681,6 +738,37 @@ impl RootView {
         .detach();
     }
 
+    fn settings_request(&self) -> Option<crate::settings::PanelRequest> {
+        if !self.settings.open {
+            return None;
+        }
+        let page = self.settings.page();
+        Some(crate::settings::PanelRequest {
+            generation: self.settings.data_generation,
+            page,
+            cwd: self.settings_project_path(),
+            share_url: (page == crate::settings::Page::Connection)
+                .then(|| self.settings.share_url().map(str::to_owned)).flatten(),
+            data_revision: if page == crate::settings::Page::Data {
+                (self.refresh.revision, self.usage_page.data_revision, self.models.revision)
+            } else {
+                (0, 0, 0)
+            },
+        })
+    }
+
+    pub(super) fn sync_settings_data(&mut self, cx: &mut Context<Self>) {
+        let panel = self.settings_request();
+        let reload_panel = panel.is_some() && self.refresh.frame.settings.request != panel;
+        let reload_models = self.composer_menu == Some(ComposerMenu::Model)
+            && self.refresh.frame.model_prefs.as_ref().is_none_or(|(generation, _)| {
+                *generation != self.settings.data_generation
+            });
+        if reload_panel || reload_models || self.refresh.frame.default_permission.is_none() && (self.empty_composer() || self.new_thread.open) {
+            self.refresh_frame(cx);
+        }
+    }
+
     pub(crate) fn refresh_frame(&mut self, cx: &mut Context<Self>) {
         if self.refresh.frame_busy {
             return;
@@ -696,13 +784,19 @@ impl RootView {
             .list
             .selected_session()
             .and_then(|session| session.cwd.clone());
-        let settings_open = self.settings.open;
-        let settings_cwd = settings_open.then(|| self.settings_project_path()).flatten();
+        let request = self.settings_request();
+        let wants_models = request.is_some() || self.composer_menu == Some(ComposerMenu::Model);
+        let prefs_generation = self.settings.data_generation;
+        let usage = request.as_ref().filter(|request| request.page == crate::settings::Page::Data)
+            .map(|_| (self.settings_usage_input(), self.models.clone()));
+        let qr = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_qr(request));
+        let history_files = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_history_count(request));
         let project_revision = self.refresh.project_revision;
         cx.spawn(async move |this, cx| {
             let mut frame = cx
                 .background_executor()
                 .spawn(async move {
+                    let _span = hisyocode_core::dlog::slow("settings.frame.load");
                     let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut features = extra::get_in(&home);
                     resolved.apply_to(&mut features);
@@ -711,11 +805,18 @@ impl RootView {
                         .as_deref()
                         .map(|cwd| diff_comments::list(&home, cwd))
                         .unwrap_or_default();
-                    let settings = if settings_open {
-                        crate::settings::PanelData::load(&home, settings_cwd.as_deref())
-                    } else {
-                        Default::default()
-                    };
+                    let default_permission = hisyocode_core::defaults::load(&home).permission_mode();
+                    let model_prefs = wants_models.then(|| {
+                        let _span = hisyocode_core::dlog::slow("settings.model_prefs.load");
+                        (prefs_generation, Arc::new(hisyocode_core::model_prefs::load_from(&home)))
+                    });
+                    let settings = request.zip(model_prefs.as_ref()).map_or_else(Default::default, |(request, (_, prefs))| {
+                        let summary = usage.map_or_else(String::new, |(input, models)| {
+                            let _span = hisyocode_core::dlog::slow("settings.usage");
+                            input.load(&models)
+                        });
+                        crate::settings::PanelData::load(&home, request, prefs.clone(), summary, qr, history_files)
+                    });
                     FrameData {
                         features,
                         resolved: Some(resolved),
@@ -724,6 +825,8 @@ impl RootView {
                         comments,
                         key_bindings: keys::load(&home),
                         settings,
+                        model_prefs,
+                        default_permission: Some(default_permission),
                     }
                 })
                 .await;
@@ -731,6 +834,19 @@ impl RootView {
                 root.refresh.frame_busy = false;
                 if root.refresh.project_revision != project_revision {
                     frame.projects = std::mem::take(&mut root.refresh.frame.projects);
+                }
+                if frame.settings.request != root.settings_request() {
+                    frame.settings = std::mem::take(&mut root.refresh.frame.settings);
+                }
+                let previous = &mut root.refresh.frame;
+                if prefs_generation != root.settings.data_generation {
+                    frame.default_permission = previous.default_permission.take();
+                }
+                if frame.model_prefs.as_ref().is_none_or(|(generation, prefs)| {
+                    *generation != root.settings.data_generation
+                        || previous.model_prefs.as_ref().is_some_and(|(old, value)| old == generation && value == prefs)
+                }) {
+                    frame.model_prefs = previous.model_prefs.take();
                 }
                 root.refresh.frame = frame;
                 let features = &root.refresh.frame.features;
@@ -2134,6 +2250,7 @@ mod owned_watch_tests {
     #[gpui::test]
     fn scrolling_owned_history_loads_old_turns_and_evicts_them_on_return(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::TurnOutcome;
+        let clock = cx.executor();
         let home = tempfile::tempdir().unwrap();
         let id = ThreadId("h-scroll".into());
         for turn in 0..40 {
@@ -2168,6 +2285,8 @@ mod owned_watch_tests {
         let settle = |cx: &mut gpui::VisualTestContext| {
             for _ in 0..4 {
                 cx.update(|window, cx| window.draw(cx).clear());
+                cx.run_until_parked();
+                clock.advance_clock(Duration::from_millis(40));
                 cx.run_until_parked();
             }
         };
@@ -2298,7 +2417,10 @@ mod owned_watch_tests {
         let mut root = RootView::with_sessions(initial.sessions);
         root.dispatch("palette.open").unwrap();
         root.type_text("external");
-        assert!(root.palette.items.iter().all(|item| item.thread_key.is_none()));
+        let items = crate::palette::collect_with(
+            &root.palette.query, &root.list.sessions, root.sidebar.now_ms, None, |_| None,
+        );
+        assert!(items.iter().all(|item| item.thread_key.is_none()));
 
         for path in [claude, codex, child] {
             let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();

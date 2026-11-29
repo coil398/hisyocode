@@ -624,6 +624,8 @@ mod tests {
             root.load_file_view(&path).unwrap();
             cx.notify();
         });
+        draw(cx);
+        cx.run_until_parked();
         std::fs::remove_file(path).unwrap();
         draw(cx);
         let body = cx.debug_bounds("file-preview-text").unwrap().center();

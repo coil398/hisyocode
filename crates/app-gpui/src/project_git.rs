@@ -22,6 +22,7 @@ pub(super) struct ProjectGit {
     dirty: bool,
     pub(super) switching: bool,
     pub(super) picker: bool,
+    pub(super) files_revision: u64,
     pub(super) files: Option<Result<Vec<FileDiff>, String>>,
     watcher: Option<ProjectWatcher>,
     display: HashMap<(PathBuf, bool), FileDisplay>,
@@ -57,6 +58,7 @@ impl ProjectGit {
 
     fn clear_diff(&mut self) {
         self.revision += 1;
+        self.files_revision += 1;
         self.files = None;
         self.watcher = None;
         self.display.clear();
@@ -81,6 +83,7 @@ impl ProjectGit {
                 list.scroll_to(top);
             }
         }
+        self.files_revision += 1;
         self.files = Some(files);
     }
 }

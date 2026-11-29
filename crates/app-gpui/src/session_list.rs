@@ -76,12 +76,13 @@ pub struct SessionList {
     pub sessions: Vec<Session>,
     pub selected: Option<usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
-    detail: Option<(usize, Session)>,
+    detail: Option<(usize, std::sync::Arc<Session>)>,
+    pub(crate) detail_revision: u64,
 }
 
 impl SessionList {
     pub fn new(sessions: Vec<Session>) -> Self {
-        Self { sessions, selected: None, reconnectable: BTreeSet::new(), detail: None }
+        Self { sessions, selected: None, reconnectable: BTreeSet::new(), detail: None, detail_revision: 0 }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -93,12 +94,14 @@ impl SessionList {
         }
     }
 
-    pub(crate) fn take_detail(&mut self) -> Option<Session> {
+    pub(crate) fn take_detail(&mut self) -> Option<std::sync::Arc<Session>> {
+        self.detail_revision += 1;
         self.detail.take().map(|(_, detail)| detail)
     }
 
-    pub(crate) fn set_detail(&mut self, detail: Session) {
-        self.detail = self.selected.map(|index| (index, detail));
+    pub(crate) fn set_detail(&mut self, detail: impl Into<std::sync::Arc<Session>>) {
+        self.detail_revision += 1;
+        self.detail = self.selected.map(|index| (index, detail.into()));
     }
 
     pub fn selected_session(&self) -> Option<&Session> {
@@ -109,10 +112,19 @@ impl SessionList {
         }
     }
 
+    pub(crate) fn selected_snapshot(&self) -> Option<std::sync::Arc<Session>> {
+        let index = self.selected?;
+        match &self.detail {
+            Some((loaded, detail)) if *loaded == index => Some(detail.clone()),
+            _ => self.sessions.get(index).map(|session| std::sync::Arc::new(session.clone())),
+        }
+    }
+
     pub fn selected_session_mut(&mut self) -> Option<&mut Session> {
+        self.detail_revision += 1;
         let index = self.selected?;
         match &mut self.detail {
-            Some((loaded, detail)) if *loaded == index => Some(detail),
+            Some((loaded, detail)) if *loaded == index => Some(std::sync::Arc::make_mut(detail)),
             _ => self.sessions.get_mut(index),
         }
     }
