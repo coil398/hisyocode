@@ -181,7 +181,7 @@ impl RootView {
             || self.pending_confirm.is_some()
             || self.file_view.is_some()
             || self.workspace_editor.is_some()
-            || self.thread_context.is_some()
+            || self.sidebar_context.is_some()
             || self.link_menu.is_some()
             || self.thread_actions_open
             || self.thread_info_open

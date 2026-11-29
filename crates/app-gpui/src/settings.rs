@@ -1228,9 +1228,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let selected = hisyocode_core::defaults::load(&home).permission_mode();
             div().flex().flex_wrap().justify_end().gap_1()
                 .children(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
-                    let label = crate::composer::permission_label(&mode);
+                    let label = crate::composer::permission_label(None, &mode);
                     control_button(format!("settings-permission-{label}"), label, selected == mode, theme)
-                        .tooltip(crate::theme::tooltip(crate::composer::permission_description(&mode)))
+                        .tooltip(crate::theme::tooltip(crate::composer::permission_description(None, &mode)))
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_default_permission(mode.clone()).err();
                             cx.notify();

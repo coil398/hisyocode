@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hisyocode_core::agent::UsageState;
+use hisyocode_core::agent::{ProviderId, UsageState};
 use hisyocode_core::session::{PlanStep, Session};
 use hisyocode_core::threads::ThreadKey;
 
@@ -842,10 +842,14 @@ impl RootView {
     /// 作成元のプロバイダーで選べる権限。
     pub fn permission_summary(&self) -> String {
         let allowed = self.composer_permissions();
-        let names: Vec<&str> = allowed.iter().map(crate::composer::permission_label).collect();
+        let provider = self.composer_provider();
+        let provider = provider.as_ref().map(ProviderId::as_str);
+        let names: Vec<&str> = allowed.iter()
+            .map(|mode| crate::composer::permission_label(provider, mode))
+            .collect();
         let mut text = format!("選べる承認方法: {}", names.join(" / "));
         if allowed.len() == 1 {
-            text.push_str("（このプロバイダーは毎回確認）");
+            text.push_str("（このプロバイダーはこの方法のみ）");
         }
         text
     }
@@ -854,10 +858,14 @@ impl RootView {
         let allowed = self.composer_permissions();
         let mode = hisyocode_core::mode_filter::cycle(self.current_permission(), &allowed);
         self.set_composer_permission(mode);
-        let names: Vec<&str> = allowed.iter().map(crate::composer::permission_label).collect();
+        let provider = self.composer_provider();
+        let provider = provider.as_ref().map(ProviderId::as_str);
+        let names: Vec<&str> = allowed.iter()
+            .map(|mode| crate::composer::permission_label(provider, mode))
+            .collect();
         self.fill.note(format!(
             "承認方法: {}（選択可 {} 件: {}）",
-            crate::composer::permission_label(&self.current_permission()),
+            crate::composer::permission_label(provider, &self.current_permission()),
             allowed.len(),
             names.join(" / ")
         ));

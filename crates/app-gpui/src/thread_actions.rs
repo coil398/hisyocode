@@ -7,7 +7,7 @@ use hisyocode_core::handoff::{self, Budget};
 use hisyocode_core::session::TurnItem;
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 
-use super::{PendingConfirm, RootView, Theme, keys};
+use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
 
 type MenuAction = (&'static str, &'static str);
 
@@ -111,7 +111,7 @@ impl RootView {
 
     fn run_thread_menu_action(&mut self, key: &ThreadKey, command: &'static str) -> Result<(), String> {
         self.thread_actions_open = false;
-        self.thread_context = None;
+        self.sidebar_context = None;
         self.thread_submenu = None;
         if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
             return Err("スレッドが見つからない".into());
@@ -140,6 +140,7 @@ impl RootView {
                 command: "thread.rollback".into(),
                 title: "会話を巻き戻す".into(),
                 detail: "最後のターンを会話から取り除く".into(),
+                thread_keys: Vec::new(),
             });
             return Ok(());
         }
@@ -147,12 +148,17 @@ impl RootView {
     }
 
     pub(super) fn show_thread_context(&mut self, key: ThreadKey, position: Point<Pixels>) {
+        self.show_sidebar_context(SidebarContext::Thread(key), position);
+    }
+
+    pub(super) fn show_sidebar_context(&mut self, target: SidebarContext, position: Point<Pixels>) {
         self.thread_actions_open = false;
         self.thread_submenu = None;
         self.link_menu = None;
         self.composer_menu = None;
         self.project_git.picker = false;
-        self.thread_context = Some((key, position));
+        self.close_thread_info();
+        self.sidebar_context = Some((target, position));
     }
 
     pub(super) fn render_thread_actions(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -162,29 +168,41 @@ impl RootView {
             })
     }
 
-    pub(super) fn render_thread_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        div().when_some(self.thread_context.as_ref(), |layer, (key, position)| {
-            let viewport = window.viewport_size();
-            let items = self.thread_menu_items(key);
-            let groups = if items.pr.is_empty() { 1 } else { 2 };
-            let height = px((items.primary.len() + groups) as f32 * 28. + 20.);
-            let left = position.x.min(viewport.width - px(256.)).max(px(4.));
-            let open_left = left + px(520.) > viewport.width && left >= px(256.);
+        div().when_some(self.sidebar_context.as_ref(), |layer, (target, position)| {
             layer.absolute().inset_0()
-                .child(div().id("thread-context-backdrop").absolute().inset_0().occlude()
+                .child(div().id("sidebar-context-backdrop").absolute().inset_0().occlude()
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.thread_context = None;
+                        root.sidebar_context = None;
                         cx.notify();
                     }))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, _, _, cx| {
-                        root.thread_context = None;
+                        root.sidebar_context = None;
                         cx.notify();
                     })))
-                .child(div().absolute()
-                    .left(left)
-                    .top(position.y.min(viewport.height - height).max(px(4.)))
-                    .child(self.thread_menu(key, items, open_left, theme, cx)))
+                .child(match target {
+                    SidebarContext::Thread(key) => {
+                        let viewport = window.viewport_size();
+                        let items = self.thread_menu_items(key);
+                        let groups = if items.pr.is_empty() { 1 } else { 2 };
+                        let height = px((items.primary.len() + groups) as f32 * 28. + 20.);
+                        let left = position.x.min(viewport.width - px(256.)).max(px(4.));
+                        let open_left = left + px(520.) > viewport.width && left >= px(256.);
+                        div().absolute()
+                            .left(left)
+                            .top(position.y.min(viewport.height - height).max(px(4.)))
+                            .child(self.thread_menu(key, items, open_left, theme, cx))
+                    }
+                    SidebarContext::Folder(group) => div().absolute().child(
+                        gpui::anchored()
+                            .anchor(gpui::Corner::TopRight)
+                            .position(*position)
+                            .offset(gpui::point(px(0.), crate::theme::SP_3))
+                            .snap_to_window_with_margin(crate::theme::SP_2)
+                            .child(self.folder_menu(group.clone(), theme, cx)),
+                    ),
+                })
         })
     }
 
@@ -393,7 +411,7 @@ mod tests {
         root.run_thread_menu_action(&target, "thread.pin").unwrap();
         assert!(root.sidebar.store.threads[&target].pin.is_some());
         assert_eq!(root.selected_key(), Some(selected));
-        assert!(root.thread_context.is_none());
+        assert!(root.sidebar_context.is_none());
         assert!(root.thread_menu_items(&target).primary.iter().any(|item| item.0 == "thread.unpin"));
         root.run_thread_menu_action(&target, "thread.archive").unwrap();
         assert!(root.thread_menu_items(&target).primary.iter().any(|item| item.0 == "thread.unarchive"));

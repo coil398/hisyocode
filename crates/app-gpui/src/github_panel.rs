@@ -373,6 +373,7 @@ impl RootView {
             command: "github.rerun".into(),
             title: "Actions を再実行".into(),
             detail: format!("「{name}」の失敗ジョブを再実行\n実行 #{id}"),
+            thread_keys: Vec::new(),
         });
     }
 

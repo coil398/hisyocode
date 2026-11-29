@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hisyocode_core::model_prefs::ModelPrefs;
 use hisyocode_core::session::{ReportedUsage, Session, TokenUsage};
+use hisyocode_core::usage_history::{ThreadBreakdown, ThreadUsage};
 use serde_json::Value;
 
 const URL: &str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
@@ -37,11 +38,12 @@ struct Quote {
     usage: Vec<(Option<TokenUsage>, Vec<ReportedUsage>)>,
     prefs: ModelPrefs,
     rates: Option<Arc<Value>>,
-    price: Option<f64>,
+    history: Option<Arc<ThreadUsage>>,
+    breakdown: Arc<ThreadBreakdown>,
 }
 
 impl PriceMemo {
-    pub fn get(&mut self, session: &Session, prefs: ModelPrefs) -> Option<f64> {
+    pub fn get(&mut self, session: &Session, history: Option<Arc<ThreadUsage>>, prefs: ModelPrefs) -> Arc<ThreadBreakdown> {
         let rates = rates();
         let model = &session.model.model;
         let tier = &session.model.service_tier;
@@ -51,42 +53,35 @@ impl PriceMemo {
                 (None, None) => true,
                 _ => false,
             };
+            let same_history = match (&last.history, &history) {
+                (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+                (None, None) => true,
+                _ => false,
+            };
             if last.id == session.id.0 && &last.model == model && &last.tier == tier
-                && last.prefs == prefs && same_rates && last.usage.len() == session.turns.len()
+                && last.prefs == prefs && same_rates && same_history && last.usage.len() == session.turns.len()
                 && last.usage.iter().zip(&session.turns).all(|((usage, reported), turn)| {
                     usage == &turn.usage && reported == &turn.reported_usage
                 })
             {
-                return last.price;
+                return last.breakdown.clone();
             }
         }
-        let price = price(session, &prefs, rates.as_deref());
+        let breakdown = Arc::new(match &history {
+            Some(history) => history.breakdown(tier.as_deref(), &prefs, rates.as_deref()),
+            None => ThreadBreakdown::from_session(session, &prefs, rates.as_deref()),
+        });
         self.last = Some(Quote {
             id: session.id.0.clone(), model: model.clone(), tier: tier.clone(),
             usage: session.turns.iter().map(|turn| (turn.usage.clone(), turn.reported_usage.clone())).collect(),
-            prefs, rates, price,
+            prefs, rates, history, breakdown: breakdown.clone(),
         });
-        price
+        breakdown
     }
 }
 
 pub(crate) fn rates() -> Option<Arc<Value>> {
     RATES.lock().unwrap_or_else(|error| error.into_inner()).clone()
-}
-
-fn price(session: &Session, prefs: &ModelPrefs, rates: Option<&Value>) -> Option<f64> {
-    use hisyocode_core::usage::{price_usage, turn_usage_parts};
-    let model = session.model.model.as_deref();
-    let tier = session.model.service_tier.as_deref();
-    let mut total = 0.0;
-    let mut found = false;
-    for turn in &session.turns {
-        for (model, usage, reported) in turn_usage_parts(turn, model) {
-            total += price_usage(rates, model?, &usage, tier, prefs, reported)?;
-            found = true;
-        }
-    }
-    found.then_some(total)
 }
 
 fn refresh() {

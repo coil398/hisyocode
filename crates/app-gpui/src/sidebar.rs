@@ -288,9 +288,21 @@ impl Sidebar {
 
     pub fn delete(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
-        let undo = self.store.delete(key.clone(), self.now_ms);
-        self.commit(undo, PendingOp::Delete { key: key.clone() }, "削除（ログは残る）");
+        self.delete_many(std::slice::from_ref(key));
         Ok(())
+    }
+
+    pub(super) fn delete_many(&mut self, keys: &[ThreadKey]) {
+        let mut undos = Vec::new();
+        let mut ops = Vec::new();
+        for key in keys {
+            if threads::is_deleted(self.store.threads.get(key)) {
+                continue;
+            }
+            undos.push(self.store.delete(key.clone(), self.now_ms));
+            ops.push(PendingOp::Delete { key: key.clone() });
+        }
+        self.commit_all(undos, ops, "削除（ログは残る）");
     }
 
     pub fn settle_range(&mut self, sessions: &[Session], keys: &[ThreadKey]) -> Result<(), String> {

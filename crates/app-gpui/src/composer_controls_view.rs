@@ -2,10 +2,11 @@
 
 use gpui::{anchored, deferred, uniform_list, Corner, Pixels};
 use hisyocode_core::model_catalog::ModelState;
+use hisyocode_core::workspaces::Workspace;
 
 use super::*;
 
-use crate::composer::permission_description;
+use crate::composer::{permission_description, permission_label};
 
 fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoElement {
     let special = |level: &str| matches!(level, "max" | "ultra" | "ultracode" | "default");
@@ -99,6 +100,31 @@ fn subdued(text: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
         .child(text.into())
 }
 
+fn workspace_folder_details(path: &str, main: bool, location: Option<&str>, theme: Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .flex_1()
+        .min_w_0()
+        .child(icon(Icon::Folder, px(14.), theme.fg[1]).mt(crate::theme::SP_HALF))
+        .child(
+            div().flex().flex_col().flex_1().min_w_0()
+                .child(
+                    div().flex().items_center().gap_2().min_w_0()
+                        .child(crate::theme::single_line(workspaces::folder_name(path))
+                            .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0])))
+                        .when(main, |row| row.child(div().flex_shrink_0().child(subdued("メイン", theme))))
+                        .when_some(location, |row, location| {
+                            row.child(crate::theme::single_line(location.to_owned())
+                                .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2])))
+                        }),
+                )
+                .child(crate::theme::single_line(path.to_owned())
+                    .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))),
+        )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PermissionDisplay {
     Hidden,
@@ -189,7 +215,8 @@ impl RootView {
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
         let control_scale = window.rem_size() / crate::theme::text_rem_size(Default::default());
-        let label_width = text_width(crate::composer::permission_label(&permission), window) / control_scale + 38.;
+        let label = permission_label(provider.as_ref().map(ProviderId::as_str), &permission);
+        let label_width = text_width(label, window) / control_scale + 38.;
         let permission_display = footer_permission_display(
             (width - model_width) / control_scale - base_width,
             label_width,
@@ -317,8 +344,9 @@ impl RootView {
                             window.viewport_size().height * 0.45,
                             |bounds| (bounds.top() - px(16.)).max(px(0.)),
                         );
+                        // チップの左端はモデル名の長さで動くので、位置の変わらない右端に合わせて開く。
                         trigger.child(popup_above(
-                            Corner::BottomLeft,
+                            Corner::BottomRight,
                             self.render_model_picker(
                                 max_height,
                                 window.viewport_size().width - px(16.),
@@ -415,7 +443,9 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let permission = self.current_permission();
-        let label = crate::composer::permission_label(&permission);
+        let provider = self.composer_provider();
+        let provider = provider.as_ref().map(ProviderId::as_str);
+        let label = permission_label(provider, &permission);
         let glyph = if menu == ComposerMenu::Overflow { Icon::Ellipsis } else { permission_icon(&permission) };
         div()
             .relative()
@@ -424,7 +454,7 @@ impl RootView {
                 icon_button(
                     "composer-approval",
                     glyph,
-                    format!("承認方法 · {label}"),
+                    format!("承認方法 · {label}\n{}", permission_description(provider, &permission)),
                     ButtonVariant::Ghost, self.composer_menu == Some(menu), true, theme,
                 )
                 .debug_selector(|| "composer-approval".into())
@@ -449,13 +479,15 @@ impl RootView {
     fn render_permission_section(&self, details: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let current = self.current_permission();
+        let provider = self.composer_provider();
+        let provider = provider.as_ref().map(ProviderId::as_str);
         let can_change = self.can_change_permission();
         let modes = self.composer_permissions();
         let focused_mode = (self.picker.focus == PickerFocus::Permissions)
             .then(|| modes.get(self.picker.permission_highlight))
             .flatten()
             .unwrap_or(&current);
-        let active_description = permission_description(focused_mode);
+        let active_description = permission_description(provider, focused_mode);
         if details {
             return div()
                 .flex()
@@ -467,8 +499,8 @@ impl RootView {
                     let selected = mode == current;
                     let focused = self.picker.focus == PickerFocus::Permissions
                         && self.picker.permission_highlight == index;
-                    let label = crate::composer::permission_label(&mode);
-                    let description = permission_description(&mode);
+                    let label = permission_label(provider, &mode);
+                    let description = permission_description(provider, &mode);
                     let glyph = permission_icon(&mode);
                     div()
                         .id(("permission", index))
@@ -565,17 +597,17 @@ impl RootView {
                     ),
             )
             .child(
-                div().flex().w_full().min_w_0().gap_1().children(
+                div().flex().flex_wrap().w_full().min_w_0().gap_1().children(
                     modes.into_iter().enumerate().map(|(index, mode)| {
                         let selected = mode == current;
                         let focused = self.picker.focus == PickerFocus::Permissions
                             && self.picker.permission_highlight == index;
-                        let label = crate::composer::permission_label(&mode);
+                        let label = permission_label(provider, &mode);
                         div()
                             .id(("permission", index))
                             .debug_selector(move || format!("permission-option-{index}"))
                             .h(px(28.))
-                            .flex_1()
+                            .flex_grow()
                             .min_w_0()
                             .px_2()
                             .rounded(crate::theme::R_SM)
@@ -603,6 +635,7 @@ impl RootView {
                             .child(crate::theme::single_line(label.to_owned())
                                 .text_size(crate::theme::TEXT_XS)
                                 .when(selected, |label| label.font_weight(gpui::FontWeight::SEMIBOLD)))
+                            .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
                             .when(can_change, |row| {
                                 row.cursor_pointer()
                                     .hover(|style| {
@@ -688,6 +721,7 @@ impl RootView {
         let popup_w = px(548.).min(max_width);
         let rail_w = if f32::from(popup_w) < 420. { px(124.) } else { px(156.) };
         popup_surface("model-picker-popup", theme)
+            .debug_selector(|| "model-picker-popup".into())
             .w(popup_w)
             .max_w(max_width)
             .max_h(max_height)
@@ -1083,22 +1117,70 @@ impl RootView {
 
     fn render_folder_picker(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
+        let workspace = (self.composer_menu == Some(ComposerMenu::WorkspaceFolders))
+            .then(|| self.current_workspace()).flatten();
         let height = window.viewport_size().height;
         let (above, below) = self.folder_anchor.get().map_or((height * 0.48, px(0.)), |bounds| {
             ((bounds.top() - px(8.)).max(px(0.)), (height - bounds.bottom() - px(8.)).max(px(0.)))
         });
-        let desired = px(640.).min(height * 0.75);
+        let desired = workspace.map_or(px(640.), |workspace| {
+            px(104. + workspace.additional_folders.len() as f32 * 44.)
+        }).min(height * 0.75);
         let opens_below = below >= desired || below >= above;
         let max_height = (if opens_below { below } else { above }).min(desired);
         let pane = popup_surface("folder-picker-popup", theme)
             .debug_selector(|| "folder-picker-popup".into())
-            .absolute().left_0().w(FOLDER_PICKER_W).min_w_full()
+            .absolute().left_0()
+            .w(if workspace.is_some() { px(360.) } else { FOLDER_PICKER_W }).min_w_full()
             .when(opens_below, |pane| pane.top(gpui::relative(1.)).mt(px(4.)))
             .when(!opens_below, |pane| pane.bottom(gpui::relative(1.)).mb(px(4.)))
             .max_h(max_height)
-            .overflow_y_scroll()
-            .child(self.render_folder_browser("fresh-folder-browser", Some(max_height), theme, cx));
+            .when_some(workspace, |pane, workspace| {
+                pane.child(self.render_workspace_folder_picker(workspace, theme, cx))
+            })
+            .when(workspace.is_none(), |pane| {
+                pane.overflow_y_scroll()
+                    .child(self.render_folder_browser("fresh-folder-browser", Some(max_height), theme, cx))
+            });
         deferred(pane).with_priority(2)
+    }
+
+    fn render_workspace_folder_picker(
+        &self, workspace: &Workspace, theme: Theme, cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div().id("workspace-folder-picker")
+            .flex().flex_col().p_2().gap_1().min_h_0().overflow_y_scroll()
+            .track_scroll(&self.picker.workspace_folder_scroll)
+            .children(workspace.folders().enumerate().map(|(index, path)| {
+                let selected = same_folder(path, &self.new_thread.cwd, &workspace.location);
+                let choice = path.to_owned();
+                menu_row(("workspace-folder-option", index), theme)
+                    .debug_selector(move || format!("workspace-folder-option-{index}"))
+                    .h_auto().py_1().cursor_pointer()
+                    .when(selected, |row| row.bg(rgb(theme.bg[2])))
+                    .when(self.picker.highlight == Some(index), |row| row.border_color(rgb(theme.ring)))
+                    .child(workspace_folder_details(path, index == 0, None, theme))
+                    .when(selected, |row| row.child(div().flex_shrink_0()
+                        .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.accent)).child("✓")))
+                    .tooltip(crate::theme::tooltip(choice.clone()))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.select_browser_folder(choice.clone());
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                menu_row("workspace-folder-other", theme)
+                    .debug_selector(|| "workspace-folder-other".into())
+                    .cursor_pointer()
+                    .when(self.picker.highlight == Some(workspace.additional_folders.len() + 1), |row| {
+                        row.border_color(rgb(theme.ring))
+                    })
+                    .child(crate::theme::single_line("ほかのフォルダを選ぶ…").text_size(crate::theme::TEXT_SM))
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.open_generic_folder_picker();
+                        cx.notify();
+                    })),
+            )
     }
 
     pub(in crate::root) fn render_folder_browser(
@@ -1134,6 +1216,7 @@ impl RootView {
                     .max_h(px(128.)).overflow_y_scroll()
                     .children(recent.into_iter().enumerate().map(|(index, folder)| {
                         menu_row(("recent-folder", index), theme)
+                            .debug_selector(move || format!("recent-folder-{index}"))
                             .cursor_pointer()
                             .child(crate::theme::single_line(folder.clone()))
                             .tooltip(crate::theme::tooltip(folder.clone()))
@@ -1263,9 +1346,10 @@ impl RootView {
         let theme = Theme::current();
         let terminal_open = self.project_terminal_open();
         let file_open = self.file_view.is_some();
+        let workspace = self.current_workspace();
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
-            .text_size(crate::theme::text_units(26.)).child(self.current_workspace()
+            .text_size(crate::theme::text_units(26.)).child(workspace
                 .map_or_else(|| "新規スレッド".into(), |workspace| format!("新規スレッド · {}", workspace.name)));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())
@@ -1286,6 +1370,19 @@ impl RootView {
             .when(!file_open, |chat| chat.child(
                 div().id("fresh-hero").flex().flex_col().min_h_0().w_full().justify_center().items_center().flex_1()
                     .overflow_hidden().child(heading().text_center())
+                    .when_some(workspace, |group, workspace| {
+                        let location = self.composer_location_label();
+                        group.child(div().id("fresh-workspace-folders")
+                            .flex().flex_col().gap_2().w_full().max_w(px(480.))
+                            .min_h_0().max_h(px(160.)).px_4().mb_4().overflow_y_scroll()
+                            .children(workspace.folders().enumerate().map(|(index, path)| {
+                                div().id(("fresh-workspace-folder", index))
+                                    .debug_selector(move || format!("fresh-workspace-folder-{index}"))
+                                    .flex().flex_shrink_0().min_w_0()
+                                    .child(workspace_folder_details(path, index == 0, Some(&location), theme))
+                                    .tooltip(crate::theme::tooltip(path.to_owned()))
+                            })))
+                    })
                     .when(!terminal_open && self.composer_remote().is_none(), |group| group.child(div().flex().justify_center().gap_2().pb_2()
                         .child(super::command_button(cx, "repo.clone", "リポジトリを複製", theme))
                         .child(super::command_button(cx, "repo.init", "リポジトリを新規作成", theme)))),
@@ -1325,10 +1422,12 @@ impl RootView {
     pub(in crate::root) fn render_fresh_context(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let folder = self.new_thread.cwd.trim();
-        let folder_display = if folder.is_empty() { "フォルダを選ぶ".into() } else { project_label_path(folder) };
+        let folder_display = if folder.is_empty() { "フォルダを選ぶ".into() } else { workspaces::folder_name(folder) };
+        let folder_label = format!("fresh-folder-label-{folder_display}");
         let location = self.composer_location_label();
         let folder_anchor = self.folder_anchor.clone();
-        let folder_open = self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Folder);
+        let folder_open = self.workspace_editor.is_none()
+            && matches!(self.composer_menu, Some(ComposerMenu::Folder | ComposerMenu::WorkspaceFolders));
         div()
             .flex()
             .items_center()
@@ -1346,6 +1445,8 @@ impl RootView {
                             window.refresh();
                         }
                     })
+                    .id("fresh-folder-anchor")
+                    .debug_selector(move || folder_label.clone())
                     .child(
                         toolbar_button(
                             "fresh-folder",

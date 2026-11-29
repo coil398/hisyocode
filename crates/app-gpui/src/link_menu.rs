@@ -170,7 +170,7 @@ pub(super) fn with_link_actions(
 impl RootView {
     pub(crate) fn open_link_menu(&mut self, item: LinkItem, position: Point<Pixels>) {
         self.clear_text_edit_menu();
-        self.thread_context = None;
+        self.sidebar_context = None;
         self.link_menu = Some(LinkContextMenu { item, position });
     }
 

@@ -23,6 +23,12 @@ pub struct Workspace {
     pub additional_folders: Vec<String>,
 }
 
+impl Workspace {
+    pub fn folders(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.folder.as_str()).chain(self.additional_folders.iter().map(String::as_str))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspaces {

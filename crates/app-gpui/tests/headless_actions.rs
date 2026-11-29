@@ -1107,7 +1107,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         let diff = model.fill.status.clone().unwrap();
         assert!(diff.contains("README.md +2 -2"), "{diff}");
         model.dispatch("composer.cyclePermission").unwrap();
-        assert!(model.fill.status.clone().unwrap().starts_with("承認方法: 編集のみ自動"));
+        assert!(model.fill.status.clone().unwrap().starts_with("承認方法: Default（選択可"));
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
@@ -1303,14 +1303,18 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .position(|s| s.id.0 == "demo-codex-1")
             .unwrap();
         model.list.select(at);
-        assert!(model.permission_summary().contains("毎回確認 / 編集のみ自動 / フォルダ内自動 / 確認なし"), "{}", model.permission_summary());
+        let summary = model.permission_summary();
+        assert_eq!(summary, "選べる承認方法: Read Only / Default / Default（承認なし） / Full Access");
         let mut seen = Vec::new();
         for _ in 0..4 {
             model.dispatch("composer.cyclePermission").unwrap();
-            seen.push(hisyocode::composer::permission_label(&model.current_permission()));
+            seen.push(hisyocode::composer::permission_label(Some("codex"), &model.current_permission()));
         }
-        assert_eq!(seen, vec!["編集のみ自動", "フォルダ内自動", "確認なし", "毎回確認"]);
-        assert!(model.fill.status.clone().unwrap().contains("承認方法: 毎回確認（選択可 4 件: 毎回確認 / 編集のみ自動 / フォルダ内自動 / 確認なし）"));
+        assert_eq!(seen, vec!["Default", "Default（承認なし）", "Full Access", "Read Only"]);
+        assert_eq!(
+            model.fill.status.as_deref(),
+            Some("承認方法: Read Only（選択可 4 件: Read Only / Default / Default（承認なし） / Full Access）"),
+        );
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
             .list

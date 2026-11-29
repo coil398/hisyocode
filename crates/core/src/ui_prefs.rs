@@ -1,7 +1,7 @@
 //! 箱で足す UI の小さな既定。Features の構造体リテラルは増やさない。
 
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::{collections::BTreeSet, fs};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +83,31 @@ impl TextSize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadInfoItem {
+    Identity,
+    Folder,
+    Branch,
+    Changes,
+    Editor,
+    Model,
+    Cost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThreadInfoCard {
+    pub visible: bool,
+    pub hidden: BTreeSet<ThreadInfoItem>,
+}
+
+impl Default for ThreadInfoCard {
+    fn default() -> Self {
+        Self { visible: true, hidden: BTreeSet::from([ThreadInfoItem::Cost]) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
@@ -105,6 +130,8 @@ pub struct UiPrefs {
     pub new_thread: Option<NewThreadChoice>,
     #[serde(default)]
     pub right_panel: RightPanel,
+    #[serde(default)]
+    pub thread_info: ThreadInfoCard,
 }
 
 impl Default for UiPrefs {
@@ -118,6 +145,7 @@ impl Default for UiPrefs {
             last_folder: None,
             new_thread: None,
             right_panel: RightPanel::default(),
+            thread_info: ThreadInfoCard::default(),
         }
     }
 }

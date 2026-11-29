@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use gpui::{ScrollStrategy, UniformListScrollHandle};
+use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
 use hisyocode_core::agent::{Availability, StartParams};
 use hisyocode_core::model_catalog::Model;
 use hisyocode_core::model_prefs::FavoriteModel;
 use hisyocode_core::session::PermissionMode;
+use hisyocode_core::workspaces::same_folder;
 
 use super::*;
 
@@ -25,6 +26,7 @@ pub(super) enum ComposerMenu {
     Actions,
     Overflow,
     Folder,
+    WorkspaceFolders,
     Location,
 }
 
@@ -124,6 +126,7 @@ pub(super) struct Picker {
     permission_highlight: usize,
     scroll: UniformListScrollHandle,
     folder: FolderBrowser,
+    workspace_folder_scroll: ScrollHandle,
 }
 
 fn provider_disabled(
@@ -934,6 +937,9 @@ impl RootView {
         if menu == ComposerMenu::Folder {
             return self.folder_browser_key(key);
         }
+        if menu == ComposerMenu::WorkspaceFolders {
+            return self.workspace_folder_picker_key(key);
+        }
         if menu == ComposerMenu::Model && self.picker.focus == PickerFocus::Search {
             match key {
                 "ctrl-a" | "cmd-a" => {
@@ -1212,7 +1218,11 @@ impl RootView {
     pub(crate) fn set_fresh_folder(&mut self, folder: String) {
         let previous = self.composer_provider();
         if self.new_thread.cwd != folder {
-            self.new_thread.workspace = None;
+            self.new_thread.workspace = self.new_thread.workspace.filter(|&id| {
+                self.workspaces.get(id).is_some_and(|workspace| {
+                    workspace.folders().any(|path| same_folder(path, &folder, &workspace.location))
+                })
+            });
             self.new_thread.worktree = None;
             self.new_thread.worktree_base = None;
             self.new_thread.worktree_branch = None;
@@ -1341,7 +1351,11 @@ impl RootView {
             cwd: PathBuf::from(cwd),
             additional_folders: self.current_workspace()
                 .filter(|_| hisyocode_core::workspaces::supports_additional_folders(&provider.0))
-                .map(|workspace| workspace.additional_folders.clone()).unwrap_or_default(),
+                .map(|workspace| workspace.folders()
+                    .filter(|folder| !same_folder(folder, cwd, &workspace.location))
+                    .map(str::to_owned)
+                    .collect())
+                .unwrap_or_default(),
             model: self.composer.model.clone().filter(|id| self.current_model_exists(id)),
             permission_mode: permission,
             initial_prompt: None,
@@ -1615,7 +1629,44 @@ impl RootView {
     }
 
     pub(crate) fn open_folder_picker(&mut self) {
+        if self.composer_menu != Some(ComposerMenu::Folder)
+            && self.new_thread.open && self.current_workspace().is_some()
+        {
+            self.toggle_composer_menu(ComposerMenu::WorkspaceFolders);
+        } else {
+            self.open_generic_folder_picker();
+        }
+    }
+
+    fn open_generic_folder_picker(&mut self) {
         self.start_folder_picker(self.new_thread.cwd.clone(), self.new_thread.remote.is_some());
+    }
+
+    fn workspace_folder_picker_key(&mut self, key: &str) -> bool {
+        let Some(workspace) = self.current_workspace() else { return false };
+        let other = workspace.additional_folders.len() + 1;
+        let index = self.picker.highlight.unwrap_or_else(|| {
+            workspace.folders()
+                .position(|path| same_folder(path, &self.new_thread.cwd, &workspace.location))
+                .unwrap_or(0)
+        });
+        match key {
+            "up" | "down" => {
+                let next = if key == "up" { index.saturating_sub(1) } else { (index + 1).min(other) };
+                self.picker.highlight = Some(next);
+                self.picker.workspace_folder_scroll.scroll_to_item(next);
+            }
+            "enter" | "space" => {
+                let path = workspace.folders().nth(index).map(str::to_owned);
+                if let Some(path) = path {
+                    self.select_browser_folder(path);
+                } else {
+                    self.open_generic_folder_picker();
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn start_folder_picker(&mut self, folder: String, remote: bool) {
@@ -2181,15 +2232,83 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         let plus = cx.debug_bounds("workspace-new-1").unwrap();
         cx.simulate_click(plus.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let main_path = std::env::temp_dir().join("work");
+        let main = cx.debug_bounds("fresh-workspace-folder-0").unwrap();
+        let extra = cx.debug_bounds("fresh-workspace-folder-1").unwrap();
+        let heading = cx.debug_bounds("fresh-heading").unwrap();
+        assert!(heading.bottom() <= main.top());
+        assert!(main.bottom() <= extra.top());
         view.read_with(cx, |root, _| {
             assert!(root.new_thread.open);
             assert!(root.live.threads.is_empty());
             assert_eq!(root.new_thread.workspace, Some(1));
             let (_, params) = root.fresh_start_params().unwrap();
-            assert_eq!(params.cwd, std::env::temp_dir().join("work"));
+            assert_eq!(params.cwd, main_path);
             assert_eq!(params.location, Location::Native);
             assert_eq!(params.additional_folders, ["/shared data"]);
         });
+    }
+
+    #[gpui::test]
+    fn workspace_folder_picker_keeps_registered_folders_and_detaches_for_an_outside_folder(cx: &mut gpui::TestAppContext) {
+        let temp = std::env::temp_dir().join(format!("hisyocode-workspace-picker-{}", std::process::id()));
+        let main = temp.join("project");
+        let extra = temp.join("shared");
+        let outside = temp.join("outside");
+        for folder in [&main, &extra, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let main_path = main.to_string_lossy().into_owned();
+        let extra_path = extra.to_string_lossy().into_owned();
+        let outside_path = outside.to_string_lossy().into_owned();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.live = fake_live();
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Work".into(),
+                folder: main_path.clone(),
+                additional_folders: vec![extra_path.clone()],
+                ..Default::default()
+            });
+            root.open_workspace_thread(1).unwrap();
+            root
+        });
+
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        };
+        click(cx, "fresh-folder");
+        click(cx, "workspace-folder-option-1");
+        view.update(cx, |root, _| {
+            assert_eq!(root.new_thread.workspace, Some(1));
+            assert_eq!(root.new_thread.cwd, extra_path);
+            assert_eq!(root.composer_menu, None);
+            let (_, params) = root.fresh_start_params().unwrap();
+            assert_eq!(params.cwd, extra);
+            assert_eq!(params.additional_folders, [main_path.as_str()]);
+            root.record_recent_folder(&Location::Native, None, &outside_path);
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("fresh-folder-label-shared").is_some());
+        assert!(cx.debug_bounds("fresh-folder-label-outside").is_none());
+        for selector in ["fresh-folder", "workspace-folder-other", "recent-folder-0"] {
+            click(cx, selector);
+        }
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("fresh-folder-label-outside").is_some());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.new_thread.workspace, None);
+            assert_eq!(root.new_thread.cwd, outside_path);
+            assert_eq!(root.composer_menu, None);
+            let (_, params) = root.fresh_start_params().unwrap();
+            assert_eq!(params.cwd, outside);
+            assert!(params.additional_folders.is_empty());
+        });
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]
