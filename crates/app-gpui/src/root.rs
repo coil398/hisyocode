@@ -3026,13 +3026,14 @@ impl RootView {
                             .cursor_pointer()
                             .tooltip(crate::theme::tooltip("スレッドとコマンドを検索"))
                             .min_w_0()
+                            .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(div().flex().items_center().gap_1().min_w_0().overflow_hidden()
+                            .child(div().flex().flex_1().items_center().gap_1().min_w_0().overflow_hidden()
                                 .child(crate::ui::icon(crate::ui::Icon::Search, px(13.), theme.fg[1]).flex_shrink_0())
                                 // 狭いときは文字を出さず、虫眼鏡だけにする（文字を縦に折り返さない）。
-                                .when(width >= 150., |label| label.child(crate::theme::single_line("検索")
+                                .when(width >= 200., |label| label.child(crate::theme::single_line("検索")
                                     .debug_selector(|| "sidebar-search-label".into()))))
-                            .when(width >= 200., |button| {
+                            .when(width >= 240., |button| {
                                 button.child(crate::ui::kbd_badge(
                                     if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" },
                                     theme,
@@ -7491,17 +7492,18 @@ mod tests {
 
     #[gpui::test]
     fn sidebar_header_stays_on_one_line_at_every_width(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
-        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
         for width in [140_u32, 180, 220, 260, 320] {
-            view.update(cx, |root, cx| {
+            // 幅ごとに描き直す。前の幅の位置を読まないよう、ウィンドウを作り直す。
+            let (_view, cx) = cx.add_window_view(move |_, _| {
+                let mut root = RootView::with_sessions(Vec::new());
                 root.fill.sidebar.width = width.into();
-                cx.notify();
+                root
             });
+            cx.simulate_resize(gpui::size(px(1200.), px(720.)));
             cx.update(|window, cx| window.draw(cx).clear());
             let search = cx.debug_bounds("sidebar-search").unwrap();
             assert!(search.size.height <= crate::theme::CONTROL_H + px(1.), "width {width}: {search:?}");
-            // 文字を出すときは 1 行に収める（「検/索」と縦に折り返さない）。
+            // 文字を出すときは 1 行で欄の中に収める（「検/索」と縦に折り返さない）。
             if let Some(label) = cx.debug_bounds("sidebar-search-label") {
                 assert!(label.size.height < px(22.), "width {width}: {label:?}");
                 assert!(label.right() <= search.right(), "width {width}: {label:?} {search:?}");
