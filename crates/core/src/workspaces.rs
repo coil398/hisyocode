@@ -31,6 +31,7 @@ pub struct Workspaces {
     pub threads: BTreeMap<ThreadKey, u64>,
     pub collapsed: BTreeSet<u64>,
     pub all_collapsed: bool,
+    pub collapsed_sections: BTreeSet<String>,
 }
 
 impl Workspaces {
@@ -73,6 +74,8 @@ impl Workspaces {
         self.workspaces.retain(|workspace| workspace.id != id);
         self.threads.retain(|_, workspace| *workspace != id);
         self.collapsed.remove(&id);
+        let prefix = format!("workspace:{id}/");
+        self.collapsed_sections.retain(|section| !section.starts_with(&prefix));
     }
 
     pub fn membership(
@@ -241,12 +244,14 @@ mod tests {
         assert!(workspaces.grouped());
         workspaces.grouped = Some(false);
         workspaces.threads.insert(ThreadKey("claude/123".into()), 1);
+        workspaces.collapsed_sections = BTreeSet::from(["workspace:1/settled".into(), "settled".into()]);
         workspaces.save(home.path()).unwrap();
         let mut reloaded = Workspaces::load(home.path()).unwrap();
         assert_eq!(workspaces, reloaded);
         reloaded.remove(1);
         assert!(reloaded.threads.is_empty());
         assert!(reloaded.workspaces.is_empty());
+        assert_eq!(reloaded.collapsed_sections, BTreeSet::from(["settled".into()]));
     }
 
     #[test]

@@ -237,7 +237,6 @@ pub struct RootView {
     sidebar_scroll: gpui::ScrollHandle,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
-    open_sections: BTreeMap<String, bool>,
     detail_follow: DetailFollow,
     pub title: SharedString,
     pub version: SharedString,
@@ -547,7 +546,6 @@ impl RootView {
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_drag: None,
             reveal_sidebar_selection: std::cell::Cell::new(false),
-            open_sections: BTreeMap::new(),
             detail_follow: DetailFollow::default(),
             refresh: RefreshState::default(),
             focus_handle: None,
@@ -1428,14 +1426,7 @@ impl RootView {
             self.reveal_sidebar_selection.set(true);
             self.remote_selected = None;
             self.list.select(index);
-            let mut parent = self.list.sessions[index].parent.as_ref();
-            while let Some(id) = parent {
-                let Some(session) = self.list.sessions.iter().find(|session| &session.id == id) else { break };
-                if self.open_children.insert(ThreadKey::of(session), true) == Some(true) {
-                    break;
-                }
-                parent = session.parent.as_ref();
-            }
+            self.reveal_thread_in_sidebar(key, self.list.sessions[index].parent.is_some());
             self.live.selected_thread = self.live.threads.iter()
                 .position(|thread| thread.thread_id.0 == self.list.sessions[index].id.0);
         }
@@ -2434,9 +2425,11 @@ impl RootView {
         if self.new_thread.open {
             self.close_new_thread();
         }
-        self.open_sections.insert(format!("@{remote_id}"), true);
         self.reveal_sidebar_selection.set(true);
         self.remote_selected = Some((remote_id, thread));
+        if let Some((remote, thread)) = self.selected_remote() {
+            self.reveal_thread_in_sidebar(&remote.key(thread), false);
+        }
         self.list.selected = None;
         self.live.selected_thread = None;
         self.marked.clear();
@@ -2962,6 +2955,9 @@ impl RootView {
                 div().flex().px(crate::theme::SP_2).pt(crate::theme::SP_2).child(button)));
         let mut list = div()
             .id("sidebar-list")
+            .tab_index(1)
+            .tab_stop(false)
+            .tab_group()
             .flex()
             .flex_col()
             .gap_1()
@@ -2972,7 +2968,23 @@ impl RootView {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
         if self.hermes.enabled() { list = list.child(self.render_hermes_group(cx)); }
-        list = list.child(self.workspace_sidebar_heading(theme, cx));
+        let mut workspace_summaries = BTreeMap::<String, (usize, bool)>::new();
+        for (name, _, keys) in &section_list {
+            if name.starts_with("workspace:") {
+                let group = name.split('/').next().unwrap_or(name);
+                let (count, attention) = workspace_summaries.entry(group.to_owned()).or_default();
+                *count += keys.len();
+                *attention |= !self.workspace_section_open(name)
+                    && self.section_has_pending(keys, parents, children);
+            }
+        }
+        let workspace_summary = (!workspace_summaries.is_empty()).then(|| {
+            let count = workspace_summaries.values().map(|(count, _)| count).sum();
+            let attention = self.workspaces.all_collapsed
+                && workspace_summaries.values().any(|(_, attention)| *attention);
+            (count, attention)
+        });
+        list = list.child(self.workspace_sidebar_heading(workspace_summary, theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
         let mut item_index = 1 + usize::from(self.hermes.enabled());
         let mut list_loading = self.initial_list_pending();
@@ -3002,12 +3014,6 @@ impl RootView {
         } else {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
-            let mut workspace_counts = BTreeMap::<String, usize>::new();
-            for (name, _, keys) in &section_list {
-                if let Some((group, _)) = name.split_once('/').filter(|(group, _)| group.starts_with("workspace:")) {
-                    *workspace_counts.entry(group.to_owned()).or_default() += keys.len();
-                }
-            }
             for (name, label, keys) in section_list {
                 let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
@@ -3016,11 +3022,11 @@ impl RootView {
                         continue;
                     }
                     if !name.contains('/') {
-                        let count = workspace_counts.get(&name).copied().unwrap_or(0);
-                        let show_empty = count == 0 && self.section_open(&name);
+                        let summary = workspace_summaries.get(&name).copied().unwrap_or_default();
+                        let show_empty = summary.0 == 0 && self.section_open(&name);
                         let empty_selector = format!("section-{name}/empty");
                         item_index += 1;
-                        list = list.child(self.workspace_group_header(name, label, count, selected_workspace, theme, cx));
+                        list = list.child(self.workspace_group_header(name, label, summary, selected_workspace, theme, cx));
                         if show_empty {
                             item_index += 1;
                             list = list.child(div().debug_selector(|| empty_selector)
@@ -3029,13 +3035,12 @@ impl RootView {
                         }
                         continue;
                     }
-                    if !self.section_open(&name) {
+                    if !self.workspace_section_open(&name) {
                         continue;
                     }
                 }
                 let remote = self.remotes.iter().find(|remote| remote.section() == name);
                 let is_remote = remote.is_some();
-                let collapsible = is_remote;
                 let open_section = self.section_open(&name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
                 if count == 0 && !is_remote {
@@ -3043,27 +3048,33 @@ impl RootView {
                 }
                 let header_section = section_status.to_owned();
                 let toggle_section = name.clone();
-                if workspace_section || section_status != "working" || self.fill.prefs.show_working {
+                if workspace_section || section_status != "working" || self.fill.prefs.show_working || !open_section {
                     item_index += 1;
                     list = list.child(
-                        div()
-                            .id(SharedString::from(format!("section-{name}")))
+                        workspaces::disclosure_header(
+                            SharedString::from(format!("section-{name}")), theme, cx,
+                            move |this| this.toggle_sidebar_section(&toggle_section),
+                        )
                             .debug_selector(|| format!("section-{name}"))
                             .flex().justify_between().gap_1()
                             .px(crate::theme::SP_2)
-                            .when(workspace_section, |header| header.pl_4().pt_1())
-                            .when(!workspace_section, |header| header.pt(crate::theme::SP_3))
+                            .when(workspace_section, |header| header.pl_4())
+                            .when(!workspace_section, |header| header.mt_2())
+                            .pt(crate::theme::SP_1)
                             .pb(crate::theme::SP_1)
                             .text_size(crate::theme::TEXT_MICRO)
                             .text_color(rgb(theme.fg[1]))
                             .items_center()
-                            .when(collapsible, |header| header.child(div().flex_shrink_0().child(if open_section { "▾" } else { "▸" })))
+                            .child(div().flex_shrink_0().child(if open_section { "▾" } else { "▸" }))
                             .child(crate::theme::single_line(remote.map_or(label, |remote| remote.remote.name.clone())).flex_1())
                             .when(std::mem::take(&mut list_loading), |header| {
                                 header.child(list_loading_indicator(theme))
                             })
                             .when_some(remote, |header, remote| header.child(div().flex_shrink_0().whitespace_nowrap()
                                 .child(remote.connection_label())))
+                            .when(!open_section && self.section_has_pending(&keys, parents, children), |header| {
+                                header.child(workspaces::attention_dot(&name, theme))
+                            })
                             .child(
                                 div().flex_shrink_0().px_2().rounded_full()
                                     .when(name == "active" && count > 0, |badge| {
@@ -3071,12 +3082,7 @@ impl RootView {
                                     })
                                     .child(count.to_string()),
                             )
-                            .when(collapsible, |header| header.cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.open_sections.insert(toggle_section.clone(), !this.section_open(&toggle_section));
-                                    cx.notify();
-                                })))
-                            .when(!collapsible, |header| {
+                            .when(!is_remote, |header| {
                                 header.on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
                                     let _ = this.drop_keys(&drag.keys, DropTarget::Section(header_section.clone()));
                                 }))
@@ -3143,7 +3149,7 @@ impl RootView {
                             this.show_thread_context(menu_key.clone(), event.position);
                             cx.notify();
                         }))
-                        .when(!collapsible && *depth == 0 && !key.0.starts_with('@'), |row| {
+                        .when(!is_remote && *depth == 0 && !key.0.starts_with('@'), |row| {
                             row.on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
                                 .on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
                                     let _ = this.drop_before(&drag.keys, &row_section, &drop_key);
@@ -4513,7 +4519,27 @@ impl RootView {
     }
 
     fn section_open(&self, name: &str) -> bool {
-        self.workspace_section_open(name) && self.open_sections.get(name).copied().unwrap_or(true)
+        self.workspace_section_open(name) && !self.workspaces.collapsed_sections.contains(name)
+    }
+
+    fn reveal_thread_in_sidebar(&mut self, key: &ThreadKey, has_parent: bool) {
+        if !has_parent && !self.workspaces.all_collapsed
+            && self.workspaces.collapsed.is_empty() && self.workspaces.collapsed_sections.is_empty()
+        {
+            return;
+        }
+        let (sections, parents, _) = self.sidebar_layout();
+        let mut row = key;
+        while let Some(parent) = parents.get(row) {
+            self.open_children.insert(parent.clone(), true);
+            row = parent;
+        }
+        let Some((section, _, _)) = sections.iter().find(|(_, _, keys)| keys.contains(row)) else {
+            return;
+        };
+        if let Err(error) = self.reveal_sidebar_section(section) {
+            hisyocode_core::dlog::err("sidebar_reveal_section", &error);
+        }
     }
 
     fn section_rows(
@@ -4565,17 +4591,33 @@ impl RootView {
         matches!(self.tree_row_status(key, children), RowStatus::Attention(_))
     }
 
+    fn section_has_pending(
+        &self,
+        keys: &[ThreadKey],
+        parents: &BTreeMap<ThreadKey, ThreadKey>,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+    ) -> bool {
+        let mut rows: Vec<_> = keys.iter().filter(|key| !parents.contains_key(*key)).collect();
+        while let Some(key) = rows.pop() {
+            if matches!(self.sidebar_row_status(key), RowStatus::Attention(session_list::AttentionReason::Pending { .. })) {
+                return true;
+            }
+            rows.extend(children.get(key).into_iter().flatten());
+        }
+        false
+    }
+
     fn tree_row_status(&self, key: &ThreadKey, children: &BTreeMap<ThreadKey, Vec<ThreadKey>>) -> RowStatus {
+        session_list::rollup_status(key, children, &|key| self.sidebar_row_status(key))
+    }
+
+    fn sidebar_row_status(&self, key: &ThreadKey) -> RowStatus {
         if let Some((remote_id, thread_id)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
             if let Some(remote) = self.remotes.iter().find(|remote| remote.remote.id == remote_id) {
                 return remote.thread_status(&ThreadId(thread_id.to_owned()));
             }
         }
-        session_list::rollup_status(key, children, &|key| {
-            self.sidebar_session(key).map_or(RowStatus::Completed, |session| {
-                self.local_row_status(session)
-            })
-        })
+        self.sidebar_session(key).map_or(RowStatus::Completed, |session| self.local_row_status(session))
     }
 
     pub(crate) fn local_row_status(&self, session: &Session) -> RowStatus {
@@ -7830,6 +7872,109 @@ mod tests {
             assert_eq!(saved.collapsed, BTreeSet::from([2]));
             assert_eq!(saved.all_collapsed, all_collapsed);
         }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_status_headers_toggle_rows_and_show_pending_attention(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut waiting = session("waiting", "Waiting", TurnStatus::WaitingApproval);
+            waiting.cwd = Some("/projects/main".into());
+            let mut running = session("running", "Running", TurnStatus::Running);
+            running.cwd = waiting.cwd.clone();
+            let outside = session("outside", "Outside", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![waiting, running, outside]);
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Main".into(),
+                folder: "/projects/main".into(),
+                ..Default::default()
+            });
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_move(point, None, gpui::Modifiers::default());
+            cx.simulate_click(point, gpui::Modifiers::default());
+            draw(cx);
+        };
+        let visible = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            root.visible_sidebar_keys().into_iter()
+                .map(|key| key.0).collect::<Vec<_>>()
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        assert_eq!(visible(cx), ["codex/running", "codex/waiting", "codex/outside"]);
+
+        click(cx, "section-workspace:1/active");
+        assert_eq!(visible(cx), ["codex/running", "codex/outside"]);
+        assert!(cx.debug_bounds("section-attention-workspace:1/active").is_some());
+        cx.simulate_keystrokes("shift-tab space");
+        draw(cx);
+        assert_eq!(visible(cx), ["codex/outside"]);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(visible(cx), ["codex/running", "codex/outside"]);
+
+        click(cx, "section-workspace:1");
+        assert!(cx.debug_bounds("section-attention-workspace:1").is_some());
+        assert_eq!(visible(cx), ["codex/outside"]);
+        click(cx, "workspace-collapse-all");
+        assert!(cx.debug_bounds("section-attention-workspaces").is_some());
+        assert_eq!(visible(cx), ["codex/outside"]);
+
+        click(cx, "section-settled");
+        assert!(visible(cx).is_empty());
+        click(cx, "section-settled");
+        assert_eq!(visible(cx), ["codex/outside"]);
+    }
+
+    #[test]
+    fn saved_sidebar_folds_reopen_only_the_selected_threads_path() {
+        let home = temp_home("sidebar-folds");
+        let mut parent = session("parent", "Parent", TurnStatus::Running);
+        parent.cwd = Some("/projects/main".into());
+        let mut child = session("child", "Find this child", TurnStatus::Completed);
+        child.cwd = parent.cwd.clone();
+        child.parent = Some(parent.id.clone());
+        let outside = session("outside", "Find this outside", TurnStatus::Completed);
+        let parent_key = ThreadKey::of(&parent);
+        let child_key = ThreadKey::of(&child);
+        let outside_key = ThreadKey::of(&outside);
+        let sessions = vec![parent, child, outside];
+        let mut root = RootView::with_sessions(sessions.clone());
+        root.term_base = Some(home.clone());
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "Main".into(),
+            folder: "/projects/main".into(),
+            ..Default::default()
+        });
+        root.workspaces.all_collapsed = true;
+        root.workspaces.collapsed.insert(1);
+        for section in ["workspace:1/working", "workspace:1/settled", "settled"] {
+            root.toggle_sidebar_section(section).unwrap();
+        }
+
+        let mut restarted = RootView::with_sessions(sessions);
+        restarted.term_base = Some(home.clone());
+        restarted.load_workspaces(&home);
+        assert_eq!(restarted.workspaces, root.workspaces);
+        assert!(restarted.visible_sidebar_keys().is_empty());
+        restarted.dispatch("palette.searchThreads").unwrap();
+        restarted.type_text("Find this child");
+        restarted.handle_key("enter").unwrap();
+        assert_eq!(restarted.selected_key(), Some(child_key.clone()));
+        assert_eq!(restarted.visible_sidebar_keys(), [parent_key, child_key]);
+        assert!(!restarted.section_open("workspace:1/settled"));
+        assert!(!restarted.section_open("settled"));
+
+        restarted.select_key(&outside_key);
+        assert!(restarted.visible_sidebar_keys().contains(&outside_key));
+        assert_eq!(
+            hisyocode_core::workspaces::Workspaces::load(&home).unwrap(),
+            restarted.workspaces,
+        );
+        assert_eq!(restarted.workspaces.collapsed_sections, BTreeSet::from(["workspace:1/settled".into()]));
         std::fs::remove_dir_all(home).unwrap();
     }
 
