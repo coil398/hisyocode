@@ -1,15 +1,15 @@
-//! Read the hook declarations for the provider and filesystem of a selected session.
+//! Read hook declarations for a session or the new conversation's working directory.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::agent::location::{self, HostOs, Location};
+use crate::agent::location::{self, HostOs, Location, LocationError, WslPathCfg};
 use crate::session::AgentKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +21,8 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::Cursor];
+
     pub fn for_agent(agent: &AgentKind) -> Option<Self> {
         match agent {
             AgentKind::Claude => Some(Self::Claude),
@@ -30,6 +32,115 @@ impl Provider {
                 Some(Self::Antigravity)
             }
             _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Filesystem {
+    pub(crate) home: PathBuf,
+    wsl_root: Option<PathBuf>,
+}
+
+impl Filesystem {
+    fn wsl_path(root: &Path, linux: &str) -> PathBuf {
+        let separator = std::path::MAIN_SEPARATOR_STR;
+        let mut path = root.to_owned();
+        path.as_mut_os_string().push(linux.replace('/', separator));
+        path
+    }
+
+    pub(crate) fn project(&self, cwd: &Path, location: &Location) -> Option<PathBuf> {
+        if let Some(root) = &self.wsl_root {
+            match location::to_location_path(
+                &cwd.to_string_lossy(),
+                location,
+                HostOs::Windows,
+                &WslPathCfg::default(),
+            ) {
+                Ok(linux) => Some(Self::wsl_path(root, &linux)),
+                Err(error) => {
+                    crate::dlog::kv(
+                        "session_discovery.project_error",
+                        &[
+                            ("path", &cwd.to_string_lossy()),
+                            ("error", &error.to_string()),
+                        ],
+                    );
+                    None
+                }
+            }
+        } else {
+            cwd.is_absolute().then(|| cwd.to_owned())
+        }
+    }
+
+    pub(crate) fn system(&self, provider: Provider) -> Option<PathBuf> {
+        match &self.wsl_root {
+            Some(root) => linux_system_directory(provider).map(|path| Self::wsl_path(root, path)),
+            None => system_directory(provider),
+        }
+    }
+
+    pub(crate) fn config_override(&self, provider: Provider) -> Option<PathBuf> {
+        if self.wsl_root.is_some() || self.home != crate::sys::home_dir() {
+            return None;
+        }
+        let name = match provider {
+            Provider::Claude => "CLAUDE_CONFIG_DIR",
+            Provider::Codex => "CODEX_HOME",
+            _ => return None,
+        };
+        std::env::var_os(name)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+/// Retain each resolved WSL home across panel refreshes.
+#[derive(Clone, Default)]
+pub struct Filesystems(Arc<Mutex<HashMap<String, Filesystem>>>);
+
+impl Filesystems {
+    pub fn remember_wsl(&self, distro: &str, root: PathBuf, linux_home: &str) -> Filesystem {
+        let filesystem = Filesystem {
+            home: Filesystem::wsl_path(&root, linux_home),
+            wsl_root: Some(root),
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .insert(distro.to_owned(), filesystem.clone());
+        filesystem
+    }
+
+    pub fn resolve(&self, home: PathBuf, location: &Location) -> Option<Filesystem> {
+        let Location::Wsl { distro } = location else {
+            return Some(Filesystem {
+                home,
+                wsl_root: None,
+            });
+        };
+        if let Some(filesystem) = self.0.lock().unwrap().get(distro).cloned() {
+            return Some(filesystem);
+        }
+        match location::wsl_home(distro) {
+            Ok(linux_home) => {
+                let root = location::wsl_unc("/", distro).expect("absolute Linux root");
+                Some(self.remember_wsl(distro, PathBuf::from(root), &linux_home))
+            }
+            Err(error) => {
+                // WSL stderr may include shell startup output.
+                let message = match error {
+                    LocationError::Spawn(_) => "wsl.exe failed to resolve HOME".into(),
+                    other => other.to_string(),
+                };
+                crate::dlog::kv(
+                    "session_discovery.home_error",
+                    &[("distro", distro), ("error", &message)],
+                );
+                None
+            }
         }
     }
 }
@@ -64,61 +175,44 @@ struct Project {
 
 #[derive(Default)]
 pub struct Reader {
-    files: HashMap<PathBuf, (SystemTime, Arc<Config>)>,
+    files: HashMap<PathBuf, (Option<PathBuf>, SystemTime, Arc<Config>)>,
 }
 
 impl Reader {
     pub fn read(
         &mut self,
-        provider: Provider,
+        providers: &[Provider],
+        filesystem: &Filesystem,
         location: &Location,
         cwd: Option<&Path>,
     ) -> Vec<Hook> {
         let _span = crate::dlog::slow("session_hooks.read");
-        let (home, cwd, system) = match location {
-            Location::Native => (
-                crate::sys::home_dir(),
-                cwd.filter(|path| path.is_absolute()).map(Path::to_owned),
-                system_directory(provider),
-            ),
-            Location::Wsl { distro } => {
-                let as_host_path =
-                    |path: &str| location::wsl_unc(path, distro).ok().map(PathBuf::from);
-                let home = location::wsl_home(distro)
-                    .ok()
-                    .and_then(|home| as_host_path(&home));
-                let Some(home) = home else { return Vec::new() };
-                let cwd = cwd
-                    .and_then(|path| {
-                        location::location_cwd(&path.to_string_lossy(), location, HostOs::current())
-                            .ok()
-                    })
-                    .and_then(|path| as_host_path(&path));
-                let system = linux_system_directory(provider).and_then(as_host_path);
-                (home, cwd, system)
-            }
-        };
-        let user_override = match (location, provider) {
-            (Location::Native, Provider::Claude) => std::env::var_os("CLAUDE_CONFIG_DIR"),
-            (Location::Native, Provider::Codex) => std::env::var_os("CODEX_HOME"),
-            _ => None,
+        let cwd = cwd.and_then(|cwd| filesystem.project(cwd, location));
+        let mut hooks = Vec::new();
+        for &provider in providers {
+            let rows = self.read_sources(
+                provider,
+                &filesystem.home,
+                cwd.as_deref(),
+                filesystem.system(provider).as_deref(),
+                filesystem.config_override(provider),
+            );
+            crate::dlog::kv(
+                "session_hooks.read",
+                &[
+                    ("provider", &format!("{provider:?}")),
+                    ("home", &filesystem.home.to_string_lossy()),
+                    (
+                        "cwd",
+                        &cwd.as_deref()
+                            .map(Path::to_string_lossy)
+                            .unwrap_or_default(),
+                    ),
+                    ("count", &rows.len().to_string()),
+                ],
+            );
+            hooks.extend(rows);
         }
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-        let hooks = self.read_sources(
-            provider,
-            &home,
-            cwd.as_deref(),
-            system.as_deref(),
-            user_override,
-        );
-        crate::dlog::kv(
-            "session_hooks.read",
-            &[
-                ("provider", &format!("{provider:?}")),
-                ("count", &hooks.len().to_string()),
-            ],
-        );
         hooks
     }
 
@@ -147,10 +241,34 @@ impl Reader {
                 let mut managed = Vec::new();
                 if let Some(system) = system {
                     managed.push(system.join("managed-settings.json"));
-                    let mut fragments = fs::read_dir(system.join("managed-settings.d"))
+                    let directory = system.join("managed-settings.d");
+                    crate::dlog::kv(
+                        "session_hooks.config_dir",
+                        &[("path", &directory.to_string_lossy())],
+                    );
+                    let mut fragments = fs::read_dir(&directory)
+                        .inspect_err(|error| {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                config_error(
+                                    &directory,
+                                    "read_dir",
+                                    &format!("{:?}", error.kind()),
+                                );
+                            }
+                        })
                         .into_iter()
                         .flatten()
-                        .filter_map(Result::ok)
+                        .filter_map(|entry| {
+                            entry
+                                .inspect_err(|error| {
+                                    config_error(
+                                        &directory,
+                                        "entry",
+                                        &format!("{:?}", error.kind()),
+                                    );
+                                })
+                                .ok()
+                        })
                         .map(|entry| entry.path())
                         .filter(|path| {
                             path.extension().is_some_and(|ext| ext == "json")
@@ -359,7 +477,10 @@ impl Reader {
     }
 
     fn config(&mut self, path: &Path) -> Arc<Config> {
-        let modified = match fs::metadata(path).and_then(|metadata| {
+        crate::dlog::kv("session_hooks.config", &[("path", &path.to_string_lossy())]);
+        let target = wsl_link_target(path);
+        let read_path = target.as_deref().unwrap_or(path);
+        let modified = match fs::metadata(read_path).and_then(|metadata| {
             if metadata.is_file() {
                 metadata.modified()
             } else {
@@ -370,17 +491,17 @@ impl Reader {
             Err(error) => {
                 self.files.remove(path);
                 if error.kind() != std::io::ErrorKind::NotFound {
-                    config_error(path, "metadata");
+                    config_error(path, "metadata", &format!("{:?}", error.kind()));
                 }
                 return Arc::default();
             }
         };
-        if let Some((cached, config)) = self.files.get(path) {
-            if *cached == modified {
+        if let Some((cached_target, cached, config)) = self.files.get(path) {
+            if *cached_target == target && *cached == modified {
                 return Arc::clone(config);
             }
         }
-        let config = match fs::read_to_string(path) {
+        let config = match fs::read_to_string(read_path) {
             Ok(content) => {
                 let parsed = if path.extension().is_some_and(|ext| ext == "toml") {
                     toml::from_str(&content).ok()
@@ -395,26 +516,86 @@ impl Reader {
                     serde_json::from_str(&content).ok()
                 };
                 parsed.unwrap_or_else(|| {
-                    config_error(path, "parse");
+                    config_error(path, "parse", "invalid config");
                     Config::default()
                 })
             }
-            Err(_) => {
-                config_error(path, "read");
+            Err(error) => {
+                config_error(path, "read", &format!("{:?}", error.kind()));
                 return Arc::default();
             }
         };
         let config = Arc::new(config);
         self.files
-            .insert(path.to_owned(), (modified, Arc::clone(&config)));
+            .insert(path.to_owned(), (target, modified, Arc::clone(&config)));
         config
     }
 }
 
-fn config_error(path: &Path, stage: &str) {
+pub(crate) fn wsl_link_target(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let (distro, linux) = location::unc_linux(&path.to_string_lossy())?;
+        // 9P exposes Linux symlinks as reparse points, but opening the UNC path
+        // can fail when Windows tries to follow the Linux target.
+        let meta = path
+            .ancestors()
+            .find_map(|entry| entry.symlink_metadata().ok())?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return None;
+        }
+        let resolved = location::validate_distro(&distro)
+            .and_then(|()| {
+                location::capture_wsl(&[
+                    "-d".into(),
+                    distro.clone(),
+                    "--exec".into(),
+                    "/usr/bin/realpath".into(),
+                    "-e".into(),
+                    "--".into(),
+                    linux,
+                ])
+            })
+            .ok()
+            .and_then(|bytes| {
+                let stdout = location::decode_wsl_text(&bytes);
+                let linux = stdout.strip_suffix('\n').unwrap_or(&stdout);
+                location::wsl_unc(linux, &distro).ok().map(PathBuf::from)
+            });
+        if let Some(target) = &resolved {
+            crate::dlog::kv(
+                "session_discovery.wsl_link",
+                &[
+                    ("path", &path.to_string_lossy()),
+                    ("target", &target.to_string_lossy()),
+                ],
+            );
+        } else {
+            crate::dlog::kv(
+                "session_discovery.wsl_link_error",
+                &[("path", &path.to_string_lossy())],
+            );
+        }
+        resolved
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn config_error(path: &Path, stage: &str, error: &str) {
     crate::dlog::kv(
         "session_hooks.config_error",
-        &[("path", &path.to_string_lossy()), ("stage", stage)],
+        &[
+            ("path", &path.to_string_lossy()),
+            ("stage", stage),
+            ("error", error),
+        ],
     );
 }
 
@@ -426,7 +607,7 @@ fn linux_system_directory(provider: Provider) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn system_directory(provider: Provider) -> Option<PathBuf> {
+fn system_directory(provider: Provider) -> Option<PathBuf> {
     if cfg!(windows) {
         match provider {
             Provider::Claude => Some(PathBuf::from(r"C:\Program Files\ClaudeCode")),

@@ -12,10 +12,10 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::agent::location::{self, HostOs, Location};
+use crate::agent::location::{self, Location};
 use crate::scan::{self, decode_message_entities, injected_user_turn};
 use crate::session::AgentKind;
-use crate::session_hooks::{self, Provider};
+use crate::session_hooks::{wsl_link_target, Filesystem, Provider};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
@@ -68,17 +68,14 @@ struct CachedTranscript {
 
 #[derive(Default)]
 pub struct Reader {
-    wsl_homes: HashMap<String, PathBuf>,
     files: HashMap<PathBuf, (Stamp, Arc<str>)>,
     transcript: Option<CachedTranscript>,
 }
 
 impl Reader {
-    pub fn read(&mut self, home: &Path, query: &Query) -> Prompts {
+    pub fn read(&mut self, home: &Path, query: &Query, filesystem: &Filesystem) -> Prompts {
         let _span = crate::dlog::slow("session_prompts.read");
-        let Some(paths) = self.paths(home, query) else {
-            return Prompts::default();
-        };
+        let paths = SessionPaths::new(query, filesystem);
         let id = query
             .native_id
             .clone()
@@ -96,6 +93,15 @@ impl Reader {
             "session_prompts.read",
             &[
                 ("provider", &format!("{:?}", query.provider)),
+                ("config", &paths.config.to_string_lossy()),
+                (
+                    "cwd",
+                    &paths
+                        .cwd
+                        .as_deref()
+                        .map(Path::to_string_lossy)
+                        .unwrap_or_default(),
+                ),
                 ("instructions", &instructions.len().to_string()),
                 ("turns", &turns.len().to_string()),
             ],
@@ -104,70 +110,6 @@ impl Reader {
             instructions,
             turns,
         }
-    }
-
-    fn paths(&mut self, home: &Path, query: &Query) -> Option<SessionPaths> {
-        let native = query.location == Location::Native;
-        let (home, cwd, managed) = match &query.location {
-            Location::Native => (
-                home.to_owned(),
-                query
-                    .cwd
-                    .as_ref()
-                    .filter(|path| path.is_absolute())
-                    .cloned(),
-                session_hooks::system_directory(query.provider),
-            ),
-            Location::Wsl { distro } => {
-                let home = match self.wsl_homes.get(distro) {
-                    Some(home) => home.clone(),
-                    None => {
-                        let linux = location::wsl_home(distro)
-                            .map_err(|error| {
-                                crate::dlog::err("session_prompts.location", &error.to_string());
-                            })
-                            .ok()?;
-                        let path = PathBuf::from(location::wsl_unc(&linux, distro).ok()?);
-                        self.wsl_homes.insert(distro.clone(), path.clone());
-                        path
-                    }
-                };
-                let cwd = query
-                    .cwd
-                    .as_ref()
-                    .and_then(|path| {
-                        location::location_cwd(
-                            &path.to_string_lossy(),
-                            &query.location,
-                            HostOs::current(),
-                        )
-                        .ok()
-                    })
-                    .and_then(|path| location::wsl_unc(&path, distro).ok())
-                    .map(PathBuf::from);
-                let managed = location::wsl_unc("/etc/claude-code", distro)
-                    .ok()
-                    .map(PathBuf::from);
-                (home, cwd, managed)
-            }
-        };
-        let (config_var, directory) = match query.provider {
-            Provider::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            Provider::Codex => ("CODEX_HOME", ".codex"),
-            Provider::Antigravity | Provider::Cursor => ("", ".gemini/antigravity-cli"),
-        };
-        let config = (native && !config_var.is_empty() && home == crate::sys::home_dir())
-            .then(|| std::env::var_os(config_var))
-            .flatten()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(directory));
-        Some(SessionPaths {
-            home,
-            cwd,
-            config,
-            managed,
-        })
     }
 
     fn instructions(&mut self, provider: Provider, paths: &SessionPaths) -> Vec<Instruction> {
@@ -272,17 +214,18 @@ impl Reader {
     }
 
     fn file(&mut self, path: &Path) -> Option<(PathBuf, Arc<str>)> {
-        let (target, stamp) = readable_file(path).ok()?;
+        let (target, stamp) = readable_file(path)
+            .inspect_err(|error| {
+                if error.kind() != io::ErrorKind::NotFound {
+                    log_file_error("session_prompts.file_error", path, error);
+                }
+            })
+            .ok()?;
         if let Some((_, text)) = self.files.get(&target).filter(|(old, _)| *old == stamp) {
             return Some((target, text.clone()));
         }
         let text: Arc<str> = fs::read_to_string(&target)
-            .map_err(|error| {
-                crate::dlog::kv(
-                    "session_prompts.file_error",
-                    &[("kind", &format!("{:?}", error.kind()))],
-                );
-            })
+            .inspect_err(|error| log_file_error("session_prompts.file_error", path, error))
             .ok()?
             .into();
         self.files.insert(target.clone(), (stamp, text.clone()));
@@ -310,15 +253,18 @@ impl Reader {
                 });
                 Ok(prompts)
             })();
-        if let Err(error) = &result {
-            let error: &io::Error = error;
-            crate::dlog::kv(
-                "session_prompts.transcript_error",
-                &[("kind", &format!("{:?}", error.kind()))],
-            );
-        }
-        result
+        result.inspect_err(|error| log_file_error("session_prompts.transcript_error", path, error))
     }
+}
+
+fn log_file_error(event: &str, path: &Path, error: &io::Error) {
+    crate::dlog::kv(
+        event,
+        &[
+            ("path", &path.to_string_lossy()),
+            ("error", &format!("{:?}", error.kind())),
+        ],
+    );
 }
 
 struct SessionPaths {
@@ -326,6 +272,27 @@ struct SessionPaths {
     cwd: Option<PathBuf>,
     config: PathBuf,
     managed: Option<PathBuf>,
+}
+
+impl SessionPaths {
+    fn new(query: &Query, filesystem: &Filesystem) -> Self {
+        let directory = match query.provider {
+            Provider::Claude => ".claude",
+            Provider::Codex => ".codex",
+            Provider::Antigravity | Provider::Cursor => ".gemini/antigravity-cli",
+        };
+        Self {
+            home: filesystem.home.clone(),
+            cwd: query
+                .cwd
+                .as_deref()
+                .and_then(|cwd| filesystem.project(cwd, &query.location)),
+            config: filesystem
+                .config_override(query.provider)
+                .unwrap_or_else(|| filesystem.home.join(directory)),
+            managed: filesystem.system(query.provider),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -471,7 +438,9 @@ fn readable_file(path: &Path) -> io::Result<(PathBuf, Stamp)> {
     if credential_path(&path.to_string_lossy()) {
         return Err(denied());
     }
-    let target = path.canonicalize()?;
+    let target = path.canonicalize().or_else(|error| {
+        wsl_link_target(path).map_or(Err(error), |target| target.canonicalize())
+    })?;
     if credential_path(&target.to_string_lossy()) {
         return Err(denied());
     }
