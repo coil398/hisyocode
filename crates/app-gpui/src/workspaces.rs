@@ -149,6 +149,11 @@ impl RootView {
     }
 
     pub(super) fn workspace_for_key(&self, key: &ThreadKey) -> Option<&Workspace> {
+        if let Some(workspace) = self.fresh_launches.get(key).and_then(|launch| launch.workspace)
+            .and_then(|id| self.workspaces.get(id))
+        {
+            return Some(workspace);
+        }
         if let Some((remote, id)) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':')) {
             let panel = self.remotes.iter().find(|item| item.remote.id == remote)?;
             let session = panel.session(&ThreadId(id.to_owned()))?;
@@ -495,7 +500,6 @@ impl RootView {
                 self.new_thread.worktree = None;
                 self.new_thread.worktree_base = None;
                 self.new_thread.worktree_branch = None;
-                self.new_thread.prepared_worktree = None;
             }
             if target_changed
                 || self.composer_provider() != previous_provider

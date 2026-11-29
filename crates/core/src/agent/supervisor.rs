@@ -73,6 +73,12 @@ struct Registered {
     adapter: Arc<dyn Adapter>,
 }
 
+enum LaunchId {
+    New,
+    Reserved(ThreadId),
+    Restored(ThreadId, u64),
+}
+
 struct SessionRec {
     thread_id: ThreadId,
     provider: ProviderId,
@@ -147,6 +153,17 @@ impl Supervisor {
         self.start_on(provider, params, HostOs::current())
     }
 
+    /// Assign a thread ID before the provider is ready to start.
+    pub fn reserve_thread_id(&self) -> ThreadId {
+        next_thread_id(&mut self.lock())
+    }
+
+    pub fn start_reserved(
+        &self, provider: &ProviderId, params: StartParams, thread: ThreadId,
+    ) -> Result<ThreadId, AgentError> {
+        self.start_inner(provider, params, HostOs::current(), LaunchId::Reserved(thread), None, None)
+    }
+
     pub fn resume_owned(
         &self,
         provider: &ProviderId,
@@ -154,18 +171,18 @@ impl Supervisor {
         thread: ThreadId,
         seq: u64,
     ) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, HostOs::current(), Some((thread, seq)), None, None)
+        self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None)
     }
 
     /// `host` はテストが Unix と Windows の両方を渡す。本番の `start` は `HostOs::current`。
     fn start_on(&self, provider: &ProviderId, params: StartParams, host: HostOs) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, host, None, None, None)
+        self.start_inner(provider, params, host, LaunchId::New, None, None)
     }
 
     pub(super) fn start_delegated(
         &self, provider: &ProviderId, params: StartParams, parent: ThreadId,
     ) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, HostOs::current(), None, Some(parent), None)
+        self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), None)
     }
 
     pub fn fork_owned(
@@ -176,7 +193,7 @@ impl Supervisor {
         title: String,
         history: Vec<ThreadEvent>,
     ) -> Result<ThreadId, AgentError> {
-        self.start_inner(provider, params, HostOs::current(), None, Some(parent), Some((title, history)))
+        self.start_inner(provider, params, HostOs::current(), LaunchId::New, Some(parent), Some((title, history)))
     }
 
     fn start_inner(
@@ -184,7 +201,7 @@ impl Supervisor {
         provider: &ProviderId,
         params: StartParams,
         host: HostOs,
-        mut restored: Option<(ThreadId, u64)>,
+        mut launch_id: LaunchId,
         parent: Option<ThreadId>,
         fork: Option<(String, Vec<ThreadEvent>)>,
     ) -> Result<ThreadId, AgentError> {
@@ -209,7 +226,7 @@ impl Supervisor {
         location::validate_location(&params.location, host).map_err(|err| AgentError::Rejected {
             message: err.to_string(),
         }.for_launch(provider, &params))?;
-        if let Some((thread, seq)) = &mut restored {
+        if let LaunchId::Restored(thread, seq) = &mut launch_id {
             let retired = {
                 let mut guard = self.lock();
                 if let Some(index) = guard.sessions.iter().position(|session| &session.thread_id == thread) {
@@ -244,9 +261,14 @@ impl Supervisor {
         let native_session_id = stored.resume_native_id.clone();
         let id = {
             let mut guard = self.lock();
+            let (id, seq) = match launch_id {
+                LaunchId::New => (next_thread_id(&mut guard), 0),
+                LaunchId::Reserved(id) => (id, 0),
+                LaunchId::Restored(id, seq) => (id, seq),
+            };
             let rejection = if guard.closed {
                 Some("shutdown")
-            } else if restored.as_ref().is_some_and(|(thread, _)| find(&guard.sessions, thread).is_some()) {
+            } else if find(&guard.sessions, &id).is_some() {
                 Some("すでに起動している")
             } else {
                 None
@@ -258,10 +280,6 @@ impl Supervisor {
                     message: message.into(),
                 });
             }
-            let (id, seq) = restored.unwrap_or_else(|| {
-                guard.next_thread = guard.next_thread.wrapping_add(1);
-                (ThreadId(format!("h-{:08x}{:08x}", now_ms() as u32, guard.next_thread as u32)), 0)
-            });
             guard.sessions.push(SessionRec {
                 thread_id: id.clone(),
                 provider: provider.clone(),
@@ -979,6 +997,11 @@ fn parse_agy_limit(line: &str) -> Option<RateWindow> {
         window_minutes,
         resets_at_ms,
     })
+}
+
+fn next_thread_id(inner: &mut Inner) -> ThreadId {
+    inner.next_thread = inner.next_thread.wrapping_add(1);
+    ThreadId(format!("h-{:08x}{:08x}", now_ms() as u32, inner.next_thread as u32))
 }
 
 pub(super) fn now_ms() -> Timestamp {

@@ -141,7 +141,6 @@ impl RootView {
     fn change_branch(&mut self, name: String, create: bool) -> Result<(), String> {
         self.project_git.picker = false;
         if self.new_thread.open && self.fresh_worktree() {
-            self.new_thread.prepared_worktree = None;
             if create {
                 // git validates the new name when starting the worktree.
                 self.new_thread.worktree_branch = Some(name);

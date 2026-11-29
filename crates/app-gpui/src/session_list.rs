@@ -118,6 +118,21 @@ impl SessionList {
     pub fn index_of(&self, key: &ThreadKey) -> Option<usize> {
         self.sessions.iter().position(|session| ThreadKey::of(session) == *key)
     }
+
+    pub(super) fn upsert_provisional(&mut self, key: &ThreadKey, session: Session) -> bool {
+        if let Some(index) = self.index_of(key) {
+            if self.sessions[index] == session {
+                return false;
+            }
+            self.sessions[index] = session;
+            if self.selected == Some(index) {
+                self.detail = None;
+            }
+        } else {
+            self.sessions.push(session);
+        }
+        true
+    }
 }
 
 pub(crate) fn session_detail_header(

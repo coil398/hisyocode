@@ -41,7 +41,44 @@ pub(super) struct FreshThread {
     pub(super) worktree: Option<bool>,
     pub(super) worktree_base: Option<String>,
     pub(super) worktree_branch: Option<String>,
-    pub(super) prepared_worktree: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct FreshLaunchRequest {
+    provider: ProviderId,
+    params: StartParams,
+    worktree: Option<(hisyocode_core::terminal::ProjectDirectory, Option<String>, Option<String>)>,
+    started: bool,
+}
+
+pub(super) struct FreshLaunch {
+    pub(super) preview: Session,
+    pub(super) workspace: Option<u64>,
+    state: FreshLaunchState,
+}
+
+enum FreshLaunchState {
+    Starting,
+    Sent,
+    Failed {
+        error: String,
+        draft: Option<PromptStash>,
+        request: Box<FreshLaunchRequest>,
+    },
+}
+
+impl FreshLaunch {
+    pub(super) fn sent(&self) -> bool {
+        matches!(self.state, FreshLaunchState::Sent)
+    }
+
+    pub(super) fn history_ready(&self, session: &Session) -> bool {
+        let image_only = matches!(&self.preview.turns[0].items[0], TurnItem::UserMessage { text } if text.trim().is_empty());
+        session.turns.iter().flat_map(|turn| &turn.items).any(|item| {
+            matches!(item, TurnItem::UserMessage { .. })
+                || image_only && matches!(item, TurnItem::Attachment { .. })
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1162,6 +1199,9 @@ impl RootView {
             self.composer = previous;
         }
         self.new_thread.open = false;
+        if let Some(key) = self.displayed_key() {
+            self.restore_failed_fresh_draft(&key);
+        }
         self.focus_composer();
     }
 
@@ -1172,7 +1212,6 @@ impl RootView {
             self.new_thread.worktree = None;
             self.new_thread.worktree_base = None;
             self.new_thread.worktree_branch = None;
-            self.new_thread.prepared_worktree = None;
         }
         self.new_thread.cwd = folder;
         self.remember_fresh_folder();
@@ -1263,7 +1302,6 @@ impl RootView {
             self.new_thread.worktree = None;
             self.new_thread.worktree_base = None;
             self.new_thread.worktree_branch = None;
-            self.new_thread.prepared_worktree = None;
             if self.composer_provider().as_ref() != self.new_thread.provider.as_ref()
                 || self.composer.model.as_deref().is_some_and(|id| !self.current_model_exists(id)) {
                 self.composer.set_model(None);
@@ -1324,7 +1362,7 @@ impl RootView {
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
-        let (provider, mut params) = self.fresh_start_params()?;
+        let (provider, params) = self.fresh_start_params()?;
         self.remember_fresh_choice();
         let workspace = self.new_thread.workspace;
         let draft = self.composer.draft.clone();
@@ -1368,90 +1406,178 @@ impl RootView {
             return Ok(());
         }
         let worktree = if self.fresh_worktree() {
-            if let Some(path) = &self.new_thread.prepared_worktree {
-                params.cwd = path.clone();
-                None
-            } else {
-                let project = self.terminal_project()?;
-                let branch = self.new_thread.worktree_branch.clone();
-                let base = self.new_thread.worktree_base.as_ref().map(|name| format!("refs/heads/{name}"));
-                Some((project, branch, base))
-            }
+            let project = self.terminal_project()?;
+            let branch = self.new_thread.worktree_branch.clone();
+            let base = self.new_thread.worktree_base.as_ref().map(|name| format!("refs/heads/{name}"));
+            Some((project, branch, base))
         } else {
             None
         };
-        let client = self.live.client();
-        if self.desktop_services {
-            self.fresh_starting = true;
-            self.remember_fresh_folder();
-            self.local_jobs.push(("supervisor.start", Box::new(move || {
-                let mut prepared = None;
-                let started: Result<_, String> = (|| {
-                    if let Some((project, branch, base)) = worktree {
-                        params.cwd = hisyocode_core::agent::delegate::prepare_worktree(
-                            &project.location, &project.cwd, &draft, branch, base.as_deref(),
-                        )?.0;
-                        prepared = Some(params.cwd.clone());
-                    }
-                    let id = client.start(&provider, params.clone())?;
-                    let sent = LivePanel::send_input(client.as_ref(), &id, &text, &images);
-                    Ok((id, sent))
-                })();
-                Ok(Box::new(move |root| {
-                    root.fresh_starting = false;
-                    let same_draft = root.new_thread.open
-                        && root.composer.draft == draft && root.composer.attachments == attachments;
-                    if started.is_err() && same_draft {
-                        if let Some(path) = prepared {
-                            root.new_thread.prepared_worktree = Some(path);
-                        }
-                    }
-                    let (id, sent) = started?;
-                    let recorded = root.record_local_fresh_launch(&id, provider, params, workspace);
-                    if same_draft {
-                        root.finish_fresh_thread();
-                        root.select_key(&recorded.0);
-                        if sent.is_ok() {
-                            root.composer.take_sent()?;
-                            if open_new {
-                                root.open_new_thread()?;
-                            }
-                        }
-                    }
-                    if sent.is_ok() {
-                        root.fill.announce(hisyocode_core::announce::sent());
-                    }
-                    sent.and(recorded.1)
-                }))
-            })));
-            return Ok(());
-        }
-        if let Some((project, branch, base)) = worktree {
-            let (path, _) = hisyocode_core::agent::delegate::prepare_worktree(
-                &project.location, &project.cwd, &draft, branch, base.as_deref(),
-            )?;
-            self.new_thread.prepared_worktree = Some(path.clone());
-            params.cwd = path;
-        }
-        let id = client.start(&provider, params.clone())?;
+        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できない")?;
+        let id = supervisor.reserve_thread_id();
+        let meta = Self::fresh_thread_meta(&id, &provider, &params);
+        let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
+        preview.started_at = Some(self.sidebar.now_ms);
+        let key = ThreadKey::of(&preview);
+        self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, state: FreshLaunchState::Starting });
         self.remember_fresh_folder();
-        self.live.refresh();
-        let (key, workspace_result) = self.record_local_fresh_launch(&id, provider, params, workspace);
         self.finish_fresh_thread();
-        self.select_key(&key);
-        LivePanel::send_input(client.as_ref(), &id, &text, &images)?;
-        self.composer.take_sent()?;
-        self.live.refresh();
-        if open_new {
-            self.open_new_thread()?;
+        let request = FreshLaunchRequest { provider, params, worktree, started: false };
+        self.submit_local_fresh(key, supervisor, request, text, images, open_new)
+    }
+
+    pub(super) fn retry_local_fresh(&mut self, key: ThreadKey, open_new: bool) -> Result<(), String> {
+        self.composer.message()?;
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
         }
-        workspace_result
+        if parse_slash(&self.composer.draft).is_some() {
+            return Err("起動中のスレッドで使える".into());
+        }
+        let FreshLaunchState::Failed { request, .. } = &self.fresh_launches[&key].state else { return Ok(()) };
+        let request = *request.clone();
+        let supervisor = self.live.supervisor_handle().ok_or("スレッドを開始できない")?;
+        let text = self.composer.prompt_text();
+        let images = self.composer_images()?;
+        self.submit_local_fresh(key, supervisor, request, text, images, open_new)
+    }
+
+    fn submit_local_fresh(
+        &mut self, key: ThreadKey, supervisor: hisyocode_core::agent::Supervisor,
+        mut request: FreshLaunchRequest, text: String, images: Vec<PathBuf>, open_new: bool,
+    ) -> Result<(), String> {
+        let draft = PromptStash { draft: self.composer.draft.clone(), attachments: self.composer.attachments.clone() };
+        self.composer.take_sent()?;
+        let launch = self.fresh_launches.get_mut(&key).unwrap();
+        let id = ThreadId(launch.preview.id.0.clone());
+        let mut items = vec![TurnItem::UserMessage { text: text.clone() }];
+        items.extend(images.iter().cloned().map(|path| TurnItem::Attachment { path }));
+        launch.preview.turns = vec![hisyocode_core::session::Turn {
+            index: 1, status: TurnStatus::Unknown, started_at: launch.preview.started_at,
+            completed_at: None, items, tool_updates: BTreeMap::new(), usage: None,
+            reported_usage: Vec::new(), checkpoint: None,
+        }];
+        launch.preview.title = hisyocode_core::titles::suggest(&launch.preview);
+        launch.state = FreshLaunchState::Starting;
+        self.list.upsert_provisional(&key, launch.preview.clone());
+        self.select_key(&key);
+        let client = self.live.client();
+        let job = move || -> Result<RemoteCompletion, String> {
+            let result = (|| {
+                if let Some((project, branch, base)) = &request.worktree {
+                    request.params.cwd = hisyocode_core::agent::delegate::prepare_worktree(
+                        &project.location, &project.cwd, &draft.draft, branch.clone(), base.as_deref(),
+                    )?.0;
+                    request.worktree = None;
+                }
+                if !request.started {
+                    supervisor.start_reserved(&request.provider, request.params.clone(), id.clone())
+                        .map_err(|error| error.to_string())?;
+                    request.started = true;
+                }
+                LivePanel::send_input(client.as_ref(), &id, &text, &images)
+            })();
+            hisyocode_core::dlog::kv("agent.fresh.launch", &[
+                ("thread", &id.0), ("provider", &request.provider.0),
+                ("result", if result.is_ok() { "sent" } else { "failed" }),
+            ]);
+            Ok(Box::new(move |root| {
+                let selected = root.displayed_key().as_ref() == Some(&key);
+                let launch = root.fresh_launches.get_mut(&key).unwrap();
+                if let Err(error) = result {
+                    hisyocode_core::dlog::err("agent.fresh.launch", &format!("thread={} {error}", id.0));
+                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    launch.state = FreshLaunchState::Failed { error, draft: Some(draft), request: Box::new(request) };
+                    if selected {
+                        root.restore_failed_fresh_draft(&key);
+                    }
+                    return Ok(());
+                }
+                launch.state = FreshLaunchState::Sent;
+                let workspace = launch.workspace;
+                let workspace_result = root.record_local_fresh_launch(&id, key, request.provider, request.params, workspace);
+                if !root.desktop_services {
+                    root.live.refresh();
+                }
+                root.refresh_provisional_owned();
+                root.fill.announce(hisyocode_core::announce::sent());
+                if selected && open_new && root.composer.draft.is_empty() && root.composer.attachments.is_empty() {
+                    root.open_new_thread()?;
+                }
+                workspace_result
+            }))
+        };
+        if self.desktop_services {
+            self.local_jobs.push(("supervisor.start", Box::new(job)));
+            Ok(())
+        } else {
+            job()?(self)
+        }
+    }
+
+    pub(super) fn fresh_launch_waiting(&self, key: &ThreadKey) -> bool {
+        self.fresh_launches.get(key).is_some_and(|launch| !launch.sent())
+    }
+
+    pub(super) fn fresh_launch_failed(&self, key: &ThreadKey) -> bool {
+        self.fresh_launches.get(key).is_some_and(|launch| matches!(launch.state, FreshLaunchState::Failed { .. }))
+    }
+
+    pub(super) fn restore_failed_fresh_draft(&mut self, key: &ThreadKey) {
+        if self.queue_editing.is_some() {
+            return;
+        }
+        let Some(FreshLaunch { state: FreshLaunchState::Failed { draft, .. }, .. }) =
+            self.fresh_launches.get_mut(key) else { return };
+        let Some(mut recovered) = draft.take() else { return };
+        if !self.composer.draft.is_empty() {
+            if !recovered.draft.is_empty() {
+                recovered.draft.push_str("\n\n");
+            }
+            recovered.draft.push_str(&self.composer.draft);
+        }
+        for attachment in std::mem::take(&mut self.composer.attachments) {
+            if !recovered.attachments.iter().any(|item| item.path == attachment.path) {
+                recovered.attachments.push(attachment);
+            }
+        }
+        self.composer.set_draft(recovered.draft);
+        self.composer.attachments = recovered.attachments;
+    }
+
+    pub(super) fn render_fresh_launch_status(&self) -> Option<gpui::Stateful<gpui::Div>> {
+        let launch = self.fresh_launches.get(&self.displayed_key()?)?;
+        let theme = Theme::current();
+        match &launch.state {
+            FreshLaunchState::Starting => Some(div().id("fresh-starting")
+                .debug_selector(|| "fresh-starting".into()).py_1()
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])).child("開始中…")),
+            FreshLaunchState::Failed { error, .. } => Some(crate::ui::error_banner_shell(theme)
+                .id("fresh-start-error").debug_selector(|| "fresh-start-error".into())
+                .text_color(rgb(theme.danger)).child(error.clone())),
+            FreshLaunchState::Sent => None,
+        }
+    }
+
+    fn fresh_thread_meta(
+        id: &ThreadId, provider: &ProviderId, params: &StartParams,
+    ) -> hisyocode_core::event_replay::ThreadMeta {
+        hisyocode_core::event_replay::ThreadMeta {
+            thread_id: id.0.clone(),
+            agent: provider.0.clone(),
+            cwd: Some(params.cwd.display().to_string()),
+            location: Some(params.location.clone()),
+            title: None,
+            native_session_id: None,
+            model: params.model.clone(),
+            parent: None,
+        }
     }
 
     fn record_local_fresh_launch(
-        &mut self, id: &ThreadId, provider: ProviderId, params: StartParams,
+        &mut self, id: &ThreadId, key: ThreadKey, provider: ProviderId, params: StartParams,
         workspace: Option<u64>,
-    ) -> (ThreadKey, Result<(), String>) {
+    ) -> Result<(), String> {
         self.live.cwd = params.cwd.display().to_string();
         self.live.model = params.model.clone().unwrap_or_default();
         self.live.permission = params.permission_mode.clone();
@@ -1464,25 +1590,13 @@ impl RootView {
         {
             self.live.select_provider(index);
         }
-        let meta = hisyocode_core::event_replay::ThreadMeta {
-            thread_id: id.0.clone(),
-            agent: provider.0,
-            cwd: Some(self.live.cwd.clone()),
-            location: Some(params.location),
-            title: None,
-            native_session_id: None,
-            model: params.model,
-            parent: None,
-        };
-        let session = self.provisional_session(&meta);
-        let key = ThreadKey::of(&session);
-        self.save_thread_permission(key.clone(), params.permission_mode);
-        if self.list.index_of(&key).is_none() {
-            self.provisional_owned.insert(id.0.clone(), meta);
-            self.list.sessions.push(session);
+        if self.selected_key().as_ref() == Some(&key) {
+            self.live.selected_thread = self.live.threads.iter().position(|thread| &thread.thread_id == id);
         }
-        let result = self.record_workspace(workspace, key.clone());
-        (key, result)
+        let meta = Self::fresh_thread_meta(id, &provider, &params);
+        self.save_thread_permission(key.clone(), params.permission_mode);
+        self.provisional_owned.insert(id.0.clone(), meta);
+        self.record_workspace(workspace, key)
     }
 
     fn finish_fresh_thread(&mut self) {
@@ -2149,5 +2263,159 @@ mod tests {
         assert_eq!(thread.prompt_title.as_deref(), Some("最初の質問"));
         assert!(root.composer.draft.is_empty());
         assert!(!root.new_thread.open);
+    }
+
+    #[gpui::test]
+    fn local_fresh_send_shows_preview_then_hands_off_the_same_selected_thread(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{Adapter, AgentError, AgentEvent, FakeAdapter, ItemKind, Live, PromptPart};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        struct QueueAdapter(FakeAdapter);
+        struct QueueLive(Box<dyn Live>);
+
+        impl Adapter for QueueAdapter {
+            fn id(&self) -> ProviderId { self.0.id() }
+            fn capabilities(&self) -> Capabilities { self.0.capabilities() }
+            fn probe(&self) -> Availability { self.0.probe() }
+            fn start(&self, params: StartParams, events: mpsc::Sender<AgentEvent>) -> Result<Box<dyn Live>, AgentError> {
+                Ok(Box::new(QueueLive(self.0.start(params, events)?)))
+            }
+        }
+
+        impl Live for QueueLive {
+            fn native_session_id(&self) -> Option<String> { self.0.native_session_id() }
+            fn supports_images(&self) -> bool { self.0.supports_images() }
+            fn send(&self, text: &str) -> Result<(), AgentError> { self.0.send(text) }
+            fn send_prompt_with_options(&self, parts: &[PromptPart], _: &TurnOptions) -> Result<(), AgentError> {
+                self.0.send_prompt(parts)
+            }
+            fn steer(&self, text: &str) -> Result<(), AgentError> { self.0.steer(text) }
+            fn interrupt(&self) -> Result<(), AgentError> { self.0.interrupt() }
+            fn respond(&self, id: &str, decision: ApprovalDecision) -> Result<(), AgentError> { self.0.respond(id, decision) }
+            fn stop(&self) -> Result<(), AgentError> { self.0.stop() }
+        }
+
+        let image = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/logo-32.png");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            let mut script = FakeScript::new("fresh-launch");
+            script.provider_id = Some("codex".into());
+            script.capabilities.images = true;
+            root.live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![
+                Arc::new(QueueAdapter(FakeAdapter::new(script))),
+            ])));
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(std::env::temp_dir().display().to_string());
+            root.composer.set_draft("最初の質問");
+            root.composer.attach(&image).unwrap();
+            root.remember_fresh_choice();
+            root.desktop_services = true;
+            root
+        });
+        let (key, supervisor) = view.update(cx, |root, cx| {
+            root.dispatch("composer.send").unwrap();
+            let key = root.displayed_key().unwrap();
+            assert!(!root.new_thread.open);
+            assert!(root.visible_sidebar_keys().contains(&key));
+            assert_eq!(root.local_jobs.len(), 1);
+            assert!(root.composer.draft.is_empty());
+            assert!(root.composer.attachments.is_empty());
+            let session = root.transcript_session().unwrap();
+            assert_eq!(session.title.as_deref(), Some("最初の質問"));
+            assert!(matches!(&session.turns[0].items[0], TurnItem::UserMessage { text } if text == "最初の質問"));
+            assert_eq!(session_list::user_message_attachments(&session.turns[0], 0), [image]);
+            let supervisor = root.live.supervisor_handle().unwrap();
+            assert!(supervisor.list().is_empty());
+            cx.notify();
+            (key, supervisor)
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("fresh-starting").is_some());
+        assert!(cx.debug_bounds("user-message-bubble").is_some());
+
+        let (completed, events) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |record| {
+            if matches!(&record.event, AgentEvent::Item { kind: ItemKind::UserMessage, .. } | AgentEvent::TurnCompleted { .. }) {
+                let _ = completed.send(record.event.clone());
+            }
+        }));
+        let start = view.update(cx, |root, cx| {
+            root.composer.cycle_send_mode();
+            assert_eq!(root.composer.send_mode, "now");
+            root.composer.set_draft("続きの質問です");
+            root.dispatch("composer.send").unwrap();
+            assert_eq!(root.queue.list(&key)[0].text, "続きの質問です");
+            assert!(root.composer.draft.is_empty());
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.is_none());
+            root.local_jobs.pop().unwrap().1
+        });
+        let finish = start().unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            AgentEvent::Item { text, .. } if text == "最初の質問"));
+        assert!(matches!(events.recv_timeout(Duration::from_secs(2)).unwrap(), AgentEvent::TurnCompleted { .. }));
+        view.update(cx, |root, cx| {
+            finish(root).unwrap();
+            let info = supervisor.list().pop().unwrap();
+            assert_eq!(root.displayed_key().as_ref(), Some(&key));
+            assert_eq!(root.transcript_session().unwrap().id.0, info.thread_id.0);
+            assert_eq!(root.list.sessions.len(), 1);
+            assert!(root.fresh_launches[&key].sent());
+            root.live.refresh();
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.is_some(), "{info:?}");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            AgentEvent::Item { text, .. } if text == "続きの質問です"));
+        view.read_with(cx, |root, _| {
+            assert!(root.queue.list(&key).is_empty());
+            assert_eq!(root.displayed_key().as_ref(), Some(&key));
+            assert!(root.render_fresh_launch_status().is_none());
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("user-message-bubble").is_some());
+    }
+
+    #[gpui::test]
+    fn failed_local_fresh_start_restores_the_first_draft_in_its_thread(cx: &mut gpui::TestAppContext) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.live = fake_live();
+            root.open_new_thread().unwrap();
+            root.set_fresh_folder(std::env::temp_dir().display().to_string());
+            root.composer.set_draft("最初の質問");
+            root.composer.attach(&path).unwrap();
+            root.remember_fresh_choice();
+            root.desktop_services = true;
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.dispatch("composer.send").unwrap();
+            let key = root.displayed_key().unwrap();
+            root.composer.set_draft("キューで待つ質問");
+            root.dispatch("composer.send").unwrap();
+            root.composer.set_draft("編集中");
+            root.queue_edit().unwrap();
+            root.composer.set_draft("キューの編集後");
+            root.live.supervisor_handle().unwrap().shutdown();
+            let job = root.local_jobs.pop().unwrap().1;
+            job().unwrap()(root).unwrap();
+            assert_eq!(root.displayed_key(), Some(key.clone()));
+            assert_eq!(root.composer.draft, "キューの編集後");
+            root.queue_apply_edit().unwrap();
+            assert_eq!(root.composer.draft, "最初の質問\n\n編集中");
+            assert_eq!(root.composer.attachments[0].path, path);
+            assert!(root.fresh_launch_failed(&key));
+            assert!(!root.new_thread.open);
+            assert_eq!(root.queue.list(&key)[0].text, "キューの編集後");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("fresh-start-error").is_some());
+        assert!(cx.debug_bounds("fresh-starting").is_none());
     }
 }

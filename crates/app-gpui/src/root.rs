@@ -91,7 +91,7 @@ mod usage_view;
 
 #[path = "composer_controls.rs"]
 mod composer_controls;
-use composer_controls::{ComposerMenu, FreshThread, Picker};
+use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
 
 #[path = "provider_updates.rs"]
 pub(crate) mod provider_updates;
@@ -259,6 +259,7 @@ pub struct RootView {
     turn_options: BTreeMap<ThreadKey, TurnOptions>,
     launched_efforts: BTreeMap<String, String>,
     fresh_starting: bool,
+    fresh_launches: BTreeMap<ThreadKey, FreshLaunch>,
     pub(crate) models: ModelCatalog,
     thread_actions_open: bool,
     thread_info_open: bool,
@@ -504,6 +505,7 @@ impl RootView {
             turn_options: BTreeMap::new(),
             launched_efforts: BTreeMap::new(),
             fresh_starting: false,
+            fresh_launches: BTreeMap::new(),
             models: ModelCatalog::default(),
             thread_actions_open: false,
             thread_info_open: false,
@@ -833,7 +835,7 @@ impl RootView {
                 self.last_error = None;
                 if !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes()
                     && matches!(command, "composer.send" | "composer.sendAndNew")
-                    && !self.selected_key().is_some_and(|key| self.sending_threads.contains(&key))
+                    && !self.selected_key().is_some_and(|key| self.sending_threads.contains(&key) || self.fresh_launch_waiting(&key))
                     && !self.fresh_starting
                 {
                     self.fill.announce(hisyocode_core::announce::sent());
@@ -1429,22 +1431,27 @@ impl RootView {
         let mut changed = false;
         for meta in self.provisional_owned.values() {
             let session = self.provisional_session(meta);
-            if let Some(index) = self.list.index_of(&ThreadKey::of(&session)) {
-                if self.list.sessions[index] != session {
-                    self.list.sessions[index] = session;
-                    changed = true;
-                }
-            } else {
-                self.list.sessions.push(session);
-                changed = true;
+            let key = ThreadKey::of(&session);
+            if self.fresh_launches.get(&key).is_some_and(|launch| !launch.sent() || !launch.history_ready(&session)) {
+                continue;
+            }
+            changed |= self.list.upsert_provisional(&key, session);
+        }
+        for (key, launch) in &self.fresh_launches {
+            if !launch.sent() || !self.list.index_of(key).is_some_and(|index| launch.history_ready(&self.list.sessions[index])) {
+                changed |= self.list.upsert_provisional(key, launch.preview.clone());
             }
         }
         changed
     }
 
     fn reconcile_owned_list(&mut self) {
+        self.fresh_launches.retain(|key, launch| {
+            !launch.sent() || !self.list.index_of(key).is_some_and(|index| launch.history_ready(&self.list.sessions[index]))
+        });
         self.provisional_owned.retain(|id, _| {
             !self.list.sessions.iter().any(|session| session.id.0 == *id)
+                || self.fresh_launches.values().any(|launch| launch.preview.id.0 == *id)
         });
         self.refresh_provisional_owned();
     }
@@ -1473,6 +1480,7 @@ impl RootView {
             self.reveal_thread_in_sidebar(key, self.list.sessions[index].parent.is_some());
             self.live.selected_thread = self.live.threads.iter()
                 .position(|thread| thread.thread_id.0 == self.list.sessions[index].id.0);
+            self.restore_failed_fresh_draft(key);
         }
         if self.focus == Focus::Terminal && !self.project_terminal_open() {
             self.focus_composer();
@@ -1895,13 +1903,17 @@ impl RootView {
     }
 
     fn send_composer_inner(&mut self, open_new: bool) -> Result<(), String> {
+        if let Some(key) = self.selected_key().filter(|key| self.fresh_launch_failed(key)) {
+            return self.retry_local_fresh(key, open_new);
+        }
         self.composer.message()?;
         let images = self.composer_images()?;
         let draft = self.composer.draft.clone();
         let text = if parse_slash(&draft).is_some() { draft } else { self.composer.prompt_text() };
-        // 再接続中や前の送信が終わる前に送った文は預かり、つながったらキューから送る。
+        // 開始・再接続・送信中に続けて送った文はキューで預かる。
         let waiting = self.selected_key().is_some_and(|key| {
             self.sending_threads.contains(&key) || self.refresh.reconnecting.contains(&key)
+                || self.fresh_launch_waiting(&key)
         });
         if waiting || (self.composer.send_mode == "queue" && self.is_selected_busy()) {
             self.enqueue_draft(&text, images)?;
@@ -2014,7 +2026,7 @@ impl RootView {
     }
 
     fn is_selected_busy(&self) -> bool {
-        if self.selected_key().is_some_and(|key| self.sending_threads.contains(&key)) {
+        if self.selected_key().is_some_and(|key| self.sending_threads.contains(&key) || self.fresh_launch_waiting(&key)) {
             return true;
         }
         let current = self.list.selected_session().map_or_else(
@@ -2154,6 +2166,9 @@ impl RootView {
         if let Some(edit) = self.queue_editing.take() {
             self.composer.set_draft(edit.previous.draft);
             self.composer.attachments = edit.previous.attachments;
+            if self.displayed_key().as_ref() == Some(&edit.key) {
+                self.restore_failed_fresh_draft(&edit.key);
+            }
         }
     }
 
@@ -6719,6 +6734,7 @@ impl Render for RootView {
                                         .child(self.render_approval_dock(cx)))
                                     .when(self.file_view.is_none(), |stack| stack
                                         .children(self.render_turn_progress(cx))
+                                        .children(self.render_fresh_launch_status())
                                         .children(self.render_acp_reconnect()))),
                         )
                         .child(
@@ -9865,10 +9881,15 @@ mod tests {
         root.refresh_provisional_owned();
         assert_eq!(root.list.selected_session().unwrap().title.as_deref(), Some("最初の質問"));
 
-        root.list = SessionList::new(vec![
-            session("old", "old", TurnStatus::Completed),
-            session(&id.0, "最初の質問", TurnStatus::Running),
-        ]);
+        let mut recorded = session(&id.0, "最初の質問", TurnStatus::Running);
+        root.list = SessionList::new(vec![session("old", "old", TurnStatus::Completed), recorded.clone()]);
+        root.reconcile_owned_list();
+        root.select_key(&first_key);
+        assert!(matches!(&root.list.selected_session().unwrap().turns[0].items[0],
+            TurnItem::UserMessage { text } if text == "最初の質問"));
+
+        recorded.turns[0].items.push(TurnItem::UserMessage { text: "最初の質問".into() });
+        root.list = SessionList::new(vec![session("old", "old", TurnStatus::Completed), recorded]);
         root.reconcile_owned_list();
         root.select_key(&first_key);
         assert_eq!(root.list.selected_session().unwrap().id.0, id.0);

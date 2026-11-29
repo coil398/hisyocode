@@ -288,7 +288,10 @@ impl RootView {
         if !self.desktop_services || self.refresh.detail_busy {
             return;
         }
-        if self.list.selected_session().is_some_and(|session| self.provisional_owned.contains_key(&session.id.0)) {
+        if self.list.selected_session().is_some_and(|session| {
+            self.provisional_owned.contains_key(&session.id.0)
+                || self.fresh_launches.contains_key(&ThreadKey::of(session))
+        }) {
             return;
         }
         let Some(session) = self.list.selected_session() else {
@@ -476,6 +479,10 @@ impl RootView {
                 let threads = root.live.threads.clone();
                 if !root.live.finish_poll(snapshot) {
                     return;
+                }
+                if let Some(session) = root.list.selected_session().filter(|_| root.live.selected_thread.is_none()) {
+                    root.live.selected_thread = root.live.threads.iter()
+                        .position(|thread| thread.thread_id.0 == session.id.0);
                 }
                 let provisional = root.refresh_provisional_owned();
                 if root.sync_announce() || root.live.pending != before || root.live.usage != usage || root.live.threads != threads || provisional {
@@ -985,7 +992,7 @@ impl RootView {
         let mut keys = selected.iter().cloned().collect::<Vec<_>>();
         keys.extend(self.queue.threads.keys().filter(|key| Some(*key) != selected.as_ref()).cloned());
         let target = keys.into_iter().find_map(|key| {
-            if self.refresh.reconnecting.contains(&key)
+            if self.refresh.reconnecting.contains(&key) || self.fresh_launch_waiting(&key)
                 || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
                 return None;
             }
