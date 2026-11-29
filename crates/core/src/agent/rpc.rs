@@ -90,7 +90,21 @@ pub struct RpcClient {
 
 impl RpcClient {
     pub fn spawn(spec: &LaunchSpec, style: WireStyle) -> Result<Self, AgentError> {
-        let proc = Arc::new(ChildProc::spawn(spec)?);
+        Self::from_proc(ChildProc::spawn(spec)?, style)
+    }
+
+    pub(super) fn spawn_for(
+        spec: &LaunchSpec, style: WireStyle, provider: &str, params: &super::StartParams,
+    ) -> Result<Self, AgentError> {
+        Self::from_proc(ChildProc::spawn_for(spec, provider, params)?, style)
+    }
+
+    pub(super) fn bind_session(&self, id: &str) -> Result<(), AgentError> {
+        self.proc.bind_session(id)
+    }
+
+    fn from_proc(proc: ChildProc, style: WireStyle) -> Result<Self, AgentError> {
+        let proc = Arc::new(proc);
         let lines = proc
             .take_lines()
             .ok_or_else(|| AgentError::Io { message: "stdout receiver missing".into() })?;

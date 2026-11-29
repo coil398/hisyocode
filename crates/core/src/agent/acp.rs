@@ -154,7 +154,8 @@ impl Adapter for AcpAdapter {
             message: err.to_string(),
         })?;
         let spec = self.launch(&params, &cwd)?;
-        start_live(spec, params, cwd, self.profile.clone(), events)
+        let rpc = RpcClient::spawn_for(&spec, WireStyle::JsonRpc2, self.profile.id, &params)?;
+        start_live(rpc, params, cwd, self.profile.clone(), events)
     }
 }
 
@@ -488,13 +489,13 @@ impl Drop for AcpLive {
 }
 
 fn start_live(
-    spec: LaunchSpec,
+    rpc: RpcClient,
     params: StartParams,
     cwd: String,
     profile: AcpProfile,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::JsonRpc2)?);
+    let rpc = Arc::new(rpc);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
         None => {
@@ -619,6 +620,7 @@ fn handshake(
         _ => open_session(rpc, cwd, resume),
     }.map_err(map_rpc)?;
     let session_id = opened_session_id(&opened, resume.map(|(id, _)| id))?;
+    rpc.bind_session(&session_id)?;
     {
         let mut st = lock(state);
         st.native_id = Some(session_id.clone());
@@ -1368,7 +1370,7 @@ fn start_live_for_test(
     profile: AcpProfile,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    start_live(spec, params, cwd, profile, events)
+    start_live(RpcClient::spawn(&spec, WireStyle::JsonRpc2)?, params, cwd, profile, events)
 }
 
 #[cfg(test)]

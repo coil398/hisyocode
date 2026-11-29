@@ -174,6 +174,16 @@ impl Supervisor {
         self.start_inner(provider, params, HostOs::current(), LaunchId::Restored(thread, seq), None, None)
     }
 
+    /// A restart opens a fresh provider conversation after stopping the previous one.
+    pub fn restart_owned(
+        &self, provider: &ProviderId, params: StartParams, thread: ThreadId, seq: u64, previous: Option<&str>,
+    ) -> Result<ThreadId, AgentError> {
+        let _previous = previous.map(|id| super::session_lease::SessionLease::acquire(
+            &provider.0, &params.location, id, true,
+        )).transpose()?;
+        self.resume_owned(provider, params, thread, seq)
+    }
+
     /// `host` はテストが Unix と Windows の両方を渡す。本番の `start` は `HostOs::current`。
     fn start_on(&self, provider: &ProviderId, params: StartParams, host: HostOs) -> Result<ThreadId, AgentError> {
         self.start_inner(provider, params, host, LaunchId::New, None, None)
@@ -499,8 +509,8 @@ impl Supervisor {
 
     /// 同じスレッドで新しいプロバイダセッションを始める。ログファイルは消さない。
     pub fn clear(&self, thread_id: &ThreadId) -> Result<(), AgentError> {
-        let (provider, params, old_live, old_pump) = {
-            let mut guard = self.lock();
+        let (provider, params, previous, old_live) = {
+            let guard = self.lock();
             if guard.closed {
                 return Err(AgentError::Rejected {
                     message: "shutdown".to_string(),
@@ -508,7 +518,7 @@ impl Supervisor {
             }
             let session = guard
                 .sessions
-                .iter_mut()
+                .iter()
                 .find(|session| &session.thread_id == thread_id)
                 .ok_or_else(|| AgentError::NotFound {
                     what: thread_id.0.clone(),
@@ -519,13 +529,17 @@ impl Supervisor {
             params.resume_native_id = None;
             params.fork_from_native_id = None;
             let old_live = Arc::clone(&session.live);
-            let old_pump = session.pump.take();
-            (provider, params, old_live, old_pump)
+            (provider, params, session.native_session_id.clone(), old_live)
         };
-        let _ = old_live.stop();
+        old_live.stop()?;
+        let old_pump = self.lock().sessions.iter_mut()
+            .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
         if let Some(handle) = old_pump {
             let _ = handle.join();
         }
+        let _previous = previous.as_deref().map(|id| super::session_lease::SessionLease::acquire(
+            &provider.0, &params.location, id, true,
+        )).transpose()?;
         let reg = self
             .registered
             .iter()

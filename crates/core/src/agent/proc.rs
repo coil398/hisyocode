@@ -6,19 +6,31 @@
 //!
 //! stderr はイベントにしない。末尾だけ `stderr_tail` が返す。他の場所へは出さない。
 //!
-//! Unix では子を自分のプロセスグループにし、終了時はグループへ SIGKILL を送る。
-//! Windows の `stop` は `Child::kill` だけである。プロセス木の停止は後の課題。
-//! `wsl.exe` の子は `wsl.exe` の stdio が閉じると一緒に終わる。
+//! Unix では監視シェルがエージェントのプロセスグループを止める。
+//! Windows では Job Object が子を止め、WSL 内では Linux 側の監視シェルが止める。
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(windows)]
+use super::windows_job::Child;
+#[cfg(windows)]
+use std::fs::{File as ChildStderr, File as ChildStdin, File as ChildStdout};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::thread;
 
 use super::location::{self, LaunchSpec};
-use super::AgentError;
+use super::session_lease::{ProcessIdentity, SessionLease};
+use super::{AgentError, StartParams};
+
+#[cfg(any(unix, windows, test))]
+const WATCH_AGENT: &str = include_str!("watch_agent.bash");
+const READY_PREFIX: &str = "__hisyocode_agent__ ";
 
 /// 1 行として受け取る stdout の上限。これを超えた行は捨てて、次の改行で同期する。
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -56,6 +68,7 @@ struct ChildSlot {
     child: Option<Child>,
     /// `Some` は reap 済み。中の値は終了コード。シグナル終了は `None`。
     code: Option<Option<i32>>,
+    leases: Vec<SessionLease>,
 }
 
 struct ProcShared {
@@ -70,6 +83,8 @@ struct ProcShared {
 
 pub struct ChildProc {
     shared: Arc<ProcShared>,
+    identity: ProcessIdentity,
+    session_owner: Option<(String, location::Location)>,
     lines: Mutex<Option<std::sync::mpsc::Receiver<ProcLine>>>,
     stdout_thread: Mutex<Option<JoinHandle<()>>>,
     stderr_thread: Mutex<Option<JoinHandle<()>>>,
@@ -79,6 +94,7 @@ pub struct ChildProc {
 /// Linux の PR_SET_PDEATHSIG は「起動したスレッド」の終了で発火する。`grok agent stdio` はこれを
 /// 使うらしく、要求ごとのスレッド（server の RPC 処理など）から起動すると、そのスレッドが終わった
 /// 直後に SIGTERM で落ちた（実 grok で再現）。専用スレッドはプロセスが終わるまで生きる。
+#[cfg(unix)]
 fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
     use std::sync::mpsc;
     type Job = (Command, mpsc::Sender<std::io::Result<std::process::Child>>);
@@ -95,33 +111,52 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
         Mutex::new(tx)
     });
     let (reply_tx, reply_rx) = mpsc::channel();
-    let sent = keeper
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .send((command, reply_tx));
-    match sent {
-        Ok(()) => reply_rx
-            .recv()
-            .unwrap_or_else(|_| Err(std::io::Error::other("spawner thread stopped"))),
-        Err(mpsc::SendError((mut command, _))) => command.spawn(),
-    }
+    keeper.lock().unwrap_or_else(|err| err.into_inner())
+        .send((command, reply_tx))
+        .map_err(|_| io::Error::other("spawner thread stopped"))?;
+    reply_rx.recv().map_err(|_| io::Error::other("spawner thread stopped"))?
 }
 
 impl ChildProc {
     pub fn spawn(spec: &LaunchSpec) -> Result<Self, AgentError> {
-        let mut command = crate::sys::cmd(&spec.program);
-        location::apply_to_command(spec, &mut command);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        Self::spawn_inner(spec, None, None)
+    }
+
+    pub(super) fn spawn_for(spec: &LaunchSpec, provider: &str, params: &StartParams) -> Result<Self, AgentError> {
+        let lease = params.resume_native_id.as_deref()
+            .filter(|_| params.fork_from_native_id.is_none())
+            .map(|id| SessionLease::acquire(provider, &params.location, id, true)).transpose()?;
+        let owner = (provider.to_owned(), params.location.clone());
+        Self::spawn_inner(spec, Some(owner), lease)
+    }
+
+    fn spawn_inner(
+        spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>,
+    ) -> Result<Self, AgentError> {
+        let wsl = spec.program.eq_ignore_ascii_case("wsl.exe");
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = spawn_from_keeper(command).map_err(io_agent)?;
+        let mut child = spawn_from_keeper(managed_command(spec)).map_err(io_agent)?;
+        #[cfg(windows)]
+        let mut child = {
+            let wrapped;
+            let spec = if wsl {
+                wrapped = location::wsl_agent_launch(spec, WATCH_AGENT)
+                    .map_err(|error| io_agent(io::Error::other(error)))?;
+                &wrapped
+            } else {
+                spec
+            };
+            let mut child = super::windows_job::spawn(spec).map_err(io_agent)?;
+            if wsl {
+                child.start().map_err(io_agent)?;
+            }
+            child
+        };
         let pid = child.id();
+        #[cfg(windows)]
+        let started = child.start_time().map_err(io_agent)?;
+        #[cfg(unix)]
+        let started = String::new();
         let stdin = child
             .stdin
             .take()
@@ -136,34 +171,67 @@ impl ChildProc {
             .ok_or_else(|| AgentError::Io { message: "stderr pipe missing".into() })?;
         let shared = Arc::new(ProcShared {
             pid,
-            wsl: spec.program.eq_ignore_ascii_case("wsl.exe"),
+            wsl,
             stdin: Mutex::new(Some(stdin)),
-            child: Mutex::new(ChildSlot { child: Some(child), code: None }),
+            child: Mutex::new(ChildSlot {
+                child: Some(child), code: None, leases: Vec::new(),
+            }),
             stderr: Mutex::new(Vec::new()),
             life: Mutex::new(Life::Running),
             life_cv: Condvar::new(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let stdout_thread = {
-            let shared = Arc::clone(&shared);
-            thread::Builder::new()
-                .name("agent-stdout".into())
-                .spawn(move || stdout_loop(shared, stdout, tx))
-                .map_err(io_agent)?
-        };
-        let stderr_thread = {
-            let shared = Arc::clone(&shared);
-            thread::Builder::new()
-                .name("agent-stderr".into())
-                .spawn(move || stderr_loop(shared, stderr))
-                .map_err(io_agent)?
-        };
-        Ok(Self {
+        let mut proc = Self {
             shared,
-            lines: Mutex::new(Some(rx)),
-            stdout_thread: Mutex::new(Some(stdout_thread)),
-            stderr_thread: Mutex::new(Some(stderr_thread)),
-        })
+            identity: ProcessIdentity { pid, started },
+            session_owner,
+            lines: Mutex::new(None),
+            stdout_thread: Mutex::new(None),
+            stderr_thread: Mutex::new(None),
+        };
+        let shared = Arc::clone(&proc.shared);
+        *lock(&proc.stdout_thread) = Some(thread::Builder::new().name("agent-stdout".into())
+            .spawn(move || stdout_loop(shared, stdout, tx)).map_err(io_agent)?);
+        let shared = Arc::clone(&proc.shared);
+        *lock(&proc.stderr_thread) = Some(thread::Builder::new().name("agent-stderr".into())
+            .spawn(move || stderr_loop(shared, stderr)).map_err(io_agent)?);
+        let monitored = cfg!(unix) || wsl;
+        if monitored {
+            proc.identity = monitor_ready(&rx, &proc)?;
+        }
+        if let Some(lease) = lease {
+            proc.publish_lease(lease)?;
+        }
+        if monitored {
+            proc.write_line("start")?;
+        }
+        #[cfg(windows)]
+        if !wsl {
+            if let Some(child) = lock(&proc.shared.child).child.as_mut() {
+                child.start().map_err(io_agent)?;
+            }
+        }
+        *lock(&proc.lines) = Some(rx);
+        Ok(proc)
+    }
+
+    pub(super) fn bind_session(&self, id: &str) -> Result<(), AgentError> {
+        let Some((provider, location)) = &self.session_owner else { return Ok(()) };
+        let slot = lock(&self.shared.child);
+        if id.is_empty() || slot.code.is_some() || slot.leases.iter().any(|lease| lease.id() == id) {
+            return Ok(());
+        }
+        drop(slot);
+        self.publish_lease(SessionLease::acquire(provider, location, id, false)?)
+    }
+
+    fn publish_lease(&self, lease: SessionLease) -> Result<(), AgentError> {
+        let mut slot = lock(&self.shared.child);
+        if slot.code.is_none() {
+            lease.publish(&self.identity)?;
+            slot.leases.push(lease);
+        }
+        Ok(())
     }
 
     /// stdout の受信側を 1 回だけ渡す。待つあいだロックは持たない。
@@ -218,10 +286,10 @@ impl ChildProc {
                 Life::Stopped => return Ok(()),
                 Life::Stopping => {
                     let deadline = Instant::now() + grace.saturating_add(KILL_REAP_BOUND);
-                    while !matches!(*life, Life::Stopped) {
+                    while matches!(*life, Life::Stopping) {
                         let now = Instant::now();
                         if now >= deadline {
-                            return Ok(());
+                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "agent did not stop")));
                         }
                         let (next, _) = self
                             .shared
@@ -230,7 +298,10 @@ impl ChildProc {
                             .unwrap_or_else(|err| err.into_inner());
                         life = next;
                     }
-                    return Ok(());
+                    if *life == Life::Stopped {
+                        return Ok(());
+                    }
+                    *life = Life::Stopping;
                 }
                 Life::Running => *life = Life::Stopping,
             }
@@ -240,17 +311,19 @@ impl ChildProc {
             stdin.take();
         }
 
-        if self.shared.wait_reaped(grace).is_none() {
+        let stopped = if self.shared.wait_reaped(grace).is_some() {
+            true
+        } else {
             self.shared.kill_tree();
-            let _ = self.shared.wait_reaped(KILL_REAP_BOUND);
-        }
+            self.shared.wait_reaped(KILL_REAP_BOUND).is_some()
+        };
 
         {
             let mut life = lock(&self.shared.life);
-            *life = Life::Stopped;
+            *life = if stopped { Life::Stopped } else { Life::Running };
         }
         self.shared.life_cv.notify_all();
-        Ok(())
+        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "agent did not stop"))) }
     }
 }
 
@@ -286,13 +359,11 @@ impl ProcShared {
             Ok(Some(status)) => {
                 let code = exit_code(status);
                 slot.code = Some(code);
+                slot.leases.clear();
                 Some(code)
             }
             Ok(None) => None,
-            Err(_) => {
-                slot.code = Some(None);
-                Some(None)
-            }
+            Err(_) => None,
         }
     }
 
@@ -312,14 +383,16 @@ impl ProcShared {
     }
 
     fn kill_tree(&self) {
-        #[cfg(unix)]
-        kill_process_group(self.pid);
         let mut slot = lock(&self.child);
         if slot.code.is_some() {
             return;
         }
         if let Some(child) = slot.child.as_mut() {
-            let _ = child.kill();
+            // Keep the Unix monitor alive while it stops its separate process group.
+            #[cfg(unix)]
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+            #[cfg(windows)]
+            child.kill_tree();
         }
     }
 }
@@ -329,25 +402,56 @@ fn exit_code(status: ExitStatus) -> Option<i32> {
 }
 
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // `kill(-1, SIGKILL)` は自分が送れる全プロセスに届く。pid 1 以下には送らない。
-    let Ok(pid) = i32::try_from(pid) else {
-        return;
-    };
-    if pid <= 1 {
-        return;
+fn managed_command(spec: &LaunchSpec) -> Command {
+    use std::os::unix::process::CommandExt;
+    let owner = std::process::id();
+    // Linux has a kernel parent-death signal. macOS needs the monitor's parent check.
+    let (platform, watch_parent) = if cfg!(target_os = "linux") { ("linux", 0) } else { ("macos", owner) };
+    let mut command = crate::sys::cmd("/bin/bash");
+    // Privileged mode skips BASH_ENV for the monitor without changing the agent's environment.
+    command.args(["-p", "-c", WATCH_AGENT, "hisyocode-agent", &watch_parent.to_string(), platform, &spec.program]);
+    command.args(&spec.args).envs(spec.env.iter().cloned());
+    if let Some(cwd) = &spec.cwd {
+        command.current_dir(cwd);
     }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    #[cfg(target_os = "linux")]
+    // The long-lived spawner thread owns the parent-death signal. Check the fork/prctl race.
     unsafe {
-        kill(-pid, SIGKILL);
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != owner as i32 {
+                return Err(io::Error::from_raw_os_error(libc::EPIPE));
+            }
+            Ok(())
+        });
     }
+    command
 }
 
-#[cfg(unix)]
-const SIGKILL: i32 = 9;
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> Result<ProcessIdentity, AgentError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Ok(ProcLine::Line(line)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if let Some(line) = line.strip_prefix(READY_PREFIX) {
+            let mut fields = line.split_whitespace();
+            if let Some(pid) = fields.next().and_then(|pid| pid.parse::<u32>().ok()).filter(|pid| *pid > 1) {
+                #[cfg(target_os = "macos")]
+                let started = super::session_lease::native_start(pid).map_err(io_agent)?;
+                #[cfg(not(target_os = "macos"))]
+                let started = fields.next().map(str::to_owned);
+                if let Some(started) = started {
+                    return Ok(ProcessIdentity { pid, started });
+                }
+            }
+            break;
+        }
+    }
+    let detail = proc.stderr_tail();
+    Err(AgentError::Io {
+        message: if detail.is_empty() { "agent lifetime monitor did not start".into() } else { detail },
+    })
 }
 
 fn stdout_loop(shared: Arc<ProcShared>, stdout: ChildStdout, tx: std::sync::mpsc::Sender<ProcLine>) {
@@ -667,10 +771,62 @@ mod tests {
             "stop waited too long: {elapsed:?}"
         );
         assert!(!proc.is_alive());
+        assert_eq!(proc.reaped_code(), Some(None));
         assert!(poll_until(Duration::from_secs(2), || !pid_alive(sleep_pid) && !pid_alive(proc.pid())));
         let again = Instant::now();
         proc.stop(Duration::from_secs(2)).unwrap();
         assert!(again.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_guard_refuses_to_spawn_a_duplicate_for_a_discovered_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let starts = dir.path().join("starts");
+        let id = uuid::Uuid::new_v4().to_string();
+        let params = StartParams {
+            cwd: dir.path().into(),
+            additional_folders: Vec::new(),
+            model: None,
+            permission_mode: crate::session::PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+            effort: None,
+            location: location::Location::Native,
+        };
+        let mut spec = launch_sh("echo started >> starts; echo ready; exec sleep 30");
+        spec.cwd = Some(params.cwd.clone());
+        let first = ChildProc::spawn_for(&spec, "lease-test", &params).unwrap();
+        assert_eq!(first.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            ProcLine::Line("ready".into()));
+        first.bind_session(&id).unwrap();
+        let resume = StartParams { resume_native_id: Some(id), ..params };
+        let duplicate = ChildProc::spawn_for(&spec, "lease-test", &resume);
+        assert!(matches!(duplicate, Err(AgentError::Rejected { .. })));
+        assert!(first.is_alive());
+        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
+
+        first.stop(Duration::ZERO).unwrap();
+        let next = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
+        assert_eq!(next.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            ProcLine::Line("ready".into()));
+        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_reaps_a_live_process_from_a_previous_owner() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let location = location::Location::Native;
+        let previous = ChildProc::spawn(&launch_sh("exec sleep 30")).unwrap();
+        let lease = SessionLease::acquire("lease-test", &location, &id, true).unwrap();
+        lease.publish(&previous.identity).unwrap();
+        // Simulate the previous app's handle closing while its monitor is still alive.
+        drop(lease);
+        assert!(previous.is_alive());
+        let _replacement = SessionLease::acquire("lease-test", &location, &id, true).unwrap();
+        assert!(!previous.is_alive());
     }
 
     #[cfg(unix)]

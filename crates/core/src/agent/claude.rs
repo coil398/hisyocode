@@ -388,7 +388,8 @@ pub(super) fn start_claude(
 ) -> Result<Box<dyn Live>, AgentError> {
     let spec = launch_spec(&params, resume_at)?;
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
-    start_live(spec, params, events, title)
+    let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
+    start_live(proc, params, events, title)
 }
 
 pub(crate) struct NativeTurn {
@@ -527,7 +528,7 @@ fn materialize_branch(
 }
 
 fn start_live(
-    spec: super::location::LaunchSpec,
+    proc: ChildProc,
     params: StartParams,
     events: Sender<AgentEvent>,
     branch_title: Option<&str>,
@@ -537,7 +538,7 @@ fn start_live(
         model: params.model.clone().unwrap_or_default(),
         ..ClaudeContext::default()
     };
-    let proc = Arc::new(ChildProc::spawn(&spec)?);
+    let proc = Arc::new(proc);
     let incoming = match proc.take_lines() {
         Some(rx) => rx,
         None => {
@@ -569,7 +570,10 @@ fn start_live(
     }));
     if let Some(title) = branch_title {
         match materialize_branch(&proc, &incoming, title) {
-            Ok(init) => handle_system(&init, &state, &events),
+            Ok(init) => {
+                track_session(&proc, &init)?;
+                handle_system(&init, &state, &events);
+            }
             Err(error) => {
                 let _ = proc.stop(STOP_GRACE);
                 return Err(error);
@@ -794,7 +798,14 @@ fn pump(
         };
         match item {
             ProcLine::Line(line) => match serde_json::from_str::<Value>(&line) {
-                Ok(value) => handle_line(&value, &proc, &state, &events),
+                Ok(value) => match track_session(&proc, &value) {
+                    Ok(()) => handle_line(&value, &proc, &state, &events),
+                    Err(error) => {
+                        lock(&state).fatal_seen = true;
+                        let _ = events.send(AgentEvent::Error { message: error.to_string(), fatal: true });
+                        let _ = proc.stop(STOP_GRACE);
+                    }
+                },
                 Err(_) => {
                     lock(&state).unknown.fetch_add(1, Ordering::Relaxed);
                 }
@@ -937,6 +948,15 @@ fn task_event(value: &Value, subtype: &str, state: &mut LiveState) -> Option<Age
             .or_else(|| value["description"].as_str()).unwrap_or(""), ITEM_TEXT_MAX_BYTES),
         started: subtype == "task_started" && agent,
     })
+}
+
+fn track_session(proc: &ChildProc, value: &Value) -> Result<(), AgentError> {
+    if value["type"] == "system" && value["subtype"] == "init" {
+        if let Some(id) = value["session_id"].as_str() {
+            proc.bind_session(id)?;
+        }
+    }
+    Ok(())
 }
 
 fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
@@ -1792,7 +1812,7 @@ pub(super) fn start_live_for_test(
     params: StartParams,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    start_live(spec, params, events, None)
+    start_live(ChildProc::spawn(&spec)?, params, events, None)
 }
 
 #[cfg(test)]
