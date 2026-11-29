@@ -111,7 +111,7 @@ impl RpcClient {
         let proc = Arc::new(proc);
         let lines = proc
             .take_lines()
-            .ok_or_else(|| AgentError::Io { message: "stdout receiver missing".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準出力を受信できない".into() })?;
         let (incoming_tx, incoming_rx) = mpsc::channel();
         let shared = Arc::new(RpcShared {
             style,

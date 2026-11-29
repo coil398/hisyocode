@@ -196,7 +196,9 @@ impl RemoteAgent {
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
         let payload = read_response(stream.as_mut(), "接続先が要求を受け付けない")?;
         let response: hisyocode_server::RpcResponse = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-        if let Some(error) = response.error { return Err(error); }
+        if let Some(error) = response.error {
+            return Err(if error == "invalid request" { "要求が無効".into() } else { error });
+        }
         serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())
     }
 

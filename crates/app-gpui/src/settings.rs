@@ -663,14 +663,14 @@ impl Page {
 
     fn groups(self) -> &'static [Group] {
         match self {
-            Self::Resources => &[Group("", &[Row("resources", "リソース使用量", "CPU、メモリ、GPU、WSL")])],
+            Self::Resources => &[Group("", &[Row("resources", "リソース使用量", "")])],
             Self::General => &[
                 Group("表示", &[
                     Row("theme", "テーマ", ""),
                     Row("color-theme", "カラーセット", ""),
                     Row("text-size", "文字の大きさ", ""),
                     Row("language", "言語", ""),
-                    Row("settings.toggleResources", "リソース使用量を表示", "サイドバーの下に表示"),
+                    Row("settings.toggleResources", "リソース使用量を表示", ""),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
                 Group("動き", &[

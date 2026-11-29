@@ -113,8 +113,8 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
     let (reply_tx, reply_rx) = mpsc::channel();
     keeper.lock().unwrap_or_else(|err| err.into_inner())
         .send((command, reply_tx))
-        .map_err(|_| io::Error::other("spawner thread stopped"))?;
-    reply_rx.recv().map_err(|_| io::Error::other("spawner thread stopped"))?
+        .map_err(|_| io::Error::other("起動処理が停止した"))?;
+    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止した"))?
 }
 
 impl ChildProc {
@@ -160,15 +160,15 @@ impl ChildProc {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| AgentError::Io { message: "stdin pipe missing".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準入力を開けない".into() })?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| AgentError::Io { message: "stdout pipe missing".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準出力を開けない".into() })?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| AgentError::Io { message: "stderr pipe missing".into() })?;
+            .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けない".into() })?;
         let shared = Arc::new(ProcShared {
             pid,
             wsl,
@@ -269,14 +269,14 @@ impl ChildProc {
     /// 1 行を書いて flush する。`\n` を含む文字列は書かず `Protocol` を返す。
     pub fn write_line(&self, line: &str) -> Result<(), AgentError> {
         if line.contains('\n') {
-            return Err(AgentError::Protocol { message: "line contains newline".into() });
+            return Err(AgentError::Protocol { message: "入力行に改行がある".into() });
         }
         let mut payload = Vec::with_capacity(line.len() + 1);
         payload.extend_from_slice(line.as_bytes());
         payload.push(b'\n');
         let mut stdin = lock(&self.shared.stdin);
         let Some(pipe) = stdin.as_mut() else {
-            return Err(AgentError::Io { message: "stdin closed".into() });
+            return Err(AgentError::Io { message: "標準入力が閉じた".into() });
         };
         pipe.write_all(&payload).map_err(io_agent)?;
         pipe.flush().map_err(io_agent)?;
@@ -294,7 +294,7 @@ impl ChildProc {
                     while matches!(*life, Life::Stopping) {
                         let now = Instant::now();
                         if now >= deadline {
-                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "agent did not stop")));
+                            return Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない")));
                         }
                         let (next, _) = self
                             .shared
@@ -328,7 +328,7 @@ impl ChildProc {
             *life = if stopped { Life::Stopped } else { Life::Running };
         }
         self.shared.life_cv.notify_all();
-        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "agent did not stop"))) }
+        if stopped { Ok(()) } else { Err(io_agent(io::Error::new(io::ErrorKind::TimedOut, "エージェントを停止できない"))) }
     }
 }
 
@@ -455,7 +455,7 @@ fn monitor_ready(rx: &std::sync::mpsc::Receiver<ProcLine>, proc: &ChildProc) -> 
     }
     let detail = proc.stderr_tail();
     Err(AgentError::Io {
-        message: if detail.is_empty() { "agent lifetime monitor did not start".into() } else { detail },
+        message: if detail.is_empty() { "エージェントの監視を開始できない".into() } else { detail },
     })
 }
 

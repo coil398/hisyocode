@@ -157,7 +157,7 @@ fn read_identity(path: &std::path::Path) -> Result<Option<ProcessIdentity>, Agen
     };
     let process: ProcessIdentity = serde_json::from_slice(&bytes).map_err(io_error)?;
     if !(2..=i32::MAX as u32).contains(&process.pid) || process.started.is_empty() {
-        return Err(io_error("invalid agent process identity"));
+        return Err(io_error("エージェントのプロセス情報が無効"));
     }
     Ok(Some(process))
 }
@@ -201,7 +201,7 @@ fn reap_wsl(
     .map_err(io_error)?;
     let output = decode_wsl_text(&output);
     let mut lines = output.lines();
-    let invalid = || io_error("unexpected WSL agent guard response");
+    let invalid = || io_error("WSL のプロセス確認に失敗");
     let killed = if let Some(process) = process {
         match lines.next().and_then(|line| line.split_once(' ')) {
             Some((state @ ("gone" | "killed"), pid)) if pid.parse::<u32>() == Ok(process.pid) => {
@@ -292,7 +292,7 @@ fn reap_native(process: &ProcessIdentity) -> io::Result<bool> {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "agent is still running",
+                "エージェントが実行中",
             ));
         }
         std::thread::sleep(Duration::from_millis(20));

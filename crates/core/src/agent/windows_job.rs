@@ -244,7 +244,7 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     if wide.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "nul in agent launch",
+            "起動設定にヌル文字がある",
         ));
     }
     wide.push(0);
@@ -317,7 +317,7 @@ pub(super) fn reap(process: &ProcessIdentity) -> io::Result<bool> {
         WAIT_OBJECT_0 => Ok(terminated != 0),
         WAIT_TIMEOUT => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "agent is still running",
+            "エージェントが実行中",
         )),
         _ => Err(io::Error::last_os_error()),
     }

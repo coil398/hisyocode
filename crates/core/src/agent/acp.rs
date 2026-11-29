@@ -541,7 +541,7 @@ impl AcpConnection {
             None => {
                 let _ = rpc.stop(Duration::ZERO);
                 return Err(AgentError::Io {
-                    message: "incoming receiver missing".into(),
+                    message: "ACP の受信を開始できない".into(),
                 });
             }
         };
@@ -719,7 +719,7 @@ impl AcpLive {
         match result.recv_timeout(CANCEL_TIMEOUT.saturating_sub(started.elapsed())) {
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(AgentError::Io { message: "ACP cancel worker stopped".into() });
+                return Err(AgentError::Io { message: "ACP の中断処理が停止した".into() });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }

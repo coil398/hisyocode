@@ -6174,10 +6174,7 @@ impl RootView {
     }
 
     fn thread_cost_label(totals: &Totals) -> Option<String> {
-        totals.cost.map(|_| {
-            let value = usage_view::amount(totals, false);
-            if totals.unpriced { format!("{value}（価格判明分）") } else { value }
-        })
+        totals.cost.map(|_| usage_view::amount(totals, false))
     }
 
     fn render_thread_cost(&self, data: &ThreadHeaderUsage, theme: Theme) -> gpui::Div {

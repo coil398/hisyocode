@@ -527,7 +527,7 @@ impl LivePanel {
 
     pub fn resume(&mut self) -> Result<ThreadId, String> {
         if self.resume_native_id.is_empty() {
-            let err = "invalid request".to_string();
+            let err = "再開 ID が空".to_string();
             self.last_error = Some(err.clone());
             return Err(err);
         }
@@ -974,7 +974,7 @@ impl LivePanel {
             return self.fail("未選択");
         };
         if self.cwd.is_empty() {
-            return self.fail("invalid request");
+            return self.fail("フォルダ未選択");
         }
         let params = StartParams {
             cwd: PathBuf::from(&self.cwd),
@@ -1269,7 +1269,7 @@ pub(crate) mod tests {
     #[test]
     fn resume_without_id_is_invalid() {
         let mut panel = ready_panel();
-        assert_eq!(panel.resume(), Err("invalid request".into()));
+        assert_eq!(panel.resume(), Err("再開 ID が空".into()));
     }
 
     #[test]

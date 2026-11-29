@@ -224,7 +224,7 @@ impl RootView {
             let label = if Sampler::SUPPORTED {
                 "計測中"
             } else {
-                "この OS では計測できません"
+                "この OS は未対応"
             };
             return div().py_4().text_color(rgb(theme.fg[1])).child(label);
         };
@@ -234,12 +234,6 @@ impl RootView {
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                div()
-                    .text_size(TEXT_XS)
-                    .text_color(rgb(theme.fg[1]))
-                    .child("直近5分 · CPU は計測先の全論理コアを100%として表示"),
-            )
             .child(self.resource_detail(sample, true, theme))
     }
 

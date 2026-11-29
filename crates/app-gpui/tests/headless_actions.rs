@@ -1304,13 +1304,13 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .unwrap();
         model.list.select(at);
         let summary = model.permission_summary();
-        assert_eq!(summary, "選べる承認方法: Read Only / Default / Default（承認なし） / Full Access");
+        assert_eq!(summary, "選べる承認方法: Read Only / Default / Default / Full Access");
         let mut seen = Vec::new();
         for _ in 0..4 {
             model.dispatch("composer.cyclePermission").unwrap();
             seen.push(hisyocode::composer::permission_label(Some("codex"), &model.current_permission()));
         }
-        assert_eq!(seen, vec!["Default", "Default（承認なし）", "Full Access", "Read Only"]);
+        assert_eq!(seen, vec!["Default", "Default", "Full Access", "Read Only"]);
         assert_eq!(model.fill.status.as_deref(), Some("承認方法: Read Only"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
