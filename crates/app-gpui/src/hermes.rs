@@ -783,8 +783,8 @@ impl RootView {
                     }),
             )
             .when(
-                self.progress_turn().is_none() && self.hermes.can_interrupt()
-                    && row.is_some_and(|row| row.running || row.waiting),
+                self.hermes.can_interrupt()
+                    && (self.progress_turn().is_some() || row.is_some_and(|row| row.running || row.waiting)),
                 |bar| {
                     bar.child(dispatch_icon_button(
                         cx,

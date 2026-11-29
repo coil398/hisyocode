@@ -5621,7 +5621,7 @@ impl RootView {
         session?.turns.last().filter(|turn| turn.status.is_active())
     }
 
-    fn render_turn_progress(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+    fn render_turn_progress(&self) -> Option<gpui::Stateful<gpui::Div>> {
         use hisyocode_core::tool_view::{activity_counts, current_activity, elapsed_text};
         let turn = self.progress_turn()?;
         let theme = Theme::current();
@@ -5638,10 +5638,7 @@ impl RootView {
             .when_some(turn.started_at, |row, at| row.child(div().flex_shrink_0().child(elapsed_text(at, now))))
             .child(crate::theme::single_line(activity).flex_1())
             .when(files > 0, |row| row.child(progress_count("turn-files", Icon::FileDiff, files, "編集ファイル", theme)))
-            .when(commands > 0, |row| row.child(progress_count("turn-commands", Icon::Terminal, commands, "コマンド", theme)))
-            .when(!self.displaying_hermes() || self.hermes.can_interrupt(), |row| row.child(
-                dispatch_icon_button(cx, "thread-interrupt", Icon::Square, "中断", "thread.interrupt", theme),
-            )))
+            .when(commands > 0, |row| row.child(progress_count("turn-commands", Icon::Terminal, commands, "コマンド", theme))))
     }
 
     fn render_acp_reconnect(&self) -> Option<gpui::Stateful<gpui::Div>> {
@@ -6819,7 +6816,7 @@ impl Render for RootView {
                                             .child(self.render_composer_notices(cx))
                                             .child(self.render_approval_dock(cx)))
                                         .when(self.file_view.is_none(), |stack| stack
-                                            .children(self.render_turn_progress(cx))
+                                            .children(self.render_turn_progress())
                                             .children(self.render_fresh_launch_status())
                                             .children(self.render_acp_reconnect())))
                                 }),
@@ -7210,9 +7207,10 @@ mod tests {
         draw(cx);
 
         let progress = cx.debug_bounds("turn-progress").unwrap();
-        for selector in ["turn-files", "turn-commands", "thread-interrupt"] {
+        for selector in ["turn-files", "turn-commands"] {
             assert!(progress.contains(&cx.debug_bounds(selector).unwrap().center()), "{selector}");
         }
+        assert!(cx.debug_bounds("thread-interrupt").is_none());
         assert!(cx.debug_bounds("composer-send").is_some());
         assert!(cx.debug_bounds("composer-branch").is_none());
         assert!(cx.debug_bounds("thread-info-diff").is_none());
