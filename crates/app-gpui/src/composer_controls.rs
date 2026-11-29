@@ -73,11 +73,8 @@ impl FreshLaunch {
     }
 
     pub(super) fn history_ready(&self, session: &Session) -> bool {
-        let image_only = matches!(&self.preview.turns[0].items[0], TurnItem::UserMessage { text } if text.trim().is_empty());
-        session.turns.iter().flat_map(|turn| &turn.items).any(|item| {
-            matches!(item, TurnItem::UserMessage { .. })
-                || image_only && matches!(item, TurnItem::Attachment { .. })
-        })
+        session.turns.iter().flat_map(|turn| &turn.items)
+            .any(|item| matches!(item, TurnItem::UserMessage { .. } | TurnItem::Attachment { .. }))
     }
 }
 
@@ -1454,17 +1451,11 @@ impl RootView {
         self.composer.take_sent()?;
         let launch = self.fresh_launches.get_mut(&key).unwrap();
         let id = ThreadId(launch.preview.id.0.clone());
-        let mut items = vec![TurnItem::UserMessage { text: text.clone() }];
-        items.extend(images.iter().cloned().map(|path| TurnItem::Attachment { path }));
-        launch.preview.turns = vec![hisyocode_core::session::Turn {
-            index: 1, status: TurnStatus::Unknown, started_at: launch.preview.started_at,
-            completed_at: None, items, tool_updates: BTreeMap::new(), usage: None,
-            reported_usage: Vec::new(), checkpoint: None,
-        }];
-        launch.preview.title = hisyocode_core::titles::suggest(&launch.preview);
+        launch.preview.title = hisyocode_core::titles::from_prompt(&text);
         launch.state = FreshLaunchState::Starting;
         self.list.upsert_provisional(&key, launch.preview.clone());
         self.select_key(&key);
+        let pending = self.show_pending_prompt(&key, &text, &images);
         let client = self.live.client();
         let job = move || -> Result<RemoteCompletion, String> {
             let result = (|| {
@@ -1492,6 +1483,7 @@ impl RootView {
                     hisyocode_core::dlog::err("agent.fresh.launch", &format!("thread={} {error}", id.0));
                     root.fill.announce(hisyocode_core::announce::error(&error));
                     launch.state = FreshLaunchState::Failed { error, draft: Some(draft), request: Box::new(request) };
+                    root.remove_pending_prompt(&key, pending);
                     if selected {
                         root.restore_failed_fresh_draft(&key);
                     }
@@ -1533,20 +1525,9 @@ impl RootView {
         }
         let Some(FreshLaunch { state: FreshLaunchState::Failed { draft, .. }, .. }) =
             self.fresh_launches.get_mut(key) else { return };
-        let Some(mut recovered) = draft.take() else { return };
-        if !self.composer.draft.is_empty() {
-            if !recovered.draft.is_empty() {
-                recovered.draft.push_str("\n\n");
-            }
-            recovered.draft.push_str(&self.composer.draft);
+        if let Some(draft) = draft.take() {
+            self.restore_sent_draft(draft);
         }
-        for attachment in std::mem::take(&mut self.composer.attachments) {
-            if !recovered.attachments.iter().any(|item| item.path == attachment.path) {
-                recovered.attachments.push(attachment);
-            }
-        }
-        self.composer.set_draft(recovered.draft);
-        self.composer.attachments = recovered.attachments;
     }
 
     pub(super) fn render_fresh_launch_status(&self) -> Option<gpui::Stateful<gpui::Div>> {
@@ -2327,8 +2308,9 @@ mod tests {
             assert!(root.composer.attachments.is_empty());
             let session = root.transcript_session().unwrap();
             assert_eq!(session.title.as_deref(), Some("最初の質問"));
-            assert!(matches!(&session.turns[0].items[0], TurnItem::UserMessage { text } if text == "最初の質問"));
-            assert_eq!(session_list::user_message_attachments(&session.turns[0], 0), [image]);
+            let prompt = &root.pending_prompts[&key][0];
+            assert!(matches!(&prompt.item, TurnItem::UserMessage { text } if text == "最初の質問"));
+            assert_eq!(prompt.images, [image]);
             let supervisor = root.live.supervisor_handle().unwrap();
             assert!(supervisor.list().is_empty());
             cx.notify();
@@ -2337,6 +2319,8 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("fresh-starting").is_some());
         assert!(cx.debug_bounds("user-message-bubble").is_some());
+        assert!(cx.debug_bounds("pending-user-message").is_some());
+        assert!(cx.debug_bounds("transcript-attachment-thumb").is_some());
 
         let (completed, events) = mpsc::channel();
         supervisor.subscribe(Arc::new(move |record| {
@@ -2422,5 +2406,6 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("fresh-start-error").is_some());
         assert!(cx.debug_bounds("fresh-starting").is_none());
+        assert!(cx.debug_bounds("user-message-bubble").is_none());
     }
 }

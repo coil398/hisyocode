@@ -185,13 +185,14 @@ pub(crate) fn session_detail(
     let rows = transcript_rows(session, expand_all, find_hit, work_log_expansion);
     session_detail_header(session, sessions, cx).child(render_rows(
         session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
-        markdown_cache, cx,
+        markdown_cache, &[], cx,
     ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TranscriptRow {
     Item(usize, usize),
+    Pending(usize),
     Attachments { turn: usize, range: Range<usize> },
     WorkLog { turn: usize, range: Range<usize>, open: bool },
     WorkMore { turn: usize, start: usize, hidden: usize },
@@ -280,6 +281,7 @@ pub(crate) fn render_rows(
     expanded: &BTreeSet<(u32, usize)>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
+    pending: &[crate::root::PendingPrompt],
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -306,7 +308,14 @@ pub(crate) fn render_rows(
                 };
                 append_turn_item(div(), turn.index, index, item, &attachments, local, theme, find_hit == Some(key),
                     find_query, expanded, interrupted_message_index(turn) == Some(index),
-                    session, &markdown, document.as_deref(), cx)
+                    session, &markdown, document.as_deref(), false, cx)
+            }
+            TranscriptRow::Pending(id) => {
+                let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
+                div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
+                    div(), u32::MAX, *id, &prompt.item, &prompt.images, local, theme, false, None,
+                    expanded, false, session, &markdown, Some(&prompt.message), true, cx,
+                ))
             }
             TranscriptRow::Attachments { turn, range } => {
                 let turn_obj = &session.turns[*turn];
@@ -323,6 +332,7 @@ pub(crate) fn render_rows(
                     speaker_row("あなた", None, turn_obj.index, range.start, false, theme, cx),
                     render_attachments(turn_obj.index, range.start, &paths, session, local, theme, cx),
                     theme,
+                    false,
                 ))
             }
             TranscriptRow::WorkLog { turn, range, open } => {
@@ -380,6 +390,7 @@ fn append_turn_item<E: ParentElement>(
     session: &Session,
     markdown: &crate::transcript_view::MarkdownView<'_>,
     message: Option<&crate::transcript_cache::Message>,
+    pending: bool,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -414,7 +425,7 @@ fn append_turn_item<E: ParentElement>(
                     [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
                 ) && is_short_message(&message.source));
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
-            let editable = mine && !session.id.0.starts_with('@')
+            let editable = mine && !pending && !session.id.0.starts_with('@')
                 && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
             let rendered = message.map_or_else(div, |m| markdown.render(&m.document, key, short, cx));
             let content = if attachments.is_empty() {
@@ -439,6 +450,7 @@ fn append_turn_item<E: ParentElement>(
                 speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, editable, theme, cx),
                 mark_hit(content, hit, theme),
                 theme,
+                pending,
             ))
         }
         other => match item_text(other) {
@@ -481,6 +493,7 @@ fn message_bubble(
     header: gpui::Div,
     content: gpui::Div,
     theme: crate::theme::Theme,
+    pending: bool,
 ) -> gpui::Div {
     let bubble = div()
         .flex()
@@ -502,7 +515,7 @@ fn message_bubble(
         bubble
             .px(crate::theme::SP_4)
             .py(crate::theme::SP_2_5)
-            .bg(rgb(theme.card))
+            .bg(rgb(if pending { theme.bg[1] } else { theme.card }))
             .border_1()
             .border_color(rgb(theme.line))
             .debug_selector(|| "user-message-bubble".into())

@@ -58,6 +58,7 @@ impl<T: Send + 'static> ThreadJob<T> {
 pub(super) struct PendingQueueSend {
     item: QueueItem,
     job: ThreadJob<QueueDelivery>,
+    pending: Option<usize>,
 }
 
 enum QueueTarget {
@@ -233,6 +234,7 @@ impl RootView {
                 }
             }
         }
+        self.reconcile_background_prompts();
         self.refresh_find();
         if first {
             let lost: Vec<_> = self.list.sessions.iter()
@@ -1022,19 +1024,15 @@ impl RootView {
     // The receiver reports completion even if a worker panics before sending a result.
     pub(super) fn poll_agent_jobs(&mut self) -> bool {
         let mut finished_sends = Vec::new();
-        self.sending_threads.retain(|_, job| match job.poll() {
-            Some(result) => {
-                finished_sends.push(result);
-                false
+        for (key, send) in &self.sending_threads {
+            if let Some(result) = send.job.poll() {
+                finished_sends.push((key.clone(), result));
             }
-            None => true,
-        });
+        }
         let mut changed = !finished_sends.is_empty();
-        for result in finished_sends {
-            if let Err(error) = result.and_then(|finish| finish(self)) {
-                self.fill.announce(hisyocode_core::announce::error(&error));
-                self.last_error = Some(error);
-            }
+        for (key, result) in finished_sends {
+            let send = self.sending_threads.remove(&key).unwrap();
+            self.finish_composer_send(key, send, result);
         }
 
         let selected = self.selected_key();
@@ -1051,6 +1049,9 @@ impl RootView {
 
         if let Some(result) = self.refresh.queue_sending.as_ref().and_then(|send| send.job.poll()) {
             let send = self.refresh.queue_sending.take().unwrap();
+            if !matches!(result, Ok(QueueDelivery::Sent | QueueDelivery::Steered)) {
+                self.remove_pending_prompt(&send.item.thread, send.pending);
+            }
             self.finish_queue_delivery(send.item, result);
             changed = true;
         }
@@ -1136,29 +1137,34 @@ impl RootView {
             }
         };
 
-        let job = match target {
+        let (job, show_pending) = match target {
             QueueTarget::Running(thread) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
-                ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item))
+                let steer = supervisor.list().iter().find(|info| info.thread_id == thread)
+                    .and_then(|info| supervisor.provider_capabilities(&info.provider))
+                    .is_some_and(|caps| caps.steer);
+                (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), steer)
             }
             QueueTarget::Idle(thread) => {
                 let target = match thread {
                     Some(thread) => Ok(LocalSendTarget::Active(thread)),
                     None => self.local_send_target(&item.text),
                 };
-                target.and_then(|target| {
+                let job = target.and_then(|target| {
                     let client = self.live.client();
                     let options = self.thread_turn_options(&item.thread);
                     let (text, images) = (item.text.clone(), item.images.clone());
                     ThreadJob::spawn("queue.send", move || {
                         target.send(client.as_ref(), &text, &images, options).map(|()| QueueDelivery::Sent)
                     })
-                })
+                });
+                (job, true)
             }
         };
         match job {
             Ok(job) => {
-                self.refresh.queue_sending = Some(PendingQueueSend { item, job });
+                let pending = show_pending.then(|| self.show_pending_prompt(key, &item.text, &item.images)).flatten();
+                self.refresh.queue_sending = Some(PendingQueueSend { item, job, pending });
                 Ok(true)
             }
             Err(error) => {
@@ -1269,14 +1275,32 @@ mod queue_tests {
         let (mut root, key, events) = queued_root(TurnStatus::Completed);
         let thread = resume(&root);
         assert!(root.live.thread_info(&thread.0).is_none());
+        root.list.selected_session_mut().unwrap().turns[0].items.extend((0..40).map(|index|
+            TurnItem::AssistantMessage { text: format!("前の発言 {index}") },
+        ));
         let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
-        root.queue.send_now(&item.id).unwrap();
+        root.queue_selected = Some(item.id.clone());
         // Queue progress does not depend on completion of the UI live snapshot.
         root.refresh.live_busy = true;
-        let view = cx.new(|_| root);
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
         view.update(cx, |root, cx| {
-            root.flush_queue_background(cx);
+            assert_eq!(root.detail_list_key.as_ref(), Some(&key));
+            root.detail_list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.) });
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        view.update(cx, |root, cx| {
+            root.dispatch("queue.sendNow").unwrap();
             assert_eq!(root.refresh.queue_sending_id(), Some(item.id.as_str()));
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("pending-user-message").is_some());
+        view.update(cx, |root, _| {
+            assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
             wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
             assert!(!root.thread_send_pending(&key));
@@ -1294,7 +1318,7 @@ mod queue_tests {
         root.live.refresh();
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
-        let view = cx.new(|_| root);
+        let (view, cx) = cx.add_window_view(|_, _| root);
 
         view.update(cx, |root, cx| {
             root.flush_queue_background(cx);
@@ -1307,6 +1331,10 @@ mod queue_tests {
         view.update(cx, |root, cx| {
             assert_eq!(root.live.thread_info(&thread.0).unwrap().status, SessionStatus::Running);
             root.flush_queue_background(cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("pending-user-message").is_some());
+        view.update(cx, |root, _| {
             wait_agent_jobs(root);
             assert!(root.queue.list(&key).is_empty());
         });
@@ -1404,7 +1432,11 @@ mod queue_tests {
         resume(&root);
 
         let (send_done, send_result) = mpsc::channel();
-        root.sending_threads.insert(key.clone(), ThreadJob(send_result));
+        root.sending_threads.insert(key.clone(), ComposerSend {
+            job: ThreadJob(send_result),
+            draft: PromptStash { draft: String::new(), attachments: Vec::new() },
+            pending: None, open_new: false,
+        });
         root.refresh.reconnecting.insert(key.clone(), ThreadJob::spawn("test-reconnect", || {
             panic!("reconnect worker panicked");
         }).unwrap());
@@ -1430,6 +1462,7 @@ mod queue_tests {
         root.refresh.queue_sending = Some(PendingQueueSend {
             item: item.clone(),
             job: ThreadJob::spawn("test-queue", || panic!("queue worker panicked")).unwrap(),
+            pending: None,
         });
         wait_agent_jobs(&mut root);
         assert!(!root.thread_send_pending(&key));
@@ -1466,6 +1499,41 @@ mod queue_tests {
         assert_eq!(root.queue.list(&key), [item]);
         assert!(root.queue.threads[&key].held);
     }
+
+    #[gpui::test]
+    fn rejected_composer_prompt_removes_the_bubble_and_restores_the_draft(cx: &mut gpui::TestAppContext) {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        resume(&root);
+        // The fake live session rejects non-default turn options.
+        root.turn_options.insert(key.clone(), TurnOptions { effort: Some("high".into()), ..Default::default() });
+        let home = super::super::tests::temp_home("rejected-prompt");
+        std::fs::create_dir_all(&home).unwrap();
+        let attachment = home.join("prompt.txt");
+        std::fs::write(&attachment, "draft attachment").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        view.update(cx, |root, cx| {
+            root.composer.set_draft(MESSAGE);
+            root.composer.attach(&attachment).unwrap();
+            root.dispatch("composer.send").unwrap();
+            assert!(root.composer.draft.is_empty());
+            assert!(root.composer.attachments.is_empty());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("pending-user-message").is_some());
+        view.update(cx, |root, cx| {
+            wait_agent_jobs(root);
+            assert_eq!(root.composer.draft, MESSAGE);
+            assert_eq!(root.composer.attachments[0].path, attachment);
+            assert!(!root.pending_prompts.contains_key(&key));
+            assert_eq!(root.last_error.as_deref(), Some("この操作に未対応"));
+            assert!(!root.poll_agent_jobs());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("conversation-error-close").is_some());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1475,6 +1543,91 @@ mod owned_watch_tests {
     use hisyocode_core::event_replay::{self, MetaHint};
     use std::io::Write;
     use std::time::Duration;
+
+    #[gpui::test]
+    fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{FakeRule, FakeScript, StartParams, TurnOutcome};
+        use std::time::Instant;
+
+        let home = super::super::tests::temp_home("send-first-paint");
+        let text = "送信直後の吹き出し";
+        let mut script = FakeScript::new("native-send-first-paint");
+        script.provider_id = Some("claude".into());
+        script.rules.push(FakeRule {
+            text: text.into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "send".into(), outcome: TurnOutcome::Completed,
+            }],
+        });
+        let mut root = RootView::new();
+        root.live = crate::live::LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.clone(), &supervisor);
+        let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+            cwd: home.clone(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            effort: None, location: Location::Native,
+        }).unwrap();
+        root.start_owned_list(home.clone(), Instant::now());
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let key = ThreadKey(format!("claude/{}", thread.0));
+        while !view.update(cx, |root, cx| {
+            root.poll_owned_list(cx);
+            root.list.index_of(&key).is_some()
+        }) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        view.update(cx, |root, cx| {
+            root.select_key(&key);
+            root.composer.set_draft(text);
+            cx.notify();
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        assert!(cx.debug_bounds("user-message-bubble").is_none());
+
+        let start = Instant::now();
+        view.update(cx, |root, cx| {
+            root.dispatch("composer.send").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        let first_frame = cx.debug_bounds("user-message-bubble").is_some();
+        let mut refresh_ticks = 0;
+        while cx.debug_bounds("user-message-bubble").is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(super::super::REFRESH_TICK_MS));
+            refresh_ticks += 1;
+            view.update(cx, |root, cx| root.poll_owned_list(cx));
+            draw(cx);
+        }
+        eprintln!("send.first-paint first_frame={first_frame} refresh_ticks={refresh_ticks} elapsed_ms={:.2}",
+            start.elapsed().as_secs_f64() * 1000.);
+        assert!(first_frame);
+        let pending_bounds = cx.debug_bounds("pending-user-message").unwrap();
+        while view.read_with(cx, |root, _| root.pending_prompts.contains_key(&key)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "pending prompt was not replaced");
+            std::thread::sleep(Duration::from_millis(5));
+            view.update(cx, |root, cx| {
+                root.poll_agent_jobs();
+                root.poll_owned_list(cx);
+            });
+            draw(cx);
+        }
+        let confirmed_bounds = cx.debug_bounds("user-message-bubble").unwrap();
+        assert_eq!(pending_bounds.origin.y, confirmed_bounds.origin.y);
+        view.read_with(cx, |root, _| {
+            assert!(!root.pending_prompts.contains_key(&key));
+            let messages = root.transcript_session().unwrap().turns.iter().flat_map(|turn| &turn.items)
+                .filter(|item| matches!(item, TurnItem::UserMessage { text: recorded } if recorded == text));
+            assert_eq!(messages.count(), 1);
+        });
+        drop(view);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn app_watcher_loads_owned_history_and_ignores_provider_roots() {
