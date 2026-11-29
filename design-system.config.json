@@ -64,6 +64,28 @@
         "info": "#205C7D",
         "idle": "#545861",
         "done": "#335484"
+      },
+      "presets": {
+        "default": {
+          "dark": { "bg_canvas": "#1B1C20", "card": "#212328", "accent": "#7FA8DC", "on_accent": "#13171F", "ring": "#7FA8DC" },
+          "light": { "bg_canvas": "#F9F9F7", "card": "#FFFFFF", "accent": "#2B5B96", "on_accent": "#FFFFFF", "ring": "#2B5B96" }
+        },
+        "claude": {
+          "dark": { "bg_canvas": "#1F1C19", "card": "#26221F", "accent": "#E68F6E", "on_accent": "#1C1410", "ring": "#E68F6E" },
+          "light": { "bg_canvas": "#FAF7F2", "card": "#FFFFFF", "accent": "#A94424", "on_accent": "#FFFFFF", "ring": "#A94424" }
+        },
+        "codex": {
+          "dark": { "bg_canvas": "#17181E", "card": "#1D1F27", "accent": "#8EA4FF", "on_accent": "#111424", "ring": "#8EA4FF" },
+          "light": { "bg_canvas": "#F8F9FC", "card": "#FFFFFF", "accent": "#3945BE", "on_accent": "#FFFFFF", "ring": "#3945BE" }
+        },
+        "antigravity": {
+          "dark": { "bg_canvas": "#151B26", "card": "#1B2230", "accent": "#75B0FF", "on_accent": "#0D1624", "ring": "#75B0FF" },
+          "light": { "bg_canvas": "#F6F9FD", "card": "#FFFFFF", "accent": "#1A5FC8", "on_accent": "#FFFFFF", "ring": "#1A5FC8" }
+        },
+        "grok": {
+          "dark": { "bg_canvas": "#161618", "card": "#1D1D20", "accent": "#E4E6EB", "on_accent": "#121214", "ring": "#D6D8DE" },
+          "light": { "bg_canvas": "#FAFAFA", "card": "#FFFFFF", "accent": "#222226", "on_accent": "#FFFFFF", "ring": "#26262B" }
+        }
       }
     },
     "radii": {
@@ -94,8 +116,11 @@
   },
   "system": {
     "themes": [
-      "Theme::DARK",
-      "Theme::LIGHT"
+      "ThemePreset::Default (dark / light)",
+      "ThemePreset::Claude (dark / light)",
+      "ThemePreset::Codex (dark / light)",
+      "ThemePreset::Antigravity (dark / light)",
+      "ThemePreset::Grok (dark / light)"
     ],
     "surfaces": [
       "bg[0] (rail / chrome)",

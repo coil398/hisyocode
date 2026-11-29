@@ -1135,27 +1135,26 @@ fn apply_permission_mode(
     events: &Sender<AgentEvent>,
 ) -> Result<(), AgentError> {
     let request = {
-        let st = lock(state);
+        let mut st = lock(state);
         if st.stopped { return Err(AgentError::NotRunning); }
+        st.permission_mode = mode.clone();
+        let had_pending = !st.pending.is_empty();
+        st.pending.retain(|id, pending| {
+            if pending.session_id != session_id { return true; }
+            let Some(decision) = auto_approve(rpc, pending, mode) else { return true; };
+            let _ = events.send(AgentEvent::ApprovalResolved {
+                approval_id: id.clone(), decision: Some(decision),
+            });
+            false
+        });
+        if had_pending && st.pending.is_empty() {
+            let _ = events.send(AgentEvent::Status { status: RunStatus::Running });
+        }
         st.config.permission_request(session_id, mode)
     };
     if let Some(request) = request {
         let response = request.send(rpc, SESSION_TIMEOUT).map_err(map_rpc)?;
         lock(state).config.apply(&request, &response);
-    }
-    let mut st = lock(state);
-    st.permission_mode = mode.clone();
-    let had_pending = !st.pending.is_empty();
-    st.pending.retain(|id, pending| {
-        if pending.session_id != session_id { return true; }
-        let Some(decision) = auto_approve(rpc, pending, mode) else { return true; };
-        let _ = events.send(AgentEvent::ApprovalResolved {
-            approval_id: id.clone(), decision: Some(decision),
-        });
-        false
-    });
-    if had_pending && st.pending.is_empty() {
-        let _ = events.send(AgentEvent::Status { status: RunStatus::Running });
     }
     Ok(())
 }
@@ -1769,6 +1768,13 @@ mod tests {
             recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
             live.respond("perm-1", ApprovalDecision::Accept).unwrap();
             recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
+            live.set_permission_mode(&PermissionMode::Auto).unwrap();
+            live.send("request read permission").unwrap();
+            expect_no_card();
+            live.send("request command permission").unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
+            live.respond("perm-1", ApprovalDecision::Accept).unwrap();
+            recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted { .. }));
             live.set_permission_mode(&PermissionMode::Supervised).unwrap();
             live.send("request read permission").unwrap();
             recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Approval { .. }));
@@ -1783,10 +1789,10 @@ mod tests {
                 .map(|line| serde_json::from_str(line).unwrap()).collect();
             let modes: Vec<_> = wire.iter().filter(|row| row["method"] == method)
                 .map(|row| row["params"][value_key].as_str().unwrap()).collect();
-            assert_eq!(modes, ["accept-edits", "default"]);
+            assert_eq!(modes, ["auto", "accept-edits", "auto", "default", "auto"]);
             let replies: Vec<_> = wire.iter().filter(|row| row["id"] == "perm-1")
                 .map(|row| row["result"]["outcome"]["optionId"].as_str().unwrap()).collect();
-            assert_eq!(replies, ["once", "once", "once", "once"]);
+            assert_eq!(replies, ["once", "once", "once", "once", "once", "once"]);
         }
     }
 

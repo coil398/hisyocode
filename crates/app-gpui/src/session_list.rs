@@ -873,7 +873,7 @@ fn tool_row(
     let (label, color) = match status.as_ref() {
         Some(CommandStatus::Running) => ("実行中".into(), theme.info),
         Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), theme.fg[1]),
-        Some(CommandStatus::Failed(Some(code))) => (format!("失敗 ({code})"), theme.danger),
+        Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), theme.danger),
         Some(CommandStatus::Failed(None)) => ("失敗".into(), theme.danger),
         Some(CommandStatus::Rejected) => ("拒否".into(), theme.danger),
         Some(CommandStatus::Unknown) | None => (String::new(), theme.fg[1]),
@@ -1569,7 +1569,7 @@ pub fn approval_lines(session: &Session) -> Vec<String> {
         .iter()
         .map(|approval| {
             format!(
-                "{} {}  今回のみ / 常に許可 / 拒否",
+                "{} {}  今回のみ / このセッションで許可 / 拒否",
                 approval_kind_label(&approval.kind),
                 approval.detail
             )

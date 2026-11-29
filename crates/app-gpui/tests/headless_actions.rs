@@ -815,12 +815,12 @@ fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
         assert!(model.resolved_features().auto_compact);
         // refresh is throttled and desktop services are off; call the hook via compact path
         model.maybe_auto_compact();
-        assert_eq!(model.last_compact.as_deref(), Some("自動で整理した"));
+        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮した"));
         assert!(model.auto_compacted.contains(&thread_id));
         model.maybe_auto_compact();
-        assert_eq!(model.last_compact.as_deref(), Some("自動で整理した"));
+        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮した"));
         model.dispatch("thread.compact").unwrap();
-        assert_eq!(model.last_compact.as_deref(), Some("整理した"));
+        assert_eq!(model.last_compact.as_deref(), Some("圧縮した"));
     });
     let _ = home;
 }
@@ -839,7 +839,7 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
         model.list.select(0);
         assert_eq!(
             model.dispatch("thread.retitle").unwrap_err(),
-            "起動中のセッションへ依頼できない"
+            "起動中のセッションだけで使える"
         );
         model.palette.query = "日本語で短く".into();
         model.dispatch("titles.setInstructions").unwrap();
@@ -1095,7 +1095,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         let diff = model.fill.status.clone().unwrap();
         assert!(diff.contains("README.md +2 -2"), "{diff}");
         model.dispatch("composer.cyclePermission").unwrap();
-        assert!(model.fill.status.clone().unwrap().starts_with("権限: 編集は自動"));
+        assert!(model.fill.status.clone().unwrap().starts_with("承認方法: 編集のみ自動"));
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
@@ -1289,14 +1289,14 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .position(|s| s.id.0 == "demo-codex-1")
             .unwrap();
         model.list.select(at);
-        assert!(model.permission_summary().contains("毎回 / 編集は自動 / 自動判断 / Bypass"), "{}", model.permission_summary());
+        assert!(model.permission_summary().contains("毎回確認 / 編集のみ自動 / フォルダ内自動 / 確認なし"), "{}", model.permission_summary());
         let mut seen = Vec::new();
         for _ in 0..4 {
             model.dispatch("composer.cyclePermission").unwrap();
             seen.push(hisyocode::composer::permission_label(&model.current_permission()));
         }
-        assert_eq!(seen, vec!["編集は自動", "自動判断", "Bypass", "毎回"]);
-        assert!(model.fill.status.clone().unwrap().contains("出せる権限 4 件: 毎回 / 編集は自動 / 自動判断 / Bypass"));
+        assert_eq!(seen, vec!["編集のみ自動", "フォルダ内自動", "確認なし", "毎回確認"]);
+        assert!(model.fill.status.clone().unwrap().contains("承認方法: 毎回確認（選択可 4 件: 毎回確認 / 編集のみ自動 / フォルダ内自動 / 確認なし）"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
             .list
@@ -1306,7 +1306,7 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .unwrap_or(at);
         if other != at {
             model.list.select(other);
-            assert!(model.permission_summary().contains("毎回承認"));
+            assert!(model.permission_summary().contains("毎回確認"));
         }
     });
 }

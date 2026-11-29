@@ -39,29 +39,24 @@ impl SessionConfig {
             PermissionMode::Supervised => (&["ask", "default", "supervised", "manual"], &[]),
             PermissionMode::AutoEdits => (&["accept-edits", "auto-edits"], &["ask", "default", "supervised", "manual"]),
             PermissionMode::Auto => (&["auto"], &["ask", "default", "supervised", "manual"]),
-            PermissionMode::FullAccess => (&["bypass", "bypass-permissions", "full-access", "always-allow"], &["ask", "default", "supervised", "manual"]),
-        };
-        let match_id = |id: &str, names: &[&str]| {
-            let normalized: String = id.chars().filter(char::is_ascii_alphanumeric).collect();
-            names.iter().any(|name| normalized.eq_ignore_ascii_case(&name.replace('-', "")))
+            PermissionMode::FullAccess => (&["bypass", "bypass-permissions", "full-access", "always-allow"], &["auto", "ask", "default", "supervised", "manual"]),
         };
         let select = self.options.iter().find(|option| {
             option["type"] == "select" && option["category"] == "mode" && option["id"].is_string()
         });
         if let Some(option) = select {
-            let value = choices(option).find(|(id, _, _)| match_id(id, primary))
-                .or_else(|| choices(option).find(|(id, _, _)| match_id(id, fallback)))
-                .map(|(id, _, _)| id);
-            if let Some(value) = value {
+            let ids: Vec<&str> = choices(option).map(|(id, _, _)| id).collect();
+            if let Some(value) = pick_mode_id(&ids, primary, fallback) {
                 return (option["currentValue"] != value).then(|| OptionRequest {
                     method: "session/set_config_option",
                     params: json!({"sessionId": session_id, "configId": option["id"], "value": value}),
                 });
             }
         }
-        let modes = || array(&self.legacy_modes["availableModes"]).filter_map(|row| row["id"].as_str());
-        let value = modes().find(|id| match_id(id, primary))
-            .or_else(|| modes().find(|id| match_id(id, fallback)))?;
+        let ids: Vec<&str> = array(&self.legacy_modes["availableModes"])
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        let value = pick_mode_id(&ids, primary, fallback)?;
         (self.legacy_modes["currentModeId"] != value).then(|| OptionRequest {
             method: "session/set_mode",
             params: json!({"sessionId": session_id, "modeId": value}),
@@ -215,6 +210,17 @@ impl OptionRequest {
     }
 }
 
+fn pick_mode_id<'a>(ids: &[&'a str], primary: &[&str], fallback: &[&str]) -> Option<&'a str> {
+    let matches = |id: &str, name: &str| {
+        let normalized: String = id.chars().filter(char::is_ascii_alphanumeric).collect();
+        normalized.eq_ignore_ascii_case(&name.replace('-', ""))
+    };
+    primary
+        .iter()
+        .chain(fallback.iter())
+        .find_map(|wanted| ids.iter().copied().find(|id| matches(id, wanted)))
+}
+
 fn array(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
@@ -333,5 +339,54 @@ mod tests {
             json!({"sessionId": "sess", "configId": "reasoning-budget", "value": "budget=300"})
         );
         assert!(config.request("sess", Selector::Effort, "high").is_err());
+    }
+
+    #[test]
+    fn agy_modes_map_auto_and_full_access_to_auto_mode() {
+        let mut config = SessionConfig::default();
+        config.update(&json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                    { "value": "default", "name": "Default" },
+                    { "value": "accept-edits", "name": "Accept edits" },
+                    { "value": "auto", "name": "Auto" },
+                    { "value": "plan", "name": "Plan" }
+                ]
+            }]
+        }));
+        assert!(config.permission_request("sess", &PermissionMode::Supervised).is_none());
+        let edits = config.permission_request("sess", &PermissionMode::AutoEdits).unwrap();
+        assert_eq!(edits.method, "session/set_config_option");
+        assert_eq!(edits.params["value"], "accept-edits");
+
+        let auto = config.permission_request("sess", &PermissionMode::Auto).unwrap();
+        assert_eq!(auto.method, "session/set_config_option");
+        assert_eq!(auto.params["value"], "auto");
+
+        let full = config.permission_request("sess", &PermissionMode::FullAccess).unwrap();
+        assert_eq!(full.method, "session/set_config_option");
+        assert_eq!(full.params["value"], "auto");
+
+        config.apply(&full, &json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "auto",
+                "options": [
+                    { "value": "default", "name": "Default" },
+                    { "value": "accept-edits", "name": "Accept edits" },
+                    { "value": "auto", "name": "Auto" },
+                    { "value": "plan", "name": "Plan" }
+                ]
+            }]
+        }));
+        let back = config.permission_request("sess", &PermissionMode::Supervised).unwrap();
+        assert_eq!(back.method, "session/set_config_option");
+        assert_eq!(back.params["value"], "default");
     }
 }

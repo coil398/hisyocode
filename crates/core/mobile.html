@@ -164,13 +164,9 @@
 <body>
   <header>
     <svg viewBox="0 0 256 256" aria-hidden="true">
-      <rect x="12" y="12" width="232" height="232" rx="54" fill="#1E2430" stroke="#343D4F" stroke-width="4"/>
-      <g fill="#ECEFF4">
-        <rect x="62" y="64" width="32" height="128" rx="9"/>
-        <rect x="162" y="64" width="32" height="128" rx="9"/>
-        <rect x="90" y="114" width="76" height="28"/>
-      </g>
-      <circle cx="128" cy="80" r="14" fill="#7FA8DC"/>
+      <rect x="8" y="8" width="240" height="240" rx="56" fill="#1B1C20" stroke="#2E3138" stroke-width="2"/>
+      <path d="M70 52 V204 M70 150 C70 112 94 98 118 98 C142 98 160 112 160 142 V204" stroke="#E8EAEE" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+      <rect x="178" y="170" width="40" height="36" rx="6" fill="#7FA8DC"/>
     </svg>
     <b>HISYOCODE</b>
     <span class="meta" id="stat"></span>
@@ -179,7 +175,7 @@
     <button class="on" id="tFleet" type="button">席</button>
     <button id="tSec" type="button">秘書</button>
   </div>
-  <p class="hint" id="hint" hidden>同じWi-Fiで、Macのhisyocodeを開いてください。Safariなら共有 → ホーム画面に追加。</p>
+  <p class="hint" id="hint" hidden>同じネットワークで PC の hisyocode を開く。Safari なら共有 → ホーム画面に追加。</p>
   <ul id="list"></ul>
   <div id="sec"></div>
   <div id="detail">
@@ -192,12 +188,12 @@
     </header>
     <div id="dbody"></div>
     <form id="composer">
-      <input id="dinput" autocomplete="off" placeholder="送る" />
+      <input id="dinput" autocomplete="off" placeholder="メッセージを入力" />
       <button class="btn pri" type="submit">送る</button>
     </form>
   </div>
 <script>
-const ST = { running: "実行中", waiting: "待ち", idle: "待機", error: "エラー", watching: "監視", done: "完了" };
+const ST = { running: "実行中", waiting: "要対応", idle: "待機", error: "エラー", watching: "監視中", done: "完了" };
 const DOT = { running: "run", waiting: "wait", error: "err" };
 let seats = [];
 let cur = null;
@@ -226,8 +222,8 @@ function paintList() {
       </div>
       <div class="task">${esc(a.task || "—")}</div>
       ${a.goal ? `<div class="goal">ゴール ${esc(a.goal)}</div>` : ""}
-      ${a.permit && a.permit.kind ? `<div class="goal">承認待ち ${esc(a.permit.title)}</div>` : ""}
-    </li>`).join("") || `<p class="hint">席がない</p>`;
+      ${a.permit && a.permit.kind ? `<div class="goal">承認 ${esc(a.permit.title)}</div>` : ""}
+    </li>`).join("") || `<p class="hint">開いている席なし</p>`;
   el.querySelectorAll("li").forEach((n) => n.onclick = () => openSeat(n.dataset.id));
   document.getElementById("stat").textContent = mains.length ? mains.length + " 席" : "";
 }
@@ -237,7 +233,7 @@ async function openSeat(id) {
   document.getElementById("detail").classList.add("on");
   document.getElementById("dname").textContent = cur.name || "…";
   document.getElementById("dmeta").textContent = (cur.runtime || "") + " · " + (ST[cur.status] || "");
-  document.getElementById("dbody").innerHTML = "<p class='hint'>読み込み</p>";
+  document.getElementById("dbody").innerHTML = "<p class='hint'>読み込み中…</p>";
   try {
     const d = await api("/api/agent?id=" + encodeURIComponent(id));
     if (d) cur = d;
@@ -250,12 +246,12 @@ async function openSeat(id) {
   const turns = (cur.turns && cur.turns.length) ? cur.turns : (cur.logs || []).map((l) => ({ role: l.role || "assistant", text: l.text }));
   const permit = cur.permit && cur.permit.kind ? `
     <div class="permit">
-      <div class="who">承認待ち</div>
+      <div class="who">承認</div>
       <div>${esc(cur.permit.title)}</div>
       <div class="meta">${esc(cur.permit.detail || "")}</div>
       <div class="row" style="margin-top:8px">
-        <button class="btn pri" data-a="allow">認める</button>
-        <button class="btn ghost" data-a="always">常に</button>
+        <button class="btn pri" data-a="allow">許可</button>
+        <button class="btn ghost" data-a="always">常に許可</button>
         <button class="btn ghost" data-a="deny">拒否</button>
       </div>
     </div>` : "";
@@ -355,8 +351,8 @@ async function tick() {
     const msg = String((e && e.message) || e);
     document.getElementById("hint").hidden = false;
     document.getElementById("hint").textContent = msg.indexOf("token") >= 0
-      ? "Macの設定にあるQRを読んでください。"
-      : "Macに届かない。同じWi-Fiか、QRを読み直す。";
+      ? "PC の設定にある QR を読み取る。"
+      : "PC に届かない。同じネットワークか確認して、QR を読み直す。";
   }
 }
 

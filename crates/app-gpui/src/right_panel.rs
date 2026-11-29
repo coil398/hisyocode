@@ -662,9 +662,9 @@ impl RootView {
             .collect();
         if children.is_empty() && reports.is_empty() && agy_children.is_empty() {
             let message = if agy.reading && agy.checked_at.is_none() {
-                "読み込み中"
+                "読み込み中…"
             } else if agy.error.is_some() {
-                "サブエージェントを読み込めませんでした"
+                "サブエージェントを読み込めない"
             } else {
                 "サブエージェントなし"
             };
@@ -801,8 +801,8 @@ fn expandable_subagent(
 
 fn agy_subagent_detail(child: &agy::Child, now: Timestamp, theme: Theme) -> gpui::Div {
     let transcript = &child.transcript;
-    let activity = transcript.updated_at.map_or_else(|| "最終活動 不明".into(), |at| {
-        format!("最終活動 {}前", elapsed_time(Some(at), Some(now)))
+    let activity = transcript.updated_at.map_or_else(|| "最終更新 不明".into(), |at| {
+        format!("最終更新 {}前", elapsed_time(Some(at), Some(now)))
     });
     let id = child.id.clone();
     div()
@@ -883,7 +883,7 @@ fn browser_link(
             toolbar_button("browser-copy", "コピー", "URL をコピー", theme).on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    root.fill.note("URL をコピー");
+                    root.fill.note("URL をコピーした");
                     cx.notify();
                 }),
             ),

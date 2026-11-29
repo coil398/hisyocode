@@ -1,7 +1,10 @@
 //! デザイントークン。値は前の版（React UI）の配色・寸法に寄せている。一覧は notes の visual-tokens.md。
 //! ダーク基準、ライトは同名の別値。切替は Theme の差し替えだけ。画面側は色や寸法をここから取る。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -10,7 +13,291 @@ use gpui::{
     div, px, rgb, rgba, size,
 };
 
+#[cfg(not(test))]
 static LIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static PRESET: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
+    static PRESET: Cell<u8> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreset {
+    #[default]
+    Default,
+    Claude,
+    Codex,
+    Antigravity,
+    Grok,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Claude,
+        Self::Codex,
+        Self::Antigravity,
+        Self::Grok,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "標準",
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            "antigravity" | "agy" => Self::Antigravity,
+            "grok" => Self::Grok,
+            _ => Self::Default,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Claude,
+            Self::Claude => Self::Codex,
+            Self::Codex => Self::Antigravity,
+            Self::Antigravity => Self::Grok,
+            Self::Grok => Self::Default,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Claude => 1,
+            Self::Codex => 2,
+            Self::Antigravity => 3,
+            Self::Grok => 4,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Claude,
+            2 => Self::Codex,
+            3 => Self::Antigravity,
+            4 => Self::Grok,
+            _ => Self::Default,
+        }
+    }
+
+    pub const fn theme(self, light: bool) -> Theme {
+        match (self, light) {
+            (Self::Default, false) => DEFAULT_DARK,
+            (Self::Default, true) => DEFAULT_LIGHT,
+            (Self::Claude, false) => CLAUDE_DARK,
+            (Self::Claude, true) => CLAUDE_LIGHT,
+            (Self::Codex, false) => CODEX_DARK,
+            (Self::Codex, true) => CODEX_LIGHT,
+            (Self::Antigravity, false) => ANTIGRAVITY_DARK,
+            (Self::Antigravity, true) => ANTIGRAVITY_LIGHT,
+            (Self::Grok, false) => GROK_DARK,
+            (Self::Grok, true) => GROK_LIGHT,
+        }
+    }
+}
+
+const DEFAULT_DARK: Theme = Theme {
+    bg: [0x16171A, 0x1B1C20, 0x282A30],
+    fg: [0xE8EAEE, 0xB6BAC4, 0xA1A6B2],
+    card: 0x212328,
+    log: 0x131417,
+    line: 0x2F323A,
+    line_strong: 0x7D8290,
+    ring: 0x7FA8DC,
+    accent: 0x7FA8DC,
+    on_accent: 0x13171F,
+    success: 0x74C99E,
+    warn: 0xDFB76D,
+    danger: 0xEA8A8A,
+    info: 0x82BEDC,
+    idle: 0xA4A9B5,
+    done: 0x9EB5DA,
+};
+
+const DEFAULT_LIGHT: Theme = Theme {
+    bg: [0xF1F1EE, 0xF9F9F7, 0xE7E7E2],
+    fg: [0x1D1F23, 0x4C5058, 0x575B64],
+    card: 0xFFFFFF,
+    log: 0xF3F3EF,
+    line: 0xDCDCD6,
+    line_strong: 0x70737C,
+    ring: 0x2B5B96,
+    accent: 0x2B5B96,
+    on_accent: 0xFFFFFF,
+    success: 0x1E694C,
+    warn: 0x7D5010,
+    danger: 0xAB3039,
+    info: 0x205C7D,
+    idle: 0x545861,
+    done: 0x335484,
+};
+
+const CLAUDE_DARK: Theme = Theme {
+    bg: [0x181614, 0x1F1C19, 0x2D2925],
+    fg: [0xEFECE6, 0xC2BCB2, 0xACA59A],
+    card: 0x26221F,
+    log: 0x141210,
+    line: 0x37322D,
+    line_strong: 0x8A8278,
+    ring: 0xE68F6E,
+    accent: 0xE68F6E,
+    on_accent: 0x1C1410,
+    success: 0x7BC999,
+    warn: 0xE5BA6B,
+    danger: 0xEE8B84,
+    info: 0x87BEDA,
+    idle: 0xADA69B,
+    done: 0xE0A88A,
+};
+
+const CLAUDE_LIGHT: Theme = Theme {
+    bg: [0xF2EDE5, 0xFAF7F2, 0xE8E1D6],
+    fg: [0x221E1A, 0x504942, 0x5B544C],
+    card: 0xFFFFFF,
+    log: 0xF4EFE7,
+    line: 0xDED6CA,
+    line_strong: 0x776E64,
+    ring: 0xA94424,
+    accent: 0xA94424,
+    on_accent: 0xFFFFFF,
+    success: 0x1D6949,
+    warn: 0x7D4F0E,
+    danger: 0xAC2F34,
+    info: 0x1F5B7B,
+    idle: 0x58514A,
+    done: 0x8F4B2C,
+};
+
+const CODEX_DARK: Theme = Theme {
+    bg: [0x121318, 0x17181E, 0x242630],
+    fg: [0xECEEF5, 0xB8BCD0, 0xA0A6BD],
+    card: 0x1D1F27,
+    log: 0x0F1014,
+    line: 0x2C2F3D,
+    line_strong: 0x7C8299,
+    ring: 0x8EA4FF,
+    accent: 0x8EA4FF,
+    on_accent: 0x111424,
+    success: 0x70CCA2,
+    warn: 0xDFB86E,
+    danger: 0xEC8A92,
+    info: 0x7EC0E4,
+    idle: 0xA2A8BE,
+    done: 0xA9A6F5,
+};
+
+const CODEX_LIGHT: Theme = Theme {
+    bg: [0xEFF1F7, 0xF8F9FC, 0xE3E6F0],
+    fg: [0x181A24, 0x464A5E, 0x52576E],
+    card: 0xFFFFFF,
+    log: 0xF2F4FA,
+    line: 0xD8DCE8,
+    line_strong: 0x6C7188,
+    ring: 0x3945BE,
+    accent: 0x3945BE,
+    on_accent: 0xFFFFFF,
+    success: 0x1B694D,
+    warn: 0x7C5010,
+    danger: 0xAA2F3D,
+    info: 0x1E5A82,
+    idle: 0x50556B,
+    done: 0x4B49A8,
+};
+
+const ANTIGRAVITY_DARK: Theme = Theme {
+    bg: [0x11151E, 0x151B26, 0x212938],
+    fg: [0xEBF0F8, 0xB4C0D4, 0x9CA9C0],
+    card: 0x1B2230,
+    log: 0x0E1219,
+    line: 0x293346,
+    line_strong: 0x77869F,
+    ring: 0x75B0FF,
+    accent: 0x75B0FF,
+    on_accent: 0x0D1624,
+    success: 0x63D19B,
+    warn: 0xE8C064,
+    danger: 0xF28B88,
+    info: 0x72C4EB,
+    idle: 0x9FAAC0,
+    done: 0x8EB8F5,
+};
+
+const ANTIGRAVITY_LIGHT: Theme = Theme {
+    bg: [0xECF1F8, 0xF6F9FD, 0xDFE7F2],
+    fg: [0x161E2B, 0x434E61, 0x4E5B70],
+    card: 0xFFFFFF,
+    log: 0xF0F4FA,
+    line: 0xD4DEEC,
+    line_strong: 0x67758C,
+    ring: 0x1A5FC8,
+    accent: 0x1A5FC8,
+    on_accent: 0xFFFFFF,
+    success: 0x166A46,
+    warn: 0x7D500A,
+    danger: 0xB22C34,
+    info: 0x145E86,
+    idle: 0x4D596E,
+    done: 0x2659A8,
+};
+
+const GROK_DARK: Theme = Theme {
+    bg: [0x111112, 0x161618, 0x242427],
+    fg: [0xF0F0F2, 0xBCBCC2, 0xA4A4AC],
+    card: 0x1D1D20,
+    log: 0x0D0D0E,
+    line: 0x2D2D32,
+    line_strong: 0x82828A,
+    ring: 0xD6D8DE,
+    accent: 0xE4E6EB,
+    on_accent: 0x121214,
+    success: 0x78C89E,
+    warn: 0xDEC074,
+    danger: 0xEA8C8C,
+    info: 0x8ABEDC,
+    idle: 0xA6A6AE,
+    done: 0xC2C4CC,
+};
+
+const GROK_LIGHT: Theme = Theme {
+    bg: [0xEFEFEF, 0xFAFAFA, 0xE5E5E5],
+    fg: [0x161618, 0x4A4A50, 0x56565C],
+    card: 0xFFFFFF,
+    log: 0xF3F3F3,
+    line: 0xDADADE,
+    line_strong: 0x6E6E76,
+    ring: 0x26262B,
+    accent: 0x222226,
+    on_accent: 0xFFFFFF,
+    success: 0x1D684B,
+    warn: 0x7C5112,
+    danger: 0xA93038,
+    info: 0x225B7A,
+    idle: 0x53535A,
+    done: 0x3E3E45,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -43,56 +330,44 @@ impl Global for Theme {}
 
 impl Theme {
     pub fn set_light(on: bool) {
+        #[cfg(not(test))]
         LIGHT.store(on, Ordering::Relaxed);
+        #[cfg(test)]
+        LIGHT.with(|cell| cell.set(on));
     }
 
     pub fn is_light() -> bool {
-        LIGHT.load(Ordering::Relaxed)
-    }
-
-    pub fn current() -> Theme {
-        if Self::is_light() {
-            Self::LIGHT
-        } else {
-            Self::DARK
+        #[cfg(not(test))]
+        {
+            LIGHT.load(Ordering::Relaxed)
+        }
+        #[cfg(test)]
+        {
+            LIGHT.with(Cell::get)
         }
     }
 
-    pub const DARK: Theme = Theme {
-        bg: [0x16171A, 0x1B1C20, 0x282A30],
-        fg: [0xE8EAEE, 0xB6BAC4, 0xA1A6B2],
-        card: 0x212328,
-        log: 0x131417,
-        line: 0x2F323A,
-        line_strong: 0x7D8290,
-        ring: 0x7FA8DC,
-        accent: 0x7FA8DC,
-        on_accent: 0x13171F,
-        success: 0x74C99E,
-        warn: 0xDFB76D,
-        danger: 0xEA8A8A,
-        info: 0x82BEDC,
-        idle: 0xA4A9B5,
-        done: 0x9EB5DA,
-    };
+    pub fn set_preset(preset: ThemePreset) {
+        #[cfg(not(test))]
+        PRESET.store(preset.to_u8(), Ordering::Relaxed);
+        #[cfg(test)]
+        PRESET.with(|cell| cell.set(preset.to_u8()));
+    }
 
-    pub const LIGHT: Theme = Theme {
-        bg: [0xF1F1EE, 0xF9F9F7, 0xE7E7E2],
-        fg: [0x1D1F23, 0x4C5058, 0x575B64],
-        card: 0xFFFFFF,
-        log: 0xF3F3EF,
-        line: 0xDCDCD6,
-        line_strong: 0x70737C,
-        ring: 0x2B5B96,
-        accent: 0x2B5B96,
-        on_accent: 0xFFFFFF,
-        success: 0x1E694C,
-        warn: 0x7D5010,
-        danger: 0xAB3039,
-        info: 0x205C7D,
-        idle: 0x545861,
-        done: 0x335484,
-    };
+    pub fn preset() -> ThemePreset {
+        #[cfg(not(test))]
+        let raw = PRESET.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let raw = PRESET.with(Cell::get);
+        ThemePreset::from_u8(raw)
+    }
+
+    pub fn current() -> Theme {
+        Self::preset().theme(Self::is_light())
+    }
+
+    pub const DARK: Theme = DEFAULT_DARK;
+    pub const LIGHT: Theme = DEFAULT_LIGHT;
 
     /// 透過の薄い色（約 16%）。バッジや選択の下地。
     pub fn tint(c: u32) -> Rgba {
@@ -220,8 +495,8 @@ impl IntoElement for SingleLine {
 }
 
 impl Element for SingleLine {
-    type RequestLayoutState = ShapedLine;
-    type PrepaintState = Option<ShapedLine>;
+    type RequestLayoutState = (ShapedLine, gpui::Hsla);
+    type PrepaintState = Option<(ShapedLine, gpui::Hsla)>;
 
     fn id(&self) -> Option<ElementId> { None }
 
@@ -233,13 +508,14 @@ impl Element for SingleLine {
         _: Option<&InspectorElementId>,
         window: &mut Window,
         _: &mut App,
-    ) -> (LayoutId, ShapedLine) {
+    ) -> (LayoutId, Self::RequestLayoutState) {
         let text = if self.0.contains('\n') {
             self.0.split_whitespace().collect::<Vec<_>>().join(" ").into()
         } else {
             self.0.clone()
         };
         let style = window.text_style();
+        let color = style.color;
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(text.clone(), font_size, &[style.to_run(text.len())], None);
         let width = line.width.ceil();
@@ -251,7 +527,7 @@ impl Element for SingleLine {
             };
             size(known.width.unwrap_or(width.min(available)), height)
         });
-        (id, line)
+        (id, (line, color))
     }
 
     fn prepaint(
@@ -259,16 +535,18 @@ impl Element for SingleLine {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        line: &mut ShapedLine,
+        state: &mut Self::RequestLayoutState,
         window: &mut Window,
         _: &mut App,
-    ) -> Option<ShapedLine> {
+    ) -> Self::PrepaintState {
+        let (line, shaped_color) = state;
         let width = bounds.size.width;
         if line.width <= width {
-            return Some(line.clone());
+            return Some((line.clone(), *shaped_color));
         }
         // レイアウト後の実幅とフォールバック書体の字幅で省略位置を決める。
         let style = window.text_style();
+        let color = style.color;
         let font_size = style.font_size.to_pixels(window.rem_size());
         let shape = |text: SharedString| {
             window.text_system().shape_line(text.clone(), font_size, &[style.to_run(text.len())], None)
@@ -283,11 +561,11 @@ impl Element for SingleLine {
         while end > 0 {
             let shortened = shape(format!("{}…", line.text[..end].trim_end()).into());
             if shortened.width <= width {
-                return Some(shortened);
+                return Some((shortened, color));
             }
             end = line.text[..end].char_indices().next_back().map_or(0, |(index, _)| index);
         }
-        Some(suffix)
+        Some((suffix, color))
     }
 
     fn paint(
@@ -295,13 +573,25 @@ impl Element for SingleLine {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut ShapedLine,
-        line: &mut Option<ShapedLine>,
+        _: &mut Self::RequestLayoutState,
+        line: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(line) = line {
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+        if let Some((line, shaped_color)) = line {
+            let current = window.text_style();
+            if current.color != *shaped_color {
+                let font_size = current.font_size.to_pixels(window.rem_size());
+                let recolored = window.text_system().shape_line(
+                    line.text.clone(),
+                    font_size,
+                    &[current.to_run(line.text.len())],
+                    None,
+                );
+                let _ = recolored.paint(bounds.origin, window.line_height(), window, cx);
+            } else {
+                let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+            }
         }
     }
 }
@@ -395,9 +685,12 @@ mod tests {
             let b = (c & 0xFF) as i32;
             (r * 299 + g * 587 + b * 114) / 1000
         }
-        for theme in [Theme::DARK, Theme::LIGHT] {
-            assert!((luma(theme.fg[0]) - luma(theme.bg[1])).abs() > 150);
-            assert!((luma(theme.fg[1]) - luma(theme.card)).abs() > 70);
+        for preset in ThemePreset::ALL {
+            for light in [false, true] {
+                let theme = preset.theme(light);
+                assert!((luma(theme.fg[0]) - luma(theme.bg[1])).abs() > 150);
+                assert!((luma(theme.fg[1]) - luma(theme.card)).abs() > 70);
+            }
         }
     }
 
@@ -450,50 +743,72 @@ mod tests {
             (hi + 0.05) / (lo + 0.05)
         }
 
-        for (name, theme) in [("DARK", Theme::DARK), ("LIGHT", Theme::LIGHT)] {
-            let surfaces = [
-                ("bg[0]", theme.bg[0]),
-                ("bg[1]", theme.bg[1]),
-                ("bg[2]", theme.bg[2]),
-                ("card", theme.card),
-                ("log", theme.log),
-            ];
-            let texts = [
-                ("fg[0]", theme.fg[0]),
-                ("fg[1]", theme.fg[1]),
-                ("fg[2]", theme.fg[2]),
-                ("accent", theme.accent),
-                ("success", theme.success),
-                ("warn", theme.warn),
-                ("danger", theme.danger),
-                ("info", theme.info),
-                ("idle", theme.idle),
-                ("done", theme.done),
-            ];
-            for (t_name, fg_color) in texts {
-                for (s_name, bg_color) in surfaces {
-                    let ratio = contrast(fg_color, bg_color);
-                    assert!(
-                        ratio >= 4.5,
-                        "{name} {t_name} (0x{fg_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 4.5"
-                    );
+        for preset in ThemePreset::ALL {
+            for light in [false, true] {
+                let mode = if light { "LIGHT" } else { "DARK" };
+                let name = format!("{} {mode}", preset.id());
+                let theme = preset.theme(light);
+                let surfaces = [
+                    ("bg[0]", theme.bg[0]),
+                    ("bg[1]", theme.bg[1]),
+                    ("bg[2]", theme.bg[2]),
+                    ("card", theme.card),
+                    ("log", theme.log),
+                ];
+                let texts = [
+                    ("fg[0]", theme.fg[0]),
+                    ("fg[1]", theme.fg[1]),
+                    ("fg[2]", theme.fg[2]),
+                    ("accent", theme.accent),
+                    ("success", theme.success),
+                    ("warn", theme.warn),
+                    ("danger", theme.danger),
+                    ("info", theme.info),
+                    ("idle", theme.idle),
+                    ("done", theme.done),
+                ];
+                for (t_name, fg_color) in texts {
+                    for (s_name, bg_color) in surfaces {
+                        let ratio = contrast(fg_color, bg_color);
+                        assert!(
+                            ratio >= 4.5,
+                            "{name} {t_name} (0x{fg_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 4.5"
+                        );
+                    }
                 }
-            }
-            let on_accent_ratio = contrast(theme.on_accent, theme.accent);
-            assert!(
-                on_accent_ratio >= 4.5,
-                "{name} on_accent on accent contrast {on_accent_ratio:.2} < 4.5"
-            );
+                let on_accent_ratio = contrast(theme.on_accent, theme.accent);
+                assert!(
+                    on_accent_ratio >= 4.5,
+                    "{name} on_accent on accent contrast {on_accent_ratio:.2} < 4.5"
+                );
 
-            for (u_name, ui_color) in [("ring", theme.ring), ("line_strong", theme.line_strong)] {
-                for (s_name, bg_color) in surfaces {
-                    let ratio = contrast(ui_color, bg_color);
-                    assert!(
-                        ratio >= 3.0,
-                        "{name} {u_name} (0x{ui_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 3.0"
-                    );
+                for (u_name, ui_color) in [("ring", theme.ring), ("line_strong", theme.line_strong)] {
+                    for (s_name, bg_color) in surfaces {
+                        let ratio = contrast(ui_color, bg_color);
+                        assert!(
+                            ratio >= 3.0,
+                            "{name} {u_name} (0x{ui_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 3.0"
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn theme_presets_round_trip_and_cycle() {
+        assert_eq!(ThemePreset::from_id("agy"), ThemePreset::Antigravity);
+        assert_eq!(ThemePreset::from_id("CLAUDE"), ThemePreset::Claude);
+        assert_eq!(ThemePreset::from_id("unknown"), ThemePreset::Default);
+
+        let mut cur = ThemePreset::Default;
+        let mut visited = Vec::new();
+        for _ in 0..ThemePreset::ALL.len() {
+            assert_eq!(ThemePreset::from_id(cur.id()), cur);
+            visited.push(cur);
+            cur = cur.next();
+        }
+        assert_eq!(visited, ThemePreset::ALL);
+        assert_eq!(cur, ThemePreset::Default);
     }
 }

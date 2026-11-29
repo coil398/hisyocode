@@ -48,15 +48,21 @@ fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoEleme
         })
 }
 
-fn popup(child: impl IntoElement) -> impl IntoElement {
-    deferred(
-        anchored()
-            .anchor(Corner::BottomLeft)
-            .offset(gpui::point(px(0.), px(-5.)))
-            .snap_to_window_with_margin(px(8.))
-            .child(child),
+fn popup_above(corner: Corner, child: impl IntoElement) -> impl IntoElement {
+    let anchor = match corner {
+        Corner::BottomRight | Corner::TopRight => div().absolute().top_0().right_0(),
+        Corner::BottomLeft | Corner::TopLeft => div().absolute().top_0().left_0(),
+    };
+    anchor.child(
+        deferred(
+            anchored()
+                .anchor(corner)
+                .offset(gpui::point(px(0.), px(-6.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(child),
+        )
+        .with_priority(2),
     )
-    .with_priority(2)
 }
 
 fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
@@ -81,6 +87,8 @@ fn menu_row(id: impl Into<gpui::ElementId>, theme: Theme) -> gpui::Stateful<gpui
         .flex()
         .items_center()
         .rounded(crate::theme::R_SM)
+        .border_1()
+        .border_color(gpui::rgba(0x0000_0000))
         .hover(|style| style.bg(rgb(theme.bg[2])))
 }
 
@@ -230,6 +238,7 @@ impl RootView {
             .child(div().relative().flex_shrink_0()
                 .child(icon_button("composer-actions", Icon::Ellipsis, "入力欄の操作",
                     ButtonVariant::Ghost, self.composer_menu == Some(ComposerMenu::Actions), true, theme)
+                    .debug_selector(|| "composer-actions".into())
                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                         root.toggle_composer_menu(ComposerMenu::Actions);
                         root.ensure_focus(cx).focus(window);
@@ -237,7 +246,13 @@ impl RootView {
                     })))
                 .when(self.composer_menu == Some(ComposerMenu::Actions), |trigger| {
                     use super::command_button;
-                    trigger.child(popup(popup_surface("composer-actions-menu", theme).w(px(260.)).p_1().gap_1()
+                    trigger.child(popup_above(
+                        Corner::BottomLeft,
+                        popup_surface("composer-actions-menu", theme)
+                            .debug_selector(|| "composer-actions-menu".into())
+                            .w(px(260.))
+                            .p_1()
+                            .gap_1()
                         .when(ready, |menu| menu.child(command_button(cx, "composer.sendAndNew", "送って新規スレッド", theme)))
                         .when(ready || self.list.selected_session().is_some(), |menu| menu.child(command_button(
                             cx, "composer.commitMessage", "コミットメッセージ候補", theme)))
@@ -245,7 +260,8 @@ impl RootView {
                         .when(self.steer_allowed(), |menu| menu.child(command_button(cx, "composer.toggleSteer",
                             if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" }, theme)))
                         .when(hisyocode_core::voice_input::command().is_some(), |menu| menu.child(
-                            command_button(cx, "voice.start", "音声入力を開始", theme)))))
+                            command_button(cx, "voice.start", "音声入力を開始", theme))),
+                    ))
                 }))
             .child(div().flex_1().min_w_0())
             .child(
@@ -300,12 +316,14 @@ impl RootView {
                             window.viewport_size().height * 0.45,
                             |bounds| (bounds.top() - px(16.)).max(px(0.)),
                         );
-                        trigger.child(
-                            div().absolute().top_0().left_0()
-                                .child(popup(self.render_model_picker(
-                                    max_height, window.viewport_size().width - px(16.), cx,
-                                ))),
-                        )
+                        trigger.child(popup_above(
+                            Corner::BottomLeft,
+                            self.render_model_picker(
+                                max_height,
+                                window.viewport_size().width - px(16.),
+                                cx,
+                            ),
+                        ))
                     }),
             )
             .when(
@@ -408,6 +426,7 @@ impl RootView {
                     format!("承認方法 · {label}"),
                     ButtonVariant::Ghost, self.composer_menu == Some(menu), true, theme,
                 )
+                .debug_selector(|| "composer-approval".into())
                 .when(show_label, |button| button.w_auto().px_2().child(label))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.toggle_composer_menu(menu);
@@ -416,9 +435,11 @@ impl RootView {
                 })),
             )
             .when(self.composer_menu == Some(menu), |trigger| {
-                trigger.child(popup(
+                trigger.child(popup_above(
+                    Corner::BottomRight,
                     popup_surface("composer-permissions-popup", theme)
-                        .w(px(360.))
+                        .debug_selector(|| "composer-permissions-popup".into())
+                        .w(px(300.))
                         .child(self.render_permission_section(true, cx)),
                 ))
             })
@@ -428,52 +449,174 @@ impl RootView {
         let theme = Theme::current();
         let current = self.current_permission();
         let can_change = self.can_change_permission();
+        let modes = self.composer_permissions();
+        let focused_mode = (self.picker.focus == PickerFocus::Permissions)
+            .then(|| modes.get(self.picker.permission_highlight))
+            .flatten()
+            .unwrap_or(&current);
+        let active_description = permission_description(focused_mode);
+        if details {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .child(div().px_2().pb_1().child(subdued("承認方法", theme)))
+                .children(modes.into_iter().enumerate().map(|(index, mode)| {
+                    let selected = mode == current;
+                    let focused = self.picker.focus == PickerFocus::Permissions
+                        && self.picker.permission_highlight == index;
+                    let label = crate::composer::permission_label(&mode);
+                    let description = permission_description(&mode);
+                    let glyph = permission_icon(&mode);
+                    div()
+                        .id(("permission", index))
+                        .debug_selector(move || format!("permission-option-{index}"))
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py(px(6.))
+                        .rounded(crate::theme::R_SM)
+                        .border_1()
+                        .border_color(if focused {
+                            rgb(theme.ring)
+                        } else {
+                            gpui::rgba(0x0000_0000)
+                        })
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .when(selected, |row| row.bg(rgb(theme.bg[2])))
+                        .when(can_change, |row| {
+                            row.cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme.bg[2])))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.set_composer_permission(mode.clone());
+                                    this.focus_composer();
+                                    cx.notify();
+                                }))
+                        })
+                        .when(!can_change, |row| row.cursor_default())
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .flex_shrink_0()
+                                .child(crate::ui::icon(
+                                    glyph,
+                                    px(14.),
+                                    if selected { theme.accent } else { theme.fg[1] },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::TEXT_XS)
+                                        .text_color(rgb(theme.fg[0]))
+                                        .when(selected, |row| {
+                                            row.font_weight(gpui::FontWeight::SEMIBOLD)
+                                        })
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::theme::TEXT_MICRO)
+                                        .text_color(rgb(theme.fg[2]))
+                                        .child(description),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .pt(px(1.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .text_size(crate::theme::TEXT_XS)
+                                .text_color(rgb(theme.accent))
+                                .children(selected.then_some("✓")),
+                        )
+                }))
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_col()
             .gap_1()
             .p_2()
-            .child(subdued("承認方法", theme))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_w_0()
+                    .child(subdued("承認方法", theme))
+                    .child(
+                        crate::theme::single_line(active_description)
+                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_color(rgb(theme.fg[2])),
+                    ),
+            )
             .child(
                 div().flex().w_full().min_w_0().gap_1().children(
-                    self.composer_permissions()
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, mode)| {
-                            let label = crate::composer::permission_label(&mode);
-                            toolbar_button(
-                                ("permission", index),
-                                label,
-                                permission_description(&mode),
-                                theme,
-                            )
+                    modes.into_iter().enumerate().map(|(index, mode)| {
+                        let selected = mode == current;
+                        let focused = self.picker.focus == PickerFocus::Permissions
+                            && self.picker.permission_highlight == index;
+                        let label = crate::composer::permission_label(&mode);
+                        div()
+                            .id(("permission", index))
+                            .debug_selector(move || format!("permission-option-{index}"))
+                            .h(px(28.))
                             .flex_1()
                             .min_w_0()
-                            .flex_shrink()
-                            .when(mode == current, |row| {
-                                row.bg(rgb(theme.accent)).text_color(rgb(theme.on_accent))
+                            .px_2()
+                            .rounded(crate::theme::R_SM)
+                            .border_1()
+                            .border_color(if focused {
+                                rgb(theme.ring)
+                            } else if selected {
+                                rgb(theme.line_strong)
+                            } else {
+                                gpui::rgba(0x0000_0000)
                             })
-                            .when(
-                                self.picker.focus == PickerFocus::Permissions
-                                    && self.picker.permission_highlight == index,
-                                |row| row.border_1().border_color(rgb(theme.ring)),
-                            )
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .text_size(crate::theme::TEXT_XS)
+                            .when(selected, |row| {
+                                row.bg(rgb(theme.bg[2]))
+                                    .text_color(rgb(theme.fg[0]))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(crate::theme::dot(theme.accent))
+                            })
+                            .when(!selected, |row| {
+                                row.bg(gpui::rgba(0x0000_0000))
+                                    .text_color(rgb(theme.fg[1]))
+                            })
+                            .child(crate::theme::single_line(label.to_owned()))
                             .when(can_change, |row| {
-                                row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.set_composer_permission(mode.clone());
-                                    if this.composer_menu != Some(ComposerMenu::Model) {
-                                        this.focus_composer();
-                                    }
-                                    cx.notify();
-                                }))
+                                row.cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))
+                                    })
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_composer_permission(mode.clone());
+                                        cx.notify();
+                                    }))
                             })
                             .when(!can_change, |row| row.cursor_default())
-                        }),
+                    }),
                 ),
             )
-            .when(details, |pane| {
-                pane.child(subdued(permission_description(&current), theme))
-            })
+            .into_any_element()
     }
 
     fn render_model_picker(&self, max_height: Pixels, max_width: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -641,7 +784,7 @@ impl RootView {
                                         })
                                         .when(
                                             selected && self.picker.focus == PickerFocus::Providers,
-                                            |row| row.border_1().border_color(rgb(theme.ring)),
+                                            |row| row.border_color(rgb(theme.ring)),
                                         )
                                         .when(entry.disabled.is_some(), |row| row.text_color(rgb(theme.fg[1])))
                                         .when(entry.disabled.is_none(), |row| {
@@ -858,7 +1001,6 @@ impl RootView {
                             && self.picker.effort_highlight == index,
                         |row| {
                             row.bg(rgb(theme.bg[2]))
-                                .border_1()
                                 .border_color(rgb(theme.ring))
                         },
                     )
@@ -958,12 +1100,12 @@ impl RootView {
         let (above, below) = self.folder_anchor.get().map_or((height * 0.48, px(0.)), |bounds| {
             ((bounds.top() - px(8.)).max(px(0.)), (height - bounds.bottom() - px(8.)).max(px(0.)))
         });
-        let desired = px(360.).min(height * 0.60);
+        let desired = px(640.).min(height * 0.75);
         let opens_below = below >= desired || below >= above;
         let max_height = (if opens_below { below } else { above }).min(desired);
         let pane = popup_surface("folder-picker-popup", theme)
             .debug_selector(|| "folder-picker-popup".into())
-            .absolute().left_0().w_full()
+            .absolute().left_0().w(FOLDER_PICKER_W).min_w_full()
             .when(opens_below, |pane| pane.top(gpui::relative(1.)).mt(px(4.)))
             .when(!opens_below, |pane| pane.bottom(gpui::relative(1.)).mb(px(4.)))
             .max_h(max_height)
@@ -980,15 +1122,16 @@ impl RootView {
         let location = self.folder_browser_location();
         let current = folder.directory();
         let rows: Vec<_> = folder.rows(&self.picker.query).into_iter().cloned().collect();
-        let recent_height = if recent.is_empty() { 0. } else { 24. + 32. * recent.len().min(3) as f32 };
+        let recent_height = if recent.is_empty() { 0. } else { 24. + 32. * recent.len().min(4) as f32 };
         let list_limit = max_height.map_or(px(192.), |height| {
-            (height - px(160. + recent_height)).clamp(px(32.), px(192.))
+            (height - px(160. + recent_height)).clamp(px(32.), px(360.))
         });
-        let list_height = list_limit.min(px(32. * rows.len() as f32));
+        // 行数で全体の高さが変わらないよう、一覧の高さは固定する。
+        let list_height = list_limit;
         let message = if self.folder_browser_remote().is_some() {
             Some("つないだ PC のフォルダはパスを入力")
         } else if folder.loading() {
-            Some("読み込み中")
+            Some("読み込み中…")
         } else {
             folder.error.as_deref()
         };
@@ -1003,7 +1146,7 @@ impl RootView {
             .when(!recent.is_empty(), |menu| menu
                 .child(subdued("最近のフォルダ", theme))
                 .child(div().id("recent-folders").flex().flex_col()
-                    .max_h(px(96.)).overflow_y_scroll()
+                    .max_h(px(128.)).overflow_y_scroll()
                     .children(recent.into_iter().enumerate().map(|(index, folder)| {
                         menu_row(("recent-folder", index), theme)
                             .cursor_pointer()
@@ -1031,7 +1174,13 @@ impl RootView {
                             })),
                 )
             })
-            .when_some(message, |menu, message| menu.child(subdued(message.to_owned(), theme)))
+            .when(folder.loading() || rows.is_empty(), |menu| menu.child(
+                div().id("folder-browser-empty").h(list_height).flex_shrink_0()
+                    .child(subdued(message.unwrap_or("フォルダなし").to_owned(), theme)),
+            ))
+            .when_some(message.filter(|_| !folder.loading() && !rows.is_empty()), |menu, message| {
+                menu.child(subdued(message.to_owned(), theme))
+            })
             .when(!folder.loading() && !rows.is_empty(), |menu| {
                 menu.child(uniform_list(
                     "folder-browser-rows",
@@ -1049,7 +1198,7 @@ impl RootView {
                                 }))
                         })).collect()
                     }),
-                ).track_scroll(folder.scroll.clone()).h(list_height).min_h(px(32.)))
+                ).track_scroll(folder.scroll.clone()).h(list_height).flex_shrink_0())
             })
             .when_some(current.filter(|_| !folder.loading()), |menu, current| {
                 let path = current.to_owned();
@@ -1260,7 +1409,7 @@ impl RootView {
                     .when(
                         self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
                         |trigger| {
-                            trigger.child(popup(self.render_location_picker(cx)))
+                            trigger.child(popup_above(Corner::BottomLeft, self.render_location_picker(cx)))
                         },
                     ),
             )
@@ -1272,3 +1421,6 @@ impl RootView {
             ))
     }
 }
+
+/// フォルダ選択は長いパスを読めるよう、チップより広く開く。
+const FOLDER_PICKER_W: gpui::Pixels = px(560.);

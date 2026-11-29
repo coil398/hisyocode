@@ -226,11 +226,20 @@ impl RootView {
                         root.project_git.picker = !root.project_git.picker;
                         cx.notify();
                     })))
-                .when(self.project_git.picker, |row| row.child(gpui::deferred(
-                    gpui::anchored().anchor(gpui::Corner::BottomLeft)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(self.render_branch_picker(branches, branch, cx)),
-                ).with_priority(2))))
+                .when(self.project_git.picker, |row| {
+                    row.child(
+                        div().absolute().top_0().left_0().child(
+                            gpui::deferred(
+                                gpui::anchored()
+                                    .anchor(gpui::Corner::BottomLeft)
+                                    .offset(gpui::point(px(0.), px(-6.)))
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(self.render_branch_picker(branches, branch, cx)),
+                            )
+                            .with_priority(2),
+                        ),
+                    )
+                }))
             .child(div().id("branch-change-count").text_color(rgb(theme.fg[1]))
                 .child(format!("変更 {} 件", branches.changed)))
             .when(self.new_thread.open && self.new_thread.workspace.is_none() && branches.has_head, |row| row
@@ -296,7 +305,7 @@ impl RootView {
                 } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
                     "Git リポジトリがない"
                 } else {
-                    "読み込み中"
+                    "読み込み中…"
                 };
                 div().p_3().child(label).into_any_element()
             }

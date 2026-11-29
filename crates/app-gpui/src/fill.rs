@@ -277,7 +277,7 @@ impl RootView {
     fn list_presets(&mut self) -> Result<(), String> {
         let list = hisyocode_core::presets::list(&home());
         let text = if list.is_empty() {
-            "プリセットはない".into()
+            "プリセットなし".into()
         } else {
             list.into_iter()
                 .map(|row| format!("{}: {} {}", row.name, row.model, row.cwd))
@@ -291,7 +291,7 @@ impl RootView {
     fn list_recent_folders(&mut self) -> Result<(), String> {
         let folders = hisyocode_core::presets::recent_folders(&home());
         let text = if folders.is_empty() {
-            "最近のフォルダはない".into()
+            "最近のフォルダなし".into()
         } else {
             folders.join("\n")
         };
@@ -330,7 +330,7 @@ impl RootView {
             .collect::<Vec<_>>()
             .join(",");
         let names = self.fanout_models.split(',').map(|id| self.models.display_name_for_id(id)).collect::<Vec<_>>();
-        self.fill.note(format!("ファンアウト: {}", names.join(", ")));
+        self.fill.note(format!("送信先のモデル: {}", names.join(", ")));
         Ok(())
     }
 
@@ -357,7 +357,7 @@ impl RootView {
                     "effort" => defaults.effort = value.into(),
                     "tier" => defaults.service_tier = value.into(),
                     "permission" => defaults.permission = value.into(),
-                    _ => return Err("未知の項目".into()),
+                    _ => return Err("不明な項目".into()),
                 }
             }
         }
@@ -420,10 +420,10 @@ impl RootView {
         self.save_ui_preferences()?;
         if self.fill.prefs.prefer_steer {
             self.composer.send_mode = "steer".into();
-            self.fill.note("割り込み送信に切り替え");
+            self.fill.note("割り込み送信に切り替えた");
         } else {
             self.composer.send_mode = "queue".into();
-            self.fill.note("キューに戻す");
+            self.fill.note("キューに戻した");
         }
         Ok(())
     }
@@ -604,7 +604,7 @@ impl RootView {
     fn list_instances(&mut self) -> Result<(), String> {
         let store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
         let text = if store.items.is_empty() {
-            "インスタンスはない".into()
+            "インスタンスなし".into()
         } else {
             store
                 .items
@@ -650,7 +650,7 @@ impl RootView {
                     };
                     extra_env.push((k.to_string(), v.to_string()));
                 }
-                _ => return Err("未知の項目".into()),
+                _ => return Err("不明な項目".into()),
             }
         }
         if label.is_empty() {
@@ -699,7 +699,7 @@ impl RootView {
     fn add_job(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("題名がない".into());
+            return Err("タイトルがない".into());
         }
         let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
         let job = hisyocode_core::work::add(title.trim(), body);
@@ -725,7 +725,7 @@ impl RootView {
     fn list_jobs(&mut self) -> Result<(), String> {
         let jobs = hisyocode_core::work::list();
         let text = if jobs.is_empty() {
-            "ジョブはない".into()
+            "ジョブなし".into()
         } else {
             jobs.into_iter()
                 .map(|job| format!("{}: {}", job.id, job.title))
@@ -834,9 +834,9 @@ impl RootView {
     pub fn permission_summary(&self) -> String {
         let allowed = self.composer_permissions();
         let names: Vec<&str> = allowed.iter().map(crate::composer::permission_label).collect();
-        let mut text = format!("出せる権限: {}", names.join(" / "));
+        let mut text = format!("選べる承認方法: {}", names.join(" / "));
         if allowed.len() == 1 {
-            text.push_str("（このプロバイダーは毎回承認）");
+            text.push_str("（このプロバイダーは毎回確認）");
         }
         text
     }
@@ -847,7 +847,7 @@ impl RootView {
         self.set_composer_permission(mode);
         let names: Vec<&str> = allowed.iter().map(crate::composer::permission_label).collect();
         self.fill.note(format!(
-            "権限: {}（出せる権限 {} 件: {}）",
+            "承認方法: {}（選択可 {} 件: {}）",
             crate::composer::permission_label(&self.current_permission()),
             allowed.len(),
             names.join(" / ")

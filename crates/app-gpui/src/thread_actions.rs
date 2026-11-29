@@ -70,7 +70,7 @@ impl RootView {
                 ("thread.neverSettle", "自動完了しない")
             });
             menu.other.extend([
-                ("thread.retitle", "タイトルを再生成する"),
+                ("thread.retitle", "タイトルを再生成"),
                 ("thread.copyRef", "スレッド参照をコピー"),
                 ("thread.mention", "スレッドの参照を入力"),
             ]);
@@ -78,8 +78,8 @@ impl RootView {
                 menu.pr.extend([
                     ("pr.create", "PR を作る"),
                     ("pr.status", "PR の状態を見る"),
-                    ("pr.review", "PR をレビューする"),
-                    ("pr.merge", "PR をマージする"),
+                    ("pr.review", "PR をレビュー"),
+                    ("pr.merge", "PR をマージ"),
                     ("pr.logs", "失敗したチェックのログ"),
                     ("pr.rerun", "失敗したチェックを再実行"),
                     ("pr.threads", "レビュー指摘を見る"),
@@ -99,9 +99,9 @@ impl RootView {
         let tools_open = self.displayed_key().as_ref() == Some(key) && self.expand_all_tools;
         menu.other.extend([
             ("detail.cards", "詳細カードを出す"),
-            ("thread.compact", "会話を整理する"),
+            ("thread.compact", "会話を圧縮する"),
             ("thread.export", "会話を書き出す"),
-            ("detail.cycleTools", if tools_open { "ツールを全部閉じる" } else { "ツールを全部開く" }),
+            ("detail.cycleTools", if tools_open { "ツールをすべて閉じる" } else { "ツールをすべて開く" }),
         ]);
         if !key.0.starts_with('@') {
             menu.other.push(("thread.restart", "新しい会話を始める"));

@@ -223,7 +223,7 @@ pub fn usage_label(state: &UsageState) -> String {
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     if reset > now {
-                        text.push_str(&format!("（リセット{}）", crate::fill::until_label(reset, now)));
+                        text.push_str(&format!("（リセット {}）", crate::fill::until_label(reset, now)));
                     }
                 }
                 parts.push(text);
@@ -261,7 +261,7 @@ pub fn thread_usage_rows(
             if let Some(reset) = window.resets_at_ms {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_millis() as u64).unwrap_or(0);
-                if reset > now { line.push_str(&format!("（リセット{}）", crate::fill::until_label(reset, now))); }
+                if reset > now { line.push_str(&format!("（リセット {}）", crate::fill::until_label(reset, now))); }
             }
             line
         }).collect::<Vec<_>>().join(" / "),
@@ -284,7 +284,7 @@ pub fn thread_usage_rows(
             hisyocode_core::usage::format_tokens(usage.cached_input))
     } else { tokens };
     let cost = cost_usd.map(hisyocode_core::usage::format_usd).unwrap_or_else(|| "未計算".to_string());
-    [format!("上限  {limits}"), format!("トークン  {tokens}"), format!("費用  {cost}")]
+    [format!("上限  {limits}"), format!("トークン  {tokens}"), format!("コスト  {cost}")]
 }
 
 pub(crate) fn provider_label(id: &str) -> &str {
@@ -1004,7 +1004,7 @@ fn approval_line(request: &ApprovalRequest) -> String {
         ApprovalKind::UserInput { prompt, .. } => format!("入力 {prompt}"),
         ApprovalKind::Other { summary } => summary.clone(),
     };
-    format!("{body}  今回のみ / 常に許可 / 拒否")
+    format!("{body}  今回のみ / このセッションで許可 / 拒否")
 }
 
 impl Render for LivePanel {
@@ -1117,7 +1117,7 @@ pub(crate) mod tests {
         assert!(rows[0].starts_with("上限  5h 60%"));
         assert!(rows[1].contains("1.5k / 200k（1%）"));
         assert!(rows[1].contains("累計 入力 1.2K / 出力 200 / キャッシュ 300"));
-        assert_eq!(rows[2], "費用  未計算");
+        assert_eq!(rows[2], "コスト  未計算");
     }
 
     #[test]

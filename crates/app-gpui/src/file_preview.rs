@@ -94,7 +94,7 @@ impl RootView {
         location: &super::Location,
     ) -> Result<(), String> {
         if self.remote_selected.is_some() {
-            return Err("別の PC のファイルは開けない".into());
+            return Err("つないだ PC のファイルは開けない".into());
         }
         let path = crate::transcript_link::resolve_file(
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),

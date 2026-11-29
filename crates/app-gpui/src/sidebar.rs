@@ -239,7 +239,7 @@ impl Sidebar {
     pub fn unsettle(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
         let undo = self.store.unsettle(key.clone(), self.now_ms);
-        self.commit(undo, PendingOp::Unsettle { key: key.clone() }, "完了を取り消し");
+        self.commit(undo, PendingOp::Unsettle { key: key.clone() }, "完了を戻す");
         Ok(())
     }
 

@@ -729,17 +729,17 @@ fn seed_if_empty(dir: &Path) -> Result<(), String> {
         fs::create_dir_all(fleet.join("docs")).map_err(|e| e.to_string())?;
         fs::write(
             fleet.join("SKILL.md"),
-            "---\nname: 一覧の答え方\ndescription: エージェントの状態を聞かれたとき、待ちを先に言う\n---\n\n待ちがいるときは名前と最後の一文を先に出す。実行中はタスク名だけ。聞かれてない件数は言わない。\n",
+            "---\nname: 一覧の答え方\ndescription: エージェントの状態を聞かれたとき、待ちを先に言う\n---\n\n待ちがいるときは名前と最後の一文を先に出す。実行中はタスク名だけ。聞かれていない件数は言わない。\n",
         )
         .map_err(|e| e.to_string())?;
         fs::write(
             fleet.join("docs/overview.md"),
-            "# これは見本\n\n秘書に渡す手順の例です。\n\n1. 左でこのスキルを選ぶ\n2. 「秘書に渡す」が ON か確認する\n3. 右下の秘書に「エージェントどう？」と聞く\n\n待ちのエージェントを先に言う、というのがこの手順です。不要なら OFF にするか削除。\n",
+            "# これは見本\n\n秘書に渡す手順の例。\n\n1. 左でこのスキルを選ぶ\n2. 「秘書に渡す」が ON か確認する\n3. 右下の秘書に「エージェントどう？」と聞く\n\n待ちのエージェントを先に答える手順。不要なら OFF にするか削除。\n",
         )
         .map_err(|e| e.to_string())?;
         fs::write(
             fleet.join("docs/board.md"),
-            "# 一覧\n\n左がセッション。色は状態。行をクリックするとログと会話。\n\n- 実行中: いま動いている\n- 待ち: 入力待ち。先に見る\n- 監視: 待っているだけ\n- 待機: エージェントはあるが止まっている\n- 完了: 終わった\n- エラー: 落ちた\n",
+            "# 一覧\n\n左がセッション。色は状態。行をクリックするとログと会話。\n\n- 実行中: 今動いている\n- 待ち: 入力待ち。先に見る\n- 監視: 結果や変化を待っているだけ\n- 待機: 起動したまま止まっている\n- 完了: 終わった\n- エラー: 落ちた\n",
         )
         .map_err(|e| e.to_string())?;
         fs::write(
@@ -757,11 +757,11 @@ th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
 </style></head><body>
 <h1>状態の色</h1>
 <table>
-<tr><th>色</th><th>状態</th></tr>
-<tr><td><span class="d" style="background:var(--run)"></span>実行中</td><td>いま動いている</td></tr>
+<tr><th>状態</th><th>意味</th></tr>
+<tr><td><span class="d" style="background:var(--run)"></span>実行中</td><td>今動いている</td></tr>
 <tr><td><span class="d" style="background:var(--wait)"></span>待ち</td><td>入力待ち。先に見る</td></tr>
-<tr><td><span class="d" style="background:var(--watch)"></span>監視</td><td>待っているだけ</td></tr>
-<tr><td><span class="d" style="background:var(--idle)"></span>待機</td><td>エージェントはあるが止まっている</td></tr>
+<tr><td><span class="d" style="background:var(--watch)"></span>監視</td><td>結果や変化を待っているだけ</td></tr>
+<tr><td><span class="d" style="background:var(--idle)"></span>待機</td><td>起動したまま止まっている</td></tr>
 <tr><td><span class="d" style="background:var(--done)"></span>完了</td><td>終わった</td></tr>
 <tr><td><span class="d" style="background:var(--err)"></span>エラー</td><td>落ちた</td></tr>
 </table>
@@ -774,7 +774,7 @@ th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
             let _ = fs::create_dir_all(fleet.join("docs"));
             let _ = fs::write(
                 fleet.join("docs/overview.md"),
-                "# これは見本\n\n秘書に渡す手順の例です。ON にして右下の秘書に「エージェントどう？」と聞いてみてください。\n",
+                "# これは見本\n\n秘書に渡す手順の例。ON にして右下の秘書に「エージェントどう？」と聞いてみる。\n",
             );
         }
     }
@@ -788,7 +788,7 @@ th,td{border-bottom:1px solid var(--line);padding:.55rem .4rem;text-align:left}
         .map_err(|e| e.to_string())?;
         fs::write(
             howto.join("docs/guide.md"),
-            "# 自分のスキルを足す\n\n1. フォルダを作る\n2. 中に SKILL.md を書く\n3. スキル画面にドロップする\n4. ON にして秘書に話して試す\n\nSKILL.md の例:\n\n```\n---\nname: レビュー\ndescription: コードを見る順番\n---\n\n大きい差分から見る。テストが落ちていたら先にそれを言う。\n```\n\n人が読む説明を足すなら docs/ に md か html を置く。\n",
+            "# 自分のスキルを足す\n\n1. フォルダを作る\n2. 中に SKILL.md を書く\n3. スキル画面にドロップする\n4. ON にして秘書に話しかけて試す\n\nSKILL.md の例:\n\n```\n---\nname: レビュー\ndescription: コードを見る順番\n---\n\n大きい差分から見る。テストが落ちていたら先にそれを言う。\n```\n\n人が読む説明を足すなら docs/ に .md か .html を置く。\n",
         )
         .map_err(|e| e.to_string())?;
         fs::write(
@@ -806,12 +806,12 @@ pre{background:var(--card);border:1px solid var(--line);padding:12px 14px;border
 pre code{background:none;border:0;padding:0}
 </style></head><body>
 <h1>フォルダの中身</h1>
-<p>このフォルダをスキル画面にドロップすると入ります。</p>
+<p>このフォルダをスキル画面にドロップすると追加できる。</p>
 <pre><code>my-skill/
   SKILL.md
   docs/notes.md
   docs/diagram.html</code></pre>
-<p><code>SKILL.md</code> が秘書への手順。<code>docs</code> は人がこの画面で読む説明です。</p>
+<p><code>SKILL.md</code> が秘書への手順。<code>docs</code> は人がこの画面で読む説明。</p>
 </body></html>"#,
         )
         .map_err(|e| e.to_string())?;
@@ -821,12 +821,12 @@ pre code{background:none;border:0;padding:0}
         fs::create_dir_all(voice.join("docs")).map_err(|e| e.to_string())?;
         fs::write(
             voice.join("SKILL.md"),
-            "---\nname: 会話\ndescription: 声で話すときの返事の型。口で言う文と作業を分ける\n---\n\nユーザーが声で話しているときは、画面に出す文と口に出す文を分ける。\n\n口に出す文は <say>ここ</say>。40字以内。ですます調。箇条書き・記号・英語のタグは入れない。数字は日本語で読む。\n\n作業が必要なら <do>コマンド</do> を別につける。口では作業の結果だけ言う。\n\nコマンド:\n- send:エージェントID:本文 … そのエージェントに送る\n- permit:エージェントID:allow または deny … 承認\n- whip:エージェントID … やれと送る\n\nエージェントの状態を聞かれたら待ちを先に言う。わからないエージェントIDは作らない。\n",
+            "---\nname: 会話\ndescription: 声で話すときの返事の型。口で言う文と作業を分ける\n---\n\nユーザーが声で話しているときは、画面に出す文と口に出す文を分ける。\n\n口に出す文は <say>ここ</say>。40 字以内。ですます調。箇条書き・記号・英語のタグは入れない。数字は日本語で読む。\n\n作業が必要なら <do>コマンド</do> を別に付ける。口では作業の結果だけ言う。\n\nコマンド:\n- send:エージェント ID:本文 … そのエージェントに送る\n- permit:エージェント ID:allow または deny … 承認・拒否\n- whip:エージェント ID … やれと送る\n\nエージェントの状態を聞かれたら待ちを先に言う。分からないエージェント ID は作らない。\n",
         )
         .map_err(|e| e.to_string())?;
         fs::write(
             voice.join("docs/usage.md"),
-            "# 会話モード\n\n秘書画面か右下のマイクを押す。話して止めると文字になる。返事は Mac が読む。\n\nもう一度押すと終わる。\n",
+            "# 会話モード\n\n秘書画面か右下のマイクを押す。話し終えて止めると文字になる。返事は macOS が読み上げる。\n\nもう一度押すと終わる。\n",
         )
         .map_err(|e| e.to_string())?;
     }

@@ -141,14 +141,14 @@ impl Client {
 
     fn steps(self, url: &str, oauth: bool) -> Vec<(&'static str, String)> {
         let add = "ターミナルで登録";
-        let sign_in = "サインイン";
+        let sign_in = "ログイン";
         let paste = "チャットに貼るメッセージ";
         if oauth {
             match self {
                 Self::Claude => vec![(add, format!("claude mcp add --transport http hisyocode {url}")),
                     (sign_in, "claude mcp login hisyocode".into())],
                 Self::Codex => vec![(add, format!("codex mcp add hisyocode --url {url}")),
-                    ("必要なときだけサインイン", "codex mcp login hisyocode".into())],
+                    ("必要なときだけログイン", "codex mcp login hisyocode".into())],
                 Self::Hermes => vec![(add, format!("hermes mcp add hisyocode --url {url} --auth oauth")),
                     (sign_in, "hermes mcp login hisyocode".into())],
                 Self::Grok | Self::Muse => vec![(paste, format!(

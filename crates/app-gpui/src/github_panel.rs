@@ -994,7 +994,7 @@ fn check_style(state: CheckState, theme: Theme) -> (&'static str, u32, &'static 
     match state {
         CheckState::Passed => ("✓", theme.success, "成功"),
         CheckState::Failed => ("✗", theme.danger, "失敗"),
-        CheckState::Pending => ("•", theme.warn, "待ち"),
+        CheckState::Pending => ("•", theme.warn, "待機中"),
         CheckState::Skipped => ("•", theme.fg[2], "スキップ"),
     }
 }
@@ -1017,7 +1017,7 @@ fn run_state<'a>(status: &'a str, conclusion: &'a str) -> (&'a str, CheckState) 
             "timed_out" => ("タイムアウト", CheckState::Failed),
             "cancelled" => ("キャンセル", CheckState::Skipped),
             "skipped" => ("スキップ", CheckState::Skipped),
-            "neutral" => ("中立", CheckState::Skipped),
+            "neutral" => ("判定なし", CheckState::Skipped),
             "" => ("完了", CheckState::Skipped),
             other => (other, CheckState::Skipped),
         },

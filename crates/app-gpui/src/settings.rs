@@ -20,7 +20,7 @@ use gpui::{div, px, rgb, Context, SharedString};
 
 use crate::qr;
 use crate::root::{input_field, settings_filter_field, Focus, InputField, RootView};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemePreset};
 
 const DEFAULT_PORT: u16 = 17_475;
 const PAIR_PATH: &str = "/pair";
@@ -71,6 +71,7 @@ pub struct Settings {
     port: Option<u16>,
     pub error: Option<String>,
     pub light: bool,
+    pub theme_preset: ThemePreset,
     pub provider_status: Vec<(
         &'static str,
         hisyocode_core::agent::location::Location,
@@ -100,6 +101,7 @@ impl std::fmt::Debug for Settings {
             .field("ticket", &self.ticket.as_ref().map(|_| "[redacted]"))
             .field("error", &self.error)
             .field("light", &self.light)
+            .field("theme_preset", &self.theme_preset)
             .field("running", &self.server.is_some())
             .finish()
     }
@@ -117,6 +119,7 @@ impl Settings {
     }
 
     pub fn with_pairing_file(pairing_file: PathBuf) -> Self {
+        let (light, theme_preset) = load_theme_pref(&theme_file_for(&pairing_file));
         Self {
             open: false,
             mcp: crate::mcp_settings::McpSettings::new(),
@@ -142,7 +145,8 @@ impl Settings {
             ticket: None,
             port: None,
             error: None,
-            light: load_light(),
+            light,
+            theme_preset,
             provider_status: Vec::new(),
             provider_status_loading: 0,
             provider_updates: BTreeMap::new(),
@@ -174,8 +178,18 @@ impl Settings {
 
     pub fn toggle_light(&mut self) {
         self.light = !self.light;
-        crate::theme::Theme::set_light(self.light);
-        save_light(self.light);
+        Theme::set_light(self.light);
+        save_theme_pref(&theme_file_for(&self.pairing_file), self.light, self.theme_preset);
+    }
+
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.theme_preset = preset;
+        Theme::set_preset(preset);
+        save_theme_pref(&theme_file_for(&self.pairing_file), self.light, self.theme_preset);
+    }
+
+    pub fn cycle_theme_preset(&mut self) {
+        self.set_theme_preset(self.theme_preset.next());
     }
 
     pub fn is_running(&self) -> bool {
@@ -240,7 +254,7 @@ impl Settings {
             return;
         }
         if self.is_running() && index != self.selected_lan {
-            self.error = Some("起動中は切り替えできない。一度停止する".into());
+            self.error = Some("停止してから切り替える".into());
             return;
         }
         self.selected_lan = index;
@@ -462,7 +476,7 @@ fn issue_ticket(pairing_file: &Path, host: &str, port: u16) -> Result<String, St
 
 fn redeem_ticket(host: &str, port: u16, code: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(
-        &format!("{host}:{port}").parse().map_err(|_| "接続先が不正".to_string())?,
+        &format!("{host}:{port}").parse().map_err(|_| "接続先を確認".to_string())?,
         Duration::from_secs(2),
     )
     .map_err(|_| "サーバーに接続できない".to_string())?;
@@ -480,16 +494,49 @@ fn redeem_ticket(host: &str, port: u16, code: &str) -> Result<String, String> {
         .map_err(|_| "ペアリング応答が読めない".to_string())?;
     let text = String::from_utf8_lossy(&buf);
     let Some((_, body)) = text.split_once("\r\n\r\n") else {
-        return Err("接続用のチケットを発行できなかった".into());
+        return Err("接続用のチケットを発行できない".into());
     };
-    ticket_from_pair_body(body).ok_or_else(|| "接続用のチケットを発行できなかった".into())
+    ticket_from_pair_body(body).ok_or_else(|| "接続用のチケットを発行できない".into())
 }
 
-fn load_light() -> bool {
-    let path = hisyocode_core::sys::home_dir().join(".hisyocode").join("ui-theme");
+fn theme_file_for(pairing_file: &Path) -> PathBuf {
+    pairing_file
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join("ui-theme"))
+        .unwrap_or_else(|| hisyocode_core::sys::home_dir().join(".hisyocode").join("ui-theme"))
+}
+
+fn parse_theme_pref(text: &str) -> (bool, ThemePreset) {
+    let raw = text.trim();
+    if raw.is_empty() {
+        return (false, ThemePreset::Default);
+    }
+    if let Some((mode, preset)) = raw.split_once(':') {
+        return (mode.trim().eq_ignore_ascii_case("light"), ThemePreset::from_id(preset));
+    }
+    if raw.eq_ignore_ascii_case("light") {
+        return (true, ThemePreset::Default);
+    }
+    if raw.eq_ignore_ascii_case("dark") {
+        return (false, ThemePreset::Default);
+    }
+    (false, ThemePreset::from_id(raw))
+}
+
+fn format_theme_pref(light: bool, preset: ThemePreset) -> String {
+    let mode = if light { "light" } else { "dark" };
+    if preset == ThemePreset::Default {
+        mode.to_owned()
+    } else {
+        format!("{mode}:{}", preset.id())
+    }
+}
+
+fn load_theme_pref(path: &Path) -> (bool, ThemePreset) {
     fs::read_to_string(path)
-        .map(|text| text.trim() == "light")
-        .unwrap_or(false)
+        .map(|text| parse_theme_pref(&text))
+        .unwrap_or((false, ThemePreset::Default))
 }
 
 fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus) -> (String, bool) {
@@ -504,10 +551,11 @@ fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus
     (label.into(), status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated)
 }
 
-fn save_light(light: bool) {
-    let dir = hisyocode_core::sys::home_dir().join(".hisyocode");
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(dir.join("ui-theme"), if light { "light" } else { "dark" });
+fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(path, format_theme_pref(light, preset));
 }
 
 pub(crate) struct PanelData {
@@ -619,6 +667,7 @@ impl Page {
             Self::General => &[
                 Group("表示", &[
                     Row("theme", "テーマ", ""),
+                    Row("color-theme", "カラーセット", "ベースとアクセントの色合い"),
                     Row("language", "言語", ""),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
@@ -649,7 +698,7 @@ impl Page {
                 ]),
             ],
             Self::Permissions => &[
-                Group("新しいスレッド", &[
+                Group("新規スレッド", &[
                     Row("default-permission", "既定の承認方法", "対応プロバイダーに適用"),
                 ]),
             ],
@@ -976,6 +1025,56 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             .child(hint(if settings.light { "ライト" } else { "ダーク" }, theme))
             .child(toggle(cx, "settings-theme", "ライト", settings.light, theme, "settings.toggleTheme"))
             .into_any_element(),
+        "color-theme" => div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_1()
+            .children(ThemePreset::ALL.into_iter().map(|preset| {
+                let active = settings.theme_preset == preset;
+                let preview = preset.theme(settings.light);
+                let id = format!("settings-color-theme-{}", preset.id());
+                let selector = id.clone();
+                div()
+                    .id(SharedString::from(id))
+                    .debug_selector(move || selector.clone())
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .h(px(26.))
+                    .px_2()
+                    .rounded(crate::theme::R_SM)
+                    .cursor_pointer()
+                    .tab_index(1)
+                    .border_1()
+                    .border_color(rgb(if active { theme.line_strong } else { theme.line }))
+                    .focus(move |style| style.border_color(rgb(theme.ring)))
+                    .bg(theme.chip_bg(active))
+                    .text_color(rgb(theme.chip_fg(active)))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme.bg[2]))
+                            .border_color(rgb(theme.line_strong))
+                            .text_color(rgb(theme.fg[0]))
+                    })
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(preview.accent))
+                            .border_1()
+                            .border_color(rgb(preview.line_strong)),
+                    )
+                    .child(preset.label())
+                    .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                        root.settings.set_theme_preset(preset);
+                        cx.set_global(Theme::current());
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element(),
         "language" => setting_value("日本語", theme).into_any_element(),
         "workspace.toggleGrouping" => toggle(cx, id, label, root.workspace_grouped(), theme, id).into_any_element(),
         "titles.setInstructions" => commands(cx, &[("titles.setInstructions", "編集")], theme).into_any_element(),
@@ -998,7 +1097,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 let key = terminal_key(name, &location);
                 let update = settings.provider_updates.get(&key);
                 let (status_text, show_login) = status.as_ref().map_or_else(
-                    || ("確認中".to_owned(), false), provider_status_view,
+                    || ("確認中…".to_owned(), false), provider_status_view,
                 );
                 let version = status.as_ref().and_then(|status| status.version.as_deref());
                 let latest = update.and_then(|row| row.latest.as_deref())
@@ -1166,7 +1265,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     control_button("settings-link-url-copy", "コピー", false, theme)
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                            root.fill.note("URL をコピー");
+                            root.fill.note("URL をコピーした");
                             cx.notify();
                         }))))
                 .when(!can_issue && settings.link_url.is_none(), |row| row.child(
@@ -1309,9 +1408,15 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             };
             if let Some(flag) = flag {
                 if flag.mixed {
-                    subtitle.push_str(&format!(" · 設定が競合（{}を使用）", flag.source.label()));
+                    if !subtitle.is_empty() {
+                        subtitle.push_str(" · ");
+                    }
+                    subtitle.push_str(&format!("設定が競合（{}を使用）", flag.source.label()));
                 } else if flag.source != Layer::Default {
-                    subtitle.push_str(&format!(" · {}", flag.source.label()));
+                    if !subtitle.is_empty() {
+                        subtitle.push_str(" · ");
+                    }
+                    subtitle.push_str(flag.source.label());
                 }
             }
             toggle(cx, command, label, on, theme, command).into_any_element()
@@ -1692,7 +1797,7 @@ mod tests {
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
-                "theme", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "theme", "color-theme", "language", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",
@@ -1869,7 +1974,7 @@ mod tests {
         assert_eq!(s.selected_lan, 0);
         assert_eq!(
             s.error.as_deref(),
-            Some("起動中は切り替えできない。一度停止する")
+            Some("停止してから切り替える")
         );
         s.stop().unwrap();
     }
@@ -1899,4 +2004,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn theme_pref_round_trips_legacy_and_presets() {
+        assert_eq!(parse_theme_pref("dark"), (false, ThemePreset::Default));
+        assert_eq!(parse_theme_pref("light"), (true, ThemePreset::Default));
+        assert_eq!(parse_theme_pref("dark:claude"), (false, ThemePreset::Claude));
+        assert_eq!(parse_theme_pref("light:codex"), (true, ThemePreset::Codex));
+        assert_eq!(parse_theme_pref("dark:agy"), (false, ThemePreset::Antigravity));
+        assert_eq!(parse_theme_pref("grok"), (false, ThemePreset::Grok));
+
+        assert_eq!(format_theme_pref(false, ThemePreset::Default), "dark");
+        assert_eq!(format_theme_pref(true, ThemePreset::Default), "light");
+        assert_eq!(format_theme_pref(false, ThemePreset::Claude), "dark:claude");
+        assert_eq!(format_theme_pref(true, ThemePreset::Antigravity), "light:antigravity");
+
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-theme-pref-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui-theme");
+        save_theme_pref(&path, true, ThemePreset::Codex);
+        assert_eq!(load_theme_pref(&path), (true, ThemePreset::Codex));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

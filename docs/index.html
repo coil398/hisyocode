@@ -4,24 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>hisyocode — コーディングエージェントを一つの窓に</title>
-  <meta name="description" content="Claude Code や Codex などの会話、承認、端末、差分を一つの窓で。Windows と Linux に対応したデスクトップアプリ。">
+  <title>hisyocode — 複数のコーディングエージェントを1つのアプリで</title>
+  <meta name="description" content="Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリ。会話管理、コマンド承認、ターミナル、Git 差分を1画面で。Windows・Linux 対応。">
   <link rel="canonical" href="https://coil398.github.io/hisyocode/">
   <link rel="icon" href="logo.svg" type="image/svg+xml">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ja_JP">
-  <meta property="og:title" content="hisyocode — コーディングエージェントを一つの窓に">
-  <meta property="og:description" content="Claude Code や Codex などの会話、承認、端末、差分を一つの窓で。Windows と Linux に対応したデスクトップアプリ。">
+  <meta property="og:title" content="hisyocode — 複数のコーディングエージェントを1つのアプリで">
+  <meta property="og:description" content="Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリ。会話管理、コマンド承認、ターミナル、Git 差分を1画面で。Windows・Linux 対応。">
   <meta property="og:url" content="https://coil398.github.io/hisyocode/">
   <meta property="og:image" content="https://coil398.github.io/hisyocode/img/workspace.png">
   <meta property="og:image:width" content="960">
   <meta property="og:image:height" content="720">
-  <meta property="og:image:alt" content="hisyocode のワークスペースと会話画面">
+  <meta property="og:image:alt" content="hisyocode のメイン画面">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="hisyocode — コーディングエージェントを一つの窓に">
-  <meta name="twitter:description" content="Claude Code や Codex などの会話、承認、端末、差分を一つの窓で。">
+  <meta name="twitter:title" content="hisyocode — 複数のコーディングエージェントを1つのアプリで">
+  <meta name="twitter:description" content="Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリ。会話管理、コマンド承認、ターミナル、Git 差分を1画面で。">
   <meta name="twitter:image" content="https://coil398.github.io/hisyocode/img/workspace.png">
-  <meta name="twitter:image:alt" content="hisyocode のワークスペースと会話画面">
+  <meta name="twitter:image:alt" content="hisyocode のメイン画面">
   <link rel="stylesheet" href="style.css">
   <script src="download.js" defer></script>
 </head>
@@ -32,13 +32,13 @@
     <div class="wrap header-inner">
       <div class="brand-group">
         <a class="brand" href="#main"><img src="logo.svg" width="26" height="26" alt="">hisyocode</a>
-        <span class="ver-note" id="release-version">v0.8.63</span>
+        <span class="ver-note" id="release-version">v0.8.64</span>
       </div>
       <nav aria-label="ページ内メニュー">
-        <a href="#features">特徴</a>
-        <a href="#providers">プロバイダー</a>
-        <a href="#download">導入手順</a>
-        <a href="#faq">FAQ</a>
+        <a href="#features">できること</a>
+        <a href="#providers">対応エージェント</a>
+        <a href="#download">ダウンロード</a>
+        <a href="#faq">よくある質問</a>
         <a href="https://github.com/coil398/hisyocode">GitHub</a>
       </nav>
     </div>
@@ -47,45 +47,45 @@
   <main id="main" tabindex="-1">
     <section class="wrap hero">
       <div class="hero-copy">
-        <h1 class="hero-title">コーディングエージェントを<br>一つの窓に。</h1>
-        <p class="hero-lead">Claude Code や Codex などの会話をフォルダごとに束ね、承認・端末・Git 差分を一画面でさばくデスクトップ作業台。このアプリで始めた本物のセッションだけを静かに整理する。</p>
+        <h1 class="hero-title">複数のコーディングエージェントを、<br>1つのアプリで。</h1>
+        <p class="hero-lead">Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリです。フォルダごとの会話管理、コマンド承認、内蔵ターミナル、Git の差分確認まで1画面で行えます。</p>
         <div class="hero-actions">
-          <a id="primary-download" class="button" href="#download">ダウンロード<span aria-hidden="true"> ↓</span></a>
+          <a id="primary-download" class="button" href="#download">ダウンロード<span aria-hidden="true">↓</span></a>
           <button id="mac-download" class="button" type="button" disabled hidden>macOS 版は準備中</button>
           <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a>
         </div>
         <div class="hero-meta">
           <ul class="platform-links" aria-label="配布ファイル">
-            <li><a id="windows-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows (.zip)</a></li>
-            <li><a id="linux-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux (.tar.gz)</a></li>
+            <li><a id="windows-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows（.zip）</a></li>
+            <li><a id="linux-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux（.tar.gz）</a></li>
             <li id="mac-platform">macOS は準備中</li>
           </ul>
-          <span class="checksum-note">SHA256SUMS 検証済みアーカイブ</span>
+          <span class="checksum-note">SHA256SUMS を公開</span>
         </div>
       </div>
 
       <figure class="hero-shot">
         <a class="shot-frame" href="img/workspace.png">
-          <img src="img/workspace.png" width="960" height="720" fetchpriority="high" alt="ダークテーマのメイン画面。左にワークスペースとスレッド一覧、右に会話と承認カード。">
+          <img src="img/workspace.png" width="960" height="720" fetchpriority="high" alt="hisyocode のメイン画面。左にワークスペースとスレッド一覧、右に会話と承認カードが表示されている。">
         </a>
       </figure>
 
       <dl class="facts">
         <div class="fact-item">
-          <dt>対応プロバイダー</dt>
-          <dd>7 CLI・API プロバイダー</dd>
+          <dt>対応エージェント</dt>
+          <dd>公式 CLI 7 種類</dd>
         </div>
         <div class="fact-item">
-          <dt>実行場所</dt>
-          <dd>この PC / WSL2 / SSH・LAN</dd>
+          <dt>実行環境</dt>
+          <dd>ローカル / WSL / 他の PC</dd>
         </div>
         <div class="fact-item">
           <dt>認証</dt>
-          <dd>公式 CLI と環境変数の API キー</dd>
+          <dd>公式 CLI ログイン / API キー</dd>
         </div>
         <div class="fact-item">
           <dt>データ保存</dt>
-          <dd>送信なし・すべてローカル保存</dd>
+          <dd>ローカルのみ（送信なし）</dd>
         </div>
       </dl>
     </section>
@@ -93,29 +93,29 @@
     <section class="wrap section" id="features" aria-labelledby="features-title">
       <div class="section-head">
         <h2 id="features-title">できること</h2>
-        <p>フォルダ・承認・端末・Git 差分を行き来する手間を減らし、並行して動くエージェントの状態を落ち着いて見渡せる。</p>
+        <p>複数のエージェントを並行して動かしながら、会話の確認や承認、Git の差分チェックをまとめて行えます。</p>
       </div>
 
       <div class="pillars">
         <div class="pillar">
-          <h3>フォルダごとに束ねる</h3>
-          <p>よく使う場所をワークスペースとして記憶。この PC、WSL、つないだ別 PC から作業場所を選べる。</p>
+          <h3>フォルダごとに管理</h3>
+          <p>よく使うフォルダをワークスペースとして登録できます。ローカル、WSL、接続した別の PC から作業場所を選べます。</p>
         </div>
         <div class="pillar">
-          <h3>要対応を逃さない</h3>
-          <p>承認待ちや質問があるスレッドは先頭へ浮上。実行コマンドの全文を確かめてその場で許可・拒否できる。</p>
+          <h3>承認待ちをまとめて確認</h3>
+          <p>承認や質問があるスレッドは一覧の「要対応」に集まります。実行されるコマンドを確認して、その場で許可・拒否できます。</p>
         </div>
         <div class="pillar">
-          <h3>分岐と巻き戻し</h3>
-          <p>Claude Code と Codex は会話履歴を継いでフォーク。やり直したい直近ターンはその場から巻き戻せる。</p>
+          <h3>フォークと巻き戻し</h3>
+          <p>Claude Code と Codex では、履歴を引き継いだフォークや直前ターンの巻き戻しができます（ファイルの変更は別管理）。</p>
         </div>
       </div>
 
       <div class="showcase">
         <article class="showcase-row">
           <div class="showcase-text">
-            <h3>モデルと思考量を選ぶ</h3>
-            <p>プロバイダー・モデル・思考量を 1 つのピッカーに集約。画像やファイルの添付送信にもそのまま対応する。</p>
+            <h3>モデルと思考量を切り替え</h3>
+            <p>プロバイダー、モデル、思考量を1つのメニューから選べます。画像やファイルの添付にも対応しています。</p>
           </div>
           <a class="shot-frame" href="img/model.png">
             <img src="img/model.png" width="960" height="720" loading="lazy" decoding="async" alt="モデル選択画面。左にプロバイダー、中央にモデル、右に思考量の選択肢。">
@@ -124,8 +124,8 @@
 
         <article class="showcase-row showcase-row--reverse">
           <div class="showcase-text">
-            <h3>端末とファイルを開く</h3>
-            <p>作業フォルダのシェルを会話の下に常駐させ、右のファイル一覧からパス参照をすぐ入力欄へ差し込める。</p>
+            <h3>内蔵ターミナルとファイル一覧</h3>
+            <p>会話の下に作業フォルダのシェルを開けます。右パネルでファイルの中身を確認し、パスをそのまま入力欄へ追加できます。</p>
           </div>
           <a class="shot-frame" href="img/terminal-files.png">
             <img src="img/terminal-files.png" width="960" height="720" loading="lazy" decoding="async" alt="会話の下にプロジェクトの端末、右にファイル一覧を開いた画面。">
@@ -134,8 +134,8 @@
 
         <article class="showcase-row">
           <div class="showcase-text">
-            <h3>差分とブランチを操る</h3>
-            <p>右パネルでファイルごとの変更前後を確認でき、ヘッダ情報や入力欄からブランチをすぐ切り替えられる。</p>
+            <h3>Git 差分とブランチ切替</h3>
+            <p>右パネルの「差分」でファイルごとの変更行を確認できます。入力欄の下からブランチを切り替えることもできます。</p>
           </div>
           <a class="shot-frame" href="img/diff.png">
             <img src="img/diff.png" width="960" height="720" loading="lazy" decoding="async" alt="右の差分パネルに README.md の変更前後の行が並ぶ画面。">
@@ -144,8 +144,8 @@
 
         <article class="showcase-row showcase-row--reverse">
           <div class="showcase-text">
-            <h3>CLI のログインと更新</h3>
-            <p>設定の「プロバイダー」で導入状況・バージョン・認証状態を一望。公式 CLI のログインや更新もその場で行える。</p>
+            <h3>CLI のログインとアップデート</h3>
+            <p>設定画面で各 CLI の導入状況、バージョン、ログイン状態を確認できます。ログインや更新もアプリ内の端末から実行できます。</p>
           </div>
           <a class="shot-frame" href="img/providers.png">
             <img src="img/providers.png" width="960" height="720" loading="lazy" decoding="async" alt="設定の「プロバイダー」。各 CLI の導入状況とログイン状態が並ぶ。">
@@ -157,37 +157,37 @@
     <section class="provider-band" id="providers" aria-labelledby="providers-title">
       <div class="wrap section providers-layout">
         <div class="providers-intro">
-          <h2 id="providers-title">対応プロバイダー</h2>
-          <p>各社の公式 CLI ログインまたは環境変数の API キーだけで動作。他ツールの認証ファイルは一切読み取らない。</p>
+          <h2 id="providers-title">対応エージェント</h2>
+          <p>各プロバイダーの公式 CLI でログインして使います（一部は環境変数の API キーにも対応）。他ツールの認証ファイルを読み込むことはありません。</p>
         </div>
         <dl class="provider-list">
           <div class="provider-item">
             <dt>Claude Code</dt>
-            <dd>ストリーミング・再開・巻き戻し対応</dd>
+            <dd>公式 CLI / フォーク・巻き戻し対応</dd>
           </div>
           <div class="provider-item">
             <dt>Codex</dt>
-            <dd>アプリサーバー接続・フォーク・巻き戻し対応</dd>
+            <dd>公式 CLI / フォーク・巻き戻し・割り込み送信対応</dd>
           </div>
           <div class="provider-item">
             <dt>OpenCode</dt>
-            <dd>ACP 接続・割り込み指示対応</dd>
+            <dd>公式 CLI（ACP）</dd>
           </div>
           <div class="provider-item">
             <dt>Antigravity</dt>
-            <dd>ACP 接続・子スレッド表示対応</dd>
+            <dd>公式 CLI（ACP）/ 割り込み送信・子スレッド表示対応</dd>
           </div>
           <div class="provider-item">
             <dt>Cursor</dt>
-            <dd>ACP 接続</dd>
+            <dd>公式 CLI（ACP）</dd>
           </div>
           <div class="provider-item">
             <dt>Devin</dt>
-            <dd>ACP 接続</dd>
+            <dd>公式 CLI（ACP）</dd>
           </div>
           <div class="provider-item">
             <dt>Grok</dt>
-            <dd>API キー（<code>XAI_API_KEY</code>）</dd>
+            <dd>公式 CLI（ACP）</dd>
           </div>
         </dl>
       </div>
@@ -196,8 +196,8 @@
     <div class="wrap">
       <section class="section" id="download" aria-labelledby="download-title">
         <div class="section-head">
-          <h2 id="download-title">使い始める</h2>
-          <p>アーカイブを展開して起動するだけ。その後の更新確認と差し替えはアプリ本体から行える。</p>
+          <h2 id="download-title">ダウンロード</h2>
+          <p>アーカイブを展開して起動するだけで使えます。アップデートもアプリ内から行えます。</p>
         </div>
 
         <div class="install-grid">
@@ -207,10 +207,10 @@
               <span>x86_64 .zip</span>
             </div>
             <ol>
-              <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows 版（.zip）</a>を展開。</li>
-              <li><code>hisyocode.exe</code> を起動。</li>
+              <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows 版（.zip）</a>を展開します。</li>
+              <li><code>hisyocode.exe</code> を起動します。</li>
             </ol>
-            <p>未署名バイナリのため SmartScreen が出た場合は、<a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a> を確認のうえ「詳細情報」から実行。WSL は利用時のみ。</p>
+            <p>実行ファイルは未署名のため SmartScreen の警告が出ることがあります。<a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a> を確認のうえ、「詳細情報」から実行してください。WSL は必要な場合のみ利用できます。</p>
           </article>
 
           <article class="install">
@@ -219,21 +219,21 @@
               <span>x86_64 .tar.gz</span>
             </div>
             <ol>
-              <li>X11・<code>libxkbcommon-x11</code>・Vulkan ドライバを用意。</li>
-              <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux 版（.tar.gz）</a>を展開。</li>
-              <li>展開先で <code>./hisyocode</code> を実行。</li>
+              <li>X11、<code>libxkbcommon-x11</code>、Vulkan ドライバーを用意します。</li>
+              <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux 版（.tar.gz）</a>を展開します。</li>
+              <li>展開先で <code>./hisyocode</code> を実行します。</li>
             </ol>
           </article>
         </div>
 
-        <p class="mac-note">macOS 版（arm64）は現在準備中。ソースビルド手順は README を参照。</p>
+        <p class="mac-note">macOS 版（arm64）は準備中です。ソースからのビルド手順は <a href="https://github.com/coil398/hisyocode#readme">README</a> をご覧ください。</p>
 
         <div class="update-row" id="updates">
           <div>
-            <h3>アプリ内での更新</h3>
-            <p>起動時と 6 時間ごとに新バージョンを確認。更新が見つかるとサイドバーや設定「情報」からハッシュ検証つきで入れ替えられる。</p>
+            <h3>アプリの更新</h3>
+            <p>Windows・Linux 配布版は起動時と 6 時間ごとに新バージョンを確認します。更新がある場合は、サイドバーや設定の「情報」から検証・再起動までアプリ内で行えます。</p>
           </div>
-          <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリース一覧</a>
+          <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a>
         </div>
       </section>
 
@@ -243,20 +243,20 @@
         </div>
         <div class="accordion">
           <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>認証情報はどう扱う？</summary>
-            <p>各プロバイダーの認証はアプリ内端末の公式 CLI ログインまたは環境変数の API キーで行う。他ツールの資格情報ファイルを読み取って収集することはない。</p>
+            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>認証情報はどのように扱われますか？</summary>
+            <p>ログインは各プロバイダーの公式 CLI に任せています（一部は環境変数の API キーに対応）。他ツールの認証ファイルを読み込んだり、外部へ送信したりすることはありません。</p>
           </details>
           <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>テレメトリはある？</summary>
-            <p>アプリ本体にもこの配布ページにも利用計測テレメトリはない。本ページは最新リリース番号の表示のみ GitHub 公開 API を参照する。</p>
+            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>テレメトリや利用状況の送信はありますか？</summary>
+            <p>ありません。アプリにもこのサイトにも解析・トラッキング機能は入れていません。このページでは最新バージョン表示のためだけに GitHub の公開 API を参照します。</p>
           </details>
           <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Windows で WSL は必須？</summary>
-            <p>任意。Windows 側に入れた公式 CLI のみでも完結する。WSL2 ディストロ内の CLI と作業フォルダも同じ一覧で混在運用できる。</p>
+            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Windows で WSL は必須ですか？</summary>
+            <p>必須ではありません。Windows 側にインストールした公式 CLI だけで動作します。WSL 内の CLI やフォルダも同じ画面で併用できます。</p>
           </details>
           <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>会話ログや設定はどこに保存される？</summary>
-            <p>すべてローカルのホームディレクトリ配下 <code>~/.hisyocode</code> に保存される。</p>
+            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>会話ログや設定はどこに保存されますか？</summary>
+            <p>すべてホームフォルダ配下の <code>~/.hisyocode</code> に保存されます。</p>
           </details>
         </div>
       </section>
@@ -269,7 +269,7 @@
       <nav aria-label="プロジェクトのリンク">
         <a href="https://github.com/coil398/hisyocode/blob/main/LICENSE">MIT</a>
         <a href="https://github.com/coil398/hisyocode">GitHub</a>
-        <a href="https://github.com/coil398/hisyocode/releases">リリース</a>
+        <a href="https://github.com/coil398/hisyocode/releases">リリース一覧</a>
         <a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a>
       </nav>
     </div>

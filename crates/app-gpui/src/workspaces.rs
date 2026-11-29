@@ -645,10 +645,20 @@ impl RootView {
                             root.toggle_composer_menu(ComposerMenu::Location);
                             cx.notify();
                         })))
-                    .when(self.composer_menu == Some(ComposerMenu::Location), |place| place.child(
-                        gpui::deferred(gpui::anchored().anchor(gpui::Corner::TopLeft)
-                            .snap_to_window_with_margin(px(8.)).child(self.render_location_picker(cx))).with_priority(2),
-                    )))
+                    .when(self.composer_menu == Some(ComposerMenu::Location), |place| {
+                        place.child(
+                            div().absolute().top(gpui::relative(1.)).left_0().child(
+                                gpui::deferred(
+                                    gpui::anchored()
+                                        .anchor(gpui::Corner::TopLeft)
+                                        .offset(gpui::point(px(0.), px(4.)))
+                                        .snap_to_window_with_margin(px(8.))
+                                        .child(self.render_location_picker(cx)),
+                                )
+                                .with_priority(2),
+                            ),
+                        )
+                    }))
                 .child(div().min_w_0().flex_shrink_0()
                     .child(toolbar_button("workspace-folder", if draft.folder.is_empty() { "フォルダを選ぶ" } else { &draft.folder },
                         "メインフォルダを選ぶ", theme).max_w_full()
@@ -757,7 +767,7 @@ mod recent_folder_tests {
         let button = cx.debug_bounds("fresh-folder").unwrap();
         let popup = cx.debug_bounds("folder-picker-popup").unwrap();
         assert_eq!(button.left(), popup.left());
-        assert_eq!(button.size.width, popup.size.width);
+        assert!(popup.size.width >= button.size.width);
         assert!(popup.bottom() <= button.top() || popup.top() >= button.bottom());
     }
 

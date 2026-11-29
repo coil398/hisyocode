@@ -414,7 +414,7 @@ impl Composer {
 
     pub fn restore_stash(&mut self) -> Result<(), String> {
         let Some(stashed) = self.prompt_stash.take() else {
-            return Err("退避した文がない".into());
+            return Err("退避した入力がない".into());
         };
         if !self.draft.trim().is_empty() || !self.attachments.is_empty() {
             self.prompt_stash = Some(PromptStash {
@@ -544,19 +544,19 @@ fn append_paths<'a>(out: &mut String, header: &str, items: impl Iterator<Item = 
 
 pub(crate) fn permission_description(mode: &PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::Supervised => "変更・コマンドを毎回確認",
-        PermissionMode::AutoEdits => "編集は自動、コマンドは確認",
-        PermissionMode::Auto => "フォルダ内を自動で進める",
-        PermissionMode::FullAccess => "確認なしで全部実行",
+        PermissionMode::Supervised => "編集もコマンドも毎回確認",
+        PermissionMode::AutoEdits => "ファイルの編集は自動、コマンドは確認",
+        PermissionMode::Auto => "編集と安全なコマンドは自動で進める",
+        PermissionMode::FullAccess => "すべての操作を確認なしで実行",
     }
 }
 
 pub fn permission_label(mode: &PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::Supervised => "毎回",
-        PermissionMode::AutoEdits => "編集は自動",
-        PermissionMode::Auto => "自動判断",
-        PermissionMode::FullAccess => "Bypass",
+        PermissionMode::Supervised => "毎回確認",
+        PermissionMode::AutoEdits => "編集のみ自動",
+        PermissionMode::Auto => "フォルダ内自動",
+        PermissionMode::FullAccess => "確認なし",
     }
 }
 
@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn cycles_permission_and_effort() {
         let mut composer = Composer::new();
-        assert_eq!(composer.permission_label(), "毎回");
+        assert_eq!(composer.permission_label(), "毎回確認");
         composer.cycle_permission();
         assert_eq!(composer.permission, PermissionMode::AutoEdits);
         composer.cycle_permission();
@@ -749,7 +749,7 @@ mod tests {
     #[test]
     fn stash_prompt_saves_and_restores() {
         let mut composer = Composer::new();
-        assert_eq!(composer.stash_prompt(), Err("退避した文がない".into()));
+        assert_eq!(composer.stash_prompt(), Err("退避した入力がない".into()));
         composer.set_draft("下書き");
         composer.stash_prompt().unwrap();
         assert_eq!(composer.draft, "");

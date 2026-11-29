@@ -227,7 +227,7 @@ impl RemoteAgent {
         write!(stream, "GET /pair HTTP/1.1\r\nHost: {authority}\r\nX-Hisyocode-Pairing-Code: {code}\r\nX-Hisyocode-Token-Scope: link\r\nX-Hisyocode-Link-Name: {name}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
         let value = read_response(
             stream.as_mut(),
-            "リンクを発行できない。コードを確認",
+            "リンクを発行できない（コードを確認）",
         )?;
         value
             .get("ticket")

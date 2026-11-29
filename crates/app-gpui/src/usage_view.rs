@@ -670,7 +670,7 @@ fn exact_cost(totals: &Totals) -> String {
 
 fn exact(totals: &Totals) -> String {
     format!(
-        "入力 {} · キャッシュ {}（読み込み {} / 書き込み {}）· 出力 {}\nコスト {}",
+        "入力 {} · キャッシュ {}（読み込み {} / 書き込み {}） · 出力 {}\nコスト {}",
         totals.tokens.input,
         totals.cached(),
         totals.tokens.cached_input,

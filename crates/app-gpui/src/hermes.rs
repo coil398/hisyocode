@@ -116,7 +116,7 @@ impl HermesPanel {
                     let mut text = question.title.clone();
                     if prompt.questions.len() > 1 {
                         text = format!(
-                            "{} / {}　{text}",
+                            "{} / {} {text}",
                             self.answers.len() + 1,
                             prompt.questions.len()
                         );
@@ -770,7 +770,7 @@ impl RootView {
         };
         let Some(session) = &self.hermes.transcript else {
             let label = match &self.hermes.status {
-                Some(Status::Connected(_)) if self.hermes.caps.transcript => "読み込み中".into(),
+                Some(Status::Connected(_)) if self.hermes.caps.transcript => "読み込み中…".into(),
                 Some(Status::Connected(_)) => "この Hermes では履歴を表示できない".into(),
                 _ => self.hermes.label(),
             };
@@ -856,7 +856,7 @@ impl RootView {
                 },
             )
             .when(self.hermes.sending, |bar| {
-                bar.child(div().text_color(rgb(theme.fg[1])).child("送信中"))
+                bar.child(div().text_color(rgb(theme.fg[1])).child("送信中…"))
             })
             .into_any_element()
     }

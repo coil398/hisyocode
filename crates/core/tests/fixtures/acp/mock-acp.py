@@ -80,7 +80,7 @@ def config_options(model, effort=None):
         options.append({
             "id": "mode", "name": "Mode", "category": "mode", "type": "select",
             "currentValue": mode,
-            "options": [{"value": value, "name": value} for value in ("default", "accept-edits", "plan")],
+            "options": [{"value": value, "name": value} for value in ("default", "accept-edits", "auto", "plan")],
         })
     return options
 
@@ -126,7 +126,7 @@ while True:
         if permission_style == "legacy":
             opened["modes"] = {
                 "currentModeId": mode,
-                "availableModes": [{"id": value, "name": value} for value in ("default", "accept-edits", "plan")],
+                "availableModes": [{"id": value, "name": value} for value in ("default", "accept-edits", "auto", "plan")],
             }
         ok(msg, opened)
     elif method == "session/resume":

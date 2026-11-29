@@ -254,9 +254,9 @@ fn oauth(
                     let name = escape(&client_name);
                     let code = &id[..8];
                     page(
-                        "デスクトップで承認",
+                        "hisyocode で承認",
                         "<meta http-equiv=\"refresh\" content=\"3\">",
-                        &format!("<h1>デスクトップで承認</h1><p>hisyocode で {name} の接続リクエストを確認してください。</p><p>確認コード <strong>{code}</strong></p>"),
+                        &format!("<h1>hisyocode で承認</h1><p>hisyocode の画面で {name} の接続を承認する。</p><p>確認コード <strong>{code}</strong>（hisyocode に出るコードと照合）</p>"),
                     )
                 }
                 Handoff::Redirect(location) => Reply::empty(302).header("Location", location),
@@ -316,12 +316,12 @@ fn consent_page(info: AuthPage) -> Reply {
         &format!(
             r#"
         <h1>hisyocode への接続</h1>
-        <p><strong>{name}</strong> が接続を求めています。</p>
+        <p><strong>{name}</strong> から接続の依頼。</p>
         <p class="detail">戻り先 <code>{redirect}</code></p>
         <form action="/oauth/consent" method="post">
           <input type="hidden" name="request" value="{}">
-          <fieldset><legend>共有する権限</legend>{choices}</fieldset>
-          <p>次に hisyocode のデスクトップ画面で承認します。</p>
+          <fieldset><legend>許可する範囲</legend>{choices}</fieldset>
+          <p>このあと hisyocode の画面で承認する。</p>
           <div class="actions"><button type="submit" name="action" value="allow">承認へ進む</button>
           <button type="submit" name="action" value="deny">拒否</button></div>
         </form>"#,
@@ -388,7 +388,7 @@ button {{
   min-block-size: 2.75rem; padding: .5rem 1.15rem; font: inherit; font-weight: 650;
   border-radius: 5px; border: 1px solid var(--line-s); background: var(--card); color: var(--fg); cursor: pointer;
 }}
-button[type="submit"], button[name="decision"][value="approve"] {{
+button[name="action"][value="allow"], button[name="decision"][value="approve"] {{
   border-color: var(--accent); background: var(--accent); color: var(--on-accent);
 }}
 @media (forced-colors: active) {{

@@ -25,7 +25,7 @@ use crate::remote::{RemoteAgent, RemotePanel};
 use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
 use crate::sidebar::{DropTarget, Sidebar};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemePreset};
 use crate::ui::{icon, icon_button, ButtonVariant, Icon};
 
 enum LocalSendTarget {
@@ -601,6 +601,12 @@ impl RootView {
         }
     }
 
+    fn apply_color_theme(&mut self, preset: ThemePreset) -> Result<(), String> {
+        self.settings.set_theme_preset(preset);
+        self.fill.note(format!("カラーセット: {}", preset.label()));
+        Ok(())
+    }
+
     pub fn is_fresh_thread(&self) -> bool {
         self.new_thread.open
     }
@@ -1042,6 +1048,16 @@ impl RootView {
                 self.settings.toggle_light();
                 Ok(())
             }
+            "settings.cycleColorTheme" => {
+                self.settings.cycle_theme_preset();
+                self.fill.note(format!("カラーセット: {}", self.settings.theme_preset.label()));
+                Ok(())
+            }
+            "settings.colorTheme.default" => self.apply_color_theme(ThemePreset::Default),
+            "settings.colorTheme.claude" => self.apply_color_theme(ThemePreset::Claude),
+            "settings.colorTheme.codex" => self.apply_color_theme(ThemePreset::Codex),
+            "settings.colorTheme.antigravity" => self.apply_color_theme(ThemePreset::Antigravity),
+            "settings.colorTheme.grok" => self.apply_color_theme(ThemePreset::Grok),
             "features.toggleAutoWorktree" => self.toggle_feature("worktree"),
             "features.toggleAutoTitle" => self.toggle_feature("title"),
             "features.toggleAutoPrLink" => self.toggle_feature("pr"),
@@ -1716,7 +1732,7 @@ impl RootView {
         let provider_end = draft.find(char::is_whitespace).unwrap_or(draft.len());
         let provider = &draft[..provider_end];
         if provider.is_empty() { return Err("任せる内容がない".into()); }
-        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin" => ProviderId(provider.into()), _ => return Err("エージェント名を確認".into()) };
+        let provider_id = match provider { "claude"|"codex"|"opencode"|"grok"|"cursor"|"devin" => ProviderId(provider.into()), _ => return Err("プロバイダー名を確認".into()) };
         let mut model = None;
         let mut branch = None;
         let mut use_worktree = false;
@@ -2308,7 +2324,7 @@ impl RootView {
         let mention = hisyocode_core::thread_ref::format_mention(&key.0);
         self.last_copied = Some(key.0.clone());
         self.fill.clipboard = Some(mention);
-        self.fill.note("スレッド参照をコピー");
+        self.fill.note("スレッド参照をコピーした");
         Ok(())
     }
 
@@ -2513,7 +2529,7 @@ impl RootView {
                 if root.composer.draft == draft && root.composer.attachments == attachments {
                     root.composer.take_sent()?;
                 }
-                if compact { root.last_compact = Some("整理した".into()); }
+                if compact { root.last_compact = Some("圧縮した".into()); }
                 root.fill.announce(hisyocode_core::announce::sent());
                 if open_new {
                     root.open_new_thread()?;
@@ -2571,7 +2587,7 @@ impl RootView {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                error = Some("操作結果を受け取れなかった".into());
+                error = Some("操作結果を受け取れない".into());
                 false
             }
         });
@@ -2830,7 +2846,7 @@ fn list_loading_indicator(theme: Theme) -> impl IntoElement {
         .flex().items_center().flex_shrink_0().gap_1().whitespace_nowrap()
         .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
         .child(list_loading_dot(theme))
-        .child("読み込み中")
+        .child("読み込み中…")
 }
 
 impl RootView {
@@ -3304,7 +3320,7 @@ impl RootView {
                     .id("hermes-rail")))
             .when(self.initial_list_pending(), |rail| {
                 rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
-                    .tooltip(crate::theme::tooltip("読み込み中")))
+                    .tooltip(crate::theme::tooltip("読み込み中…")))
             });
         let reveal = self.reveal_sidebar_selection.replace(false);
         let mut item_index = 1 + usize::from(self.initial_list_pending()) + usize::from(self.hermes.enabled());
@@ -3458,7 +3474,7 @@ impl RootView {
             resolved.auto_pr_link.label("自動 PR リンク"),
             resolved.suggest_prompts.label("次の提案"),
             resolved.auto_settle.label("自動完了"),
-            resolved.auto_compact.label("自動 compact"),
+            resolved.auto_compact.label("自動圧縮"),
         ]
     }
 
@@ -3669,8 +3685,8 @@ impl RootView {
             Some((spec, body)) => (spec, body.trim()),
             None => return Err("本文が空".into()),
         };
-        let (file, line) = spec.rsplit_once(':').ok_or_else(|| "行が不正".to_string())?;
-        let line: u32 = line.parse().map_err(|_| "行が不正".to_string())?;
+        let (file, line) = spec.rsplit_once(':').ok_or_else(|| "行番号を確認".to_string())?;
+        let line: u32 = line.parse().map_err(|_| "行番号を確認".to_string())?;
         hisyocode_core::diff_comments::add(&hisyocode_core::sys::home_dir(), &cwd, file, line, body)?;
         self.palette.close();
         Ok(())
@@ -3873,7 +3889,7 @@ impl RootView {
     }
 
     fn review_threads_cwd(&self) -> Result<std::path::PathBuf, String> {
-        self.last_review_threads_cwd.as_ref().filter(|path| path.is_dir()).cloned().ok_or_else(|| "先にレビューの指摘を見る".into())
+        self.last_review_threads_cwd.as_ref().filter(|path| path.is_dir()).cloned().ok_or_else(|| "先にレビュー指摘を見る".into())
     }
 
     fn retitle_thread(&mut self) -> Result<(), String> {
@@ -3881,7 +3897,7 @@ impl RootView {
         let thread_id = self
             .live
             .find_thread(&session.id.0)
-            .ok_or_else(|| "起動中のセッションへ依頼できない".to_string())?;
+            .ok_or_else(|| "起動中のセッションだけで使える".to_string())?;
         let instructions = hisyocode_core::titles::load_instructions(&hisyocode_core::sys::home_dir());
         let prompt = hisyocode_core::titles::request_prompt(session, &instructions);
         self.live.send_to(&thread_id, &prompt)?;
@@ -4119,16 +4135,16 @@ impl RootView {
             let thread = thread.clone();
             return self.queue_remote(move || {
                 agent.compact(&thread)?;
-                Ok(Box::new(|root| { root.last_compact = Some("整理した".into()); root.palette.close(); Ok(()) }))
+                Ok(Box::new(|root| { root.last_compact = Some("圧縮した".into()); root.palette.close(); Ok(()) }))
             });
         }
         let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
         let session_id = session.id.0.clone();
         let Some(thread_id) = self.live.find_thread(&session_id) else {
-            return Err("起動中のセッションだけで整理できる".into());
+            return Err("起動中のセッションだけで圧縮できる".into());
         };
         self.live.compact_thread(&thread_id)?;
-        self.last_compact = Some("整理した".into());
+        self.last_compact = Some("圧縮した".into());
         if let Some(text) = self.last_compact.clone() {
             self.fill.note(text);
         }
@@ -4172,7 +4188,7 @@ impl RootView {
 
     fn did_auto_compact(&mut self, session_id: String) {
         self.auto_compacted.insert(session_id);
-        let text = "自動で整理した".to_string();
+        let text = "自動で圧縮した".to_string();
         self.last_compact = Some(text.clone());
         self.fill.note(text);
     }
@@ -4281,7 +4297,7 @@ impl RootView {
         let hours: u32 = self
             .palette_query()
             .parse()
-            .map_err(|_| "時間が不正".to_string())?;
+            .map_err(|_| "時間を確認".to_string())?;
         self.sidebar
             .snooze_for(&self.list.sessions, &key, hours)?;
         self.palette.close();
@@ -4404,7 +4420,7 @@ impl RootView {
             .next()
             .unwrap_or("")
             .parse()
-            .map_err(|_| "間隔が不正".to_string())?;
+            .map_err(|_| "間隔を確認".to_string())?;
         let job = hisyocode_core::schedule::add(&cwd, action_id, mins, self.sidebar.now_ms)?;
         let line = format!("予定を足した: {} を {} 分ごと", job.action_id, job.every_mins);
         self.fill.note(line.clone());
@@ -5247,7 +5263,7 @@ impl RootView {
                     .when(limits.is_some_and(|limits| limits.windows.iter().any(thread_rate_limit_warning)), |header| {
                         header.child(div().id("thread-rate-limit").debug_selector(|| "thread-rate-limit".into())
                             .flex_shrink_0().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.warn))
-                            .tooltip(crate::theme::tooltip("使用率が 80% に達した上限があります"))
+                            .tooltip(crate::theme::tooltip("利用枠が 80% 以上"))
                             .child("上限"))
                     })
                     .child(div().id("thread-header-controls").flex().items_center().gap_1().min_w_0()
@@ -5353,7 +5369,7 @@ impl RootView {
                     .when(branches.is_some(), |row| {
                         let switching = self.project_git.switching;
                         row.child(icon_button("composer-branch", Icon::GitBranch,
-                            if switching { "切り替え中" } else { "ブランチを選ぶ" },
+                            if switching { "切り替え中…" } else { "ブランチを選ぶ" },
                             ButtonVariant::Ghost, self.project_git.picker, !switching, theme)
                             .debug_selector(|| "composer-branch".into())
                             .when(!switching, |button| button.on_click(
@@ -5486,7 +5502,7 @@ impl RootView {
 
     fn thread_rate_limit_reset(&self, limit: &hisyocode_core::agent::RateWindow) -> String {
         limit.resets_at_ms.filter(|reset| *reset > self.sidebar.now_ms)
-            .map(|reset| format!("（リセット{}）", crate::fill::until_label(reset, self.sidebar.now_ms)))
+            .map(|reset| format!("（リセット {}）", crate::fill::until_label(reset, self.sidebar.now_ms)))
             .unwrap_or_default()
     }
 
@@ -5857,12 +5873,17 @@ impl RootView {
                 .child(button(cx, "approval-skip", "スキップ", 0, theme.danger, "approval.deny"))
                 .child(button(cx, "approval-send", "送信", theme.accent, theme.on_accent, "approval.answer"))
         } else {
+            let always_label = if self.displaying_hermes() && choice("session") {
+                "常に許可".to_string()
+            } else {
+                keys::approval_always_label()
+            };
             actions
                 .when(choice("deny"), |actions| actions.child(button(cx, "approval-deny", &keys::approval_deny_label(), 0, theme.danger, "approval.deny")))
                 .when(self.displaying_hermes() && choice("session"), |actions| actions.child(
                     button(cx, "hermes-approval-session", "このセッションで許可", 0, theme.fg[0], "hermes.approvalSession")))
                 .when(choice("always"), |actions| actions.child(button(cx, "approval-always",
-                    &keys::approval_always_label(), 0, theme.fg[0], "approval.always")))
+                    &always_label, 0, theme.fg[0], "approval.always")))
                 .when(choice("once"), |actions| actions.child(button(cx, "approval-allow",
                     &keys::approval_allow_label(), theme.accent, theme.on_accent, "approval.allow")))
         });
@@ -6503,6 +6524,7 @@ impl Render for RootView {
         self.refresh_usage(cx);
         self.refresh_detail(cx);
         Theme::set_light(self.settings.light);
+        Theme::set_preset(self.settings.theme_preset);
         self.open_pending_folder(cx);
         self.sync_project_files(cx);
         self.sync_project_git(cx);
@@ -6896,6 +6918,7 @@ pub fn open(cx: &mut App) {
                 root.providers_dir = Some(home);
                 root.settings.restore_page(&root.fill.prefs.settings_page);
                 Theme::set_light(root.settings.light);
+                Theme::set_preset(root.settings.theme_preset);
                 cx.set_global(Theme::current());
                 if let Some(raw) = std::env::var_os("HISYOCODE_OPEN_CWD") {
                     root.pending_open = Some(std::path::PathBuf::from(raw));
@@ -9506,7 +9529,7 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("settings-permission-Bypass").is_some());
+        assert!(cx.debug_bounds("settings-permission-確認なし").is_some());
         let nav_focus = view.read_with(cx, |root, _| root.focus_handle.clone().unwrap());
         cx.simulate_keystrokes("tab");
         cx.update(|window, _| assert!(!nav_focus.is_focused(window)));
@@ -10041,5 +10064,129 @@ mod tests {
         let _ = toolbar_button("tb-empty", "更新", "", theme);
         let _ = toolbar_button("tb-same", "更新", "更新", theme);
         let _ = toolbar_button("tb-diff", "更新", "再確認", theme);
+    }
+
+    #[gpui::test]
+    fn floating_composer_popups_open_above_triggers_without_focus_shift(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session(
+                "s-popup",
+                "ポップアップ位置",
+                TurnStatus::Completed,
+            )]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let approval_trigger = cx.debug_bounds("composer-approval").unwrap();
+        cx.simulate_click(approval_trigger.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let popup_bounds = cx.debug_bounds("composer-permissions-popup").unwrap();
+        assert!(
+            popup_bounds.bottom() <= approval_trigger.top(),
+            "popup bottom {:?} overlaps trigger top {:?}",
+            popup_bounds.bottom(),
+            approval_trigger.top()
+        );
+        let opt0_before = cx.debug_bounds("permission-option-0").unwrap();
+        let opt1_before = cx.debug_bounds("permission-option-1").unwrap();
+        assert!(opt0_before.bottom() <= opt1_before.top());
+
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| window.draw(cx).clear());
+        let opt0_after = cx.debug_bounds("permission-option-0").unwrap();
+        let opt1_after = cx.debug_bounds("permission-option-1").unwrap();
+        assert_eq!(opt0_before, opt0_after);
+        assert_eq!(opt1_before, opt1_after);
+
+        view.update(cx, |root, cx| {
+            root.toggle_composer_menu(ComposerMenu::Actions);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let actions_trigger = cx.debug_bounds("composer-actions").unwrap();
+        let actions_menu = cx.debug_bounds("composer-actions-menu").unwrap();
+        assert!(
+            actions_menu.bottom() <= actions_trigger.top(),
+            "actions menu bottom {:?} overlaps trigger top {:?}",
+            actions_menu.bottom(),
+            actions_trigger.top()
+        );
+    }
+
+    #[gpui::test]
+    fn settings_color_theme_switches_and_persists_isolated(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct ResetTheme;
+        impl Drop for ResetTheme {
+            fn drop(&mut self) {
+                Theme::set_preset(ThemePreset::Default);
+                Theme::set_light(false);
+            }
+        }
+        let _reset = ResetTheme;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hisyocode-theme-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pairing = dir.join("pairing");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.settings = crate::settings::Settings::with_pairing_file(pairing);
+            root.settings.provider_status_loaded = true;
+            root.dispatch("settings.open").unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let claude_btn = cx.debug_bounds("settings-color-theme-claude").unwrap();
+        cx.simulate_click(claude_btn.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.settings.theme_preset, ThemePreset::Claude);
+            assert_eq!(Theme::current(), ThemePreset::Claude.theme(false));
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ui-theme")).unwrap(),
+            "dark:claude"
+        );
+
+        let agy_btn = cx.debug_bounds("settings-color-theme-antigravity").unwrap();
+        cx.simulate_click(agy_btn.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.settings.theme_preset, ThemePreset::Antigravity);
+            assert_eq!(Theme::current(), ThemePreset::Antigravity.theme(false));
+        });
+
+        view.update(cx, |root, cx| {
+            root.dispatch("settings.colorTheme.codex").unwrap();
+            root.dispatch("settings.toggleTheme").unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.settings.theme_preset, ThemePreset::Codex);
+            assert!(root.settings.light);
+            assert_eq!(Theme::current(), ThemePreset::Codex.theme(true));
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ui-theme")).unwrap(),
+            "light:codex"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
