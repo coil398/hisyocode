@@ -149,6 +149,7 @@ impl RootView {
             .filter(|tab| matches!(tab, PanelTab::Issue | PanelTab::Pull | PanelTab::Actions));
         let header = !self.new_thread.open
             && !self.displaying_hermes()
+            && !self.displaying_web_plugin()
             && self.list.selected_session().is_some();
         let source = self.github_project().ok();
         let fallback = self

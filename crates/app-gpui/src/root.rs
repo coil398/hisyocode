@@ -81,6 +81,8 @@ fn force_queued_prompt(
 pub(crate) mod refresh;
 #[path = "hermes.rs"]
 mod hermes;
+#[path = "plugins_ui.rs"]
+mod plugins_ui;
 use refresh::RefreshState;
 #[path = "app_update.rs"]
 mod app_update;
@@ -125,7 +127,7 @@ use file_preview::PreviewLines;
 
 #[path = "text_input.rs"]
 mod text_input;
-pub(crate) use text_input::{InputField, TextInput, TranscriptMessage, TranscriptSpan, TranscriptText, input_field, settings_filter_field, terminal_input_field};
+pub(crate) use text_input::{InputField, TextInput, TranscriptMessage, TranscriptSpan, TranscriptText, input_field, plugin_url_field, settings_filter_field, terminal_input_field};
 
 struct QueueEdit {
     key: ThreadKey,
@@ -246,6 +248,7 @@ pub struct RootView {
     pub(crate) remotes: Vec<RemotePanel>,
     pub(crate) remote_selected: Option<(String, ThreadId)>,
     pub(crate) hermes: hermes::HermesPanel,
+    pub(crate) plugins: plugins_ui::PluginsPanel,
     remote_job: Option<RemoteJob>,
     local_jobs: Vec<(&'static str, RemoteJob)>,
     sending_threads: BTreeSet<ThreadKey>,
@@ -492,6 +495,7 @@ impl RootView {
             remotes: Vec::new(),
             remote_selected: None,
             hermes: hermes::HermesPanel::new(),
+            plugins: plugins_ui::PluginsPanel::new(),
             remote_job: None,
             local_jobs: Vec::new(),
             sending_threads: BTreeSet::new(),
@@ -667,6 +671,9 @@ impl RootView {
         if let Some(result) = self.browser_address_key(&normalized) {
             return result;
         }
+        if let Some(result) = self.handle_web_plugin_page_key(&normalized) {
+            return result;
+        }
         if let Some(result) = self.project_files_key(&normalized) {
             return result;
         }
@@ -755,6 +762,9 @@ impl RootView {
     }
 
     fn handle_settings_key(&mut self, key: &str) -> Result<(), String> {
+        if let Some(result) = self.handle_plugin_settings_key(key) {
+            return result;
+        }
         if self.settings.focused_filter.is_none() && !self.settings.search_focused {
             if let Some(field) = self.hermes.editing {
                 match key {
@@ -807,6 +817,7 @@ impl RootView {
             Some("approval") => "command.approval",
             Some("git" | "repo" | "pr" | "issue" | "github") => "command.git_gh",
             Some("settings" | "model") => "command.preferences",
+            Some("plugins" | "plugin") => "command.plugins",
             Some("thread" | "composer") => "command.thread",
             _ => "command",
         };
@@ -833,7 +844,7 @@ impl RootView {
         match &result {
             Ok(()) => {
                 self.last_error = None;
-                if !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes()
+                if !editing_queue && self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
                     && matches!(command, "composer.send" | "composer.sendAndNew")
                     && !self.selected_key().is_some_and(|key| self.sending_threads.contains(&key) || self.fresh_launch_waiting(&key))
                     && !self.fresh_starting
@@ -991,7 +1002,7 @@ impl RootView {
             }
             "composer.sendAndNew" => self.send_and_new(),
             "find.open" => {
-                if self.remote_selected.is_some() || self.displaying_hermes() || self.new_thread.open {
+                if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() || self.new_thread.open {
                     return Err("この画面では検索できない".into());
                 }
                 self.palette.close();
@@ -1029,7 +1040,7 @@ impl RootView {
                 Ok(())
             }
             "detail.info" => {
-                if self.displaying_hermes() || self.displayed_key().is_none() {
+                if self.displaying_hermes() || self.displaying_web_plugin() || self.displayed_key().is_none() {
                     return Err("スレッドを選ぶ".into());
                 }
                 self.composer_menu = None;
@@ -1248,6 +1259,9 @@ impl RootView {
             }
             "thread.select" => self.submit_palette(),
             other => {
+                if let Some(result) = self.dispatch_plugin_command(other) {
+                    return result;
+                }
                 if let Some(result) = self.dispatch_fill(other) {
                     return result;
                 }
@@ -1271,6 +1285,7 @@ impl RootView {
 
     pub(crate) fn remember_settings_page(&mut self) {
         self.hermes.editing = None;
+        self.plugins.settings_editing = None;
         let id = self.settings.page().id();
         if self.desktop_services && self.fill.prefs.settings_page != id {
             self.fill.prefs.settings_page = id.to_owned();
@@ -1280,6 +1295,7 @@ impl RootView {
 
     fn close_settings(&mut self) {
         self.hermes.editing = None;
+        self.plugins.settings_editing = None;
         self.settings.mcp.issued = None;
         if self.settings.open {
             self.settings.open = false;
@@ -1346,6 +1362,7 @@ impl RootView {
         if self.new_thread.open {
             return false;
         }
+        if self.displaying_web_plugin() { return false; }
         if self.displaying_hermes() { return self.hermes.approval().is_some(); }
         if self.remote_selected.is_some() {
             return self.remote_approvals().next().is_some();
@@ -1366,6 +1383,9 @@ impl RootView {
 
     fn decide_current_approval(&mut self, action: &str) -> Result<(), String> {
         let _span = ui_diagnostics::span("approval.answer");
+        if self.displaying_web_plugin() {
+            return Err("承認待ちがない".into());
+        }
         if self.displaying_hermes() {
             if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
                 return if action == "deny" { self.respond_hermes(String::new()) } else { self.answer_user_input() };
@@ -1474,6 +1494,7 @@ impl RootView {
         }
         if let Some(index) = self.list.index_of(key) {
             self.leave_hermes();
+            self.leave_plugin();
             self.reveal_sidebar_selection.set(true);
             self.remote_selected = None;
             self.list.select(index);
@@ -1550,7 +1571,7 @@ impl RootView {
         }
         if let Some(command) = self.lookup_key(&stroke) {
             if command.starts_with("approval.") {
-                if !self.desktop_services && self.remote_selected.is_none() && !self.displaying_hermes() {
+                if !self.desktop_services && self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin() {
                     self.live.refresh();
                 }
                 if !self.has_open_approval() {
@@ -1623,7 +1644,7 @@ impl RootView {
     }
 
     pub(crate) fn edit_from_turn(&mut self, turn: u32) -> Result<(), String> {
-        if self.remote_selected.is_some() || self.displaying_hermes() {
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
             return Err("このスレッドはここから編集できない".into());
         }
         let provider = self
@@ -1774,6 +1795,9 @@ impl RootView {
         if text.trim().is_empty() {
             return Err("空".into());
         }
+        if self.displaying_web_plugin() {
+            return Err("入力待ちがない".into());
+        }
         if self.displaying_hermes() {
             if !matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
                 return Err("入力待ちがない".into());
@@ -1872,6 +1896,9 @@ impl RootView {
         if self.new_thread.open {
             return self.send_fresh_thread(false);
         }
+        if self.displaying_web_plugin() {
+            return Err("プラグイン画面では送信できない".into());
+        }
         if self.displaying_hermes() {
             if matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
                 return self.answer_user_input();
@@ -1894,6 +1921,9 @@ impl RootView {
         }
         if self.new_thread.open {
             return self.send_fresh_thread(true);
+        }
+        if self.displaying_web_plugin() {
+            return Err("プラグイン画面では送信できない".into());
         }
         if self.displaying_hermes() { return self.send_composer(); }
         if self.remote_selected.is_some() {
@@ -2074,7 +2104,7 @@ impl RootView {
     }
 
     fn queue_key(&self) -> Option<ThreadKey> {
-        if self.new_thread.open || self.remote_selected.is_some() || self.displaying_hermes() {
+        if self.new_thread.open || self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
             return None;
         }
         self.selected_key()
@@ -2485,6 +2515,7 @@ impl RootView {
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
         self.cancel_queue_edit();
         self.leave_hermes();
+        self.leave_plugin();
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -2507,7 +2538,7 @@ impl RootView {
     }
 
     pub(crate) fn displayed_key(&self) -> Option<ThreadKey> {
-        if self.new_thread.open {
+        if self.new_thread.open || self.displaying_web_plugin() {
             return None;
         }
         if let Some(id) = &self.hermes.selected {
@@ -2556,6 +2587,9 @@ impl RootView {
 
     fn control_thread(&mut self, stop: bool) -> Result<(), String> {
         let _span = ui_diagnostics::span("supervisor.control");
+        if self.displaying_web_plugin() {
+            return Err("この画面では停止できない".into());
+        }
         if self.displaying_hermes() { return self.interrupt_hermes(); }
         let Some((remote, thread)) = self.selected_remote() else {
             self.select_local_control_target()?;
@@ -3009,7 +3043,21 @@ impl RootView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
-        if self.hermes.enabled() { list = list.child(self.render_hermes_group(cx)); }
+        let plugins_top = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Top);
+        let plugins_bottom = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Bottom);
+        if plugins_top {
+            list = list.child(
+                div()
+                    .pb_1()
+                    .mb_1()
+                    .border_b_1()
+                    .border_color(rgb(theme.line))
+                    .child(self.render_plugins_sidebar_section(
+                        hisyocode_core::sidebar_plugins::SidebarPosition::Top,
+                        cx,
+                    )),
+            );
+        }
         let mut group_summaries = BTreeMap::<&str, (usize, bool)>::new();
         for (name, _, keys) in &section_list {
             if let Some(group) = workspaces::sidebar_group(name) {
@@ -3027,9 +3075,9 @@ impl RootView {
         }).filter(|_| !self.workspaces.workspaces.is_empty());
         list = list.child(self.workspace_sidebar_heading(workspace_summary, theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = 1 + usize::from(self.hermes.enabled());
+        let mut item_index = 1 + usize::from(plugins_top);
         let mut list_loading = self.initial_list_pending();
-        if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.hermes.enabled()
+        if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.has_visible_sidebar_plugins()
             && section_list.is_empty() && !list_loading
         {
             list = list.child(
@@ -3285,7 +3333,25 @@ impl RootView {
             list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
                 .child(list_loading_indicator(theme)));
         }
-        sidebar.relative().child(list).child(self.usage_footer(false, theme, cx))
+        sidebar
+            .relative()
+            .child(list)
+            .when(plugins_bottom, |sidebar| {
+                sidebar.child(
+                    div()
+                        .id("plugins-bottom-dock")
+                        .flex_shrink_0()
+                        .px(crate::theme::SP_2)
+                        .py_1()
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .child(self.render_plugins_sidebar_section(
+                            hisyocode_core::sidebar_plugins::SidebarPosition::Bottom,
+                            cx,
+                        )),
+                )
+            })
+            .child(self.usage_footer(false, theme, cx))
             .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
                 .absolute().top_0().bottom_0().right_0().w(px(5.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -3313,6 +3379,15 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let selected_key = self.displayed_key();
+        let plugins_top = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Top);
+        let plugins_bottom = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Bottom);
+        let rail_plugins = if plugins_top || plugins_bottom {
+            self.render_plugins_rail_items(cx)
+        } else {
+            Vec::new()
+        };
+        let top_rail_count = if plugins_top { rail_plugins.len() } else { 0 };
+        let mut bottom_rail_plugins = Vec::new();
         let mut rail = div()
             .id("sidebar-rail-list")
             .flex()
@@ -3329,16 +3404,18 @@ impl RootView {
                 dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
                     .size(crate::theme::CONTROL_H)
                     .mb(crate::theme::SP_2),
-            )
-            .when(self.hermes.enabled(), |rail| rail.child(
-                command_button_with_tooltip(cx, "sidebar.toggle", "H", "Hermes · サイドバーを開く", theme)
-                    .id("hermes-rail")))
-            .when(self.initial_list_pending(), |rail| {
-                rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
-                    .tooltip(crate::theme::tooltip("読み込み中…")))
-            });
+            );
+        if plugins_top {
+            rail = rail.children(rail_plugins);
+        } else if plugins_bottom {
+            bottom_rail_plugins = rail_plugins;
+        }
+        rail = rail.when(self.initial_list_pending(), |rail| {
+            rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
+                .tooltip(crate::theme::tooltip("読み込み中…")))
+        });
         let reveal = self.reveal_sidebar_selection.replace(false);
-        let mut item_index = 1 + usize::from(self.initial_list_pending()) + usize::from(self.hermes.enabled());
+        let mut item_index = 1 + usize::from(self.initial_list_pending()) + top_rail_count;
         for (name, _, keys) in section_list {
             for (_, key, _, _, _) in self.section_rows(name, keys, parents, children) {
                 let key = &key;
@@ -3382,7 +3459,21 @@ impl RootView {
         div().id("sidebar").flex().flex_col().flex_shrink_0()
             .w(crate::theme::SP_12).h_full().bg(rgb(theme.bg[0]))
             .border_r_1().border_color(rgb(theme.line)).text_color(rgb(theme.fg[0]))
-            .child(rail).child(self.usage_footer(true, theme, cx))
+            .child(rail)
+            .when(plugins_bottom && !bottom_rail_plugins.is_empty(), |box_| {
+                box_.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .py(crate::theme::SP_2)
+                        .border_t_1()
+                        .border_color(rgb(theme.line))
+                        .children(bottom_rail_plugins),
+                )
+            })
+            .child(self.usage_footer(true, theme, cx))
     }
 
 
@@ -3469,7 +3560,7 @@ impl RootView {
     pub fn active_cwd(&self) -> Option<std::path::PathBuf> {
         let raw = if self.new_thread.open {
             Some(self.new_thread.cwd.trim().to_string())
-        } else if self.remote_selected.is_some() || self.displaying_hermes() {
+        } else if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
             None
         } else if let Some(session) = self.list.selected_session() {
             session.cwd.as_ref().map(|path| path.display().to_string())
@@ -4867,7 +4958,7 @@ impl RootView {
     }
 
     fn transcript_session(&self) -> Option<&Session> {
-        if self.displaying_hermes() {
+        if self.displaying_hermes() || self.displaying_web_plugin() {
             return None;
         }
         if let Some((remote, thread)) = self.selected_remote() {
@@ -4877,7 +4968,7 @@ impl RootView {
     }
 
     fn transcript_hit(&self) -> Option<(u32, usize)> {
-        if self.remote_selected.is_some() || self.displaying_hermes() || !self.find.open {
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() || !self.find.open {
             return None;
         }
         self.find.current().map(|hit| (hit.turn, hit.item))
@@ -5215,6 +5306,7 @@ impl RootView {
         content_width: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.displaying_web_plugin() { return self.render_web_plugin_header(cx); }
         if self.displaying_hermes() { return self.render_hermes_header(cx); }
         let theme = Theme::current();
         let remote = self.selected_remote();
@@ -5522,6 +5614,9 @@ impl RootView {
     }
 
     fn progress_turn(&self) -> Option<&hisyocode_core::session::Turn> {
+        if self.displaying_web_plugin() {
+            return None;
+        }
         let session = if self.displaying_hermes() {
             self.hermes.transcript()
         } else if let Some((remote, thread)) = self.selected_remote() {
@@ -5556,7 +5651,7 @@ impl RootView {
     }
 
     fn render_acp_reconnect(&self) -> Option<gpui::Stateful<gpui::Div>> {
-        if !self.desktop_services || self.displaying_hermes() || self.remote_selected.is_some() {
+        if !self.desktop_services || self.displaying_hermes() || self.displaying_web_plugin() || self.remote_selected.is_some() {
             return None;
         }
         let key = self.selected_key()?;
@@ -5574,6 +5669,7 @@ impl RootView {
         let _span = ui_diagnostics::span("render.transcript.header");
         let theme = Theme::current();
         let mut body = div().flex().flex_col().flex_1().min_w_0().w_full();
+        if self.displaying_web_plugin() { return body.child(self.render_web_plugin_body(cx)); }
         if self.displaying_hermes() { return body.child(self.render_hermes_transcript(cx)); }
         if let Some((remote, thread)) = self.selected_remote() {
             return body.when_some(remote.session(thread), |body, session| {
@@ -6553,7 +6649,9 @@ impl Render for RootView {
             || self.thread_actions_open);
         let session = self.selected_remote().and_then(|(remote, thread)| remote.session(thread))
             .or_else(|| self.list.selected_session());
-        let title = window_title(if self.displaying_hermes() {
+        let title = window_title(if let Some(title) = self.active_plugin_title() {
+            Some(title)
+        } else if self.displaying_hermes() {
             self.hermes.selected.as_deref().map(|id| self.hermes.title(id))
         } else if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) });
         if window.window_title() != title {
@@ -6577,7 +6675,7 @@ impl Render for RootView {
         let composer_column = || div().flex().flex_col().w_full().min_w_0().mx_auto()
             .max_w(crate::theme::CHAT_W + crate::theme::SP_4 * 2.).px(crate::theme::SP_4);
         self.resize_project_terminal(window, conversation_width);
-        let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none())
+        let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none() && !self.displaying_web_plugin())
             .then(|| self.render_detail(px(content_width), cx));
         let (sections, parents, children) = {
             let _span = ui_diagnostics::span("render.sidebar.layout");
@@ -6644,6 +6742,7 @@ impl Render for RootView {
                         this.settings.search_focused = false;
                         this.settings.focused_filter = None;
                         this.hermes.editing = None;
+                        this.plugins.settings_editing = None;
                         if modifiers.shift {
                             window.focus_prev();
                         } else {
@@ -6717,38 +6816,43 @@ impl Render for RootView {
                                 .child(div().id("conversation-content").flex().flex_col()
                                     .flex_1().min_h_0().overflow_y_scroll()
                                     .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
+                                    .when(self.displaying_web_plugin(), |chat| chat.child(self.render_web_plugin_body(cx)))
                                     .children(detail)
                                     .child(self.render_project_terminal(window, cx)))
-                                .child(composer_column().relative().min_h_0()
-                                    .when(!self.displaying_hermes(), |stack| stack.children(
-                                        self.render_composer_popups(px(content_width), viewport_height * 0.18, cx)))
-                                    .child(div().id("composer-dock").flex().flex_col().min_h_0().overflow_y_scroll()
-                                        .when(!self.displaying_hermes(), |dock| dock.child(
-                                            div().id("composer-context").flex().flex_col().flex_shrink_0()
-                                                .max_h(viewport_height * 0.18).overflow_y_scroll()
-                                                .child(self.render_queue(cx))
-                                                .child(self.render_context_chips(cx))
-                                                .child(self.render_fill_panel())
-                                                .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
-                                        .child(self.render_composer_notices(cx))
-                                        .child(self.render_approval_dock(cx)))
-                                    .when(self.file_view.is_none(), |stack| stack
-                                        .children(self.render_turn_progress(cx))
-                                        .children(self.render_fresh_launch_status())
-                                        .children(self.render_acp_reconnect()))),
+                                .when(!self.displaying_web_plugin(), |area| {
+                                    area.child(composer_column().relative().min_h_0()
+                                        .when(!self.displaying_hermes(), |stack| stack.children(
+                                            self.render_composer_popups(px(content_width), viewport_height * 0.18, cx)))
+                                        .child(div().id("composer-dock").flex().flex_col().min_h_0().overflow_y_scroll()
+                                            .when(!self.displaying_hermes(), |dock| dock.child(
+                                                div().id("composer-context").flex().flex_col().flex_shrink_0()
+                                                    .max_h(viewport_height * 0.18).overflow_y_scroll()
+                                                    .child(self.render_queue(cx))
+                                                    .child(self.render_context_chips(cx))
+                                                    .child(self.render_fill_panel())
+                                                    .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
+                                            .child(self.render_composer_notices(cx))
+                                            .child(self.render_approval_dock(cx)))
+                                        .when(self.file_view.is_none(), |stack| stack
+                                            .children(self.render_turn_progress(cx))
+                                            .children(self.render_fresh_launch_status())
+                                            .children(self.render_acp_reconnect())))
+                                }),
                         )
-                        .child(
-                            composer_column().flex_shrink_0().pb(crate::theme::SP_6)
-                                .when(!self.displaying_hermes() || self.hermes.can_compose(), |footer| footer.child(
-                                    self.composer.element(
-                                        &self.text_input,
-                                        if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
-                                        else { self.render_composer_bar(content_width, window, cx).into_any_element() },
-                                        self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
-                                        self.composer_supports_images(),
-                                        cx,
-                                    ))),
-                        ))
+                        .when(!self.displaying_web_plugin(), |chat| {
+                            chat.child(
+                                composer_column().flex_shrink_0().pb(crate::theme::SP_6)
+                                    .when(!self.displaying_hermes() || self.hermes.can_compose(), |footer| footer.child(
+                                        self.composer.element(
+                                            &self.text_input,
+                                            if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
+                                            else { self.render_composer_bar(content_width, window, cx).into_any_element() },
+                                            self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
+                                            self.composer_supports_images(),
+                                            cx,
+                                        ))),
+                            )
+                        }))
                 )
                 .when_some(self.panel_tab(), |root, tab| {
                     let _span = ui_diagnostics::span("render.right_panel");
@@ -6928,6 +7032,7 @@ pub fn open(cx: &mut App) {
                 root.term_base = Some(home.clone());
                 root.load_workspaces(&home);
                 root.start_hermes(&home, cx);
+                root.start_plugins(&home);
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
                 root.start_state_writer(home.clone());
                 root.providers = hisyocode_core::project_providers::ProjectProviders::load(&home);
@@ -9540,6 +9645,8 @@ mod tests {
         assert!(cx.debug_bounds("settings-row-history").is_none());
         view.update(cx, |root, cx| {
             root.handle_key("down").unwrap();
+            root.handle_key("down").unwrap();
+            assert_eq!(root.settings.page(), Page::Plugins);
             root.handle_key("down").unwrap();
             assert_eq!(root.settings.page(), Page::Permissions);
             cx.notify();

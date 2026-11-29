@@ -40,6 +40,16 @@ impl McpSettings {
             scope: Scope::Read,
         }
     }
+
+    pub(crate) fn select_client(&mut self, id: &str) {
+        self.app = match id {
+            "hermes" => Client::Hermes,
+            "muse" => Client::Muse,
+            "grok" | "grok-bot" => Client::Grok,
+            _ => Client::Other,
+        };
+        self.issued = None;
+    }
 }
 
 pub(crate) struct Tailnet {

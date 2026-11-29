@@ -48,8 +48,12 @@ lucide_icons! {
     ChevronRight => "chevron-right",
     CircleStop => "circle-stop",
     Ellipsis => "ellipsis",
+    ExternalLink => "external-link",
+    Eye => "eye",
+    EyeOff => "eye-off",
     FileDiff => "file-diff",
     GitBranch => "git-branch",
+    Globe => "globe",
     Info => "info",
     ListOrdered => "list-ordered",
     LoaderCircle => "loader-circle",
@@ -95,6 +99,7 @@ provider_assets! {
     "devin" => "devin", false;
     "opencode" => "opencode", false;
     "hermes" => "nousresearch", false;
+    "muse" => "muse", false;
 }
 
 impl IconAssets {
@@ -128,6 +133,8 @@ fn provider_asset(provider_id: &str) -> Option<&'static ProviderAsset> {
     let id = match provider_id {
         "antigravity" => "agy",
         "Hermes" => "hermes",
+        "Muse" => "muse",
+        "grok-bot" | "Grok Bot" => "grok",
         id => id,
     };
     PROVIDER_ASSETS.iter().find(|asset| asset.id == id)
@@ -158,6 +165,9 @@ fn provider_logos_resolve_to_embedded_assets() {
         ("opencode", "opencode"),
         ("Hermes", "nousresearch"),
         ("hermes", "nousresearch"),
+        ("Muse", "muse"),
+        ("muse", "muse"),
+        ("grok-bot", "grok"),
     ] {
         let path = provider_asset(id).expect(id).path;
         assert_eq!(path, format!("providers/{name}.svg"));

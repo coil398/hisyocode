@@ -612,6 +612,7 @@ pub(crate) enum Page {
     #[default]
     General,
     Providers,
+    Plugins,
     Permissions,
     Keys,
     Connection,
@@ -622,8 +623,8 @@ pub(crate) enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 9] = [
-        Self::General, Self::Providers, Self::Permissions, Self::Keys,
+    const ALL: [Self; 10] = [
+        Self::General, Self::Providers, Self::Plugins, Self::Permissions, Self::Keys,
         Self::Connection, Self::Sharing, Self::Data, Self::Project, Self::About,
     ];
 
@@ -631,6 +632,7 @@ impl Page {
         match self {
             Self::General => "general",
             Self::Providers => "providers",
+            Self::Plugins => "plugins",
             Self::Permissions => "permissions",
             Self::Keys => "keys",
             Self::Connection => "connection",
@@ -645,6 +647,7 @@ impl Page {
         match self {
             Self::General => "一般",
             Self::Providers => "プロバイダー",
+            Self::Plugins => "プラグイン",
             Self::Permissions => "権限",
             Self::Keys => "キー",
             Self::Connection => "接続",
@@ -657,6 +660,7 @@ impl Page {
 
     fn description(self) -> &'static str {
         match self {
+            Self::Plugins => "Hermes・Muse・Grok Bot・Web ページを左サイドバーにつなぐ",
             Self::Sharing => "外部アプリへ MCP で共有",
             _ => "",
         }
@@ -684,7 +688,6 @@ impl Page {
                 ]),
             ],
             Self::Providers => &[
-                Group("Hermes", &[Row("hermes", "Hermes をつなぐ", "")]),
                 Group("この PC と WSL", &[
                     Row("provider-status", "導入・ログイン状態", ""),
                     Row("provider-versions", "プロバイダーのバージョン", ""),
@@ -695,6 +698,20 @@ impl Page {
                 Group("モデル", &[
                     Row("model-visibility", "モデルの表示・非表示", ""),
                     Row("model-prices", "モデルの価格", "概算コストの単価"),
+                ]),
+            ],
+            Self::Plugins => &[
+                Group("左サイドバー", &[
+                    Row("plugins-visibility", "左サイドバーに表示", ""),
+                    Row("plugins-position", "表示位置", ""),
+                ]),
+                Group("組み込み", &[
+                    Row("hermes", "Hermes をつなぐ", ""),
+                    Row("plugin-muse", "Muse をつなぐ", ""),
+                    Row("plugin-grok-bot", "Grok Bot をつなぐ", ""),
+                ]),
+                Group("Web プラグイン", &[
+                    Row("plugins-custom", "カスタムプラグイン", ""),
                 ]),
             ],
             Self::Permissions => &[
@@ -877,6 +894,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             nav_item(format!("settings-nav-{}", entry.id()), entry.title(), entry == page, theme)
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                     root.hermes.editing = None;
+                    root.plugins.settings_editing = None;
                     root.settings.select_page(entry);
                     root.remember_settings_page();
                     root.focus = Focus::Settings;
@@ -892,6 +910,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     .child(hint(page.title(), theme))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                         root.hermes.editing = None;
+                        root.plugins.settings_editing = None;
                         root.settings.jump(page, row.0);
                         root.remember_settings_page();
                         root.ensure_focus(cx).focus(window);
@@ -942,6 +961,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .border_color(rgb(if settings.search_focused { theme.ring } else { theme.line_strong }))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, window, cx| {
                     root.hermes.editing = None;
+                    root.plugins.settings_editing = None;
                     root.settings.focused_filter = None;
                     root.settings.search_focused = true;
                     root.focus = Focus::Settings;
@@ -1011,7 +1031,12 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     use hisyocode_core::{event_replay, settings_layers::Layer, sys};
     let Row(id, label, description) = row;
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
+    if id == "plugins-visibility" { return root.render_plugins_visibility_settings(theme, cx); }
+    if id == "plugins-position" { return root.render_plugins_position_settings(theme, cx); }
     if id == "hermes" { return root.render_hermes_settings(theme, cx); }
+    if id == "plugin-muse" { return root.render_web_plugin_settings("muse", theme, cx); }
+    if id == "plugin-grok-bot" { return root.render_web_plugin_settings("grok-bot", theme, cx); }
+    if id == "plugins-custom" { return root.render_custom_plugins_settings(theme, cx); }
     let settings = &root.settings;
     let frame = root.frame_data();
     let features = &frame.features;
@@ -1457,6 +1482,7 @@ fn collapsible_group(
             .w_full().my_1()
             .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                 root.hermes.editing = None;
+                root.plugins.settings_editing = None;
                 if !root.settings.expanded_groups.remove(&id) {
                     root.settings.expanded_groups.insert(id.clone());
                 }
@@ -1562,7 +1588,7 @@ fn section_label(text: &'static str, theme: Theme) -> gpui::Div {
         .text_color(rgb(theme.fg[1])).child(text)
 }
 
-fn setting_row(label: impl IntoElement, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
+pub(crate) fn setting_row(label: impl IntoElement, description: &str, control: impl IntoElement, theme: Theme) -> gpui::Div {
     div().flex().flex_shrink_0().w_full().min_w_0().items_center().justify_between().gap_4()
         .min_h(px(if description.is_empty() { 34. } else { 48. })).py_1()
         .child(div().min_w_0().flex_1().flex().flex_col().whitespace_normal().child(label)
@@ -1578,7 +1604,7 @@ fn long_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoElement 
     div().w_full().text_right().whitespace_normal().text_color(rgb(theme.fg[1])).child(label.into())
 }
 
-fn hint(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
+pub(crate) fn hint(label: impl Into<SharedString>, theme: Theme) -> gpui::Div {
     div().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
         .whitespace_normal().child(label.into())
 }
@@ -1803,7 +1829,10 @@ mod tests {
                 "features.toggleAutoCompact", "compact-threshold",
             ]),
             (Page::Providers, &[
-                "hermes", "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
+                "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
+            ]),
+            (Page::Plugins, &[
+                "plugins-visibility", "plugins-position", "hermes", "plugin-muse", "plugin-grok-bot", "plugins-custom",
             ]),
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),

@@ -261,6 +261,12 @@ pub(crate) enum InputField {
     SettingsFilter,
     HermesHost,
     HermesProfile,
+    PluginSettingsUrl,
+    CustomPluginName,
+    CustomPluginUrl,
+    PluginPageUrl,
+    PluginBookmarkTitle,
+    PluginBookmarkUrl,
     Find,
     Model,
     Folder,
@@ -892,6 +898,24 @@ pub(crate) fn settings_filter_field(
     )
 }
 
+pub(crate) fn plugin_url_field(
+    input: &TextInput,
+    id: &str,
+    committed: &str,
+    hint: &str,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    input_field_with_id(
+        input,
+        InputField::PluginSettingsUrl,
+        Some(id),
+        Some(id),
+        committed,
+        hint,
+        cx,
+    )
+}
+
 fn input_field_with_id(
     input: &TextInput,
     field: InputField,
@@ -1036,6 +1060,8 @@ impl RootView {
                 Some(InputField::SettingsFilter)
             } else if self.settings.search_focused {
                 Some(InputField::SettingsSearch)
+            } else if let Some((field, _)) = self.plugins.settings_editing {
+                Some(field)
             } else {
                 self.hermes.editing
             }
@@ -1058,6 +1084,8 @@ impl RootView {
         } else if (self.focus == Focus::Terminal && self.project_terminal_open())
             || (self.focus == Focus::LoginTerminal && self.active_login_terminal_ref().is_some()) {
             Some(InputField::Terminal)
+        } else if self.displaying_web_plugin() {
+            self.plugins.page_editing
         } else if self.displaying_hermes() && !self.hermes.can_compose() {
             None
         } else {
@@ -1077,7 +1105,11 @@ impl RootView {
         let target = self.platform_input_target(window);
         #[cfg(windows)]
         self.sync_windows_ime(window, target);
-        let filter = self.settings.focused_filter.as_deref();
+        let filter = match target {
+            Some(InputField::SettingsFilter) => self.settings.focused_filter.as_deref(),
+            Some(InputField::PluginSettingsUrl) => self.plugins.settings_url_filter(),
+            _ => None,
+        };
         if self.text_input.target != target || self.text_input.filter.as_deref() != filter {
             self.text_input.target = target;
             self.text_input.filter = filter.map(str::to_owned);
@@ -1242,6 +1274,12 @@ impl RootView {
             InputField::SettingsFilter => self.settings.filter_text(),
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
+            InputField::PluginSettingsUrl => self.plugins.editing_url_text(),
+            InputField::CustomPluginName => &self.plugins.custom_name,
+            InputField::CustomPluginUrl => &self.plugins.custom_url,
+            InputField::PluginPageUrl => &self.plugins.page_url_draft,
+            InputField::PluginBookmarkTitle => &self.plugins.bookmark_title,
+            InputField::PluginBookmarkUrl => &self.plugins.bookmark_url,
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
@@ -1306,9 +1344,13 @@ impl RootView {
     }
 
     fn history_key(&self, field: InputField) -> (InputField, Option<String>) {
-        let filter = (field == InputField::SettingsFilter)
-            .then(|| self.settings.focused_filter.clone())
-            .flatten();
+        let filter = match field {
+            InputField::SettingsFilter => self.settings.focused_filter.clone(),
+            InputField::PluginSettingsUrl => {
+                self.plugins.settings_url_filter().map(str::to_owned)
+            }
+            _ => None,
+        };
         (field, filter)
     }
 
@@ -1404,6 +1446,12 @@ impl RootView {
             InputField::SettingsFilter => self.settings.set_filter_text(text),
             InputField::HermesHost => self.hermes.host = text,
             InputField::HermesProfile => self.hermes.profile = text,
+            InputField::PluginSettingsUrl => self.plugins.set_editing_url_text(text),
+            InputField::CustomPluginName => self.plugins.custom_name = text,
+            InputField::CustomPluginUrl => self.plugins.custom_url = text,
+            InputField::PluginPageUrl => self.plugins.page_url_draft = text,
+            InputField::PluginBookmarkTitle => self.plugins.bookmark_title = text,
+            InputField::PluginBookmarkUrl => self.plugins.bookmark_url = text,
             InputField::Find => {
                 self.find.query = text;
                 self.find.index = 0;
@@ -1440,8 +1488,13 @@ impl RootView {
         if self.pending_confirm.is_some() {
             return;
         }
+        let current_filter = match field {
+            InputField::SettingsFilter => self.settings.focused_filter.as_deref(),
+            InputField::PluginSettingsUrl => self.plugins.settings_url_filter(),
+            _ => None,
+        };
         let same_field = self.input_target() == Some(field)
-            && (filter.is_none() || self.settings.focused_filter.as_deref() == filter);
+            && (filter.is_none() || current_filter == filter);
         match field {
             InputField::Composer => self.focus_composer(),
             InputField::Find => self.focus = Focus::Find,
@@ -1449,11 +1502,23 @@ impl RootView {
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::Model => self.focus_model_search(),
+            InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {
+                self.focus_composer();
+                self.plugins.page_editing = Some(field);
+            }
             InputField::SettingsSearch | InputField::SettingsFilter | InputField::HermesHost | InputField::HermesProfile => {
                 self.focus = Focus::Settings;
                 self.settings.search_focused = field == InputField::SettingsSearch;
                 self.settings.focused_filter = filter.map(str::to_owned);
                 self.hermes.editing = matches!(field, InputField::HermesHost | InputField::HermesProfile).then_some(field);
+                self.plugins.settings_editing = None;
+            }
+            InputField::PluginSettingsUrl | InputField::CustomPluginName | InputField::CustomPluginUrl => {
+                self.focus = Focus::Settings;
+                self.settings.search_focused = false;
+                self.settings.focused_filter = None;
+                self.hermes.editing = None;
+                self.plugins.settings_editing = Some((field, filter.map(str::to_owned)));
             }
             _ => {}
         }

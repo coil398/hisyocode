@@ -4,273 +4,1114 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>hisyocode — 複数のコーディングエージェントを1つのアプリで</title>
-  <meta name="description" content="Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリ。会話管理、コマンド承認、ターミナル、Git 差分を1画面で。Windows・Linux 対応。">
+  <script>
+    (() => {
+      try {
+        const scheme = localStorage.getItem("color-scheme");
+        if (scheme === "light" || scheme === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = scheme;
+        }
+        const preset = localStorage.getItem("hisyocode-preset");
+        if (preset && /^(default|claude|codex|antigravity|grok)$/.test(preset)) {
+          document.documentElement.dataset.preset = preset;
+        }
+      } catch {}
+    })();
+  </script>
+  <title>hisyocode — 複数のエージェントを、静かな司令塔に。</title>
+  <meta name="description" content="Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓で束ねる Rust + GPUI ネイティブアプリ。会話管理、コマンド承認、差分、内蔵ターミナル、使用量監視までローカル完結。">
   <link rel="canonical" href="https://coil398.github.io/hisyocode/">
   <link rel="icon" href="logo.svg" type="image/svg+xml">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ja_JP">
-  <meta property="og:title" content="hisyocode — 複数のコーディングエージェントを1つのアプリで">
-  <meta property="og:description" content="Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリ。会話管理、コマンド承認、ターミナル、Git 差分を1画面で。Windows・Linux 対応。">
+  <meta property="og:title" content="hisyocode — 複数のエージェントを、静かな司令塔に。">
+  <meta property="og:description" content="Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓で束ねるデスクトップアプリ。会話、承認、差分、内蔵ターミナル、使用量までローカル完結で操れる。">
   <meta property="og:url" content="https://coil398.github.io/hisyocode/">
-  <meta property="og:image" content="https://coil398.github.io/hisyocode/img/workspace.png">
-  <meta property="og:image:width" content="960">
-  <meta property="og:image:height" content="720">
-  <meta property="og:image:alt" content="hisyocode のメイン画面">
+  <meta property="og:image" content="https://coil398.github.io/hisyocode/img/ogp.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="hisyocode — 複数のコーディングエージェントを 1 つの窓で操る静かな司令塔">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="hisyocode — 複数のコーディングエージェントを1つのアプリで">
-  <meta name="twitter:description" content="Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリ。会話管理、コマンド承認、ターミナル、Git 差分を1画面で。">
-  <meta name="twitter:image" content="https://coil398.github.io/hisyocode/img/workspace.png">
-  <meta name="twitter:image:alt" content="hisyocode のメイン画面">
+  <meta name="twitter:title" content="hisyocode — 複数のエージェントを、静かな司令塔に。">
+  <meta name="twitter:description" content="Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓で束ねる Rust + GPUI デスクトップアプリ。">
+  <meta name="twitter:image" content="https://coil398.github.io/hisyocode/img/ogp.png">
+  <meta name="twitter:image:alt" content="hisyocode — 複数のコーディングエージェントを 1 つの窓で操る静かな司令塔">
   <link rel="stylesheet" href="style.css">
   <script src="download.js" defer></script>
+  <script src="interactive.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">本文へ</a>
+  <a class="skip-link" href="#main">本文へ移動</a>
+
+  <!-- 単色プロバイダーロゴ（Lobe Icons MIT）および最小限の操作アイコン（Lucide ISC） -->
+  <svg hidden aria-hidden="true">
+    <defs>
+      <symbol id="brand-opencode" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/>
+      </symbol>
+      <symbol id="brand-cursor" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z"/>
+      </symbol>
+      <symbol id="brand-devin" viewBox="0 0 24 24">
+        <path fill="currentColor" d="M2.033 9.867l2.554 1.483a.589.589 0 00.592 0l2.554-1.483.01-.008a.608.608 0 00.11-.084l.013-.015a.631.631 0 00.076-.1c.003-.005.008-.01.01-.016a.558.558 0 00.052-.125l.007-.028a.611.611 0 00.019-.14V7.868c0-.572.307-1.105.8-1.392a1.595 1.595 0 011.598 0l1.277.742a.54.54 0 00.129.053l.028.01c.044.01.088.015.133.016h.006l.013-.002a.587.587 0 00.27-.074l.011-.004 2.554-1.483a.596.596 0 00.297-.516V2.253a.595.595 0 00-.297-.516L12.293.257a.587.587 0 00-.591 0L9.148 1.737l-.01.01a.609.609 0 00-.109.083l-.014.015a.632.632 0 00-.076.1c-.003.005-.008.01-.01.016a.57.57 0 00-.052.124l-.007.028a.612.612 0 00-.018.14v1.483c0 .572-.307 1.105-.8 1.393a1.597 1.597 0 01-1.599 0l-1.276-.742a.603.603 0 00-.13-.053l-.028-.008a.658.658 0 00-.133-.018h-.02a.57.57 0 00-.269.074c-.003.002-.008.002-.012.005L2.033 5.872a.596.596 0 00-.297.515v2.966c0 .213.113.41.297.515z"/>
+        <path fill="currentColor" d="M15.943 10.607a1.596 1.596 0 011.599 0l1.276.74c.041.025.085.04.13.055l.028.008c.043.01.088.016.133.018h.005c.005 0 .01-.002.014-.003a.474.474 0 00.122-.016l.021-.005a.616.616 0 00.126-.052c.004-.002.009-.002.013-.005l2.554-1.482a.597.597 0 00.297-.516V6.383a.596.596 0 00-.297-.515l-2.552-1.483a.587.587 0 00-.592 0l-2.553 1.482-.011.008a.61.61 0 00-.108.084l-.014.016a.637.637 0 00-.076.1c-.003.005-.008.01-.01.016a.57.57 0 00-.052.124l-.007.029a.612.612 0 00-.018.14v1.482c0 .572-.307 1.105-.8 1.393a1.597 1.597 0 01-1.599 0l-1.276-.742a.584.584 0 00-.13-.053l-.028-.008a.62.62 0 00-.133-.018h-.02a.587.587 0 00-.269.074l-.012.004L9.15 10a.596.596 0 00-.296.516v2.966c0 .212.112.409.296.515l2.554 1.483s.008.002.012.005c.04.022.082.04.126.052l.02.004a.57.57 0 00.123.017l.014.002h.006c.054 0 .108-.01.16-.025a.587.587 0 00.13-.054l1.277-.741a1.597 1.597 0 012.398 1.392v1.482c0 .049.007.095.019.14l.007.028a.619.619 0 00.051.125c.004.006.008.01.01.016a.6.6 0 00.076.1l.014.015c.033.032.069.06.108.084.004.002.006.006.011.008l2.554 1.483a.59.59 0 00.593 0l2.554-1.483a.597.597 0 00.296-.516v-2.965a.595.595 0 00-.296-.516l-2.554-1.483s-.008-.002-.012-.005a.54.54 0 00-.126-.051c-.007-.003-.013-.003-.02-.005a.635.635 0 00-.125-.017h-.018a.557.557 0 00-.16.026.588.588 0 00-.13.053l-1.276.742a1.595 1.595 0 01-1.598 0 1.615 1.615 0 010-2.785l-.005-.001z"/>
+        <path fill="currentColor" d="M14.848 18.265l-2.554-1.482-.012-.005a.526.526 0 00-.126-.052c-.007-.002-.014-.002-.02-.005a.64.64 0 00-.124-.017h-.02a.56.56 0 00-.16.026.588.588 0 00-.13.053l-1.276.742a1.594 1.594 0 01-1.598 0c-.493-.286-.8-.82-.8-1.393V14.65a.563.563 0 00-.018-.14l-.008-.028a.604.604 0 00-.051-.124l-.01-.017a.603.603 0 00-.076-.1l-.014-.015a.596.596 0 00-.109-.084c-.003-.002-.005-.006-.01-.008L5.178 12.65a.587.587 0 00-.591 0l-2.554 1.483a.596.596 0 00-.297.516v2.965c0 .213.113.41.297.516l2.554 1.483.012.004a.618.618 0 00.267.074l.016.002h.007a.55.55 0 00.16-.026.584.584 0 00.129-.053l1.277-.742a1.597 1.597 0 012.398 1.393v1.482c0 .05.007.095.019.14l.007.028c.013.044.03.085.051.125l.01.016c.022.036.047.07.076.1l.014.015c.032.032.069.06.109.084l.01.008 2.554 1.483a.587.587 0 00.593 0l2.554-1.483a.596.596 0 00.296-.515v-2.966a.596.596 0 00-.296-.516h-.002z"/>
+      </symbol>
+      <symbol id="brand-grok" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/>
+      </symbol>
+      <symbol id="brand-hermes" viewBox="0 0 24 24">
+        <path fill="currentColor" fill-rule="evenodd" d="M11.981.009c.226-.012.453-.011.679 0 .247.01.495.024.74.062.401.064.798.157 1.19.273.463.138.92.299 1.356.511a7.31 7.31 0 012.948 2.642c.292.469.536.963.739 1.479.219.556.446 1.11.623 1.683.204.654.329 1.326.458 1.997.097.504.182 1.01.29 1.511.156.722.329 1.44.494 2.16.186.812.4 1.615.63 2.415.102.355.193.713.282 1.072.11.436.202.876.254 1.323.031.278.066.557.073.837a7.56 7.56 0 01-.017.88c-.037.413-.1.818-.226 1.212a5.017 5.017 0 01-.915 1.649l-.13.156.018.023c.043-.023.088-.041.127-.068.2-.138.373-.307.531-.49.4-.46.721-.973.975-1.529a3.59 3.59 0 00.325-1.72c-.024-.424-.097-.834-.3-1.213-.013-.027-.015-.06-.03-.121.05.035.082.048.101.072.107.13.22.258.315.398.33.494.46 1.052.486 1.64a3.75 3.75 0 01-.47 1.97c-.36.655-.887 1.14-1.526 1.506-.193.111-.394.21-.595.308-.157.078-.248.211-.318.365a.522.522 0 00-.033.406.359.359 0 01.013.139c-.005.077-.077.155-.14.162-.054.006-.125-.043-.15-.116a1.206 1.206 0 01-.06-.233c-.04-.314-.155-.6-.308-.87a3.906 3.906 0 00-.73-.91 2.129 2.129 0 00-.897-.524 4.093 4.093 0 00-.692-.131c-.075-.008-.15-.04-.22.01.18.06.363.11.538.18.434.173.82.43 1.18.728.308.255.58.543.794.884.098.155.186.315.227.496.027.123.042.25.067.375.013.062-.002.109-.053.144-.047.033-.122.034-.163-.01a.455.455 0 01-.08-.14c-.03-.073-.038-.159-.078-.225a7.314 7.314 0 00-1.423-1.664c-.16-.137-.329-.26-.537-.323-.376-.114-.753-.203-1.15-.154-.213.025-.427.032-.64.053a1.6 1.6 0 00-.736.278 5.14 5.14 0 00-.834.72c-.329.342-.642.699-.955 1.055-.136.155-.264.319-.314.531l-.012.051a.096.096 0 01-.09.076h-.31c-.046 0-.082-.048-.072-.094.023-.108.045-.216.07-.324.075-.325.19-.635.368-.917.024-.039.04-.088.104-.08l.01.049.027.077c.28-.435.571-.834.996-1.135.283-.204.584-.378.89-.55a.196.196 0 00-.098-.002c-.162.043-.325.084-.485.134-.402.124-.764.33-1.11.566-.147.1-.298.193-.414.333a7.314 7.314 0 00-1.07 1.767.845.845 0 00-.04.12.075.075 0 01-.072.056h-.494c-.04 0-.062-.051-.036-.082.123-.14.246-.282.377-.415.275-.281.58-.532.777-.884.027-.048.063-.09.095-.135.238-.333.54-.607.818-.902.082-.086.175-.16.26-.24.029-.027.053-.057.079-.085l-.018-.025-.135.041c-.034.017-.07.031-.102.05-.248.144-.494.292-.743.433-.408.23-.825.439-1.209.711-.281.2-.591.358-.889.533-.02.012-.044.015-.08.028-.015-.135.143-.201.108-.336-.033.014-.064.02-.085.038-.111.096-.227.19-.328.296-.148.157-.284.325-.425.488-.125.143-.25.286-.373.431A.153.153 0 019.89 24H8.762a.316.316 0 00.016-.042c.028-.09.085-.172.083-.28-.091-.018-.162.001-.212.077a4.45 4.45 0 00-.136.215c-.01.016-.024.03-.042.03h-.093c-.019 0-.029-.022-.017-.037.071-.088.14-.178.209-.268.001-.002-.006-.012-.012-.024-.014.004-.03.006-.045.013-.176.09-.352.181-.527.274a.363.363 0 01-.168.042H5.202c-.026 0-.039-.036-.019-.053.21-.178.402-.374.558-.605.335-.496.538-1.047.667-1.629.004-.02-.003-.043-.006-.091-.037.048-.059.072-.076.1a1.943 1.943 0 01-.334.415c-.28.258-.59.448-.983.464-.297.012-.588 0-.865-.127-.46-.21-.722-.57-.794-1.072-.025-.17-.017-.171-.182-.219A3.513 3.513 0 011.97 20.6a2.286 2.286 0 01-.808-1.13 3.569 3.569 0 01-.16-1.245c.002-.034.016-.067.024-.1.032.023.046.043.05.066.033.153.059.308.096.46.086.355.257.664.516.92.258.256.571.419.91.532.358.118.717.138 1.07-.016a1.89 1.89 0 00.621-.452c.328-.348.533-.76.648-1.223.009-.034.005-.071.007-.11-.015.006-.026.006-.03.011-.031.05-.064.1-.093.152-.284.502-.679.887-1.196 1.135-.351.17-.718.255-1.11.159a1.607 1.607 0 01-.971-.64 2.006 2.006 0 01-.368-.924 2.903 2.903 0 01.02-.886c.05-.439.466-1.17.742-1.271-.02.063-.035.112-.053.16-.043.116-.097.227-.13.345a1.901 1.901 0 00-.05.82c.033.212.09.416.204.6.147.236.346.407.62.465.11.023.225.014.338.018a.576.576 0 00.386-.131c.164-.128.282-.292.366-.481.168-.375.24-.777.309-1.179.05-.296.093-.594.133-.893.039-.281.071-.563.104-.845.026-.232.048-.464.074-.696.024-.228.052-.455.076-.683.024-.227.047-.455.069-.683.013-.14.022-.28.034-.42l.037-.417c.022-.25.041-.5.065-.748.008-.082-.02-.132-.09-.177a2.46 2.46 0 01-.492-.418c-.1-.109-.188-.228-.282-.342-.035-.042-.056-.097-.116-.118a2.084 2.084 0 00.275.597c.06.092.131.176.196.265.063.086.182.115.234.226-.028.003-.046.01-.06.006a4.74 4.74 0 01-.22-.057 2.71 2.71 0 01-1.287-.819c-.435-.487-.656-1.076-.71-1.723a5.206 5.206 0 01.014-1.06c.072-.602.22-1.186.45-1.745.155-.376.338-.741.526-1.102.205-.393.466-.75.765-1.076.512-.559 1.104-1.024 1.726-1.448.717-.49 1.478-.898 2.277-1.233C8.244.828 8.767.632 9.31.494c.655-.166 1.31-.33 1.982-.415.229-.03.458-.058.688-.07zM5.797 8.29a.26.26 0 00.018.153c.124.251.25.501.379.75.025.049.066.09.03.163-.284.06-.578.119-.88.255.059.038.097.06.132.087.042.032.112.058.09.12-.01.033-.075.048-.117.072.017.01.043.021.067.036.166.102.33.207.447.368.138.192.229.404.188.644-.079.469-.306.85-.69 1.132-.054.04-.106.083-.161.122a.243.243 0 00-.103.245.77.77 0 00.055.195c.083.196.22.35.375.492.083.076.159.164.222.257a.37.37 0 01.025.377c-.023.05-.05.099-.076.148-.03.06-.028.111.022.162.041.042.08.089.112.138.038.058.078.079.147.05a.486.486 0 01.333-.006c.16.046.302.126.444.21.13.077.264.149.4.219.067.035.14.05.219.026.071-.022.124.01.145.076.02.064-.003.108-.074.139-.07.03-.137.063-.209.088-.1.035-.201.073-.314.077-.013-.107.11-.088.127-.159-.206-.126-.643-.145-.801-.034.063.112.035.21-.096.313-.13-.1-.025-.202.002-.3a.209.209 0 00-.249.17c-.015.101.067.216.178.224.108.007.218-.005.326-.012.06-.005.12-.027.199 0-.103.123-.248.127-.357.19.002.05.07.086.019.131-.053.048-.095-.001-.132-.03-.08-.063-.16-.126-.231-.197a.474.474 0 01-.157-.311.52.52 0 00-.043-.172c-.032-.074-.032-.137.033-.19-.018-.03-.028-.053-.045-.072a1.222 1.222 0 01-.196-.369c-.053-.137-.046-.264.048-.381.024-.03.05-.06.064-.095a.664.664 0 00.047-.168c.017-.165-.064-.287-.182-.387-.186-.156-.36-.322-.46-.551-.005-.011-.024-.017-.037-.026-.011.017-.024.027-.025.038-.019.185-.045.37-.052.557-.014.377.058.743.162 1.104.118.41.289.798.488 1.173.267.502.537 1.002.812 1.5.055.098.13.189.208.27.198.202.452.272.724.273.202 0 .404-.006.605-.026.295-.03.59-.073.884-.113.183-.025.365-.057.548-.08.21-.026.38.073.522.21.16.156.305.327.447.5.22.265.397.56.554.867.05.098.07.1.147.03.13-.121.26-.242.394-.36.067-.059.088-.12.067-.213a3.535 3.535 0 01-.085-.796c.002-.157.006-.314.018-.471.015-.224.03-.45.06-.672a59.114 59.114 0 01.362-2.298c.087-.493.182-.984.268-1.477.06-.347.118-.694.162-1.043.034-.273.055-.55.063-.825.011-.332.003-.665.002-.998 0-.077.004-.155-.01-.23-.028-.142-.01-.155-.162-.19a5.826 5.826 0 00-.607-.107c-.146-.018-.207-.053-.221-.19-.006-.049-.025-.098-.041-.146-.009-.025-.024-.048-.046-.09l-.025.264c-.009.096-.029.116-.127.115-.055 0-.11-.008-.164-.008-.476 0-.952-.008-1.426.032-.095.008-.173-.015-.226-.103-.04-.066-.088-.126-.134-.186-.063-.084-.086-.093-.182-.06-.195.068-.388.138-.582.21a2.71 2.71 0 00-.675.394.986.986 0 01-.323.168c-.033.01-.07.008-.127.013.02-.066.024-.114.047-.15.064-.105.135-.205.205-.306.023-.033.049-.063.073-.095l-.015-.023-.201.037c-.146.04-.296.07-.437.122-.148.053-.266.023-.386-.072a3.623 3.623 0 01-.733-.786l-.093-.132z"/>
+      </symbol>
+      <symbol id="ico-terminal" viewBox="0 0 24 24">
+        <polyline points="4 17 10 11 4 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <line x1="12" x2="20" y1="19" y2="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-diff" viewBox="0 0 24 24">
+        <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M9 10h6M12 13V7M9 17h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-branch" viewBox="0 0 24 24">
+        <line x1="6" x2="6" y1="3" y2="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="18" cy="6" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
+        <circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M18 9a9 9 0 0 1-9 9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-shield" viewBox="0 0 24 24">
+        <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-shield-check" viewBox="0 0 24 24">
+        <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="m9 12 2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-search" viewBox="0 0 24 24">
+        <circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="m21 21-4.3-4.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ico-plus" viewBox="0 0 24 24">
+        <path d="M5 12h14M12 5v14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ico-send" viewBox="0 0 24 24">
+        <path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="m21.854 2.147-10.94 10.939" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ico-panel-right" viewBox="0 0 24 24">
+        <rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M15 3v18" fill="none" stroke="currentColor" stroke-width="2"/>
+      </symbol>
+      <symbol id="ico-queue" viewBox="0 0 24 24">
+        <path d="M10 12h11M10 18h11M10 6h11M4 10h2M4 6h1v4M6 18H4c0-1 2-2 2-3s-1-1.5-2-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-chevron" viewBox="0 0 24 24">
+        <path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ico-moon" viewBox="0 0 24 24">
+        <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ico-copy" viewBox="0 0 24 24">
+        <rect width="14" height="14" x="8" y="8" rx="2" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ico-github" viewBox="0 0 24 24">
+        <path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.4c.58.11.79-.25.79-.55v-2.16c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.55A11.5 11.5 0 0 0 12 .5Z"/>
+      </symbol>
+    </defs>
+  </svg>
 
   <header class="site-header">
     <div class="wrap header-inner">
       <div class="brand-group">
-        <a class="brand" href="#main"><img src="logo.svg" width="26" height="26" alt="">hisyocode</a>
-        <span class="ver-note" id="release-version">v0.8.64</span>
+        <a class="brand" href="#main">
+          <img src="logo.svg" width="26" height="26" alt="">
+          <span>hisyocode</span>
+        </a>
+        <a class="ver-note" id="release-version" href="https://github.com/coil398/hisyocode/releases/latest">v0.8.65</a>
       </div>
-      <nav aria-label="ページ内メニュー">
-        <a href="#features">できること</a>
+
+      <nav class="header-nav" aria-label="ページ内メニュー">
+        <a href="#capabilities">できること</a>
+        <a href="#themes">カラーセット</a>
         <a href="#providers">対応エージェント</a>
         <a href="#download">ダウンロード</a>
-        <a href="#faq">よくある質問</a>
-        <a href="https://github.com/coil398/hisyocode">GitHub</a>
+        <a href="#faq">FAQ</a>
       </nav>
+
+      <div class="header-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">
+          <span class="only-light">
+            <svg class="ui-icon" aria-hidden="true"><use href="#ico-moon"/></svg>
+            <span class="sr-only">ダーク表示に切り替え</span>
+          </span>
+          <span class="only-dark">
+            <svg class="ui-icon" aria-hidden="true"><use href="#ico-sun"/></svg>
+            <span class="sr-only">ライト表示に切り替え</span>
+          </span>
+        </button>
+        <a class="icon-btn" href="https://github.com/coil398/hisyocode" aria-label="GitHub リポジトリ">
+          <svg class="ui-icon" aria-hidden="true"><use href="#ico-github"/></svg>
+        </a>
+        <a class="header-cta" href="#download">導入する</a>
+      </div>
     </div>
   </header>
 
   <main id="main" tabindex="-1">
-    <section class="wrap hero">
+    <section class="wrap hero" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <h1 class="hero-title">複数のコーディングエージェントを、<br>1つのアプリで。</h1>
-        <p class="hero-lead">Claude Code、Codex、Antigravity などをまとめて使えるデスクトップアプリです。フォルダごとの会話管理、コマンド承認、内蔵ターミナル、Git の差分確認まで1画面で行えます。</p>
+        <p class="hero-kicker">
+          <span>Rust + GPUI ネイティブ</span>
+          <span aria-hidden="true">·</span>
+          <span>ローカル完結</span>
+          <span aria-hidden="true">·</span>
+          <span>MIT</span>
+        </p>
+        <h1 class="hero-title" id="hero-title">複数のエージェントを、<br>静かな司令塔に。</h1>
+        <p class="hero-lead">Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓へ。<br class="desktop-br">会話、承認、差分、内蔵ターミナル、使用量までローカル完結で操れる。</p>
+
         <div class="hero-actions">
-          <a id="primary-download" class="button" href="#download">ダウンロード<span aria-hidden="true">↓</span></a>
-          <button id="mac-download" class="button" type="button" disabled hidden>macOS 版は準備中</button>
-          <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a>
+          <a id="primary-download" class="button" href="#download">
+            <span>ダウンロード</span>
+            <span aria-hidden="true">↓</span>
+          </a>
+          <a class="button-secondary" href="https://github.com/coil398/hisyocode">
+            <svg class="ui-icon" aria-hidden="true"><use href="#ico-github"/></svg>
+            <span>GitHub で見る</span>
+          </a>
         </div>
+
         <div class="hero-meta">
-          <ul class="platform-links" aria-label="配布ファイル">
-            <li><a id="windows-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows（.zip）</a></li>
-            <li><a id="linux-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux（.tar.gz）</a></li>
-            <li id="mac-platform">macOS は準備中</li>
+          <ul class="platform-links" aria-label="配布ファイルと手順">
+            <li><a id="windows-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows (.zip)</a></li>
+            <li><a id="linux-download" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux (.tar.gz)</a></li>
+            <li id="mac-platform"><a href="#download" data-jump-os="macos">macOS (ソースビルド)</a></li>
+            <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a></li>
+            <li><a href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a></li>
           </ul>
-          <span class="checksum-note">SHA256SUMS を公開</span>
         </div>
+
+        <ul class="hero-agents" aria-label="対応するエージェント">
+          <li class="agent-pill">
+            <img src="providers/claude-color.svg" width="16" height="16" alt="">
+            <span>Claude Code</span>
+          </li>
+          <li class="agent-pill">
+            <img src="providers/codex-color.svg" width="16" height="16" alt="">
+            <span>Codex</span>
+          </li>
+          <li class="agent-pill">
+            <img src="providers/antigravity-color.svg" width="16" height="16" alt="">
+            <span>Antigravity</span>
+          </li>
+          <li class="agent-pill">
+            <svg class="provider-svg" width="16" height="16" aria-hidden="true"><use href="#brand-opencode"/></svg>
+            <span>OpenCode</span>
+          </li>
+          <li class="agent-pill">
+            <svg class="provider-svg" width="16" height="16" aria-hidden="true"><use href="#brand-cursor"/></svg>
+            <span>Cursor</span>
+          </li>
+          <li class="agent-pill">
+            <svg class="provider-svg" width="16" height="16" aria-hidden="true"><use href="#brand-devin"/></svg>
+            <span>Devin</span>
+          </li>
+          <li class="agent-pill">
+            <svg class="provider-svg" width="16" height="16" aria-hidden="true"><use href="#brand-grok"/></svg>
+            <span>Grok</span>
+          </li>
+          <li class="agent-pill">
+            <svg class="provider-svg" width="16" height="16" aria-hidden="true"><use href="#brand-hermes"/></svg>
+            <span>Hermes</span>
+          </li>
+        </ul>
       </div>
 
-      <figure class="hero-shot">
-        <a class="shot-frame" href="img/workspace.png">
-          <img src="img/workspace.png" width="960" height="720" fetchpriority="high" alt="hisyocode のメイン画面。左にワークスペースとスレッド一覧、右に会話と承認カードが表示されている。">
-        </a>
-      </figure>
+      <!-- 実機 0.8.64 の画面構造に基づくインタラクティブ・ライブアプリステージ -->
+      <section class="stage-wrap" aria-label="hisyocode 画面デモ">
+        <div class="app-stage" id="app-stage">
+          <!-- 左サイドバー -->
+          <aside class="app-sidebar" aria-label="ワークスペースとスレッド一覧デモ">
+            <div class="app-topbar app-topbar--side">
+              <span class="app-brand">
+                <img src="logo.svg" width="18" height="18" alt="">
+                <span>hisyocode</span>
+              </span>
+              <span class="app-mini-pill">
+                <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-plus"/></svg>
+              </span>
+              <span class="app-search-fake">
+                <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-search"/></svg>
+                <span>検索</span>
+              </span>
+              <span class="app-mini-text">設定</span>
+            </div>
+
+            <div class="side-section-head">
+              <span>ワークスペース</span>
+              <span class="side-count">3</span>
+            </div>
+
+            <div class="ws-group">
+              <div class="ws-title">
+                <span aria-hidden="true">▾</span>
+                <span>hisyocode</span>
+                <span class="ws-badge">main</span>
+              </div>
+
+              <div class="thread-list" role="tablist" aria-label="デモ用スレッド選択">
+                <button type="button" class="thread-item" role="tab" id="demo-tab-1" aria-selected="true" data-thread="auth">
+                  <span class="thread-row-top">
+                    <span class="thread-title">API 認証の整理</span>
+                    <span class="state-badge state-badge--warn" id="thread-auth-badge">
+                      <span class="state-dot" aria-hidden="true"></span>
+                      <span id="thread-auth-state">要対応</span>
+                    </span>
+                  </span>
+                  <span class="thread-row-sub">
+                    <img src="providers/claude-color.svg" width="12" height="12" alt="">
+                    <span>Claude · Opus 4.6</span>
+                  </span>
+                </button>
+
+                <button type="button" class="thread-item" role="tab" id="demo-tab-2" aria-selected="false" tabindex="-1" data-thread="tests">
+                  <span class="thread-row-top">
+                    <span class="thread-title">並列テストの高速化</span>
+                    <span class="state-badge state-badge--run">
+                      <span class="state-dot" aria-hidden="true"></span>
+                      <span>実行中</span>
+                    </span>
+                  </span>
+                  <span class="thread-row-sub">
+                    <img src="providers/codex-color.svg" width="12" height="12" alt="">
+                    <span>Codex · この PC</span>
+                  </span>
+                </button>
+
+                <button type="button" class="thread-item" role="tab" id="demo-tab-3" aria-selected="false" tabindex="-1" data-thread="wsl">
+                  <span class="thread-row-top">
+                    <span class="thread-title">WSL パス解決の修正</span>
+                    <span class="state-badge state-badge--done">
+                      <span class="state-dot" aria-hidden="true"></span>
+                      <span>完了</span>
+                    </span>
+                  </span>
+                  <span class="thread-row-sub">
+                    <img src="providers/antigravity-color.svg" width="12" height="12" alt="">
+                    <span>Antigravity · WSL2</span>
+                  </span>
+                  <span class="thread-child">
+                    <span class="thread-child-tree" aria-hidden="true">↳</span>
+                    <span>回帰テスト確認</span>
+                    <span class="thread-child-state">完了</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div class="side-footer">
+              <span>使用量 · 7日 $4.82</span>
+              <span>設定</span>
+            </div>
+          </aside>
+
+          <!-- 中央会話ペイン -->
+          <div class="app-main">
+            <div class="app-topbar app-topbar--main">
+              <div class="chat-head-meta">
+                <strong id="stage-thread-title">API 認証の整理</strong>
+                <span class="chat-head-sub" id="stage-thread-meta">Claude · この PC · hisyocode · main · 32%</span>
+              </div>
+              <div class="chat-head-controls">
+                <button type="button" class="app-chip-btn" id="stage-term-toggle" aria-expanded="false">
+                  <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-terminal"/></svg>
+                  <span>端末</span>
+                </button>
+                <span class="app-chip-btn app-chip-btn--static">
+                  <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-panel-right"/></svg>
+                  <span>右パネル</span>
+                </span>
+              </div>
+            </div>
+
+            <div class="chat-panels">
+              <!-- スレッド 1: Claude 承認待ち -->
+              <div class="chat-pane" role="tabpanel" id="demo-panel-1" aria-labelledby="demo-tab-1" tabindex="0">
+                <div class="chat-scroll">
+                  <div class="msg-user">
+                    <span class="msg-meta">あなた · ここから編集 · 引用</span>
+                    <p>古い資格情報の読み込みを外して、公式 CLI ログインだけを使う形へ整理してください。</p>
+                  </div>
+
+                  <div class="work-summary">
+                    <span class="work-caret" aria-hidden="true">▸</span>
+                    <span>作業 · 思考とツール 3 件（ファイル読込 2 · テスト 1）</span>
+                  </div>
+
+                  <div class="msg-assistant">
+                    <span class="msg-meta">アシスタント</span>
+                    <p>認証経路を公式 CLI ログインと環境変数のみに統一しました。変更内容の最終差分を確認します。</p>
+                  </div>
+
+                  <!-- リアルな承認カード -->
+                  <div class="approval-card" id="demo-approval-card">
+                    <div class="approval-head">
+                      <span class="approval-title">承認</span>
+                      <span class="approval-note" id="demo-approval-status" aria-live="polite">実行前の確認待ち</span>
+                    </div>
+                    <div class="approval-cmd">
+                      <span class="approval-cmd-kind">コマンド</span>
+                      <code>git diff --stat crates/core/src/auth.rs</code>
+                    </div>
+                    <div class="approval-actions" id="demo-approval-actions">
+                      <button type="button" class="appr-btn appr-btn--danger" data-approve="deny">拒否 <kbd>Ctrl+Backspace</kbd></button>
+                      <button type="button" class="appr-btn appr-btn--ghost" data-approve="session">このセッションで許可 <kbd>Ctrl+Shift+Y</kbd></button>
+                      <button type="button" class="appr-btn appr-btn--primary" data-approve="once">今回のみ <kbd>Ctrl+Y</kbd></button>
+                    </div>
+                    <div class="approval-done" id="demo-approval-done" hidden>
+                      <span id="demo-approval-result">許可してコマンドを実行しました。</span>
+                      <button type="button" class="appr-reset" id="demo-approval-reset">体験を戻す</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- スレッド 2: Codex 実行中 -->
+              <div class="chat-pane" role="tabpanel" id="demo-panel-2" aria-labelledby="demo-tab-2" hidden="until-found">
+                <div class="chat-scroll">
+                  <div class="msg-user">
+                    <span class="msg-meta">あなた · 引用</span>
+                    <p>workspace 全体のテストを並列で回して、遅い統合テストを切り分けてください。</p>
+                  </div>
+
+                  <div class="work-summary work-summary--active">
+                    <span class="work-pulse" aria-hidden="true"></span>
+                    <span>作業中 · コマンド <code>cargo test --workspace</code> · 00:18</span>
+                  </div>
+
+                  <div class="msg-assistant">
+                    <span class="msg-meta">アシスタント</span>
+                    <p>一時ホームのロック競合を外し、スレッド別に分離しました。全 142 件を再実行しています。</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- スレッド 3: Antigravity + 子スレッド -->
+              <div class="chat-pane" role="tabpanel" id="demo-panel-3" aria-labelledby="demo-tab-3" hidden="until-found">
+                <div class="chat-scroll">
+                  <div class="msg-user">
+                    <span class="msg-meta">あなた · 引用</span>
+                    <p>WSL2 の作業フォルダから Windows 側パスが混ざる問題を直して、回帰テストも回してください。</p>
+                  </div>
+
+                  <div class="work-summary">
+                    <span class="work-caret" aria-hidden="true">▸</span>
+                    <span>作業 · 思考とツール 5 件 · 子スレッド 1 件完了</span>
+                  </div>
+
+                  <div class="msg-assistant">
+                    <span class="msg-meta">アシスタント</span>
+                    <p>ディストロ単位で UNC 変換をスキップするよう修正し、子スレッドの回帰テストもすべて通りました。</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 内蔵ターミナルドロワー（>_ ボタンでトグル） -->
+            <div class="stage-terminal" id="stage-terminal" hidden>
+              <div class="stage-term-bar">
+                <span class="stage-term-tab">hisyocode · bash</span>
+                <span class="stage-term-hint">端末抜粋を入力欄へ追加可</span>
+              </div>
+              <pre class="stage-term-log"><code>$ git status --short
+ M crates/core/src/auth.rs
+$ cargo test -p hisyocode-core --locked
+test result: ok. 84 passed; 0 failed</code></pre>
+            </div>
+
+            <!-- 入力欄 -->
+            <div class="stage-composer">
+              <div class="composer-input-row">
+                <span class="composer-placeholder">指示や質問を入力…（Enter で送信 · / や $ で補完）</span>
+              </div>
+              <div class="composer-bottom">
+                <div class="composer-left">
+                  <span class="app-mini-pill">+</span>
+                  <span class="branch-chip">
+                    <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-branch"/></svg>
+                    <span>main · 変更 2 件</span>
+                  </span>
+                </div>
+                <div class="composer-right">
+                  <span class="model-chip" id="stage-model-chip">
+                    <img src="providers/claude-color.svg" width="13" height="13" alt="">
+                    <span>Claude · Opus 4.6</span>
+                  </span>
+                  <span class="perm-chip">
+                    <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-shield"/></svg>
+                    <span>毎回確認</span>
+                  </span>
+                  <span class="app-mini-pill" title="キュー">
+                    <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-queue"/></svg>
+                  </span>
+                  <span class="send-chip" aria-hidden="true">
+                    <svg class="ui-icon-xs"><use href="#ico-send"/></svg>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右パネル -->
+          <aside class="app-right-panel" aria-label="右パネルのデモ">
+            <div class="right-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="右パネルの切り替え">
+              <button type="button" role="tab" id="rp-tab-diff" aria-selected="true" focusgroupstart>差分</button>
+              <button type="button" role="tab" id="rp-tab-files" aria-selected="false">ファイル</button>
+              <button type="button" role="tab" id="rp-tab-pr" aria-selected="false">PR</button>
+              <button type="button" role="tab" id="rp-tab-sub" aria-selected="false">子</button>
+            </div>
+
+            <div class="right-panels">
+              <div class="right-panel-body" role="tabpanel" id="rp-panel-diff" aria-labelledby="rp-tab-diff" tabindex="0">
+                <div class="rp-card">
+                  <div class="rp-file-head">
+                    <span>crates/core/src/auth.rs</span>
+                    <span class="diff-stat"><span class="diff-add">+14</span> <span class="diff-del">-22</span></span>
+                  </div>
+                  <div class="diff-code" aria-label="差分表示">
+                    <div class="diff-line diff-line--del"><span>-</span><code>read_external_credentials();</code></div>
+                    <div class="diff-line diff-line--add"><span>+</span><code>let cli = OfficialCli::detect()?;</code></div>
+                    <div class="diff-line diff-line--add"><span>+</span><code>cli.verify_env_or_login()</code></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="right-panel-body" role="tabpanel" id="rp-panel-files" aria-labelledby="rp-tab-files" hidden="until-found">
+                <div class="rp-card">
+                  <ul class="file-tree">
+                    <li><span>crates/core/src/auth.rs</span><span class="git-m">M</span></li>
+                    <li><span>crates/core/src/skills.rs</span><span></span></li>
+                    <li><span>crates/app-gpui/src/theme.rs</span><span></span></li>
+                    <li><span>crates/app-gpui/src/root.rs</span><span class="git-m">M</span></li>
+                    <li><span>docs/index.html</span><span class="git-a">A</span></li>
+                  </ul>
+                </div>
+              </div>
+
+              <div class="right-panel-body" role="tabpanel" id="rp-panel-pr" aria-labelledby="rp-tab-pr" hidden="until-found">
+                <div class="rp-card">
+                  <div class="rp-pr-head">
+                    <strong>#142 認証経路を公式 CLI へ統一</strong>
+                    <span class="state-badge state-badge--done">チェック通過 4/4</span>
+                  </div>
+                  <p class="rp-pr-desc">変更 3 ファイル · レビューコメント 2 件をスレッド下書きへ取り込み可能。</p>
+                </div>
+              </div>
+
+              <div class="right-panel-body" role="tabpanel" id="rp-panel-sub" aria-labelledby="rp-tab-sub" hidden="until-found">
+                <div class="rp-card">
+                  <div class="rp-sub-row">
+                    <span>回帰テスト確認</span>
+                    <span class="state-badge state-badge--done">完了 · 00:41</span>
+                  </div>
+                  <p class="rp-pr-desc">Antigravity · ステップ 7 · 84 件すべて成功</p>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- ステージ直下のライブカラーセット試着バー -->
+        <div class="stage-bar" role="group" aria-label="カラーセットの試着">
+          <span class="stage-bar-label">ページと画面の配色を試す</span>
+          <div class="preset-pills">
+            <button type="button" class="preset-pill" data-set-preset="default" aria-pressed="true">
+              <span class="swatch swatch--default" aria-hidden="true"></span>
+              <span>標準</span>
+            </button>
+            <button type="button" class="preset-pill" data-set-preset="claude" aria-pressed="false">
+              <span class="swatch swatch--claude" aria-hidden="true"></span>
+              <span>Claude</span>
+            </button>
+            <button type="button" class="preset-pill" data-set-preset="codex" aria-pressed="false">
+              <span class="swatch swatch--codex" aria-hidden="true"></span>
+              <span>Codex</span>
+            </button>
+            <button type="button" class="preset-pill" data-set-preset="antigravity" aria-pressed="false">
+              <span class="swatch swatch--antigravity" aria-hidden="true"></span>
+              <span>Antigravity</span>
+            </button>
+            <button type="button" class="preset-pill" data-set-preset="grok" aria-pressed="false">
+              <span class="swatch swatch--grok" aria-hidden="true"></span>
+              <span>Grok</span>
+            </button>
+          </div>
+          <button type="button" class="stage-mode-btn" data-toggle-theme>
+            <span class="only-light">ダークで確認</span>
+            <span class="only-dark">ライトで確認</span>
+          </button>
+        </div>
+      </section>
 
       <dl class="facts">
         <div class="fact-item">
+          <dt>描画エンジン</dt>
+          <dd>Rust + GPUI ネイティブ</dd>
+        </div>
+        <div class="fact-item">
           <dt>対応エージェント</dt>
-          <dd>公式 CLI 7 種類</dd>
+          <dd>公式 CLI 7 種類 + Hermes</dd>
         </div>
         <div class="fact-item">
-          <dt>実行環境</dt>
-          <dd>ローカル / WSL / 他の PC</dd>
+          <dt>実行場所</dt>
+          <dd>ローカル / WSL / 他 PC</dd>
         </div>
         <div class="fact-item">
-          <dt>認証</dt>
-          <dd>公式 CLI ログイン / API キー</dd>
-        </div>
-        <div class="fact-item">
-          <dt>データ保存</dt>
-          <dd>ローカルのみ（送信なし）</dd>
+          <dt>保存とプライバシー</dt>
+          <dd>ローカル完結・送信なし</dd>
         </div>
       </dl>
     </section>
 
-    <section class="wrap section" id="features" aria-labelledby="features-title">
+    <!-- 機能ディープダイブ -->
+    <section class="wrap section" id="capabilities" aria-labelledby="capabilities-title">
       <div class="section-head">
-        <h2 id="features-title">できること</h2>
-        <p>複数のエージェントを並行して動かしながら、会話の確認や承認、Git の差分チェックをまとめて行えます。</p>
+        <h2 id="capabilities-title">複数の並列作業を、破綻なく束ねる。</h2>
+        <p>スレッドの状態管理から、モデル選択・承認・差分・使用量・他 PC 連携まで、開発のリズムを止めない道具を一画面に揃えた。</p>
       </div>
 
-      <div class="pillars">
-        <div class="pillar">
-          <h3>フォルダごとに管理</h3>
-          <p>よく使うフォルダをワークスペースとして登録できます。ローカル、WSL、接続した別の PC から作業場所を選べます。</p>
+      <!-- 章 1: モデル・思考量・承認方法（インタラクティブ 3 列ピッカー） -->
+      <article class="feature-split">
+        <div class="feature-copy">
+          <p class="feature-eyebrow">モデルと思考量 · 4 段階承認</p>
+          <h3>切り替えも、許可の粒度も、<br>同じ手触りで揃う。</h3>
+          <p>プロバイダー、モデル、思考量を 3 列ピッカーから選び、よく使う組み合わせは <code>Ctrl+1〜9</code> で即呼び出し。プロバイダーごとの承認方法も、4 つの基準で同じ感覚のまま選べる。</p>
+          <ul class="feature-list">
+            <li><strong>キューと割り込み送信</strong>：作業中の追加指示はキューに溜めるか、対応プロバイダーへ即割り込み</li>
+            <li><strong>フォークと巻き戻し</strong>：Claude Code と Codex で履歴を引き継いだ分岐やターン編集に対応</li>
+            <li><strong>日本語 IME 最適化</strong>：変換確定の Enter や取消の Esc で誤送信しない全 OS 対応入力欄</li>
+          </ul>
         </div>
-        <div class="pillar">
-          <h3>承認待ちをまとめて確認</h3>
-          <p>承認や質問があるスレッドは一覧の「要対応」に集まります。実行されるコマンドを確認して、その場で許可・拒否できます。</p>
+
+        <div class="picker-demo" aria-label="モデル選択と承認方法の体験">
+          <div class="picker-cols">
+            <div class="picker-col">
+              <div class="picker-col-head">この PC</div>
+              <div class="picker-prov-list" role="group" aria-label="プロバイダー選択">
+                <button type="button" class="picker-prov" data-pick-provider="claude" aria-pressed="true">
+                  <img src="providers/claude-color.svg" width="14" height="14" alt="">
+                  <span>Claude</span>
+                </button>
+                <button type="button" class="picker-prov" data-pick-provider="codex" aria-pressed="false">
+                  <img src="providers/codex-color.svg" width="14" height="14" alt="">
+                  <span>Codex</span>
+                </button>
+                <button type="button" class="picker-prov" data-pick-provider="antigravity" aria-pressed="false">
+                  <img src="providers/antigravity-color.svg" width="14" height="14" alt="">
+                  <span>Antigravity</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="picker-col picker-col--models">
+              <div class="picker-col-head">モデル</div>
+              <ul class="picker-models" id="picker-models-list">
+                <li class="is-default"><span>Claude Opus 4.6</span><span>既定 · Ctrl+1</span></li>
+                <li><span>Claude Sonnet 4.6</span><span>Ctrl+2</span></li>
+                <li><span>Claude Haiku 4.5</span><span>Ctrl+3</span></li>
+              </ul>
+            </div>
+
+            <div class="picker-col">
+              <div class="picker-col-head">思考量</div>
+              <ul class="picker-efforts" id="picker-efforts-list">
+                <li><span>low</span></li>
+                <li><span>medium</span></li>
+                <li class="is-default"><span>high</span><span>既定</span></li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="picker-perm-bar">
+            <div class="picker-perm-head">
+              <span>承認方法</span>
+              <span class="picker-perm-desc" id="picker-perm-desc">すべての編集とコマンドを実行前に確認します。</span>
+            </div>
+            <div class="picker-perm-btns" role="group" aria-label="承認方法の切り替え">
+              <button type="button" class="perm-pill" data-pick-perm="ask" aria-pressed="true">毎回確認</button>
+              <button type="button" class="perm-pill" data-pick-perm="edit" aria-pressed="false">編集のみ自動</button>
+              <button type="button" class="perm-pill" data-pick-perm="auto" aria-pressed="false">フォルダ内自動</button>
+              <button type="button" class="perm-pill" data-pick-perm="bypass" aria-pressed="false">確認なし</button>
+            </div>
+          </div>
         </div>
-        <div class="pillar">
-          <h3>フォークと巻き戻し</h3>
-          <p>Claude Code と Codex では、履歴を引き継いだフォークや直前ターンの巻き戻しができます（ファイルの変更は別管理）。</p>
-        </div>
+      </article>
+
+      <!-- 章 2: 非対称ベント（周辺パネル + キーボード中心操作） -->
+      <div class="bento-grid">
+        <article class="bento-card bento-card--wide">
+          <div class="bento-copy">
+            <p class="feature-eyebrow">右パネル · Worktree · GitHub</p>
+            <h3>会話の隣に、作業の全貌を置く。</h3>
+            <p>ファイル一覧、行単位の差分とレビューコメント、内蔵ターミナル、ブランチ切替・worktree 作成、<code>gh</code> 連携の Issue / PR / Actions 再実行まで、別の窓を開かず完結する。</p>
+          </div>
+          <div class="bento-visual bento-visual--panels">
+            <div class="mini-panel">
+              <div class="mini-panel-title">
+                <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-diff"/></svg>
+                <span>ターン差分 · ブランチ比較</span>
+              </div>
+              <p class="mini-panel-body">編集箇所に <code>path:行</code> コメントを残してレビュー案内を生成。</p>
+            </div>
+            <div class="mini-panel">
+              <div class="mini-panel-title">
+                <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-branch"/></svg>
+                <span>GitHub Issue · PR · Actions</span>
+              </div>
+              <p class="mini-panel-body">Issue からスレッド起票、PR チェック監視、失敗ジョブのその場再実行。</p>
+            </div>
+            <div class="mini-panel">
+              <div class="mini-panel-title">
+                <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-terminal"/></svg>
+                <span>内蔵ターミナル</span>
+              </div>
+              <p class="mini-panel-body">WSL2 や作業フォルダ直結シェルを常駐し、出力の末尾を会話へ抜粋。</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card">
+          <div class="bento-copy">
+            <p class="feature-eyebrow">キーボード中心</p>
+            <h3>手を離さず捌く。</h3>
+            <p>検索も承認も端末も、よく使う操作はキーひとつで届く。</p>
+          </div>
+          <dl class="kbd-list">
+            <div class="kbd-row">
+              <dt>コマンドパレット</dt>
+              <dd><kbd>Ctrl</kbd><kbd>K</kbd></dd>
+            </div>
+            <div class="kbd-row">
+              <dt>新規スレッド</dt>
+              <dd><kbd>Ctrl</kbd><kbd>N</kbd></dd>
+            </div>
+            <div class="kbd-row">
+              <dt>今回のみ承認</dt>
+              <dd><kbd>Ctrl</kbd><kbd>Y</kbd></dd>
+            </div>
+            <div class="kbd-row">
+              <dt>セッション許可</dt>
+              <dd><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Y</kbd></dd>
+            </div>
+            <div class="kbd-row">
+              <dt>内蔵ターミナル</dt>
+              <dd><kbd>Ctrl</kbd><kbd>`</kbd></dd>
+            </div>
+            <div class="kbd-row">
+              <dt>ファイルパネル</dt>
+              <dd><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd></dd>
+            </div>
+          </dl>
+        </article>
       </div>
 
-      <div class="showcase">
-        <article class="showcase-row">
-          <div class="showcase-text">
-            <h3>モデルと思考量を切り替え</h3>
-            <p>プロバイダー、モデル、思考量を1つのメニューから選べます。画像やファイルの添付にも対応しています。</p>
-          </div>
-          <a class="shot-frame" href="img/model.png">
-            <img src="img/model.png" width="960" height="720" loading="lazy" decoding="async" alt="モデル選択画面。左にプロバイダー、中央にモデル、右に思考量の選択肢。">
-          </a>
-        </article>
+      <!-- 章 3: 使用量と利用枠 -->
+      <article class="feature-split feature-split--reverse">
+        <div class="feature-copy">
+          <p class="feature-eyebrow">使用量 · リミット</p>
+          <h3>消費ペースも残り枠も、<br>場所をまたいで見える。</h3>
+          <p>直近 7 日・30 日の入力・キャッシュ・出力トークンと概算コストを、プロバイダーやワークスペース別に集計。この PC・WSL2・つないだ PC ごとの 5 時間枠・週間枠とリセット時刻まで一目で追える。</p>
+        </div>
 
-        <article class="showcase-row showcase-row--reverse">
-          <div class="showcase-text">
-            <h3>内蔵ターミナルとファイル一覧</h3>
-            <p>会話の下に作業フォルダのシェルを開けます。右パネルでファイルの中身を確認し、パスをそのまま入力欄へ追加できます。</p>
+        <div class="usage-card" aria-label="使用量とリミットのプレビュー">
+          <div class="usage-top">
+            <div>
+              <span class="usage-k">直近 7 日合計</span>
+              <strong class="usage-v">18.4M tokens · $14.60 概算</strong>
+            </div>
+            <span class="usage-legend">
+              <span><i class="leg-dot leg-dot--in"></i>入力</span>
+              <span><i class="leg-dot leg-dot--cache"></i>キャッシュ</span>
+              <span><i class="leg-dot leg-dot--out"></i>出力</span>
+            </span>
           </div>
-          <a class="shot-frame" href="img/terminal-files.png">
-            <img src="img/terminal-files.png" width="960" height="720" loading="lazy" decoding="async" alt="会話の下にプロジェクトの端末、右にファイル一覧を開いた画面。">
-          </a>
-        </article>
 
-        <article class="showcase-row">
-          <div class="showcase-text">
-            <h3>Git 差分とブランチ切替</h3>
-            <p>右パネルの「差分」でファイルごとの変更行を確認できます。入力欄の下からブランチを切り替えることもできます。</p>
+          <div class="usage-bars" aria-hidden="true">
+            <div class="u-bar-col"><div class="u-bar"><em style="height:12%"></em><span style="height:34%"></span><i style="height:22%"></i></div><small>月</small></div>
+            <div class="u-bar-col"><div class="u-bar"><em style="height:16%"></em><span style="height:44%"></span><i style="height:28%"></i></div><small>火</small></div>
+            <div class="u-bar-col"><div class="u-bar"><em style="height:10%"></em><span style="height:28%"></span><i style="height:18%"></i></div><small>水</small></div>
+            <div class="u-bar-col"><div class="u-bar"><em style="height:20%"></em><span style="height:48%"></span><i style="height:30%"></i></div><small>木</small></div>
+            <div class="u-bar-col"><div class="u-bar"><em style="height:15%"></em><span style="height:42%"></span><i style="height:26%"></i></div><small>金</small></div>
+            <div class="u-bar-col"><div class="u-bar"><em style="height:13%"></em><span style="height:36%"></span><i style="height:22%"></i></div><small>土</small></div>
+            <div class="u-bar-col"><div class="u-bar"><em style="height:18%"></em><span style="height:50%"></span><i style="height:30%"></i></div><small>日</small></div>
           </div>
-          <a class="shot-frame" href="img/diff.png">
-            <img src="img/diff.png" width="960" height="720" loading="lazy" decoding="async" alt="右の差分パネルに README.md の変更前後の行が並ぶ画面。">
-          </a>
-        </article>
 
-        <article class="showcase-row showcase-row--reverse">
-          <div class="showcase-text">
-            <h3>CLI のログインとアップデート</h3>
-            <p>設定画面で各 CLI の導入状況、バージョン、ログイン状態を確認できます。ログインや更新もアプリ内の端末から実行できます。</p>
+          <div class="limit-list">
+            <div class="limit-row">
+              <div class="limit-meta">
+                <span>Claude · この PC（5 時間枠）</span>
+                <span>42% · リセットまで 2時間18分</span>
+              </div>
+              <div class="limit-track"><span style="width: 42%"></span></div>
+            </div>
+            <div class="limit-row">
+              <div class="limit-meta">
+                <span>Codex · WSL2 Ubuntu（週間枠）</span>
+                <span>28% · リセットまで 4日</span>
+              </div>
+              <div class="limit-track"><span style="width: 28%"></span></div>
+            </div>
+            <div class="limit-row">
+              <div class="limit-meta">
+                <span>Antigravity · Gemini / Claude（5 時間枠）</span>
+                <span>61% · リセットまで 1時間05分</span>
+              </div>
+              <div class="limit-track"><span style="width: 61%"></span></div>
+            </div>
           </div>
-          <a class="shot-frame" href="img/providers.png">
-            <img src="img/providers.png" width="960" height="720" loading="lazy" decoding="async" alt="設定の「プロバイダー」。各 CLI の導入状況とログイン状態が並ぶ。">
-          </a>
-        </article>
+        </div>
+      </article>
+
+      <!-- 章 4: ローカルを超えた連携（WSL / 他 PC / スマホ / MCP） -->
+      <article class="topology-band">
+        <div class="topology-head">
+          <p class="feature-eyebrow">1 台の枠を超える</p>
+          <h3>ローカルも、WSL も、別 PC も、スマホも。<br>そして他のエージェントからも。</h3>
+          <p>内蔵サーバーとブリッジで離れた場所のエージェントも同じ一覧に並び、承認操作までそのまま届く。</p>
+        </div>
+
+        <div class="topology-grid">
+          <div class="topo-node">
+            <h4>この PC &amp; WSL2</h4>
+            <p>Windows 版と WSL ディストロ内の公式 CLI を自動で判別し、1 つのサイドバーに混在表示。</p>
+          </div>
+          <div class="topo-node topo-node--core">
+            <div class="topo-core-mark">
+              <img src="logo.svg" width="22" height="22" alt="">
+              <strong>hisyocode</strong>
+            </div>
+            <p>ローカル状態・履歴 <code>~/.hisyocode</code> と <code>hisyocode-server</code> が仲介。</p>
+          </div>
+          <div class="topo-node">
+            <h4>他の PC（LAN / Tailscale）</h4>
+            <p>共有 URL で別マシンを接続。会話の確認だけでなく、送信・中断・許可も手元から届く。</p>
+          </div>
+          <div class="topo-node">
+            <h4>スマホ Web（QR ペアリング）</h4>
+            <p>設定の QR を読むだけでブラウザから進行確認、メッセージ送信、承認応答に対応。</p>
+          </div>
+          <div class="topo-node">
+            <h4>外部 MCP クライアント</h4>
+            <p>OAuth または 30 日トークンで連携。「読み取りのみ / 監督 / 全権」の 3 段階権限を制御。</p>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- 5 カラーセット体験セクション -->
+    <section class="section-band" id="themes" aria-labelledby="themes-title">
+      <div class="wrap section">
+        <div class="section-head">
+          <h2 id="themes-title">長時間開いていても疲れない、5 つのカラーセット。</h2>
+          <p>無彩色 95% の面階調をベースに、控えめなアクセントだけを操作点へ配した設計。ダーク／ライト双方で WCAG 2.1 AA のコントラスト基準を満たす。押すとページ全体の配色に切り替わる。</p>
+        </div>
+
+        <div class="theme-cards" role="group" aria-label="カラーセットの選択">
+          <button type="button" class="theme-card" data-set-preset="default" aria-pressed="true">
+            <div class="theme-swatches" aria-hidden="true">
+              <span style="background:#16171A"></span>
+              <span style="background:#1B1C20"></span>
+              <span style="background:#212328"></span>
+              <span style="background:#7FA8DC"></span>
+            </div>
+            <div class="theme-card-text">
+              <strong>標準</strong>
+              <span>スレート · インクブルー</span>
+            </div>
+          </button>
+
+          <button type="button" class="theme-card" data-set-preset="claude" aria-pressed="false">
+            <div class="theme-swatches" aria-hidden="true">
+              <span style="background:#181614"></span>
+              <span style="background:#1F1C19"></span>
+              <span style="background:#26221F"></span>
+              <span style="background:#E68F6E"></span>
+            </div>
+            <div class="theme-card-text">
+              <strong>Claude</strong>
+              <span>ウォーム · テラコッタ</span>
+            </div>
+          </button>
+
+          <button type="button" class="theme-card" data-set-preset="codex" aria-pressed="false">
+            <div class="theme-swatches" aria-hidden="true">
+              <span style="background:#121318"></span>
+              <span style="background:#17181E"></span>
+              <span style="background:#1D1F27"></span>
+              <span style="background:#8EA4FF"></span>
+            </div>
+            <div class="theme-card-text">
+              <strong>Codex</strong>
+              <span>ディープ · コバルト</span>
+            </div>
+          </button>
+
+          <button type="button" class="theme-card" data-set-preset="antigravity" aria-pressed="false">
+            <div class="theme-swatches" aria-hidden="true">
+              <span style="background:#11151E"></span>
+              <span style="background:#151B26"></span>
+              <span style="background:#1B2230"></span>
+              <span style="background:#75B0FF"></span>
+            </div>
+            <div class="theme-card-text">
+              <strong>Antigravity</strong>
+              <span>ネイビー · クリアブルー</span>
+            </div>
+          </button>
+
+          <button type="button" class="theme-card" data-set-preset="grok" aria-pressed="false">
+            <div class="theme-swatches" aria-hidden="true">
+              <span style="background:#111112"></span>
+              <span style="background:#161618"></span>
+              <span style="background:#1D1D20"></span>
+              <span style="background:#E4E6EB"></span>
+            </div>
+            <div class="theme-card-text">
+              <strong>Grok</strong>
+              <span>モノクロ · シルバー</span>
+            </div>
+          </button>
+        </div>
       </div>
     </section>
 
-    <section class="provider-band" id="providers" aria-labelledby="providers-title">
-      <div class="wrap section providers-layout">
+    <!-- 対応エージェント一覧 -->
+    <section class="wrap section" id="providers" aria-labelledby="providers-title">
+      <div class="providers-layout">
         <div class="providers-intro">
           <h2 id="providers-title">対応エージェント</h2>
-          <p>各プロバイダーの公式 CLI でログインして使います（一部は環境変数の API キーにも対応）。他ツールの認証ファイルを読み込むことはありません。</p>
+          <p>各プロバイダーの公式 CLI でログインして使う（一部は環境変数の API キーにも対応）。アプリ内の設定画面から導入状態やログイン確認、CLI の更新も実行できる。</p>
+          <p class="providers-trust">
+            <svg class="ui-icon" aria-hidden="true"><use href="#ico-shield-check"/></svg>
+            <span>他ツールの認証ファイルを読み込んだり収集したりすることは一切ない。</span>
+          </p>
         </div>
+
         <dl class="provider-list">
           <div class="provider-item">
-            <dt>Claude Code</dt>
-            <dd>公式 CLI / フォーク・巻き戻し対応</dd>
+            <dt>
+              <img src="providers/claude-color.svg" width="18" height="18" alt="">
+              <span>Claude Code</span>
+            </dt>
+            <dd>公式 CLI / フォーク・巻き戻し・4 段階承認</dd>
           </div>
           <div class="provider-item">
-            <dt>Codex</dt>
-            <dd>公式 CLI / フォーク・巻き戻し・割り込み送信対応</dd>
+            <dt>
+              <img src="providers/codex-color.svg" width="18" height="18" alt="">
+              <span>Codex</span>
+            </dt>
+            <dd>公式 CLI / フォーク・巻き戻し・割り込み送信・4 段階承認</dd>
           </div>
           <div class="provider-item">
-            <dt>OpenCode</dt>
+            <dt>
+              <img src="providers/antigravity-color.svg" width="18" height="18" alt="">
+              <span>Antigravity</span>
+            </dt>
+            <dd>公式 CLI（ACP）/ 割り込み送信・子スレッド表示・4 段階承認</dd>
+          </div>
+          <div class="provider-item">
+            <dt>
+              <svg class="provider-svg" width="18" height="18" aria-hidden="true"><use href="#brand-opencode"/></svg>
+              <span>OpenCode</span>
+            </dt>
+            <dd>公式 CLI（ACP）/ セッション自動再接続</dd>
+          </div>
+          <div class="provider-item">
+            <dt>
+              <svg class="provider-svg" width="18" height="18" aria-hidden="true"><use href="#brand-cursor"/></svg>
+              <span>Cursor</span>
+            </dt>
+            <dd>公式 CLI（ACP）/ 追加フォルダ指定</dd>
+          </div>
+          <div class="provider-item">
+            <dt>
+              <svg class="provider-svg" width="18" height="18" aria-hidden="true"><use href="#brand-devin"/></svg>
+              <span>Devin</span>
+            </dt>
             <dd>公式 CLI（ACP）</dd>
           </div>
           <div class="provider-item">
-            <dt>Antigravity</dt>
-            <dd>公式 CLI（ACP）/ 割り込み送信・子スレッド表示対応</dd>
+            <dt>
+              <svg class="provider-svg" width="18" height="18" aria-hidden="true"><use href="#brand-grok"/></svg>
+              <span>Grok</span>
+            </dt>
+            <dd>公式 CLI（ACP）/ <code>XAI_API_KEY</code> 対応</dd>
           </div>
           <div class="provider-item">
-            <dt>Cursor</dt>
-            <dd>公式 CLI（ACP）</dd>
-          </div>
-          <div class="provider-item">
-            <dt>Devin</dt>
-            <dd>公式 CLI（ACP）</dd>
-          </div>
-          <div class="provider-item">
-            <dt>Grok</dt>
-            <dd>公式 CLI（ACP）</dd>
+            <dt>
+              <svg class="provider-svg" width="18" height="18" aria-hidden="true"><use href="#brand-hermes"/></svg>
+              <span>Hermes</span>
+            </dt>
+            <dd>SSH ゲートウェイ接続 / 履歴閲覧・継続送信</dd>
           </div>
         </dl>
       </div>
     </section>
 
-    <div class="wrap">
-      <section class="section" id="download" aria-labelledby="download-title">
-        <div class="section-head">
-          <h2 id="download-title">ダウンロード</h2>
-          <p>アーカイブを展開して起動するだけで使えます。アップデートもアプリ内から行えます。</p>
+    <!-- ローカル完結・安心の原則 -->
+    <section class="section-band section-band--subtle" aria-label="設計上の約束">
+      <div class="wrap trust-strip">
+        <div class="trust-item">
+          <strong>テレメトリ 0</strong>
+          <p>アプリ本体にもこのページにも利用計測や外部トラッカーはない。</p>
+        </div>
+        <div class="trust-item">
+          <strong>ローカル保存のみ</strong>
+          <p>履歴・添付画像・設定はすべて <code>~/.hisyocode</code> に保存。</p>
+        </div>
+        <div class="trust-item">
+          <strong>検証付きアップデート</strong>
+          <p>配布版は <code>SHA256SUMS</code> を公開。アプリ内更新でも検証して差し替える。</p>
+        </div>
+        <div class="trust-item">
+          <strong>MIT オープンソース</strong>
+          <p>全コードを GitHub で公開。ビルド手順と動作要件も透明に開示。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ダウンロード & 導入 -->
+    <section class="wrap section" id="download" aria-labelledby="download-title">
+      <div class="section-head">
+        <h2 id="download-title">ダウンロードと導入</h2>
+        <p>アーカイブを展開してそのまま起動できる。Windows・Linux 配布版はアプリ内からの自動更新にも対応している。</p>
+      </div>
+
+      <div class="os-tabs">
+        <div class="os-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="OS ごとの導入手順">
+          <button type="button" role="tab" id="os-tab-windows" aria-selected="true" data-os-tab="windows" focusgroupstart>Windows (x86_64)</button>
+          <button type="button" role="tab" id="os-tab-linux" aria-selected="false" data-os-tab="linux">Linux (x86_64)</button>
+          <button type="button" role="tab" id="os-tab-macos" aria-selected="false" data-os-tab="macos">macOS (ビルド)</button>
         </div>
 
-        <div class="install-grid">
-          <article class="install">
-            <div class="install-head">
-              <h3>Windows</h3>
-              <span>x86_64 .zip</span>
+        <div class="os-panels">
+          <div class="os-panel" role="tabpanel" id="os-panel-windows" aria-labelledby="os-tab-windows" tabindex="0">
+            <div class="install-box">
+              <div class="install-head">
+                <div>
+                  <h3>Windows 版をダウンロード</h3>
+                  <p><code>hisyocode-windows-x86_64.zip</code> — 展開して <code>hisyocode.exe</code> を実行するだけ。WSL なしでも単体で動く。</p>
+                </div>
+                <a class="button" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows 版 (.zip) ↓</a>
+              </div>
+              <ol class="install-steps">
+                <li>ダウンロードした <code>.zip</code> を任意のフォルダへ展開します。</li>
+                <li><code>hisyocode.exe</code> を起動します（初回は未署名のため SmartScreen が出ることがあります。<a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a> を確認のうえ「詳細情報」→「実行」で起動できます）。</li>
+                <li>Windows 側の公式 CLI に加え、同じ画面で WSL2 ディストロ内の CLI やフォルダも扱えます。</li>
+              </ol>
             </div>
-            <ol>
-              <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows 版（.zip）</a>を展開します。</li>
-              <li><code>hisyocode.exe</code> を起動します。</li>
-            </ol>
-            <p>実行ファイルは未署名のため SmartScreen の警告が出ることがあります。<a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a> を確認のうえ、「詳細情報」から実行してください。WSL は必要な場合のみ利用できます。</p>
-          </article>
-
-          <article class="install">
-            <div class="install-head">
-              <h3>Linux</h3>
-              <span>x86_64 .tar.gz</span>
-            </div>
-            <ol>
-              <li>X11、<code>libxkbcommon-x11</code>、Vulkan ドライバーを用意します。</li>
-              <li><a href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux 版（.tar.gz）</a>を展開します。</li>
-              <li>展開先で <code>./hisyocode</code> を実行します。</li>
-            </ol>
-          </article>
-        </div>
-
-        <p class="mac-note">macOS 版（arm64）は準備中です。ソースからのビルド手順は <a href="https://github.com/coil398/hisyocode#readme">README</a> をご覧ください。</p>
-
-        <div class="update-row" id="updates">
-          <div>
-            <h3>アプリの更新</h3>
-            <p>Windows・Linux 配布版は起動時と 6 時間ごとに新バージョンを確認します。更新がある場合は、サイドバーや設定の「情報」から検証・再起動までアプリ内で行えます。</p>
           </div>
-          <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a>
-        </div>
-      </section>
 
-      <section class="section" id="faq" aria-labelledby="faq-title">
-        <div class="section-head">
-          <h2 id="faq-title">よくある質問</h2>
+          <div class="os-panel" role="tabpanel" id="os-panel-linux" aria-labelledby="os-tab-linux" hidden="until-found">
+            <div class="install-box">
+              <div class="install-head">
+                <div>
+                  <h3>Linux 版をダウンロード</h3>
+                  <p><code>hisyocode-linux-x86_64.tar.gz</code> — X11・<code>libxkbcommon-x11</code>・Vulkan ドライバー環境で動作。</p>
+                </div>
+                <a class="button" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux 版 (.tar.gz) ↓</a>
+              </div>
+              <ol class="install-steps">
+                <li>X11、<code>libxkbcommon-x11</code>、Vulkan ドライバーを用意します。</li>
+                <li>展開して実行します:</li>
+              </ol>
+              <div class="cmd-block">
+                <pre><code>tar -xzf hisyocode-linux-x86_64.tar.gz &amp;&amp; ./hisyocode</code></pre>
+                <button type="button" class="copy-btn" data-copy="tar -xzf hisyocode-linux-x86_64.tar.gz && ./hisyocode">
+                  <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-copy"/></svg>
+                  <span>コピー</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="os-panel" role="tabpanel" id="os-panel-macos" aria-labelledby="os-tab-macos" hidden="until-found">
+            <div class="install-box">
+              <div class="install-head">
+                <div>
+                  <h3>macOS 版（arm64 配布版は準備中）</h3>
+                  <p>現在はリポジトリからビルドしてすぐ利用できます（Xcode 本体は不要、Command Line Tools と Rust stable で構築）。</p>
+                </div>
+                <a class="button-secondary" href="https://github.com/coil398/hisyocode#readme">README を見る</a>
+              </div>
+              <div class="cmd-block">
+                <pre><code>git clone https://github.com/coil398/hisyocode.git &amp;&amp; cd hisyocode &amp;&amp; zsh scripts/setup.sh &amp;&amp; cargo run -p hisyocode</code></pre>
+                <button type="button" class="copy-btn" data-copy="git clone https://github.com/coil398/hisyocode.git && cd hisyocode && zsh scripts/setup.sh && cargo run -p hisyocode">
+                  <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-copy"/></svg>
+                  <span>コピー</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="accordion">
-          <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>認証情報はどのように扱われますか？</summary>
-            <p>ログインは各プロバイダーの公式 CLI に任せています（一部は環境変数の API キーに対応）。他ツールの認証ファイルを読み込んだり、外部へ送信したりすることはありません。</p>
-          </details>
-          <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>テレメトリや利用状況の送信はありますか？</summary>
-            <p>ありません。アプリにもこのサイトにも解析・トラッキング機能は入れていません。このページでは最新バージョン表示のためだけに GitHub の公開 API を参照します。</p>
-          </details>
-          <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Windows で WSL は必須ですか？</summary>
-            <p>必須ではありません。Windows 側にインストールした公式 CLI だけで動作します。WSL 内の CLI やフォルダも同じ画面で併用できます。</p>
-          </details>
-          <details>
-            <summary><svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>会話ログや設定はどこに保存されますか？</summary>
-            <p>すべてホームフォルダ配下の <code>~/.hisyocode</code> に保存されます。</p>
-          </details>
+      </div>
+
+      <div class="update-row" id="updates">
+        <div>
+          <h3>アプリ内アップデート</h3>
+          <p>Windows・Linux 配布版は起動時と 6 時間ごとに新バージョンを確認します。更新がある場合は、サイドバーや設定の「情報」から SHA256 検証と再起動までアプリ内で完結します。</p>
         </div>
-      </section>
-    </div>
+        <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section class="wrap section" id="faq" aria-labelledby="faq-title">
+      <div class="section-head">
+        <h2 id="faq-title">よくある質問</h2>
+      </div>
+      <div class="accordion">
+        <details>
+          <summary><span class="chev" aria-hidden="true"><svg class="ui-icon-xs"><use href="#ico-chevron"/></svg></span>認証情報はどのように扱われますか？</summary>
+          <p>ログインは各プロバイダーの公式 CLI に任せています（一部は環境変数の API キーに対応）。他ツールの認証ファイルを読み込んだり、外部へ送信したりすることはありません。</p>
+        </details>
+        <details>
+          <summary><span class="chev" aria-hidden="true"><svg class="ui-icon-xs"><use href="#ico-chevron"/></svg></span>テレメトリや利用状況の送信はありますか？</summary>
+          <p>ありません。アプリにもこのサイトにも解析・トラッキング機能は入れていません。このページでは最新バージョン表示のためだけに GitHub の公開 API を参照します。</p>
+        </details>
+        <details>
+          <summary><span class="chev" aria-hidden="true"><svg class="ui-icon-xs"><use href="#ico-chevron"/></svg></span>Windows で WSL は必須ですか？</summary>
+          <p>必須ではありません。Windows 側にインストールした公式 CLI だけで動作します。WSL 内の CLI や作業フォルダも同じ画面で併用できます。</p>
+        </details>
+        <details>
+          <summary><span class="chev" aria-hidden="true"><svg class="ui-icon-xs"><use href="#ico-chevron"/></svg></span>会話ログや設定はどこに保存されますか？</summary>
+          <p>すべてホームフォルダ配下の <code>~/.hisyocode</code> に保存されます。</p>
+        </details>
+        <details>
+          <summary><span class="chev" aria-hidden="true"><svg class="ui-icon-xs"><use href="#ico-chevron"/></svg></span>macOS 向けの配布バイナリはありますか？</summary>
+          <p>arm64 配布版は準備中です。現在は Command Line Tools と Rust stable があれば <code>zsh scripts/setup.sh</code> と <code>cargo run -p hisyocode</code> でそのままビルド・起動できます。</p>
+        </details>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
     <div class="wrap footer-inner">
-      <a class="brand" href="#main"><img src="logo.svg" width="22" height="22" alt="">hisyocode</a>
+      <div class="footer-brand">
+        <a class="brand" href="#main">
+          <img src="logo.svg" width="22" height="22" alt="">
+          <span>hisyocode</span>
+        </a>
+        <span class="footer-credit">操作アイコン: Lucide (ISC) · プロバイダーロゴ: Lobe Icons (MIT)</span>
+      </div>
       <nav aria-label="プロジェクトのリンク">
-        <a href="https://github.com/coil398/hisyocode/blob/main/LICENSE">MIT</a>
         <a href="https://github.com/coil398/hisyocode">GitHub</a>
         <a href="https://github.com/coil398/hisyocode/releases">リリース一覧</a>
         <a href="https://github.com/coil398/hisyocode/releases/latest/download/SHA256SUMS.txt">SHA256SUMS</a>
+        <a href="https://github.com/coil398/hisyocode/blob/main/crates/core/secretary-agent/skills/guide/docs/usage.md">使い方</a>
+        <a href="https://github.com/coil398/hisyocode/blob/main/LICENSE">MIT</a>
       </nav>
     </div>
   </footer>

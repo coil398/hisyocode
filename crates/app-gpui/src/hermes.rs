@@ -22,7 +22,7 @@ pub(crate) struct HermesPanel {
     pub(super) host: String,
     pub(super) profile: String,
     expanded: bool,
-    collapsed: bool,
+    pub(crate) collapsed: bool,
     sending: bool,
     creating: bool,
     approval: Option<ApprovalRequest>,
@@ -221,9 +221,13 @@ impl RootView {
             .term_base
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
+        let enabled = next.enabled;
         next.save(&home)?;
         self.hermes.editing = None;
         self.hermes.configure(next);
+        if enabled {
+            self.mark_hermes_connected_visible();
+        }
         Ok(())
     }
 
@@ -250,6 +254,7 @@ impl RootView {
             self.hermes.clear_detail();
         }
         self.cancel_queue_edit();
+        self.leave_plugin();
         if self.new_thread.open {
             self.close_new_thread();
         }
@@ -461,6 +466,7 @@ impl RootView {
                             cx.listener(move |root, _, window, cx| {
                                 root.settings.search_focused = false;
                                 root.settings.focused_filter = None;
+                                root.plugins.settings_editing = None;
                                 root.hermes.editing = Some(field);
                                 root.focus = Focus::Settings;
                                 root.ensure_focus(cx).focus(window);
@@ -479,8 +485,11 @@ impl RootView {
             .flex_col()
             .gap_2()
             .p_3()
+            .my_1()
             .bg(rgb(theme.card))
             .rounded(crate::theme::R_MD)
+            .border_1()
+            .border_color(rgb(theme.line))
             .child(
                 div()
                     .flex()
@@ -550,6 +559,39 @@ impl RootView {
                     "hermes.save",
                 )))
             })
+            .child({
+                let hidden = self.is_plugin_hidden("hermes");
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when(enabled, |row| {
+                        row.child(
+                            crate::settings::control_button(
+                                "plugin-hide-hermes",
+                                if hidden { "サイドバーに出す" } else { "サイドバーから隠す" },
+                                false,
+                                theme,
+                            )
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                root.last_error = root.toggle_plugin_hidden("hermes").err();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(
+                        crate::settings::control_button(
+                            "plugin-mcp-hermes",
+                            "MCP 共有",
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_plugin_mcp("hermes").err();
+                            cx.notify();
+                        })),
+                    )
+            })
             .into_any_element()
     }
 
@@ -569,7 +611,7 @@ impl RootView {
                     .child(disclosure_icon(open, theme))
                     .child("Hermes")
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                        root.hermes.collapsed = !root.hermes.collapsed;
+                        root.last_error = root.toggle_hermes_collapsed().err();
                         cx.notify();
                     })))
                 .when(self.hermes.caps.create && !self.hermes.creating, |row| {

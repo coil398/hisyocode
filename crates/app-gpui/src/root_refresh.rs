@@ -221,7 +221,11 @@ impl RootView {
     }
 
     pub(super) fn reconnect_selected_acp(&mut self, cx: &mut Context<Self>) {
-        let key = self.selected_key().filter(|_| self.remote_selected.is_none() && !self.displaying_hermes());
+        let key = self.selected_key().filter(|_| {
+            self.remote_selected.is_none()
+                && !self.displaying_hermes()
+                && !self.displaying_web_plugin()
+        });
         if self.refresh.last_connection_selection == key {
             return;
         }

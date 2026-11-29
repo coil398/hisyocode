@@ -96,6 +96,7 @@ pub mod mode_filter;
 pub mod plan_card;
 pub mod ui_prefs;
 pub mod sidebar_layout;
+pub mod sidebar_plugins;
 pub mod env_settings;
 pub mod voice_input;
 pub mod turn_diff;

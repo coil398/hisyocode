@@ -204,7 +204,7 @@ impl RootView {
         } else {
             lines.push("サーバーポート なし".into());
         }
-        if self.remote_selected.is_some() || self.displaying_hermes() {
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
             lines.push("リポジトリ別変更 なし".into());
         } else if let Some(cwd) = self.active_cwd() {
             let repos = hisyocode_core::project_repos::list(&cwd);
@@ -521,7 +521,7 @@ impl RootView {
         let git = self.git_status.as_ref().ok_or("リポジトリがない")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
         lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
-        if self.remote_selected.is_some() || self.displaying_hermes() {
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
             lines.push("リポジトリ別変更 なし".into());
         } else if let Some(cwd) = self.active_cwd() {
             let seen = hisyocode_core::file_seen::list(&home(), &cwd.display().to_string());

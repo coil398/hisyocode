@@ -254,7 +254,10 @@ fn adjacent_provider(
 
 impl RootView {
     pub(super) fn empty_composer(&self) -> bool {
-        !self.new_thread.open && !self.displaying_hermes() && self.displayed_key().is_none()
+        !self.new_thread.open
+            && !self.displaying_hermes()
+            && !self.displaying_web_plugin()
+            && self.displayed_key().is_none()
             && self.live.selected_thread().is_none()
     }
 
@@ -413,7 +416,7 @@ impl RootView {
     }
 
     pub(crate) fn composer_supports_images(&self) -> bool {
-        if self.displaying_hermes() { return false; }
+        if self.displaying_hermes() || self.displaying_web_plugin() { return false; }
         let panel = self.composer_remote().map_or(&self.live, |remote| &remote.panel);
         if !self.new_composer() {
             let thread = if let Some((_, id)) = self.selected_remote() {
@@ -1098,6 +1101,7 @@ impl RootView {
         if self.fresh_starting {
             return Ok(());
         }
+        self.leave_plugin();
         if self.new_thread.open {
             self.close_overlays();
             self.focus_composer();
