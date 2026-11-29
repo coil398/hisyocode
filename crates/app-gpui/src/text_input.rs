@@ -1003,13 +1003,13 @@ fn input_field_with_id(
                             } else if field == InputField::Composer && viewport.size.height > px(0.) {
                                 next.y += (viewport.bottom() - caret_position.y - layout.line_height()).min(px(0.))
                                     + (viewport.top() - caret_position.y).max(px(0.));
-                                let content_h = rows.height.max(layout.line_height());
-                                let min_y = (viewport.size.height - content_h).min(px(0.));
-                                next.y = next.y.clamp(min_y, px(0.));
+                                next.y = next.y.clamp(-scroll.max_offset().height, px(0.));
                             }
                             if next != offset {
                                 scroll.set_offset(next);
-                                cx.notify();
+                                // Paint already uses the offset captured in prepaint.
+                                let id = cx.entity_id();
+                                cx.defer(move |cx| cx.notify(id));
                             }
                         }
                         input.painted = Some(PaintedInput {
@@ -2386,6 +2386,53 @@ mod tests {
             assert_eq!(root.queue_items().len(), 1);
             assert_eq!(root.queue_items()[0].text, "🙂 日本語");
         });
+    }
+
+    #[gpui::test]
+    fn multiline_composer_keeps_the_caret_inside_the_viewport(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let check_caret = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear());
+            view.read_with(cx, |root, _| {
+                let caret = root.text_input.painted.as_ref().unwrap().caret_bounds.unwrap();
+                let scroll = &root.text_input.composer_scroll;
+                let viewport = scroll.bounds();
+                // GPUI rounds element bounds to pixels while shaped line heights are fractional.
+                assert!(caret.top() >= viewport.top() - px(0.5), "{caret:?} above {viewport:?}");
+                assert!(caret.bottom() <= viewport.bottom() + px(0.5), "{caret:?} below {viewport:?}");
+                scroll.offset().y
+            })
+        };
+        for _ in 0..12 {
+            cx.simulate_keystrokes("a shift-enter");
+            check_caret(cx);
+        }
+        assert!(check_caret(cx) < px(0.));
+        for _ in 0..12 {
+            cx.simulate_keystrokes("up");
+            check_caret(cx);
+        }
+        assert_eq!(check_caret(cx), px(0.));
+        for _ in 0..12 {
+            cx.simulate_keystrokes("down");
+            check_caret(cx);
+        }
+        assert!(check_caret(cx) < px(0.));
+
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("貼り付け\n".repeat(5))));
+        cx.simulate_keystrokes("ctrl-v");
+        assert!(view.read_with(cx, |root, _| root.composer.draft.ends_with("貼り付け\n")));
+        let pasted = check_caret(cx);
+        cx.update(|window, cx| {
+            let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+            input.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            input.replace_text_in_range(None, "日本語\n確定", window, cx);
+        });
+        assert!(view.read_with(cx, |root, _| root.composer.draft.ends_with("日本語\n確定")));
+        assert!(check_caret(cx) < pasted);
     }
 
     #[gpui::test]
