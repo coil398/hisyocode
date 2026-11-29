@@ -3080,26 +3080,6 @@ impl RootView {
         if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.has_visible_sidebar_plugins()
             && section_list.is_empty() && !list_loading
         {
-            list = list.child(
-                div()
-                    .id("empty-list")
-                    .px(crate::theme::SP_4)
-                    .py(crate::theme::SP_6)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .text_color(rgb(theme.fg[1]))
-                    .child(SharedString::from("スレッドなし"))
-                    .child(SharedString::from(format!(
-                        "＋ か {} で新規",
-                        crate::keys::plus("N")
-                    )))
-                    .child(SharedString::from(format!(
-                        "{} 検索 · {} 設定",
-                        crate::keys::plus("K"),
-                        crate::keys::plus(",")
-                    ))),
-            );
         } else {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
@@ -3113,16 +3093,8 @@ impl RootView {
                     }
                     if group == name {
                         let summary = group_summaries[group];
-                        let show_empty = summary.0 == 0 && self.section_open(name);
-                        let empty_selector = format!("section-{name}/empty");
                         item_index += 1;
                         list = list.child(self.sidebar_group_header(name.clone(), label.clone(), summary, selected_workspace, theme, cx));
-                        if show_empty {
-                            item_index += 1;
-                            list = list.child(div().debug_selector(|| empty_selector)
-                                .px_4().py_1().text_size(crate::theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[2])).child("スレッドなし"));
-                        }
                         continue;
                     }
                     if !self.sidebar_group_open(group) {
@@ -3180,11 +3152,6 @@ impl RootView {
                                 }))
                             }),
                     );
-                }
-                if is_remote && count == 0 && open_section {
-                    item_index += 1;
-                    list = list.child(div().px_4().py_1().text_size(crate::theme::TEXT_MICRO)
-                        .text_color(rgb(theme.fg[2])).child("スレッドなし"));
                 }
                 let rows = self.section_rows(name, keys, parents, children);
                 for (_, key, depth, kid_count, open) in &rows {
@@ -5844,14 +5811,8 @@ impl RootView {
             body = body.child(session_list::session_detail_header(session, &self.list.sessions, cx));
         } else if self.active_login_terminal.is_none() {
             body = body.child(
-                div().id("empty-guide").flex().flex_col().flex_1().justify_center().items_center()
-                    .gap(crate::theme::SP_3).py(crate::theme::SP_8)
-                    .child(gpui::img(crate::theme::logo()).size(px(48.)))
-                    .child(div().text_size(crate::theme::TEXT_LG).font_weight(gpui::FontWeight::MEDIUM)
-                        .child("スレッドを選ぶか、新しく始める"))
-                    .child(div().flex().items_center().gap_2()
-                        .child(button(cx, "empty-new-thread", "＋ 新規", theme.accent, theme.on_accent, "thread.new"))
-                        .child(crate::ui::kbd_badge(crate::keys::plus("N"), theme))),
+                div().id("empty-guide").flex().flex_1().justify_center().items_center().py(crate::theme::SP_8)
+                    .child(gpui::img(crate::theme::logo()).size(px(48.))),
             );
         }
         body.when(self.active_login_terminal_ref().is_some(), |body| {
@@ -8839,11 +8800,13 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         for section in [
             "section-workspace:1", "section-workspace:1/working", "section-workspace:1/active",
-            "section-workspace:2", "section-workspace:2/empty",
+            "section-workspace:2",
         ] {
             assert!(cx.debug_bounds(section).is_some(), "{section}");
         }
+        // 空のワークスペースは見出しと件数 0 だけ出し、「スレッドなし」は置かない。
         for section in [
+            "section-workspace:2/empty",
             "section-workspace:1/settled", "section-workspace:1/empty", "section-workspace:2/working",
             "section-workspace:2/active", "section-workspace:2/settled",
         ] {
