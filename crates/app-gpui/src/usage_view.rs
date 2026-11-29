@@ -496,15 +496,17 @@ impl RootView {
         );
         let body = match (page.tab, report) {
             (Tab::Limits, _) => self.render_limits(theme).into_any_element(),
-            (_, None) => div()
-                .p_4()
-                .text_color(muted)
-                .child(if page.data.is_some() {
-                    "日付を変換できない"
+            (_, None) => {
+                let status = if page.data.is_some() {
+                    Some("日付を変換できない")
+                } else if page.busy {
+                    Some("読み込み中…")
                 } else {
-                    "読み込み中…"
-                })
-                .into_any_element(),
+                    None
+                };
+                div().when_some(status, |pane, status| pane.p_4().text_color(muted).child(status))
+                    .into_any_element()
+            }
             (Tab::Trend, Some(report)) => {
                 trend(report, page.metric, page.hovered, theme, cx).into_any_element()
             }
@@ -949,14 +951,7 @@ fn trend(
                             .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(provider_label(provider).to_owned())
                     })),
-            )
-            .when(report.providers.is_empty(), |panel| {
-                panel.child(
-                    div()
-                        .text_color(rgb(theme.fg[1]))
-                        .child("この期間の記録なし"),
-                )
-            }),
+            ),
     )
 }
 
@@ -1190,7 +1185,6 @@ fn breakdown(
         })
     })
     .collect();
-    let empty = rows.is_empty();
     let title = match group {
         Breakdown::Provider => "プロバイダー",
         Breakdown::Model => "モデル",
@@ -1281,15 +1275,7 @@ fn breakdown(
         .flex_col()
         .gap_4()
         .child(div().flex().flex_wrap().gap_1().children(controls))
-        .child(table.when(empty, |table| {
-            table.child(div().p_4().text_color(rgb(theme.fg[1])).child(
-                if group == Breakdown::Thread {
-                    "計算できるスレッドなし"
-                } else {
-                    "この期間の記録なし"
-                },
-            ))
-        }))
+        .child(table)
 }
 
 #[cfg(test)]
@@ -1429,10 +1415,8 @@ impl RootView {
                         .children(missing),
                 )
             })
-            .when(updating || (!has_cards && !has_missing), |list| {
-                list.child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(
-                    if updating { "読み込み中…" } else { "不明" },
-                ))
+            .when(updating, |list| {
+                list.child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child("読み込み中…"))
             })
     }
 }

@@ -17,6 +17,7 @@ pub(crate) struct HermesPanel {
     rows: Vec<SessionRow>,
     detail: Option<Detail>,
     transcript: Option<Session>,
+    loading_transcript: bool,
     pub(super) selected: Option<String>,
     pub(crate) editing: Option<InputField>,
     pub(super) host: String,
@@ -65,6 +66,7 @@ impl HermesPanel {
     fn clear_detail(&mut self) {
         self.detail = None;
         self.transcript = None;
+        self.loading_transcript = false;
         self.approval = None;
         self.approval_answer_pending = false;
         self.answers.clear();
@@ -259,6 +261,7 @@ impl RootView {
             self.close_new_thread();
         }
         self.hermes.selected = Some(id);
+        self.hermes.loading_transcript = request && self.hermes.transcript.is_none();
         self.remote_selected = None;
         self.list.selected = None;
         self.live.selected_thread = None;
@@ -298,6 +301,7 @@ impl RootView {
                     refresh_detail = true;
                 }
                 Update::Detail(detail) if self.hermes.selected.as_ref() == Some(&detail.id) => {
+                    self.hermes.loading_transcript = false;
                     let old = self
                         .hermes
                         .detail
@@ -327,6 +331,7 @@ impl RootView {
                     }
                 }
                 Update::Error(reason) => {
+                    self.hermes.loading_transcript = false;
                     self.hermes.sending = false;
                     self.hermes.creating = false;
                     self.hermes.approval_answer_pending = false;
@@ -641,17 +646,6 @@ impl RootView {
                     )
                 },
             )
-            .when(
-                visible.is_empty() && matches!(self.hermes.status, Some(Status::Connected(_))),
-                |group| {
-                    group.child(
-                        div()
-                            .px_2()
-                            .text_color(rgb(theme.fg[1]))
-                            .child("セッションなし"),
-                    )
-                },
-            )
             .children(
                 visible
                     .into_iter()
@@ -812,8 +806,9 @@ impl RootView {
         };
         let Some(session) = &self.hermes.transcript else {
             let label = match &self.hermes.status {
-                Some(Status::Connected(_)) if self.hermes.caps.transcript => "読み込み中…".into(),
-                Some(Status::Connected(_)) => "この Hermes では履歴を表示できない".into(),
+                Some(Status::Connected(_)) if !self.hermes.caps.transcript => "この Hermes では履歴を表示できない".into(),
+                Some(Status::Connected(_)) if self.hermes.loading_transcript => "読み込み中…".into(),
+                Some(Status::Connected(_)) => return div().into_any_element(),
                 _ => self.hermes.label(),
             };
             return div()
@@ -850,13 +845,9 @@ impl RootView {
                     )
                 },
             )
-            .when(session.turns.is_empty(), |body| {
+            .when(session.turns.is_empty() && !self.hermes.caps.transcript, |body| {
                 body.child(div().text_color(rgb(theme.fg[1])).child(
-                    if self.hermes.caps.transcript {
-                        "発言なし"
-                    } else {
-                        "この Hermes では履歴を表示できない"
-                    },
+                    "この Hermes では履歴を表示できない",
                 ))
             })
             .child(crate::session_list::session_detail(

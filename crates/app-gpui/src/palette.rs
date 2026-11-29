@@ -173,8 +173,7 @@ impl Palette {
             .when_some(error.filter(|_| self.argument.is_some()), |panel, error| {
                 panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(error.to_owned()))
             })
-            .when(self.argument.is_none(), |panel| panel.child(rows.when(self.items.is_empty(), |rows| rows.child(
-                div().px_2().py_2().text_color(rgb(theme.fg[2])).child("見つからない")))))
+            .when(self.argument.is_none(), |panel| panel.child(rows))
             .when_some(self.argument.filter(|_| !self.query.is_empty()), |panel, (_, hint)| {
                 panel.child(div().px_3().pb_2().text_size(crate::theme::TEXT_MICRO)
                     .text_color(rgb(theme.fg[1])).child(hint))

@@ -201,41 +201,38 @@ impl RootView {
         let mut lines = Vec::new();
         if let Some(port) = self.settings.listen_port() {
             lines.push(format!("サーバーポート {port}"));
-        } else {
-            lines.push("サーバーポート なし".into());
         }
-        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
-            lines.push("リポジトリ別変更 なし".into());
-        } else if let Some(cwd) = self.active_cwd() {
-            let repos = hisyocode_core::project_repos::list(&cwd);
-            if repos.is_empty() {
-                if let Some(git) = &self.git_status {
-                    lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
-                } else {
-                    lines.push("リポジトリ別変更 なし".into());
+        if let Some(cwd) = self.active_cwd().filter(|_| {
+            self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
+        }) {
+            let mut repos = Vec::new();
+            for repo in hisyocode_core::project_repos::list(&cwd) {
+                if repo.excluded {
+                    repos.push(format!("- {}（除外）", repo.path.display()));
+                    continue;
                 }
-            } else {
-                lines.push("リポジトリ別変更".into());
-                for repo in repos {
-                    if repo.excluded {
-                        lines.push(format!("- {}（除外）", repo.path.display()));
-                        continue;
-                    }
-                    let changes = hisyocode_core::checkpoint::working_changes(&repo.path);
-                    lines.push(format!(
+                let changes = hisyocode_core::checkpoint::working_changes(&repo.path);
+                if !changes.is_empty() {
+                    repos.push(format!(
                         "- {}: {}",
                         repo.path.display(),
                         hisyocode_core::turn_diff::format_working(&changes)
                     ));
                 }
             }
-        } else {
-            lines.push("リポジトリ別変更 なし".into());
+            if !repos.is_empty() {
+                lines.push("リポジトリ別変更".into());
+                lines.extend(repos);
+            }
         }
-        let text = lines.join("\n");
-        self.fill.detail_cards = Some(text);
-        self.fill.cards_for = self.displayed_key().map(|key| key.0);
-        self.fill.note("詳細カードを出した");
+        if lines.is_empty() {
+            self.fill.detail_cards = None;
+            self.fill.cards_for = None;
+        } else {
+            self.fill.detail_cards = Some(lines.join("\n"));
+            self.fill.cards_for = self.displayed_key().map(|key| key.0);
+            self.fill.note("詳細カードを出した");
+        }
         Ok(())
     }
 
@@ -521,9 +518,9 @@ impl RootView {
         let git = self.git_status.as_ref().ok_or("リポジトリがない")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
         lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
-        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
-            lines.push("リポジトリ別変更 なし".into());
-        } else if let Some(cwd) = self.active_cwd() {
+        if let Some(cwd) = self.active_cwd().filter(|_| {
+            self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
+        }) {
             let seen = hisyocode_core::file_seen::list(&home(), &cwd.display().to_string());
             if !seen.is_empty() {
                 lines.push(format!("既読 {} 件", seen.len()));

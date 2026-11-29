@@ -658,14 +658,6 @@ impl Page {
         }
     }
 
-    fn description(self) -> &'static str {
-        match self {
-            Self::Plugins => "Hermes・Muse・Grok Bot・Web ページを左サイドバーにつなぐ",
-            Self::Sharing => "外部アプリへ MCP で共有",
-            _ => "",
-        }
-    }
-
     fn groups(self) -> &'static [Group] {
         match self {
             Self::General => &[
@@ -904,8 +896,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         }));
     } else {
         let results: Vec<_> = matches(root).collect();
-        nav = nav.when(results.is_empty(), |nav| nav.child(hint("見つからない", theme)))
-            .children(results.into_iter().enumerate().map(|(index, (page, row))| {
+        nav = nav.children(results.into_iter().enumerate().map(|(index, (page, row))| {
                 nav_item(format!("settings-result-{}", row.0), row.1, index == settings.search_index, theme)
                     .child(hint(page.title(), theme))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
@@ -923,10 +914,6 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     let mut content = div().id("settings-scroll").debug_selector(|| "settings-scroll".into())
         .flex().flex_col().items_center().flex_1().min_h_0().overflow_y_scroll()
         .track_scroll(settings.scroll()).px_6().pb_6();
-    if page == Page::Project && cwd.is_none() {
-        content = content.child(div().id("settings-project-empty").debug_selector(|| "settings-project-empty".into())
-            .w(content_width).min_w_0().flex_shrink_0().pt_4().child(hint("プロジェクトを選ぶと表示", theme)));
-    }
     let mut row_index = 0;
     let mut shown_groups = 0usize;
     for Group(title, rows) in page.groups() {
@@ -984,9 +971,8 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         .child(div().flex().flex_col().flex_1().min_w_0().min_h_0()
             .child(div().flex().items_start().justify_between().gap_3().px_6().pt_5().pb_3()
                 .flex_shrink_0().border_b_1().border_color(rgb(theme.line))
-                .child(div().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_size(crate::theme::TEXT_XL).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                    .when(!page.description().is_empty(), |header| header.child(hint(page.description(), theme))))
+                .child(div().min_w_0().text_size(crate::theme::TEXT_XL)
+                    .font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                 .child(crate::ui::icon_close_button("settings-close", theme)
                     .debug_selector(|| "settings-close".into())
                     .tab_index(2)
@@ -1347,7 +1333,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             if root.can_export_thread() {
                 chip(cx, "settings-export-thread", "書き出す", theme, "thread.export").into_any_element()
             } else {
-                setting_value("会話を選ぶと書き出せる", theme).into_any_element()
+                div().into_any_element()
             }
         }
         "usage" => {

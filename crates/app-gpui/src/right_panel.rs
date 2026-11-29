@@ -377,11 +377,8 @@ impl RootView {
             .panel_session()
             .map(thread_details::thread_urls)
             .unwrap_or_default();
-        let mut rows = panel_scroll("browser-links").child(panel_heading("会話のリンク", theme));
-        if urls.is_empty() {
-            rows = rows.child(panel_message("リンクなし", theme));
-        }
-        rows = rows
+        let mut rows = panel_scroll("browser-links")
+            .child(panel_heading("会話のリンク", theme))
             .children(
                 urls.into_iter()
                     .enumerate()
@@ -391,15 +388,13 @@ impl RootView {
             .child(panel_heading("開発サーバー", theme));
         if self.terminal_remote() {
             rows = rows.child(panel_message("この PC のフォルダのみ対応", theme));
-        } else if self.right_panel.port_project.is_none() {
-            rows = rows.child(panel_message("作業フォルダがない", theme));
-        } else {
+        } else if self.right_panel.port_project.is_some() {
             match &self.right_panel.ports {
-                None => rows = rows.child(panel_message("確認中…", theme)),
-                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できない", theme)),
-                Some(Ok(ports)) if ports.is_empty() => {
-                    rows = rows.child(panel_message("待ち受けポートなし", theme))
+                None if self.right_panel.port_reading => {
+                    rows = rows.child(panel_message("確認中…", theme));
                 }
+                None => {}
+                Some(Err(_)) => rows = rows.child(panel_message("ポートを確認できない", theme)),
                 Some(Ok(ports)) => {
                     rows = rows.children(
                         ports
@@ -598,13 +593,13 @@ impl RootView {
                 }
             }
         }
-        if git_count == 0 && !has_thread_artifacts && !self.terminal_remote() {
-            let label = if self.project_git.files.is_none() && self.project_git.branches.is_some() {
-                "確認中…"
-            } else {
-                "成果物なし"
-            };
-            rows = rows.child(panel_message(label, theme));
+        if !has_thread_artifacts
+            && !self.terminal_remote()
+            && self.project_git.files.is_none()
+            && self.project_git.branches.is_some()
+            && self.project_git.reading
+        {
+            rows = rows.child(panel_message("確認中…", theme));
         }
         rows.into_any_element()
     }
@@ -614,9 +609,7 @@ impl RootView {
 
         let mut rows = panel_scroll("thread-subagents");
         let Some(parent) = self.panel_session() else {
-            return rows
-                .child(panel_message("スレッドを選ぶ", theme))
-                .into_any_element();
+            return rows.into_any_element();
         };
         let mut children = BTreeMap::new();
         if let Some((remote, _)) = self.selected_remote() {
@@ -662,14 +655,14 @@ impl RootView {
             .collect();
         if children.is_empty() && reports.is_empty() && agy_children.is_empty() {
             let message = if agy.reading && agy.checked_at.is_none() {
-                "読み込み中…"
+                Some("読み込み中…")
             } else if agy.error.is_some() {
-                "サブエージェントを読み込めない"
+                Some("サブエージェントを読み込めない")
             } else {
-                "サブエージェントなし"
+                None
             };
             return rows
-                .child(panel_message(message, theme))
+                .when_some(message, |rows, message| rows.child(panel_message(message, theme)))
                 .into_any_element();
         }
 
@@ -733,18 +726,14 @@ impl RootView {
                     theme,
                 )
                 .debug_selector(move || format!("provider-child-{index}"))
-                .when(expanded, |row| {
+                .when(expanded && !report.summary.trim().is_empty(), |row| {
                     row.child(
                         div()
                             .debug_selector(move || format!("provider-child-summary-{index}"))
                             .w_full()
                             .min_w_0()
                             .text_color(rgb(theme.fg[1]))
-                            .child(if report.summary.is_empty() {
-                                "詳細なし".into()
-                            } else {
-                                report.summary.clone()
-                            }),
+                            .child(report.summary.clone()),
                     )
                 });
             rows = rows.child(expandable_subagent(row, key, cx));
@@ -934,8 +923,7 @@ fn subagent_row(
 ) -> gpui::Stateful<gpui::Div> {
     let activity = activity
         .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("記録なし");
+        .find(|line| !line.trim().is_empty());
     div()
         .id(id)
         .w_full()
@@ -962,11 +950,11 @@ fn subagent_row(
                 )
                 .child(session_list::status_badge(status, theme)),
         )
-        .child(
+        .when_some(activity, |row, activity| row.child(
             single_line(activity.to_owned())
                 .text_size(crate::theme::TEXT_XS)
                 .text_color(rgb(theme.fg[1])),
-        )
+        ))
 }
 
 fn elapsed_time(start: Option<Timestamp>, end: Option<Timestamp>) -> String {

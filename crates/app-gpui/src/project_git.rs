@@ -18,7 +18,7 @@ pub(super) struct ProjectGit {
     revision: usize,
     pub(super) branches: Option<Branches>,
     last_read: Option<Instant>,
-    reading: bool,
+    pub(super) reading: bool,
     dirty: bool,
     pub(super) switching: bool,
     pub(super) picker: bool,
@@ -298,18 +298,19 @@ impl RootView {
         let body = match &self.project_git.files {
             None => {
                 let label = if self.terminal_remote() {
-                    "つないだ PC の差分は未対応"
+                    Some("つないだ PC の差分は未対応")
                 } else if self.terminal_project().is_err() {
-                    "作業フォルダがない"
+                    None
                 } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
-                    "Git リポジトリがない"
+                    Some("Git リポジトリがない")
+                } else if self.project_git.reading {
+                    Some("読み込み中…")
                 } else {
-                    "読み込み中…"
+                    None
                 };
-                div().p_3().child(label).into_any_element()
+                div().when_some(label, |body, label| body.p_3().child(label)).into_any_element()
             }
             Some(Err(error)) => div().p_3().text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
-            Some(Ok(files)) if files.is_empty() => div().p_3().child("差分なし").into_any_element(),
             Some(Ok(files)) => div().id("diff-scroll").flex_1().min_h_0().overflow_y_scroll()
                 .children(files.iter().enumerate().map(|(index, file)| self.render_file_diff(index, file, cx)))
                 .into_any_element(),

@@ -511,9 +511,6 @@ pub(crate) fn element(
         Ok(grants) => {
             let (oauth, bearer): (Vec<_>, Vec<_>) =
                 grants.into_iter().partition(|grant| grant.oauth);
-            if oauth.is_empty() {
-                connections = connections.child(line("接続中のアプリなし", theme));
-            }
             connections =
                 connections.children(oauth.into_iter().map(|grant| token_row(grant, theme, cx)));
             tokens = tokens.children(bearer.into_iter().map(|grant| token_row(grant, theme, cx)));

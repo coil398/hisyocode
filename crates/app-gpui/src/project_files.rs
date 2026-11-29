@@ -597,19 +597,7 @@ impl RootView {
                         .and_then(|path| tree.listings.get(path))
                         .and_then(|result| result.as_ref().err().map(String::as_str))
                 })
-                .or_else(|| {
-                    if rows.is_empty() {
-                        Some(if tree.busy {
-                            "読み込み中…"
-                        } else if tree.filtering() {
-                            "ファイルが見つからない"
-                        } else {
-                            "ファイルがない"
-                        })
-                    } else {
-                        None
-                    }
-                });
+                .or_else(|| (rows.is_empty() && tree.busy).then_some("読み込み中…"));
             contents = contents
                 .child(
                     div()
@@ -684,9 +672,6 @@ impl RootView {
                         )
                     },
                 );
-        }
-        if self.terminal_project().is_err() && !self.terminal_remote() {
-            contents = contents.child(div().p_3().child("作業フォルダがない"));
         }
         div().id("project-files").flex().flex_col().flex_1().min_h_0().min_w_0()
             .child(contents).into_any_element()

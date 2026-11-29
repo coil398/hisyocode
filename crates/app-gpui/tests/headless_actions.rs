@@ -976,11 +976,23 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         model.dispatch("focus.cycle").unwrap();
         assert_eq!(model.focus, hisyocode::root::Focus::List);
         model.dispatch("detail.cards").unwrap();
-        assert!(model.fill.detail_cards.as_deref().unwrap().contains("サーバーポート"));
+        assert!(model.fill.detail_cards.is_none());
         model.dispatch("mcp.sharing").unwrap();
         assert!(model.settings.open);
     });
     let _ = home;
+}
+
+fn repo_with_change(home: &IsolatedHome) -> PathBuf {
+    let repo = home.dir.join("repo");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&repo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(repo.join("README.md"), "変更").unwrap();
+    repo
 }
 
 fn codex_session(id: &str, folder: &str, limited: bool) -> Session {
@@ -1125,11 +1137,11 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn round_two_results_are_visible_and_do_not_linger(cx: &mut TestAppContext) {
-    let _home = IsolatedHome::new();
-    std::fs::create_dir_all("/tmp/demo/app").unwrap();
+    let home = IsolatedHome::new();
+    let repo = repo_with_change(&home);
     let now = 10_000_000;
     let (view, cx) = cx.add_window_view(|_window, _cx| {
-        RootView::with_sessions(vec![codex_session("demo-codex-3", "/tmp/demo/app", false)])
+        RootView::with_sessions(vec![codex_session("demo-codex-3", repo.to_str().unwrap(), false)])
     });
     view.update(cx, |model, _cx| {
         model.sidebar.now_ms = now;
@@ -1238,11 +1250,12 @@ fn gaps_announcements_are_state_driven_and_hidden_from_the_panel(cx: &mut TestAp
 
 #[gpui::test]
 fn gaps_plan_card_comes_before_detail_cards(cx: &mut TestAppContext) {
-    let _home = IsolatedHome::new();
-    std::fs::create_dir_all("/tmp/demo/notes").unwrap();
+    let home = IsolatedHome::new();
+    let mut session = session_with_plan();
+    session.cwd = Some(repo_with_change(&home));
     let now = 10_000_000;
     let (view, cx) = cx.add_window_view(|_window, _cx| {
-        RootView::with_sessions(vec![session_with_plan()])
+        RootView::with_sessions(vec![session])
     });
     view.update(cx, |model, _cx| {
         model.sidebar.now_ms = now;
@@ -1259,6 +1272,7 @@ fn gaps_plan_card_comes_before_detail_cards(cx: &mut TestAppContext) {
         let plan = ids.iter().position(|id| *id == "plan-card").expect("計画カード");
         let detail = ids.iter().position(|id| *id == "detail-cards").expect("詳細カード");
         assert!(plan < detail, "{ids:?}");
+        assert!(items[detail].1.contains("README.md"));
         let text = &items[plan].1;
         assert!(text.contains("[完了] 誤字を探す"), "{text}");
         assert!(text.contains("[進行中] README を直す"), "{text}");
@@ -1638,11 +1652,12 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
 
 #[gpui::test]
 fn plan_lives_on_the_card_not_in_the_body(cx: &mut TestAppContext) {
-    let _home = IsolatedHome::new();
-    std::fs::create_dir_all("/tmp/demo/notes").unwrap();
+    let home = IsolatedHome::new();
+    let mut session = session_with_plan();
+    session.cwd = Some(repo_with_change(&home));
     let now = 10_000_000;
     let (view, cx) = cx.add_window_view(|_window, _cx| {
-        RootView::with_sessions(vec![session_with_plan()])
+        RootView::with_sessions(vec![session])
     });
     view.update(cx, |model, _cx| {
         model.sidebar.now_ms = now;

@@ -5752,11 +5752,7 @@ impl RootView {
                         lines.push(format!("遅れ {behind} / 進み {ahead}"));
                     }
                 }
-                if git.changes.is_empty() {
-                    if git.branch.is_some() {
-                        lines.push("変更なし".into());
-                    }
-                } else {
+                if !git.changes.is_empty() {
                     lines.push(format!("未コミット {} 件", git.changes.len()));
                     for change in git.changes.iter().take(6) {
                         lines.push(format!("{} {}", change.status, display_path_with_style(std::path::Path::new(&change.path), session.cwd.as_deref().is_some_and(is_linux_path))));
@@ -9132,7 +9128,11 @@ mod tests {
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("settings-project-empty").is_some());
+        assert!(cx.debug_bounds("settings-scroll").is_some());
+        assert!(cx.debug_bounds("settings-project-empty").is_none());
+        assert!(cx.debug_bounds("settings-row-project-actions").is_none());
+        assert!(cx.debug_bounds("settings-row-repository").is_none());
+        assert!(cx.debug_bounds("settings-row-issues").is_none());
         view.update(cx, |root, cx| {
             root.open_new_thread().unwrap();
             root.set_fresh_folder(project.display().to_string());

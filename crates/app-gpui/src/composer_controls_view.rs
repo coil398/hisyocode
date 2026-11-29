@@ -638,15 +638,11 @@ impl RootView {
         let entry = tab
             .as_ref()
             .and_then(|id| catalog.get(id.as_str(), &location));
-        let remote_loading = self
-            .composer_remote()
-            .is_some_and(|remote| remote.models.revision == 0);
         let status = match entry.map(|entry| entry.state) {
             Some(ModelState::Loading) => Some("読み込み中…".to_owned()),
             Some(ModelState::Unavailable) => Some(entry.and_then(|entry| entry.failure_label())
                 .unwrap_or_else(|| "モデル一覧の取得に失敗".into())),
-            None if catalog.refreshing || remote_loading => Some("読み込み中…".into()),
-            None if tab.is_some() => Some("モデル情報なし".into()),
+            None if catalog.refreshing => Some("読み込み中…".into()),
             _ => None,
         };
         let active = self.composer_provider();
@@ -658,13 +654,6 @@ impl RootView {
                 jump_row(&rows, index).map(|row| (row, keys::plus(&index.to_string())))
             })
             .collect();
-        let empty_label = rows.is_empty().then_some(if searching {
-            "見つからない"
-        } else if self.picker.favorites {
-            "お気に入りなし"
-        } else {
-            "モデルなし"
-        });
         let show_provider = searching || self.picker.favorites;
         let list = uniform_list(
             "picker-models",
@@ -820,10 +809,6 @@ impl RootView {
                                 theme,
                                 cx,
                             ))
-                            .when_some(
-                                empty_label.filter(|_| status.is_none() || show_provider),
-                                |pane, label| pane.child(subdued(label, theme)),
-                            )
                             .child(list)
                             .when_some(status, |pane, status| pane.child(subdued(status, theme))),
                     )
@@ -1128,9 +1113,7 @@ impl RootView {
         });
         // 行数で全体の高さが変わらないよう、一覧の高さは固定する。
         let list_height = list_limit;
-        let message = if self.folder_browser_remote().is_some() {
-            Some("つないだ PC のフォルダはパスを入力")
-        } else if folder.loading() {
+        let message = if folder.loading() {
             Some("読み込み中…")
         } else {
             folder.error.as_deref()
@@ -1176,7 +1159,7 @@ impl RootView {
             })
             .when(folder.loading() || rows.is_empty(), |menu| menu.child(
                 div().id("folder-browser-empty").h(list_height).flex_shrink_0()
-                    .child(subdued(message.unwrap_or("フォルダなし").to_owned(), theme)),
+                    .when_some(message, |list, message| list.child(subdued(message.to_owned(), theme))),
             ))
             .when_some(message.filter(|_| !folder.loading() && !rows.is_empty()), |menu, message| {
                 menu.child(subdued(message.to_owned(), theme))

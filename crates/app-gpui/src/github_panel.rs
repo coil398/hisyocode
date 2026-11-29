@@ -488,11 +488,13 @@ impl RootView {
         );
         let Some(repo) = state.repo() else {
             let status = match &state.repository {
-                Some(Err(error)) => error.as_str(),
-                _ if state.source.is_none() => "フォルダを選ぶ",
-                _ => "リポジトリを確認中…",
+                Some(Err(error)) => Some(error.as_str()),
+                _ if state.discovery.busy => Some("リポジトリを確認中…"),
+                _ => None,
             };
-            return panel.child(message(status, theme)).into_any_element();
+            return panel
+                .when_some(status, |panel, status| panel.child(message(status, theme)))
+                .into_any_element();
         };
         if detail.is_none() {
             match tab {
@@ -518,7 +520,7 @@ impl RootView {
                 self.render_github_data(data, repo, theme, cx)
                     .flex_shrink_0(),
             );
-        } else if cached.is_none_or(|cached| cached.error.is_none()) {
+        } else if cached.is_some_and(|cached| cached.refresh.busy && cached.error.is_none()) {
             scroll = scroll.child(message("読み込み中…", theme));
         }
         panel.child(scroll).into_any_element()
@@ -628,9 +630,6 @@ impl RootView {
     ) -> Div {
         match data {
             Data::Issues(issues) => div()
-                .when(issues.is_empty(), |list| {
-                    list.child(message("Issue なし", theme))
-                })
                 .children(issues.iter().map(|issue| {
                     let labels = issue
                         .labels
@@ -663,9 +662,6 @@ impl RootView {
                     pulls.iter().find(|pr| pr.is_branch(branch))
                 });
                 div()
-                    .when(pulls.is_empty() && pinned.is_none(), |list| {
-                        list.child(message("PR なし", theme))
-                    })
                     .children(pinned.into_iter().map(|pr| pull_row(pr, true, theme, cx)))
                     .children(
                         pulls
@@ -676,9 +672,6 @@ impl RootView {
                     )
             }
             Data::Runs(runs) => div()
-                .when(runs.is_empty(), |list| {
-                    list.child(message("履歴なし", theme))
-                })
                 .children(runs.iter().map(|run| {
                     let meta = format!(
                         "{} · {} · {}",
@@ -722,7 +715,7 @@ impl RootView {
                             )),
                         ),
                     )
-                    .child(body(&issue.body, theme))
+                    .children(body(&issue.body, theme))
                     .child(comments("コメント", &issue.comments, theme))
             }
             Data::Pull(detail) => {
@@ -752,6 +745,11 @@ impl RootView {
                 let branch = pr.head_ref_name.clone();
                 let number = pr.number;
                 let fork = pr.is_cross_repository;
+                let mut meta = pr.head_ref_name.clone();
+                if let Some(state) = review_state(pr) {
+                    meta.push_str(&format!(" · {state}"));
+                }
+                meta.push_str(&format!(" · 変更 {} ファイル", detail.changed_files));
                 div()
                     .flex()
                     .flex_col()
@@ -759,15 +757,7 @@ impl RootView {
                     .px_1()
                     .pt_2()
                     .child(heading(format!("#{} {}", pr.number, pr.title)))
-                    .child(message(
-                        &format!(
-                            "{} · {} · 変更 {} ファイル",
-                            pr.head_ref_name,
-                            review_state(pr),
-                            detail.changed_files
-                        ),
-                        theme,
-                    ))
+                    .child(message(&meta, theme))
                     .child(
                         actions()
                             .child(browser(&pr.url, theme, cx))
@@ -813,11 +803,8 @@ impl RootView {
                                 )),
                             ),
                     )
-                    .child(body(&detail.body, theme))
+                    .children(body(&detail.body, theme))
                     .child(heading("チェック".into()))
-                    .when(pr.checks.is_empty(), |panel| {
-                        panel.child(message("チェックなし", theme))
-                    })
                     .children(pr.checks.iter().map(|check| {
                         let (symbol, color, label) = check_style(check.state, theme);
                         div()
@@ -876,9 +863,6 @@ impl RootView {
                             }),
                     )
                     .child(heading("ジョブ".into()))
-                    .when(detail.jobs.is_empty(), |p| {
-                        p.child(message("ジョブなし", theme))
-                    })
                     .children(detail.jobs.iter().map(|job| {
                         div()
                             .flex()
@@ -912,13 +896,12 @@ impl RootView {
                     }))
                     .when_some(log.as_ref(), |p, log| {
                         p.child(heading("失敗したステップのログ末尾".into()))
-                            .child(match log {
-                                Ok(log) if !log.is_empty() => {
-                                    session_list::stacked_text(log, theme, None)
-                                        .font_family("monospace")
-                                }
-                                Ok(_) => message("ログなし", theme),
-                                Err(error) => message(error, theme).text_color(rgb(theme.danger)),
+                            .when_some(log.as_ref().ok().filter(|log| !log.is_empty()), |p, log| {
+                                p.child(session_list::stacked_text(log, theme, None)
+                                    .font_family("monospace"))
+                            })
+                            .when_some(log.as_ref().err(), |p, error| {
+                                p.child(message(error, theme).text_color(rgb(theme.danger)))
                             })
                     })
             }
@@ -964,12 +947,10 @@ fn pull_row(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<Div> {
-    let meta = format!(
-        "{} · {} · {}",
-        pr.head_ref_name,
-        user(pr.author.as_ref()),
-        review_state(pr)
-    );
+    let mut meta = format!("{} · {}", pr.head_ref_name, user(pr.author.as_ref()));
+    if let Some(state) = review_state(pr) {
+        meta.push_str(&format!(" · {state}"));
+    }
     let (_, color, _) = check_style(pr.checks_state(), theme);
     row(
         Query::Pull(pr.number),
@@ -1000,13 +981,13 @@ fn check_style(state: CheckState, theme: Theme) -> (&'static str, u32, &'static 
     }
 }
 
-fn review_state(pr: &Pull) -> &str {
-    match pr.review_decision.as_deref().unwrap_or("") {
-        "APPROVED" => "承認",
-        "CHANGES_REQUESTED" => "修正依頼",
-        "REVIEW_REQUIRED" => "レビュー待ち",
-        "" => "レビュー結果なし",
-        other => other,
+fn review_state(pr: &Pull) -> Option<&str> {
+    match pr.review_decision.as_deref()? {
+        "APPROVED" => Some("承認"),
+        "CHANGES_REQUESTED" => Some("修正依頼"),
+        "REVIEW_REQUIRED" => Some("レビュー待ち"),
+        "" => None,
+        other => Some(other),
     }
 }
 
@@ -1080,12 +1061,9 @@ fn browser(url: &str, theme: Theme, cx: &mut Context<RootView>) -> gpui::Statefu
     )
 }
 
-fn body(text: &str, theme: Theme) -> Div {
+fn body(text: &str, theme: Theme) -> Option<Div> {
     let visible = visible_markdown(text);
-    if visible.trim().is_empty() {
-        return message("本文なし", theme);
-    }
-    session_list::stacked_text(&visible, theme, None)
+    (!visible.trim().is_empty()).then(|| session_list::stacked_text(&visible, theme, None))
 }
 
 fn visible_markdown(text: &str) -> String {
@@ -1147,9 +1125,6 @@ fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
         .gap_1()
         .pt_2()
         .child(heading(label.into()))
-        .when(comments.is_empty(), |section| {
-            section.child(message("なし", theme))
-        })
         .children(comments.iter().map(|comment| {
             div()
                 .flex()
@@ -1159,9 +1134,7 @@ fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
                 .rounded(crate::theme::R_SM)
                 .bg(rgb(theme.bg[0]))
                 .child(heading(comment_heading(comment)))
-                .when(!comment.body.trim().is_empty(), |row| {
-                    row.child(body(&comment.body, theme))
-                })
+                .children(body(&comment.body, theme))
         }))
 }
 
