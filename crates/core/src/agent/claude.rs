@@ -248,7 +248,7 @@ impl ClaudeLive {
         let command = json!({"type": "control_request", "request_id": id, "request": request});
         let result = write_json(&self.proc, &command).and_then(|()| {
             result.recv_timeout(Duration::from_secs(3)).map_err(|error| AgentError::Io {
-                message: format!("Claude の設定変更に応答がありません ({error})"),
+                message: format!("Claude の設定変更に応答がない ({error})"),
             })?
         });
         lock(&self.state).control_replies.remove(&id);
@@ -405,7 +405,7 @@ pub(crate) fn native_turns(
     use std::io::{BufRead, BufReader};
 
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return Err("Claude の会話番号を確認できません".into());
+        return Err("Claude の会話 ID を確認できない".into());
     }
     let projects = match location {
         Location::Native => {
@@ -433,7 +433,7 @@ pub(crate) fn native_turns(
             .map(|entry| entry.path().join(&filename))
             .find(|path| path.is_file());
         std::fs::File::open(found.ok_or(error)?)
-    }).map_err(|err| format!("Claude の会話を読めません ({err})"))?;
+    }).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
     let mut turns = Vec::new();
     let mut assistant = None;
     for line in BufReader::new(file).lines() {
@@ -476,10 +476,10 @@ pub(super) fn rewind_claude(
     let reject = |message: String| AgentError::Rejected { message };
     let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id)
         .map_err(reject)?;
-    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがありません".into()))?;
+    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがない".into()))?;
     let resume_at = if turns.len() > 1 {
         Some(last.previous_assistant.as_deref()
-            .ok_or_else(|| reject("Claude の巻き戻し位置が見つかりません".into()))?)
+            .ok_or_else(|| reject("Claude の巻き戻し位置が見つからない".into()))?)
     } else {
         None
     };
@@ -510,7 +510,7 @@ fn materialize_branch(
                     }
                     Some("result") => {
                         return init.ok_or_else(|| AgentError::Protocol {
-                            message: "Claude が分岐先の会話番号を返しませんでした".into(),
+                            message: "Claude が分岐先の会話 ID を返さなかった".into(),
                         });
                     }
                     _ => {}
@@ -522,7 +522,7 @@ fn materialize_branch(
     }
     let detail = proc.stderr_tail();
     Err(AgentError::Io {
-        message: if detail.is_empty() { "Claude の会話を保存できませんでした".into() } else { detail },
+        message: if detail.is_empty() { "Claude の会話を保存できなかった".into() } else { detail },
     })
 }
 
@@ -738,7 +738,7 @@ fn user_prompt(parts: &[super::PromptPart]) -> Result<(Value, String), AgentErro
             super::PromptPart::LocalImage { path } => {
                 let (media_type, data) = super::prompt::encode_image(path)?;
                 if !matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
-                    return Err(AgentError::Rejected { message: "画像は PNG・JPEG・GIF・WebP を使ってください".into() });
+                    return Err(AgentError::Rejected { message: "画像は PNG・JPEG・GIF・WebP のみ".into() });
                 }
                 content.push(json!({
                     "type": "image",
@@ -860,7 +860,7 @@ fn handle_line(
                         Ok(())
                     } else {
                         Err(AgentError::Rejected { message: bound(
-                            response["error"].as_str().unwrap_or("Claude の設定を変更できません"),
+                            response["error"].as_str().unwrap_or("Claude の設定を変更できない"),
                             DETAIL_MAX_BYTES,
                         ) })
                     };

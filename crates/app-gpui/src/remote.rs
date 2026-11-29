@@ -31,19 +31,19 @@ trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
 fn origin_parts(origin: &str) -> Result<(&str, &str, &str, u16), String> {
-    let (scheme, authority) = origin.split_once("://").ok_or("URLを確認してください")?;
+    let (scheme, authority) = origin.split_once("://").ok_or("URL を確認")?;
     if !matches!(scheme, "http" | "https")
         || authority.contains(['/', '@', '?', '#'])
         || authority.contains(|c: char| c.is_whitespace() || c.is_control())
     {
-        return Err("URLを確認してください".into());
+        return Err("URL を確認".into());
     }
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, tail) = bracketed.split_once(']').ok_or("URLを確認してください")?;
+        let (host, tail) = bracketed.split_once(']').ok_or("URL を確認")?;
         let port = if tail.is_empty() {
             None
         } else {
-            Some(tail.strip_prefix(':').ok_or("URLを確認してください")?)
+            Some(tail.strip_prefix(':').ok_or("URL を確認")?)
         };
         (host, port)
     } else if let Some((host, port)) = authority.split_once(':') {
@@ -52,10 +52,10 @@ fn origin_parts(origin: &str) -> Result<(&str, &str, &str, u16), String> {
         (authority, None)
     };
     if host.is_empty() {
-        return Err("URLを確認してください".into());
+        return Err("URL を確認".into());
     }
     let port = match port {
-        Some(port) => port.parse().map_err(|_| "URLを確認してください")?,
+        Some(port) => port.parse().map_err(|_| "URL を確認")?,
         None if scheme == "https" => 443,
         None => 80,
     };
@@ -68,7 +68,7 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .next()
-        .ok_or("接続先が見つかりません")?;
+        .ok_or("接続先が見つからない")?;
     let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
@@ -79,7 +79,7 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     if roots.is_empty() {
-        return Err("証明書を読み込めません".into());
+        return Err("証明書を読めない".into());
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -107,14 +107,14 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
     loop {
         line.clear();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Err("応答を読めません".into());
+            return Err("応答を読めない".into());
         }
         if line == "\r\n" {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
-                length = Some(value.trim().parse::<u64>().map_err(|_| "応答を読めません")?);
+                length = Some(value.trim().parse::<u64>().map_err(|_| "応答を読めない")?);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = value.trim().eq_ignore_ascii_case("chunked");
             }
@@ -127,7 +127,7 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
             line.clear();
             reader.read_line(&mut line).map_err(|e| e.to_string())?;
             let size = line.trim_end().split(';').next().unwrap_or("");
-            let size = u64::from_str_radix(size, 16).map_err(|_| "応答を読めません")?;
+            let size = u64::from_str_radix(size, 16).map_err(|_| "応答を読めない")?;
             if size == 0 {
                 break;
             }
@@ -135,13 +135,13 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
                 .map_err(|e| e.to_string())?;
             let mut ending = [0; 2];
             if bytes as u64 != size || reader.read_exact(&mut ending).is_err() || ending != *b"\r\n" {
-                return Err("応答を読めません".into());
+                return Err("応答を読めない".into());
             }
         }
     } else if let Some(length) = length {
         let bytes = reader.take(length).read_to_end(&mut body).map_err(|e| e.to_string())?;
         if bytes as u64 != length {
-            return Err("応答を読めません".into());
+            return Err("応答を読めない".into());
         }
     } else {
         reader.read_to_end(&mut body).map_err(|e| e.to_string())?;
@@ -194,7 +194,7 @@ impl RemoteAgent {
             .map_err(|e| e.to_string())?;
         write!(stream, "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.token, body.len())
             .and_then(|_| stream.write_all(&body)).map_err(|e| e.to_string())?;
-        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けません")?;
+        let payload = read_response(stream.as_mut(), "接続先が要求を受け付けない")?;
         let response: hisyocode_server::RpcResponse = serde_json::from_value(payload).map_err(|e| e.to_string())?;
         if let Some(error) = response.error { return Err(error); }
         serde_json::from_value(response.body.unwrap_or(Value::Null)).map_err(|e| e.to_string())
@@ -202,7 +202,7 @@ impl RemoteAgent {
 
     pub(crate) fn mcp_call(id: &str, scope: hisyocode_server::mcp_auth::Scope, tool: &str, args: Value) -> Result<Value, String> {
         let remote = hisyocode_core::links::remotes()?.into_iter().find(|remote| remote.id == id)
-            .ok_or("つないだ PC が見つかりません")?;
+            .ok_or("つないだ PC が見つからない")?;
         let agent = Self::new(remote.origin, remote.token);
         agent.call_with_timeout("mcp.call", json!({"scope":scope,"tool":tool,"arguments":args}), Duration::from_secs(45))
     }
@@ -221,19 +221,19 @@ impl RemoteAgent {
     }
     pub fn pair(origin: &str, code: &str, name: &str) -> Result<String, String> {
         if code.contains(['\r', '\n']) || name.contains(['\r', '\n']) {
-            return Err("接続用の URL を確認してください".into());
+            return Err("接続用の URL を確認".into());
         }
         let (authority, mut stream) = connect(origin, IO_TIMEOUT)?;
         write!(stream, "GET /pair HTTP/1.1\r\nHost: {authority}\r\nX-Hisyocode-Pairing-Code: {code}\r\nX-Hisyocode-Token-Scope: link\r\nX-Hisyocode-Link-Name: {name}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
         let value = read_response(
             stream.as_mut(),
-            "リンクを発行できません。コードを確認してください",
+            "リンクを発行できない。コードを確認",
         )?;
         value
             .get("ticket")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or("リンクを発行できません".into())
+            .ok_or("リンクを発行できない".into())
     }
 }
 
@@ -305,13 +305,13 @@ impl AgentClient for RemoteAgent {
             match part {
                 PromptPart::Text(text) => encoded.push(json!({"type":"text","text":text})),
                 PromptPart::LocalImage { path } => {
-                    let name = path.file_name().ok_or("画像名を読めません")?;
+                    let name = path.file_name().ok_or("画像名を読めない")?;
                     let mut data = Vec::new();
                     std::fs::File::open(path)
                         .and_then(|file| file.take(MAX_REMOTE_IMAGE + 1).read_to_end(&mut data))
-                        .map_err(|_| "画像を読めません")?;
+                        .map_err(|_| "画像を読めない")?;
                     if data.len() as u64 > MAX_REMOTE_IMAGE {
-                        return Err("画像は10MBまでです".into());
+                        return Err("画像は 10MB まで".into());
                     }
                     timeout = IMAGE_IO_TIMEOUT;
                     encoded.push(json!({

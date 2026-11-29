@@ -179,7 +179,7 @@ impl RootView {
                 }
             }
         }
-        let until = until.ok_or("リセット時刻が無い")?;
+        let until = until.ok_or("リセット時刻がない")?;
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
         self.fill.note(format!("リセットまでスヌーズ（{}）", until_label(until, now)));
@@ -202,17 +202,17 @@ impl RootView {
         if let Some(port) = self.settings.listen_port() {
             lines.push(format!("サーバーポート {port}"));
         } else {
-            lines.push("サーバーポート 無し".into());
+            lines.push("サーバーポート なし".into());
         }
         if self.remote_selected.is_some() || self.displaying_hermes() {
-            lines.push("リポジトリ別変更 無し".into());
+            lines.push("リポジトリ別変更 なし".into());
         } else if let Some(cwd) = self.active_cwd() {
             let repos = hisyocode_core::project_repos::list(&cwd);
             if repos.is_empty() {
                 if let Some(git) = &self.git_status {
                     lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
                 } else {
-                    lines.push("リポジトリ別変更 無し".into());
+                    lines.push("リポジトリ別変更 なし".into());
                 }
             } else {
                 lines.push("リポジトリ別変更".into());
@@ -230,7 +230,7 @@ impl RootView {
                 }
             }
         } else {
-            lines.push("リポジトリ別変更 無し".into());
+            lines.push("リポジトリ別変更 なし".into());
         }
         let text = lines.join("\n");
         self.fill.detail_cards = Some(text);
@@ -260,7 +260,7 @@ impl RootView {
         let preset = hisyocode_core::presets::list(&home())
             .into_iter()
             .find(|row| row.name == name.trim())
-            .ok_or("プリセットが無い")?;
+            .ok_or("プリセットがない")?;
         self.open_new_thread()?;
         if !preset.cwd.is_empty() {
             let _ = hisyocode_core::presets::touch_folder(&home(), &preset.cwd);
@@ -277,7 +277,7 @@ impl RootView {
     fn list_presets(&mut self) -> Result<(), String> {
         let list = hisyocode_core::presets::list(&home());
         let text = if list.is_empty() {
-            "プリセットは無い".into()
+            "プリセットはない".into()
         } else {
             list.into_iter()
                 .map(|row| format!("{}: {} {}", row.name, row.model, row.cwd))
@@ -291,7 +291,7 @@ impl RootView {
     fn list_recent_folders(&mut self) -> Result<(), String> {
         let folders = hisyocode_core::presets::recent_folders(&home());
         let text = if folders.is_empty() {
-            "最近のフォルダは無い".into()
+            "最近のフォルダはない".into()
         } else {
             folders.join("\n")
         };
@@ -305,12 +305,12 @@ impl RootView {
             hisyocode_core::presets::recent_folders(&home())
                 .into_iter()
                 .next()
-                .ok_or("フォルダが無い")?
+                .ok_or("フォルダがない")?
         } else {
             raw.trim().to_string()
         };
         if !Path::new(&path).is_dir() {
-            return Err("フォルダが無い".into());
+            return Err("フォルダがない".into());
         }
         self.open_folder_path(Path::new(&path))?;
         hisyocode_core::presets::touch_folder(&home(), &path)?;
@@ -321,7 +321,7 @@ impl RootView {
     fn pick_fanout(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("モデルが無い".into());
+            return Err("モデルがない".into());
         }
         self.fanout_models = raw
             .split(|ch: char| ch == ',' || ch.is_whitespace())
@@ -337,7 +337,7 @@ impl RootView {
     fn show_defaults(&mut self) -> Result<(), String> {
         let defaults = hisyocode_core::defaults::load(&home());
         self.fill.note(format!(
-            "既定 · モデル {} / 思考の深さ {} / サービス区分 {} / 承認方法 {}",
+            "既定 · モデル {} / 思考量 {} / サービス区分 {} / 承認方法 {}",
             empty_as_dash(self.models.display_name_for_id(&defaults.model)),
             empty_as_dash(&defaults.effort),
             empty_as_dash(&defaults.service_tier),
@@ -377,7 +377,7 @@ impl RootView {
                 let q = query(self);
                 (!q.trim().is_empty()).then_some(q)
             })
-            .ok_or("端末の出力が無い")?;
+            .ok_or("端末の出力がない")?;
         let chip = hisyocode_core::context_chips::terminal_excerpt(&text, 240);
         if !self.composer.draft.is_empty() {
             self.composer.draft.push('\n');
@@ -401,7 +401,7 @@ impl RootView {
         };
         let chip = hisyocode_core::context_chips::preview_note(&path, note);
         if chip.is_empty() {
-            return Err("プレビューが無い".into());
+            return Err("プレビューがない".into());
         }
         if !self.composer.draft.is_empty() {
             self.composer.draft.push('\n');
@@ -414,7 +414,7 @@ impl RootView {
 
     fn toggle_steer(&mut self) -> Result<(), String> {
         if !self.steer_allowed() {
-            return Err("このプロバイダーは割り込み送信に対応していません".into());
+            return Err("このプロバイダーは割り込み送信に未対応".into());
         }
         self.fill.prefs.prefer_steer = !self.fill.prefs.prefer_steer;
         self.save_ui_preferences()?;
@@ -459,7 +459,7 @@ impl RootView {
             }
         }
         if missing {
-            return Err("リセット時刻が無い".into());
+            return Err("リセット時刻がない".into());
         }
         if !ready {
             return Err(match next {
@@ -510,7 +510,7 @@ impl RootView {
             lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
         }
         if lines.is_empty() {
-            return Err("差分が無い".into());
+            return Err("差分がない".into());
         }
         self.fill.note(lines.join("\n"));
         Ok(())
@@ -518,11 +518,11 @@ impl RootView {
 
     fn show_branch_compare(&mut self) -> Result<(), String> {
         self.refresh_git_status_pub();
-        let git = self.git_status.as_ref().ok_or("リポジトリが無い")?;
+        let git = self.git_status.as_ref().ok_or("リポジトリがない")?;
         let mut lines = vec![hisyocode_core::turn_diff::format_ahead_behind(git.ahead_behind)];
         lines.push(hisyocode_core::turn_diff::format_working(&git.changes));
         if self.remote_selected.is_some() || self.displaying_hermes() {
-            lines.push("リポジトリ別変更 無し".into());
+            lines.push("リポジトリ別変更 なし".into());
         } else if let Some(cwd) = self.active_cwd() {
             let seen = hisyocode_core::file_seen::list(&home(), &cwd.display().to_string());
             if !seen.is_empty() {
@@ -541,7 +541,7 @@ impl RootView {
         let rel = query(self);
         let rel = rel.trim();
         if rel.is_empty() {
-            return Err("パスが無い".into());
+            return Err("パスがない".into());
         }
         hisyocode_core::file_seen::mark(&home(), &cwd.display().to_string(), rel)?;
         self.fill.note(format!("既読にした: {rel}"));
@@ -581,7 +581,7 @@ impl RootView {
                         _ => None,
                     })
             })
-            .ok_or("対象のプロバイダーが無い")?;
+            .ok_or("対象のプロバイダーがない")?;
         let location = match parts.next() {
             Some(value) if value.starts_with("wsl:") => hisyocode_core::agent::location::Location::Wsl { distro: value[4..].to_string() },
             _ => hisyocode_core::agent::location::Location::Native,
@@ -604,7 +604,7 @@ impl RootView {
     fn list_instances(&mut self) -> Result<(), String> {
         let store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
         let text = if store.items.is_empty() {
-            "インスタンスは無い".into()
+            "インスタンスはない".into()
         } else {
             store
                 .items
@@ -674,7 +674,7 @@ impl RootView {
         let id = query(self);
         let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
         if !store.remove(id.trim()) {
-            return Err("インスタンスが無い".into());
+            return Err("インスタンスがない".into());
         }
         store.save(&home()).map_err(|e| e.to_string())?;
         self.fill.note("インスタンスを消した");
@@ -687,7 +687,7 @@ impl RootView {
             self.file_view
                 .as_ref()
                 .map(|file| file.path.clone())
-                .ok_or("ファイルが無い")?
+                .ok_or("ファイルがない")?
         } else {
             PathBuf::from(raw.trim())
         };
@@ -699,7 +699,7 @@ impl RootView {
     fn add_job(&mut self) -> Result<(), String> {
         let raw = query(self);
         if raw.trim().is_empty() {
-            return Err("題名が無い".into());
+            return Err("題名がない".into());
         }
         let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
         let job = hisyocode_core::work::add(title.trim(), body);
@@ -725,7 +725,7 @@ impl RootView {
     fn list_jobs(&mut self) -> Result<(), String> {
         let jobs = hisyocode_core::work::list();
         let text = if jobs.is_empty() {
-            "ジョブは無い".into()
+            "ジョブはない".into()
         } else {
             jobs.into_iter()
                 .map(|job| format!("{}: {}", job.id, job.title))

@@ -78,7 +78,7 @@ impl Composer {
 
     pub fn attach(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
-        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルが無い".to_string())?;
+        let meta = std::fs::metadata(path).map_err(|_| "添付ファイルがない".to_string())?;
         if !meta.is_file() {
             return Err("添付はファイルのみ".into());
         }
@@ -120,8 +120,11 @@ impl Composer {
             gpui::ImageFormat::Svg => "svg",
             format => format.mime_type().trim_start_matches("image/"),
         };
-        if image.bytes.is_empty() || image.bytes.len() as u64 > ATTACH_MAX_BYTES {
-            return Err("貼り付ける画像のサイズを確認してください".into());
+        if image.bytes.is_empty() {
+            return Err("画像が空".into());
+        }
+        if image.bytes.len() as u64 > ATTACH_MAX_BYTES {
+            return Err("画像が大きすぎる".into());
         }
         let dir = home.join(".hisyocode").join("attachments");
         let clock = std::time::SystemTime::now()
@@ -411,7 +414,7 @@ impl Composer {
 
     pub fn restore_stash(&mut self) -> Result<(), String> {
         let Some(stashed) = self.prompt_stash.take() else {
-            return Err("退避した文が無い".into());
+            return Err("退避した文がない".into());
         };
         if !self.draft.trim().is_empty() || !self.attachments.is_empty() {
             self.prompt_stash = Some(PromptStash {
@@ -538,9 +541,9 @@ fn append_paths<'a>(out: &mut String, header: &str, items: impl Iterator<Item = 
 
 pub(crate) fn permission_description(mode: &PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::Supervised => "変更やコマンドを確認してから進めます。",
-        PermissionMode::AutoEdits => "フォルダ内の編集はそのまま進めます。",
-        PermissionMode::Auto => "フォルダ内の操作を自動で進めます。",
+        PermissionMode::Supervised => "変更・コマンドを毎回確認",
+        PermissionMode::AutoEdits => "編集は自動、コマンドは確認",
+        PermissionMode::Auto => "フォルダ内を自動で進める",
         PermissionMode::FullAccess => "確認なしで全部実行",
     }
 }
@@ -611,7 +614,7 @@ mod tests {
         let mut composer = Composer::new();
         assert_eq!(
             composer.attach("/tmp/example-missing-hisyocode-attach"),
-            Err("添付ファイルが無い".into())
+            Err("添付ファイルがない".into())
         );
         assert_eq!(composer.attach(std::env::temp_dir()), Err("添付はファイルのみ".into()));
     }
@@ -743,7 +746,7 @@ mod tests {
     #[test]
     fn stash_prompt_saves_and_restores() {
         let mut composer = Composer::new();
-        assert_eq!(composer.stash_prompt(), Err("退避した文が無い".into()));
+        assert_eq!(composer.stash_prompt(), Err("退避した文がない".into()));
         composer.set_draft("下書き");
         composer.stash_prompt().unwrap();
         assert_eq!(composer.draft, "");

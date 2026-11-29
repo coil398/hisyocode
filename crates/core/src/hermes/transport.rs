@@ -25,17 +25,17 @@ impl Error {
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Connection(label) => label,
-            Self::Rpc(-32601) => "この Hermes では使えません",
-            Self::Rpc(_) => "Hermes が操作を受け付けませんでした",
+            Self::Rpc(-32601) => "この Hermes では使えない",
+            Self::Rpc(_) => "Hermes が操作を受け付けなかった",
         }
     }
 }
 
-const SSH_ERROR: Error = Error::Connection("SSH でつながりません");
-const OLD_HERMES: Error = Error::Connection("Hermes が古いか、SSH 先で見つかりません");
+const SSH_ERROR: Error = Error::Connection("SSH でつながらない");
+const OLD_HERMES: Error = Error::Connection("Hermes が古いか、SSH 先で見つからない");
 const GATEWAY_ERROR: Error =
-    Error::Connection("Hermes のゲートウェイが止まっているか、応答しません");
-const DISCONNECTED: Error = Error::Connection("Hermes との接続が切れました");
+    Error::Connection("Hermes のゲートウェイが止まっているか応答しない");
+const DISCONNECTED: Error = Error::Connection("Hermes との接続が切れた");
 
 struct Process(Child);
 
@@ -162,10 +162,10 @@ fn parse_endpoint(hello: &Value) -> Result<u16, Error> {
         return Err(match hello["error"]["code"].as_str() {
             Some("incompatible") => OLD_HERMES,
             Some("starting" | "draining") => {
-                Error::Connection("Hermes のゲートウェイが切り替え中です")
+                Error::Connection("Hermes のゲートウェイが切り替え中")
             }
             Some("inaccessible" | "conflict") => {
-                Error::Connection("Hermes のゲートウェイに接続できません")
+                Error::Connection("Hermes のゲートウェイに接続できない")
             }
             _ => GATEWAY_ERROR,
         });
@@ -214,7 +214,7 @@ impl Connection {
             .find(|word| {
                 word.starts_with('v') && word.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
             })
-            .unwrap_or("版不明")
+            .unwrap_or("バージョン不明")
             .to_owned();
 
         let mut issuer = RemoteCommand::start(config, "gateway tickets --serve --json")?;

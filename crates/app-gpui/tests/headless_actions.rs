@@ -313,7 +313,7 @@ fn opens_text_file_outside_folder(cx: &mut TestAppContext) {
         let pdf = home.dir.join("doc.pdf");
         std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
         model.palette.query = pdf.display().to_string();
-        assert_eq!(model.dispatch("file.open").unwrap_err(), "外部ビューアが無い");
+        assert_eq!(model.dispatch("file.open").unwrap_err(), "外部ビューアがない");
     });
 }
 
@@ -494,7 +494,7 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         assert_eq!(err, "タイトルが空");
         model.dispatch("providers.probe").unwrap();
         let probes = model.last_probes.as_deref().unwrap();
-        assert!(probes.contains("所有インストーラーではない"), "{probes}");
+        assert!(probes.contains("手動導入"), "{probes}");
         model.palette.query = "tick echo scheduled-ok".into();
         model.dispatch("action.add").unwrap();
         model.palette.query = "tick 10".into();
@@ -531,7 +531,7 @@ fn service_install_and_remove_without_applying(cx: &mut TestAppContext) {
         match model.dispatch("service.install") {
             Ok(()) => {
                 let label = model.service_label();
-                assert!(label.contains("設定あり") || label.contains("登録済み"), "{label}");
+                assert!(label.contains("未有効") || label.contains("有効"), "{label}");
                 assert!(!label.starts_with("常駐: 未登録"));
                 let status = hisyocode_core::resident::status(&home.dir);
                 assert!(status.registered);
@@ -757,7 +757,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
 
         let err = model.dispatch("thread.rollback").unwrap_err();
         assert!(
-            err.contains("会話番号が無い"),
+            err.contains("会話 ID がない"),
             "{err}"
         );
 
@@ -771,10 +771,10 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
         assert_eq!(model.resolved_features().auto_compact_threshold, 70);
 
         model.open_folder_path(&folder).unwrap();
-        assert_eq!(model.dispatch("pr.merge").unwrap_err(), "gh が無い");
+        assert_eq!(model.dispatch("pr.merge").unwrap_err(), "gh がない");
         assert!(model.pending_confirm.is_none());
         model.composer.draft = "lgtm".into();
-        assert_eq!(model.dispatch("pr.review").unwrap_err(), "gh が無い");
+        assert_eq!(model.dispatch("pr.review").unwrap_err(), "gh がない");
     });
 }
 
@@ -793,7 +793,7 @@ fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
     view.update(cx, |model, _cx| {
         model.list.select(0);
         let err = model.dispatch("thread.rollback").unwrap_err();
-        assert!(err.contains("対応していない") || err.contains("手順が無い"), "{err}");
+        assert!(err.contains("対応していない") || err.contains("手順がない"), "{err}");
 
         model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-1"));
         model.live.cwd = folder.display().to_string();
@@ -864,12 +864,12 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
         assert_eq!(model.list.sessions[0].title.as_deref(), Some("新しい題"));
 
         model.open_folder_path(&folder).unwrap();
-        assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh が無い");
+        assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がない");
         model.palette.query = "github".into();
-        assert_eq!(model.dispatch("git.login").unwrap_err(), "gh が無い");
+        assert_eq!(model.dispatch("git.login").unwrap_err(), "gh がない");
         model.palette.query = "bitbucket".into();
         let err = model.dispatch("git.login").unwrap_err();
-        assert!(err.contains("公式のログイン手順が無い"), "{err}");
+        assert!(err.contains("公式のログイン手順がない"), "{err}");
     });
 }
 
@@ -949,15 +949,15 @@ fn fill_commands_on_the_box(cx: &mut TestAppContext) {
         assert!(model.fill.sidebar.width > 260);
         assert_eq!(
             model.dispatch("voice.start").unwrap_err(),
-            "音声入力の実行ファイルが無い"
+            "音声入力の実行ファイルがない"
         );
         model.palette.query = "claude".into();
-        assert_eq!(model.dispatch("provider.login").unwrap_err(), "claude が無い");
+        assert_eq!(model.dispatch("provider.login").unwrap_err(), "claude がない");
         model.palette.query = "codex".into();
-        assert_eq!(model.dispatch("provider.login").unwrap_err(), "codex が無い");
+        assert_eq!(model.dispatch("provider.login").unwrap_err(), "codex がない");
 
-        assert_eq!(model.dispatch("composer.toggleSteer").unwrap_err(), "このプロバイダーは割り込み送信に対応していません");
-        assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻が無い");
+        assert_eq!(model.dispatch("composer.toggleSteer").unwrap_err(), "このプロバイダーは割り込み送信に未対応");
+        assert_eq!(model.dispatch("thread.snoozeUntilReset").unwrap_err(), "リセット時刻がない");
         model.dispatch("thread.newClose").unwrap();
         // 選択中の Claude では 4 種を循環する。
         for expected in [
@@ -1099,7 +1099,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
-        assert_eq!(err, "このスレッドはアプリから操作できません");
+        assert_eq!(err, "このスレッドはアプリから操作できない");
 
         // プリセットは選択中のフォルダとモデルを拾う。
         model.palette.query = "docs".into();
@@ -1197,7 +1197,7 @@ fn gaps_announcements_are_state_driven_and_hidden_from_the_panel(cx: &mut TestAp
         model.list.select(at);
         model.fill.announced_sel = None;
         model.sync_announce();
-        assert!(model.fill.announcement.as_deref().unwrap().starts_with("スレッドを選びました: "));
+        assert!(model.fill.announcement.as_deref().unwrap().starts_with("選択: "));
         assert!(model.fill_panel_items().iter().all(|(id, _)| *id != "sr-announce"));
 
         // 結果の行（note）は案内を作らない。案内は状態が変わったときだけ。
@@ -1332,7 +1332,7 @@ fn gaps_key_list_and_repo_result_are_shown(cx: &mut TestAppContext) {
         model.dispatch("keys.reset").unwrap();
         assert_eq!(
             hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 0)[0],
-            "変更は無い（既定のまま）"
+            "変更なし（既定のまま）"
         );
 
         // 新規作成の結果が新規画面と結果の行に出る。
@@ -1592,7 +1592,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         assert!(model.live.threads.is_empty());
         model.live.usage = usage(999_000);
         model.dispatch("thread.resumeAtReset").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("再開しました"));
+        assert_eq!(model.fill.status.as_deref(), Some("再開した"));
         assert_eq!(model.live.threads.len(), 1);
         // 入力欄側の設定（フォルダ・再開用の番号）は書き換えない。
         assert!(model.live.cwd.is_empty() && model.live.resume_native_id.is_empty());

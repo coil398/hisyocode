@@ -201,7 +201,7 @@ impl Sidebar {
         self.require(sessions, key)?;
         let mut list = self.sections(sessions).pinned;
         let Some(index) = list.iter().position(|item| item == key) else {
-            return Err("ピン留めされていません".into());
+            return Err("ピン留めされていない".into());
         };
         let next = index as i32 + delta;
         if next < 0 || (next as usize) >= list.len() {
@@ -217,11 +217,11 @@ impl Sidebar {
     pub fn snooze_for(&mut self, sessions: &[Session], key: &ThreadKey, hours: u32) -> Result<(), String> {
         self.require(sessions, key)?;
         if hours == 0 {
-            return Err("時間を確認してください".into());
+            return Err("時間を確認".into());
         }
         let until = self.now_ms.saturating_add(u64::from(hours).saturating_mul(3_600_000));
         if until <= self.now_ms {
-            return Err("スヌーズの時間を確認してください".into());
+            return Err("スヌーズの時間を確認".into());
         }
         let undo = self.store.snooze(key.clone(), until, self.now_ms);
         self.commit(undo, PendingOp::Snooze { key: key.clone(), until }, "スヌーズ");
@@ -246,7 +246,7 @@ impl Sidebar {
     pub fn snooze_until(&mut self, sessions: &[Session], key: &ThreadKey, until: u64) -> Result<(), String> {
         self.require(sessions, key)?;
         if until <= self.now_ms {
-            return Err("リセット時刻が無い".into());
+            return Err("リセット時刻がない".into());
         }
         let undo = self.store.snooze(key.clone(), until, self.now_ms);
         self.commit(undo, PendingOp::Snooze { key: key.clone(), until }, "リセットまでスヌーズ");
@@ -257,7 +257,7 @@ impl Sidebar {
         self.require(sessions, key)?;
         let until = self.now_ms.saturating_add(DAY_MS);
         if until <= self.now_ms {
-            return Err("スヌーズの時間を確認してください".into());
+            return Err("スヌーズの時間を確認".into());
         }
         let undo = self.store.snooze(key.clone(), until, self.now_ms);
         self.commit(undo, PendingOp::Snooze { key: key.clone(), until }, "スヌーズ");
@@ -289,7 +289,7 @@ impl Sidebar {
     pub fn delete(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
         let undo = self.store.delete(key.clone(), self.now_ms);
-        self.commit(undo, PendingOp::Delete { key: key.clone() }, "削除（ログは残ります）");
+        self.commit(undo, PendingOp::Delete { key: key.clone() }, "削除（ログは残る）");
         Ok(())
     }
 
@@ -352,7 +352,7 @@ impl Sidebar {
             ),
             "snoozed" => {
                 if until <= self.now_ms {
-                    return Err("スヌーズの時間を確認してください".into());
+                    return Err("スヌーズの時間を確認".into());
                 }
                 (
                     keys.iter()
@@ -374,7 +374,7 @@ impl Sidebar {
                     .map(|key| PendingOp::Archive { key: key.clone() })
                     .collect(),
             ),
-            _ => return Err("移動先が見つかりません".into()),
+            _ => return Err("移動先が見つからない".into()),
         };
         let message = match section {
             "pinned" => "ピン留め",
@@ -405,7 +405,7 @@ impl Sidebar {
 
     pub fn undo(&mut self) -> Result<(), String> {
         if self.last_undos.is_empty() {
-            return Err("取り消す操作が無い".into());
+            return Err("取り消す操作がない".into());
         }
         let undos = std::mem::take(&mut self.last_undos);
         self.store.restore_all(&undos);
@@ -429,7 +429,7 @@ impl Sidebar {
         if sessions.iter().any(|session| ThreadKey::of(session) == *key) {
             Ok(())
         } else {
-            Err("unknown thread".into())
+            Err("スレッドが見つからない".into())
         }
     }
 
@@ -446,7 +446,7 @@ impl Sidebar {
         }
         self.last_undos = undos;
         self.toast = Some(Toast {
-            message: format!("{message} · 元に戻す"),
+            message: message.to_owned(),
             expires_at: self.now_ms.saturating_add(TOAST_MS),
         });
         self.persist_or_enqueue(ops);
@@ -593,7 +593,7 @@ mod tests {
     fn unknown_thread_is_rejected() {
         let mut sidebar = Sidebar::empty();
         let err = sidebar.pin(&[], &ThreadKey("codex/missing".into())).unwrap_err();
-        assert_eq!(err, "unknown thread");
+        assert_eq!(err, "スレッドが見つからない");
     }
 
     #[test]
@@ -604,8 +604,7 @@ mod tests {
         let key = ThreadKey::of(&sessions[0]);
         sidebar.pin(&sessions, &key).unwrap();
         let toast = sidebar.visible_toast().expect("toast");
-        assert!(toast.message.contains("ピン留め"));
-        assert!(toast.message.contains("元に戻す"));
+        assert_eq!(toast.message, "ピン留め");
         assert_eq!(toast.expires_at, 6_000);
         sidebar.now_ms = 5_999;
         assert!(sidebar.visible_toast().is_some());
@@ -666,12 +665,12 @@ mod tests {
                 DropTarget::Section("pinned".into()),
             )
             .unwrap_err();
-        assert_eq!(err, "unknown thread");
+        assert_eq!(err, "スレッドが見つからない");
         let key = ThreadKey::of(&sessions[0]);
         let err = sidebar
             .drop_keys(&sessions, &[key], DropTarget::Section("nope".into()))
             .unwrap_err();
-        assert_eq!(err, "移動先が見つかりません");
+        assert_eq!(err, "移動先が見つからない");
     }
 
     #[test]

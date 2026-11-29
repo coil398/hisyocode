@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, SharedString, Styled, Window, div, px, rgb};
@@ -169,7 +169,7 @@ pub(crate) fn session_detail(
 ) -> impl IntoElement {
     let rows = transcript_rows(session, expand_all, find_hit, work_log_expansion);
     session_detail_header(session, sessions, cx).child(render_rows(
-        session, &rows, expand_all, find_hit, find_query, expanded, expanded_reasoning,
+        session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
         markdown_cache, cx,
     ))
 }
@@ -177,6 +177,7 @@ pub(crate) fn session_detail(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TranscriptRow {
     Item(usize, usize),
+    Attachments { turn: usize, range: Range<usize> },
     WorkLog { turn: usize, range: Range<usize>, open: bool },
     WorkMore { turn: usize, start: usize, hidden: usize },
     WorkItem(usize, usize),
@@ -185,6 +186,8 @@ pub(crate) enum TranscriptRow {
 impl TranscriptRow {
     pub(crate) fn same_slot(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Attachments { turn, range }, Self::Attachments { turn: other_turn, range: other_range }) =>
+                turn == other_turn && range.start == other_range.start,
             (Self::WorkLog { turn, range, .. }, Self::WorkLog { turn: other_turn, range: other_range, .. }) =>
                 turn == other_turn && range.start == other_range.start,
             (Self::WorkMore { turn, start, .. }, Self::WorkMore { turn: other_turn, start: other_start, .. }) =>
@@ -220,6 +223,9 @@ pub(crate) fn transcript_rows(
         for segment in timeline_segments(&turn.items) {
             match segment {
                 TimelineSegment::Item(index) => rows.push(TranscriptRow::Item(turn_index, index)),
+                TimelineSegment::Attachments(range) => {
+                    rows.push(TranscriptRow::Attachments { turn: turn_index, range });
+                }
                 TimelineSegment::Work(range) => {
                     let start = range.start;
                     let state = work_log_expansion.get(&(turn.index, start)).copied().unwrap_or_default();
@@ -252,6 +258,7 @@ pub(crate) fn transcript_rows(
 pub(crate) fn render_rows(
     session: &Session,
     rows: &[TranscriptRow],
+    local: bool,
     expand_all: bool,
     find_hit: Option<(u32, usize)>,
     find_query: Option<&str>,
@@ -272,14 +279,36 @@ pub(crate) fn render_rows(
                 let index = *index;
                 let item = &turn.items[index];
                 let key = (turn.index, index);
+                let attachments = if matches!(item, TurnItem::UserMessage { .. }) {
+                    user_message_attachments(turn, index)
+                } else {
+                    Vec::new()
+                };
                 let document = match item {
                     TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text } =>
                         markdown_cache.borrow_mut().document(&mut frame, key, text),
                     _ => None,
                 };
-                append_turn_item(div(), turn.index, index, item, theme, find_hit == Some(key),
+                append_turn_item(div(), turn.index, index, item, &attachments, local, theme, find_hit == Some(key),
                     find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), cx)
+            }
+            TranscriptRow::Attachments { turn, range } => {
+                let turn_obj = &session.turns[*turn];
+                let paths: Vec<PathBuf> = turn_obj.items[range.clone()]
+                    .iter()
+                    .filter_map(|item| match item {
+                        TurnItem::Attachment { path } => Some(path.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                div().child(message_bubble(
+                    true,
+                    paths.len() <= 1,
+                    speaker_row("あなた", None, turn_obj.index, range.start, false, theme, cx),
+                    render_attachments(turn_obj.index, range.start, &paths, session, local, theme, cx),
+                    theme,
+                ))
             }
             TranscriptRow::WorkLog { turn, range, open } => {
                 div().child(work_log_header(&session.turns[*turn], range.clone(), *open, expand_all, theme, cx))
@@ -317,7 +346,7 @@ fn interrupted_message_index(turn: &hisyocode_core::session::Turn) -> Option<usi
     }
     let (index, item) = turn.items.iter().enumerate().rev()
         .find(|(_, item)| shows_in_detail(item) && !tool_view::is_tool(item)
-            && !matches!(item, TurnItem::Error { .. } | TurnItem::Reasoning { .. }))?;
+            && !matches!(item, TurnItem::Error { .. } | TurnItem::Reasoning { .. } | TurnItem::Attachment { .. }))?;
     matches!(item, TurnItem::AssistantMessage { .. }).then_some(index)
 }
 
@@ -326,6 +355,8 @@ fn append_turn_item<E: ParentElement>(
     turn: u32,
     item_index: usize,
     item: &TurnItem,
+    attachments: &[PathBuf],
+    local: bool,
     theme: crate::theme::Theme,
     hit: bool,
     find_query: Option<&str>,
@@ -362,18 +393,36 @@ fn append_turn_item<E: ParentElement>(
             } else {
                 "アシスタント"
             };
-            let short = message.is_some_and(|message| matches!(
-                message.document.blocks.as_slice(),
-                [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
-            ) && is_short_message(&message.source));
+            let short = attachments.len() <= 1
+                && message.is_some_and(|message| matches!(
+                    message.document.blocks.as_slice(),
+                    [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
+                ) && is_short_message(&message.source));
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
             let editable = mine && !session.id.0.starts_with('@')
                 && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
+            let rendered = message.map_or_else(div, |m| markdown.render(&m.document, key, short, cx));
+            let content = if attachments.is_empty() {
+                rendered
+            } else {
+                let thumbs = render_attachments(turn, item_index, attachments, session, local, theme, cx);
+                if text.trim().is_empty() {
+                    thumbs
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(crate::theme::SP_2)
+                        .min_w_0()
+                        .child(thumbs)
+                        .child(rendered)
+                }
+            };
             body.child(message_bubble(
                 mine,
                 short,
                 speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, editable, theme, cx),
-                mark_hit(message.map_or_else(div, |m| markdown.render(&m.document, key, short, cx)), hit, theme),
+                mark_hit(content, hit, theme),
                 theme,
             ))
         }
@@ -450,6 +499,7 @@ fn message_bubble(
 #[derive(Debug, PartialEq, Eq)]
 enum TimelineSegment {
     Item(usize),
+    Attachments(Range<usize>),
     Work(Range<usize>),
 }
 
@@ -457,14 +507,37 @@ fn is_work(item: &TurnItem) -> bool {
     tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. })
 }
 
+fn is_attachment(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::Attachment { .. })
+}
+
 fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment> + '_ {
     let mut items = items.iter().enumerate()
-        .filter(|(_, item)| is_work(item) || shows_in_detail(item)).peekable();
+        .filter(|(_, item)| is_work(item) || shows_in_detail(item) || is_attachment(item))
+        .peekable();
+    let mut prev_user = false;
     std::iter::from_fn(move || loop {
         let (first, item) = items.next()?;
+        if is_attachment(item) {
+            let mut last = first;
+            while let Some((index, _)) = items.next_if(|(_, item)| is_attachment(item)) {
+                last = index;
+            }
+            let next_is_user = items
+                .peek()
+                .is_some_and(|(_, next)| matches!(next, TurnItem::UserMessage { .. }));
+            let absorbed = next_is_user || prev_user;
+            prev_user = false;
+            if absorbed {
+                continue;
+            }
+            return Some(TimelineSegment::Attachments(first..last + 1));
+        }
         if !is_work(item) {
+            prev_user = matches!(item, TurnItem::UserMessage { .. });
             return Some(TimelineSegment::Item(first));
         }
+        prev_user = false;
         let mut last = first;
         let mut visible = shows_in_detail(item);
         while let Some((index, item)) = items.next_if(|(_, item)| is_work(item)) {
@@ -477,6 +550,165 @@ fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment
     })
 }
 
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// ユーザー発言の直前・直後の添付と、本文内 `添付画像:` 行を重複なく集める。
+pub(crate) fn user_message_attachments(turn: &Turn, item_index: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut before = Vec::new();
+    for item in turn.items[..item_index].iter().rev() {
+        if let TurnItem::Attachment { path } = item {
+            before.push(path.clone());
+        } else if is_work(item) || shows_in_detail(item) {
+            break;
+        }
+    }
+    for path in before.into_iter().rev() {
+        push_unique_path(&mut out, path);
+    }
+    let mut after = Vec::new();
+    let mut followed_by_user = false;
+    for item in &turn.items[item_index + 1..] {
+        if let TurnItem::Attachment { path } = item {
+            after.push(path.clone());
+        } else if is_work(item) || shows_in_detail(item) {
+            followed_by_user = matches!(item, TurnItem::UserMessage { .. });
+            break;
+        }
+    }
+    if !followed_by_user {
+        for path in after {
+            push_unique_path(&mut out, path);
+        }
+    }
+    if let TurnItem::UserMessage { text } = &turn.items[item_index] {
+        let mut in_images = false;
+        for line in text.lines() {
+            if line == "添付画像:" {
+                in_images = true;
+            } else if in_images {
+                let path = Path::new(line);
+                in_images = path.has_root() || line.as_bytes().get(1) == Some(&b':');
+                if in_images {
+                    push_unique_path(&mut out, path.to_path_buf());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn resolve_attachment_path(session: &Session, path: &Path, local: bool) -> Option<PathBuf> {
+    if !local {
+        return None;
+    }
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let location = session
+        .location
+        .clone()
+        .or_else(|| {
+            let (distro, _) = hisyocode_core::agent::location::unc_linux(
+                &session.cwd.as_ref()?.to_string_lossy(),
+            )?;
+            Some(hisyocode_core::agent::location::Location::Wsl { distro })
+        })
+        .unwrap_or_default();
+    crate::transcript_link::resolve_file(
+        &path.to_string_lossy(),
+        session.cwd.as_deref(),
+        &location,
+        hisyocode_core::agent::location::HostOs::current(),
+        Some(&hisyocode_core::sys::home_dir()),
+        std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
+    )
+    .ok()
+    .filter(|resolved| resolved.is_file())
+}
+
+fn render_attachments(
+    turn: u32,
+    item_index: usize,
+    paths: &[PathBuf],
+    session: &Session,
+    local: bool,
+    theme: crate::theme::Theme,
+    cx: &mut Context<crate::root::RootView>,
+) -> gpui::Div {
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .gap(crate::theme::SP_2)
+        .pt(crate::theme::SP_1)
+        .min_w_0();
+    for (index, raw_path) in paths.iter().enumerate() {
+        let name = raw_path
+            .file_name()
+            .map_or_else(|| raw_path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let resolved = resolve_attachment_path(session, raw_path, local);
+        let is_img = hisyocode_core::file_view::is_image(resolved.as_deref().unwrap_or(raw_path));
+        if is_img {
+            if let Some(file_path) = resolved {
+                let thumb = div()
+                    .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
+                    .debug_selector(|| "transcript-attachment-thumb".into())
+                    .flex_shrink_0()
+                    .w(px(180.))
+                    .h(px(112.))
+                    .overflow_hidden()
+                    .rounded(crate::theme::R_SM)
+                    .border_1()
+                    .border_color(rgb(theme.line))
+                    .bg(rgb(theme.bg[1]))
+                    .cursor_pointer()
+                    .hover(move |style| style.border_color(rgb(theme.line_strong)))
+                    .tooltip(crate::theme::tooltip(format!("画像を開く · {name}")))
+                    .child(gpui::img(file_path.clone()).size_full().object_fit(gpui::ObjectFit::Contain))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.load_file_view(&file_path).err();
+                        cx.notify();
+                    }));
+                row = row.child(thumb);
+                continue;
+            }
+        }
+        let kind = if is_img { "画像" } else { "添付" };
+        let mut chip = div()
+            .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
+            .debug_selector(|| "transcript-attachment-chip".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .max_w(px(240.))
+            .px(crate::theme::SP_2)
+            .py(crate::theme::SP_1)
+            .rounded(crate::theme::R_SM)
+            .border_1()
+            .border_color(rgb(theme.line))
+            .bg(rgb(theme.bg[1]))
+            .text_size(crate::theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[1]))
+            .child(crate::theme::single_line(format!("{kind} · {name}")));
+        if let Some(file_path) = resolved {
+            chip = chip
+                .cursor_pointer()
+                .hover(move |style| style.border_color(rgb(theme.line_strong)))
+                .tooltip(crate::theme::tooltip(format!("開く · {name}")))
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.last_error = root.load_file_view(&file_path).err();
+                    cx.notify();
+                }));
+        }
+        row = row.child(chip);
+    }
+    row
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WorkLogExpansion {
     pub(crate) open: Option<bool>,
@@ -484,6 +716,17 @@ pub(crate) struct WorkLogExpansion {
 }
 
 const RECENT_WORK_ENTRIES: usize = 4;
+
+fn work_log_header_label(tools: usize, thoughts: usize) -> String {
+    let mut parts = vec!["作業".to_owned()];
+    if tools > 0 {
+        parts.push(format!("ツール {tools} 件"));
+    }
+    if thoughts > 0 {
+        parts.push(format!("思考 {thoughts} 件"));
+    }
+    parts.join(" · ")
+}
 
 fn work_log_header(
     turn: &Turn,
@@ -507,7 +750,7 @@ fn work_log_header(
         }
     }
     let thoughts = entries.len() - tools;
-    let mut title = format!("作業 · ツール {tools} 件 · 考えた内容 {thoughts} 件");
+    let mut title = work_log_header_label(tools, thoughts);
     if active {
         let activity = match &turn.items[*entries.last().expect("visible work entry")] {
             TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
@@ -532,6 +775,10 @@ fn work_log_header(
     )
 }
 
+fn reasoning_block_heading(active: bool) -> &'static str {
+    if active { "考え中" } else { "思考" }
+}
+
 fn reasoning_block(
     turn: &Turn,
     index: usize,
@@ -546,7 +793,7 @@ fn reasoning_block(
     let active = turn.status.is_active();
     let key = (turn.index, index, active);
     let open = hit || (expand_all ^ expanded.contains(&key));
-    let mut title = if active { "考え中" } else { "考えた内容" }.to_owned();
+    let mut title = reasoning_block_heading(active).to_owned();
     if !open {
         title.push_str(" · ");
         title.push_str(tool_view::reasoning_preview(text));
@@ -620,7 +867,7 @@ fn tool_row(
     let (label, color) = match status.as_ref() {
         Some(CommandStatus::Running) => ("実行中".into(), theme.info),
         Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), theme.fg[1]),
-        Some(CommandStatus::Failed(Some(code))) => (format!("失敗 exit {code}"), theme.danger),
+        Some(CommandStatus::Failed(Some(code))) => (format!("失敗 ({code})"), theme.danger),
         Some(CommandStatus::Failed(None)) => ("失敗".into(), theme.danger),
         Some(CommandStatus::Rejected) => ("拒否".into(), theme.danger),
         Some(CommandStatus::Unknown) | None => (String::new(), theme.fg[1]),
@@ -1465,5 +1712,91 @@ mod tool_filter_tests {
         let text = item_text(&plan).expect("find 用の本文は残す");
         assert!(text.contains("計画") && text.contains("[進行中] 調べる"), "{text}");
         assert!(shows_in_detail(&TurnItem::UserMessage { text: "直して".into() }));
+    }
+
+    #[test]
+    fn timeline_attaches_adjacent_attachments_to_user_messages_and_keeps_standalone() {
+        let make_turn = |items| Turn {
+            index: 0,
+            status: TurnStatus::Completed,
+            started_at: None,
+            completed_at: None,
+            items,
+            usage: None,
+            tool_updates: Default::default(),
+            reported_usage: Vec::new(),
+            checkpoint: None,
+        };
+
+        let before = make_turn(vec![
+            TurnItem::Attachment { path: "/tmp/a.png".into() },
+            TurnItem::UserMessage { text: "hi".into() },
+        ]);
+        assert_eq!(
+            timeline_segments(&before.items).collect::<Vec<_>>(),
+            vec![TimelineSegment::Item(1)]
+        );
+        assert_eq!(
+            user_message_attachments(&before, 1),
+            vec![PathBuf::from("/tmp/a.png")]
+        );
+
+        let after = make_turn(vec![
+            TurnItem::UserMessage { text: "hi".into() },
+            TurnItem::Attachment { path: "/tmp/a.png".into() },
+        ]);
+        assert_eq!(
+            timeline_segments(&after.items).collect::<Vec<_>>(),
+            vec![TimelineSegment::Item(0)]
+        );
+        assert_eq!(
+            user_message_attachments(&after, 0),
+            vec![PathBuf::from("/tmp/a.png")]
+        );
+
+        let between = make_turn(vec![
+            TurnItem::UserMessage { text: "first".into() },
+            TurnItem::Attachment { path: "/tmp/next.png".into() },
+            TurnItem::UserMessage { text: "second".into() },
+        ]);
+        assert_eq!(
+            timeline_segments(&between.items).collect::<Vec<_>>(),
+            vec![TimelineSegment::Item(0), TimelineSegment::Item(2)]
+        );
+        assert!(user_message_attachments(&between, 0).is_empty());
+        assert_eq!(
+            user_message_attachments(&between, 2),
+            vec![PathBuf::from("/tmp/next.png")]
+        );
+
+        let standalone = make_turn(vec![
+            TurnItem::AssistantMessage { text: "ok".into() },
+            TurnItem::Attachment { path: "/tmp/orphan.png".into() },
+        ]);
+        assert_eq!(
+            timeline_segments(&standalone.items).collect::<Vec<_>>(),
+            vec![TimelineSegment::Item(0), TimelineSegment::Attachments(1..2)]
+        );
+
+        let dedup = make_turn(vec![
+            TurnItem::Attachment { path: "/tmp/dup.png".into() },
+            TurnItem::UserMessage {
+                text: "本文\n\n添付画像:\n/tmp/dup.png\n/tmp/extra.png".into(),
+            },
+        ]);
+        assert_eq!(
+            user_message_attachments(&dedup, 1),
+            vec![PathBuf::from("/tmp/dup.png"), PathBuf::from("/tmp/extra.png")]
+        );
+    }
+
+    #[test]
+    fn work_log_header_and_reasoning_heading_omit_zero_counts() {
+        assert_eq!(work_log_header_label(2, 0), "作業 · ツール 2 件");
+        assert_eq!(work_log_header_label(0, 3), "作業 · 思考 3 件");
+        assert_eq!(work_log_header_label(2, 3), "作業 · ツール 2 件 · 思考 3 件");
+        assert_eq!(work_log_header_label(0, 0), "作業");
+        assert_eq!(reasoning_block_heading(true), "考え中");
+        assert_eq!(reasoning_block_heading(false), "思考");
     }
 }

@@ -350,22 +350,23 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let settings_tip = if collapsed {
+            "設定".to_owned()
+        } else {
+            format!("設定 · {}", crate::keys::plus(","))
+        };
         let settings = super::command_button_with_tooltip(
             cx,
             "settings.open",
             if collapsed { "⚙" } else { "設定" },
-            if collapsed {
-                "設定"
-            } else {
-                "設定を開く"
-            },
+            &settings_tip,
             theme,
         );
         let usage = super::command_button_with_tooltip(
             cx,
             "usage.open",
             if collapsed { "▥" } else { "使用量" },
-            "使用量を開く",
+            if collapsed { "使用量" } else { "" },
             theme,
         )
         .when(self.usage_page.open, |button| {
@@ -428,9 +429,9 @@ impl RootView {
                 .p_4()
                 .text_color(muted)
                 .child(if page.data.is_some() {
-                    "ローカルの日付に変換できません"
+                    "日付を変換できない"
                 } else {
-                    "使用量を読み込み中"
+                    "読み込み中…"
                 })
                 .into_any_element(),
             (Tab::Trend, Some(report)) => {
@@ -498,7 +499,7 @@ impl RootView {
                                     content.child(
                                         div()
                                             .text_color(rgb(theme.warn))
-                                            .child("読み込めない履歴があります"),
+                                            .child("一部の履歴を読めない"),
                                     )
                                 },
                             )
@@ -861,7 +862,7 @@ fn trend(
                 panel.child(
                     div()
                         .text_color(rgb(theme.fg[1]))
-                        .child("この期間に記録された使用量はありません"),
+                        .child("この期間の記録なし"),
                 )
             }),
     )
@@ -1181,9 +1182,9 @@ fn breakdown(
         .child(table.when(empty, |table| {
             table.child(div().p_4().text_color(rgb(theme.fg[1])).child(
                 if group == Breakdown::Thread {
-                    "この期間にコストを計算できるスレッドはありません"
+                    "計算できるスレッドなし"
                 } else {
-                    "この期間に記録された使用量はありません"
+                    "この期間の記録なし"
                 },
             ))
         }))
@@ -1330,9 +1331,9 @@ impl RootView {
             .children(cards)
             .when(empty, |list| {
                 let message = if page.limits_busy || page.busy {
-                    "リミットを読み込み中"
+                    "読み込み中…"
                 } else {
-                    "リミットは不明"
+                    "不明"
                 };
                 list.child(card(theme).p_4().child(message))
             })
@@ -1485,7 +1486,7 @@ fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
         (Some(300), "Session" | "5h") => "5時間",
         (Some(10_080), "Weekly" | "7d") => "週間",
         (Some(43_200), "Monthly") => "月間",
-        (_, "7d-overage") => "週間（超過分を含む）",
+        (_, "7d-overage") => "週間（超過込み）",
         (_, other) => other,
     }
     .to_owned();

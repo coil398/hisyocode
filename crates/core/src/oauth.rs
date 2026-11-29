@@ -72,7 +72,7 @@ pub fn load_file() -> OAuthFile {
 
 fn save_file(f: &OAuthFile) -> Result<(), String> {
     let path = oauth_path();
-    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(f).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())
@@ -367,7 +367,7 @@ pub fn listen_code_with_state(
 ) -> Result<String, String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
-            "前のログインが残っています。やめるを押してから、もう一度。".into()
+            "前のログインが残っている。やめてからやり直す".into()
         } else {
             e.to_string()
         }
@@ -379,7 +379,7 @@ pub fn listen_code_with_state(
             return Err("やめた".into());
         }
         if start.elapsed() > timeout {
-            return Err("待ち時間が過ぎました。もう一度どうぞ。".into());
+            return Err("時間切れ。もう一度やり直す".into());
         }
         match listener.accept() {
             Ok(x) => break x,
@@ -410,13 +410,13 @@ pub fn listen_code_with_state(
         if !matched {
             let html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\r\n状態が一致しません。もう一度やり直してください。";
             let _ = stream.write_all(html.as_bytes());
-            return Err("状態が一致しません（やり直してください）".into());
+            return Err("状態が一致しない。やり直す".into());
         }
     }
-    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、HISYOCODE に戻ってください。";
+    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nつながりました。このタブを閉じて、hisyocode に戻ってください。";
     let _ = stream.write_all(html.as_bytes());
     if code.is_empty() {
-        return Err("許可されませんでした".into());
+        return Err("許可されなかった".into());
     }
     Ok(urldec(&code))
 }

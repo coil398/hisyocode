@@ -71,14 +71,14 @@ pub fn summary(probes: &[Probe]) -> String {
     probes
         .iter()
         .map(|item| {
-            let ver = item.version.as_deref().unwrap_or("版不明");
+            let ver = item.version.as_deref().unwrap_or("バージョン不明");
             let place = match (&item.wsl_distro, &item.path) {
                 (Some(distro), Some(path)) => format!("wsl:{distro} {}", path.display()),
                 (_, Some(path)) => path.display().to_string(),
                 _ => "見つからない".into(),
             };
             format!(
-                "{}: {}（{}、所有インストーラーではない）",
+                "{}: {}（{}、手動導入）",
                 item.id, ver, place
             )
         })
@@ -172,7 +172,7 @@ mod tests {
         assert!(got.version.is_none());
         assert!(got.wsl_distro.is_none());
         assert!(!got.owned_installer);
-        assert!(summary(&[got]).contains("所有インストーラーではない"));
+        assert!(summary(&[got]).contains("手動導入"));
     }
 
     #[test]
@@ -187,7 +187,7 @@ mod tests {
         };
         let text = summary(&[item]);
         assert!(text.contains("wsl:Ubuntu /home/me/.local/bin/codex"), "{text}");
-        assert!(text.contains("所有インストーラーではない"));
+        assert!(text.contains("手動導入"));
     }
 
     #[test]

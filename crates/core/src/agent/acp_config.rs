@@ -185,7 +185,7 @@ impl SessionConfig {
             Selector::Effort => "思考量",
         };
         Err(AgentError::Rejected {
-            message: format!("{label}「{value}」はこのセッションで選べません"),
+            message: format!("{label}「{value}」はこのセッションで選べない"),
         })
     }
 

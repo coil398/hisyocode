@@ -441,7 +441,7 @@ impl RootView {
         let cwd = self.active_cwd().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let (program, args, cwd) = match &location {
             hisyocode_core::agent::location::Location::Native => {
-                if !hisyocode_core::provider_login::available(&cmd) { return Err(format!("{} が無い", cmd.official_name)); }
+                if !hisyocode_core::provider_login::available(&cmd) { return Err(format!("{} がない", cmd.official_name)); }
                 (cmd.program.clone(), cmd.args.clone(), Some(cwd))
             }
             hisyocode_core::agent::location::Location::Wsl { distro } => {
@@ -1214,7 +1214,7 @@ impl RootView {
                 if let Some(result) = self.dispatch_fill(other) {
                     return result;
                 }
-                Err(format!("コマンドが見つかりません（{other}）"))
+                Err(format!("コマンドが見つからない（{other}）"))
             }
         }
     }
@@ -1564,7 +1564,7 @@ impl RootView {
 
     fn select_local_control_target(&mut self) -> Result<(), String> {
         if let Some(session) = self.list.selected_session() {
-            let id = self.live.find_thread(&session.id.0).ok_or("このスレッドはアプリから操作できません")?;
+            let id = self.live.find_thread(&session.id.0).ok_or("このスレッドはアプリから操作できない")?;
             self.live.selected_thread = self.live.threads.iter().position(|thread| thread.thread_id == id);
         }
         self.live.selected_thread().map(|_| ()).ok_or_else(|| "未選択".into())
@@ -1649,7 +1649,7 @@ impl RootView {
         let prefs = hisyocode_core::model_prefs::load();
         models = prefs.visible(models.iter().map(|item| item.as_str()));
         if models.is_empty() {
-            return Err("表示できるモデルが無い".into());
+            return Err("表示できるモデルがない".into());
         }
         let cwd = if !self.live.cwd.trim().is_empty() {
             std::path::PathBuf::from(&self.live.cwd)
@@ -1730,18 +1730,18 @@ impl RootView {
         }
         if self.displaying_hermes() {
             if !matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
-                return Err("入力待ちがありません".into());
+                return Err("入力待ちがない".into());
             }
             return self.respond_hermes(text);
         }
         if let Some((remote, thread)) = self.selected_remote() {
             let thread = thread.clone();
-            let request = self.remote_approvals().find(|request| matches!(request.kind, ApprovalKind::UserInput { .. })).cloned().ok_or("入力待ちが無い")?;
+            let request = self.remote_approvals().find(|request| matches!(request.kind, ApprovalKind::UserInput { .. })).cloned().ok_or("入力待ちがない")?;
             let question_id = match request.kind {
                 ApprovalKind::UserInput { ref questions, .. } => questions.first().map(|question| question.id.clone()).unwrap_or_default(),
                 _ => String::new(),
             };
-            if question_id.is_empty() { return Err("質問が無い".into()); }
+            if question_id.is_empty() { return Err("質問がない".into()); }
             let mut answers = std::collections::BTreeMap::new();
             answers.insert(question_id, vec![text.clone()]);
             let agent = remote.agent();
@@ -1765,10 +1765,10 @@ impl RootView {
             }
         });
         let Some((owner, approval_id, question_id)) = target else {
-            return Err("入力待ちが無い".into());
+            return Err("入力待ちがない".into());
         };
         if question_id.is_empty() {
-            return Err("質問が無い".into());
+            return Err("質問がない".into());
         }
         let mut answers = std::collections::BTreeMap::new();
         answers.insert(question_id, vec![text.clone()]);
@@ -1935,7 +1935,7 @@ impl RootView {
         let live = session.map_or_else(|| self.live.selected_thread(), |session| self.live.thread_info(&session.id.0));
         if let Some(session) = session {
             if threads::is_deleted(self.sidebar.store.threads.get(&ThreadKey::of(session))) {
-                return Err("このスレッドは削除されています".into());
+                return Err("このスレッドは削除されている".into());
             }
         }
         if let Some(thread) = live.filter(|thread| !thread.status.is_exited()) {
@@ -2039,7 +2039,7 @@ impl RootView {
         let item = self.queue_selected.as_ref().and_then(|id| items.iter().find(|item| &item.id == id))
             .or_else(|| items.first()).ok_or("キューが空")?;
         if self.refresh.queue_sending.as_deref() == Some(item.id.as_str()) {
-            return Err("送信中です".into());
+            return Err("送信中".into());
         }
         Ok(item.id.clone())
     }
@@ -2119,10 +2119,10 @@ impl RootView {
     }
 
     fn queue_apply_edit(&mut self) -> Result<(), String> {
-        let edit = self.queue_editing.as_ref().ok_or("編集中の項目が無い")?;
+        let edit = self.queue_editing.as_ref().ok_or("編集中の項目がない")?;
         if self.queue_key().as_ref() != Some(&edit.key) {
             self.cancel_queue_edit();
-            return Err("編集中のスレッドを選んでください".into());
+            return Err("編集中のスレッドを選ぶ".into());
         }
         let id = edit.id.clone();
         let text = self.composer.prompt_text();
@@ -2145,9 +2145,9 @@ impl RootView {
         let busy = self.is_selected_busy();
         let result = (|| {
             let thread = if busy {
-                let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できません")?;
+                let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できない")?;
                 if item.text.starts_with('/') {
-                    return Err("作業中はこの操作をすぐに送れません".into());
+                    return Err("作業中はこの操作をすぐ送れない".into());
                 }
                 Some(thread)
             } else {
@@ -2163,7 +2163,7 @@ impl RootView {
                 return Ok(());
             }
             if let Some(thread) = thread {
-                let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+                let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
                 let delivered = force_queued_prompt(&supervisor, &thread, &item)?;
                 if matches!(delivered, ForcedQueueSend::Interrupted) && self.queue_is_held() {
                     self.queue_send_now_held.insert(key, id.clone());
@@ -2273,7 +2273,7 @@ impl RootView {
                 | hisyocode_core::session::TurnItem::AssistantMessage { text } => Some(text.clone()),
                 _ => None,
             })
-            .ok_or_else(|| "引用する発言が無い".to_string())?;
+            .ok_or_else(|| "引用する発言がない".to_string())?;
         self.composer.cite(&text);
         self.focus = Focus::Composer;
         Ok(())
@@ -2546,7 +2546,7 @@ impl RootView {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                error = Some("スレッドの操作結果を受け取れませんでした".into());
+                error = Some("操作結果を受け取れなかった".into());
                 false
             }
         });
@@ -2911,7 +2911,7 @@ impl RootView {
                                     .border_color(rgb(theme.line_strong))
                             })
                             .cursor_pointer()
-                            .tooltip(crate::theme::tooltip("新しいスレッド"))
+                            .tooltip(crate::theme::tooltip("新規スレッド"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2988,13 +2988,13 @@ impl RootView {
                     .flex_col()
                     .gap_2()
                     .text_color(rgb(theme.fg[1]))
-                    .child(SharedString::from("スレッドはまだありません。"))
+                    .child(SharedString::from("スレッドなし"))
                     .child(SharedString::from(format!(
-                        "＋ か {} で新規スレッドを開きます。",
+                        "＋ か {} で新規",
                         crate::keys::plus("N")
                     )))
                     .child(SharedString::from(format!(
-                        "{} で検索。{} で設定。",
+                        "{} 検索 · {} 設定",
                         crate::keys::plus("K"),
                         crate::keys::plus(",")
                     ))),
@@ -3469,7 +3469,7 @@ impl RootView {
     pub(crate) fn require_cwd(&self) -> Result<std::path::PathBuf, String> {
         self.active_cwd()
             .filter(|path| path.is_dir())
-            .ok_or_else(|| "フォルダが無い".to_string())
+            .ok_or_else(|| "フォルダがない".to_string())
     }
 
     fn open_file_from_palette(&mut self) -> Result<(), String> {
@@ -3562,14 +3562,14 @@ impl RootView {
                 .filter(|value| !value.trim().is_empty())
                 .map(std::path::PathBuf::from)
                 .or_else(|| self.active_cwd())
-                .ok_or_else(|| "行き先が空".to_string())?;
+                .ok_or_else(|| "複製先が空".to_string())?;
             base.join(name)
         } else {
             std::path::PathBuf::from(dest)
         };
         let path = hisyocode_core::git_ops::clone(&url, &dest)?;
         self.open_folder_path(&path)?;
-        self.report_repo(format!("clone した: {}（このフォルダで始められる）", path.display()));
+        self.report_repo(format!("複製した: {}", path.display()));
         self.palette.close();
         Ok(())
     }
@@ -3590,7 +3590,7 @@ impl RootView {
         };
         let path = hisyocode_core::git_ops::init(&path)?;
         self.open_folder_path(&path)?;
-        self.report_repo(format!("リポジトリを作った: {}（このフォルダで始められる）", path.display()));
+        self.report_repo(format!("リポジトリを作った: {}", path.display()));
         self.palette.close();
         Ok(())
     }
@@ -3715,7 +3715,7 @@ impl RootView {
             self.palette.close();
             return Ok(());
         }
-        Err("アクションが無い".into())
+        Err("アクションがない".into())
     }
 
     fn remove_project_action(&mut self) -> Result<(), String> {
@@ -3742,7 +3742,7 @@ impl RootView {
     fn list_pr_stack(&mut self) -> Result<(), String> {
         let _span = ui_diagnostics::span("gh.pr.stack");
         if !hisyocode_core::pr_open::available() {
-            return Err("gh が無い".into());
+            return Err("gh がない".into());
         }
         let cwd = self.require_cwd()?;
         let stacks = hisyocode_core::pr_open::list_stack(&cwd)?;
@@ -3805,7 +3805,7 @@ impl RootView {
         let before = self.pr_watches.len();
         self.pr_watches.retain(|w| !(w.cwd == cwd && w.number == status.number));
         self.pr_watch_next_tick.remove(&(cwd, status.number));
-        if before == self.pr_watches.len() { return Err("見張り中の PR が無い".into()); }
+        if before == self.pr_watches.len() { return Err("見張り中の PR がない".into()); }
         self.fill.note(format!("PR #{} の見張りをやめた", status.number));
         self.palette.close();
         Ok(())
@@ -3816,7 +3816,7 @@ impl RootView {
         let status = hisyocode_core::pr_open::status(&cwd, None)?;
         self.last_review_threads = hisyocode_core::pr_open::review_threads(&cwd, status.number)?;
         self.last_review_threads_cwd = Some(cwd);
-        let text = if self.last_review_threads.is_empty() { "未解決の指摘は無い".into() } else {
+        let text = if self.last_review_threads.is_empty() { "未解決の指摘がない".into() } else {
             self.last_review_threads.iter().enumerate().map(|(i, thread)| format!("{}. {}:{}\n{}", i + 1, thread.path, thread.line.map(|n| n.to_string()).unwrap_or_else(|| "行不明".into()), thread.comments.last().map(|(author, body)| format!("@{author}: {body}")).unwrap_or_default())).collect::<Vec<_>>().join("\n\n")
         };
         self.last_pr = Some(text.clone());
@@ -3827,7 +3827,7 @@ impl RootView {
 
     fn review_thread_input(&self) -> Result<(usize, String), String> {
         let raw = self.palette_query();
-        let (index, body) = raw.split_once(char::is_whitespace).ok_or_else(|| "指摘番号を入れて".to_string())?;
+        let (index, body) = raw.split_once(char::is_whitespace).ok_or_else(|| "指摘番号を入力".to_string())?;
         let index = index.parse::<usize>().map_err(|_| "指摘番号が不明".to_string())?;
         if index == 0 || index > self.last_review_threads.len() { return Err("指摘番号が不明".into()); }
         Ok((index - 1, body.trim().to_string()))
@@ -3921,9 +3921,9 @@ impl RootView {
                 .find(|item| item.name == "origin")
                 .or_else(|| remotes.first())
                 .map(|item| item.host.clone())
-                .ok_or_else(|| "リモートが無い".to_string())?
+                .ok_or_else(|| "リモートがない".to_string())?
         } else {
-            return Err("フォルダが無い".into());
+            return Err("フォルダがない".into());
         };
         let cmd = hisyocode_core::githost::login_cmd(&host)?;
         if !hisyocode_core::githost::login_available(&cmd) {
@@ -3932,7 +3932,7 @@ impl RootView {
                 hisyocode_core::githost::GitHost::GitLab => "glab",
                 _ => cmd.program.rsplit('/').next().unwrap_or(cmd.program.as_str()),
             };
-            return Err(format!("{name} が無い"));
+            return Err(format!("{name} がない"));
         }
         let cwd = self.active_cwd();
         let key = format!("git-login:{}", hisyocode_core::githost::host_label(&host));
@@ -3948,7 +3948,7 @@ impl RootView {
 
     fn review_pull_request(&mut self) -> Result<(), String> {
         if !hisyocode_core::pr_open::available() {
-            return Err("gh が無い".into());
+            return Err("gh がない".into());
         }
         let cwd = self.require_cwd()?;
         let action = hisyocode_core::pr_open::ReviewAction::parse(&self.palette_query())?;
@@ -3964,14 +3964,14 @@ impl RootView {
 
     fn request_merge_pull_request(&mut self) -> Result<(), String> {
         if !hisyocode_core::pr_open::available() {
-            return Err("gh が無い".into());
+            return Err("gh がない".into());
         }
         let cwd = self.require_cwd()?;
         let view = hisyocode_core::pr_open::status(&cwd, None)?;
         self.pending_confirm = Some(PendingConfirm {
             command: format!("merge:{}:{}", self.palette_query(), view.head_sha),
-            title: "PR をマージする".into(),
-            detail: format!("PR #{}「{}」を {} へマージする。\nHEAD {}\n実行してよいか。", view.number, view.title, view.base_ref, &view.head_sha[..view.head_sha.len().min(7)]),
+            title: "PR をマージ".into(),
+            detail: format!("PR #{}「{}」を {} へマージ\nHEAD {}", view.number, view.title, view.base_ref, &view.head_sha[..view.head_sha.len().min(7)]),
         });
         self.palette.close();
         Ok(())
@@ -3979,7 +3979,7 @@ impl RootView {
 
     pub fn confirm_pending(&mut self) -> Result<(), String> {
         let Some(pending) = self.pending_confirm.take() else {
-            return Err("確認するものが無い".into());
+            return Err("確認するものがない".into());
         };
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
@@ -3999,7 +3999,7 @@ impl RootView {
             }
             return Ok(());
         }
-        Err("確認するものが無い".into())
+        Err("確認するものがない".into())
     }
 
     fn reset_tool_expansion_for_thread(&mut self) {
@@ -4050,7 +4050,7 @@ impl RootView {
     fn rollback_thread(&mut self) -> Result<(), String> {
         let _span = ui_diagnostics::span("events.rollback");
         if let Some((remote, thread)) = self.selected_remote() {
-            let before = remote.latest_turn_id(thread).ok_or("巻き戻すターンが無い")?;
+            let before = remote.latest_turn_id(thread).ok_or("巻き戻すターンがない")?;
             let agent = remote.agent();
             let thread = thread.clone();
             return self.queue_remote(move || {
@@ -4074,7 +4074,7 @@ impl RootView {
         let before = turn_ids
             .last()
             .cloned()
-            .ok_or_else(|| "巻き戻すターンが無い".to_string())?;
+            .ok_or_else(|| "巻き戻すターンがない".to_string())?;
         let permission = self.session_permission(&self.list.sessions[index]);
         let thread_id = match self.live.thread_info(&session_id) {
             Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
@@ -4082,10 +4082,10 @@ impl RootView {
         };
         self.live.revert_thread(&thread_id, &before)?;
         let detail = session_list::load_thread(&home, &session_id, self.live.supervisor_handle().as_ref())
-            .ok_or("巻き戻し後の履歴を読み込めません")?;
+            .ok_or("巻き戻し後の履歴を読めない")?;
         self.list.sessions[index] = detail.clone();
         self.list.set_detail(detail);
-        self.last_rollback = Some("最後のターンを巻き戻しました".into());
+        self.last_rollback = Some("最後のターンを巻き戻した".into());
         if let Some(text) = self.last_rollback.clone() {
             self.fill.note(text);
         }
@@ -4237,7 +4237,7 @@ impl RootView {
             let other = self.list.sessions.iter().find(|session| {
                 session.id != current.id && session.cwd == cwd
             });
-            let session = other.ok_or_else(|| "関連スレッドが無い".to_string())?;
+            let session = other.ok_or_else(|| "関連スレッドがない".to_string())?;
             ThreadKey::of(session).0
         };
         self.insert_chip(&format!("@{key}"));
@@ -4308,7 +4308,7 @@ impl RootView {
             .suggestions
             .get(index)
             .cloned()
-            .ok_or_else(|| "提案が無い".to_string())?;
+            .ok_or_else(|| "提案がない".to_string())?;
         self.insert_chip(&text);
         self.palette.close();
         Ok(())
@@ -4343,7 +4343,7 @@ impl RootView {
     fn probe_providers(&mut self) -> Result<(), String> {
         let probes = hisyocode_core::provider_probe::probe_all();
         let summary = hisyocode_core::provider_probe::summary(&probes);
-        self.fill.note(format!("プロバイダーの版: {summary}"));
+        self.fill.note(format!("プロバイダーのバージョン: {summary}"));
         self.last_probes = Some(summary);
         self.palette.close();
         Ok(())
@@ -4750,7 +4750,7 @@ impl RootView {
             path
         };
         if !folder.exists() {
-            return Err("フォルダが無い".into());
+            return Err("フォルダがない".into());
         }
         self.open_fresh_local_folder(folder.display().to_string())
     }
@@ -4764,7 +4764,7 @@ impl RootView {
 
     pub fn open_dropped_paths(&mut self, paths: &[std::path::PathBuf]) -> Result<(), String> {
         let Some(first) = paths.first() else {
-            return Err("パスが無い".into());
+            return Err("パスがない".into());
         };
         self.open_folder_path(first)
     }
@@ -4828,7 +4828,7 @@ impl RootView {
         let query = (local && self.find.open && !self.find.query.trim().is_empty())
             .then_some(self.find.query.as_str());
         session_list::render_rows(
-            session, rows, self.expand_all_tools, hit, query,
+            session, rows, local, self.expand_all_tools, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, cx,
         ).into_any_element()
     }
@@ -4867,7 +4867,18 @@ impl RootView {
                                     &turn.items[*item_index],
                                     TurnItem::UserMessage { .. }
                                 );
-                                (0u8, mine, text.len(), cache.cached_source_len(&thread_key, key))
+                                let attachment_count = if mine {
+                                    session_list::user_message_attachments(turn, *item_index).len()
+                                } else {
+                                    0
+                                };
+                                (
+                                    0u8,
+                                    mine,
+                                    attachment_count,
+                                    text.len(),
+                                    cache.cached_source_len(&thread_key, key),
+                                )
                                     .hash(&mut hasher);
                             }
                             TurnItem::Error { message, .. } => {
@@ -4888,6 +4899,9 @@ impl RootView {
                                     .hash(&mut hasher);
                             }
                         }
+                    }
+                    session_list::TranscriptRow::Attachments { range, .. } => {
+                        (4u8, range.len()).hash(&mut hasher);
                     }
                     session_list::TranscriptRow::WorkLog { open, .. } => {
                         (1u8, *open).hash(&mut hasher);
@@ -5319,6 +5333,14 @@ impl RootView {
         let now = crate::sidebar::now_ms();
         let spinner = ["◐", "◓", "◑", "◒"][(now / REFRESH_TICK_MS % 4) as usize];
         let (files, commands) = activity_counts(turn);
+        let mut counts = Vec::new();
+        if files > 0 {
+            counts.push(format!("編集 {files} 件"));
+        }
+        if commands > 0 {
+            counts.push(format!("コマンド {commands} 件"));
+        }
+        let counts = (!counts.is_empty()).then(|| counts.join(" · "));
         let activity = current_activity(turn, 0..turn.items.len()).map(|activity| activity.label(true));
         Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
@@ -5327,7 +5349,7 @@ impl RootView {
             .child(div().flex_shrink_0().child("作業中"))
             .when_some(turn.started_at, |row, at| row.child(div().flex_shrink_0().child(elapsed_text(at, now))))
             .child(crate::theme::single_line(activity.unwrap_or_default()).flex_1())
-            .child(div().flex_shrink_0().child(format!("ファイル {files} 件編集 · コマンド {commands} 件")))
+            .when_some(counts, |row, counts| row.child(div().flex_shrink_0().child(counts)))
             .when(!self.displaying_hermes() || self.hermes.can_interrupt(), |row| row.child(
                 button(cx, "thread-interrupt", "中断", theme.bg[2], theme.fg[0], "thread.interrupt"),
             )))
@@ -5469,12 +5491,12 @@ impl RootView {
                 let mut lines = Vec::new();
                 if let Some((behind, ahead)) = git.ahead_behind {
                     if behind > 0 || ahead > 0 {
-                        lines.push(format!("遅れ {behind} / 先行 {ahead}"));
+                        lines.push(format!("遅れ {behind} / 進み {ahead}"));
                     }
                 }
                 if git.changes.is_empty() {
                     if git.branch.is_some() {
-                        lines.push("未コミットの変更なし".into());
+                        lines.push("変更なし".into());
                     }
                 } else {
                     lines.push(format!("未コミット {} 件", git.changes.len()));
@@ -5644,7 +5666,7 @@ impl RootView {
                 div()
                     .text_color(rgb(theme.fg[1]))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(if is_input { "入力の質問".to_owned() } else if rest > 0 {
+                    .child(if is_input { "質問".to_owned() } else if rest > 0 {
                         format!("承認 · あと {rest} 件")
                     } else { "承認".to_owned() }),
             )
@@ -5949,13 +5971,19 @@ impl RootView {
 
 }
 
+fn toolbar_button_tooltip<'a>(label: &str, tooltip: &'a str) -> Option<&'a str> {
+    (!tooltip.is_empty() && tooltip != label).then_some(tooltip)
+}
+
 pub(crate) fn toolbar_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
     tooltip: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    div().id(id).tooltip(crate::theme::tooltip(tooltip.to_owned()))
+    div().id(id).when_some(toolbar_button_tooltip(label, tooltip), |button, tip| {
+        button.tooltip(crate::theme::tooltip(tip.to_owned()))
+    })
         .flex().items_center().justify_center().flex_shrink_0()
         .min_w(px(28.)).h(px(28.)).px_2().rounded(crate::theme::R_SM)
         .bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
@@ -6496,7 +6524,7 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-no".into())
-                                    .child(SharedString::from("やめる"))
+                                    .child(SharedString::from("キャンセル"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("palette.close");
                                         cx.notify();
@@ -6510,7 +6538,7 @@ impl RootView {
                                         true,
                                         theme,
                                     )
-                                    .child(SharedString::from("実行する"))
+                                    .child(SharedString::from("実行"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
                                         cx.notify();
@@ -7230,6 +7258,56 @@ mod tests {
             assert_eq!(max, baseline_max);
             assert_eq!(root.settings.scroll().offset().y, -max);
         });
+    }
+
+    #[gpui::test]
+    fn user_message_shows_attached_image_thumbnail_and_opens_preview_on_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const TEST_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let png_path = std::env::temp_dir()
+            .join(format!("hisyocode-thumb-test-{}.png", std::process::id()));
+        std::fs::write(&png_path, TEST_PNG).unwrap();
+        let missing_path = std::env::temp_dir()
+            .join(format!("hisyocode-thumb-missing-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&missing_path);
+
+        let mut row = session("thumb-test", "画像", TurnStatus::Completed);
+        row.turns[0].items = vec![
+            TurnItem::Attachment { path: missing_path },
+            TurnItem::UserMessage { text: "欠損画像".into() },
+            TurnItem::Attachment { path: png_path.clone() },
+            TurnItem::UserMessage { text: "スクリーンショットです".into() },
+        ];
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1200.), px(720.)));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+
+        let thumb = cx.debug_bounds("transcript-attachment-thumb").unwrap();
+        assert_eq!(thumb.size, size(px(180.), px(112.)));
+        assert!(cx.debug_bounds("transcript-attachment-chip").is_some());
+
+        cx.simulate_click(thumb.center(), gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            let file = root.file_view.as_ref().expect("image preview opened");
+            assert_eq!(file.kind, hisyocode_core::file_view::Kind::Image);
+            assert_eq!(file.path, png_path);
+        });
+        let _ = std::fs::remove_file(&png_path);
     }
 
     #[gpui::test]
@@ -8707,7 +8785,7 @@ mod tests {
         assert!(sections.pinned.is_empty());
         assert!(sections.working.is_empty());
         root.composer.draft = "hello".into();
-        assert_eq!(root.dispatch("composer.send"), Err("このスレッドは削除されています".into()));
+        assert_eq!(root.dispatch("composer.send"), Err("このスレッドは削除されている".into()));
         root.dispatch("thread.undo").unwrap();
         assert_eq!(root.sidebar.sections(&root.list.sessions).active, vec![key]);
     }
@@ -8839,7 +8917,7 @@ mod tests {
         root.queue_selected = Some(items[1].id.clone());
         assert_eq!(
             root.dispatch("queue.sendNow").unwrap_err(),
-            "このスレッドはアプリから操作できません",
+            "このスレッドはアプリから操作できない",
         );
         let items = root.queue.list(&key);
         assert_eq!(items[0].text, "あとで見る");
@@ -9079,7 +9157,7 @@ mod tests {
         root.open_folder_path(&dir).unwrap();
         assert!(root.new_thread.open);
         assert_eq!(root.new_thread.cwd, dir.display().to_string());
-        assert_eq!(root.open_folder_path(std::path::Path::new("/no-such-hisyocode-dir")).unwrap_err(), "フォルダが無い");
+        assert_eq!(root.open_folder_path(std::path::Path::new("/no-such-hisyocode-dir")).unwrap_err(), "フォルダがない");
         root.toggle_provider("claude");
         let project = root.current_project();
         assert!(!root.providers.is_enabled(&project, "claude"));
@@ -9149,5 +9227,16 @@ mod tests {
             assert_eq!(root.panel_tab(), None);
             assert!(root.last_error.is_none());
         });
+    }
+
+    #[test]
+    fn toolbar_button_suppresses_empty_and_duplicate_tooltips() {
+        assert_eq!(toolbar_button_tooltip("更新", ""), None);
+        assert_eq!(toolbar_button_tooltip("更新", "更新"), None);
+        assert_eq!(toolbar_button_tooltip("更新", "再確認"), Some("再確認"));
+        let theme = Theme::current();
+        let _ = toolbar_button("tb-empty", "更新", "", theme);
+        let _ = toolbar_button("tb-same", "更新", "更新", theme);
+        let _ = toolbar_button("tb-diff", "更新", "再確認", theme);
     }
 }

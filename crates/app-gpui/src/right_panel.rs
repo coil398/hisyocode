@@ -289,7 +289,7 @@ impl RootView {
             )
             .child(panel_heading("開発サーバー", theme));
         if self.terminal_remote() {
-            rows = rows.child(panel_message("この PC の作業フォルダで探します", theme));
+            rows = rows.child(panel_message("この PC のフォルダのみ対応", theme));
         } else if self.right_panel.port_project.is_none() {
             rows = rows.child(panel_message("作業フォルダがない", theme));
         } else {
@@ -322,7 +322,6 @@ impl RootView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(panel_message("ページはシステムブラウザで開きます", theme))
             .child(
                 div()
                     .flex()
@@ -352,7 +351,7 @@ impl RootView {
                                 &self.text_input,
                                 InputField::BrowserAddress,
                                 &self.right_panel.address,
-                                "URL を入力",
+                                "ブラウザで開く URL",
                                 cx,
                             ))
                             .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -775,7 +774,7 @@ fn subagent_row(
     let activity = activity
         .lines()
         .find(|line| !line.trim().is_empty())
-        .unwrap_or("活動の記録なし");
+        .unwrap_or("記録なし");
     div()
         .id(id)
         .w_full()

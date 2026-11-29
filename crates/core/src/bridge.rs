@@ -74,7 +74,7 @@ fn load_file() -> FileCfg {
 
 fn save_file(c: &FileCfg) -> Result<(), String> {
     let path = cfg_path();
-    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &path, &bytes).map_err(|e| e.to_string())

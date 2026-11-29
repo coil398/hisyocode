@@ -122,7 +122,7 @@ impl Gh for SystemGh {
                 return Err("gh にログインして".into());
             }
             if err.contains("no pull requests") || err.contains("no pull request") {
-                return Err("pr が無い".into());
+                return Err("pr がない".into());
             }
             return Err("gh が失敗".into());
         }

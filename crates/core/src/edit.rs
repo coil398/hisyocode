@@ -30,7 +30,7 @@ pub fn user_text(session: &Session, turn: u32) -> Result<(u32, String), String> 
             }
         }
     }
-    last.ok_or_else(|| "このターンまでにユーザー発話が無い".into())
+    last.ok_or_else(|| "このターンまでにユーザー発話がない".into())
 }
 
 /// 本文は必ず返す。会話ロールバックは先に試し、無理なら Err を載せる（履歴は消さない）。
@@ -152,7 +152,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            "fake に公式の巻き戻し手順が無い"
+            "fake に公式の巻き戻し手順がない"
         );
         assert_eq!(user_text(&session, 5).unwrap().1, "fix typo in the recap");
         assert!(user_text(&session_with(""), 0).is_err());

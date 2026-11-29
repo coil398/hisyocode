@@ -91,7 +91,7 @@ impl ResolvedFlag {
     pub fn label(&self, name: &str) -> String {
         if self.mixed {
             format!(
-                "{name}: Mixed（{}: {}）",
+                "{name}: 競合（{}: {}）",
                 self.source.label(),
                 if self.value { "オン" } else { "オフ" }
             )
@@ -156,7 +156,7 @@ pub fn load_patch(path: &Path) -> LayerPatch {
 }
 
 pub fn save_patch(path: &Path, patch: &LayerPatch) -> Result<(), String> {
-    let dir = path.parent().ok_or_else(|| "設定の保存先がありません".to_string())?;
+    let dir = path.parent().ok_or_else(|| "設定の保存先がない".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     if patch.is_empty() {
         let _ = fs::remove_file(path);
@@ -335,9 +335,9 @@ pub fn write_layer(
             save_patch(&path, &patch)
         }
         Layer::Project => {
-            let cwd = cwd.ok_or_else(|| "フォルダが無い".to_string())?;
+            let cwd = cwd.ok_or_else(|| "フォルダがない".to_string())?;
             if !cwd.is_dir() {
-                return Err("フォルダが無い".into());
+                return Err("フォルダがない".into());
             }
             let path = project_path(cwd);
             let mut patch = load_patch(&path);
@@ -369,7 +369,7 @@ pub fn reset_layer(home: &Path, cwd: Option<&Path>, layer: Layer) -> Result<(), 
             Ok(())
         }
         Layer::Project => {
-            let cwd = cwd.ok_or_else(|| "フォルダが無い".to_string())?;
+            let cwd = cwd.ok_or_else(|| "フォルダがない".to_string())?;
             let _ = fs::remove_file(project_path(cwd));
             Ok(())
         }
@@ -451,7 +451,7 @@ mod tests {
         assert!(!resolved.auto_title.value);
         assert_eq!(resolved.auto_title.source, Layer::Project);
         assert!(resolved.auto_title.mixed);
-        assert!(resolved.auto_title.label("自動タイトル").contains("Mixed"));
+        assert!(resolved.auto_title.label("自動タイトル").contains("競合"));
         clear_env();
     }
 

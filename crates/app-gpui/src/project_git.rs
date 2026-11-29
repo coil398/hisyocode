@@ -151,7 +151,7 @@ impl RootView {
             return Ok(());
         }
         let project = self.terminal_project()?;
-        let repo = self.project_git.branches.as_ref().ok_or("Git リポジトリが無い")?;
+        let repo = self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?;
         let root = repo.root.clone();
         let target = project.clone();
         self.queue_branch_switch(&project, &root, move || project_git::switch(&target, &name, create))
@@ -362,7 +362,7 @@ impl RootView {
 
     pub(super) fn open_diff_file(&mut self, path: &Path) -> Result<(), String> {
         let project = self.terminal_project()?;
-        let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリが無い")?.root;
+        let repo = &self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?.root;
         let repo = ProjectDirectory::new(repo, project.location.clone())?;
         let root = hisyocode_core::project_files::filesystem_root(&repo)?;
         self.load_file_view(&root.join(path))?;
@@ -386,7 +386,7 @@ impl RootView {
         let (project, path, line) = self.project_git.comment.as_ref()?;
         Some((|| {
             if self.terminal_project().as_ref() != Ok(project) {
-                return Err("コメントの作業場所が変わりました".into());
+                return Err("作業場所が変わった".into());
             }
             let path = hisyocode_core::project_files::relative_label(path);
             let cwd = self.diff_comment_cwd()?;

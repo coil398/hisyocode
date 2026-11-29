@@ -264,7 +264,7 @@ fn node_by_url(host_url: &str) -> Result<Node, String> {
         .nodes
         .into_iter()
         .find(|n| n.url == u || n.id == host_url || host_url.starts_with(&n.url))
-        .ok_or_else(|| "そのパソコンが見つからない".into())
+        .ok_or_else(|| "その PC が見つからない".into())
 }
 
 fn post_ok(n: &Node, path: &str, body: Value) -> Result<String, String> {

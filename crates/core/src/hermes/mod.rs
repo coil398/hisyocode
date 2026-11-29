@@ -46,13 +46,13 @@ impl Config {
     pub fn save(&self, home: &Path) -> Result<(), String> {
         self.validate()?;
         let dir = home.join(".hisyocode");
-        std::fs::create_dir_all(&dir).map_err(|_| "Hermes の設定を保存できません")?;
+        std::fs::create_dir_all(&dir).map_err(|_| "Hermes の設定を保存できない")?;
         let mut file =
-            tempfile::NamedTempFile::new_in(&dir).map_err(|_| "Hermes の設定を保存できません")?;
+            tempfile::NamedTempFile::new_in(&dir).map_err(|_| "Hermes の設定を保存できない")?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)
-            .map_err(|_| "Hermes の設定を保存できません")?;
+            .map_err(|_| "Hermes の設定を保存できない")?;
         file.persist(dir.join("hermes.json"))
-            .map_err(|_| "Hermes の設定を保存できません")?;
+            .map_err(|_| "Hermes の設定を保存できない")?;
         Ok(())
     }
 
@@ -64,14 +64,14 @@ impl Config {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
-            return Err("SSH ホストには SSH の別名を入力してください");
+            return Err("SSH ホストには別名を入力");
         }
         if !self
             .profile
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
-            return Err("Hermes のプロファイル名を確認してください");
+            return Err("Hermes のプロファイル名を確認");
         }
         Ok(())
     }
@@ -202,7 +202,7 @@ impl Client {
     pub fn send(&self, action: Action) -> Result<(), String> {
         self.actions
             .send(action)
-            .map_err(|_| "Hermes との接続が切れました".into())
+            .map_err(|_| "Hermes との接続が切れた".into())
     }
 
     pub fn updates(&self) -> impl Iterator<Item = Update> + '_ {
@@ -256,7 +256,7 @@ fn run(config: Config, actions: Receiver<Action>, updates: Sender<Update>, stop:
                 Ok(Action::Open(id)) => selected = Some(id),
                 Ok(Action::Close) => selected = None,
                 Ok(_) => {
-                    let _ = updates.send(Update::Error("Hermes に接続していません".into()));
+                    let _ = updates.send(Update::Error("Hermes に未接続".into()));
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -362,9 +362,9 @@ impl<'a> Peer<'a> {
             .call("runtime.describe", json!({}))
             .map_err(|error| match error {
                 Error::Rpc(-32601) => {
-                    Error::Connection("Hermes が古いためゲートウェイに接続できません")
+                    Error::Connection("Hermes が古いため接続できない")
                 }
-                Error::Rpc(_) => Error::Connection("Hermes のプロファイルに接続できません"),
+                Error::Rpc(_) => Error::Connection("Hermes のプロファイルに接続できない"),
                 connection => connection,
             })?;
         self.profile = string(&describe["profile_id"]).unwrap_or_default();
@@ -475,7 +475,7 @@ impl<'a> Peer<'a> {
     fn receive(&mut self, until: Instant) -> Result<Option<Frame>, Error> {
         if self.stop.load(Ordering::Relaxed) || Instant::now() >= until {
             return Err(Error::Connection(
-                "Hermes のゲートウェイから応答がありません",
+                "Hermes のゲートウェイから応答がない",
             ));
         }
         let Some(frame) = self.rpc.read()? else {

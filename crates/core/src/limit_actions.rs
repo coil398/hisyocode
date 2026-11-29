@@ -12,7 +12,7 @@ pub fn earliest_reset_ms(windows: &[RateWindow], now_ms: u64) -> Option<u64> {
 }
 
 pub fn snooze_until_reset(windows: &[RateWindow], now_ms: u64) -> Result<u64, &'static str> {
-    earliest_reset_ms(windows, now_ms).ok_or("リセット時刻が無い")
+    earliest_reset_ms(windows, now_ms).ok_or("リセット時刻がない")
 }
 
 pub fn resume_at_reset_ready(reset_ms: u64, now_ms: u64) -> bool {
@@ -43,7 +43,7 @@ mod tests {
         ];
         assert_eq!(earliest_reset_ms(&windows, 20), Some(30));
         assert_eq!(snooze_until_reset(&windows, 20), Ok(30));
-        assert_eq!(snooze_until_reset(&windows, 50), Err("リセット時刻が無い"));
+        assert_eq!(snooze_until_reset(&windows, 50), Err("リセット時刻がない"));
         assert!(resume_at_reset_ready(30, 30));
         assert!(!resume_at_reset_ready(30, 29));
     }

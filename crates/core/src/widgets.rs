@@ -1660,7 +1660,7 @@ pub fn google_login() -> Result<String, String> {
         cfg.google_mac = true;
         save_cfg(&cfg)?;
         bust();
-        return Ok("このMacのカレンダーとメールでつなぎました".into());
+        return Ok("この Mac のカレンダーとメールをつないだ".into());
     }
     let (verifier, challenge) = crate::oauth::pkce();
     let state = crate::oauth::random_state();
@@ -1708,7 +1708,7 @@ pub fn google_login() -> Result<String, String> {
     let _ = connect_mac("calendar");
     let _ = connect_mac("mail");
     bust();
-    Ok("つながりました".into())
+    Ok("つながった".into())
 }
 
 pub fn google_logout() -> Result<WidgetCfg, String> {
@@ -1732,7 +1732,7 @@ pub fn notion_login() -> Result<String, String> {
             cfg.notion = t;
             save_cfg(&cfg)?;
             bust();
-            return Ok("つながりました".into());
+            return Ok("つながった".into());
         }
         return Err("NEED_NOTION_OAUTH".into());
     }
@@ -1772,7 +1772,7 @@ pub fn notion_login() -> Result<String, String> {
     }
     save_cfg(&cfg)?;
     bust();
-    Ok("つながりました".into())
+    Ok("つながった".into())
 }
 
 pub fn oauth_apps() -> crate::oauth::OAuthApps {
@@ -1837,7 +1837,7 @@ pub fn slack_login() -> Result<String, String> {
             cfg.slack = t;
             save_cfg(&cfg)?;
             bust();
-            return Ok("つながりました".into());
+            return Ok("つながった".into());
         }
         return Err("NEED_SLACK_OAUTH".into());
     }
@@ -1895,7 +1895,7 @@ pub fn slack_login() -> Result<String, String> {
     cfg.slack_exp = if exp == 0 { 0 } else { now + exp };
     save_cfg(&cfg)?;
     bust();
-    Ok("つながりました".into())
+    Ok("つながった".into())
 }
 
 pub fn set_slack_oauth(id: &str, secret: &str) -> Result<WidgetCfg, String> {

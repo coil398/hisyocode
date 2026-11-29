@@ -152,18 +152,18 @@ impl Client {
                 Self::Hermes => vec![(add, format!("hermes mcp add hisyocode --url {url} --auth oauth")),
                     (sign_in, "hermes mcp login hisyocode".into())],
                 Self::Grok | Self::Muse => vec![(paste, format!(
-                    "hisyocode を MCP サーバーとして追加してください。接続先は {url}、トランスポートは Streamable HTTP、認証は OAuth です。サインイン用のリンクが出たら教えてください。ブラウザーで権限を選び、hisyocode の画面で承認します。"
+                    "hisyocode を MCP サーバーとして追加してください。接続先は {url}、トランスポートは Streamable HTTP、認証は OAuth です。サインイン用のリンクが出たら教えてください。ブラウザで権限を選び、hisyocode の画面で承認します。"
                 ))],
                 Self::Other => vec![("Streamable HTTP の URL", url.into()),
-                    (sign_in, "クライアントで OAuth 接続を開始し、ブラウザーと hisyocode で承認。".into())],
+                    (sign_in, "クライアントで OAuth 接続を開始し、ブラウザと hisyocode で承認".into())],
             }
         } else {
             match self {
                 Self::Claude => vec![(add, format!(r#"claude mcp add --transport http hisyocode {url} --header "Authorization: Bearer YOUR_TOKEN""#))],
                 Self::Codex => vec![(add, format!("codex mcp add hisyocode --url {url} --bearer-token-env-var HISYOCODE_MCP_TOKEN")),
-                    ("環境変数", "発行したトークンを HISYOCODE_MCP_TOKEN に入れてから Codex を起動。".into())],
+                    ("環境変数", "発行したトークンを HISYOCODE_MCP_TOKEN に入れて Codex を起動".into())],
                 Self::Hermes => vec![(add, format!("hermes mcp add hisyocode --url {url} --auth header")),
-                    ("登録時の入力", "Hermes に求められたら発行したトークンを入力。".into())],
+                    ("登録時の入力", "求められたら発行したトークンを入力".into())],
                 Self::Grok | Self::Muse => vec![(paste, format!(
                     "hisyocode を MCP サーバーとして追加してください。接続先は {url}、トランスポートは Streamable HTTP です。認証用の Authorization: Bearer ヘッダーは接続設定の秘密情報欄から入力します。"
                 ))],
@@ -280,7 +280,7 @@ fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> impl Int
                         .auth
                         .revoke(&id)
                         .err()
-                        .map(|_| "接続を取り消せませんでした".into());
+                        .map(|_| "接続を取り消せない".into());
                     root.settings.mcp.issued = None;
                     cx.notify();
                 }),
@@ -405,9 +405,9 @@ pub(crate) fn element(
     reach = reach.when_some(settings.error.as_ref(), |parent, error| parent.child(line(error.clone(), theme)))
         .when(!settings.lan || settings.share_host().is_some(), |parent| parent.child(copy_row("mcp-url".into(), "MCP URL", url.clone(), theme, cx)))
         .when(mcp.use_https && !settings.lan && mcp.tailnet.is_some(), |parent| parent
-            .child(line("Tailscale Serve を使い、この PC のサーバーを tailnet の HTTPS に公開する。", theme))
+            .child(line("Tailscale Serve で tailnet に HTTPS 公開", theme))
             .child(copy_row("mcp-serve".into(), "この PC のターミナルで実行", serve_command, theme, cx)))
-        .child(line("OAuth には HTTPS または localhost が必要。同じネットワークや tailnet の HTTP 接続はトークンを使用。", theme));
+        .child(line("OAuth は HTTPS か localhost が必要。HTTP 接続はトークンを使う", theme));
 
     let apps = card(theme).child(div().flex().items_center().justify_between().gap_2()
         .child(title("つなぐアプリ"))
@@ -431,7 +431,7 @@ pub(crate) fn element(
             .children(mcp.app.steps(&url, oauth).into_iter().enumerate().map(|(index, (label, value))| {
                 copy_row(format!("mcp-step-{index}"), label, value, theme, cx)
             })))
-        .when(oauth, |parent| parent.child(line("ブラウザーで権限を選んだあと、hisyocode に出る確認画面で承認。サインインは 30 日間有効。", theme)));
+        .when(oauth, |parent| parent.child(line("ブラウザで権限を選び、この画面で承認（30 日有効）", theme)));
 
     let mut tokens = card(theme)
         .child(title("トークン"))
@@ -469,7 +469,7 @@ pub(crate) fn element(
                                     root.last_error = None;
                                 }
                                 Err(_) => {
-                                    root.last_error = Some("トークンを発行できませんでした".into());
+                                    root.last_error = Some("トークンを発行できない".into());
                                 }
                             }
                             cx.notify();
@@ -502,14 +502,14 @@ pub(crate) fn element(
             let (oauth, bearer): (Vec<_>, Vec<_>) =
                 grants.into_iter().partition(|grant| grant.oauth);
             if oauth.is_empty() {
-                connections = connections.child(line("サインインしたアプリはありません", theme));
+                connections = connections.child(line("接続中のアプリなし", theme));
             }
             connections =
                 connections.children(oauth.into_iter().map(|grant| token_row(grant, theme, cx)));
             tokens = tokens.children(bearer.into_iter().map(|grant| token_row(grant, theme, cx)));
         }
         Err(_) => {
-            connections = connections.child(line("接続一覧を読み込めませんでした", theme));
+            connections = connections.child(line("接続一覧を読めない", theme));
         }
     }
     div()
@@ -567,7 +567,7 @@ pub(crate) fn approval(
                             .child(line(format!("戻り先 {}", pending.redirect_uri), theme))
                             .child(line(
                                 format!(
-                                    "確認コード {} · ブラウザーの表示と照合",
+                                    "確認コード {} · ブラウザの表示と照合",
                                     pending.display_code()
                                 ),
                                 theme,

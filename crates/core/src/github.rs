@@ -391,7 +391,7 @@ fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     } else if status.code() == Some(127) {
         "gh が見つからない".into()
     } else if error.trim().is_empty() {
-        format!("gh が失敗しました（{status}）")
+        format!("gh が失敗（{status}）")
     } else {
         error.trim().chars().take(1000).collect()
     }

@@ -231,9 +231,9 @@ impl Authorization {
         let pending = inner
             .pending
             .get_mut(id)
-            .ok_or("リクエストの期限が切れました")?;
+            .ok_or("リクエストの期限切れ")?;
         let Phase::Desktop(scope) = pending.phase else {
-            return Err("ブラウザーの確認が必要です");
+            return Err("ブラウザの確認が必要");
         };
         pending.phase = if allow {
             Phase::Allowed(scope)

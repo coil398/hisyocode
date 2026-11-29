@@ -19,7 +19,7 @@ pub fn available() -> bool {
 
 pub fn list(cwd: &Path) -> Result<String, String> {
     if !cwd.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     run(cwd, &["issue", "list", "--limit", "10"])
 }
@@ -30,7 +30,7 @@ pub fn create(cwd: &Path, title: &str, body: &str) -> Result<String, String> {
         return Err("タイトルが空".into());
     }
     if !cwd.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     run(
         cwd,
@@ -45,7 +45,7 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                "gh が無い".into()
+                "gh がない".into()
             } else {
                 e.to_string()
             }
@@ -72,7 +72,7 @@ mod tests {
         assert_eq!(create(Path::new("."), "", "x").unwrap_err(), "タイトルが空");
         let missing = std::env::temp_dir().join("hisyocode-no-such-issue-dir");
         let _ = fs::remove_dir_all(&missing);
-        assert_eq!(create(&missing, "t", "").unwrap_err(), "フォルダが無い");
-        assert_eq!(list(&missing).unwrap_err(), "フォルダが無い");
+        assert_eq!(create(&missing, "t", "").unwrap_err(), "フォルダがない");
+        assert_eq!(list(&missing).unwrap_err(), "フォルダがない");
     }
 }

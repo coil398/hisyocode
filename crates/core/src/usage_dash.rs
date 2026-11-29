@@ -30,7 +30,7 @@ pub fn by_model(sessions: &[Session]) -> Vec<ModelUsage> {
 
 pub fn format(rows: &[ModelUsage]) -> String {
     if rows.is_empty() {
-        return "モデル別の使用量はまだ無い".into();
+        return "モデル別の使用量はまだない".into();
     }
     let mut lines = vec!["モデル別の使用量（価格は出さない）".to_string()];
     for row in rows {

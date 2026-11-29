@@ -223,7 +223,7 @@ fn run_update(
         if output.status.success() {
             Ok(())
         } else {
-            Err(format!("更新コマンドが失敗しました（{}）", output.status))
+            Err(format!("更新コマンドが失敗（{}）", output.status))
         }
     });
 
@@ -238,7 +238,7 @@ fn run_update(
     let error = result.err().or_else(|| match status.version.as_deref() {
         None => Some("更新後のバージョンを確認できない".into()),
         Some(installed) if provider_update::same_version(&job.version, installed) => {
-            Some("更新できなかった（版が変わらない）".into())
+            Some("更新できなかった（バージョンが変わらない）".into())
         }
         Some(installed)
             if latest
@@ -594,7 +594,7 @@ esac
         assert_eq!(grok.latest.as_deref(), Some("2.0.0"));
         assert_eq!(
             grok.error.as_deref(),
-            Some("更新できなかった（版が変わらない）")
+            Some("更新できなかった（バージョンが変わらない）")
         );
         assert!(root.login_terminals[&key]
             .snapshot()

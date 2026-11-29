@@ -376,8 +376,10 @@ pub(crate) fn replay_events(
     let mut legacy_claude_turn = None;
     let mut subagent_items = BTreeMap::new();
     let mut pending_details = Vec::new();
+    let mut pending_attachments = Vec::new();
 
     for (index, ev) in events.iter().enumerate() {
+        let prev_turns = turns.len();
         updated_at = Some(ev.at_ms);
         match &ev.event {
             AgentEvent::Started {
@@ -483,6 +485,7 @@ pub(crate) fn replay_events(
                     items.retain(|_, (index, _)| *index < pos);
                     reasoning_prefixes.retain(|(index, _), _| *index < pos);
                     pending.clear();
+                    pending_attachments.clear();
                     approval_items.clear();
                     legacy_claude_turn = None;
                     last_started = None;
@@ -596,10 +599,10 @@ pub(crate) fn replay_events(
             }
             AgentEvent::Attachment { path } => {
                 let item = TurnItem::Attachment { path: path.clone() };
-                if let Some(turn) = turns.last_mut() {
+                if let Some(turn) = turns.last_mut().filter(|turn| turn.status.is_active()) {
                     turn.items.push(item);
                 } else {
-                    pending_details.push(item);
+                    pending_attachments.push(item);
                 }
             }
             AgentEvent::Delta {
@@ -676,7 +679,11 @@ pub(crate) fn replay_events(
                 }
                 if let Some(pos) = turns.len().checked_sub(1) {
                     turns[pos].items.push(TurnItem::OtherTool {
-                        name: format!("承認済み {approval_id}"),
+                        name: if matches!(decision, Some(ApprovalDecision::Decline)) {
+                            "承認を拒否".into()
+                        } else {
+                            "承認した".into()
+                        },
                     });
                     if pending.is_empty() && matches!(turns[pos].status, TurnStatus::WaitingApproval) {
                         turns[pos].status = TurnStatus::Running;
@@ -745,6 +752,11 @@ pub(crate) fn replay_events(
                     }
                     turn.items.push(item);
                 }
+            }
+        }
+        if !pending_attachments.is_empty() && turns.len() > prev_turns {
+            if let Some(turn) = turns.last_mut() {
+                turn.items.splice(0..0, pending_attachments.drain(..));
             }
         }
     }
@@ -1163,7 +1175,7 @@ pub fn truncate_before(base: &Path, thread_id: &str, before_turn_id: &str) -> Re
         matches!(&event.event, AgentEvent::TurnStarted { turn_id } if turn_id == before_turn_id)
     });
     let Some(cut) = cut else {
-        return Err("指定のターンが無い".into());
+        return Err("指定のターンがない".into());
     };
     let path = log_path(base, thread_id).map_err(|e| e.to_string())?;
     let keep = &records[..cut];
@@ -1342,11 +1354,11 @@ pub fn owned_start_params(
         return Err("会話の履歴を読めない".into());
     }
     let saved = session_from_events(&thread.0, meta.as_ref(), &history);
-    let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダが無い")?;
+    let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがない")?;
     let location = saved.location.or_else(|| session.location.clone()).unwrap_or_default();
     let resume_native_id = if resume {
         if saved.id.0 == thread.0 {
-            return Err("会話番号が無い".into());
+            return Err("会話 ID がない".into());
         }
         Some(saved.id.0)
     } else {
@@ -1406,7 +1418,7 @@ mod tests {
             TurnItem::Reasoning { text: first }, TurnItem::Command { .. },
             TurnItem::Reasoning { text: second }, TurnItem::OtherTool { .. },
         ] if first == "まず調べる。" && second == "続けて読む。"));
-        assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().label(false), "読んでいる: package.json");
+        assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().label(false), "読み込み中: package.json");
     }
 
     #[test]
@@ -2095,8 +2107,7 @@ mod tests {
                 assert_eq!(*exit_code, Some(1));
                 assert_eq!(*end, CommandEnd::Failed);
                 let view = crate::tool_view::command_view("ls", *exit_code, &None, *end, false);
-                assert!(view.summary.contains("失敗"));
-                assert!(view.summary.contains("exit 1"));
+                assert!(view.summary.contains("失敗 (1)"), "{}", view.summary);
             }
             other => panic!("{other:?}"),
         }
@@ -2347,5 +2358,80 @@ mod tests {
                     && steps[1].status == crate::session::PlanStepStatus::Pending
         )));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attachment_before_next_turn_starts_belongs_to_the_new_turn() {
+        let events = [
+            ev(1, AgentEvent::TurnStarted { turn_id: "t1".into() }),
+            ev(
+                2,
+                AgentEvent::Item {
+                    turn_id: "t1".into(),
+                    item_id: "u1".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage,
+                    text: "最初の質問".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+            ev(
+                3,
+                AgentEvent::TurnCompleted {
+                    turn_id: "t1".into(),
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+            ev(
+                4,
+                AgentEvent::Started {
+                    native_session_id: "native".into(),
+                    model: "m".into(),
+                },
+            ),
+            ev(
+                5,
+                AgentEvent::Attachment {
+                    path: "/tmp/next.png".into(),
+                },
+            ),
+            ev(6, AgentEvent::TurnStarted { turn_id: "t2".into() }),
+            ev(
+                7,
+                AgentEvent::Item {
+                    turn_id: "t2".into(),
+                    item_id: "u2".into(),
+                    phase: ItemPhase::Completed,
+                    kind: ItemKind::UserMessage,
+                    text: "見て".into(),
+                    exit_code: None,
+                    outcome: None,
+                },
+            ),
+            ev(
+                8,
+                AgentEvent::Attachment {
+                    path: "/tmp/steer.png".into(),
+                },
+            ),
+        ];
+
+        let session = session_from_events("h-att", None, &events);
+        assert_eq!(session.turns.len(), 2);
+        assert!(!session.turns[0]
+            .items
+            .iter()
+            .any(|item| matches!(item, TurnItem::Attachment { .. })));
+        assert!(matches!(
+            session.turns[1].items.as_slice(),
+            [
+                TurnItem::Attachment { path: first },
+                TurnItem::UserMessage { text },
+                TurnItem::Attachment { path: second },
+            ] if first == Path::new("/tmp/next.png")
+                && text == "見て"
+                && second == Path::new("/tmp/steer.png")
+        ));
     }
 }

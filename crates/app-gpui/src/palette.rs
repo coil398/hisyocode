@@ -175,7 +175,7 @@ impl Palette {
                 panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(error.to_owned()))
             })
             .when(self.argument.is_none(), |panel| panel.child(rows.when(self.items.is_empty(), |rows| rows.child(
-                div().px_2().py_2().text_color(rgb(theme.fg[2])).child("見つかりません")))))
+                div().px_2().py_2().text_color(rgb(theme.fg[2])).child("見つからない")))))
             .when_some(self.argument.filter(|_| !self.query.is_empty()), |panel, (_, hint)| {
                 panel.child(div().px_3().pb_2().text_size(crate::theme::TEXT_MICRO)
                     .text_color(rgb(theme.fg[1])).child(hint))
@@ -200,7 +200,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("thread.pin", "ピン留め"),
         ("thread.unpin", "ピン解除"),
         ("thread.settle", "完了にする"),
-        ("thread.settleRange", "範囲を完了にする"),
+        ("thread.settleRange", "選択を完了にする"),
         ("thread.unsettle", "完了を戻す"),
         ("thread.snooze", "スヌーズ"),
         ("thread.wake", "スヌーズ解除"),
@@ -222,7 +222,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("approval.deny", "拒否"),
         ("terminal.toggle", "ターミナル"),
         ("composer.cyclePermission", "承認方法を切り替え"),
-        ("composer.cycleEffort", "思考の深さを切り替え"),
+        ("composer.cycleEffort", "思考量を切り替え"),
         ("find.next", "次の一致"),
         ("find.prev", "前の一致"),
         ("composer.stash", "入力を退避"),
@@ -270,13 +270,13 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("pr.merge", "PR をマージする"),
         ("pr.stack", "PR のスタックを見る"),
         ("pr.status", "PR の状態を見る"),
-        ("pr.logs", "落ちたチェックのログを見る"),
-        ("pr.rerun", "落ちたチェックをやり直す"),
+        ("pr.logs", "失敗したチェックのログ"),
+        ("pr.rerun", "失敗したチェックを再実行"),
         ("pr.watch", "PR を見張る"),
         ("pr.unwatch", "PR の見張りをやめる"),
-        ("pr.threads", "レビューの指摘を見る"),
-        ("pr.reply", "レビューの指摘に返信する"),
-        ("pr.resolve", "レビューの指摘を解決にする"),
+        ("pr.threads", "レビュー指摘を見る"),
+        ("pr.reply", "レビュー指摘に返信"),
+        ("pr.resolve", "レビュー指摘を解決"),
         ("thread.retitle", "タイトルを再生成する"),
         ("thread.rename", "タイトルを書き換える"),
         ("titles.setInstructions", "タイトルの指示文を書く"),
@@ -300,7 +300,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("prompt.use", "次の提案を使う"),
         ("issue.list", "Issue を一覧"),
         ("issue.create", "Issue を作る"),
-        ("providers.probe", "プロバイダーの版を調べる"),
+        ("providers.probe", "プロバイダーのバージョンを調べる"),
         ("action.start", "プロジェクトのアクションを起動したままにする"),
         ("action.setWhen", "アクションのタイミングを書く"),
         ("schedule.add", "予定を足す"),

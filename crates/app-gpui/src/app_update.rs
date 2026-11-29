@@ -43,7 +43,7 @@ impl RootView {
             return Err("更新を処理中".into());
         }
         if install && self.app_update.available.is_none() {
-            return Err("更新がありません".into());
+            return Err("更新なし".into());
         }
         self.app_update.requested = Some(install);
         Ok(())
@@ -97,7 +97,7 @@ impl RootView {
                                 .map(|()| None)
                             }
                             Some(Available::Source(_)) => update::install().map(|_| None),
-                            None => Err("更新がありません".into()),
+                            None => Err("更新なし".into()),
                         }
                     } else if !cfg!(target_os = "macos") && release_update::development() {
                         update::check()
@@ -173,7 +173,7 @@ impl RootView {
             return format!("更新 {}", available.version());
         }
         if state.installed_source {
-            return "ソースを更新しました".into();
+            return "ソースを更新した".into();
         }
         if state.checked.is_some() {
             "最新"

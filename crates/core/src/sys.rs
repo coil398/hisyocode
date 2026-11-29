@@ -335,7 +335,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         if hr < 0 {
-            return Err(format!("フォルダ選択を開けません ({hr:#x})"));
+            return Err(format!("フォルダ選択を開けない ({hr:#x})"));
         }
         let folder = SHBrowseForFolderW(&browse);
         let result = if folder.is_null() {
@@ -344,7 +344,7 @@ pub fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
             let found = SHGetPathFromIDListEx(folder, path.as_mut_ptr(), path.len() as u32, 0);
             CoTaskMemFree(folder.cast());
             if found == 0 {
-                Err("フォルダの場所を取得できません".into())
+                Err("フォルダの場所を取得できない".into())
             } else {
                 let len = path.iter().position(|&unit| unit == 0).unwrap_or(path.len());
                 Ok(Some(String::from_utf16_lossy(&path[..len])))

@@ -331,7 +331,7 @@ impl RootView {
         if self.new_thread.open
             && (!self.composer.draft.is_empty() || !self.composer.attachments.is_empty())
         {
-            return Err("新しいスレッドに下書きがあります".into());
+            return Err("新規スレッドに下書きがある".into());
         }
         let location = self
             .live
@@ -369,8 +369,8 @@ impl RootView {
         self.github.rerun = Some((repo, id));
         self.pending_confirm = Some(PendingConfirm {
             command: "github.rerun".into(),
-            title: "Actions を再実行する".into(),
-            detail: format!("「{name}」の失敗したジョブを再実行します。\n実行 #{id}"),
+            title: "Actions を再実行".into(),
+            detail: format!("「{name}」の失敗ジョブを再実行\n実行 #{id}"),
         });
     }
 
@@ -379,7 +379,7 @@ impl RootView {
             .github
             .rerun
             .take()
-            .ok_or("再実行する Actions が無い")?;
+            .ok_or("再実行する Actions がない")?;
         self.queue_remote(move || {
             github::rerun(&repo, id)?;
             Ok(Box::new(move |root| {
@@ -390,7 +390,7 @@ impl RootView {
                         }
                     }
                 }
-                root.fill.note("Actions の再実行をリクエストしました");
+                root.fill.note("Actions の再実行を依頼した");
                 Ok(())
             }))
         })
@@ -627,7 +627,7 @@ impl RootView {
         match data {
             Data::Issues(issues) => div()
                 .when(issues.is_empty(), |list| {
-                    list.child(message("該当する Issue はありません", theme))
+                    list.child(message("Issue なし", theme))
                 })
                 .children(issues.iter().map(|issue| {
                     let labels = issue
@@ -662,7 +662,7 @@ impl RootView {
                 });
                 div()
                     .when(pulls.is_empty() && pinned.is_none(), |list| {
-                        list.child(message("開いている PR はありません", theme))
+                        list.child(message("PR なし", theme))
                     })
                     .children(pinned.into_iter().map(|pr| pull_row(pr, true, theme, cx)))
                     .children(
@@ -675,7 +675,7 @@ impl RootView {
             }
             Data::Runs(runs) => div()
                 .when(runs.is_empty(), |list| {
-                    list.child(message("実行履歴はありません", theme))
+                    list.child(message("履歴なし", theme))
                 })
                 .children(runs.iter().map(|run| {
                     let meta = format!(
@@ -707,7 +707,7 @@ impl RootView {
                         actions().child(browser(&issue.url, theme, cx)).child(
                             toolbar_button(
                                 "github-issue-thread",
-                                "このIssueで新しいスレッド",
+                                "この Issue で新規スレッド",
                                 "Issue を下書きに入れる",
                                 theme,
                             )
@@ -738,7 +738,7 @@ impl RootView {
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 let mut draft = format!(
-                    "PR #{} {} のレビューを確認してください。\n{}\nブランチ: {}\n\n{}",
+                    "PR #{} {} のレビューを確認して。\n{}\nブランチ: {}\n\n{}",
                     pr.number, pr.title, pr.url, pr.head_ref_name, detail.body
                 );
                 if !review_text.is_empty() {
@@ -814,7 +814,7 @@ impl RootView {
                     .child(body(&detail.body, theme))
                     .child(heading("チェック".into()))
                     .when(pr.checks.is_empty(), |panel| {
-                        panel.child(message("チェックはありません", theme))
+                        panel.child(message("チェックなし", theme))
                     })
                     .children(pr.checks.iter().map(|check| {
                         let (symbol, color, label) = check_style(check.state, theme);
@@ -875,7 +875,7 @@ impl RootView {
                     )
                     .child(heading("ジョブ".into()))
                     .when(detail.jobs.is_empty(), |p| {
-                        p.child(message("ジョブはまだありません", theme))
+                        p.child(message("ジョブなし", theme))
                     })
                     .children(detail.jobs.iter().map(|job| {
                         div()
@@ -915,7 +915,7 @@ impl RootView {
                                     session_list::stacked_text(log, theme, None)
                                         .font_family("monospace")
                                 }
-                                Ok(_) => message("ログはありません", theme),
+                                Ok(_) => message("ログなし", theme),
                                 Err(error) => message(error, theme).text_color(rgb(theme.danger)),
                             })
                     })
@@ -1071,7 +1071,7 @@ fn browser(url: &str, theme: Theme, cx: &mut Context<RootView>) -> gpui::Statefu
             root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
                 hisyocode_core::sys::open_url(&url).err()
             } else {
-                Some("GitHub の URL が無い".into())
+                Some("GitHub の URL がない".into())
             };
             cx.notify();
         }),
@@ -1081,7 +1081,7 @@ fn browser(url: &str, theme: Theme, cx: &mut Context<RootView>) -> gpui::Statefu
 fn body(text: &str, theme: Theme) -> Div {
     let visible = visible_markdown(text);
     if visible.trim().is_empty() {
-        return message("本文はありません", theme);
+        return message("本文なし", theme);
     }
     session_list::stacked_text(&visible, theme, None)
 }
@@ -1146,7 +1146,7 @@ fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
         .pt_2()
         .child(heading(label.into()))
         .when(comments.is_empty(), |section| {
-            section.child(message("ありません", theme))
+            section.child(message("なし", theme))
         })
         .children(comments.iter().map(|comment| {
             div()

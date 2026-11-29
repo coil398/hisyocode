@@ -187,7 +187,7 @@ impl Settings {
     }
 
     pub fn issue_link_url(&mut self) -> Result<(), String> {
-        if !self.is_running() || !self.lan { return Err("他の PC からつなぐには「同じネットワーク」で起動してください".into()); }
+        if !self.is_running() || !self.lan { return Err("「同じネットワーク」で起動が必要".into()); }
         let host = self.share_host().ok_or("接続先が見つからない")?;
         if host == "127.0.0.1" { return Err("接続先が見つからない".into()); }
         let code = self.ticket.as_deref().ok_or("接続用のチケットがない")?;
@@ -240,7 +240,7 @@ impl Settings {
             return;
         }
         if self.is_running() && index != self.selected_lan {
-            self.error = Some("起動中は切り替えできない。一度停止する。".into());
+            self.error = Some("起動中は切り替えできない。一度停止する".into());
             return;
         }
         self.selected_lan = index;
@@ -259,7 +259,7 @@ impl Settings {
 
     pub fn toggle_lan(&mut self) {
         if self.is_running() {
-            self.error = Some("起動中は切り替えできない。一度停止する。".into());
+            self.error = Some("起動中は切り替えできない。一度停止する".into());
             return;
         }
         self.lan = !self.lan;
@@ -268,7 +268,7 @@ impl Settings {
             .listen_bind()
             .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_PORT}"));
         if self.lan && self.lan_ips.is_empty() {
-            self.error = Some("同じネットワークの住所が見つからない。".into());
+            self.error = Some("同じネットワークのアドレスが見つからない".into());
         } else {
             self.error = None;
         }
@@ -278,7 +278,7 @@ impl Settings {
         self.refresh_ips();
         let bind = self.listen_bind().ok_or_else(|| {
             if self.lan {
-                "同じネットワークの住所が見つからない。".to_string()
+                "同じネットワークのアドレスが見つからない".to_string()
             } else {
                 format!("127.0.0.1:{DEFAULT_PORT}")
             }
@@ -335,7 +335,7 @@ impl Settings {
                 self.refresh_ips();
                 self.rebuild_share();
                 if self.lan && self.share_url.is_none() {
-                    self.error = Some("同じネットワークのアドレスが見つからず、QR を表示できません".into());
+                    self.error = Some("同じネットワークのアドレスが見つからず QR を出せない".into());
                     self.addr = Some(format!("0.0.0.0:{port}"));
                 } else {
                     self.error = None;
@@ -496,7 +496,7 @@ fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus
     let label = match status.installed {
         Some(false) => "未導入",
         _ => match status.auth {
-            hisyocode_core::provider_status::AuthState::Authenticated => "ログイン済み",
+            hisyocode_core::provider_status::AuthState::Authenticated => "ログイン中",
             hisyocode_core::provider_status::AuthState::Unauthenticated => "未ログイン",
             hisyocode_core::provider_status::AuthState::Unknown => "不明",
         },
@@ -609,15 +609,8 @@ impl Page {
 
     fn description(self) -> &'static str {
         match self {
-            Self::General => "画面の表示と、会話中の自動処理を調整。",
-            Self::Providers => "エージェントの導入・ログイン状態、プロジェクトとモデルの設定。",
-            Self::Permissions => "新しいスレッドで使う承認方法。",
-            Self::Keys => "ショートカットを確認・変更。",
-            Self::Connection => "接続サーバーの起動と、ほかの端末との接続。",
-            Self::Sharing => "外部アプリに hisyocode のスレッドを共有する。",
-            Self::Data => "このアプリで記録した会話履歴と使用量。",
-            Self::Project => "",
-            Self::About => "hisyocode の版と診断ログ。",
+            Self::Sharing => "外部アプリへ MCP で共有",
+            _ => "",
         }
     }
 
@@ -625,87 +618,87 @@ impl Page {
         match self {
             Self::General => &[
                 Group("表示", &[
-                    Row("theme", "テーマ", "画面の配色を切り替え"),
-                    Row("language", "画面の言語", "メニューと操作の案内に使う言語"),
-                    Row("workspace.toggleGrouping", "ワークスペースでまとめる", "左のスレッドをワークスペースごとに表示"),
+                    Row("theme", "テーマ", ""),
+                    Row("language", "言語", ""),
+                    Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
                 Group("動き", &[
-                    Row("features.toggleAutoWorktree", "作業ツリーを自動で作る", "新しい作業を別の作業ツリーで開始"),
-                    Row("features.toggleAutoTitle", "タイトルを自動で付ける", "会話の内容からスレッド名を作成"),
-                    Row("titles.setInstructions", "タイトルの指示文", "自動で付けるタイトルへの指示"),
+                    Row("features.toggleAutoWorktree", "worktree を自動で作る", "新規スレッドを別の worktree で開始"),
+                    Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
+                    Row("titles.setInstructions", "タイトルの指示文", ""),
                     Row("features.toggleWorking", "実行中の見出し", "会話に現在の作業を表示"),
-                    Row("features.toggleAutoPrLink", "PR を自動でひも付ける", "作業中のブランチの PR を表示"),
-                    Row("features.toggleSuggest", "次の入力を提案", "エージェントの質問を入力候補に表示"),
-                    Row("features.toggleAutoSettle", "自動完了", "対応が終わったスレッドを自動で完了にする"),
-                    Row("features.toggleAutoCompact", "会話を自動で圧縮", "長くなった会話のコンテキストを整理"),
-                    Row("compact-threshold", "圧縮を始める使用率", "コンテキストがこの割合に達したら圧縮"),
+                    Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
+                    Row("features.toggleSuggest", "次の入力を提案", "エージェントの質問を候補に表示"),
+                    Row("features.toggleAutoSettle", "自動完了", "応答後に自動で完了"),
+                    Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
+                    Row("compact-threshold", "圧縮を始める使用率", ""),
                 ]),
             ],
             Self::Providers => &[
-                Group("Hermes", &[Row("hermes", "Hermes をつなぐ", "SSH ホストとプロファイル")]),
+                Group("Hermes", &[Row("hermes", "Hermes をつなぐ", "")]),
                 Group("この PC と WSL", &[
-                    Row("provider-status", "導入・ログイン状態", "場所ごとの導入状況、版、ログインを確認"),
-                    Row("provider-versions", "プロバイダーのバージョン", "パレットから調べた版"),
+                    Row("provider-status", "導入・ログイン状態", ""),
+                    Row("provider-versions", "プロバイダーのバージョン", ""),
                 ]),
                 Group("プロジェクト", &[
                     Row("project-providers", "プロバイダーの有効・無効", "このプロジェクトで使うエージェント"),
                 ]),
                 Group("モデル", &[
-                    Row("model-visibility", "モデルの表示・非表示", "エージェントのモデル選択欄に出すモデル"),
-                    Row("model-prices", "モデルの価格", "使用量の概算に使う入力・出力の価格"),
+                    Row("model-visibility", "モデルの表示・非表示", ""),
+                    Row("model-prices", "モデルの価格", "概算コストの単価"),
                 ]),
             ],
             Self::Permissions => &[
                 Group("新しいスレッド", &[
-                    Row("default-permission", "既定の承認方法", "対応するプロバイダーで適用"),
+                    Row("default-permission", "既定の承認方法", "対応プロバイダーに適用"),
                 ]),
             ],
             Self::Keys => &[
                 Group("ショートカット", &[
-                    Row("keys.reset", "キー割り当ての初期化", "変更を消して既定に戻す"),
-                    Row("keys.list", "キー割り当て", "現在の割り当てと変更"),
+                    Row("keys.reset", "キー割り当ての初期化", "既定に戻す"),
+                    Row("keys.list", "キー割り当て", ""),
                 ]),
             ],
             Self::Connection => &[
                 Group("接続サーバー", &[
-                    Row("server", "接続サーバー", "この PC のスレッドへ接続できるようにする"),
-                    Row("listen-scope", "接続できる端末", "同じネットワークに開くかを選択"),
-                    Row("listen-address", "待ち受けアドレス", "接続サーバーが使うネットワークの住所"),
-                    Row("share-qr", "接続用 QR", "同じネットワークの端末で読み取る"),
-                    Row("login-startup", "ログオン時に起動", "接続サーバーを起動する登録"),
+                    Row("server", "接続サーバー", "他端末からこの PC へ接続"),
+                    Row("listen-scope", "接続できる端末", ""),
+                    Row("listen-address", "待ち受けアドレス", ""),
+                    Row("share-qr", "接続用 QR", ""),
+                    Row("login-startup", "ログオン時に起動", ""),
                 ]),
                 Group("他の PC", &[
-                    Row("link-url", "他の PC からつなぐ URL", "接続元の設定に貼る URL"),
-                    Row("linked-pcs", "つないだ PC", "接続状態とこの PC への接続を管理"),
+                    Row("link-url", "他の PC からつなぐ URL", ""),
+                    Row("linked-pcs", "つないだ PC", ""),
                 ]),
             ],
-            Self::Sharing => &[Group("", &[Row("mcp", "外部アプリ（MCP）", "接続、権限の確認、トークン発行")])],
+            Self::Sharing => &[Group("", &[Row("mcp", "外部アプリ（MCP）", "")])],
             Self::Data => &[
                 Group("会話履歴", &[
-                    Row("history", "会話の記録", "保存件数を確認し、古い記録を消す"),
+                    Row("history", "会話の記録", ""),
                     Row("thread.export", "会話の書き出し", "選択中の会話を Markdown で保存"),
                 ]),
                 Group("使用量", &[
-                    Row("usage", "使用量の集計", "スレッドとモデルごとのトークン合計"),
+                    Row("usage", "使用量の集計", ""),
                 ]),
             ],
             Self::About => &[
                 Group("hisyocode", &[
-                    Row("version", "バージョン", "このアプリの版と更新"),
-                    Row("log-path", "ログの場所", "hisyocode の診断ログの保存先"),
-                    Row("diagnostics.export", "診断の書き出し", "調査に使うログをまとめて保存"),
+                    Row("version", "バージョン", ""),
+                    Row("log-path", "ログの場所", ""),
+                    Row("diagnostics.export", "診断の書き出し", "調査用ログをまとめて保存"),
                 ]),
             ],
             Self::Project => &[
                 Group("", &[
-                    Row("project.identity", "プロジェクト", "名前、アイコン、一覧での表示"),
-                    Row("repository", "リポジトリ", "選択中のプロジェクトの Git 情報"),
-                    Row("diff-comments", "差分コメント", "変更ファイルに付けたコメント"),
-                    Row("project-actions", "アクション", "プロジェクトに登録したアクション"),
-                    Row("running-servers", "起動中のサーバー", "このアプリから起動したアクション"),
-                    Row("schedule", "予定", "登録したアクションの実行間隔"),
-                    Row("issues", "Issue", "リポジトリの Issue を確認"),
-                    Row("settings.resetProject", "プロジェクト設定を戻す", "プロジェクトで上書きした設定を解除"),
+                    Row("project.identity", "プロジェクト", ""),
+                    Row("repository", "リポジトリ", ""),
+                    Row("diff-comments", "差分コメント", ""),
+                    Row("project-actions", "アクション", ""),
+                    Row("running-servers", "起動中のサーバー", ""),
+                    Row("schedule", "予定", "アクションの定期実行"),
+                    Row("issues", "Issue", ""),
+                    Row("settings.resetProject", "プロジェクト設定を戻す", "上書き設定を解除"),
                 ]),
             ],
         }
@@ -844,7 +837,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         }));
     } else {
         let results: Vec<_> = matches(root).collect();
-        nav = nav.when(results.is_empty(), |nav| nav.child(hint("見つかりません", theme)))
+        nav = nav.when(results.is_empty(), |nav| nav.child(hint("見つからない", theme)))
             .children(results.into_iter().enumerate().map(|(index, (page, row))| {
                 nav_item(format!("settings-result-{}", row.0), row.1, index == settings.search_index, theme)
                     .child(hint(page.title(), theme))
@@ -864,7 +857,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         .track_scroll(settings.scroll()).px_6().pb_6();
     if page == Page::Project && cwd.is_none() {
         content = content.child(div().id("settings-project-empty").debug_selector(|| "settings-project-empty".into())
-            .w(content_width).min_w_0().flex_shrink_0().pt_4().child(hint("プロジェクトを選ぶと出ます", theme)));
+            .w(content_width).min_w_0().flex_shrink_0().pt_4().child(hint("プロジェクトを選ぶと表示", theme)));
     }
     let mut row_index = 0;
     for Group(title, rows) in page.groups() {
@@ -919,7 +912,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     .when(!page.description().is_empty(), |header| header.child(hint(page.description(), theme))))
                 .child(control_button("settings-close", "×", false, theme)
                     .tab_index(2).text_size(crate::theme::TEXT_LG)
-                    .tooltip(crate::theme::tooltip("設定を閉じる (Esc)"))
+                    .tooltip(crate::theme::tooltip("閉じる · Esc"))
                     .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                         let _ = root.dispatch("settings.close");
                         cx.notify();
@@ -969,7 +962,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let mut subtitle = description.to_owned();
     let control = match id {
         "theme" => div().flex().items_center().gap_2()
-            .child(hint("ライト", theme))
+            .child(hint(if settings.light { "ライト" } else { "ダーク" }, theme))
             .child(toggle(cx, "settings-theme", "ライト", settings.light, theme, "settings.toggleTheme"))
             .into_any_element(),
         "language" => setting_value("日本語", theme).into_any_element(),
@@ -1160,7 +1153,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             cx.notify();
                         }))))
                 .when(!can_issue && settings.link_url.is_none(), |row| row.child(
-                    setting_value("同じネットワークで起動すると表示できます", theme)))
+                    setting_value("同じネットワークで起動すると表示", theme)))
                 .into_any_element()
         }
         "linked-pcs" => {
@@ -1213,7 +1206,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             if root.can_export_thread() {
                 chip(cx, "settings-export-thread", "書き出す", theme, "thread.export").into_any_element()
             } else {
-                setting_value("会話を選ぶと書き出せます", theme).into_any_element()
+                setting_value("会話を選ぶと書き出せる", theme).into_any_element()
             }
         }
         "usage" => {
@@ -1436,7 +1429,7 @@ fn model_visibility_groups(
         }));
     }
     if groups.is_empty() {
-        groups.push(hint("導入・ログイン状態の「再確認」で、使えるモデルを取得", theme));
+        groups.push(hint("「再確認」でモデルを取得", theme));
     }
     groups
 }
@@ -1736,7 +1729,7 @@ mod tests {
             installed: Some(true),
             version: Some("grok 1.2.3".into()),
             auth: hisyocode_core::provider_status::AuthState::Unknown,
-            message: "ログイン状態を確認する公式コマンドが無い".into(),
+            message: "ログイン状態を確認する公式コマンドがない".into(),
         };
         let (label, show_login) = provider_status_view(&status);
         assert_eq!(label, "不明");
@@ -1859,7 +1852,7 @@ mod tests {
         assert_eq!(s.selected_lan, 0);
         assert_eq!(
             s.error.as_deref(),
-            Some("起動中は切り替えできない。一度停止する。")
+            Some("起動中は切り替えできない。一度停止する")
         );
         s.stop().unwrap();
     }

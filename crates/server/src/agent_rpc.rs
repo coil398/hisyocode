@@ -241,13 +241,13 @@ fn decode_image(name: &str, data: &str) -> Result<(String, Vec<u8>), &'static st
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
         .filter(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
-        .ok_or("画像形式を確認してください")?;
+        .ok_or("画像形式を確認")?;
     if data.len() > MAX_REMOTE_IMAGE.div_ceil(3) * 4 {
-        return Err("画像は10MBまでです");
+        return Err("画像は 10MB まで");
     }
-    let bytes = STANDARD.decode(data).map_err(|_| "画像データを読めません")?;
+    let bytes = STANDARD.decode(data).map_err(|_| "画像データを読めない")?;
     if bytes.len() > MAX_REMOTE_IMAGE {
-        return Err("画像は10MBまでです");
+        return Err("画像は 10MB まで");
     }
     Ok((ext, bytes))
 }
@@ -283,7 +283,7 @@ fn send_prompt(supervisor: &Supervisor, id: String, body: serde_json::Value) -> 
             return fail(id, agent_error(&AgentError::NotFound { what: thread_id.0 }));
         }
         if std::fs::create_dir_all(&dir).is_err() {
-            return fail(id, "画像を保存できません");
+            return fail(id, "画像を保存できない");
         }
         let mut created = Vec::new();
         let saved = images.iter().try_for_each(|(path, bytes)| {
@@ -295,7 +295,7 @@ fn send_prompt(supervisor: &Supervisor, id: String, body: serde_json::Value) -> 
             for path in created {
                 let _ = std::fs::remove_file(path);
             }
-            return fail(id, "画像を保存できません");
+            return fail(id, "画像を保存できない");
         }
     }
     match supervisor.send_prompt_with_options(&thread_id, &parts, &incoming.options) {
@@ -708,7 +708,7 @@ mod tests {
                 "parts": [{ "type": "image", "name": "photo.svg", "dataBase64": "AA==" }],
             }),
         ));
-        assert_eq!(response.error.as_deref(), Some("画像形式を確認してください"));
+        assert_eq!(response.error.as_deref(), Some("画像形式を確認"));
     }
 
     #[test]
@@ -722,7 +722,7 @@ mod tests {
                 "parts": [{ "type": "image", "name": "photo.png", "dataBase64": data }],
             }),
         ));
-        assert_eq!(response.error.as_deref(), Some("画像は10MBまでです"));
+        assert_eq!(response.error.as_deref(), Some("画像は 10MB まで"));
     }
 
     #[test]

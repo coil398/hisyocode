@@ -154,7 +154,7 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
             installed: Some(true),
             version: version_text,
             auth: AuthState::Unknown,
-            message: "ログイン状態を確認する公式コマンドが無い".into(),
+            message: "ログイン状態を確認する公式コマンドがない".into(),
         };
     };
     let status = run(location, &command.program, auth_args);
@@ -163,7 +163,7 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
         .map(|result| parse_auth(provider.kind, &result.output, result.success))
         .unwrap_or(AuthState::Unknown);
     let message = match auth {
-        AuthState::Authenticated => "ログイン済み",
+        AuthState::Authenticated => "ログイン中",
         AuthState::Unauthenticated => "未ログイン",
         AuthState::Unknown => "ログイン状態は不明",
     };
@@ -198,7 +198,7 @@ fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
             fields.next().is_some_and(|id| id.contains('-')) && fields.next().is_some()
         })
     {
-        return (AuthState::Authenticated, "ログイン済み");
+        return (AuthState::Authenticated, "ログイン中");
     }
     (AuthState::Unknown, "ログイン状態は不明")
 }
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn antigravity_models_output_identifies_auth_state() {
-        assert_eq!(parse_agy_models("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n", true), (AuthState::Authenticated, "ログイン済み"));
+        assert_eq!(parse_agy_models("Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\n", true), (AuthState::Authenticated, "ログイン中"));
         assert_eq!(parse_agy_models("Error: login required\n", false), (AuthState::Unauthenticated, "未ログイン"));
         assert_eq!(parse_agy_models("Fetching available models...\n", true), (AuthState::Unknown, "ログイン状態は不明"));
     }

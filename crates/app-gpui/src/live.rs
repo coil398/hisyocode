@@ -112,7 +112,7 @@ impl AgentClient for LocalAgent {
 
     fn send(&self, thread_id: &ThreadId, text: &str) -> Result<(), String> {
         if text.is_empty() {
-            return Err("empty text".into());
+            return Err("空".into());
         }
         self.supervisor.send(thread_id, text).map_err(|err| err.to_string())
     }
@@ -121,7 +121,7 @@ impl AgentClient for LocalAgent {
         &self, thread_id: &ThreadId, parts: &[PromptPart], options: &hisyocode_core::agent::TurnOptions,
     ) -> Result<(), String> {
         if parts.is_empty() {
-            return Err("empty text".into());
+            return Err("空".into());
         }
         self.supervisor
             .send_prompt_with_options(thread_id, parts, options)
@@ -278,7 +278,7 @@ pub fn thread_usage_rows(
         value
     }).unwrap_or_else(|| "取得できない".to_string());
     let tokens = if usage.input + usage.output + usage.cached_input + usage.cache_write > 0 {
-        format!("{tokens} · 累計 {} 入力 / {} 出力 / {} cache",
+        format!("{tokens} · 累計 入力 {} / 出力 {} / キャッシュ {}",
             hisyocode_core::usage::format_tokens(usage.input),
             hisyocode_core::usage::format_tokens(usage.output),
             hisyocode_core::usage::format_tokens(usage.cached_input))
@@ -543,12 +543,12 @@ impl LivePanel {
         permission: PermissionMode,
     ) -> Result<(), String> {
         let id = self.find_thread(&session.id.0).unwrap_or_else(|| ThreadId(session.id.0.clone()));
-        let supervisor = self.client.supervisor_handle().ok_or("このスレッドはアプリから操作できません")?;
+        let supervisor = self.client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
         if supervisor.start_meta(&id).is_some() {
             supervisor.clear(&id).map_err(|error| error.to_string())?;
         } else {
             if hisyocode_core::event_replay::thread_id_for(home, &id.0).is_none() {
-                return self.fail("このスレッドはアプリから操作できません");
+                return self.fail("このスレッドはアプリから操作できない");
             }
             let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
             let (params, seq) = hisyocode_core::event_replay::owned_start_params(
@@ -1116,7 +1116,7 @@ pub(crate) mod tests {
         };
         assert!(rows[0].starts_with("上限  5h 60%"));
         assert!(rows[1].contains("1.5k / 200k（1%）"));
-        assert!(rows[1].contains("累計 1.2K 入力 / 200 出力 / 300 cache"));
+        assert!(rows[1].contains("累計 入力 1.2K / 出力 200 / キャッシュ 300"));
         assert_eq!(rows[2], "費用  未計算");
     }
 
@@ -1213,7 +1213,7 @@ pub(crate) mod tests {
         wait_native(&mut panel);
         panel.select_thread(0);
         panel.draft.clear();
-        assert_eq!(panel.send(), Err("empty text".into()));
+        assert_eq!(panel.send(), Err("空".into()));
     }
 
     #[test]

@@ -1,15 +1,15 @@
 //! スクリーンリーダー向けの短いアナウンス。ウィンドウタイトルは変えない。
 
 pub fn thread_selected(title: &str) -> String {
-    format!("スレッドを選びました: {title}")
+    format!("選択: {title}")
 }
 
 pub fn sent() -> String {
-    "送信しました".into()
+    "送信した".into()
 }
 
 pub fn approval_needed() -> String {
-    "承認待ちです".into()
+    "承認待ち".into()
 }
 
 pub fn error(text: &str) -> String {
@@ -17,11 +17,11 @@ pub fn error(text: &str) -> String {
 }
 
 pub fn limit_reached() -> String {
-    "上限に達しました".into()
+    "上限に達した".into()
 }
 
 pub fn resumed() -> String {
-    "再開しました".into()
+    "再開した".into()
 }
 
 #[cfg(test)]
@@ -31,10 +31,10 @@ mod tests {
     #[test]
     fn phrases_are_short_and_japanese() {
         assert!(thread_selected("議事").contains("議事"));
-        assert_eq!(sent(), "送信しました");
-        assert_eq!(approval_needed(), "承認待ちです");
-        assert_eq!(error("無い"), "エラー: 無い");
-        assert_eq!(limit_reached(), "上限に達しました");
-        assert_eq!(resumed(), "再開しました");
+        assert_eq!(sent(), "送信した");
+        assert_eq!(approval_needed(), "承認待ち");
+        assert_eq!(error("ない"), "エラー: ない");
+        assert_eq!(limit_reached(), "上限に達した");
+        assert_eq!(resumed(), "再開した");
     }
 }

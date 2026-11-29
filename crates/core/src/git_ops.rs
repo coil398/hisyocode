@@ -9,7 +9,7 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
         cmd.current_dir(cwd);
     }
     cmd.args(args);
-    let out = cmd.output().map_err(|_| "git が無い".to_string())?;
+    let out = cmd.output().map_err(|_| "git がない".to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -41,7 +41,7 @@ pub fn init(path: &Path) -> Result<PathBuf, String> {
 pub fn clone(url: &str, dest: &Path) -> Result<PathBuf, String> {
     reject_empty(url, "URL")?;
     if dest.exists() {
-        return Err("行き先がある".into());
+        return Err("複製先がすでにある".into());
     }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -72,7 +72,7 @@ pub fn publish(path: &Path, url: &str) -> Result<String, String> {
     }
     let remotes = git(Some(path), &["remote"])?;
     if remotes.lines().all(|line| line.trim() != "origin") {
-        return Err("remote が無い".into());
+        return Err("remote がない".into());
     }
     git(Some(path), &["push", "-u", "origin", "HEAD"])
 }
@@ -115,7 +115,7 @@ mod tests {
     fn publish_without_remote_is_refused() {
         let root = temp();
         init(&root).unwrap();
-        assert_eq!(publish(&root, "").unwrap_err(), "remote が無い");
+        assert_eq!(publish(&root, "").unwrap_err(), "remote がない");
         let _ = fs::remove_dir_all(&root);
     }
 }

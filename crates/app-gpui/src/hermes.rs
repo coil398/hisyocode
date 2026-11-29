@@ -85,7 +85,7 @@ impl HermesPanel {
         }
         self.client
             .as_ref()
-            .ok_or("Hermes に接続していません")?
+            .ok_or("Hermes に未接続")?
             .send(action)
     }
 
@@ -242,7 +242,7 @@ impl RootView {
             self.hermes
                 .client
                 .as_ref()
-                .ok_or("Hermes に接続していません")?
+                .ok_or("Hermes に未接続")?
                 .send(Action::Open(id.clone()))?;
         }
         if self.hermes.selected.as_ref() != Some(&id) {
@@ -339,16 +339,16 @@ impl RootView {
             .hermes
             .selected
             .clone()
-            .ok_or("Hermes のセッションを選んでください")?;
+            .ok_or("Hermes のセッションを選ぶ")?;
         if self.hermes.sending || !self.hermes.caps.submit {
-            return Err("Hermes に送信できません".into());
+            return Err("Hermes に送れない".into());
         }
         if !self.composer.attachments.is_empty() {
-            return Err("Hermes への送信はテキストのみです".into());
+            return Err("Hermes はテキストのみ".into());
         }
         let text = self.composer.prompt_text();
         if text.trim().is_empty() {
-            return Err("入力が空です".into());
+            return Err("空".into());
         }
         self.hermes.action(Action::Submit { session, text })?;
         self.hermes.sending = true;
@@ -361,7 +361,7 @@ impl RootView {
             .selected
             .clone()
             .filter(|_| self.hermes.caps.interrupt)
-            .ok_or("この Hermes では中断できません")?;
+            .ok_or("この Hermes では中断できない")?;
         self.hermes.action(Action::Interrupt(id))
     }
 
@@ -373,8 +373,8 @@ impl RootView {
             .hermes
             .selected
             .clone()
-            .ok_or("Hermes のセッションを選んでください")?;
-        let request = self.hermes.approval().ok_or("回答待ちがありません")?;
+            .ok_or("Hermes のセッションを選ぶ")?;
+        let request = self.hermes.approval().ok_or("回答待ちがない")?;
         let id = request.id.clone();
         let clarify = matches!(request.kind, ApprovalKind::UserInput { .. });
         let mut answers = self.hermes.answers.clone();
@@ -602,7 +602,7 @@ impl RootView {
                         div()
                             .px_2()
                             .text_color(rgb(theme.fg[1]))
-                            .child("セッションはまだありません"),
+                            .child("セッションなし"),
                     )
                 },
             )
@@ -766,7 +766,7 @@ impl RootView {
         let Some(session) = &self.hermes.transcript else {
             let label = match &self.hermes.status {
                 Some(Status::Connected(_)) if self.hermes.caps.transcript => "読み込み中".into(),
-                Some(Status::Connected(_)) => "この Hermes では会話履歴を表示できません".into(),
+                Some(Status::Connected(_)) => "この Hermes では履歴を表示できない".into(),
                 _ => self.hermes.label(),
             };
             return div()
@@ -806,9 +806,9 @@ impl RootView {
             .when(session.turns.is_empty(), |body| {
                 body.child(div().text_color(rgb(theme.fg[1])).child(
                     if self.hermes.caps.transcript {
-                        "発言はまだありません"
+                        "発言なし"
                     } else {
-                        "この Hermes では会話履歴を表示できません"
+                        "この Hermes では履歴を表示できない"
                     },
                 ))
             })

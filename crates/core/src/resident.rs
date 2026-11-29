@@ -69,9 +69,9 @@ impl Status {
         }
         let kind = self.kind.map(Kind::label).unwrap_or("不明");
         if self.applied {
-            format!("常駐: 登録済み（{kind}）")
+            format!("常駐: 有効（{kind}）")
         } else {
-            format!("常駐: 設定あり（{kind}、有効化していない）")
+            format!("常駐: 未有効（{kind}）")
         }
     }
 }
@@ -372,7 +372,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{program} が無い")
+                format!("{program} がない")
             } else {
                 e.to_string()
             }
@@ -519,7 +519,7 @@ mod tests {
         let path = unit_path(&home, Kind::SystemdUser);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("ExecStart=/opt/hisyocode/hisyocode-server"));
-        assert!(status(&home).label().contains("設定あり"));
+        assert!(status(&home).label().contains("未有効"));
         let cleared = remove(&home).unwrap();
         assert!(!cleared.registered);
         assert!(!path.exists());

@@ -66,7 +66,7 @@ pub fn load(home: &Path) -> UiPrefs {
 pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
     let _timer = crate::dlog::slow("preferences.write");
     let dest = path(home);
-    let dir = dest.parent().ok_or_else(|| "保存先がありません".to_string())?;
+    let dir = dest.parent().ok_or_else(|| "保存先がない".to_string())?;
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())

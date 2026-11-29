@@ -1128,9 +1128,9 @@ impl RootView {
     }
 
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
-        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つかりません")?;
+        let workspace = self.workspaces.get(id).cloned().ok_or("ワークスペースが見つからない")?;
         if workspace.remote.as_ref().is_some_and(|id| !self.remotes.iter().any(|remote| &remote.remote.id == id)) {
-            return Err("つないだ PC が見つかりません".into());
+            return Err("つないだ PC が見つからない".into());
         }
         self.open_new_thread()?;
         let saved = self.fill.prefs.new_thread.clone();
@@ -1274,7 +1274,7 @@ impl RootView {
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
         let cwd = self.new_thread.cwd.trim();
         if cwd.is_empty() {
-            return Err("フォルダを指定してください".into());
+            return Err("フォルダを選ぶ".into());
         }
         if self.new_thread.remote.is_some()
             && !self.fresh_remote().is_some_and(RemotePanel::connected)
@@ -1283,7 +1283,7 @@ impl RootView {
         }
         let provider = self
             .composer_provider()
-            .ok_or("選べるプロバイダーがありません")?;
+            .ok_or("選べるプロバイダーがない")?;
         let permission = self
             .composer_permissions()
             .into_iter()
@@ -1325,7 +1325,7 @@ impl RootView {
         let attachments = self.composer.attachments.clone();
         let images = self.composer_images()?;
         if parse_slash(&draft).is_some() {
-            return Err("この操作は起動中のスレッドで使えます".into());
+            return Err("起動中のスレッドで使える".into());
         }
         if let Some(remote) = self.fresh_remote() {
             let agent = remote.agent();

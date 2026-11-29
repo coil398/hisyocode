@@ -46,7 +46,7 @@ pub fn load(project: &Path) -> ActionList {
 
 pub fn save(project: &Path, list: &ActionList) -> Result<(), String> {
     if !project.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     if let Some(dir) = path(project).parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -100,7 +100,7 @@ pub fn add(project: &Path, label: &str, program: &str, args: Vec<String>) -> Res
 pub fn set_when(project: &Path, id: &str, when: Option<&str>) -> Result<ProjectAction, String> {
     let mut list = load(project);
     let Some(action) = list.actions.iter_mut().find(|item| item.id == id || item.label == id) else {
-        return Err("アクションが無い".into());
+        return Err("アクションがない".into());
     };
     let value = when.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
     if let Some(raw) = &value {
@@ -127,7 +127,7 @@ pub fn remove(project: &Path, id: &str) -> Result<(), String> {
     let before = list.actions.len();
     list.actions.retain(|item| item.id != id && item.label != id);
     if list.actions.len() == before {
-        return Err("アクションが無い".into());
+        return Err("アクションがない".into());
     }
     save(project, &list)
 }
@@ -149,7 +149,7 @@ fn truncate(text: &str) -> String {
 
 pub fn run(project: &Path, id_or_label: &str) -> Result<ActionOutput, String> {
     let list = load(project);
-    let action = find(&list, id_or_label).ok_or_else(|| "アクションが無い".to_string())?;
+    let action = find(&list, id_or_label).ok_or_else(|| "アクションがない".to_string())?;
     let mut cmd = crate::sys::cmd(&action.program);
     cmd.args(&action.args)
         .current_dir(project)
@@ -168,7 +168,7 @@ pub fn run(project: &Path, id_or_label: &str) -> Result<ActionOutput, String> {
 /// 長時間走らせる用。呼び出し側が Child を保持して止める。
 pub fn spawn(project: &Path, id_or_label: &str) -> Result<(String, std::process::Child), String> {
     let list = load(project);
-    let action = find(&list, id_or_label).ok_or_else(|| "アクションが無い".to_string())?;
+    let action = find(&list, id_or_label).ok_or_else(|| "アクションがない".to_string())?;
     let child = crate::sys::cmd(&action.program)
         .args(&action.args)
         .current_dir(project)
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn run_missing_is_refused() {
         let project = temp();
-        assert_eq!(run(&project, "nope").unwrap_err(), "アクションが無い");
+        assert_eq!(run(&project, "nope").unwrap_err(), "アクションがない");
         let _ = fs::remove_dir_all(&project);
     }
 }

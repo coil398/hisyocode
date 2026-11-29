@@ -37,7 +37,7 @@ fn read_rows<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T>, String
 }
 
 fn write_rows<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), String> {
-    let parent = path.parent().ok_or("保存先がありません")?;
+    let parent = path.parent().ok_or("保存先がない")?;
     crate::events::ensure_dir(parent).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(rows).map_err(|e| e.to_string())?;
     crate::events::save_atomic(parent, path, &bytes).map_err(|e| e.to_string())
@@ -58,11 +58,11 @@ fn token() -> Result<String, String> {
             fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
         }
         if unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } == 0 {
-            return Err("乱数を取得できません".into());
+            return Err("乱数を取得できない".into());
         }
     }
     #[cfg(not(any(unix, windows)))]
-    return Err("乱数を取得できません".into());
+    return Err("乱数を取得できない".into());
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -87,7 +87,7 @@ pub fn issue(name: &str) -> Result<(String, String), String> {
 pub fn issue_at(path: &Path, name: &str) -> Result<(String, String), String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 {
-        return Err("PC 名は1〜64文字で入力してください".into());
+        return Err("PC 名は 1〜64 文字".into());
     }
     let secret = token()?;
     let mut rows: Vec<Link> = read_rows(path)?;
@@ -144,23 +144,23 @@ pub fn parse_link_url(input: &str) -> Result<(String, String), String> {
     let (scheme, rest) = input
         .trim()
         .split_once("://")
-        .ok_or("URLを確認してください")?;
+        .ok_or("URL を確認")?;
     if !matches!(scheme, "http" | "https") {
-        return Err("http または https の URL を入力してください".into());
+        return Err("http か https の URL を入力".into());
     }
-    let (authority, fragment) = rest.split_once('#').ok_or("リンク URL が必要です")?;
+    let (authority, fragment) = rest.split_once('#').ok_or("リンク URL が必要")?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
     if authority.is_empty()
         || authority.contains('@')
         || authority.contains('/')
         || authority.contains('?')
     {
-        return Err("URLを確認してください".into());
+        return Err("URL を確認".into());
     }
     let code = fragment
         .strip_prefix("link=")
         .filter(|c| !c.is_empty() && !c.contains('&'))
-        .ok_or("リンク URL が必要です")?;
+        .ok_or("リンク URL が必要")?;
     Ok((format!("{scheme}://{authority}"), code.to_string()))
 }
 

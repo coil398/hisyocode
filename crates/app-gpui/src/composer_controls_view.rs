@@ -232,7 +232,7 @@ impl RootView {
                             cx, "composer.commitMessage", "コミットメッセージ候補", theme)))
                         .child(command_button(cx, "thread.addToChat", "入力欄に参照を追加", theme))
                         .when(self.steer_allowed(), |menu| menu.child(command_button(cx, "composer.toggleSteer",
-                            if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信に切り替える" }, theme)))
+                            if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" }, theme)))
                         .when(hisyocode_core::voice_input::command().is_some(), |menu| menu.child(
                             command_button(cx, "voice.start", "音声入力を開始", theme)))))
                 }))
@@ -488,7 +488,7 @@ impl RootView {
             Some(ModelState::Unavailable) => Some(entry.and_then(|entry| entry.failure_label())
                 .unwrap_or_else(|| "モデル一覧の取得に失敗".into())),
             None if catalog.refreshing || remote_loading => Some("読み込み中…".into()),
-            None if tab.is_some() => Some("モデル情報がありません".into()),
+            None if tab.is_some() => Some("モデル情報なし".into()),
             _ => None,
         };
         let active = self.composer_provider();
@@ -501,11 +501,11 @@ impl RootView {
             })
             .collect();
         let empty_label = rows.is_empty().then_some(if searching {
-            "モデルが見つかりません"
+            "見つからない"
         } else if self.picker.favorites {
-            "お気に入りはありません"
+            "お気に入りなし"
         } else {
-            "表示できるモデルがありません"
+            "モデルなし"
         });
         let show_provider = searching || self.picker.favorites;
         let list = uniform_list(
@@ -714,7 +714,7 @@ impl RootView {
                     .tooltip(crate::theme::tooltip(if enabled {
                         item.model.display_name().to_owned()
                     } else {
-                        "モデルを変えるには新規スレッドを開く".into()
+                        "変更は新規スレッドで".into()
                     }))
                     .child(
                         div()
@@ -1109,7 +1109,7 @@ impl RootView {
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
             .text_size(px(26.)).child(self.current_workspace()
-                .map_or_else(|| "新しいスレッド".into(), |workspace| format!("新しいスレッド · {}", workspace.name)));
+                .map_or_else(|| "新規スレッド".into(), |workspace| format!("新規スレッド · {}", workspace.name)));
         div()
             .id("fresh-chat").debug_selector(|| "fresh-chat".into())
             .flex()

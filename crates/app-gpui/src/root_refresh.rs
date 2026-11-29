@@ -753,7 +753,7 @@ impl RootView {
             }
             Err(error) => {
                 hisyocode_core::dlog::err("queue.load", error);
-                self.last_error = Some("キューを読み込めませんでした".into());
+                self.last_error = Some("キューを読めない".into());
                 false
             }
         };

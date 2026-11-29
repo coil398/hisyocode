@@ -23,7 +23,7 @@ impl Activity<'_> {
             (Operation::Command, false) => "実行した",
             (Operation::Edit, true) => "編集中",
             (Operation::Edit, false) => "編集した",
-            (Operation::Read, true) => "読んでいる",
+            (Operation::Read, true) => "読み込み中",
             (Operation::Read, false) => "読んだ",
             (Operation::Tool, true) => "使用中",
             (Operation::Tool, false) => "使った",
@@ -194,7 +194,7 @@ fn status_label(status: &CommandStatus) -> Option<String> {
         CommandStatus::Unknown => Some("結果不明".into()),
         CommandStatus::Succeeded => Some("成功".into()),
         CommandStatus::Exited(code) => Some(format!("exit {code}")),
-        CommandStatus::Failed(Some(code)) => Some(format!("失敗 exit {code}")),
+        CommandStatus::Failed(Some(code)) => Some(format!("失敗 ({code})")),
         CommandStatus::Failed(None) => Some("失敗".into()),
         CommandStatus::Rejected => Some("拒否".into()),
     }
@@ -328,9 +328,9 @@ mod tests {
         assert!(!rejected.summary.contains("exit 0"));
         let failed = command_view("false", Some(1), &None, CommandEnd::Failed, false);
         assert!(failed.summary.contains("失敗"));
-        assert!(failed.summary.contains("exit 1"));
+        assert!(failed.summary.contains("失敗 (1)"));
         let failed_only = command_view("cmd", None, &None, CommandEnd::Failed, false);
         assert!(failed_only.summary.contains("失敗"));
-        assert!(!failed_only.summary.contains("exit"));
+        assert!(!failed_only.summary.contains('('));
     }
 }

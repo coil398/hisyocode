@@ -9,7 +9,7 @@ pub const IMAGE_UNSUPPORTED: &str = "このプロバイダーは画像を受け�
 
 pub(crate) fn encode_image(path: &Path) -> Result<(&'static str, String), AgentError> {
     let mime = mime_of(path).ok_or_else(|| AgentError::Rejected {
-        message: "画像の形式を確認してください".into(),
+        message: "画像の形式を確認".into(),
     })?;
     let data = std::fs::read(path).map_err(|err| AgentError::Io {
         message: err.to_string(),

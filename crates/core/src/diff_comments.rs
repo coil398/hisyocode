@@ -97,12 +97,12 @@ pub fn remove(home: &Path, cwd: &Path, id: &str) -> Result<(), String> {
     let key = project_key(cwd);
     let mut store = load_store(home);
     let Some(comments) = store.comments.get_mut(&key) else {
-        return Err("コメントが無い".into());
+        return Err("コメントがない".into());
     };
     let before = comments.len();
     comments.retain(|item| item.id != id);
     if comments.len() == before {
-        return Err("コメントが無い".into());
+        return Err("コメントがない".into());
     }
     save_store(home, &store)
 }

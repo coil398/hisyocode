@@ -77,7 +77,7 @@ const TOOLS: [Tool; 9] = [
     },
     Tool {
         name: "providers_list",
-        description: "プロバイダー、実行場所、モデル、推論レベルを確認する。",
+        description: "プロバイダー、実行場所、モデル、思考量を確認する。",
         scope: Scope::Read,
     },
 ];
@@ -237,7 +237,7 @@ pub(crate) fn rpc(
                 return Some((200, rpc_error(id, -32602, "Unknown tool")));
             };
             if modern && scope < tool.scope {
-                let mut error = rpc_error(id, -32000, "この操作を行う権限がありません");
+                let mut error = rpc_error(id, -32000, "権限がない");
                 error["error"]["data"] = json!({"requiredScope":tool.scope.as_str()});
                 return Some((403, error));
             }
@@ -247,13 +247,13 @@ pub(crate) fn rpc(
                 .unwrap_or_else(|| json!({}));
             let started = Instant::now();
             let output = if scope < tool.scope || !active() {
-                Err("この操作を行う権限がありません".into())
+                Err("権限がない".into())
             } else if !args.is_object() {
-                Err("引数を確認してください".into())
+                Err("引数を確認".into())
             } else if let Some(supervisor) = supervisor {
                 call_external(supervisor, home, scope, tool.name, args, remotes, active)
             } else {
-                Err("スレッドに接続できません".into())
+                Err("スレッドに接続できない".into())
             };
             hisyocode_core::dlog::kv(
                 "mcp.tool",
@@ -371,7 +371,7 @@ struct Respond {
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
-    serde_json::from_value(args).map_err(|_| "引数を確認してください".into())
+    serde_json::from_value(args).map_err(|_| "引数を確認".into())
 }
 
 #[derive(Deserialize)]
@@ -391,9 +391,9 @@ pub(crate) fn call_linked(
     let tool = TOOLS
         .iter()
         .find(|tool| tool.name == request.tool)
-        .ok_or("ツールが見つかりません")?;
+        .ok_or("ツールが見つからない")?;
     if request.scope < tool.scope || !active() {
-        return Err("この操作を行う権限がありません".into());
+        return Err("権限がない".into());
     }
     call(
         supervisor,
@@ -446,17 +446,17 @@ fn call_external(
         .or_else(|| remote_workspace.as_ref().and_then(|w| w.remote.as_deref()))
         .or(explicit_remote.as_deref());
     if let Some(remote_id) = remote {
-        let forward = remotes.ok_or("つないだ PC が見つかりません")?;
+        let forward = remotes.ok_or("つないだ PC が見つからない")?;
         if let Some((_, id)) = &remote_thread {
             args["thread_id"] = json!(id);
         }
         if let Some(ws) = &remote_workspace {
-            let object = args.as_object_mut().ok_or("引数を確認してください")?;
+            let object = args.as_object_mut().ok_or("引数を確認")?;
             object.remove("workspace");
             match name {
                 "thread_launch" => {
                     if object.contains_key("folder") {
-                        return Err("workspace または folder を指定してください".into());
+                        return Err("workspace か folder を指定".into());
                     }
                     object.insert("folder".into(), json!(ws.folder));
                     object.insert("location".into(), json!(ws.location));
@@ -469,7 +469,7 @@ fn call_external(
                 _ => {}
             }
         } else if explicit_workspace.is_some() {
-            return Err("ワークスペースの場所を確認してください".into());
+            return Err("ワークスペースの場所を確認".into());
         }
         let mut result = forward(remote_id, scope, name, args)?;
         let add_origin = |row: &mut Value| {
@@ -522,7 +522,7 @@ fn call(
             let SendPrompt { thread_id, prompt } = parse(args)?;
             let thread_id = ThreadId(thread_id);
             if prompt.trim().is_empty() {
-                return Err("メッセージを入力してください".into());
+                return Err("メッセージを入力".into());
             }
             let info = live_thread(supervisor, &thread_id);
             let meta = supervisor.start_meta(&thread_id);
@@ -531,7 +531,7 @@ fn call(
                 let provider = event_replay::load_meta(home, &thread_id.0)
                     .map(|meta| ProviderId(meta.agent))
                     .or_else(|| meta.as_ref().map(|(provider, _, _)| provider.clone()))
-                    .ok_or("プロバイダーが見つかりません")?;
+                    .ok_or("プロバイダーが見つからない")?;
                 require_approvals(supervisor, &provider)?;
                 ensure_visible(home, &saved)?;
                 let (params, seq) = event_replay::owned_start_params(
@@ -549,7 +549,7 @@ fn call(
                 if scope == Scope::Supervised {
                     require_approvals(supervisor, &provider)?;
                     if params.permission_mode != PermissionMode::Supervised {
-                        return Err("監督の権限では、監督モードのスレッドに送信できます".into());
+                        return Err("監督権限では承認ありのスレッドにしか送れない".into());
                     }
                 }
             }
@@ -583,7 +583,7 @@ fn call(
                 (None, Some(answers)) => {
                     supervisor.answer_input(&thread_id, &approval_id, &answers)
                 }
-                _ => return Err("decision または answers を指定してください".into()),
+                _ => return Err("decision か answers を指定".into()),
             }
             .map_err(|e| e.to_string())?;
             Ok(json!({"ok":true}))
@@ -600,7 +600,7 @@ fn call(
                 "locations":list_location_choices(HostOs::current()), "models":catalog.entries,
                 "refreshing":catalog.refreshing}))
         }
-        _ => Err("ツールが見つかりません".into()),
+        _ => Err("ツールが見つからない".into()),
     }
 }
 
@@ -631,7 +631,7 @@ fn session(
 ) -> Result<ThreadHistory, String> {
     let live = info.and_then(|info| live_meta(supervisor, info));
     if live.is_none() && !event_replay::list_thread_ids(home).contains(&id.0) {
-        return Err("スレッドが見つかりません".into());
+        return Err("スレッドが見つからない".into());
     }
     let saved_meta = event_replay::load_meta(home, &id.0);
     let mut events = hisyocode_core::events::load(home, &id.0).map_err(str::to_owned)?;
@@ -776,14 +776,14 @@ fn launch(
         LaunchPermission::FullAccess => PermissionMode::FullAccess,
     };
     if scope < Scope::Full && permission != PermissionMode::Supervised {
-        return Err("選んだ許可モードには全権が必要です".into());
+        return Err("この承認方法には全権が必要".into());
     }
     let (cwd, location, additional_folders) = match (args.workspace, args.folder) {
         (Some(id), None) => {
             let workspaces = Workspaces::load(home)?;
-            let ws = workspaces.get(id).ok_or("ワークスペースが見つかりません")?;
+            let ws = workspaces.get(id).ok_or("ワークスペースが見つからない")?;
             if ws.remote.is_some() {
-                return Err("そのワークスペースがある PC の MCP に接続してください".into());
+                return Err("そのワークスペースがある PC の MCP に接続が必要".into());
             }
             (
                 PathBuf::from(&ws.folder),
@@ -796,10 +796,10 @@ fn launch(
             args.location.unwrap_or_default(),
             args.additional_folders,
         ),
-        _ => return Err("workspace または folder を指定してください".into()),
+        _ => return Err("workspace か folder を指定".into()),
     };
     if cwd.as_os_str().is_empty() || args.prompt.trim().is_empty() {
-        return Err("フォルダとメッセージを入力してください".into());
+        return Err("フォルダとメッセージを入力".into());
     }
     let provider = ProviderId(args.provider);
     if permission == PermissionMode::Supervised {
@@ -871,14 +871,14 @@ fn require_approvals(supervisor: &Supervisor, provider: &ProviderId) -> Result<(
     {
         Ok(())
     } else {
-        Err("このプロバイダーは承認付きの実行に対応していません".into())
+        Err("このプロバイダーは承認付きの実行に未対応".into())
     }
 }
 
 fn ensure_visible(home: &Path, session: &Session) -> Result<(), String> {
     let store = hisyocode_core::threads::MetaStore::load(home).map_err(str::to_owned)?;
     if hisyocode_core::threads::is_deleted(store.threads.get(&ThreadKey::of(session))) {
-        return Err("スレッドが見つかりません".into());
+        return Err("スレッドが見つからない".into());
     }
     Ok(())
 }
@@ -901,7 +901,7 @@ fn wait(
         Instant::now() + Duration::from_millis(args.timeout_ms.unwrap_or(20_000).min(30_000));
     let result = (|| loop {
         if !active() {
-            return Err("接続が終了しました".into());
+            return Err("接続が終了".into());
         }
         let expired = Instant::now() >= deadline;
         let Some(info) = live_thread(supervisor, &id) else {

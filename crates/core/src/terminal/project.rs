@@ -59,7 +59,7 @@ impl ProjectDirectory {
                 return list_shells_on(host, std::slice::from_ref(distro))
                     .into_iter()
                     .find(|choice| choice.location == self.location)
-                    .ok_or_else(|| "WSL のシェルが無い".into());
+                    .ok_or_else(|| "WSL のシェルがない".into());
             }
             let local = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
             if !local.eq_ignore_ascii_case(distro) {
@@ -67,7 +67,7 @@ impl ProjectDirectory {
             }
         }
         let choices = list_shells_on(host, &[]);
-        choices.into_iter().next().ok_or_else(|| "シェルが無い".into())
+        choices.into_iter().next().ok_or_else(|| "シェルがない".into())
     }
 }
 

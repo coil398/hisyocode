@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const LATEST: &str = "https://api.github.com/repos/coil398/hisyocode/releases/latest";
-pub const UNSUPPORTED: &str = "この OS の配布版はまだ無い";
+pub const UNSUPPORTED: &str = "この OS の配布版はまだない";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
@@ -66,14 +66,14 @@ impl Release {
             .iter()
             .find(|asset| asset.name == name)
             .map(|asset| asset.browser_download_url.as_str())
-            .ok_or_else(|| format!("配布ファイルが見つかりません（{name}）"))
+            .ok_or_else(|| format!("配布ファイルが見つからない（{name}）"))
     }
 }
 
 fn newer(current: &str, tag: &str) -> Result<bool, String> {
     let version = tag
         .strip_prefix('v')
-        .ok_or("リリースのバージョンを読めません")?;
+        .ok_or("バージョンを読めない")?;
     let parse = |value: &str| Version::parse(value).map_err(|e| e.to_string());
     Ok(parse(version)?.cmp_precedence(&parse(current)?).is_gt())
 }
@@ -145,12 +145,12 @@ fn verify(bytes: &[u8], sums: &str, asset: &str) -> Result<(), String> {
             let (hash, name) = line.trim().split_once(char::is_whitespace)?;
             (name.trim_start().trim_start_matches('*') == asset).then_some(hash)
         })
-        .ok_or("SHA-256 が見つかりません")?;
+        .ok_or("SHA-256 が見つからない")?;
     let actual = format!("{:x}", Sha256::digest(bytes));
     if actual.eq_ignore_ascii_case(expected) {
         Ok(())
     } else {
-        Err("SHA-256 が一致しません".into())
+        Err("SHA-256 が一致しない".into())
     }
 }
 
@@ -194,20 +194,20 @@ fn apply(
 ) -> Result<(), String> {
     progress(Progress::Verifying);
     verify(&bytes, sums, platform.asset())?;
-    let install_dir = exe.parent().ok_or("インストール先が見つかりません")?;
+    let install_dir = exe.parent().ok_or("インストール先が見つからない")?;
     // 同じファイルシステム上で rename できるよう、入れ替え先の隣に展開する。
     let staged = tempfile::Builder::new()
         .prefix(".hisyocode-update-")
         .tempdir_in(install_dir)
         .map_err(|e| e.to_string())?;
     progress(Progress::Extracting);
-    extract(platform, bytes, staged.path()).map_err(|e| format!("展開できません（{e}）"))?;
+    extract(platform, bytes, staged.path()).map_err(|e| format!("展開できない（{e}）"))?;
     progress(Progress::Installing);
     let staged_path = staged.path().to_owned();
     replace(platform, exe, &staged_path, || {
         staged
             .close()
-            .map_err(|e| io::Error::other(format!("展開先を削除できません（{e}）")))?;
+            .map_err(|e| io::Error::other(format!("展開先を削除できない（{e}）")))?;
         restart(exe)
     })
 }
@@ -302,7 +302,7 @@ fn replace(
     restart: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), String> {
     let [server, app] = platform.binaries();
-    let dir = exe.parent().ok_or("インストール先が見つかりません")?;
+    let dir = exe.parent().ok_or("インストール先が見つからない")?;
     let files = [
         (staged.join(server), dir.join(server)),
         (staged.join(app), exe.to_path_buf()),
@@ -311,14 +311,14 @@ fn replace(
     for (source, dest) in &files {
         if !source.is_file() || source.metadata().is_ok_and(|meta| meta.len() == 0) {
             return Err(format!(
-                "配布ファイルが見つかりません（{}）",
+                "配布ファイルが見つからない（{}）",
                 source.display()
             ));
         }
         let backup = backup_path(dest);
         if backup.exists() && fs::remove_file(&backup).is_err() {
             return Err(format!(
-                "前の更新のバックアップを確認してください（{}）",
+                "前の更新のバックアップを確認（{}）",
                 dest.display()
             ));
         }
@@ -363,11 +363,11 @@ fn replace(
         }
         if !failures.is_empty() {
             return Err(format!(
-                "更新に失敗しました（{error}）。復元できないファイル {}",
+                "更新に失敗（{error}）。復元できないファイル {}",
                 failures.join(", ")
             ));
         }
-        return Err(format!("更新に失敗しました（{error}）"));
+        return Err(format!("更新に失敗（{error}）"));
     }
     Ok(())
 }

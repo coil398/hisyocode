@@ -427,7 +427,7 @@ impl std::fmt::Display for AgentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported { op } if op == "image" => f.write_str(IMAGE_UNSUPPORTED),
-            Self::Unsupported { .. } => f.write_str("この操作には対応していません"),
+            Self::Unsupported { .. } => f.write_str("この操作に未対応"),
             Self::NotFound { what } => write!(f, "not found: {what}"),
             Self::NotRunning => write!(f, "not running"),
             Self::Io { message } => write!(f, "io: {message}"),

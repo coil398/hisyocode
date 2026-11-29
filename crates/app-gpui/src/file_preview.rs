@@ -82,7 +82,7 @@ impl PreviewLines {
 }
 
 impl RootView {
-    pub(super) fn load_file_view(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn load_file_view(&mut self, path: &Path) -> Result<(), String> {
         self.load_file_view_at(path, None)
     }
 

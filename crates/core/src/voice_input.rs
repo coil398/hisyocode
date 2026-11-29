@@ -23,7 +23,7 @@ pub fn available(cmd: &SttCmd) -> bool {
 }
 
 pub fn missing_message() -> &'static str {
-    "音声入力の実行ファイルが無い"
+    "音声入力の実行ファイルがない"
 }
 
 fn which(program: &str) -> bool {
@@ -49,7 +49,7 @@ mod tests {
             std::env::remove_var("HISYOCODE_STT");
         }
         assert!(command().is_none());
-        assert_eq!(missing_message(), "音声入力の実行ファイルが無い");
+        assert_eq!(missing_message(), "音声入力の実行ファイルがない");
         if let Some(prev) = _prev {
             unsafe {
                 std::env::set_var("HISYOCODE_STT", prev);

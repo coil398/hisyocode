@@ -383,14 +383,14 @@ impl Supervisor {
                 what: thread_id.0.clone(),
             })?;
             if !matches!(session.status, SessionStatus::Idle | SessionStatus::Exited { .. }) {
-                return Err(AgentError::Rejected { message: "応答が終わってから巻き戻してください".into() });
+                return Err(AgentError::Rejected { message: "応答が終わってから巻き戻す".into() });
             }
             (session.provider.clone(), session.params.clone(), session.native_session_id.clone(),
                 session.prompt_title.clone(), Arc::clone(&session.live))
         };
         let started = std::time::Instant::now();
         if provider.0 == "claude" {
-            let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話番号が無い".into() })?;
+            let native_id = native_id.ok_or_else(|| AgentError::Rejected { message: "会話 ID がない".into() })?;
             let (tx, rx) = mpsc::channel();
             let title = title.or_else(|| crate::event_replay::replay(&crate::sys::home_dir(), &thread_id.0).ok()?.title);
             let live = super::claude::rewind_claude(params, &native_id, title.as_deref().unwrap_or("無題"), tx)?;

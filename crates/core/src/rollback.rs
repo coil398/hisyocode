@@ -26,7 +26,7 @@ pub fn conversation(caps: Capabilities, provider: &str) -> Result<(), String> {
         ));
     }
     Err(format!(
-        "{provider} に公式の巻き戻し手順が無い"
+        "{provider} に公式の巻き戻し手順がない"
     ))
 }
 
@@ -43,7 +43,7 @@ mod tests {
     #[test]
     fn refuses_when_declared_but_no_protocol_is_wired() {
         let err = conversation(Capabilities::all(), "fake").unwrap_err();
-        assert_eq!(err, "fake に公式の巻き戻し手順が無い");
+        assert_eq!(err, "fake に公式の巻き戻し手順がない");
     }
 
     #[test]

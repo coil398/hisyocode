@@ -38,7 +38,7 @@ pub fn load_limited(path: &Path, max_bytes: u64) -> Result<TextFile, String> {
     if path.is_dir() {
         return Err("ファイルではない".into());
     }
-    let meta = fs::metadata(path).map_err(|_| "ファイルが無い".to_string())?;
+    let meta = fs::metadata(path).map_err(|_| "ファイルがない".to_string())?;
     if !meta.is_file() {
         return Err("ファイルではない".into());
     }
@@ -196,7 +196,7 @@ fn decode_entities(raw: &str) -> String {
 /// PDF を OS のビューアで開く。認証ファイルは読まない。
 pub fn open_external(path: &Path) -> Result<String, String> {
     if !path.is_file() {
-        return Err("ファイルが無い".into());
+        return Err("ファイルがない".into());
     }
     let opened = format!("外部ビューアで開いた: {}", path.display());
     let mut cmd = if let Some(bin) = std::env::var_os("HISYOCODE_OPEN") {
@@ -220,7 +220,7 @@ pub fn open_external(path: &Path) -> Result<String, String> {
         .stderr(std::process::Stdio::null())
         .spawn()
     {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("外部ビューアが無い".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("外部ビューアがない".into()),
         Err(err) => Err(err.to_string()),
         Ok(_) => Ok(opened),
     }
@@ -230,7 +230,7 @@ pub fn open_external(path: &Path) -> Result<String, String> {
 /// `HISYOCODE_EDITOR` で指定したエディタで開く。
 pub fn open_in_editor(path: &Path) -> Result<String, String> {
     if !path.exists() {
-        return Err("ファイルが無い".into());
+        return Err("ファイルがない".into());
     }
     let bin = std::env::var("HISYOCODE_EDITOR")
         .ok()
@@ -244,7 +244,7 @@ pub fn open_in_editor(path: &Path) -> Result<String, String> {
         .stderr(std::process::Stdio::null())
         .spawn()
     {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("エディタが無い".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("エディタがない".into()),
         Err(err) => Err(err.to_string()),
         Ok(_) => Ok(format!("エディタで開いた: {}", path.display())),
     }
@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_dir_binary_and_huge() {
-        assert_eq!(load(Path::new("/tmp/example-missing-hisyocode-file")).unwrap_err(), "ファイルが無い");
+        assert_eq!(load(Path::new("/tmp/example-missing-hisyocode-file")).unwrap_err(), "ファイルがない");
         assert_eq!(load(&std::env::temp_dir()).unwrap_err(), "ファイルではない");
         let bin = temp_file("bin.dat", b"\x00\x01");
         assert_eq!(load(&bin).unwrap_err(), "テキストとして開けない");
@@ -313,7 +313,7 @@ mod tests {
         let prev = std::env::var_os("HISYOCODE_OPEN");
         unsafe { std::env::set_var("HISYOCODE_OPEN", "/tmp/hisyocode-missing-open") };
         let err = open_external(&path).unwrap_err();
-        assert_eq!(err, "外部ビューアが無い");
+        assert_eq!(err, "外部ビューアがない");
         match prev {
             Some(value) => unsafe { std::env::set_var("HISYOCODE_OPEN", value) },
             None => unsafe { std::env::remove_var("HISYOCODE_OPEN") },

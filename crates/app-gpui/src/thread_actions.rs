@@ -50,7 +50,7 @@ impl RootView {
                 ("thread.settle", "完了にする")
             });
             if self.marked.len() > 1 && self.marked.contains(key) {
-                menu.other.push(("thread.settleRange", "範囲を完了にする"));
+                menu.other.push(("thread.settleRange", "選択を完了にする"));
             }
             if matches!(placement, Placement::Snoozed { .. }) {
                 menu.other.push(("thread.wake", "スヌーズ解除"));
@@ -80,14 +80,14 @@ impl RootView {
                     ("pr.status", "PR の状態を見る"),
                     ("pr.review", "PR をレビューする"),
                     ("pr.merge", "PR をマージする"),
-                    ("pr.logs", "落ちたチェックのログを見る"),
-                    ("pr.rerun", "落ちたチェックをやり直す"),
-                    ("pr.threads", "レビューの指摘を見る"),
+                    ("pr.logs", "失敗したチェックのログ"),
+                    ("pr.rerun", "失敗したチェックを再実行"),
+                    ("pr.threads", "レビュー指摘を見る"),
                 ]);
                 if !self.last_review_threads.is_empty() && self.last_review_threads_cwd.as_deref() == Some(cwd) {
                     menu.pr.extend([
-                        ("pr.reply", "レビューの指摘に返信する"),
-                        ("pr.resolve", "レビューの指摘を解決にする"),
+                        ("pr.reply", "レビュー指摘に返信"),
+                        ("pr.resolve", "レビュー指摘を解決"),
                     ]);
                 }
             }
@@ -139,7 +139,7 @@ impl RootView {
             self.pending_confirm = Some(PendingConfirm {
                 command: "thread.rollback".into(),
                 title: "会話を巻き戻す".into(),
-                detail: "最後のターンを会話から取り除きます。".into(),
+                detail: "最後のターンを会話から取り除く".into(),
             });
             return Ok(());
         }
@@ -247,7 +247,7 @@ impl RootView {
 
     pub(super) fn export_thread(&mut self) -> Result<(), String> {
         let key = self.displayed_key().ok_or("未選択")?;
-        let session = self.sidebar_session(&key).ok_or("会話を読み込んでください")?;
+        let session = self.sidebar_session(&key).ok_or("会話を読み込んでいない")?;
         let mut text = format!("# {}\n", self.presented_title(session));
         for turn in &session.turns {
             for item in &turn.items {
@@ -281,7 +281,7 @@ impl RootView {
         if live.is_some_and(|thread| !thread.status.is_exited()
             && thread.status != hisyocode_core::agent::SessionStatus::Idle)
         {
-            return Err("応答が終わってからフォークしてください".into());
+            return Err("応答が終わってからフォーク".into());
         }
         let native_id = live.and_then(|info| info.native_session_id.clone())
             .or_else(|| saved.as_ref().and_then(|meta| meta.native_session_id.clone()))
@@ -308,8 +308,8 @@ impl RootView {
         };
         let plan = handoff::plan(session, &provider.0, caps, Budget::default());
         let thread = if caps.fork {
-            params.fork_from_native_id = Some(native_id.ok_or("会話番号が無い")?);
-            let supervisor = self.live.supervisor_handle().ok_or("会話をフォークできません")?;
+            params.fork_from_native_id = Some(native_id.ok_or("会話 ID がない")?);
+            let supervisor = self.live.supervisor_handle().ok_or("会話をフォークできない")?;
             let history = hisyocode_core::event_replay::fork_history(&home, session)?;
             supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history)
                 .map_err(|error| error.to_string())?

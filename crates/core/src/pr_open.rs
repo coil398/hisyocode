@@ -47,7 +47,7 @@ pub struct ReviewThread { pub id: String, pub path: String, pub line: Option<u64
 impl PrView {
     pub fn confirm_merge_text(&self) -> String {
         format!(
-            "PR #{}「{}」を {} へマージする。実行してよいか。",
+            "PR #{}「{}」を {} へマージする？",
             self.number, self.title, self.base
         )
     }
@@ -112,7 +112,7 @@ pub fn create_in(project: &crate::terminal::ProjectDirectory, title: &str, body:
 
 pub fn view(cwd: &Path) -> Result<PrView, String> {
     if !cwd.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     let out = run(
         cwd,
@@ -125,7 +125,7 @@ pub fn view(cwd: &Path) -> Result<PrView, String> {
     )?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() { "PR が無い".into() } else { err });
+        return Err(if err.is_empty() { "PR がない".into() } else { err });
     }
     parse_view(&String::from_utf8_lossy(&out.stdout))
 }
@@ -164,7 +164,7 @@ pub fn parse_view(raw: &str) -> Result<PrView, String> {
 
 pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, String> {
     if !cwd.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     let mut args = vec!["pr", "review"];
     match action {
@@ -185,7 +185,7 @@ pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, St
 /// 確認済みのときだけ呼ぶ。`--auto` は付けない。
 pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str) -> Result<String, String> {
     if !cwd.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     finish(
         run(cwd, &["pr", "merge", method.flag(), "--match-head-commit", expected_head]),
@@ -205,7 +205,7 @@ pub fn status_in(project: &crate::terminal::ProjectDirectory, number: Option<u64
     if let Some(n) = n.as_deref() { args.push(n); }
     args.extend(["--json", "number,title,url,state,headRefOid,headRefName,baseRefName,reviewDecision,statusCheckRollup"]);
     let out = run_project(project, &args)?;
-    if !out.status.success() { let err = String::from_utf8_lossy(&out.stderr).trim().to_string(); return Err(if err.is_empty() { "PR が無い".into() } else { err }); }
+    if !out.status.success() { let err = String::from_utf8_lossy(&out.stderr).trim().to_string(); return Err(if err.is_empty() { "PR がない".into() } else { err }); }
     parse_status(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -249,7 +249,7 @@ fn parse_run_id(url: &str) -> Option<u64> {
 pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result<String, String> {
     let status = status(cwd, number)?;
     let ids: Vec<_> = status.checks.iter().filter(|c| c.state == CheckState::Failed).filter_map(|c| c.run_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    if ids.is_empty() { return Ok(if status.checks.iter().any(|c| c.state == CheckState::Failed) { "ログを取れるチェックが無い".into() } else { "落ちたチェックは無い".into() }); }
+    if ids.is_empty() { return Ok(if status.checks.iter().any(|c| c.state == CheckState::Failed) { "ログを取れるチェックがない".into() } else { "落ちたチェックはない".into() }); }
     let mut sections = Vec::new();
     for id in ids {
         let id = id.to_string();
@@ -264,7 +264,7 @@ pub fn failed_logs(cwd: &Path, number: Option<u64>, tail_lines: usize) -> Result
 pub fn rerun_failed(cwd: &Path, number: Option<u64>) -> Result<String, String> {
     let status = status(cwd, number)?;
     let ids: Vec<_> = status.checks.iter().filter(|c| c.state == CheckState::Failed).filter_map(|c| c.run_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-    if ids.is_empty() { return Ok("やり直すチェックは無い".into()); }
+    if ids.is_empty() { return Ok("やり直すチェックはない".into()); }
     let mut done = Vec::new();
     for id in ids { let id = id.to_string(); finish(run(cwd, &["run", "rerun", &id, "--failed"]), "", "チェックをやり直せない")?; done.push(id); }
     Ok(format!("run {} をやり直した", done.join(", ")))
@@ -320,7 +320,7 @@ pub struct StackPr {
 
 pub fn list_stack(cwd: &Path) -> Result<Vec<Vec<StackPr>>, String> {
     if !cwd.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     let out = run(
         cwd,
@@ -406,7 +406,7 @@ pub fn stack_chains(prs: Vec<StackPr>) -> Vec<Vec<StackPr>> {
 
 pub fn format_stack(stacks: &[Vec<StackPr>]) -> String {
     if stacks.is_empty() {
-        return "開いている PR は無い".into();
+        return "開いている PR はない".into();
     }
     let mut lines = Vec::new();
     for (i, chain) in stacks.iter().enumerate() {
@@ -440,7 +440,7 @@ pub(crate) fn gh_bin() -> String {
 
 fn run_project(project: &crate::terminal::ProjectDirectory, args: &[&str]) -> Result<Output, String> {
     if !crate::project_files::filesystem_root(project)?.is_dir() {
-        return Err("フォルダが無い".into());
+        return Err("フォルダがない".into());
     }
     crate::project_git::project_output(project, &gh_bin(), args)
 }
@@ -449,7 +449,7 @@ fn run(cwd: &Path, args: &[&str]) -> Result<Output, String> {
     let mut cmd = crate::sys::cmd(gh_bin());
     cmd.current_dir(cwd).args(args);
     match cmd.output() {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh が無い".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がない".into()),
         Err(err) => Err(err.to_string()),
         Ok(out) => Ok(out),
     }
@@ -459,7 +459,7 @@ fn run_owned(cwd: &Path, args: &[String]) -> Result<Output, String> {
     let mut cmd = crate::sys::cmd(gh_bin());
     cmd.current_dir(cwd).args(args);
     match cmd.output() {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh が無い".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("gh がない".into()),
         Err(err) => Err(err.to_string()),
         Ok(out) => Ok(out),
     }
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(create(&dir, "", "body").unwrap_err(), "タイトルが空");
         assert_eq!(
             create(Path::new("/tmp/example-missing-hisyocode-pr"), "t", "").unwrap_err(),
-            "フォルダが無い"
+            "フォルダがない"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -517,11 +517,11 @@ mod tests {
         let missing = Path::new("/tmp/example-missing-hisyocode-pr-review");
         assert_eq!(
             review(missing, ReviewAction::Approve, "").unwrap_err(),
-            "フォルダが無い"
+            "フォルダがない"
         );
         assert_eq!(
             merge(missing, MergeMethod::Merge, "sha").unwrap_err(),
-            "フォルダが無い"
+            "フォルダがない"
         );
         assert_eq!(ReviewAction::parse("不明").unwrap_err(), "レビュー操作が不明");
     }
@@ -537,7 +537,7 @@ mod tests {
         let text = view.confirm_merge_text();
         assert!(text.contains("main"), "{text}");
         assert!(text.contains("#12"), "{text}");
-        assert!(text.contains("実行してよいか"));
+        assert!(text.contains("マージする"));
     }
 
     #[test]
@@ -563,7 +563,7 @@ mod tests {
         assert!(text.contains("#12 base change → main"));
         assert!(text.contains("#15 mid → feat/a"));
         assert!(text.contains("#3 other → main"));
-        assert_eq!(list_stack(Path::new("/tmp/example-missing-hisyocode-pr-stack")).unwrap_err(), "フォルダが無い");
+        assert_eq!(list_stack(Path::new("/tmp/example-missing-hisyocode-pr-stack")).unwrap_err(), "フォルダがない");
     }
 
     #[test]

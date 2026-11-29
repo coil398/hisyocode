@@ -27,7 +27,7 @@ pub fn encode(data: &str) -> Result<Qr, String> {
 
 pub fn encode_bytes(data: &[u8]) -> Result<Qr, String> {
     if data.len() > BYTE_CAP[1][10] {
-        return Err("qr too long".into());
+        return Err("QR に収まらない".into());
     }
     for version in 1..=10 {
         for &level in &[EcLevel::M, EcLevel::L] {
@@ -36,7 +36,7 @@ pub fn encode_bytes(data: &[u8]) -> Result<Qr, String> {
             }
         }
     }
-    Err("qr too long".into())
+    Err("QR に収まらない".into())
 }
 
 fn byte_capacity(version: usize, level: EcLevel) -> usize {

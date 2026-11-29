@@ -190,9 +190,9 @@ impl RootView {
             .child(div().flex().items_center().flex_shrink_0().gap_1()
                 .when(self.workspace_grouped() && !self.workspaces.workspaces.is_empty(), |actions| {
                     let (icon, label) = if self.workspaces.all_collapsed {
-                        ("▸", "すべてのワークスペースを開く")
+                        ("▸", "すべて開く")
                     } else {
-                        ("▾", "すべてのワークスペースを折りたたむ")
+                        ("▾", "すべて折りたたむ")
                     };
                     actions.child(workspace_button("workspace-collapse-all", icon, label, theme)
                         .debug_selector(|| "workspace-collapse-all".into())
@@ -315,7 +315,7 @@ impl RootView {
         };
         let mut draft = editor.draft.clone();
         if draft.folder.is_empty() {
-            return Err("フォルダを選んでください".into());
+            return Err("フォルダを選ぶ".into());
         }
         draft.name = draft.name.trim().to_owned();
         if draft.name.is_empty() {
@@ -525,7 +525,7 @@ impl RootView {
                     self.render_folder_browser("workspace-extra-browser", None, theme, cx),
                 ))
                 .when(!draft.additional_folders.is_empty(), |panel| panel.child(div().text_size(crate::theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1])).child("OpenCode・Grok・Devin：このプロバイダーは追加フォルダ未対応")))
+                    .text_color(rgb(theme.fg[1])).child("追加フォルダ未対応: OpenCode・Grok・Devin")))
                 .when_some(editor.error.as_ref(), |panel, error| panel.child(div().text_color(rgb(theme.danger)).child(error.clone())))
                 .child(div().flex().flex_shrink_0().items_center().gap_2().justify_end()
                     .when(id != 0, |row| row.child(control_button("workspace-remove", "削除", false, theme)

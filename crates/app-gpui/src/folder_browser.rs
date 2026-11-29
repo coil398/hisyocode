@@ -113,7 +113,7 @@ fn start_folder(current: String, location: &Location) -> Result<String, String> 
             home.to_str()
                 .filter(|_| home.is_absolute())
                 .map(str::to_owned)
-                .ok_or_else(|| "ホームフォルダが見つかりません".into())
+                .ok_or_else(|| "ホームフォルダが見つからない".into())
         }
         Location::Wsl { distro } => wsl_home(distro).map_err(|err| err.to_string()),
     }
@@ -314,7 +314,7 @@ impl RootView {
                 })
                 .with_timeout(Duration::from_secs(2), executor)
                 .await
-                .unwrap_or_else(|_| Err("フォルダの読み込みがタイムアウトしました".into()));
+                .unwrap_or_else(|_| Err("フォルダの読み込みがタイムアウト".into()));
             let _ = this.update(cx, |root, cx| {
                 if root.composer_menu != Some(ComposerMenu::Folder) {
                     return;
