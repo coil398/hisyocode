@@ -147,14 +147,18 @@ impl ProjectTerminals {
         }
     }
 
+    fn preferences(&self) -> BTreeMap<String, PanelPrefs> {
+        self.projects.iter().map(|(key, panel)| (key.clone(), panel.prefs)).collect()
+    }
+
+    #[cfg(test)]
     fn save(&self, home: &Path) -> Result<(), String> {
+        Self::save_preferences(home, &self.preferences())
+    }
+
+    fn save_preferences(home: &Path, prefs: &BTreeMap<String, PanelPrefs>) -> Result<(), String> {
         let dir = home.join(".hisyocode");
-        let prefs: BTreeMap<_, _> = self
-            .projects
-            .iter()
-            .map(|(key, panel)| (key, panel.prefs))
-            .collect();
-        let bytes = serde_json::to_vec(&prefs).map_err(|err| err.to_string())?;
+        let bytes = serde_json::to_vec(prefs).map_err(|err| err.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
         let tmp = dir.join(format!(".project-terminals-{}.tmp", std::process::id()));
         std::fs::write(&tmp, bytes).map_err(|err| err.to_string())?;
@@ -294,8 +298,9 @@ impl RootView {
     }
 
     fn save_project_terminals(&self) -> Result<(), String> {
-        if let Some(home) = &self.term_base {
-            self.project_terminals.save(home)?;
+        if let Some(home) = self.term_base.clone() {
+            let prefs = self.project_terminals.preferences();
+            self.save_state_file("preferences.terminals.save", move || ProjectTerminals::save_preferences(&home, &prefs))?;
         }
         Ok(())
     }

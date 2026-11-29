@@ -1,6 +1,6 @@
 //! スレッドの pin / archive / settle / snooze。エージェントのログには書かない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::session::{AgentKind, Session, Timestamp, TurnStatus};
+use crate::session::{AgentKind, Session, SessionId, Timestamp, TurnStatus};
 
 const CORRUPT: &str = "corrupt threads file";
 const IO: &str = "threads file";
@@ -463,6 +463,7 @@ pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sect
     let mut snoozed = Vec::new();
     let mut settled = Vec::new();
     let mut archived = Vec::new();
+    let (running_parents, running_implicit_children) = running_children(sessions);
 
     for session in sessions {
         let key = ThreadKey::of(session);
@@ -475,7 +476,11 @@ pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sect
             Placement::Active => {
                 if let Some(pin) = meta.and_then(|item| item.pin) {
                     pinned.push((pin, key));
-                } else if is_working(session, sessions) {
+                } else if matches!(session.turns.last().map(|turn| &turn.status), Some(TurnStatus::Running))
+                    || running_parents.contains(&session.id)
+                    || (!running_implicit_children.is_empty() && session.turns.iter().flat_map(|turn| &turn.items).any(|item| {
+                        matches!(item, crate::session::TurnItem::Subagent { child } if child != &session.id && running_implicit_children.contains(child))
+                    })) {
                     working.push(key);
                 } else {
                     active.push((meta.and_then(|item| item.order), session.updated_at.unwrap_or(0), key));
@@ -565,11 +570,19 @@ fn wakes_early(session: &Session) -> bool {
         )
 }
 
-fn is_working(session: &Session, sessions: &[Session]) -> bool {
-    matches!(
-        session.turns.last().map(|turn| &turn.status),
-        Some(TurnStatus::Running)
-    ) || child_running(session, sessions)
+fn running_children(sessions: &[Session]) -> (HashSet<&SessionId>, HashSet<&SessionId>) {
+    let mut parents = HashSet::new();
+    let mut implicit = HashSet::new();
+    for session in sessions.iter().filter(|session| {
+        matches!(session.turns.last().map(|turn| &turn.status), Some(TurnStatus::Running))
+    }) {
+        match &session.parent {
+            Some(parent) if parent != &session.id => { parents.insert(parent); }
+            None => { implicit.insert(&session.id); }
+            _ => {}
+        }
+    }
+    (parents, implicit)
 }
 
 fn child_running(session: &Session, sessions: &[Session]) -> bool {

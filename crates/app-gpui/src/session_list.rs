@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ pub(crate) fn load_owned(home: &Path, supervisor: Option<&hisyocode_core::agent:
             if reconnectable {
                 list.reconnectable.insert(ThreadKey::of(&session));
             }
-            list.sessions.push(session);
+            list.push(session);
         }
     }
     list
@@ -37,6 +37,15 @@ pub(crate) fn load_owned(home: &Path, supervisor: Option<&hisyocode_core::agent:
 
 pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<Session> {
     load_owned_thread(home, id, supervisor).map(|(session, _)| session)
+}
+
+pub(super) fn session_metadata(session: &Session) -> Session {
+    Session {
+        id: session.id.clone(), agent: session.agent.clone(), cwd: session.cwd.clone(),
+        location: session.location.clone(), model: session.model.clone(), title: None, git: None,
+        parent: None, turns: Vec::new(), pending_approvals: Vec::new(), usage: Default::default(),
+        context: None, context_updated_at: None, started_at: None, updated_at: None,
+    }
 }
 
 pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<(Session, bool)> {
@@ -75,14 +84,20 @@ pub(super) fn finish_owned_thread(home: &Path, id: &str, mut session: Session) -
 pub struct SessionList {
     pub sessions: Vec<Session>,
     pub selected: Option<usize>,
+    indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
-    detail: Option<(usize, std::sync::Arc<Session>)>,
+    detail: Option<(usize, Arc<Session>)>,
     pub(crate) detail_revision: u64,
+    pub(super) sidebar_revision: u64,
 }
 
 impl SessionList {
     pub fn new(sessions: Vec<Session>) -> Self {
-        Self { sessions, selected: None, reconnectable: BTreeSet::new(), detail: None, detail_revision: 0 }
+        let mut indices = HashMap::with_capacity(sessions.len());
+        for (index, session) in sessions.iter().enumerate() {
+            indices.entry(ThreadKey::of(session)).or_insert(index);
+        }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None, detail_revision: 0, sidebar_revision: 0 }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -112,25 +127,36 @@ impl SessionList {
         }
     }
 
-    pub(crate) fn selected_snapshot(&self) -> Option<std::sync::Arc<Session>> {
-        let index = self.selected?;
-        match &self.detail {
-            Some((loaded, detail)) if *loaded == index => Some(detail.clone()),
-            _ => self.sessions.get(index).map(|session| std::sync::Arc::new(session.clone())),
-        }
-    }
-
     pub fn selected_session_mut(&mut self) -> Option<&mut Session> {
         self.detail_revision += 1;
         let index = self.selected?;
         match &mut self.detail {
-            Some((loaded, detail)) if *loaded == index => Some(std::sync::Arc::make_mut(detail)),
-            _ => self.sessions.get_mut(index),
+            Some((loaded, detail)) if *loaded == index => Some(Arc::make_mut(detail)),
+            _ => {
+                self.sidebar_revision += 1;
+                self.sessions.get_mut(index)
+            }
+        }
+    }
+
+    pub(crate) fn selected_snapshot(&self) -> Option<Arc<Session>> {
+        let index = self.selected?;
+        match &self.detail {
+            Some((loaded, detail)) if *loaded == index => Some(detail.clone()),
+            _ => self.sessions.get(index).map(|session| Arc::new(session.clone())),
         }
     }
 
     pub fn index_of(&self, key: &ThreadKey) -> Option<usize> {
-        self.sessions.iter().position(|session| ThreadKey::of(session) == *key)
+        self.indices.get(key).copied()
+            .filter(|&index| self.sessions.get(index).is_some_and(|session| ThreadKey::of(session) == *key))
+            .or_else(|| self.sessions.iter().position(|session| ThreadKey::of(session) == *key))
+    }
+
+    pub(crate) fn push(&mut self, session: Session) {
+        self.sidebar_revision += 1;
+        self.indices.entry(ThreadKey::of(&session)).or_insert(self.sessions.len());
+        self.sessions.push(session);
     }
 
     pub(super) fn upsert_provisional(&mut self, key: &ThreadKey, session: Session) -> bool {
@@ -139,11 +165,12 @@ impl SessionList {
                 return false;
             }
             self.sessions[index] = session;
+            self.sidebar_revision += 1;
             if self.selected == Some(index) {
-                self.detail = None;
+                self.take_detail();
             }
         } else {
-            self.sessions.push(session);
+            self.push(session);
         }
         true
     }
@@ -192,15 +219,16 @@ pub(crate) fn session_detail(
     find_query: Option<&str>,
     expanded: &BTreeSet<(u32, usize)>,
     work_logs: Option<&WorkLogs>,
+    plan: Option<&TranscriptPlan>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
-    let rows = transcript_rows(session, expand_all, find_hit, work_logs);
+    let rows = windowed_rows(session, expand_all, find_hit, work_logs, None, plan);
     session_detail_header(session, sessions, cx).child(render_rows(
         session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
-        markdown_cache, &[], live_durations, cx,
+        markdown_cache, &[], live_durations, plan, cx,
     ))
 }
 
@@ -257,7 +285,47 @@ pub(crate) fn transcript_rows(
     find_hit: Option<(u32, usize)>,
     work_logs: Option<&WorkLogs>,
 ) -> Vec<TranscriptRow> {
-    windowed_rows(session, expand_all, find_hit, work_logs, None)
+    windowed_rows(session, expand_all, find_hit, work_logs, None, None)
+}
+
+pub(crate) struct TranscriptPlan {
+    parts: Vec<TranscriptPart>,
+    work_logs: BTreeMap<WorkLogKey, WorkLogPresentation>,
+    work_items: HashMap<(usize, usize), WorkPresentation>,
+    default_rows: Arc<Vec<TranscriptRow>>,
+    latest_active: Option<WorkLogTurn>,
+}
+
+enum TranscriptPart {
+    Row(TranscriptRow),
+    Work { turn: usize, key: WorkLogKey, range: Range<usize>, entries: Vec<usize> },
+}
+
+impl TranscriptPlan {
+    pub(super) fn prepare(session: &Session, stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>) -> Self {
+        let _span = hisyocode_core::dlog::slow("transcript.rows.prepare");
+        let mut parts = Vec::new();
+        let mut work_logs = BTreeMap::new();
+        let mut work_items = HashMap::new();
+        transcript_parts(session, stubs, |part| {
+            if let TranscriptPart::Work { key, turn, range, entries } = &part {
+                let turn_data = &session.turns[*turn];
+                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries));
+                work_items.extend(entries.iter().map(|&item| ((*turn, item), WorkPresentation::new(turn_data, item))));
+            }
+            parts.push(part);
+        });
+        let latest_active = session.turns.last().filter(|turn| turn.status.is_active()).map(WorkLogTurn::from);
+        let mut plan = Self { parts, work_logs, work_items, default_rows: Arc::default(), latest_active };
+        plan.default_rows = Arc::new(windowed_rows(session, false, None, None, stubs, Some(&plan)));
+        plan
+    }
+
+    pub(super) fn default_rows(&self, expand_all: bool, hit: Option<(u32, usize)>, logs: Option<&WorkLogs>) -> Option<Arc<Vec<TranscriptRow>>> {
+        (!expand_all && hit.is_none() && logs.is_none_or(|logs| {
+            logs.choices.is_empty() && (logs.auto_open.is_none() || logs.auto_open == self.latest_active)
+        })).then(|| self.default_rows.clone())
+    }
 }
 
 pub(super) fn windowed_rows(
@@ -266,51 +334,63 @@ pub(super) fn windowed_rows(
     find_hit: Option<(u32, usize)>,
     work_logs: Option<&WorkLogs>,
     stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>,
+    plan: Option<&TranscriptPlan>,
 ) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
+    let mut append = |part: &TranscriptPart| match part {
+        TranscriptPart::Row(row) => rows.push(row.clone()),
+        TranscriptPart::Work { turn, key, range, entries } => {
+            let auto_open = session.turns[*turn].status.is_active()
+                || work_logs.is_some_and(|logs| logs.auto_open == Some(key.turn));
+            let state = work_logs.and_then(|logs| logs.choices.get(key)).copied().unwrap_or_default();
+            let hit = find_hit.is_some_and(|(t, i)| t == key.turn.index && entries.binary_search(&i).is_ok());
+            let open = hit || state.open.unwrap_or(auto_open || expand_all);
+            rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
+            if open {
+                let hidden = if auto_open && !hit && !expand_all && !state.show_all {
+                    entries.len().saturating_sub(RECENT_WORK_ENTRIES)
+                } else { 0 };
+                if hidden > 0 {
+                    rows.push(TranscriptRow::WorkMore { key: *key, hidden });
+                }
+                rows.extend(entries[hidden..].iter().map(|&item| TranscriptRow::WorkItem(*turn, item)));
+            }
+        }
+    };
+    if let Some(plan) = plan {
+        plan.parts.iter().for_each(append);
+    } else {
+        transcript_parts(session, stubs, |part| append(&part));
+    }
+    rows
+}
+
+fn transcript_parts(
+    session: &Session,
+    stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>,
+    mut append: impl FnMut(TranscriptPart),
+) {
     for (turn_index, turn) in session.turns.iter().enumerate() {
         if let Some(stub) = stubs.and_then(|stubs| stubs.get(&turn_index)) {
             if stub.items != 0 {
-                rows.push(TranscriptRow::History(turn_index));
+                append(TranscriptPart::Row(TranscriptRow::History(turn_index)));
             }
             continue;
         }
         let mut block = 0;
-        let auto_open = turn.status.is_active()
-            || work_logs.is_some_and(|logs| logs.auto_open == Some(turn.into()));
         for segment in timeline_segments(&turn.items) {
-            match segment {
-                TimelineSegment::Item(index) => rows.push(TranscriptRow::Item(turn_index, index)),
-                TimelineSegment::Attachments(range) => {
-                    rows.push(TranscriptRow::Attachments { turn: turn_index, range });
-                }
+            append(match segment {
+                TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(turn_index, index)),
+                TimelineSegment::Attachments(range) => TranscriptPart::Row(TranscriptRow::Attachments { turn: turn_index, range }),
                 TimelineSegment::Work(range) => {
                     let key = WorkLogKey::new(turn, block);
                     block += 1;
-                    let state = work_logs.and_then(|logs| logs.choices.get(&key)).copied().unwrap_or_default();
-                    let hit = find_hit.is_some_and(|(t, i)| {
-                        t == turn.index && range.contains(&i) && shows_in_detail(&turn.items[i])
-                    });
-                    let open = hit || state.open.unwrap_or(auto_open || expand_all);
-                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
-                    rows.push(TranscriptRow::WorkLog { key, turn: turn_index, range, open });
-                    if open {
-                        if auto_open && !hit && !expand_all && !state.show_all {
-                            let entries: Vec<_> = entries.collect();
-                            let hidden = entries.len().saturating_sub(RECENT_WORK_ENTRIES);
-                            if hidden > 0 {
-                                rows.push(TranscriptRow::WorkMore { key, hidden });
-                            }
-                            rows.extend(entries[hidden..].iter().map(|&index| TranscriptRow::WorkItem(turn_index, index)));
-                        } else {
-                            rows.extend(entries.map(|index| TranscriptRow::WorkItem(turn_index, index)));
-                        }
-                    }
+                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect();
+                    TranscriptPart::Work { key, turn: turn_index, range, entries }
                 }
-            }
+            });
         }
     }
-    rows
 }
 
 pub(crate) fn render_rows(
@@ -325,12 +405,13 @@ pub(crate) fn render_rows(
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     pending: &[crate::root::PendingPrompt],
     live_durations: Option<&LiveDurations>,
+    plan: Option<&TranscriptPlan>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
     let mono = markdown_cache.borrow().monospace(cx);
     let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
-    let mut frame = markdown_cache.borrow_mut().begin(ThreadKey::of(session));
+    markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().flex_shrink_0().w_full().min_w_0();
     for (position, row) in rows.iter().enumerate() {
         let content = match row {
@@ -339,25 +420,38 @@ pub(crate) fn render_rows(
                 let index = *index;
                 let item = &turn.items[index];
                 let key = (turn.index, index);
-                let attachments = if matches!(item, TurnItem::UserMessage { .. }) {
-                    user_message_attachments(turn, index)
-                } else {
-                    Vec::new()
+                let (document, attachments) = match item {
+                    TurnItem::AssistantMessage { text } => (
+                        markdown_cache.borrow_mut().document(key, text, false), None,
+                    ),
+                    TurnItem::UserMessage { text } => {
+                        let mut cache = markdown_cache.borrow_mut();
+                        let document = cache.document(key, text, session.agent == AgentKind::Claude);
+                        let attachments = cache.attachments(
+                            key, AttachmentContext::of(session, local), adjacent_attachments(turn, index),
+                            true,
+                        );
+                        (document, attachments)
+                    }
+                    _ => (None, None),
                 };
-                let document = match item {
-                    TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text } =>
-                        markdown_cache.borrow_mut().document(&mut frame, key, text),
-                    _ => None,
-                };
-                append_turn_item(div(), turn.index, index, item, &attachments, local, theme, find_hit == Some(key),
-                    find_query, expanded, interrupted_message_index(turn) == Some(index),
+                append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
+                    theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
+                let TurnItem::UserMessage { text } = &prompt.item else { unreachable!("pending prompt item") };
+                let key = (u32::MAX, *id);
+                let mut cache = markdown_cache.borrow_mut();
+                let document = cache.document(key, text, false);
+                let attachments = cache.attachments(key, AttachmentContext::of(session, local), prompt.images.clone(), false)
+                    .unwrap_or_else(|| prompt.images.iter().map(|path| {
+                        PreparedAttachment::from_path(path, local.then(|| path.clone()))
+                    }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
-                    div(), u32::MAX, *id, &prompt.item, &prompt.images, local, theme, false, None,
-                    expanded, false, session, &markdown, Some(&prompt.message), true, cx,
+                    div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
+                    expanded, false, session, &markdown, document.as_deref(), true, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -369,17 +463,30 @@ pub(crate) fn render_rows(
                         _ => None,
                     })
                     .collect();
+                let attachments = markdown_cache.borrow_mut().attachments(
+                    (turn_obj.index, range.start), AttachmentContext::of(session, local), paths, false,
+                );
+                let attachments = attachments.as_deref().unwrap_or_default();
                 div().child(message_bubble(
                     true,
-                    paths.len() <= 1,
+                    attachments.len() <= 1,
                     speaker_row("あなた", None, turn_obj.index, range.start, false, theme, cx),
-                    render_attachments(turn_obj.index, range.start, &paths, session, local, theme, cx),
+                    render_attachments(turn_obj.index, range.start, attachments, theme, cx),
                     theme,
                     false,
                 ))
             }
             TranscriptRow::WorkLog { key, turn, range, open } => {
-                div().child(work_log_header(*key, &session.turns[*turn], range.clone(), *open, theme, live_durations, cx))
+                let on_demand;
+                let presentation = if let Some(header) = plan.and_then(|plan| plan.work_logs.get(key)) {
+                    header
+                } else {
+                    let turn = &session.turns[*turn];
+                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect::<Vec<_>>();
+                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), &entries);
+                    &on_demand
+                };
+                div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
             }
             TranscriptRow::WorkMore { key, hidden } => {
                 let key = *key;
@@ -392,20 +499,29 @@ pub(crate) fn render_rows(
             TranscriptRow::History(_) => unreachable!("history placeholders are rendered by the virtual list"),
             TranscriptRow::WorkItem(turn_index, index) => {
                 let turn = &session.turns[*turn_index];
+                let on_demand;
+                let presentation = if let Some(presentation) = plan.and_then(|plan| plan.work_items.get(&(*turn_index, *index))) {
+                    presentation
+                } else {
+                    on_demand = WorkPresentation::new(turn, *index);
+                    &on_demand
+                };
                 let index = *index;
                 let key = (turn.index, index);
                 let hit = find_hit == Some(key);
-                div().pl_3().child(match &turn.items[index] {
-                    TurnItem::Reasoning { text } => reasoning_block(turn, index, text, hit,
+                div().pl_3().child(match presentation {
+                    WorkPresentation::Reasoning { closed_title } => reasoning_block(turn, index, closed_title, hit,
                         find_query, expand_all, expanded_reasoning, theme, cx),
-                    _ => tool_row(turn, index, hit || (expand_all ^ expanded.contains(&key)),
-                        hit, find_query, theme, cx),
+                    WorkPresentation::Tool(tool) => {
+                        let open = hit || (expand_all ^ expanded.contains(&key));
+                        tool_row(turn, index, tool, (open, hit), find_query, theme, cx)
+                    }
                 })
             }
         };
         body = body.child(content.w_full().min_w_0().when(position > 0, |content| content.pt(row.gap_before())));
     }
-    crate::transcript_cache::MarkdownCache::finish(markdown_cache, frame, find_query.is_some(), cx);
+    crate::transcript_cache::MarkdownCache::finish(markdown_cache, cx);
     body
 }
 
@@ -422,8 +538,7 @@ fn append_turn_item<E: ParentElement>(
     turn: u32,
     item_index: usize,
     item: &TurnItem,
-    attachments: &[PathBuf],
-    local: bool,
+    attachments: &[PreparedAttachment],
     theme: crate::theme::Theme,
     hit: bool,
     find_query: Option<&str>,
@@ -437,22 +552,15 @@ fn append_turn_item<E: ParentElement>(
 ) -> E {
     match item {
         TurnItem::UserMessage { text } | TurnItem::AssistantMessage { text } => {
-            use hisyocode_core::scan::{decode_message_entities, injected_user_turn};
             let mine = matches!(item, TurnItem::UserMessage { .. });
             let key = (turn, item_index);
-            if let Some(label) = (mine && session.agent == AgentKind::Claude)
-                .then(|| injected_user_turn(text)).flatten()
-            {
+            if let Some((summary, decoded)) = message.and_then(|model| model.system_note.as_ref()) {
                 let expanded = hit || expanded.contains(&key);
-                let summary = text.split_once("<summary>").and_then(|(_, rest)| rest.split_once("</summary>"))
-                    .and_then(|(summary, _)| summary.trim().lines().next())
-                    .filter(|line| !line.is_empty())
-                    .map_or_else(|| label.to_owned(), |line| format!("{label} · {}", decode_message_entities(line)));
                 return body.child(div().w_full().min_w_0()
-                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, "", summary,
+                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, "", summary.clone(),
                         String::new(), theme.fg[2], theme, cx, move |root| root.toggle_tool(turn, item_index)))
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
-                        .child(stacked_text(&decode_message_entities(text), theme, find_query)))));
+                        .child(stacked_text(decoded, theme, find_query)))));
             }
             let speaker = match (mine, interrupted) {
                 (true, true) => "あなた · 中断",
@@ -460,11 +568,9 @@ fn append_turn_item<E: ParentElement>(
                 (false, true) => "アシスタント · 中断",
                 (false, false) => "アシスタント",
             };
-            let short = attachments.len() <= 1
-                && message.is_some_and(|message| matches!(
-                    message.document.blocks.as_slice(),
-                    [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
-                ) && is_short_message(&message.source));
+            let preview = message.is_none().then(|| crate::transcript_cache::plain_preview(text)).flatten();
+            let message = message.or(preview.as_ref());
+            let short = attachments.len() <= 1 && message.is_some_and(|message| message.short);
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
             let editable = mine && !pending && !session.id.0.starts_with('@')
                 && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
@@ -476,7 +582,7 @@ fn append_turn_item<E: ParentElement>(
             let content = if attachments.is_empty() {
                 rendered
             } else {
-                let thumbs = render_attachments(turn, item_index, attachments, session, local, theme, cx);
+                let thumbs = render_attachments(turn, item_index, attachments, theme, cx);
                 if text.trim().is_empty() {
                     thumbs
                 } else {
@@ -638,6 +744,14 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 
 /// ユーザー発言の直前・直後の添付と、本文内 `添付画像:` 行を重複なく集める。
 pub(crate) fn user_message_attachments(turn: &Turn, item_index: usize) -> Vec<PathBuf> {
+    let mut out = adjacent_attachments(turn, item_index);
+    if let TurnItem::UserMessage { text } = &turn.items[item_index] {
+        append_text_attachments(&mut out, text);
+    }
+    out
+}
+
+fn adjacent_attachments(turn: &Turn, item_index: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut before = Vec::new();
     for item in turn.items[..item_index].iter().rev() {
@@ -665,58 +779,84 @@ pub(crate) fn user_message_attachments(turn: &Turn, item_index: usize) -> Vec<Pa
             push_unique_path(&mut out, path);
         }
     }
-    if let TurnItem::UserMessage { text } = &turn.items[item_index] {
-        let mut in_images = false;
-        for line in text.lines() {
-            if line == "添付画像:" {
-                in_images = true;
-            } else if in_images {
-                let path = Path::new(line);
-                in_images = path.has_root() || line.as_bytes().get(1) == Some(&b':');
-                if in_images {
-                    push_unique_path(&mut out, path.to_path_buf());
-                }
-            }
-        }
-    }
     out
 }
 
-fn resolve_attachment_path(session: &Session, path: &Path, local: bool) -> Option<PathBuf> {
-    if !local {
-        return None;
+pub(crate) fn append_text_attachments(out: &mut Vec<PathBuf>, text: &str) {
+    let mut in_images = false;
+    for line in text.lines() {
+        if line == "添付画像:" {
+            in_images = true;
+        } else if in_images {
+            let path = Path::new(line);
+            in_images = path.has_root() || line.as_bytes().get(1) == Some(&b':');
+            if in_images {
+                push_unique_path(out, path.to_path_buf());
+            }
+        }
     }
-    if path.is_file() {
-        return Some(path.to_path_buf());
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AttachmentContext {
+    local: bool,
+    cwd: Option<PathBuf>,
+    location: Option<hisyocode_core::agent::location::Location>,
+}
+
+pub(crate) struct PreparedAttachment {
+    name: String,
+    resolved: Option<PathBuf>,
+    is_image: bool,
+}
+
+impl PreparedAttachment {
+    fn from_path(path: &Path, resolved: Option<PathBuf>) -> Self {
+        let name = path.file_name()
+            .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let is_image = hisyocode_core::file_view::is_image(resolved.as_deref().unwrap_or(path));
+        Self { name, resolved, is_image }
     }
-    let location = session
-        .location
-        .clone()
-        .or_else(|| {
+}
+
+impl AttachmentContext {
+    fn of(session: &Session, local: bool) -> Self {
+        Self { local, cwd: session.cwd.clone(), location: session.location.clone() }
+    }
+
+    pub(crate) fn prepare(&self, paths: &[PathBuf]) -> Arc<[PreparedAttachment]> {
+        let _span = hisyocode_core::dlog::slow("transcript.attachments");
+        paths.iter().map(|path| PreparedAttachment::from_path(path, self.resolve(path))).collect()
+    }
+
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        if !self.local {
+            return None;
+        }
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        let location = self.location.clone().or_else(|| {
             let (distro, _) = hisyocode_core::agent::location::unc_linux(
-                &session.cwd.as_ref()?.to_string_lossy(),
+                &self.cwd.as_ref()?.to_string_lossy(),
             )?;
             Some(hisyocode_core::agent::location::Location::Wsl { distro })
-        })
-        .unwrap_or_default();
-    crate::transcript_link::resolve_file(
-        &path.to_string_lossy(),
-        session.cwd.as_deref(),
-        &location,
-        hisyocode_core::agent::location::HostOs::current(),
-        Some(&hisyocode_core::sys::home_dir()),
-        std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
-    )
-    .ok()
-    .filter(|resolved| resolved.is_file())
+        }).unwrap_or_default();
+        crate::transcript_link::resolve_file(
+            &path.to_string_lossy(),
+            self.cwd.as_deref(),
+            &location,
+            hisyocode_core::agent::location::HostOs::current(),
+            Some(&hisyocode_core::sys::home_dir()),
+            std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
+        ).ok().filter(|resolved| resolved.is_file())
+    }
 }
 
 fn render_attachments(
     turn: u32,
     item_index: usize,
-    paths: &[PathBuf],
-    session: &Session,
-    local: bool,
+    paths: &[PreparedAttachment],
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
@@ -726,14 +866,10 @@ fn render_attachments(
         .gap(crate::theme::SP_2)
         .pt(crate::theme::SP_1)
         .min_w_0();
-    for (index, raw_path) in paths.iter().enumerate() {
-        let name = raw_path
-            .file_name()
-            .map_or_else(|| raw_path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let resolved = resolve_attachment_path(session, raw_path, local);
-        let is_img = hisyocode_core::file_view::is_image(resolved.as_deref().unwrap_or(raw_path));
-        if is_img {
-            if let Some(file_path) = resolved {
+    for (index, attachment) in paths.iter().enumerate() {
+        let PreparedAttachment { name, resolved, is_image } = attachment;
+        if *is_image {
+            if let Some(file_path) = resolved.clone() {
                 let thumb = div()
                     .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
                     .debug_selector(|| "transcript-attachment-thumb".into())
@@ -757,7 +893,7 @@ fn render_attachments(
                 continue;
             }
         }
-        let kind = if is_img { "画像" } else { "添付" };
+        let kind = if *is_image { "画像" } else { "添付" };
         let mut chip = div()
             .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
             .debug_selector(|| "transcript-attachment-chip".into())
@@ -774,7 +910,7 @@ fn render_attachments(
             .text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[1]))
             .child(crate::theme::single_line(format!("{kind} · {name}")));
-        if let Some(file_path) = resolved {
+        if let Some(file_path) = resolved.clone() {
             chip = chip
                 .cursor_pointer()
                 .hover(move |style| style.border_color(rgb(theme.line_strong)))
@@ -852,62 +988,76 @@ fn work_log_header_label(tools: usize, thoughts: usize, hooks: usize) -> String 
     parts.join(" · ")
 }
 
+struct WorkLogPresentation {
+    title: String,
+    summary: String,
+    failed: bool,
+    running_since: Option<u64>,
+}
+
+impl WorkLogPresentation {
+    fn from_turn(turn: &Turn, range: Range<usize>, entries: &[usize]) -> Self {
+        let active = turn.status.is_active();
+        let mut tools = 0;
+        let mut hooks = 0;
+        let mut failed = 0;
+        for &index in entries {
+            if tool_view::is_tool(&turn.items[index]) {
+                tools += 1;
+                failed += usize::from(matches!(tool_status_in_turn(turn, index),
+                    Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
+            } else if let TurnItem::Hook(run) = &turn.items[index] {
+                use hisyocode_core::agent::HookStatus;
+                hooks += 1;
+                failed += usize::from(matches!(run.status, HookStatus::Failed | HookStatus::Blocked));
+            }
+        }
+        let thoughts = entries.len() - tools - hooks;
+        let mut title = work_log_header_label(tools, thoughts, hooks);
+        if active {
+            let activity = match &turn.items[*entries.last().expect("visible work entry")] {
+                TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
+                TurnItem::Hook(run) if run.status == hisyocode_core::agent::HookStatus::Running => {
+                    Some(format!("実行中 {}", run.event))
+                }
+                _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
+            };
+            if let Some(activity) = activity {
+                title.push_str(" · ");
+                title.push_str(&activity);
+            }
+        }
+        let mut summary = Vec::new();
+        if failed > 0 {
+            summary.push(format!("失敗 {failed} 件"));
+        }
+        if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
+            summary.push(tool_view::elapsed_text(start, end));
+        }
+        Self {
+            title, summary: summary.join(" · "), failed: failed > 0,
+            running_since: turn.started_at.filter(|_| active && turn.completed_at.is_none()),
+        }
+    }
+}
+
 fn work_log_header(
     key: WorkLogKey,
-    turn: &Turn,
-    range: Range<usize>,
+    presentation: &WorkLogPresentation,
     open: bool,
     theme: crate::theme::Theme,
     live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let active = turn.status.is_active();
-    let entries: Vec<_> = range.clone().filter(|&i| shows_in_detail(&turn.items[i])).collect();
-    let mut tools = 0;
-    let mut hooks = 0;
-    let mut failed = 0;
-    for &index in &entries {
-        if tool_view::is_tool(&turn.items[index]) {
-            tools += 1;
-            failed += usize::from(matches!(tool_status_in_turn(turn, index),
-                Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
-        } else if let TurnItem::Hook(run) = &turn.items[index] {
-            use hisyocode_core::agent::HookStatus;
-            hooks += 1;
-            failed += usize::from(matches!(run.status, HookStatus::Failed | HookStatus::Blocked));
-        }
-    }
-    let thoughts = entries.len() - tools - hooks;
-    let mut title = work_log_header_label(tools, thoughts, hooks);
-    if active {
-        let activity = match &turn.items[*entries.last().expect("visible work entry")] {
-            TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
-            TurnItem::Hook(run) if run.status == hisyocode_core::agent::HookStatus::Running => {
-                Some(format!("実行中 {}", run.event))
-            }
-            _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
-        };
-        if let Some(activity) = activity {
-            title.push_str(" · ");
-            title.push_str(&activity);
-        }
-    }
-    let mut summary = Vec::new();
-    if failed > 0 {
-        summary.push(format!("失敗 {failed} 件"));
-    }
-    if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
-        summary.push(tool_view::elapsed_text(start, end));
-    }
-    let color = if failed > 0 { theme.danger } else { theme.fg[1] };
+    let color = if presentation.failed { theme.danger } else { theme.fg[1] };
     disclosure(
-        format!("work-log-{}", key.element_id()), open, "", title, summary.join(" · "),
+        format!("work-log-{}", key.element_id()), open, "", presentation.title.clone(), presentation.summary.clone(),
         color, theme, cx,
         move |root| root.toggle_work_log(key, open),
     )
-    .when_some(turn.started_at.filter(|_| active && turn.completed_at.is_none()), |row, start| {
+    .when_some(presentation.running_since, |row, start| {
         row.child(div().flex().items_center().gap_1().flex_shrink_0().text_color(rgb(color))
-            .when(failed > 0, |summary| summary.child("·"))
+            .when(presentation.failed, |summary| summary.child("·"))
             .child(live_duration::label(live_durations, start, live_duration::Format::Clock)))
     })
 }
@@ -919,7 +1069,7 @@ fn reasoning_block_heading(active: bool) -> &'static str {
 fn reasoning_block(
     turn: &Turn,
     index: usize,
-    text: &str,
+    closed_title: &str,
     hit: bool,
     find_query: Option<&str>,
     expand_all: bool,
@@ -930,11 +1080,8 @@ fn reasoning_block(
     let active = turn.status.is_active();
     let key = (turn.index, index, active);
     let open = hit || (expand_all ^ expanded.contains(&key));
-    let mut title = reasoning_block_heading(active).to_owned();
-    if !open {
-        title.push_str(" · ");
-        title.push_str(tool_view::reasoning_preview(text));
-    }
+    let TurnItem::Reasoning { text } = &turn.items[index] else { unreachable!("reasoning row") };
+    let title = if open { reasoning_block_heading(active) } else { closed_title }.to_owned();
     div().w_full().min_w_0()
         .child(disclosure(
             format!("reasoning-{}-{index}", turn.index), open, "", title, String::new(),
@@ -993,65 +1140,111 @@ fn tool_status_in_turn(turn: &Turn, index: usize) -> Option<CommandStatus> {
     })
 }
 
+enum WorkPresentation {
+    Reasoning { closed_title: String },
+    Tool(ToolPresentation),
+}
+
+impl WorkPresentation {
+    fn new(turn: &Turn, index: usize) -> Self {
+        if let TurnItem::Reasoning { text } = &turn.items[index] {
+            let heading = reasoning_block_heading(turn.status.is_active());
+            Self::Reasoning { closed_title: format!("{heading} · {}", tool_view::reasoning_preview(text)) }
+        } else {
+            Self::Tool(ToolPresentation::new(turn, index))
+        }
+    }
+}
+
+struct ToolPresentation {
+    icon: &'static str,
+    title: String,
+    preview: String,
+    summary: String,
+    tone: crate::theme::StatusTone,
+}
+
+impl ToolPresentation {
+    fn new(turn: &Turn, index: usize) -> Self {
+        use crate::theme::StatusTone;
+        let item = &turn.items[index];
+        let status = tool_status_in_turn(turn, index);
+        let (icon, kind) = tool_kind(item).expect("tool row");
+        let (mut label, mut tone) = match status.as_ref() {
+            Some(CommandStatus::Running) => ("実行中".into(), StatusTone::Running),
+            Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), StatusTone::Idle),
+            Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), StatusTone::Error),
+            Some(CommandStatus::Failed(None)) => ("失敗".into(), StatusTone::Error),
+            Some(CommandStatus::Rejected) => ("拒否".into(), StatusTone::Error),
+            Some(CommandStatus::Unknown) | None => (String::new(), StatusTone::Idle),
+        };
+        let title = match item {
+            TurnItem::Command { command, .. } => command.clone(),
+            TurnItem::Hook(run) => {
+                use hisyocode_core::agent::HookStatus;
+                let (result, result_color) = match run.status {
+                    HookStatus::Running => ("実行中", StatusTone::Running),
+                    HookStatus::Succeeded => ("成功", StatusTone::Idle),
+                    HookStatus::Blocked => ("ブロック", StatusTone::Error),
+                    HookStatus::Failed => ("失敗", StatusTone::Error),
+                    HookStatus::Stopped => ("中断", StatusTone::Idle),
+                    HookStatus::Unknown => ("", StatusTone::Idle),
+                };
+                label = match run.exit_code {
+                    Some(code) if result.is_empty() => format!("exit {code}"),
+                    Some(code) => format!("{result}（{code}）"),
+                    None => result.to_owned(),
+                };
+                tone = result_color;
+                format!("フック · {}", run.heading())
+            }
+            _ => item_text(item).unwrap_or_default(),
+        };
+        let summary = match tool_output(item) {
+            Some(text) if label.is_empty() => format!("{} 行", text.lines().count()),
+            Some(text) => format!("{label} · {} 行", text.lines().count()),
+            None => label,
+        };
+        let first_line = title.lines().next().filter(|line| !line.is_empty()).unwrap_or(kind);
+        let preview = if title.lines().nth(1).is_some() { format!("{first_line}…") } else { first_line.to_owned() };
+        Self { icon, title, preview, summary, tone }
+    }
+}
+
+fn tool_output(item: &TurnItem) -> Option<&str> {
+    match item {
+        TurnItem::Command { output, .. } => output.as_deref(),
+        TurnItem::Hook(run) => Some(run.output.as_str()).filter(|text| !text.is_empty()),
+        _ => None,
+    }
+}
+
 fn tool_row(
     turn: &Turn,
     index: usize,
-    open: bool,
-    hit: bool,
+    tool: &ToolPresentation,
+    (open, hit): (bool, bool),
     find_query: Option<&str>,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
+    use crate::theme::StatusTone;
     let item = &turn.items[index];
-    let status = tool_status_in_turn(turn, index);
     let turn = turn.index;
-    let (icon, kind) = tool_kind(item).expect("tool row");
-    let (mut label, mut color) = match status.as_ref() {
-        Some(CommandStatus::Running) => ("実行中".into(), theme.info),
-        Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), theme.fg[1]),
-        Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), theme.danger),
-        Some(CommandStatus::Failed(None)) => ("失敗".into(), theme.danger),
-        Some(CommandStatus::Rejected) => ("拒否".into(), theme.danger),
-        Some(CommandStatus::Unknown) | None => (String::new(), theme.fg[1]),
+    let color = match tool.tone {
+        StatusTone::Running => theme.info,
+        StatusTone::Error => theme.danger,
+        _ => theme.fg[1],
     };
-    let (title, output) = match item {
-        TurnItem::Command { command, output, .. } => (command.clone(), output.as_deref()),
-        TurnItem::Hook(run) => {
-            use hisyocode_core::agent::HookStatus;
-            let (result, result_color) = match run.status {
-                HookStatus::Running => ("実行中", theme.info),
-                HookStatus::Succeeded => ("成功", theme.fg[1]),
-                HookStatus::Blocked => ("ブロック", theme.danger),
-                HookStatus::Failed => ("失敗", theme.danger),
-                HookStatus::Stopped => ("中断", theme.fg[1]),
-                HookStatus::Unknown => ("", theme.fg[1]),
-            };
-            label = match run.exit_code {
-                Some(code) if result.is_empty() => format!("exit {code}"),
-                Some(code) => format!("{result}（{code}）"),
-                None => result.to_owned(),
-            };
-            color = result_color;
-            (format!("フック · {}", run.heading()), Some(run.output.as_str()).filter(|text| !text.is_empty()))
-        }
-        _ => (item_text(item).unwrap_or_default(), None),
-    };
-    let summary = match output {
-        Some(text) if label.is_empty() => format!("{} 行", text.lines().count()),
-        Some(text) => format!("{label} · {} 行", text.lines().count()),
-        None => label,
-    };
-    let first_line = title.lines().next().filter(|line| !line.is_empty()).unwrap_or(kind);
-    let preview = if title.lines().nth(1).is_some() { format!("{first_line}…") } else { first_line.to_owned() };
     let mut row = div().flex().flex_col().gap_1().w_full().min_w_0().rounded(crate::theme::R_SM)
         .bg(rgb(theme.log))
         .child(disclosure(
-            format!("tool-toggle-{turn}-{index}"), open, icon, preview, summary, color, theme, cx,
+            format!("tool-toggle-{turn}-{index}"), open, tool.icon, tool.preview.clone(), tool.summary.clone(), color, theme, cx,
             move |root| root.toggle_tool(turn, index),
         ));
     if open {
-        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &title, theme, find_query));
-        if let Some(output) = output.filter(|output| !output.is_empty()) {
+        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &tool.title, theme, find_query));
+        if let Some(output) = tool_output(item).filter(|output| !output.is_empty()) {
             row = row.child(code_block(format!("tool-output-{turn}-{index}"), None, output, theme, find_query));
         }
     }
@@ -1872,7 +2065,7 @@ mod tool_filter_tests {
             let tail = start.elapsed();
             detail = history.snapshot(None);
             let snapshot = start.elapsed();
-            let rows = windowed_rows(&detail.0, false, None, None, Some(&detail.1));
+            let rows = windowed_rows(&detail.0, false, None, None, Some(&detail.1), None);
             std::hint::black_box(rows);
             let elapsed = start.elapsed();
             for (samples, duration) in samples.iter_mut().zip([tail, snapshot-tail, elapsed-snapshot, elapsed]) {

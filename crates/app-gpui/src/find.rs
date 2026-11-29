@@ -322,8 +322,8 @@ mod tests {
         let source = "a **bold** word in [source](file:///project/a.rs#L42)";
         session.turns[0].items.push(TurnItem::AssistantMessage { text: source.into() });
         let mut cache = MarkdownCache::default();
-        let mut frame = cache.begin(ThreadKey::of(&session));
-        cache.document(&mut frame, (0, 2), source).unwrap();
+        cache.begin(ThreadKey::of(&session));
+        cache.prepare_for_test((0, 2), source);
 
         let mut bar = FindBar::default();
         for query in [r#""a bold word""#, "a.rs:42"] {

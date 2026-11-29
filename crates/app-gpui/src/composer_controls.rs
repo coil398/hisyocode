@@ -1442,6 +1442,8 @@ impl RootView {
             return Ok(());
         }
         self.attachment_jobs.reset();
+        self.selection_revision += 1;
+        self.refresh.live_select = None;
         self.cancel_queue_edit();
         self.close_overlays();
         self.find.close();
@@ -1538,6 +1540,9 @@ impl RootView {
 
     pub(crate) fn close_new_thread(&mut self) {
         self.attachment_jobs.reset();
+        if self.new_thread.open {
+            self.selection_revision += 1;
+        }
         if let Some(previous) = self.new_thread.previous_composer.take() {
             self.composer = previous;
         }

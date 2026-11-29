@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use hisyocode_core::{
     agent::{bound, parse_slash, ITEM_TEXT_MAX_BYTES},
@@ -7,16 +7,12 @@ use hisyocode_core::{
 };
 
 use super::{PromptStash, RootView};
-use crate::{
-    session_list::{user_message_attachments, TranscriptRow},
-    transcript_cache::{self, Message},
-};
+use crate::session_list::{user_message_attachments, TranscriptRow};
 
 pub(crate) struct PendingPrompt {
     pub(crate) id: usize,
     pub(crate) item: TurnItem,
     pub(crate) images: Vec<PathBuf>,
-    pub(crate) message: Arc<Message>,
     // Only match items appended after the history visible when sending.
     from: (u32, usize),
 }
@@ -50,7 +46,6 @@ impl RootView {
         } else {
             bound(text, ITEM_TEXT_MAX_BYTES)
         };
-        let message = transcript_cache::build(text.as_str().into());
         self.pending_prompts
             .entry(key.clone())
             .or_default()
@@ -59,7 +54,6 @@ impl RootView {
                 from,
                 item: TurnItem::UserMessage { text },
                 images: images.to_vec(),
-                message,
             });
         if selected {
             self.scroll_to_sent_prompt = Some((key.clone(), id));
@@ -148,7 +142,8 @@ pub(super) fn reconcile_prompts(
     let mut from = (0, 0);
     prompts.retain_mut(|prompt| {
         prompt.from = prompt.from.max(from);
-        let text = prompt.message.source.trim();
+        let TurnItem::UserMessage { text } = &prompt.item else { unreachable!("pending prompt item") };
+        let text = text.trim();
         let mut attachment_echo = None;
         let user_echo = rows.iter().enumerate().find_map(|(row_index, row)| {
             let (turn_index, item_index) = match row {

@@ -182,30 +182,36 @@ pub enum Action {
     },
 }
 
-pub enum Update {
+pub enum Update<T = DetailDisplay> {
     Status(Status),
     Capabilities(Capabilities),
     Sessions(Vec<SessionRow>),
-    Detail(Box<DetailDisplay>),
+    Detail(Box<T>),
     Created { id: String, generation: u64 },
     Accepted { session: String, text: String },
     Error(String),
 }
 
-pub struct Client {
+pub struct Client<T = DetailDisplay> {
     actions: Sender<Action>,
-    updates: Receiver<Update>,
+    updates: Receiver<Update<T>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Client {
     pub fn start(config: Config) -> Self {
+        Self::start_with_detail(config, std::convert::identity)
+    }
+}
+
+impl<T: Send + 'static> Client<T> {
+    pub fn start_with_detail(config: Config, prepare_detail: fn(DetailDisplay) -> T) -> Self {
         let (actions, incoming) = mpsc::channel();
         let (outgoing, updates) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        let worker = thread::spawn(move || run(config, incoming, outgoing, &cancel));
+        let worker = thread::spawn(move || run(config, incoming, outgoing, &cancel, prepare_detail));
         Self {
             actions,
             updates,
@@ -220,14 +226,25 @@ impl Client {
             .map_err(|_| "Hermes との接続が切れた".into())
     }
 
-    pub fn updates(&self) -> impl Iterator<Item = Update> + '_ {
+    pub fn updates(&self) -> impl Iterator<Item = Update<T>> + '_ {
         self.updates.try_iter()
+    }
+
+    pub fn stop_background(mut self) {
+        self.request_stop();
+        drop(self.worker.take());
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
+impl<T> Client<T> {
+    fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl<T> Drop for Client<T> {
+    fn drop(&mut self) {
+        self.request_stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -257,7 +274,13 @@ impl Retry {
     }
 }
 
-fn run(config: Config, actions: Receiver<Action>, updates: Sender<Update>, stop: &AtomicBool) {
+fn run<T>(
+    config: Config,
+    actions: Receiver<Action>,
+    updates: Sender<Update<T>>,
+    stop: &AtomicBool,
+    prepare_detail: fn(DetailDisplay) -> T,
+) {
     let began = Instant::now();
     let mut retry = Retry::default();
     let mut selected = None;
@@ -292,7 +315,7 @@ fn run(config: Config, actions: Receiver<Action>, updates: Sender<Update>, stop:
         let mut connected_at = None;
         let error = match Connection::open(&config, stop) {
             Ok(mut connection) => {
-                let mut peer = Peer::new(&mut connection.rpc, stop, &updates);
+                let mut peer = Peer::new(&mut connection.rpc, stop, &updates, prepare_detail);
                 let result = peer.initialize().and_then(|()| {
                     connected_at = Some(began.elapsed());
                     let _ = updates.send(Update::Status(Status::Connected(connection.version)));
@@ -336,10 +359,11 @@ fn run(config: Config, actions: Receiver<Action>, updates: Sender<Update>, stop:
     }
 }
 
-struct Peer<'a> {
+struct Peer<'a, T> {
     rpc: &'a mut Rpc,
     stop: &'a AtomicBool,
-    updates: &'a Sender<Update>,
+    updates: &'a Sender<Update<T>>,
+    prepare_detail: fn(DetailDisplay) -> T,
     caps: Capabilities,
     rows: HashMap<String, SessionRow>,
     submissions: HashMap<u64, (String, String)>,
@@ -352,12 +376,18 @@ struct Peer<'a> {
     last_detail: Instant,
 }
 
-impl<'a> Peer<'a> {
-    fn new(rpc: &'a mut Rpc, stop: &'a AtomicBool, updates: &'a Sender<Update>) -> Self {
+impl<'a, T> Peer<'a, T> {
+    fn new(
+        rpc: &'a mut Rpc,
+        stop: &'a AtomicBool,
+        updates: &'a Sender<Update<T>>,
+        prepare_detail: fn(DetailDisplay) -> T,
+    ) -> Self {
         Self {
             rpc,
             stop,
             updates,
+            prepare_detail,
             caps: Capabilities::default(),
             rows: HashMap::new(),
             submissions: HashMap::new(),
@@ -507,7 +537,7 @@ impl<'a> Peer<'a> {
         Ok(None)
     }
 
-    fn update(&self, update: Update) {
+    fn update(&self, update: Update<T>) {
         let _ = self.updates.send(update);
     }
 
@@ -515,7 +545,8 @@ impl<'a> Peer<'a> {
         self.detail_dirty = false;
         self.last_detail = Instant::now();
         if let Some(detail) = &self.detail {
-            self.update(Update::Detail(Box::new(detail.display(self.selection_generation))));
+            let detail = detail.display(self.selection_generation);
+            self.update(Update::Detail(Box::new((self.prepare_detail)(detail))));
         }
     }
 

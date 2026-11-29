@@ -24,6 +24,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::live::{AgentClient, LivePanel};
+use crate::root::TurnProgress;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -655,6 +656,7 @@ pub(crate) struct RemotePanel {
     pub models: ModelCatalog,
     refresh_models: bool,
     pub state: RemoteState,
+    pub(super) sidebar_revision: u64,
     displays: HashMap<ThreadId, RemoteThreadDisplay>,
     // 履歴を読むのはバックグラウンドの RemotePoll だけ。
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
@@ -679,6 +681,8 @@ struct RemoteThreadDisplay {
     session: Arc<Session>,
     usage: Arc<ThreadUsage>,
     latest_turn_id: Option<String>,
+    progress: Option<TurnProgress>,
+    plan: crate::session_list::TranscriptPlan,
 }
 
 struct RemoteHistoryDiff {
@@ -769,10 +773,15 @@ impl RemoteHistory {
             session.agent == hisyocode_core::session::AgentKind::Claude,
         )
         .pop();
+        let progress = session.turns.last().filter(|turn| turn.status.is_active())
+            .map(TurnProgress::from_turn);
+        let plan = crate::session_list::TranscriptPlan::prepare(&session, None);
         RemoteThreadDisplay {
             session: Arc::new(session),
             usage: Arc::new(usage),
             latest_turn_id,
+            progress,
+            plan,
         }
     }
 }
@@ -834,6 +843,7 @@ impl RemotePanel {
             models: ModelCatalog { refreshing: true, ..ModelCatalog::default() },
             refresh_models: false,
             state: RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 },
+            sidebar_revision: 0,
             displays: HashMap::new(),
             history_worker: Arc::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -876,6 +886,14 @@ impl RemotePanel {
 
     pub(super) fn usage_history(&self, thread: &ThreadId) -> Option<Arc<ThreadUsage>> {
         self.displays.get(thread).map(|entry| entry.usage.clone())
+    }
+
+    pub(super) fn progress(&self, thread: &ThreadId) -> Option<&TurnProgress> {
+        self.displays.get(thread)?.progress.as_ref()
+    }
+
+    pub(super) fn transcript_plan(&self, thread: &ThreadId) -> Option<&crate::session_list::TranscriptPlan> {
+        self.displays.get(thread).map(|entry| &entry.plan)
     }
 
     pub(crate) fn thread_status(&self, thread: &ThreadId) -> crate::session_list::RowStatus {
@@ -945,6 +963,7 @@ impl RemotePanel {
         if generation != self.generation {
             return false;
         }
+        self.sidebar_revision += 1;
         self.refreshing = false;
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,

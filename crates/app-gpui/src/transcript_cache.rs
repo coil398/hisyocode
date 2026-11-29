@@ -1,6 +1,7 @@
 use std::{
     cell::{OnceCell, RefCell},
     collections::HashMap,
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -9,6 +10,7 @@ use hisyocode_core::threads::ThreadKey;
 
 use crate::{
     root::RootView,
+    session_list::{AttachmentContext, PreparedAttachment},
     transcript_markdown::{self, Document},
 };
 
@@ -18,29 +20,50 @@ pub(crate) type SearchText = HashMap<MessageKey, Arc<Message>>;
 pub(crate) struct Message {
     pub source: Arc<str>,
     pub document: Document,
+    pub short: bool,
+    pub system_note: Option<(String, String)>,
 }
 
-struct Deferred {
-    key: MessageKey,
-    source: Arc<str>,
-    previous: Option<Arc<Message>>,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Message(MessageKey),
+    Attachments(MessageKey),
+}
+
+impl Key {
+    fn turn(self) -> u32 {
+        match self {
+            Self::Message((turn, _)) | Self::Attachments((turn, _)) => turn,
+        }
+    }
+}
+
+enum Input {
+    Message { source: Arc<str>, claude_user: bool },
+    Attachments { context: AttachmentContext, paths: Vec<PathBuf>, text: Option<Arc<str>> },
+}
+
+enum Prepared {
+    Message(Arc<Message>),
+    Attachments(Arc<[PreparedAttachment]>),
+}
+
+struct Entry {
+    requested: Arc<Input>,
+    ready: Option<(u64, Prepared)>,
 }
 
 #[derive(Default)]
 pub(crate) struct MarkdownCache {
     thread: Option<ThreadKey>,
     generation: u64,
+    version: u64,
+    entries: HashMap<Key, Entry>,
     models: Arc<SearchText>,
+    queued: HashMap<Key, Arc<Input>>,
+    scheduled: bool,
     busy: bool,
     mono: OnceCell<SharedString>,
-}
-
-#[derive(Default)]
-pub(crate) struct Frame {
-    bytes: usize,
-    parses: usize,
-    changed: bool,
-    deferred: Vec<Deferred>,
 }
 
 impl MarkdownCache {
@@ -70,24 +93,20 @@ impl MarkdownCache {
             .clone()
     }
 
-    pub(crate) fn begin(&mut self, thread: ThreadKey) -> Frame {
+    pub(crate) fn begin(&mut self, thread: ThreadKey) {
         if self.thread.as_ref() != Some(&thread) {
             self.thread = Some(thread);
             self.generation += 1;
+            self.entries.clear();
+            self.queued.clear();
             self.models = Arc::default();
-            // At most one background batch even when switching threads during a parse.
-        }
-        Frame {
-            bytes: 12 * 1024,
-            parses: 32,
-            changed: false,
-            deferred: Vec::new(),
         }
     }
 
     pub(crate) fn retain_turns(&mut self, keep: impl Fn(u32) -> bool) {
+        self.entries.retain(|key, _| keep(key.turn()));
+        self.queued.retain(|key, _| keep(key.turn()));
         if self.models.keys().any(|&(turn, _)| !keep(turn)) {
-            self.generation += 1;
             Arc::make_mut(&mut self.models).retain(|&(turn, _), _| keep(turn));
         }
     }
@@ -96,114 +115,234 @@ impl MarkdownCache {
         (self.thread.as_ref() == Some(thread)).then(|| self.models.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) fn display_text(&self, thread: &ThreadKey, key: MessageKey, source: &str) -> Option<&str> {
-        (self.thread.as_ref() == Some(thread)).then(|| Self::search_display_text(&self.models, key, source)).flatten()
-    }
-
     pub(crate) fn search_display_text<'a>(models: &'a SearchText, key: MessageKey, source: &str) -> Option<&'a str> {
         let model = models.get(&key)?;
         (*model.source == *source).then_some(&model.document.plain)
     }
 
-    /// 仮想リストの行高さ無効化判定向けに、キャッシュ済み原文長だけを O(1) で返す。
-    pub(crate) fn cached_source_len(&self, thread: &ThreadKey, key: MessageKey) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn display_text(
+        &self,
+        thread: &ThreadKey,
+        key: MessageKey,
+        source: &str,
+    ) -> Option<&str> {
+        (self.thread.as_ref() == Some(thread))
+            .then(|| Self::search_display_text(&self.models, key, source))
+            .flatten()
+    }
+
+    fn ready(&self, thread: &ThreadKey, key: Key) -> Option<&(u64, Prepared)> {
         if self.thread.as_ref() != Some(thread) {
             return None;
         }
-        self.models.get(&key).map(|model| model.source.len())
+        self.entries.get(&key)?.ready.as_ref()
     }
 
-    pub(crate) fn document(
-        &mut self,
-        frame: &mut Frame,
-        key: MessageKey,
-        source: &str,
-    ) -> Option<Arc<Message>> {
-        let current = self.models.get(&key);
-        if let Some(model) = current.filter(|model| *model.source == *source) {
-            return Some(model.clone());
-        }
-        if source.len() <= frame.bytes && frame.parses > 0 {
-            frame.bytes -= source.len();
-            frame.parses -= 1;
-            frame.changed = true;
-            let message = build(source.into());
-            Arc::make_mut(&mut self.models).insert(key, message.clone());
-            return Some(message);
-        }
-        if !self.busy && frame.deferred.len() < 8 {
-            frame.deferred.push(Deferred {
-                key,
-                source: source.into(),
-                previous: current.cloned(),
-            });
-        }
-        current.cloned()
+    pub(crate) fn row_versions(&self, thread: &ThreadKey, key: MessageKey) -> (Option<u64>, Option<u64>) {
+        (self.ready(thread, Key::Message(key)).map(|(version, _)| *version),
+         self.ready(thread, Key::Attachments(key)).map(|(version, _)| *version))
     }
 
-    pub(crate) fn finish(
-        cache: &RefCell<Self>,
-        frame: Frame,
-        finding: bool,
-        cx: &mut Context<RootView>,
-    ) {
-        if frame.changed && finding {
-            let root = cx.entity().downgrade();
-            cx.defer(move |cx| {
-                let _ = root.update(cx, |root, cx| {
-                    if root.find.open {
-                        root.refresh_find();
-                        cx.notify();
-                    }
-                });
-            });
+    fn request(
+        &mut self, key: Key, matches: impl FnOnce(&Input) -> bool, make: impl FnOnce() -> Input,
+    ) -> Option<&Prepared> {
+        let entry = match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if !matches(&entry.get().requested) {
+                    let requested = Arc::new(make());
+                    self.queued.insert(key, requested.clone());
+                    entry.get_mut().requested = requested;
+                }
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let requested = Arc::new(make());
+                self.queued.insert(key, requested.clone());
+                entry.insert(Entry { requested, ready: None })
+            }
+        };
+        entry.ready.as_ref().map(|(_, prepared)| prepared)
+    }
+
+    pub(crate) fn document(&mut self, key: MessageKey, source: &str, claude_user: bool) -> Option<Arc<Message>> {
+        let prepared = self.request(Key::Message(key),
+            |input| matches!(input, Input::Message { source: old, claude_user: was_user }
+                if old.as_ref() == source && *was_user == claude_user),
+            || Input::Message { source: source.into(), claude_user },
+        );
+        match prepared {
+            Some(Prepared::Message(message)) => Some(message.clone()),
+            _ => None,
         }
-        if frame.deferred.is_empty() {
+    }
+
+    pub(crate) fn attachments(
+        &mut self, key: MessageKey, context: AttachmentContext, paths: Vec<PathBuf>, from_message: bool,
+    ) -> Option<Arc<[PreparedAttachment]>> {
+        let text = from_message.then(|| {
+            let entry = self.entries.get(&Key::Message(key))?;
+            let Input::Message { source, .. } = entry.requested.as_ref() else { return None };
+            Some(source.clone())
+        }).flatten();
+        if paths.is_empty() && text.is_none() {
+            self.entries.remove(&Key::Attachments(key));
+            self.queued.remove(&Key::Attachments(key));
+            return None;
+        }
+        let prepared = self.request(Key::Attachments(key),
+            |input| matches!(input, Input::Attachments { context: old_context, paths: old_paths, text: old_text }
+                if *old_context == context && *old_paths == paths
+                    && match (old_text, &text) {
+                        (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                        (None, None) => true,
+                        _ => false,
+                    }),
+            || Input::Attachments { context: context.clone(), paths: paths.clone(), text: text.clone() },
+        );
+        match prepared {
+            Some(Prepared::Attachments(paths)) => Some(paths.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn finish(cache: &RefCell<Self>, cx: &mut Context<RootView>) {
+        let mut cache = cache.borrow_mut();
+        if cache.busy || cache.scheduled || cache.queued.is_empty() {
             return;
         }
-        let mut cache = cache.borrow_mut();
+        cache.scheduled = true;
+        let root = cx.weak_entity();
+        // Collect all visible row requests before starting a batch.
+        cx.defer(move |cx| { let _ = root.update(cx, Self::start); });
+    }
+
+    fn start(root: &mut RootView, cx: &mut Context<RootView>) {
+        let target = root.displayed_key();
+        let cache = root.markdown_cache.get_mut();
+        cache.scheduled = false;
+        if cache.queued.is_empty() {
+            return;
+        }
         cache.busy = true;
         let generation = cache.generation;
+        let batch = std::mem::take(&mut cache.queued);
         let job = cx.background_executor().spawn(async move {
-            frame
-                .deferred
-                .into_iter()
-                .map(|entry| (entry.key, build(entry.source), entry.previous))
-                .collect::<Vec<_>>()
+            let _span = hisyocode_core::dlog::slow("transcript.prepare");
+            batch.into_iter().map(|(key, requested)| {
+                let prepared = match requested.as_ref() {
+                    Input::Message { source, claude_user } =>
+                        Prepared::Message(prepare_message(source.clone(), *claude_user)),
+                    Input::Attachments { context, paths, text } => {
+                        let mut paths = paths.clone();
+                        if let Some(text) = text {
+                            crate::session_list::append_text_attachments(&mut paths, text);
+                        }
+                        Prepared::Attachments(context.prepare(&paths))
+                    }
+                };
+                (key, requested, prepared)
+            }).collect::<Vec<_>>()
         });
         cx.spawn(async move |root, cx| {
             let completed = job.await;
             let _ = root.update(cx, |root, cx| {
+                let current_target = root.displayed_key();
                 let cache = root.markdown_cache.get_mut();
                 cache.busy = false;
-                if generation == cache.generation {
-                    for (key, message, previous) in completed {
-                        let current = cache.models.get(&key);
-                        let unchanged = match (previous.as_ref(), current) {
-                            (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
-                            (None, None) => true,
-                            _ => false,
-                        };
-                        if unchanged {
-                            Arc::make_mut(&mut cache.models).insert(key, message);
+                let changed = if target == current_target {
+                    cache.apply(generation, completed)
+                } else {
+                    // The batch can finish after selection changes but before another
+                    // transcript renders. Let the old thread request its rows again.
+                    for (key, requested, _) in completed {
+                        if cache.entries.get(&key).is_some_and(|entry| Arc::ptr_eq(&entry.requested, &requested)) {
+                            cache.entries.remove(&key);
                         }
                     }
+                    false
+                };
+                if changed {
+                    if root.find.open {
+                        root.refresh_find();
+                    }
+                    cx.notify();
                 }
-                if root.find.open {
-                    root.refresh_find();
+                if !root.markdown_cache.get_mut().queued.is_empty() {
+                    Self::start(root, cx);
                 }
-                cx.notify();
             });
-        })
-        .detach();
+        }).detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_for_test(&mut self, key: MessageKey, source: &str) {
+        self.document(key, source, false);
+        let key = Key::Message(key);
+        let input = self.queued.remove(&key).unwrap();
+        self.apply(self.generation, vec![(key, input, Prepared::Message(build(source.into())))]);
+    }
+
+    fn apply(&mut self, generation: u64, completed: Vec<(Key, Arc<Input>, Prepared)>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let mut changed = false;
+        for (key, requested, prepared) in completed {
+            if let Some(entry) = self.entries.get_mut(&key).filter(|entry|
+                Arc::ptr_eq(&entry.requested, &requested))
+            {
+                self.version += 1;
+                if let (Key::Message(key), Prepared::Message(model)) = (key, &prepared) {
+                    Arc::make_mut(&mut self.models).insert(key, model.clone());
+                }
+                entry.ready = Some((self.version, prepared));
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
-pub(crate) fn build(source: Arc<str>) -> Arc<Message> {
-    let _span = crate::ui_diagnostics::span("markdown.parse");
+/// Keep the first paint and the prepared layout the same size for short plain prompts.
+pub(crate) fn plain_preview(text: &str) -> Option<Message> {
+    if text.len() > 160 || !crate::session_list::is_short_message(text)
+        || text.contains(['*', '_', '~', '<', '>', '[', ']', '&', '\\'])
+    {
+        return None;
+    }
+    let line = transcript_markdown::Line { text: text.trim().into(), ..Default::default() };
+    Some(Message {
+        source: text.into(),
+        document: Document {
+            plain: format!("{}\n", line.text).into(),
+            blocks: vec![transcript_markdown::Block::Text { heading: 0, lines: vec![Arc::new(line)] }],
+        },
+        short: true,
+        system_note: None,
+    })
+}
+
+#[cfg(test)]
+fn build(source: Arc<str>) -> Arc<Message> {
+    prepare_message(source, false)
+}
+
+fn prepare_message(source: Arc<str>, claude_user: bool) -> Arc<Message> {
+    use hisyocode_core::scan::{decode_message_entities, injected_user_turn};
+    let _span = hisyocode_core::dlog::slow("markdown.parse");
     let document = transcript_markdown::parse(&source);
-    Arc::new(Message { source, document })
+    let short = matches!(document.blocks.as_slice(),
+        [transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1)
+        && crate::session_list::is_short_message(&source);
+    let system_note = claude_user.then(|| injected_user_turn(&source)).flatten().map(|label| {
+        let summary = source.split_once("<summary>").and_then(|(_, rest)| rest.split_once("</summary>"))
+            .and_then(|(summary, _)| summary.trim().lines().next())
+            .filter(|line| !line.is_empty())
+            .map_or_else(|| label.to_owned(), |line| format!("{label} · {}", decode_message_entities(line)));
+        (summary, decode_message_entities(&source).into_owned())
+    });
+    Arc::new(Message { source, document, short, system_note })
 }
 
 #[cfg(test)]
@@ -211,24 +350,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unchanged_messages_reuse_models_and_large_updates_defer() {
+    fn drops_superseded_and_previous_thread_results() {
         let mut cache = MarkdownCache::default();
-        let mut frame = cache.begin(ThreadKey("a".into()));
-        let first = cache.document(&mut frame, (1, 0), "**first**").unwrap();
-        let growing = cache.document(&mut frame, (1, 1), "short").unwrap();
-        let mut frame = cache.begin(ThreadKey("a".into()));
-        assert!(Arc::ptr_eq(
-            &first,
-            &cache.document(&mut frame, (1, 0), "**first**").unwrap()
-        ));
-        let long = "streaming ".repeat(2000);
-        assert!(Arc::ptr_eq(
-            &growing,
-            &cache.document(&mut frame, (1, 1), &long).unwrap()
-        ));
-        assert_eq!(frame.deferred.len(), 1);
-        assert_eq!(frame.deferred[0].key, (1, 1));
-        let mut frame = cache.begin(ThreadKey("b".into()));
-        assert!(cache.document(&mut frame, (1, 1), &long).is_none());
+        let thread = ThreadKey("a".into());
+        let key = (1, 0);
+        cache.begin(thread.clone());
+        let generation = cache.generation;
+        assert!(cache.document(key, "same length", false).is_none());
+        let finish = |cache: &mut MarkdownCache, source: &str| {
+            let key = Key::Message(key);
+            (key, cache.queued.remove(&key).unwrap(), Prepared::Message(build(source.into())))
+        };
+        let previous = finish(&mut cache, "same length");
+        assert!(cache.document(key, "new content", false).is_none());
+        let latest = finish(&mut cache, "new content");
+        assert!(cache.apply(generation, vec![latest]));
+        assert!(!cache.apply(generation, vec![previous]));
+        assert_eq!(cache.display_text(&thread, key, "new content"), Some("new content\n"));
+        assert!(cache.document(key, "third", false).is_some());
+        let late = finish(&mut cache, "third");
+        cache.begin(ThreadKey("b".into()));
+        cache.begin(thread.clone());
+        assert!(!cache.apply(generation, vec![late]));
+        assert!(cache.display_text(&thread, key, "third").is_none());
     }
 }

@@ -961,14 +961,13 @@ impl RootView {
                                                     return;
                                                 }
                                                 let home = hisyocode_core::sys::home_dir();
-                                                root.last_error = model_prefs::toggle_favorite(
-                                                    &home,
-                                                    root.scoped_model(&provider, &model),
-                                                )
-                                                .err();
-                                                if root.last_error.is_none() {
+                                                let favorite = root.scoped_model(&provider, &model);
+                                                root.last_error = root.manual_command("preferences.models.favorite", move || {
+                                                    model_prefs::toggle_favorite(&home, favorite)
+                                                }, |root, _| {
                                                     root.settings.data_generation += 1;
-                                                }
+                                                    Ok(())
+                                                }).err();
                                                 cx.notify();
                                             },
                                         )),

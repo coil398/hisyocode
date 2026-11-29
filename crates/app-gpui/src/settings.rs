@@ -46,6 +46,45 @@ impl Write for ListenWriter {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+struct Server {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn shutdown(mut self) {
+        let _span = hisyocode_core::dlog::slow("server.stop");
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+struct StartedServer {
+    server: Server,
+    bind: String,
+    addr: String,
+    port: u16,
+    ticket: String,
+    ips: Vec<String>,
+    selected_lan: usize,
+}
+
+enum ServerTransition {
+    Starting {
+        stop: Arc<AtomicBool>,
+        result: mpsc::Receiver<Result<StartedServer, String>>,
+    },
+    Stopping(mpsc::Receiver<()>),
+}
+
 /// 設定パネル。接続サーバーの実行スレッドを持つ。チケットはデバッグ表示しない。
 pub struct Settings {
     pub open: bool,
@@ -87,7 +126,8 @@ pub struct Settings {
     pub(crate) provider_update_batch: Option<crate::root::provider_updates::UpdateBatch>,
     pub(crate) provider_checked: Option<std::time::Instant>,
     pub provider_status_loaded: bool,
-    server: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    server: Option<Server>,
+    server_transition: Option<ServerTransition>,
     pairing_file: PathBuf,
     bind: String,
 }
@@ -114,7 +154,9 @@ impl std::fmt::Debug for Settings {
 
 impl Drop for Settings {
     fn drop(&mut self) {
-        let _ = self.stop();
+        if let Some(ServerTransition::Starting { stop, .. }) = &self.server_transition {
+            stop.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -124,7 +166,15 @@ impl Settings {
     }
 
     pub fn with_pairing_file(pairing_file: PathBuf) -> Self {
-        let (light, theme_preset) = load_theme_pref(&theme_file_for(&pairing_file));
+        let (theme, lan_ips) = Self::startup_preferences(&pairing_file);
+        Self::from_startup(pairing_file, theme, lan_ips)
+    }
+
+    pub(crate) fn startup_preferences(pairing_file: &Path) -> ((bool, ThemePreset), Vec<String>) {
+        (load_theme_pref(&theme_file_for(pairing_file)), hisyocode_core::sys::listen_ips())
+    }
+
+    pub(crate) fn from_startup(pairing_file: PathBuf, (light, theme_preset): (bool, ThemePreset), lan_ips: Vec<String>) -> Self {
         Self {
             open: false,
             data_generation: 0,
@@ -143,7 +193,7 @@ impl Settings {
             focused_filter: None,
             jump_to: None,
             lan: false,
-            lan_ips: hisyocode_core::sys::listen_ips(),
+            lan_ips,
             selected_lan: 0,
             status: "停止中".into(),
             addr: None,
@@ -161,6 +211,7 @@ impl Settings {
             provider_checked: None,
             provider_status_loaded: false,
             server: None,
+            server_transition: None,
             pairing_file,
             bind: format!("127.0.0.1:{DEFAULT_PORT}"),
         }
@@ -186,17 +237,16 @@ impl Settings {
     pub fn toggle_light(&mut self) {
         self.light = !self.light;
         Theme::set_light(self.light);
-        save_theme_pref(&theme_file_for(&self.pairing_file), self.light, self.theme_preset);
     }
 
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
         Theme::set_preset(preset);
-        save_theme_pref(&theme_file_for(&self.pairing_file), self.light, self.theme_preset);
     }
 
-    pub fn cycle_theme_preset(&mut self) {
-        self.set_theme_preset(self.theme_preset.next());
+    pub(crate) fn theme_save(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let (path, light, preset) = (theme_file_for(&self.pairing_file), self.light, self.theme_preset);
+        move || save_theme_pref(&path, light, preset)
     }
 
     pub fn is_running(&self) -> bool {
@@ -260,7 +310,7 @@ impl Settings {
         if index >= self.lan_ips.len() {
             return;
         }
-        if self.is_running() && index != self.selected_lan {
+        if (self.is_running() || self.server_transition.is_some()) && index != self.selected_lan {
             self.error = Some("停止してから切り替える".into());
             return;
         }
@@ -279,7 +329,7 @@ impl Settings {
     }
 
     pub fn toggle_lan(&mut self) {
-        if self.is_running() {
+        if self.is_running() || self.server_transition.is_some() {
             self.error = Some("起動中は切り替えできない。一度停止する".into());
             return;
         }
@@ -296,99 +346,148 @@ impl Settings {
     }
 
     pub fn start(&mut self, supervisor: Supervisor) -> Result<(), String> {
-        self.refresh_ips();
-        let bind = self.listen_bind().ok_or_else(|| {
-            if self.lan {
-                "同じネットワークのアドレスが見つからない".to_string()
-            } else {
-                format!("127.0.0.1:{DEFAULT_PORT}")
+        if self.is_running() || self.server_transition.is_some() {
+            return Ok(());
+        }
+        let pairing_file = self.pairing_file.clone();
+        let auth = self.mcp.auth.clone();
+        let (lan, selected_lan) = (self.lan, self.selected_lan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (tx, result) = mpsc::channel();
+        std::thread::Builder::new().name("share-start".into()).spawn(move || {
+            let _span = hisyocode_core::dlog::slow("server.start");
+            let started = (|| {
+                let ips = hisyocode_core::sys::listen_ips();
+                let selected = if selected_lan < ips.len() { selected_lan } else { 0 };
+                let host = server_host(lan, &ips, selected)
+                    .filter(|host| !lan || *host != "127.0.0.1")
+                    .ok_or("同じネットワークのアドレスが見つからない")?;
+                let bind = format!("{host}:{DEFAULT_PORT}");
+                start_server(bind, host, pairing_file, supervisor, auth, worker_stop, selected)
+            })();
+            if let Err(mpsc::SendError(Ok(started))) = tx.send(started) {
+                started.server.shutdown();
             }
-        })?;
-        self.start_on(&bind, supervisor)
+        }).map_err(|error| error.to_string())?;
+        self.error = None;
+        self.status = "開始中".into();
+        self.server_transition = Some(ServerTransition::Starting { stop, result });
+        Ok(())
     }
 
     pub fn start_on(&mut self, bind: &str, supervisor: Supervisor) -> Result<(), String> {
-        if self.server.is_some() {
+        if self.is_running() || self.server_transition.is_some() {
             return Ok(());
         }
-        self.error = None;
-        self.share_url = None;
-        self.link_url = None;
-        if let Some(parent) = self.pairing_file.parent() {
-            fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れない".to_string())?;
-        }
-        self.bind = bind.to_string();
-        let pairing_file = self.pairing_file.to_string_lossy().to_string();
-        let launch = launch::parse(
-            ["--bind", &self.bind, "--pairing-file", &pairing_file],
-            &Env { bind: None, pairing_file: None, relay: None, relay_room: None, relay_token_file: None, relay_token: None, e2e_base: None },
-        ).map_err(|_| "hisyocode-server を起動できない".to_string())?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let (tx, rx) = mpsc::channel();
-        let mcp_auth = self.mcp.auth.clone();
-        let thread = std::thread::spawn(move || {
-            let mut out = ListenWriter { sender: tx, pending: Vec::new() };
-            let _ = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
-                    .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
-                &thread_stop, &mut out, |_| {}, mcp_auth);
-        });
-        let addr = match rx.recv_timeout(LISTEN_WAIT) {
-            Ok(line) => line.strip_prefix("listening ").filter(|addr| !addr.is_empty()).map(str::to_string),
-            Err(_) => None,
-        };
-        let addr = match addr {
-            Some(addr) => addr,
-            None => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = thread.join();
-                self.status = "停止中".into();
-                self.addr = None;
-                return Err("待ち受け開始を確認できない".into());
-            }
-        };
-        let port = port_of(&addr).unwrap_or(DEFAULT_PORT);
         let host = self.share_host().unwrap_or_else(|| "127.0.0.1".into());
-        match issue_ticket(&self.pairing_file, &host, port) {
-            Ok(ticket) => {
-                self.ticket = Some(ticket);
-                self.port = Some(port);
-                self.refresh_ips();
-                self.rebuild_share();
-                if self.lan && self.share_url.is_none() {
-                    self.error = Some("同じネットワークのアドレスが見つからず QR を出せない".into());
-                    self.addr = Some(format!("0.0.0.0:{port}"));
-                } else {
-                    self.error = None;
-                    if let Some(host) = self.share_host() {
-                        self.addr = Some(format!("{host}:{port}"));
+        let started = start_server(
+            bind.into(), &host, self.pairing_file.clone(), supervisor, self.mcp.auth.clone(),
+            Arc::new(AtomicBool::new(false)), self.selected_lan,
+        )?;
+        self.apply_started(started);
+        Ok(())
+    }
+
+    fn apply_started(&mut self, started: StartedServer) {
+        self.bind = started.bind;
+        self.ticket = Some(started.ticket);
+        self.port = Some(started.port);
+        self.lan_ips = started.ips;
+        self.selected_lan = started.selected_lan;
+        self.rebuild_share();
+        self.error = if self.lan && self.share_url.is_none() {
+            Some("同じネットワークのアドレスが見つからず QR を出せない".into())
+        } else {
+            None
+        };
+        self.addr = Some(self.share_host().map_or_else(
+            || if self.lan { format!("0.0.0.0:{}", started.port) } else { started.addr },
+            |host| format!("{host}:{}", started.port),
+        ));
+        self.status = format!("待ち受け中 {}", self.addr.as_deref().unwrap_or_default());
+        self.server = Some(started.server);
+    }
+
+    pub(crate) fn poll_server(&mut self) -> bool {
+        match self.server_transition.take() {
+            Some(ServerTransition::Starting { stop, result }) => {
+                let outcome = match result.try_recv() {
+                    Ok(outcome) => outcome,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.server_transition = Some(ServerTransition::Starting { stop, result });
+                        return false;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => Err("待ち受け開始を確認できない".into()),
+                };
+                if stop.load(Ordering::SeqCst) {
+                    if let Ok(started) = outcome {
+                        self.stop_server(started.server);
                     } else {
-                        self.addr = Some(display_addr(&addr, self.lan));
+                        self.mcp.auth.clear_pending();
+                        self.status = "停止中".into();
+                    }
+                } else {
+                    match outcome {
+                        Ok(started) => self.apply_started(started),
+                        Err(error) => {
+                            self.status = "停止中".into();
+                            self.error = Some(error);
+                        }
                     }
                 }
-                self.status = format!("待ち受け中 {}", self.addr.as_deref().unwrap_or(&addr));
-                self.server = Some((stop, thread));
-                Ok(())
+                true
             }
-            Err(err) => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = thread.join();
+            Some(ServerTransition::Stopping(result)) => {
+                if matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    self.server_transition = Some(ServerTransition::Stopping(result));
+                    return false;
+                }
                 self.status = "停止中".into();
-                self.addr = None;
-                self.port = None;
-                self.ticket = None;
-                self.share_url = None;
-                Err(err)
+                true
             }
+            None => false,
         }
     }
 
-    pub fn stop(&mut self) -> Result<(), String> {
-        if let Some((stop, thread)) = self.server.take() {
+    fn stop_server(&mut self, server: Server) {
+        let (tx, result) = mpsc::channel();
+        let auth = self.mcp.auth.clone();
+        server.stop.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            server.shutdown();
+            auth.clear_pending();
+            let _ = tx.send(());
+        });
+        self.status = "停止処理中".into();
+        self.server_transition = Some(ServerTransition::Stopping(result));
+    }
+
+    pub(crate) fn stop_background(&mut self) -> Result<(), String> {
+        self.clear_share();
+        if let Some(ServerTransition::Starting { stop, .. }) = &self.server_transition {
             stop.store(true, Ordering::SeqCst);
-            let _ = thread.join();
+            self.status = "停止処理中".into();
+        } else if let Some(server) = self.server.take() {
+            self.stop_server(server);
+        }
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        if self.server_transition.is_some() {
+            return self.stop_background();
+        }
+        if let Some(server) = self.server.take() {
+            server.shutdown();
         }
         self.mcp.auth.clear_pending();
+        self.clear_share();
+        self.status = "停止中".into();
+        Ok(())
+    }
+
+    fn clear_share(&mut self) {
         self.mcp.pending = None;
         self.mcp.issued = None;
         self.share_url = None;
@@ -396,9 +495,63 @@ impl Settings {
         self.ticket = None;
         self.port = None;
         self.addr = None;
-        self.status = "停止中".into();
         self.error = None;
-        Ok(())
+    }
+
+    fn server_toggle_on(&self) -> bool {
+        self.is_running() || matches!(&self.server_transition, Some(ServerTransition::Starting { stop, .. })
+            if !stop.load(Ordering::SeqCst))
+    }
+}
+
+fn server_host(lan: bool, ips: &[String], selected: usize) -> Option<&str> {
+    if lan { ips.get(selected).map(String::as_str) } else { Some("127.0.0.1") }
+}
+
+fn start_server(
+    bind: String, host: &str, pairing_file: PathBuf, supervisor: Supervisor,
+    auth: hisyocode_server::mcp_auth::Authorization, stop: Arc<AtomicBool>, selected: usize,
+) -> Result<StartedServer, String> {
+    if stop.load(Ordering::SeqCst) {
+        return Err("待ち受けを停止した".into());
+    }
+    if let Some(parent) = pairing_file.parent() {
+        fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れない".to_string())?;
+    }
+    let pairing_path = pairing_file.to_string_lossy().to_string();
+    let launch = launch::parse(
+        ["--bind", &bind, "--pairing-file", &pairing_path],
+        &Env { bind: None, pairing_file: None, relay: None, relay_room: None, relay_token_file: None, relay_token: None, e2e_base: None },
+    ).map_err(|_| "hisyocode-server を起動できない".to_string())?;
+    let thread_stop = stop.clone();
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut out = ListenWriter { sender: tx, pending: Vec::new() };
+        let _ = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
+                .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
+            &thread_stop, &mut out, |_| {}, auth);
+    });
+    let server = Server { stop, thread: Some(thread) };
+    let outcome = (|| {
+        let addr = rx.recv_timeout(LISTEN_WAIT).ok()
+            .and_then(|line| line.strip_prefix("listening ").filter(|addr| !addr.is_empty()).map(str::to_string))
+            .ok_or("待ち受け開始を確認できない")?;
+        if server.stop.load(Ordering::SeqCst) {
+            return Err("待ち受けを停止した".into());
+        }
+        let port = port_of(&addr).unwrap_or(DEFAULT_PORT);
+        let ticket = issue_ticket(&pairing_file, host, port)?;
+        let ips = hisyocode_core::sys::listen_ips();
+        let selected_lan = if selected < ips.len() { selected } else { 0 };
+        Ok((addr, port, ticket, ips, selected_lan))
+    })();
+    match outcome {
+        Ok((addr, port, ticket, ips, selected_lan)) =>
+            Ok(StartedServer { server, bind, addr, port, ticket, ips, selected_lan }),
+        Err(error) => {
+            server.shutdown();
+            Err(error)
+        }
     }
 }
 
@@ -456,19 +609,6 @@ pub fn find_server_bin() -> Option<PathBuf> {
 
 fn port_of(addr: &str) -> Option<u16> {
     addr.rsplit(':').next()?.parse().ok()
-}
-
-fn display_addr(addr: &str, lan: bool) -> String {
-    if !lan {
-        return addr.to_string();
-    }
-    if let Some(port) = port_of(addr) {
-        if let Some(ip) = hisyocode_core::sys::listen_ips().into_iter().next() {
-            return format!("{ip}:{port}");
-        }
-        return format!("0.0.0.0:{port}");
-    }
-    addr.to_string()
 }
 
 fn issue_ticket(pairing_file: &Path, host: &str, port: u16) -> Result<String, String> {
@@ -558,11 +698,11 @@ fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus
     (label.into(), status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated)
 }
 
-fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) {
+fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        let _ = fs::create_dir_all(dir);
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
-    let _ = fs::write(path, format_theme_pref(light, preset));
+    fs::write(path, format_theme_pref(light, preset)).map_err(|error| error.to_string())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1180,6 +1320,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .child(preset.label())
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.settings.set_theme_preset(preset);
+                        root.last_error = root.save_state_file("preferences.theme.save", root.settings.theme_save()).err();
                         cx.set_global(Theme::current());
                         cx.notify();
                     }))
@@ -1377,8 +1518,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         "keys.reset" => chip(cx, "settings-key-reset", "初期化", theme, "keys.reset").into_any_element(),
         "server" => div().flex().items_center().gap_2()
             .child(setting_value(settings.status.clone(), theme))
-            .child(toggle(cx, "settings-server-toggle", label, settings.is_running(), theme,
-                if settings.is_running() { "settings.stop" } else { "settings.start" }))
+            .child(toggle(cx, "settings-server-toggle", label, settings.server_toggle_on(), theme,
+                if settings.server_toggle_on() { "settings.stop" } else { "settings.start" }))
             .into_any_element(),
         "listen-scope" => {
             if settings.lan {
@@ -2190,7 +2331,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
-        s.server = Some((stop, thread));
+        s.server = Some(Server { stop, thread: Some(thread) });
         s.select_lan(1);
         assert_eq!(s.selected_lan, 0);
         assert_eq!(
@@ -2198,6 +2339,36 @@ mod tests {
             Some("停止してから切り替える")
         );
         s.stop().unwrap();
+    }
+
+    #[test]
+    fn stopping_drops_a_late_successful_start_and_waits_before_restarting() {
+        let mut settings = Settings::with_pairing_file("unused".into());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (started, result) = mpsc::channel();
+        settings.server_transition = Some(ServerTransition::Starting { stop: stop.clone(), result });
+        settings.stop_background().unwrap();
+        assert!(stop.load(Ordering::SeqCst));
+        started.send(Ok(StartedServer {
+            server: Server { stop, thread: None },
+            bind: "127.0.0.1:17475".into(),
+            addr: "127.0.0.1:17475".into(),
+            port: 17475,
+            ticket: "late".into(),
+            ips: Vec::new(),
+            selected_lan: 0,
+        })).ok().unwrap();
+        assert!(settings.poll_server());
+        assert!(!settings.is_running());
+        assert!(settings.share_url().is_none());
+        settings.start(Supervisor::new(vec![])).unwrap();
+        assert!(matches!(settings.server_transition, Some(ServerTransition::Stopping(_))));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !settings.poll_server() {
+            assert!(std::time::Instant::now() < deadline, "shutdown did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(settings.status, "停止中");
     }
 
     #[test]
@@ -2249,7 +2420,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ui-theme");
-        save_theme_pref(&path, true, ThemePreset::Codex);
+        save_theme_pref(&path, true, ThemePreset::Codex).unwrap();
         assert_eq!(load_theme_pref(&path), (true, ThemePreset::Codex));
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{px, App, Bounds, Pixels, WeakEntity, Window};
+use gpui::{px, App, Bounds, Pixels, Task, WeakEntity, Window};
 use hisyocode_core::{dlog, sidebar_plugins};
 
 use crate::root::RootView;
@@ -219,10 +219,11 @@ impl WebViewHost {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn shutdown(&mut self, cx: &App) -> Task<()> {
         self.stopped = true;
         self.pending = Pending::default();
-        self.views = None;
+        let views = self.views.take();
+        cx.foreground_executor().spawn(async move { drop(views); })
     }
 
     pub(crate) fn schedule(

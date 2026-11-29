@@ -267,7 +267,7 @@ fn gateway_dialogue_handles_paging_prompt_events_and_approvals() {
     .unwrap();
     let (sender, receiver) = mpsc::channel();
     let stop = AtomicBool::new(false);
-    let mut peer = Peer::new(&mut wire, &stop, &sender);
+    let mut peer = Peer::new(&mut wire, &stop, &sender, std::convert::identity);
     peer.initialize().unwrap();
     assert!(peer.caps.transcript && peer.caps.create && peer.caps.submit && peer.caps.interrupt);
     let rows = receiver
@@ -497,7 +497,7 @@ fn refresh_action_reloads_sessions_and_open_transcript() {
     .unwrap();
     let (sender, receiver) = mpsc::channel();
     let stop = AtomicBool::new(false);
-    let mut peer = Peer::new(&mut wire, &stop, &sender);
+    let mut peer = Peer::new(&mut wire, &stop, &sender, std::convert::identity);
     peer.initialize().unwrap();
     let mut selected = None;
     peer.action(Action::Open { id: "s1".into(), generation: 1 }, &mut selected).unwrap();
