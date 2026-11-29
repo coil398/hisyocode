@@ -48,7 +48,7 @@ use super::location::{build_launch, CommandSpec, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
 use super::{
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
-    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemPhase,
+    Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, HookStatus, ItemKind, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
     TurnOutcome,
 };
@@ -402,7 +402,7 @@ pub(crate) fn native_turns(
     cwd: &std::path::Path,
     native_id: &str,
 ) -> Result<Vec<NativeTurn>, String> {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
 
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できない".into());
@@ -424,19 +424,32 @@ pub(crate) fn native_turns(
     };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
-    let project: String = normalized.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let filename = format!("{native_id}.jsonl");
-    let expected = projects.join(project).join(&filename);
-    let file = std::fs::File::open(expected).or_else(|error| {
-        let found = std::fs::read_dir(&projects)?.filter_map(Result::ok)
-            .map(|entry| entry.path().join(&filename))
-            .find(|path| path.is_file());
-        std::fs::File::open(found.ok_or(error)?)
-    }).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
+    let path = transcript_path(&projects, Some(&normalized), native_id)
+        .ok_or_else(|| "Claude の会話ファイルが見つからない".to_owned())?;
+    let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
+    read_native_turns(BufReader::new(file))
+}
+
+pub(crate) fn transcript_path(projects: &std::path::Path, cwd: Option<&str>, id: &str) -> Option<PathBuf> {
+    uuid::Uuid::parse_str(id).ok()?;
+    let filename = format!("{id}.jsonl");
+    if let Some(cwd) = cwd {
+        let project: String = cwd.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let path = projects.join(project).join(&filename);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    std::fs::read_dir(projects).ok()?.filter_map(Result::ok)
+        .map(|entry| entry.path().join(&filename))
+        .find(|path| path.is_file())
+}
+
+fn read_native_turns(reader: impl std::io::BufRead) -> Result<Vec<NativeTurn>, String> {
     let mut turns = Vec::new();
     let mut assistant = None;
-    for line in BufReader::new(file).lines() {
+    for line in reader.lines() {
         let line = line.map_err(|err| err.to_string())?;
         let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
         if record["isSidechain"] == true || record["isMeta"] == true {
@@ -493,6 +506,8 @@ fn materialize_branch(
     proc: &ChildProc,
     incoming: &Receiver<ProcLine>,
     title: &str,
+    state: &Arc<Mutex<LiveState>>,
+    events: &Sender<AgentEvent>,
 ) -> Result<Value, AgentError> {
     // Claude writes the fork on the first input. /rename is local and invokes no model.
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -505,6 +520,10 @@ fn materialize_branch(
                 let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
                 match value["type"].as_str() {
                     Some("system") if value["subtype"] == "init" => init = Some(value),
+                    Some("system") if matches!(value["subtype"].as_str(),
+                        Some("hook_started" | "hook_progress" | "hook_response")) => {
+                        handle_system(&value, state, events);
+                    }
                     Some("result") if value["is_error"] == true => {
                         return Err(AgentError::Rejected { message: result_message(&value) });
                     }
@@ -568,7 +587,7 @@ fn start_live(
         agent_tools: HashMap::new(),
     }));
     if let Some(title) = branch_title {
-        match materialize_branch(&proc, &incoming, title) {
+        match materialize_branch(&proc, &incoming, title, &state, &events) {
             Ok(init) => handle_system(&init, &state, &events),
             Err(error) => {
                 let _ = proc.stop(STOP_GRACE);
@@ -669,6 +688,7 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "stream-json".into(),
         "--verbose".into(),
         "--include-partial-messages".into(),
+        "--include-hook-events".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
     ];
@@ -939,6 +959,74 @@ fn task_event(value: &Value, subtype: &str, state: &mut LiveState) -> Option<Age
     })
 }
 
+fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Option<AgentEvent> {
+    let hook_id = value["hook_id"].as_str()?;
+    let event = value["hook_event"].as_str()?;
+    let label = value["hook_name"].as_str().unwrap_or("");
+    let exit_code = value["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok());
+    let stdout = value["stdout"].as_str().unwrap_or("");
+    let stderr = value["stderr"].as_str().unwrap_or("");
+    let (phase, status) = match subtype {
+        "hook_started" => (ItemPhase::Started, HookStatus::Running),
+        "hook_progress" => (ItemPhase::Updated, HookStatus::Running),
+        "hook_response" => {
+            let status = match value["outcome"].as_str() {
+                Some("cancelled") => HookStatus::Stopped,
+                _ if claude_hook_blocked(event, exit_code, stdout, stderr) => HookStatus::Blocked,
+                Some("success") => HookStatus::Succeeded,
+                Some("error") => HookStatus::Failed,
+                _ => HookStatus::Unknown,
+            };
+            (ItemPhase::Completed, status)
+        }
+        _ => return None,
+    };
+    let output = value["output"].as_str().filter(|text| !text.is_empty()).map_or_else(
+        || [stdout, stderr].into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n"),
+        str::to_owned,
+    );
+    Some(AgentEvent::Item {
+        turn_id: state.turn.as_ref().map(|(id, _)| id.clone()).unwrap_or_default(),
+        item_id: format!("claude-hook:{hook_id}"),
+        phase,
+        kind: ItemKind::Hook {
+            event: bound(event, DETAIL_MAX_BYTES),
+            label: bound(label, DETAIL_MAX_BYTES),
+            status,
+        },
+        text: bound(&output, DETAIL_MAX_BYTES),
+        exit_code,
+        outcome: None,
+    })
+}
+
+fn claude_hook_blocked(event: &str, exit_code: Option<i32>, stdout: &str, stderr: &str) -> bool {
+    // Exit 2 is only blocking for events where Claude can still prevent an action.
+    if exit_code == Some(2) {
+        let missing_script = stdout.trim().is_empty() && matches!(event,
+            "Stop" | "SubagentStop" | "TaskCompleted" | "TeammateIdle" | "UserPromptSubmit")
+            && ["no such file", "can't open"].iter().any(|reason| stderr.to_ascii_lowercase().contains(reason));
+        return !missing_script && matches!(event,
+            "PreToolUse" | "UserPromptSubmit" | "UserPromptExpansion" | "PreSkillShellCommand"
+                | "Stop" | "SubagentStop" | "TeammateIdle" | "TaskCreated" | "TaskCompleted"
+                | "ConfigChange" | "PostToolBatch" | "PreCompact" | "PreModelSwitch"
+                | "Elicitation" | "ElicitationResult" | "WorktreeCreate" | "WorktreeRemove");
+    }
+    if exit_code != Some(0) || !stdout.trim_start().starts_with('{') {
+        return false;
+    }
+    let Ok(decision) = serde_json::from_str::<Value>(stdout) else { return false };
+    match event {
+        "PreToolUse" => decision.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str) == Some("deny")
+            || decision["decision"] == "block",
+        "PermissionRequest" => decision.pointer("/hookSpecificOutput/decision/behavior").and_then(Value::as_str) == Some("deny"),
+        "Elicitation" | "ElicitationResult" => decision.pointer("/hookSpecificOutput/action").and_then(Value::as_str) == Some("decline"),
+        "UserPromptSubmit" | "Stop" | "SubagentStop" | "TaskCreated" | "TaskCompleted"
+            | "TeammateIdle" | "PostToolUse" | "PostToolUseFailure" | "ConfigChange" | "PreCompact" => decision["decision"] == "block",
+        _ => false,
+    }
+}
+
 fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
     let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
     match subtype {
@@ -981,6 +1069,11 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                 let _ = events.send(AgentEvent::Status {
                     status: RunStatus::Running,
                 });
+            }
+        }
+        "hook_started" | "hook_progress" | "hook_response" => {
+            if let Some(event) = hook_event(value, subtype, &lock(state)) {
+                let _ = events.send(event);
             }
         }
         "task_started" | "task_progress" | "task_notification" => {
@@ -1898,6 +1991,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_hook_lifecycle_stream_json() {
+        let (events, state) = replay(include_str!("../../tests/fixtures/claude/hooks.jsonl"));
+        let hooks = events.iter().filter_map(|event| match event {
+            AgentEvent::Item { item_id, phase, kind: ItemKind::Hook { event, label, status },
+                text, exit_code, .. } => Some((item_id.as_str(), *phase, event.as_str(),
+                    label.as_str(), *status, text.as_str(), *exit_code)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(hooks.len(), 6);
+        assert_eq!(hooks[0], ("claude-hook:start", ItemPhase::Started, "SessionStart",
+            "SessionStart:startup", HookStatus::Running, "", None));
+        assert_eq!(hooks[1], ("claude-hook:start", ItemPhase::Updated, "SessionStart",
+            "SessionStart:startup", HookStatus::Running, "setting up", None));
+        assert_eq!(hooks[2], ("claude-hook:start", ItemPhase::Completed, "SessionStart",
+            "SessionStart:startup", HookStatus::Succeeded, "ready", Some(0)));
+        assert_eq!(hooks[3], ("claude-hook:input", ItemPhase::Completed, "UserPromptSubmit",
+            "UserPromptSubmit", HookStatus::Blocked, "hook-block", Some(2)));
+        assert_eq!(hooks[4].4, HookStatus::Failed);
+        assert_eq!(hooks[5].4, HookStatus::Blocked);
+        assert_eq!(lock(&state).unknown.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn replays_hook_rows_from_saved_events() {
+        use crate::agent::{ThreadEvent, ThreadId};
+        use crate::session::TurnItem;
+        let home = tempfile::tempdir().unwrap();
+        let (mut events, _) = replay(include_str!("../../tests/fixtures/claude/hooks.jsonl"));
+        let start = events.iter().position(|event| matches!(event, AgentEvent::Started { .. })).unwrap();
+        events.insert(start + 1, AgentEvent::TurnStarted { turn_id: "turn".into() });
+        let thread = ThreadId("hook-replay".into());
+        for (index, event) in events.into_iter().enumerate() {
+            let seq = index as u64 + 1;
+            crate::event_replay::append(home.path(), &ThreadEvent {
+                thread_id: thread.clone(), seq, at_ms: seq, event,
+            }).unwrap();
+        }
+        let session = crate::event_replay::replay(home.path(), &thread.0).unwrap();
+        assert_eq!(session.turns.len(), 1);
+        let runs = session.turns.iter().flat_map(|turn| &turn.items).filter_map(|item| {
+            let TurnItem::Hook(run) = item else { return None };
+            Some(run)
+        }).collect::<Vec<_>>();
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].event, "SessionStart");
+        assert_eq!(runs[0].label, "SessionStart:startup");
+        assert_eq!(runs[0].output, "ready");
+        assert_eq!(runs[0].exit_code, Some(0));
+        assert_eq!(runs[1].status, HookStatus::Blocked);
+        assert_eq!(runs[1].output, "hook-block");
+        assert_eq!(runs[2].status, HookStatus::Failed);
+    }
+
+    #[test]
     fn maps_claude_agent_tasks_but_ignores_bash_tasks() {
         let lines = r#"{"type":"system","subtype":"init","session_id":"s","model":"claude-sonnet"}
 {"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"agent-call","name":"Agent","input":{"description":"Inspect UI","prompt":"inspect"}}]}}
@@ -1989,6 +2136,7 @@ mod tests {
             "stream-json".into(),
             "--verbose".into(),
             "--include-partial-messages".into(),
+        "--include-hook-events".into(),
             "--permission-prompt-tool".into(),
             "stdio".into(),
         ]));

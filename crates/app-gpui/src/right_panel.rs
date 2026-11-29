@@ -13,6 +13,8 @@ use hisyocode_core::{
     agent::location::Location,
     file_view, project_files, project_ports,
     session::{Session, Timestamp, TurnItem},
+    session_hooks::{self, Hook},
+    session_prompts::{self, Prompts},
     subagents::{self, agy},
     terminal::ProjectDirectory,
     thread_details::{self, ArtifactSource},
@@ -29,7 +31,7 @@ use crate::ui::{icon_button, ButtonVariant, Icon};
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-const TABS: [(PanelTab, &str); 8] = [
+const TABS: [(PanelTab, &str); 10] = [
     (PanelTab::Files, "ファイル"),
     (PanelTab::Diff, "差分"),
     (PanelTab::Browser, "ブラウザ"),
@@ -38,6 +40,8 @@ const TABS: [(PanelTab, &str); 8] = [
     (PanelTab::Issue, "Issue"),
     (PanelTab::Pull, "PR"),
     (PanelTab::Actions, "Actions"),
+    (PanelTab::Hooks, "フック"),
+    (PanelTab::Prompts, "プロンプト"),
 ];
 
 #[derive(Default)]
@@ -49,6 +53,33 @@ pub(super) struct RightPanel {
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
+    hooks: HookPanel,
+    prompts: PromptPanel,
+}
+
+#[derive(Default)]
+struct PromptPanel {
+    source: Option<session_prompts::Query>,
+    reader: Option<session_prompts::Reader>,
+    checked_at: Option<Instant>,
+    reading: bool,
+    data: Prompts,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HookSource {
+    thread: String,
+    provider: session_hooks::Provider,
+    location: Location,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct HookPanel {
+    source: Option<HookSource>,
+    reader: Option<session_hooks::Reader>,
+    reading: bool,
+    rows: Vec<Hook>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -143,6 +174,8 @@ impl RootView {
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
+            PanelTab::Hooks => self.render_hooks_tab(theme),
+            PanelTab::Prompts => self.render_prompts_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
         };
@@ -225,6 +258,169 @@ impl RootView {
         } else {
             self.list.selected_session()
         }
+    }
+
+    fn hook_source(&self) -> Option<HookSource> {
+        if self.panel_tab() != Some(PanelTab::Hooks) || self.selected_remote().is_some() {
+            return None;
+        }
+        let session = self.panel_session()?;
+        Some(HookSource {
+            thread: session.id.0.clone(),
+            provider: session_hooks::Provider::for_agent(&session.agent)?,
+            location: self.live.session_location(session),
+            cwd: session.cwd.clone(),
+        })
+    }
+
+    pub(super) fn sync_session_hooks(&mut self, cx: &mut Context<Self>) {
+        let source = self.hook_source();
+        let state = &mut self.right_panel.hooks;
+        if state.source == source {
+            return;
+        }
+        state.rows.clear();
+        if state.reading {
+            // Retry for the current selection once the cache returns.
+            state.source = None;
+            return;
+        }
+        state.source = source.clone();
+        let Some(source) = source else { return };
+        let mut reader = state.reader.take().unwrap_or_default();
+        state.reading = true;
+        cx.spawn(async move |view, cx| {
+            let query = source.clone();
+            let (reader, rows) = cx.background_executor().spawn(async move {
+                let rows = reader.read(query.provider, &query.location, query.cwd.as_deref());
+                (reader, rows)
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                let current = root.hook_source();
+                let state = &mut root.right_panel.hooks;
+                state.reader = Some(reader);
+                state.reading = false;
+                if current.as_ref() == Some(&source) {
+                    state.source = current;
+                    state.rows = rows;
+                    cx.notify();
+                } else {
+                    root.sync_session_hooks(cx);
+                }
+            });
+        }).detach();
+    }
+
+    fn render_hooks_tab(&self, theme: Theme) -> AnyElement {
+        panel_scroll("session-hooks").children(self.right_panel.hooks.rows.iter()
+            .enumerate().map(|(index, hook)| {
+                let heading = match &hook.matcher {
+                    Some(matcher) => format!("{} · {}", hook.event, matcher),
+                    None => hook.event.clone(),
+                };
+                let action = hook.action.lines().next().unwrap_or_default();
+                let action = hisyocode_core::agent::bound(action, 160);
+                let source = hook.source.to_string_lossy().into_owned();
+                div()
+                    .id(("session-hook", index))
+                    .flex_shrink_0()
+                    .py_1()
+                    .text_size(crate::theme::TEXT_XS)
+                    .child(single_line(heading).text_color(rgb(theme.fg[0])))
+                    .child(single_line(action).text_color(rgb(theme.fg[1])))
+                    .child(single_line(source.clone()).text_color(rgb(theme.fg[1])))
+                    .tooltip(crate::theme::tooltip(format!("{}\n{}", hook.action, source)))
+            }))
+            .into_any_element()
+    }
+
+    fn prompt_source(&self) -> Option<session_prompts::Query> {
+        if self.panel_tab() != Some(PanelTab::Prompts) || self.selected_remote().is_some()
+            || self.displaying_hermes()
+        {
+            return None;
+        }
+        let session = self.panel_session()?;
+        let info = self.live.thread_info(&session.id.0);
+        Some(session_prompts::Query {
+            provider: session_prompts::Query::provider(&session.agent)?,
+            location: self.live.session_location(session),
+            cwd: session.cwd.clone(),
+            thread: info.map_or_else(|| session.id.0.clone(), |info| info.thread_id.0.clone()),
+            native_id: info.and_then(|info| info.native_session_id.clone()),
+        })
+    }
+
+    pub(super) fn sync_session_prompts(&mut self, cx: &mut Context<Self>) {
+        let source = self.prompt_source();
+        let state = &mut self.right_panel.prompts;
+        if state.source != source {
+            state.source = source.clone();
+            state.checked_at = None;
+            state.data = Prompts::default();
+        }
+        if state.reading || state.checked_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        let Some(source) = source else { return };
+        let home = self.term_base.clone();
+        let mut reader = state.reader.take().unwrap_or_default();
+        state.reading = true;
+        cx.spawn(async move |view, cx| {
+            let query = source.clone();
+            let (reader, data) = cx.background_executor().spawn(async move {
+                let home = home.unwrap_or_else(hisyocode_core::sys::home_dir);
+                let data = reader.read(&home, &query);
+                (reader, data)
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                let current = root.prompt_source();
+                let state = &mut root.right_panel.prompts;
+                state.reader = Some(reader);
+                state.reading = false;
+                if current.as_ref() != Some(&source) {
+                    root.sync_session_prompts(cx);
+                    return;
+                }
+                state.checked_at = Some(Instant::now());
+                if state.data != data {
+                    state.data = data;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = panel_scroll("session-prompts").gap_1();
+        let Some(thread) = self.displayed_key() else { return body.into_any_element() };
+        let data = &self.right_panel.prompts.data;
+        if !data.instructions.is_empty() {
+            body = body.child(prompt_heading("prompt-instructions", "指示ファイル", theme));
+            for file in data.instructions.iter() {
+                let key = (thread.clone(), format!("prompt-file:{}", file.source));
+                body = body.child(prompt_row(
+                    key, file.source.clone(), std::iter::once(file.text.as_ref()),
+                    "prompt-file", self, theme, cx,
+                ));
+            }
+        }
+        if !data.turns.is_empty() {
+            body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
+            for turn in data.turns.iter() {
+                let key = (thread.clone(), format!("prompt-turn:{}", turn.number));
+                let mut title = format!("ターン {}", turn.number);
+                if let Some(at) = &turn.timestamp {
+                    title.push_str(" · ");
+                    title.push_str(&at.replace('T', " "));
+                }
+                body = body.child(prompt_row(
+                    key, title, turn.context.iter().map(String::as_str), "prompt-turn",
+                    self, theme, cx,
+                ));
+            }
+        }
+        body.into_any_element()
     }
 
     fn agy_source(&self) -> Option<AgySource> {
@@ -771,7 +967,7 @@ impl RootView {
                             .child(report.summary.clone()),
                     )
                 });
-            rows = rows.child(expandable_subagent(row, key, cx));
+            rows = rows.child(expandable_panel_row(row, key, cx));
         }
         let parent_running = panel.thread_info(&parent.id.0).is_some_and(|info| matches!(
             info.status,
@@ -795,10 +991,44 @@ impl RootView {
             .when(expanded, |row| {
                 row.child(agy_subagent_detail(child, self.sidebar.now_ms, theme))
             });
-            rows = rows.child(expandable_subagent(row, key, cx));
+            rows = rows.child(expandable_panel_row(row, key, cx));
         }
         rows.into_any_element()
     }
+}
+
+fn prompt_heading(id: &'static str, title: &'static str, theme: Theme) -> gpui::Div {
+    div().debug_selector(move || id.into())
+        .flex_shrink_0().mt_2().text_size(crate::theme::TEXT_XS)
+        .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(theme.fg[1]))
+        .child(title)
+}
+
+fn prompt_row<'a>(
+    key: (ThreadKey, String),
+    title: String,
+    text: impl IntoIterator<Item = &'a str>,
+    selector: &'static str,
+    root: &RootView,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> gpui::Div {
+    let open = root.right_panel.expanded.contains(&key);
+    let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+    let header = crate::ui::button_shell(gpui::SharedString::from(key.1.clone()), ButtonVariant::Ghost, false, true, theme)
+        .debug_selector(move || selector.into())
+        .w_full().min_w_0().justify_start().gap_1()
+        .child(crate::ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
+        .child(single_line(title.clone()).min_w_0().text_size(crate::theme::TEXT_XS))
+        .tooltip(crate::theme::tooltip(title));
+    div().flex().flex_col().flex_shrink_0().min_w_0()
+        .child(expandable_panel_row(header, key, cx))
+        .when(open, |row| row.child(
+            div().debug_selector(move || format!("{selector}-text"))
+                .flex().flex_col().gap_2().px_2().pb_2().min_w_0()
+                .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0]))
+                .children(text.into_iter().map(|part| div().min_w_0().child(part.to_owned()))),
+        ))
 }
 
 fn provider_status(status: subagents::Status) -> session_list::RowStatus {
@@ -810,7 +1040,7 @@ fn provider_status(status: subagents::Status) -> session_list::RowStatus {
     }
 }
 
-fn expandable_subagent(
+fn expandable_panel_row(
     row: gpui::Stateful<gpui::Div>,
     key: (ThreadKey, String),
     cx: &mut Context<RootView>,
@@ -1019,6 +1249,67 @@ mod tests {
     use crate::root::tests::{session, temp_home};
     use hisyocode_core::{event_replay, session::{AgentKind, TurnStatus}};
     use std::fs;
+
+    #[gpui::test]
+    fn prompts_tab_renders_and_expands_sections_for_the_selected_thread(cx: &mut gpui::TestAppContext) {
+        const ID: &str = "aab13313-1331-4a31-8133-aabbccddeeff";
+        let home = temp_home("session-prompts");
+        let project = home.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("CLAUDE.md"), "# Project instructions\nUse the fixture.").unwrap();
+        let logs = home.join(".claude/projects/fixture");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join(format!("{ID}.jsonl")), concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-11-28T12:01:00Z\",\"message\":{\"content\":\"typed question\"}}\n",
+            "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"injected context\"}}\n",
+        )).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut selected = session(ID, "Fixture", TurnStatus::Completed);
+            selected.agent = AgentKind::Claude;
+            selected.cwd = Some(project.clone());
+            let other = session("other", "Other", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![selected, other]);
+            root.term_base = Some(home.clone());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Hooks);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        draw(cx);
+        let tab = cx.debug_bounds("right-panel-tab-9").unwrap().center();
+        cx.simulate_click(tab, gpui::Modifiers::default());
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("prompt-instructions").is_some());
+        assert!(cx.debug_bounds("prompt-turns").is_some());
+        for (header, body) in [("prompt-file", "prompt-file-text"), ("prompt-turn", "prompt-turn-text")] {
+            assert!(cx.debug_bounds(body).is_none());
+            let row = cx.debug_bounds(header).unwrap().center();
+            cx.simulate_click(row, gpui::Modifiers::default());
+            draw(cx);
+            assert!(cx.debug_bounds(body).is_some());
+        }
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.right_panel.prompts.data.turns[0].context, ["injected context"]);
+        });
+        view.update(cx, |root, cx| {
+            root.select_key(&ThreadKey("codex/other".into()));
+            assert_eq!(root.list.selected_session().unwrap().id.0, "other");
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.panel_tab(), Some(PanelTab::Prompts));
+            let data = &root.right_panel.prompts.data;
+            assert!(data.instructions.is_empty());
+            assert!(data.turns.is_empty());
+        });
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[gpui::test]
     fn agy_subagents_load_expand_and_refresh_for_the_selected_thread(cx: &mut gpui::TestAppContext) {

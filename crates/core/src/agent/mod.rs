@@ -197,8 +197,20 @@ pub enum ItemKind {
     FileChange,
     FileRead,
     ToolCall,
+    Hook { event: String, label: String, status: HookStatus },
     Plan,
     Other { name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookStatus {
+    Running,
+    Succeeded,
+    Blocked,
+    Failed,
+    Stopped,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -147,12 +147,43 @@ pub enum TurnItem {
         deletions: Option<u32>,
     },
     McpCall { server: String, tool: String },
+    Hook(HookRun),
     OtherTool { name: String },
     Plan { steps: Vec<PlanStep> },
     Subagent { child: SessionId },
     ProviderSubagent(crate::subagents::Report),
     Attachment { path: PathBuf },
     Error { class: ErrorClass, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRun {
+    pub event: String,
+    pub label: String,
+    pub status: crate::agent::HookStatus,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+impl HookRun {
+    pub fn heading(&self) -> String {
+        if self.label.is_empty() || self.label == self.event {
+            self.event.clone()
+        } else if let Some(detail) = self.label.strip_prefix(&self.event).and_then(|label| label.strip_prefix(':')) {
+            format!("{} · {detail}", self.event)
+        } else {
+            format!("{} · {}", self.event, self.label)
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let heading = self.heading();
+        if self.output.is_empty() {
+            heading
+        } else {
+            format!("{heading}\n{}", self.output)
+        }
+    }
 }
 
 /// コマンドの終わり方。未指定は実行中か、古い履歴で結果が分からないとき。
