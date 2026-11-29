@@ -366,7 +366,9 @@ fn append_turn_item<E: ParentElement>(
                 message.document.blocks.as_slice(),
                 [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
             ) && is_short_message(&message.source));
-            let editable = mine && !session.id.0.starts_with('@');
+            // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
+            let editable = mine && !session.id.0.starts_with('@')
+                && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
             body.child(message_bubble(
                 mine,
                 short,
