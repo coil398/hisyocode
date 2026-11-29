@@ -5597,7 +5597,7 @@ impl RootView {
         limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
         theme: Theme,
     ) -> Option<impl IntoElement> {
-        use hisyocode_core::usage::{format_context_tokens, format_usd};
+        use hisyocode_core::usage::{format_context_tokens, format_tokens, format_usd};
         let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
         let price = match remote {
             Some(_) => self.refresh.remote_price.as_ref().filter(|(priced, _)| *priced == key).and_then(|(_, price)| *price),
@@ -5605,8 +5605,9 @@ impl RootView {
         };
         let model = session.model.model.as_deref().filter(|model| !model.trim().is_empty());
         let max = crate::live::context_window_max(session.context.as_ref(), model).filter(|max| *max > 0);
+        let agy_usage = self.refresh.agy_usage_for(&key);
         let mut details = [
-            session_list::usage_text(session),
+            agy_usage.map_or_else(|| session_list::usage_text(session), session_list::token_usage_text),
             session.context.as_ref().map_or_else(String::new, |context| match max {
                 Some(max) => format!("使用 {} / 上限 {max}", context.used),
                 None => format!("使用 {}", context.used),
@@ -5627,13 +5628,16 @@ impl RootView {
             let context_label = max.map_or(used.clone(), |max| format!("{used} / {}", format_context_tokens(Some(max))));
             row = row.child(div().flex_shrink_0().child(context_label))
                 .children(self.render_context_usage_bar(session, remote, max, theme));
+        } else if let Some(usage) = agy_usage {
+            let total = usage.input.saturating_add(usage.cached_input).saturating_add(usage.output);
+            row = row.child(div().flex_shrink_0().child(format!("{} トークン", format_tokens(total))));
         }
         if let Some(price) = price {
-            row = row.when(session.context.is_some(), |row| row.child("·"))
+            row = row.when(session.context.is_some() || agy_usage.is_some(), |row| row.child("·"))
                 .child(div().flex_shrink_0().child(format_usd(price)));
         }
         let model = self.current_model_label();
-        let has_usage = session.context.is_some() || price.is_some();
+        let has_usage = session.context.is_some() || agy_usage.is_some() || price.is_some();
         if !has_usage && model.is_none() && details.is_empty() {
             return None;
         }
@@ -6561,22 +6565,6 @@ pub fn window_title(session_title: Option<&str>) -> String {
     }
 }
 
-pub fn usage_summary(sessions: &[Session]) -> String {
-    use hisyocode_core::usage::format_tokens;
-    let mut input = 0u64;
-    let mut cached = 0u64;
-    let mut output = 0u64;
-    for session in sessions {
-        input += session.usage.input;
-        cached += session.usage.cached_input;
-        output += session.usage.output;
-    }
-    format!(
-        "入力 {}・キャッシュ読込 {}・出力 {}（{} スレッド）",
-        format_tokens(input), format_tokens(cached), format_tokens(output), sessions.len()
-    )
-}
-
 pub fn usage_limited(session: &Session) -> bool {
     session.turns.iter().rev().any(|turn| {
         matches!(turn.status, TurnStatus::Failed(ErrorClass::UsageLimit))
@@ -7178,9 +7166,13 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
-                if root.usage_page.open && !root.settings.open && ticks % 2 == 0 {
+                if ticks % 2 == 0 && (root.usage_page.open
+                    || root.settings.open && root.settings.page() == crate::settings::Page::Data)
+                {
                     root.refresh_usage(cx);
-                    cx.notify();
+                    if root.usage_page.open {
+                        cx.notify();
+                    }
                 }
                 root.drive_hermes(cx);
                 if root.sync_webview_nav_updates() {
@@ -10310,7 +10302,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_summary_and_limit_and_folder_open() {
+    fn usage_limit_and_folder_open() {
         let mut limited = session_with_user("lim-1", "help");
         limited.turns[0].status = TurnStatus::Failed(ErrorClass::UsageLimit);
         limited.turns[0].items.push(TurnItem::Error {
@@ -10320,9 +10312,6 @@ mod tests {
         limited.usage.input = 10;
         limited.usage.output = 2;
         assert!(usage_limited(&limited));
-        let summary = usage_summary(std::slice::from_ref(&limited));
-        assert!(summary.contains("入力 10"), "{summary}");
-        assert!(summary.contains("出力 2"), "{summary}");
 
         let dir = std::env::temp_dir().join(format!(
             "hisyocode-open-{}-{}",

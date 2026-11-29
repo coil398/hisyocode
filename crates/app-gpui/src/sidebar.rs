@@ -289,7 +289,7 @@ impl Sidebar {
     pub fn delete(&mut self, sessions: &[Session], key: &ThreadKey) -> Result<(), String> {
         self.require(sessions, key)?;
         let undo = self.store.delete(key.clone(), self.now_ms);
-        self.commit(undo, PendingOp::Delete { key: key.clone() }, "削除（ログは残る）");
+        self.commit(undo, PendingOp::Delete { key: key.clone() }, "一覧から削除した");
         Ok(())
     }
 

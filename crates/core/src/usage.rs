@@ -7,20 +7,29 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub fn format_tokens(value: u64) -> String {
-    const UNITS: [&str; 4] = ["K", "M", "B", "T"];
+    const UNITS: [&str; 4] = ["k", "M", "B", "T"];
     if value < 1_000 {
         return value.to_string();
     }
     let mut scaled = value as f64 / 1_000.0;
     let mut unit = 0;
-    while scaled >= 999.5 && unit < UNITS.len() - 1 {
+    while scaled >= 999.95 && unit < UNITS.len() - 1 {
         scaled /= 1_000.0;
         unit += 1;
     }
-    let decimals = if scaled >= 100.0 { 0 } else if scaled >= 10.0 { 1 } else { 2 };
-    let rounded = format!("{scaled:.decimals$}");
-    let number = if decimals == 0 { &rounded } else { rounded.trim_end_matches('0').trim_end_matches('.') };
-    format!("{number}{}", UNITS[unit])
+    format!("{scaled:.1}{}", UNITS[unit])
+}
+
+pub fn format_exact_tokens(value: u64) -> String {
+    let digits = value.to_string();
+    let mut formatted = String::new();
+    for (index, digit) in digits.char_indices() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(digit);
+    }
+    formatted
 }
 
 pub fn format_context_tokens(value: Option<u64>) -> String {
@@ -489,7 +498,13 @@ mod tests {
     #[test]
     fn formats_tokens_and_context_like_t3() {
         assert_eq!(format_tokens(999), "999");
-        assert_eq!(format_tokens(999_999), "1M");
+        assert_eq!(format_tokens(1_000), "1.0k");
+        assert_eq!(format_tokens(34_923), "34.9k");
+        assert_eq!(format_tokens(999_949), "999.9k");
+        assert_eq!(format_tokens(999_950), "1.0M");
+        assert_eq!(format_tokens(7_703_719), "7.7M");
+        assert_eq!(format_exact_tokens(0), "0");
+        assert_eq!(format_exact_tokens(7_703_719), "7,703,719");
         assert_eq!(format_context_tokens(Some(9_500)), "9.5k");
         assert_eq!(format_context_tokens(Some(999_500)), "1m");
     }

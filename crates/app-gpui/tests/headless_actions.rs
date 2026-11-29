@@ -1310,7 +1310,7 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             seen.push(hisyocode::composer::permission_label(&model.current_permission()));
         }
         assert_eq!(seen, vec!["編集のみ自動", "フォルダ内自動", "確認なし", "毎回確認"]);
-        assert!(model.fill.status.clone().unwrap().contains("承認方法: 毎回確認（選択可 4 件: 毎回確認 / 編集のみ自動 / フォルダ内自動 / 確認なし）"));
+        assert_eq!(model.fill.status.as_deref(), Some("承認方法: 毎回確認"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model
             .list
@@ -1346,7 +1346,7 @@ fn gaps_key_list_and_repo_result_are_shown(cx: &mut TestAppContext) {
         model.dispatch("keys.reset").unwrap();
         assert_eq!(
             hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 0)[0],
-            "変更なし（既定のまま）"
+            "変更なし"
         );
 
         // 新規作成の結果が新規画面と結果の行に出る。

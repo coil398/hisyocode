@@ -746,11 +746,14 @@ impl RootView {
     }
 
     pub(super) fn usage_by_model_text(&self) -> String {
-        let mut rows = hisyocode_core::usage_dash::by_model(&self.list.sessions);
-        for row in &mut rows {
-            row.model = self.models.display_name_for_id(&row.model).to_owned();
+        let format = |summary: &hisyocode_core::usage_history::ModelSummary| hisyocode_core::usage_dash::format(summary, |model| {
+            self.models.display_name_for_id(model).to_owned()
+        });
+        if let Some(summary) = self.saved_usage_summary() {
+            format(summary)
+        } else {
+            format(&hisyocode_core::usage_dash::by_model(&self.list.sessions))
         }
-        hisyocode_core::usage_dash::format(&rows)
     }
 
     fn show_usage_by_model(&mut self) -> Result<(), String> {
@@ -843,23 +846,16 @@ impl RootView {
     pub fn permission_summary(&self) -> String {
         let allowed = self.composer_permissions();
         let names: Vec<&str> = allowed.iter().map(crate::composer::permission_label).collect();
-        let mut text = format!("選べる承認方法: {}", names.join(" / "));
-        if allowed.len() == 1 {
-            text.push_str("（このプロバイダーは毎回確認）");
-        }
-        text
+        format!("選べる承認方法: {}", names.join(" / "))
     }
 
     pub(crate) fn cycle_allowed_permission(&mut self) -> Result<(), String> {
         let allowed = self.composer_permissions();
         let mode = hisyocode_core::mode_filter::cycle(self.current_permission(), &allowed);
         self.set_composer_permission(mode);
-        let names: Vec<&str> = allowed.iter().map(crate::composer::permission_label).collect();
         self.fill.note(format!(
-            "承認方法: {}（選択可 {} 件: {}）",
+            "承認方法: {}",
             crate::composer::permission_label(&self.current_permission()),
-            allowed.len(),
-            names.join(" / ")
         ));
         Ok(())
     }

@@ -1,7 +1,7 @@
 //! 日別の使用量。ターンの累積スナップショットは、再生後の値を一度だけ集計する。
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +11,7 @@ use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent
 use crate::event_replay::{self, ThreadMeta};
 use crate::model_prefs::ModelPrefs;
 use crate::session::{Session, Timestamp, TokenUsage};
+use crate::subagents::agy;
 use crate::threads::ThreadKey;
 use crate::usage::{self, PriceSource, UsageQuote};
 
@@ -24,10 +25,82 @@ pub struct UsageRecord {
     reported: Option<f64>,
 }
 
+impl UsageRecord {
+    fn quote(
+        &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
+    ) -> Option<UsageQuote> {
+        let model = self.model.as_deref().unwrap_or("不明");
+        let tokens = self.cost_basis.as_ref().unwrap_or(&self.usage);
+        if is_agy(provider) {
+            let usd = usage::price_litellm(rates?, model, tokens)?;
+            return Some(UsageQuote { usd, source: PriceSource::Table });
+        }
+        usage::quote_usage(rates, model, tokens, tier, prefs, self.reported)
+    }
+}
+
 #[derive(Default)]
 pub struct ThreadUsage {
     pub records: Vec<UsageRecord>,
     pub limits: Option<UsageState>,
+}
+
+impl ThreadUsage {
+    pub fn tokens(&self) -> TokenUsage {
+        let mut tokens = TokenUsage::default();
+        for record in &self.records {
+            tokens.add(&record.usage);
+        }
+        tokens
+    }
+
+    pub fn totals(
+        &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
+    ) -> Totals {
+        let mut totals = Totals::default();
+        for record in &self.records {
+            totals.add(&record.usage, record.quote(provider, tier, prefs, rates));
+        }
+        totals
+    }
+}
+
+pub fn is_agy(provider: &str) -> bool {
+    matches!(provider, "agy" | "antigravity")
+}
+
+#[derive(Default)]
+pub struct AgyCache {
+    readers: BTreeMap<(PathBuf, Option<String>, String), agy::Reader>,
+}
+
+impl AgyCache {
+    pub fn read(&mut self, home: &Path, location: &Location, native_id: &str) -> Vec<UsageRecord> {
+        use std::collections::btree_map::Entry;
+        let distro = match location {
+            Location::Native => None,
+            Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
+        };
+        let reader = match self.readers.entry((home.to_owned(), distro, native_id.to_owned())) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => match agy::Reader::open_usage(home, location, native_id) {
+                Ok(reader) => entry.insert(reader),
+                Err(error) => {
+                    crate::dlog::err("agy.usage.open", &format!("conversation={native_id} {error}"));
+                    return Vec::new();
+                }
+            },
+        };
+        let mut records = Vec::new();
+        reader.read_usage(|step| records.push(UsageRecord {
+            at_ms: step.at_ms,
+            model: step.model.clone(),
+            usage: step.tokens.clone(),
+            cost_basis: None,
+            reported: None,
+        }));
+        records
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -210,6 +283,40 @@ pub struct UsageThread<'a> {
 }
 
 #[derive(Default)]
+pub struct ModelSummary {
+    pub total: Totals,
+    pub models: BTreeMap<String, Totals>,
+}
+
+impl ModelSummary {
+    pub fn collect<'a>(
+        threads: impl IntoIterator<Item = UsageThread<'a>>,
+        prefs: &ModelPrefs,
+        rates: Option<&Value>,
+    ) -> Self {
+        let mut summary = Self::default();
+        for thread in threads {
+            for record in &thread.usage.records {
+                let quote = record.quote(thread.provider, thread.tier, prefs, rates);
+                summary.add(record.model.as_deref(), &record.usage, quote);
+            }
+        }
+        summary
+    }
+
+    pub fn add(&mut self, model: Option<&str>, tokens: &TokenUsage, quote: Option<UsageQuote>) {
+        if *tokens == TokenUsage::default() && quote.is_none_or(|quote| quote.usd == 0.) {
+            return;
+        }
+        self.total.add(tokens, quote);
+        self.models
+            .entry(model.unwrap_or("不明").to_owned())
+            .or_default()
+            .add(tokens, quote);
+    }
+}
+
+#[derive(Default)]
 pub struct Day {
     pub index: i64,
     pub total: Totals,
@@ -260,14 +367,7 @@ impl UsageReport {
                     continue;
                 }
                 let model = record.model.as_deref().unwrap_or("不明");
-                let quote = usage::quote_usage(
-                    rates,
-                    model,
-                    record.cost_basis.as_ref().unwrap_or(&record.usage),
-                    thread.tier,
-                    prefs,
-                    record.reported,
-                );
+                let quote = record.quote(thread.provider, thread.tier, prefs, rates);
                 let day = &mut report.days[(day - start) as usize];
                 day.total.add(&record.usage, quote);
                 day.providers

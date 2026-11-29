@@ -421,7 +421,7 @@ impl RootView {
             )
             .child(panel_heading("開発サーバー", theme));
         if self.terminal_remote() {
-            rows = rows.child(panel_message("この PC のフォルダのみ対応", theme));
+            rows = rows.child(panel_message("この PC のスレッドを選ぶ", theme));
         } else if self.right_panel.port_project.is_some() {
             match &self.right_panel.ports {
                 None if self.right_panel.port_reading => {
