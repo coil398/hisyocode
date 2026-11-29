@@ -7918,7 +7918,7 @@ mod tests {
         let check_labels = |cx: &mut VisualTestContext, labels: &[(&str, bool)]| {
             let draw = |cx: &mut VisualTestContext, label: &str| cx.update(|window, app| {
                 *app.global_mut::<Labels>().0.get_mut(label).unwrap() = None;
-                window.draw(app).clear();
+                crate::ui_diagnostics::draw_for_bounds(window, app);
                 app.global::<Labels>().0[label].unwrap_or_else(|| panic!("{label} was not painted"))
             });
             for &(label, changes_color) in labels {
@@ -8018,7 +8018,7 @@ mod tests {
             });
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, app| window.draw(app).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(size(px(1000.), px(640.)));
         draw(cx);
 
@@ -8170,7 +8170,7 @@ mod tests {
             root.start_state_writer(home.clone());
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let click = |cx: &mut gpui::VisualTestContext, selector| {
             let point = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_click(point, gpui::Modifiers::default());
@@ -8227,7 +8227,7 @@ mod tests {
             })];
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(size(px(720.), px(560.)));
         view.update(cx, |root, cx| {
             root.list.selected_session_mut().unwrap().context = Some(ContextWindow {
@@ -9144,7 +9144,7 @@ mod tests {
             root.list.select(0);
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(size(px(900.), px(470.)));
         draw(cx);
         let assert_end = |cx: &mut gpui::VisualTestContext| {
@@ -9276,7 +9276,7 @@ mod tests {
     }
 
     fn draw_work_log_test(cx: &mut gpui::VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
     }
 
     fn complete_work_log_test_turn(view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext) {
@@ -9443,7 +9443,7 @@ mod tests {
             root.list.select(0);
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(size(px(960.), px(720.)));
         draw(cx);
         assert!(cx.debug_bounds("tool-row").is_none());
@@ -9570,7 +9570,7 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(960.), px(720.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let viewport = cx.debug_bounds("transcript-code").unwrap();
         let content = cx.debug_bounds("transcript-code-text").unwrap();
         let before = view.read_with(cx, |root, _| root.detail_scroll.offset());
@@ -9581,7 +9581,7 @@ mod tests {
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(-90.), px(0.))),
             ..Default::default()
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("transcript-code-text").unwrap().left() < content.left());
         assert_eq!(view.read_with(cx, |root, _| root.detail_scroll.offset()), before);
 
@@ -9590,7 +9590,7 @@ mod tests {
                 root.set_text_size(setting).unwrap();
                 cx.notify();
             });
-            cx.update(|window, cx| window.draw(cx).clear());
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
             let scaled = cx.debug_bounds("transcript-code-text").unwrap();
             assert!((scaled.size.height - content.size.height * factor).abs() <= px(1.));
         }
@@ -9963,7 +9963,7 @@ mod tests {
             root.sidebar.store.archive(ThreadKey("codex/new".into()), 3);
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
             let point = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_mouse_move(point, None, gpui::Modifiers::default());
@@ -10051,7 +10051,7 @@ mod tests {
             root.sidebar.store.archive(ThreadKey("codex/archived".into()), 1);
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let inside_sidebar = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
             let item = cx.debug_bounds(selector).unwrap();
             let viewport = view.read_with(cx, |root, _| root.sidebar_scroll.bounds());
@@ -10369,7 +10369,7 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(960.), px(720.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         for section in [
             "section-workspace:1", "section-workspace:1/working", "section-workspace:1/active",
             "section-workspace:2",
@@ -10393,14 +10393,14 @@ mod tests {
 
         let heading = cx.debug_bounds("section-workspace:2").unwrap().center();
         cx.simulate_mouse_move(heading, None, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let menu = cx.debug_bounds("workspace-edit-2").unwrap().center();
         cx.simulate_mouse_move(menu, None, gpui::Modifiers::default());
         cx.simulate_click(menu, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let remove = cx.debug_bounds("workspace-remove").unwrap().center();
         cx.simulate_click(remove, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         view.read_with(cx, |root, _| {
             assert!(root.workspaces.get(2).is_none());
             assert!(root.workspaces.get(1).is_some());

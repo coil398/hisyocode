@@ -1635,7 +1635,7 @@ mod queue_tests {
         // Queue progress does not depend on completion of the UI live snapshot.
         root.refresh.live_busy = true;
         let (view, cx) = cx.add_window_view(|_, _| root);
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         draw(cx);
         view.update(cx, |root, cx| {
             assert_eq!(root.detail_list_key.as_ref(), Some(&key));
@@ -1684,7 +1684,7 @@ mod queue_tests {
             assert_eq!(root.live.thread_info(&thread.0).unwrap().status, SessionStatus::Running);
             root.flush_queue_background(cx);
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("pending-user-message").is_some());
         view.update(cx, |root, _| {
             wait_agent_jobs(root);
@@ -2038,7 +2038,7 @@ mod queue_tests {
             assert!(root.composer.attachments.is_empty());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("pending-user-message").is_some());
         view.update(cx, |root, cx| {
             wait_agent_jobs(root);
@@ -2049,7 +2049,7 @@ mod queue_tests {
             assert!(!root.poll_agent_jobs());
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("conversation-error-close").is_some());
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -2104,7 +2104,9 @@ mod owned_watch_tests {
             root.composer.set_draft(text);
             cx.notify();
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        draw(cx);
+        cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds("user-message-bubble").is_none());
 
@@ -2134,6 +2136,7 @@ mod owned_watch_tests {
                 root.poll_agent_jobs();
                 root.poll_owned_list(cx);
             });
+            cx.run_until_parked();
             draw(cx);
         }
         let confirmed_bounds = cx.debug_bounds("user-message-bubble").unwrap();

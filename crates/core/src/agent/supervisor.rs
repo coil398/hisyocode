@@ -1843,7 +1843,7 @@ mod tests {
         for (location, raw, expected) in cases {
             params.location = location;
             let error = AgentError::Io { message: raw.into() }.for_launch(&provider, &params);
-            assert_eq!(error.to_string(), format!("{expected}\nio: {raw}"));
+            assert_eq!(error.to_string(), format!("{expected}\n{raw}"));
         }
     }
 

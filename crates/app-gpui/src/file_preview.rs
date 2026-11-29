@@ -599,13 +599,13 @@ mod tests {
             root
         });
         cx.simulate_resize(gpui::size(px(1200.), px(800.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let click = |cx: &mut gpui::VisualTestContext, selector| {
             let position = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_click(position, gpui::Modifiers::default());
-            cx.update(|window, cx| window.draw(cx).clear());
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
         };
         let active = |cx: &gpui::VisualTestContext| {
             view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone()))
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(open_tabs(cx), 1);
 
         cx.simulate_resize(gpui::size(px(1300.), px(800.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         click(cx, "conversation-tab");
         assert!(active(cx).is_none());
         let restored_detail = cx.debug_bounds("detail").unwrap();
@@ -639,14 +639,14 @@ mod tests {
         assert_eq!(active(cx).as_ref(), Some(&first));
 
         cx.simulate_keystrokes("escape");
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(active(cx).is_none());
         assert_eq!(open_tabs(cx), 1);
 
         cx.simulate_keystrokes("ctrl-tab");
         assert_eq!(active(cx).as_ref(), Some(&first));
         cx.simulate_keystrokes("ctrl-w");
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(active(cx).is_none());
         assert_eq!(open_tabs(cx), 0);
 
@@ -666,7 +666,7 @@ mod tests {
                 root.select_key(&ThreadKey::of(&root.list.sessions[index]));
                 cx.notify();
             });
-            cx.update(|window, cx| window.draw(cx).clear());
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
             if index == 1 {
                 assert!(active(cx).is_none());
                 assert_eq!(open_tabs(cx), 0);
@@ -678,13 +678,13 @@ mod tests {
         let position = cx.debug_bounds("file-tab-0").unwrap().center();
         cx.simulate_mouse_down(position, MouseButton::Middle, gpui::Modifiers::default());
         cx.simulate_mouse_up(position, MouseButton::Middle, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(active(cx).as_ref(), Some(&second));
         assert_eq!(open_tabs(cx), 1);
 
         let position = cx.debug_bounds("file-tab-0").unwrap().center();
         cx.simulate_event(gpui::MouseMoveEvent { position, ..Default::default() });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         click(cx, "file-tab-close-0");
         assert!(active(cx).is_none());
         assert_eq!(open_tabs(cx), 0);

@@ -1277,7 +1277,7 @@ mod tests {
             root.show_panel_tab(PanelTab::Hooks);
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(gpui::size(px(1200.), px(720.)));
         draw(cx);
         let tab = cx.debug_bounds("right-panel-tab-9").unwrap().center();

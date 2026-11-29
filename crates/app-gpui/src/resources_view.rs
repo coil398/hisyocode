@@ -779,7 +779,7 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(720.), px(480.)));
-        let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let move_to = |cx: &mut VisualTestContext, position| {
             cx.simulate_mouse_move(position, None, Modifiers::default());
             draw(cx);
