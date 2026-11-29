@@ -769,7 +769,7 @@ impl RootView {
     }
 }
 
-fn folder_name(path: &str) -> String {
+pub(super) fn folder_name(path: &str) -> String {
     path.trim_end_matches(['/', '\\'])
         .rsplit(['/', '\\'])
         .next()

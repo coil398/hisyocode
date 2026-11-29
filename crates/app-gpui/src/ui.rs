@@ -52,6 +52,7 @@ lucide_icons! {
     Eye => "eye",
     EyeOff => "eye-off",
     FileDiff => "file-diff",
+    Folder => "folder",
     GitBranch => "git-branch",
     Globe => "globe",
     Info => "info",
