@@ -11,6 +11,7 @@ use hisyocode_core::session::{
     AgentKind, ApprovalKind, ErrorClass, PlanStep, Session,
     Turn, TurnItem, TurnStatus,
 };
+use crate::root::live_duration::{self, LiveDurations};
 
 pub fn load_sessions() -> Vec<Session> {
     load_list().sessions
@@ -180,12 +181,13 @@ pub(crate) fn session_detail(
     work_logs: Option<&WorkLogs>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
+    live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
     let rows = transcript_rows(session, expand_all, find_hit, work_logs);
     session_detail_header(session, sessions, cx).child(render_rows(
         session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
-        markdown_cache, &[], cx,
+        markdown_cache, &[], live_durations, cx,
     ))
 }
 
@@ -283,6 +285,7 @@ pub(crate) fn render_rows(
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     pending: &[crate::root::PendingPrompt],
+    live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -337,7 +340,7 @@ pub(crate) fn render_rows(
                 ))
             }
             TranscriptRow::WorkLog { key, turn, range, open } => {
-                div().child(work_log_header(*key, &session.turns[*turn], range.clone(), *open, theme, cx))
+                div().child(work_log_header(*key, &session.turns[*turn], range.clone(), *open, theme, live_durations, cx))
             }
             TranscriptRow::WorkMore { key, hidden } => {
                 let key = *key;
@@ -813,6 +816,7 @@ fn work_log_header(
     range: Range<usize>,
     open: bool,
     theme: crate::theme::Theme,
+    live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Stateful<gpui::Div> {
     let active = turn.status.is_active();
@@ -850,14 +854,20 @@ fn work_log_header(
     if failed > 0 {
         summary.push(format!("失敗 {failed} 件"));
     }
-    if let Some((start, end)) = turn.started_at.zip(turn.completed_at.or_else(|| active.then(crate::sidebar::now_ms))) {
+    if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
         summary.push(tool_view::elapsed_text(start, end));
     }
+    let color = if failed > 0 { theme.danger } else { theme.fg[1] };
     disclosure(
         format!("work-log-{}", key.element_id()), open, "", title, summary.join(" · "),
-        if failed > 0 { theme.danger } else { theme.fg[1] }, theme, cx,
+        color, theme, cx,
         move |root| root.toggle_work_log(key, open),
     )
+    .when_some(turn.started_at.filter(|_| active && turn.completed_at.is_none()), |row, start| {
+        row.child(div().flex().items_center().gap_1().flex_shrink_0().text_color(rgb(color))
+            .when(failed > 0, |summary| summary.child("·"))
+            .child(live_duration::label(live_durations, start, live_duration::Format::Clock)))
+    })
 }
 
 fn reasoning_block_heading(active: bool) -> &'static str {
@@ -905,6 +915,10 @@ fn reasoning_block(
 pub(crate) fn session_activity(session: &Session) -> Option<tool_view::Activity<'_>> {
     let turn = session.turns.last().filter(|turn| turn.status.is_active())?;
     tool_view::current_activity(turn, 0..turn.items.len())
+}
+
+pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
+    session.turns.last().filter(|turn| turn.status.is_active())?.started_at
 }
 
 fn tool_kind(item: &TurnItem) -> Option<(&'static str, &'static str)> {

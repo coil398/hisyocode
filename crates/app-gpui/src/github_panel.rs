@@ -709,7 +709,7 @@ impl RootView {
                         false,
                         cx,
                     )
-                    .child(run_summary(run, self.sidebar.now_ms, theme))
+                    .child(run_summary(run, self, theme))
                 })),
             Data::Issue(issue) => {
                 let target = repo.clone();
@@ -891,7 +891,7 @@ impl RootView {
                         ),
                         theme,
                     ))
-                    .child(run_summary(run, self.sidebar.now_ms, theme))
+                    .child(run_summary(run, self, theme))
                     .child(
                         actions()
                             .child(browser(run_item, theme, cx))
@@ -1114,11 +1114,16 @@ fn run_state<'a>(status: &'a str, conclusion: &'a str) -> (&'a str, CheckState) 
     }
 }
 
-fn run_summary(run: &Run, now_ms: u64, theme: Theme) -> Div {
+fn run_summary(run: &Run, root: &RootView, theme: Theme) -> Div {
     let (label, state) = run_state(&run.status, &run.conclusion);
     let (symbol, color, _) = check_style(state, theme);
+    if let Some(start) = run.started_at_ms().filter(|_| run.status == "in_progress") {
+        return div().flex().items_center().gap_1().text_color(rgb(color))
+            .child(format!("{symbol} {label} ·"))
+            .child(root.elapsed_label(start, super::live_duration::Format::Minutes));
+    }
     let elapsed = run
-        .elapsed_seconds(now_ms)
+        .elapsed_seconds(root.sidebar.now_ms)
         .map_or("—".into(), |s| format!("{}分{:02}秒", s / 60, s % 60));
     div()
         .text_color(rgb(color))

@@ -10,6 +10,11 @@ thread_local! {
     static UI: RefCell<Weak<Monitor>> = const { RefCell::new(Weak::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROOT_RENDER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Monitor {
     state: Mutex<Heartbeat>,
     log: mpsc::SyncSender<Record>,
@@ -132,6 +137,10 @@ struct ActiveSpan {
 }
 
 pub(crate) fn span(name: &'static str) -> Span {
+    #[cfg(test)]
+    if name == "render.root" {
+        ROOT_RENDER_COUNT.set(ROOT_RENDER_COUNT.get() + 1);
+    }
     Span(UI.with(|ui| {
         let monitor = ui.borrow().upgrade()?;
         let previous = std::mem::replace(&mut monitor.state.lock().unwrap().span, name);
