@@ -5,7 +5,7 @@ use hisyocode_core::model_catalog::ModelState;
 
 use super::*;
 
-use crate::composer::permission_description;
+use crate::composer::{permission_description, permission_label};
 
 fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoElement {
     let special = |level: &str| matches!(level, "max" | "ultra" | "ultracode" | "default");
@@ -188,7 +188,8 @@ impl RootView {
         let model_width =
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
-        let label_width = text_width(crate::composer::permission_label(&permission), window) + 38.;
+        let label = permission_label(provider.as_ref().map(ProviderId::as_str), &permission);
+        let label_width = text_width(label, window) + 38.;
         let permission_display = footer_permission_display(
             width - base_width - model_width,
             label_width,
@@ -415,7 +416,9 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let permission = self.current_permission();
-        let label = crate::composer::permission_label(&permission);
+        let provider = self.composer_provider();
+        let provider = provider.as_ref().map(ProviderId::as_str);
+        let label = permission_label(provider, &permission);
         let glyph = if menu == ComposerMenu::Overflow { Icon::Ellipsis } else { permission_icon(&permission) };
         div()
             .relative()
@@ -424,7 +427,7 @@ impl RootView {
                 icon_button(
                     "composer-approval",
                     glyph,
-                    format!("承認方法 · {label}"),
+                    format!("承認方法 · {label}\n{}", permission_description(provider, &permission)),
                     ButtonVariant::Ghost, self.composer_menu == Some(menu), true, theme,
                 )
                 .debug_selector(|| "composer-approval".into())
@@ -449,13 +452,15 @@ impl RootView {
     fn render_permission_section(&self, details: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let current = self.current_permission();
+        let provider = self.composer_provider();
+        let provider = provider.as_ref().map(ProviderId::as_str);
         let can_change = self.can_change_permission();
         let modes = self.composer_permissions();
         let focused_mode = (self.picker.focus == PickerFocus::Permissions)
             .then(|| modes.get(self.picker.permission_highlight))
             .flatten()
             .unwrap_or(&current);
-        let active_description = permission_description(focused_mode);
+        let active_description = permission_description(provider, focused_mode);
         if details {
             return div()
                 .flex()
@@ -467,8 +472,8 @@ impl RootView {
                     let selected = mode == current;
                     let focused = self.picker.focus == PickerFocus::Permissions
                         && self.picker.permission_highlight == index;
-                    let label = crate::composer::permission_label(&mode);
-                    let description = permission_description(&mode);
+                    let label = permission_label(provider, &mode);
+                    let description = permission_description(provider, &mode);
                     let glyph = permission_icon(&mode);
                     div()
                         .id(("permission", index))
@@ -565,17 +570,17 @@ impl RootView {
                     ),
             )
             .child(
-                div().flex().w_full().min_w_0().gap_1().children(
+                div().flex().flex_wrap().w_full().min_w_0().gap_1().children(
                     modes.into_iter().enumerate().map(|(index, mode)| {
                         let selected = mode == current;
                         let focused = self.picker.focus == PickerFocus::Permissions
                             && self.picker.permission_highlight == index;
-                        let label = crate::composer::permission_label(&mode);
+                        let label = permission_label(provider, &mode);
                         div()
                             .id(("permission", index))
                             .debug_selector(move || format!("permission-option-{index}"))
                             .h(px(28.))
-                            .flex_1()
+                            .flex_grow()
                             .min_w_0()
                             .px_2()
                             .rounded(crate::theme::R_SM)
@@ -604,6 +609,7 @@ impl RootView {
                             })
                             // 文字の大きさはラベルに付ける。hover の文字色指定で行の文字設定が外れても崩れない。
                             .child(crate::theme::single_line(label.to_owned()).text_size(crate::theme::TEXT_XS))
+                            .tooltip(crate::theme::tooltip(permission_description(provider, &mode)))
                             .when(can_change, |row| {
                                 row.cursor_pointer()
                                     .hover(|style| {

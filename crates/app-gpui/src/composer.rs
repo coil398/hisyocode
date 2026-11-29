@@ -185,10 +185,6 @@ impl Composer {
         self.model = model;
     }
 
-    pub fn permission_label(&self) -> &'static str {
-        permission_label(&self.permission)
-    }
-
     pub fn model_line(&self) -> String {
         let model = self.model.as_deref().unwrap_or("既定");
         match &self.effort {
@@ -542,21 +538,31 @@ fn append_paths<'a>(out: &mut String, header: &str, items: impl Iterator<Item = 
     }
 }
 
-pub(crate) fn permission_description(mode: &PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Supervised => "編集もコマンドも毎回確認",
-        PermissionMode::AutoEdits => "ファイルの編集は自動、コマンドは確認",
-        PermissionMode::Auto => "危ない操作だけ確認し、ほかは自動で進める",
-        PermissionMode::FullAccess => "すべての操作を確認なしで実行",
-    }
+pub(crate) fn permission_description(provider: Option<&str>, mode: &PermissionMode) -> &'static str {
+    permission_text(provider, mode).1
 }
 
-pub fn permission_label(mode: &PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Supervised => "毎回確認",
-        PermissionMode::AutoEdits => "編集のみ自動",
-        PermissionMode::Auto => "自動判定",
-        PermissionMode::FullAccess => "確認なし",
+pub fn permission_label(provider: Option<&str>, mode: &PermissionMode) -> &'static str {
+    permission_text(provider, mode).0
+}
+
+fn permission_text(provider: Option<&str>, mode: &PermissionMode) -> (&'static str, &'static str) {
+    use PermissionMode::*;
+
+    match (provider, mode) {
+        (Some("claude" | "agy"), Supervised) => ("Default", "承認が必要な操作を確認"),
+        (Some("claude" | "agy"), AutoEdits) => ("Accept edits", "ファイル編集は自動で許可、ほかは都度確認"),
+        (Some("claude" | "agy"), Auto) => ("Auto", "危険な操作だけ確認し、ほかは自動で進める"),
+        (Some("claude"), FullAccess) => ("Bypass permissions", "Claude Code の承認確認を省く"),
+        (Some("agy"), FullAccess) => ("Bypass", "許可できる承認要求にアプリが自動で応答"),
+        (Some("codex"), Supervised) => ("Read Only", "読み取りだけ。編集とネットは確認"),
+        (Some("codex"), AutoEdits) => ("Default", "作業フォルダ内で編集と実行。範囲外の編集とネットは確認"),
+        (Some("codex"), Auto) => ("Default（承認なし）", "作業フォルダ内で編集と実行。範囲外の編集とネットは制限"),
+        (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
+        (_, Supervised) => ("毎回確認", "編集もコマンドも毎回確認"),
+        (_, AutoEdits) => ("編集のみ自動", "ファイルの編集は自動、コマンドは確認"),
+        (_, Auto) => ("自動判定", "危ない操作だけ確認し、ほかは自動で進める"),
+        (_, FullAccess) => ("確認なし", "すべての操作を確認なしで実行"),
     }
 }
 
@@ -645,7 +651,7 @@ mod tests {
     #[test]
     fn cycles_permission_and_effort() {
         let mut composer = Composer::new();
-        assert_eq!(composer.permission_label(), "毎回確認");
+        assert_eq!(composer.permission, PermissionMode::Supervised);
         composer.cycle_permission();
         assert_eq!(composer.permission, PermissionMode::AutoEdits);
         composer.cycle_permission();
@@ -657,6 +663,21 @@ mod tests {
         assert_eq!(composer.model_line(), "既定 最小");
         composer.set_model(Some("demo".into()));
         assert_eq!(composer.model_line(), "demo 最小");
+    }
+
+    #[test]
+    fn permission_labels_match_each_provider() {
+        use hisyocode_core::mode_filter::ALL;
+
+        for (provider, labels) in [
+            ("claude", ["Default", "Accept edits", "Auto", "Bypass permissions"]),
+            ("codex", ["Read Only", "Default", "Default（承認なし）", "Full Access"]),
+            ("agy", ["Default", "Accept edits", "Auto", "Bypass"]),
+            ("other", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
+        ] {
+            assert_eq!(ALL.map(|mode| permission_label(Some(provider), &mode)), labels);
+        }
+        assert_eq!(permission_label(None, &PermissionMode::Supervised), "毎回確認");
     }
 
 
