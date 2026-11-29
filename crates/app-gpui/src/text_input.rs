@@ -17,41 +17,238 @@ use super::{Focus, RootView, Theme};
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
 const TEXT_HISTORY_LIMIT: usize = 64;
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ImeDispatch {
+    #[default]
+    Idle,
+    Native,
+    AppEnding,
+}
+
+#[cfg(any(windows, test))]
+impl ImeDispatch {
+    fn forwards_text(self) -> bool {
+        self != Self::AppEnding
+    }
+}
+
+#[cfg(any(windows, test))]
+struct ImeDispatchGuard<'a> {
+    state: &'a std::cell::Cell<ImeDispatch>,
+    previous: ImeDispatch,
+}
+
+#[cfg(any(windows, test))]
+impl<'a> ImeDispatchGuard<'a> {
+    fn native(state: &'a std::cell::Cell<ImeDispatch>) -> Option<Self> {
+        state.get().forwards_text().then(|| Self { state, previous: state.replace(ImeDispatch::Native) })
+    }
+
+    fn app_end(state: &'a std::cell::Cell<ImeDispatch>) -> Option<Self> {
+        (state.get() == ImeDispatch::Idle).then(|| Self { state, previous: state.replace(ImeDispatch::AppEnding) })
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for ImeDispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.state.set(self.previous);
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ComposerImeState {
+    focused: bool,
+    draft: String,
+    has_attachments: bool,
+}
+
+#[cfg(any(windows, test))]
+impl ComposerImeState {
+    fn sync(
+        &mut self,
+        focused: bool,
+        accepts_input: bool,
+        draft: &str,
+        has_attachments: bool,
+    ) -> Option<&'static str> {
+        let blurred = self.focused && !focused;
+        let draft_changed = self.draft != draft
+            || (draft.is_empty() && self.has_attachments && !has_attachments);
+        self.focused = focused;
+        if self.draft != draft {
+            draft.clone_into(&mut self.draft);
+        }
+        self.has_attachments = has_attachments;
+        if blurred {
+            Some("composer_blur")
+        } else if accepts_input && draft_changed {
+            Some(if draft.is_empty() { "draft_cleared" } else { "draft_changed" })
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows_ime {
+    use std::cell::Cell;
+
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::{
-            Input::KeyboardAndMouse::GetFocus,
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::{WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_NCDESTROY},
+            Input::Ime::{
+                ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, CPS_COMPLETE,
+                IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
+                IMN_SETCONVERSIONMODE, IMN_SETOPENSTATUS, NI_CLOSECANDIDATE, NI_COMPOSITIONSTR,
+            },
+            Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                WM_CHAR, WM_DEADCHAR, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+                WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
+            },
         },
     };
 
-    pub(super) fn observe_composition_end() {
-        // Called by GPUI's input handler on the UI thread when the focused window receives preedit.
-        unsafe {
-            let hwnd = GetFocus();
-            if !hwnd.is_null() {
-                SetWindowSubclass(hwnd, Some(ime_window_proc), 0, 0);
+    use super::{CompositionEndKind, ImeDispatch, ImeDispatchGuard, Window};
+
+    thread_local! {
+        static DISPATCH: Cell<ImeDispatch> = const { Cell::new(ImeDispatch::Idle) };
+    }
+
+    pub(super) fn install(window: &Window) -> Option<HWND> {
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = handle.hwnd.get() as HWND;
+        // Subclass data is the bitmask of candidate lists reported open by the IME.
+        (unsafe { SetWindowSubclass(hwnd, Some(ime_window_proc), 0, 0) } != 0).then_some(hwnd)
+    }
+
+    pub(super) fn native_dispatch() -> bool {
+        DISPATCH.get() == ImeDispatch::Native
+    }
+
+    pub(super) fn end(hwnd: HWND, kind: Option<CompositionEndKind>, reason: &str) {
+        DISPATCH.with(|state| {
+            let Some(_guard) = ImeDispatchGuard::app_end(state) else { return };
+            let mut candidates = 0;
+            unsafe { GetWindowSubclass(hwnd, Some(ime_window_proc), 0, &mut candidates) };
+            if kind.is_none() && candidates == 0 {
+                return;
             }
-        }
+            let action = match kind {
+                Some(CompositionEndKind::Commit) => "complete",
+                Some(CompositionEndKind::Cancel) => "cancel",
+                None => "close_candidates",
+            };
+            // IMM can call the subclass synchronously. The app owns this edit.
+            unsafe {
+                let context = ImmGetContext(hwnd);
+                if context.is_null() {
+                    hisyocode_core::dlog::kv("ime.app_end", &[
+                        ("reason", reason), ("action", action), ("context", "missing"),
+                    ]);
+                    return;
+                }
+                let composition = kind.map(|kind| {
+                    let index = match kind {
+                        CompositionEndKind::Commit => CPS_COMPLETE,
+                        CompositionEndKind::Cancel => CPS_CANCEL,
+                    };
+                    ImmNotifyIME(context, NI_COMPOSITIONSTR, index, 0) != 0
+                });
+                // Completion can open predictions. Include the default list even if the IME
+                // did not announce it through IMN_OPENCANDIDATE.
+                if kind.is_some() {
+                    GetWindowSubclass(hwnd, Some(ime_window_proc), 0, &mut candidates);
+                    // Include list zero even if the IME did not announce it.
+                    candidates |= 1;
+                }
+                let mut closed = 0;
+                while candidates != 0 {
+                    let index = candidates.trailing_zeros();
+                    candidates &= candidates - 1;
+                    if ImmNotifyIME(context, NI_CLOSECANDIDATE, index, 0) != 0 {
+                        closed |= 1usize << index;
+                    }
+                }
+                ImmReleaseContext(hwnd, context);
+                hisyocode_core::dlog::kv("ime.app_end", &[
+                    ("reason", reason), ("action", action),
+                    ("composition", composition.map_or("none", |ok| if ok { "ok" } else { "failed" })),
+                    ("closed", &format!("{closed:#x}")),
+                ]);
+            }
+        });
+    }
+
+    fn log_message(name: &str, flags: LPARAM) {
+        hisyocode_core::dlog::kv("ime.msg", &[("message", name), ("flags", &format!("{flags:#x}"))]);
     }
 
     unsafe extern "system" fn ime_window_proc(
-        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
+        hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, candidates: usize,
     ) -> LRESULT {
         unsafe {
-            if message == WM_NCDESTROY {
-                RemoveWindowSubclass(hwnd, Some(ime_window_proc), id);
+            match message {
+                WM_NCDESTROY => {
+                    RemoveWindowSubclass(hwnd, Some(ime_window_proc), id);
+                }
+                WM_IME_STARTCOMPOSITION => {
+                    log_message("WM_IME_STARTCOMPOSITION", lparam);
+                    if !DISPATCH.get().forwards_text() {
+                        return 0;
+                    }
+                }
+                WM_IME_NOTIFY => {
+                    let mask = lparam as u32 as usize;
+                    let (name, open) = match wparam as u32 {
+                        IMN_OPENCANDIDATE => ("IMN_OPENCANDIDATE", candidates | mask),
+                        IMN_CHANGECANDIDATE if candidates | mask != candidates => {
+                            ("IMN_CHANGECANDIDATE", candidates | mask)
+                        }
+                        IMN_CLOSECANDIDATE => ("IMN_CLOSECANDIDATE", candidates & !mask),
+                        IMN_SETCONVERSIONMODE => ("IMN_SETCONVERSIONMODE", candidates),
+                        IMN_SETOPENSTATUS => ("IMN_SETOPENSTATUS", candidates),
+                        _ => ("", candidates),
+                    };
+                    if open != candidates {
+                        SetWindowSubclass(hwnd, Some(ime_window_proc), id, open);
+                    }
+                    if !name.is_empty() {
+                        hisyocode_core::dlog::kv("ime.msg", &[
+                            ("message", "WM_IME_NOTIFY"),
+                            ("command", name),
+                            ("flags", &format!("{lparam:#x}")),
+                        ]);
+                    }
+                }
+                WM_IME_COMPOSITION | WM_IME_CHAR => {
+                    return DISPATCH.with(|state| {
+                        let Some(_guard) = ImeDispatchGuard::native(state) else { return 0 };
+                        DefSubclassProc(hwnd, message, wparam, lparam)
+                    });
+                }
+                WM_CHAR | WM_DEADCHAR if !DISPATCH.get().forwards_text() => return 0,
+                WM_IME_ENDCOMPOSITION => {
+                    log_message("WM_IME_ENDCOMPOSITION", lparam);
+                    return DISPATCH.with(|state| {
+                        let native = ImeDispatchGuard::native(state);
+                        let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                        if native.is_some() {
+                            // GPUI 0.2.2 clears preedit on empty WM_IME_COMPOSITION.
+                            DefSubclassProc(hwnd, WM_IME_COMPOSITION, 0, 0);
+                        }
+                        result
+                    });
+                }
+                _ => {}
             }
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
-            if message == WM_IME_ENDCOMPOSITION {
-                // GPUI 0.2.2 forwards an empty WM_IME_COMPOSITION to the input handler,
-                // but leaves WM_IME_ENDCOMPOSITION to DefWindowProc.
-                DefSubclassProc(hwnd, WM_IME_COMPOSITION, 0, 0);
-            }
-            result
+            DefSubclassProc(hwnd, message, wparam, lparam)
         }
     }
 }
@@ -623,6 +820,10 @@ fn composition_highlights(
 pub(crate) struct TextInput {
     composition: Option<Composition>,
     composition_ended: Option<(InputField, CompositionEndKind, std::time::Instant)>,
+    #[cfg(windows)]
+    ime_window: Option<windows_sys::Win32::Foundation::HWND>,
+    #[cfg(windows)]
+    composer_ime: ComposerImeState,
     painted: Option<PaintedInput>,
     transcript: Option<TranscriptSelection>,
     transcript_focus: Option<FocusHandle>,
@@ -637,6 +838,23 @@ pub(crate) struct TextInput {
     filter: Option<String>,
     caret: CaretBlink,
     caret_timer: Option<Task<()>>,
+}
+
+impl TextInput {
+    fn notify_ime_end(&self, kind: Option<CompositionEndKind>, reason: &str) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.ime_window {
+            windows_ime::end(hwnd, kind, reason);
+        }
+        #[cfg(not(windows))]
+        let _ = (kind, reason);
+    }
+
+    fn end_composition(&mut self, kind: CompositionEndKind, reason: &str) {
+        if self.composition.take().is_some() {
+            self.notify_ime_end(Some(kind), reason);
+        }
+    }
 }
 
 pub(crate) fn input_field(
@@ -857,6 +1075,8 @@ impl RootView {
 
     pub(super) fn sync_text_input(&mut self, window: &Window, cx: &mut Context<Self>) {
         let target = self.platform_input_target(window);
+        #[cfg(windows)]
+        self.sync_windows_ime(window, target);
         let filter = self.settings.focused_filter.as_deref();
         if self.text_input.target != target || self.text_input.filter.as_deref() != filter {
             self.text_input.target = target;
@@ -875,7 +1095,7 @@ impl RootView {
             .as_ref()
             .is_some_and(|value| Some(value.field) != target)
         {
-            self.text_input.composition = None;
+            self.text_input.end_composition(CompositionEndKind::Cancel, "field_changed");
         }
         if self
             .text_input
@@ -903,6 +1123,32 @@ impl RootView {
                     cx.notify();
                 });
             }));
+        }
+    }
+
+    #[cfg(windows)]
+    fn sync_windows_ime(&mut self, window: &Window, target: Option<InputField>) {
+        let input = &mut self.text_input;
+        if input.ime_window.is_none() {
+            input.ime_window = windows_ime::install(window);
+        }
+        let composer_focused = target == Some(InputField::Composer) && self.focus == Focus::Composer
+            && self.pending_confirm.is_none() && window.is_window_active();
+        // Send, queue edits and other direct draft mutations bypass the input handler.
+        let reason = input.composer_ime.sync(
+            composer_focused,
+            target == Some(InputField::Composer) && input.target == target,
+            &self.composer.draft,
+            !self.composer.attachments.is_empty(),
+        );
+        if let Some(reason) = reason {
+            if input.composition.as_ref().is_some_and(|value| {
+                value.field != InputField::Composer && Some(value.field) == target
+            }) {
+                return;
+            }
+            input.composition = None;
+            input.notify_ime_end(Some(CompositionEndKind::Cancel), reason);
         }
     }
 
@@ -973,7 +1219,7 @@ impl RootView {
 
     fn cancel_composition(&mut self, field: InputField, cx: &mut Context<Self>) {
         if self.composition_for(Some(field)).is_some() {
-            self.text_input.composition = None;
+            self.text_input.end_composition(CompositionEndKind::Cancel, "cancel_composition");
             self.note_composition_end(field, CompositionEndKind::Cancel, cx);
             self.text_input.reveal_caret = true;
             self.reset_text_caret();
@@ -1137,10 +1383,12 @@ impl RootView {
 
     fn apply_committed_input(&mut self, field: InputField, text: String, caret: usize) {
         self.reset_text_caret();
-        self.text_input.composition = None;
+        self.text_input.end_composition(CompositionEndKind::Cancel, "app_edit");
         match field {
             InputField::Composer => {
                 self.composer.set_draft(text);
+                #[cfg(windows)]
+                self.text_input.composer_ime.draft.clone_from(&self.composer.draft);
                 self.focus = Focus::Composer;
             }
             InputField::Palette => {
@@ -1215,7 +1463,7 @@ impl RootView {
         self.ensure_focus(cx).focus(window);
         if !same_field {
             self.text_input.selection = None;
-            self.text_input.composition = None;
+            self.text_input.end_composition(CompositionEndKind::Cancel, "field_changed");
         }
         let (text, previous, marked) = self.current_input(field);
         let extend = same_field && event.modifiers.shift && event.button == MouseButton::Left;
@@ -1238,7 +1486,9 @@ impl RootView {
             selection
         };
         if marked.is_some() {
-            self.commit_input(field, text.to_owned(), select.head.byte);
+            let text = text.to_owned();
+            self.text_input.end_composition(CompositionEndKind::Commit, "click_commit");
+            self.commit_input(field, text, select.head.byte);
         }
         self.ime_key_up();
         self.set_input_selection(field, select, None);
@@ -1577,15 +1827,15 @@ impl EntityInputHandler for RootView {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.platform_input_target(window);
-        if let Some(value) = self
-            .text_input
-            .composition
-            .take()
-            .filter(|value| Some(value.field) == target)
-        {
-            self.note_composition_end(value.field, CompositionEndKind::Commit, cx);
-            self.commit_input(value.field, value.text, value.selection.end);
-            cx.notify();
+        if let Some(value) = self.text_input.composition.take() {
+            if Some(value.field) == target {
+                self.text_input.notify_ime_end(Some(CompositionEndKind::Commit), "unmark_text");
+                self.note_composition_end(value.field, CompositionEndKind::Commit, cx);
+                self.commit_input(value.field, value.text, value.selection.end);
+                cx.notify();
+            } else {
+                self.text_input.notify_ime_end(Some(CompositionEndKind::Cancel), "unmark_unfocused");
+            }
         }
     }
 
@@ -1602,6 +1852,11 @@ impl EntityInputHandler for RootView {
                     self.cancel_composition(field, cx);
                     return;
                 }
+                #[cfg(windows)]
+                if windows_ime::native_dispatch() {
+                    // An IMM end/cancel with no preedit must leave ordinary selection alone.
+                    return;
+                }
                 if self.recent_composition_end(field) || self.current_input(field).1.range().is_empty() {
                     return;
                 }
@@ -1609,7 +1864,10 @@ impl EntityInputHandler for RootView {
             let ended_composition = self.composition_for(Some(field)).is_some();
             let (value, start) = self.edit_input(field, range, text);
             if ended_composition {
+                self.text_input.end_composition(CompositionEndKind::Commit, "replace_text");
                 self.note_composition_end(field, CompositionEndKind::Commit, cx);
+            } else if field == InputField::Composer && !text.is_empty() {
+                self.text_input.notify_ime_end(None, "replace_text");
             }
             self.commit_input(field, value, start + text.len());
             cx.notify();
@@ -1630,6 +1888,7 @@ impl EntityInputHandler for RootView {
         if text.is_empty() {
             if let Some(range) = range {
                 let (value, start) = self.edit_input(field, Some(range), "");
+                self.text_input.end_composition(CompositionEndKind::Cancel, "empty_preedit");
                 self.note_composition_end(field, CompositionEndKind::Cancel, cx);
                 self.commit_input(field, value, start);
                 cx.notify();
@@ -1640,8 +1899,9 @@ impl EntityInputHandler for RootView {
         }
         if self.composition_for(Some(field)).is_none() {
             self.ime_key_up();
-            #[cfg(windows)]
-            windows_ime::observe_composition_end();
+            if self.text_input.composition.is_some() {
+                self.text_input.end_composition(CompositionEndKind::Cancel, "field_changed");
+            }
         }
         self.reset_text_caret();
         self.text_input.reveal_caret = true;
@@ -1825,6 +2085,48 @@ mod tests {
     use gpui::{InputHandler, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn app_ime_end_blocks_reentrant_result_and_end_messages() {
+        let dispatch = std::cell::Cell::new(ImeDispatch::Idle);
+        let mut draft = String::from("確定");
+        {
+            let _notify = ImeDispatchGuard::app_end(&dispatch).unwrap();
+            if let Some(_result) = ImeDispatchGuard::native(&dispatch) {
+                draft.push_str("確定");
+            }
+            assert!(!dispatch.get().forwards_text()); // WM_CHAR can also carry the result.
+            assert!(ImeDispatchGuard::native(&dispatch).is_none()); // synthetic end
+            assert!(ImeDispatchGuard::app_end(&dispatch).is_none());
+        }
+        assert_eq!(draft, "確定");
+        assert!(ImeDispatchGuard::native(&dispatch).is_some());
+    }
+
+    #[test]
+    fn native_ime_edits_do_not_notify_imm_again() {
+        let dispatch = std::cell::Cell::new(ImeDispatch::Idle);
+        {
+            let _native = ImeDispatchGuard::native(&dispatch).unwrap();
+            assert!(ImeDispatchGuard::native(&dispatch).is_some());
+            assert!(ImeDispatchGuard::app_end(&dispatch).is_none());
+        }
+        assert!(ImeDispatchGuard::app_end(&dispatch).is_some());
+    }
+
+    #[test]
+    fn composer_ime_detects_blur_and_draft_resets() {
+        let mut state = ComposerImeState::default();
+        assert_eq!(state.sync(true, false, "下書き", false), None);
+        assert_eq!(state.sync(false, true, "下書き", false), Some("composer_blur"));
+        assert_eq!(state.sync(false, true, "下書き", false), None);
+        assert_eq!(state.sync(true, true, "", false), Some("draft_cleared"));
+        assert_eq!(state.sync(true, true, "", true), None);
+        assert_eq!(state.sync(true, true, "", false), Some("draft_cleared"));
+        assert_eq!(state.sync(true, true, "編集中のキュー", false), Some("draft_changed"));
+        assert_eq!(state.sync(false, false, "別の下書き", false), Some("composer_blur"));
+        assert_eq!(state.sync(false, false, "", false), None);
+    }
 
     #[test]
     fn caret_blinks_resets_and_only_shows_in_the_active_field() {
