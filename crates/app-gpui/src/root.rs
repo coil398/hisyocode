@@ -149,7 +149,7 @@ use file_preview::PreviewLines;
 
 #[path = "text_input.rs"]
 mod text_input;
-pub(crate) use text_input::{InputField, TextInput, TranscriptMessage, TranscriptSpan, TranscriptText, input_field, plugin_url_field, settings_filter_field, terminal_input_field};
+pub(crate) use text_input::{InputField, TextInput, SelectableSpan, SelectableText, TextRegion, input_field, plugin_url_field, settings_filter_field, terminal_input_field};
 
 struct QueueEdit {
     key: ThreadKey,
@@ -292,7 +292,7 @@ pub struct RootView {
     thread_info_open: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     thread_context: Option<(ThreadKey, gpui::Point<gpui::Pixels>)>,
-    link_menu: Option<link_menu::LinkContextMenu>,
+    context_menu: Option<link_menu::ContextMenu>,
     pub palette: Palette,
     palette_scroll: gpui::ScrollHandle,
     palette_shortcuts: BTreeMap<String, String>,
@@ -540,7 +540,7 @@ impl RootView {
             thread_info_open: false,
             thread_submenu: None,
             thread_context: None,
-            link_menu: None,
+            context_menu: None,
             palette: Palette::new(),
             palette_scroll: gpui::ScrollHandle::new(),
             palette_shortcuts: BTreeMap::new(),
@@ -719,11 +719,11 @@ impl RootView {
             return result;
         }
         if normalized == "escape" && (self.thread_actions_open || self.thread_context.is_some()
-            || self.link_menu.is_some() || self.project_git.picker)
+            || self.context_menu.is_some() || self.project_git.picker)
         {
             self.thread_actions_open = false;
             self.thread_context = None;
-            self.link_menu = None;
+            self.context_menu = None;
             self.project_git.picker = false;
             return Ok(());
         }
@@ -886,7 +886,7 @@ impl RootView {
         let _span = ui_diagnostics::span(category);
         self.thread_context = None;
         self.thread_submenu = None;
-        self.link_menu = None;
+        self.context_menu = None;
         if command != "detail.actions" {
             self.thread_actions_open = false;
         }
@@ -1416,7 +1416,7 @@ impl RootView {
         self.thread_actions_open = false;
         self.close_thread_info();
         self.thread_context = None;
-        self.link_menu = None;
+        self.context_menu = None;
         self.project_git.picker = false;
         self.clear_diff_comment_target();
         // Esc で詳細カードを閉じる。計画カードは本文の代わりなので残す。
@@ -1552,7 +1552,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
-        self.clear_transcript_selection();
+        self.clear_readonly_selection();
         self.usage_page.open = false;
         if self.queue_key().as_ref() != Some(key) {
             self.cancel_queue_edit();
@@ -5209,7 +5209,7 @@ impl RootView {
             session_list::transcript_rows(session, self.expand_all_tools, hit, &self.work_log_expansion)
         });
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
-            .track_focus(&self.transcript_focus(cx)).tab_group()
+            .track_focus(&self.readonly_focus(cx)).tab_group()
             .flex().flex_col().flex_1().items_center().relative()
             .w_full().min_w_0().min_h_0();
 
@@ -5532,7 +5532,7 @@ impl RootView {
             .text_size(crate::theme::TEXT_XS)
             .child(div().flex().items_center().gap_1().min_w_0()
                 .children(agent.and_then(|(id, _)| crate::ui::provider_logo(id, px(14.))))
-                .child(crate::theme::single_line(identity)))
+                .child(thread_info_value(cx, "thread-identity", &identity, crate::theme::single_line(identity.clone()))))
             .when_some(cwd.filter(|cwd| !cwd.as_os_str().is_empty()), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
                 let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
@@ -5582,12 +5582,13 @@ impl RootView {
                             })))
                     }))
             })
-            .children(session.and_then(|session| self.render_header_usage(session, remote, limits, theme)))
+            .children(session.and_then(|session| self.render_header_usage(session, remote, limits, theme, cx)))
             .children(limits.into_iter().flat_map(|snapshot| &snapshot.windows)
                 .filter(|limit| thread_rate_limit_warning(limit))
-                .map(|limit| div().text_color(rgb(theme.warn)).child(format!(
-                    "{} {:.0}% 使用{}", limit.label, limit.used_percent, self.thread_rate_limit_reset(limit),
-                ))))
+                .map(|limit| {
+                    let value = format!("{} {:.0}% 使用{}", limit.label, limit.used_percent, self.thread_rate_limit_reset(limit));
+                    thread_info_value(cx, "thread-rate-limit", &value, div().text_color(rgb(theme.warn)).child(value.clone()))
+                }))
     }
 
     fn render_header_usage(
@@ -5596,6 +5597,7 @@ impl RootView {
         remote: Option<(&RemotePanel, &ThreadId)>,
         limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
         theme: Theme,
+        cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         use hisyocode_core::usage::{format_context_tokens, format_usd};
         let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
@@ -5625,12 +5627,14 @@ impl RootView {
         if let Some(context) = &session.context {
             let used = format_context_tokens(Some(context.used));
             let context_label = max.map_or(used.clone(), |max| format!("{used} / {}", format_context_tokens(Some(max))));
-            row = row.child(div().flex_shrink_0().child(context_label))
+            row = row.child(thread_info_value(cx, "thread-context-usage", &context_label,
+                div().flex_shrink_0().child(context_label.clone())))
                 .children(self.render_context_usage_bar(session, remote, max, theme));
         }
         if let Some(price) = price {
+            let value = format_usd(price);
             row = row.when(session.context.is_some(), |row| row.child("·"))
-                .child(div().flex_shrink_0().child(format_usd(price)));
+                .child(thread_info_value(cx, "thread-price", &value, div().flex_shrink_0().child(value.clone())));
         }
         let model = self.current_model_label();
         let has_usage = session.context.is_some() || price.is_some();
@@ -5641,7 +5645,8 @@ impl RootView {
             .text_color(rgb(theme.fg[1]))
             .when_some(model.as_ref(), |usage, model| {
                 let selector = format!("thread-info-model-{model}");
-                usage.child(crate::theme::single_line(model.clone()).debug_selector(move || selector.clone()))
+                usage.child(thread_info_value(cx, "thread-model", model,
+                    crate::theme::single_line(model.clone()).debug_selector(move || selector.clone())))
             })
             .when(has_usage, |usage| usage.child(row))
             .when(model.is_none() && !has_usage, |usage| usage.child("使用量"))
@@ -6401,17 +6406,25 @@ fn thread_header_context(
     theme: Theme,
 ) -> impl IntoElement {
     let selector = format!("{id}-{label}");
-    div().id(id).debug_selector(move || selector.clone())
+    let selection = SelectableText::new(TextRegion::ThreadInfo(id), value.as_str().into(), None, cx);
+    let value_label = selection.span(0..value.len()).atom(crate::theme::single_line(label));
+    let row = div().id(id).debug_selector(move || selector.clone())
         .flex().items_center().gap_2().min_w_0().cursor_pointer()
         .tooltip(crate::theme::tooltip(if id == "chip-cwd" { display_path(std::path::Path::new(&value)) } else { value.clone() }))
         .hover(|style| style.text_color(rgb(theme.fg[0])))
         .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(heading))
-        .child(crate::theme::single_line(label))
+        .child(value_label)
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.close_thread_info();
             this.insert_chip(&value);
             cx.notify();
-        }))
+        }));
+    selection.with_context_menu(row, None)
+}
+
+fn thread_info_value(cx: &Context<RootView>, id: &'static str, value: &str, body: gpui::Div) -> gpui::Div {
+    let selection = SelectableText::new(TextRegion::ThreadInfo(id), value.into(), None, cx);
+    selection.with_context_menu(selection.span(0..value.len()).atom(body), None)
 }
 
 fn thread_rate_limit_warning(limit: &hisyocode_core::agent::RateWindow) -> bool {
@@ -6767,7 +6780,7 @@ impl Render for RootView {
             .text_size(crate::theme::TEXT_SM)
             .when_some(crate::theme::font_sans(), |root, font| root.font_family(font))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.clear_transcript_selection() {
+                if this.clear_readonly_selection() {
                     cx.notify();
                 }
             }))
@@ -6831,6 +6844,11 @@ impl Render for RootView {
                         cx.notify();
                         return;
                     }
+                }
+                if event.keystroke.key == "escape" && this.context_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
                 }
                 if event.keystroke.key == "escape" && tool_focused && !this.thread_actions_open && !this.thread_info_open
                     && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
@@ -6986,8 +7004,7 @@ impl Render for RootView {
             })
             .child(crate::mcp_settings::approval(self, theme, cx))
             .child(self.text_mouse_capture(cx))
-            .children(self.render_text_edit_menu(cx))
-            .children(self.render_link_context_menu(cx));
+            .children(self.render_context_menu(cx));
         ui_diagnostics::TimedElement(body.into_element())
     }
 }
@@ -8516,6 +8533,23 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let link = cx.debug_bounds("transcript-link").unwrap().center();
+        cx.simulate_mouse_move(link, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(link, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(link, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("text-menu-copy-message").is_some());
+        assert!(cx.debug_bounds("link-menu-insert").is_some());
+        let open = cx.debug_bounds("link-menu-open").unwrap().center();
+        cx.simulate_click(open, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(view.read_with(cx, |root, _| root.file_view.as_ref().map(|file| file.path.clone())),
+            Some(path.clone()));
+        view.update(cx, |root, cx| {
+            root.close_file_view();
+            cx.notify();
+        });
         cx.update(|window, cx| window.draw(cx).clear());
         let link = cx.debug_bounds("transcript-link").unwrap().center();
         cx.simulate_click(link, gpui::Modifiers::default());

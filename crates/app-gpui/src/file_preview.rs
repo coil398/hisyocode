@@ -1,17 +1,19 @@
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
     div, img, list, px, rgb, uniform_list, AnyElement, ClickEvent, Context, HighlightStyle,
     ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, ObjectFit,
-    ScrollStrategy, StyledText, UniformListScrollHandle,
+    ScrollStrategy, UniformListScrollHandle,
 };
 use hisyocode_core::file_view::{self, Kind};
 
-use super::{RootView, Theme};
+use super::{RootView, SelectableText, TextRegion, Theme};
 
 pub(super) struct PreviewLines {
+    text: Arc<str>,
     ranges: Vec<Range<usize>>,
     widest: usize,
     prose: ListState,
@@ -24,6 +26,7 @@ pub(super) struct PreviewLines {
 impl Default for PreviewLines {
     fn default() -> Self {
         Self {
+            text: Arc::default(),
             ranges: Vec::new(),
             widest: 0,
             prose: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -41,6 +44,7 @@ impl PreviewLines {
     }
 
     fn set_text(&mut self, text: &str, markdown: bool) {
+        self.text = text.into();
         self.revision += 1;
         self.ranges.clear();
         self.fenced.clear();
@@ -123,17 +127,23 @@ impl RootView {
             }
         }
         self.file_view = Some(file);
+        self.clear_readonly_selection();
+        self.context_menu = None;
         self.project_files.opened_project = None;
         Ok(())
     }
 
     pub(super) fn close_file_view(&mut self) {
         self.file_view = None;
+        self.file_lines.text = Arc::default();
         self.file_lines.ranges.clear();
+        self.clear_readonly_selection();
+        self.context_menu = None;
         self.project_files.opened_project = None;
     }
 
-    pub(super) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_file_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let focus = self.readonly_focus(cx);
         let Some(file) = &self.file_view else {
             return div().into_any_element();
         };
@@ -143,6 +153,14 @@ impl RootView {
             .path
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        let path_selection = SelectableText::new(TextRegion::FileName(self.file_lines.revision), path.as_str().into(), None, cx);
+        let preview_name = path_selection.span(0..path.len()).atom(
+            crate::theme::single_line(self.file_lines.target.map_or_else(
+                || name.clone(), |index| format!("{name}:{}", index + 1),
+            )),
+        ).id("file-preview-name").tooltip(crate::theme::tooltip(path)).flex_1().min_w_0();
+        let preview_name = path_selection.with_context_menu(preview_name, None);
+        let selection = SelectableText::new(TextRegion::File(self.file_lines.revision), self.file_lines.text.clone(), None, cx);
         let content = match file.kind {
             Kind::Image => img(file.path.clone())
                 .size_full()
@@ -151,11 +169,13 @@ impl RootView {
             Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
                 let digits = self.file_lines.ranges.len().to_string().len();
+                let text = selection.clone();
                 list(self.file_lines.prose.clone(), cx.processor(move |root, index: usize, _, _| {
-                    let Some(line) = root.file_view.as_ref().zip(root.file_lines.ranges.get(index))
-                        .and_then(|(file, range)| file.text.get(range.clone())) else {
+                    let Some((range, line)) = root.file_lines.ranges.get(index)
+                        .and_then(|range| Some((range, root.file_lines.text.get(range.clone())?))) else {
                         return div().into_any_element();
                     };
+                    let span = text.span(range.clone());
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
                         .when(root.file_lines.target == Some(index), |row| row
                             .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
@@ -165,9 +185,9 @@ impl RootView {
                         .child(if root.file_lines.fenced[index] {
                             div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
                                 .font_family(crate::theme::font_mono()).whitespace_nowrap()
-                                .child(line.replace('\t', "    ")).into_any_element()
+                                .child(span.file_line(line, line.replace('\t', "    "), Vec::new())).into_any_element()
                         } else {
-                            div().flex_1().min_w_0().child(crate::prose::Prose::new(line, Vec::new())).into_any_element()
+                            div().flex_1().min_w_0().child(crate::prose::Prose::new(line, Vec::new()).selectable(span)).into_any_element()
                         })
                         .into_any_element()
                 }))
@@ -180,24 +200,18 @@ impl RootView {
                 } else {
                     None
                 };
+                let text = selection.clone();
                 uniform_list(
                     ("file-preview-lines", self.file_lines.revision),
                     self.file_lines.ranges.len(),
-                    cx.processor(move |this, range: Range<usize>, _, _| {
-                        let Some(file) = &this.file_view else {
-                            return Vec::new();
-                        };
-                        range
+                    cx.processor(move |this, indices: Range<usize>, _, _| {
+                        indices
                             .filter_map(|index| {
-                                let line =
-                                    file.text.get(this.file_lines.ranges.get(index)?.clone())?;
-                                let line = if line.contains('\t') {
-                                    line.replace('\t', "    ")
-                                } else {
-                                    line.to_owned()
-                                };
+                                let range = this.file_lines.ranges.get(index)?.clone();
+                                let line = this.file_lines.text.get(range.clone())?;
+                                let display = line.replace('\t', "    ");
                                 let highlight = syntax.map_or_else(Vec::new, |syntax| {
-                                    syntax.highlights(&line, theme)
+                                    syntax.highlights(&display, theme)
                                 });
                                 Some(
                                     div()
@@ -216,9 +230,7 @@ impl RootView {
                                                 .flex_shrink_0()
                                                 .child((index + 1).to_string()),
                                         )
-                                        .child(div().whitespace_nowrap().child(
-                                            StyledText::new(line).with_highlights(highlight),
-                                        )),
+                                        .child(text.span(range).file_line(line, display, highlight)),
                                 )
                             })
                             .collect()
@@ -235,8 +247,16 @@ impl RootView {
                 .into_any_element()
             }
         };
+        let content = if matches!(file.kind, Kind::Text | Kind::Html) {
+            let body = selection.wrap(div().debug_selector(|| "file-preview-text".into())
+                .flex().flex_1().w_full().min_h_0().child(content), cx);
+            selection.with_context_menu(body, None).into_any_element()
+        } else {
+            content
+        };
         div()
             .id("file-view")
+            .track_focus(&focus)
             .flex()
             .flex_col()
             .flex_1()
@@ -256,15 +276,7 @@ impl RootView {
                     .bg(rgb(theme.card))
                     .border_b_1()
                     .border_color(rgb(theme.line))
-                    .child(
-                        crate::theme::single_line(self.file_lines.target.map_or_else(
-                            || name.clone(), |index| format!("{name}:{}", index + 1),
-                        ))
-                            .id("file-preview-name")
-                            .tooltip(crate::theme::tooltip(path))
-                            .flex_1()
-                            .min_w_0(),
-                    )
+                    .child(preview_name)
                     .child(super::command_button(cx, "composer.citePreview", "プレビュー注釈を入れる", theme))
                     .child(super::command_button(cx, "file.openEditor", "エディタで開く", theme))
                     .child(

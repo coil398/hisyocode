@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, SharedString, Styled, Window, div, px, rgb};
@@ -416,7 +417,11 @@ fn append_turn_item<E: ParentElement>(
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
             let editable = mine && !session.id.0.starts_with('@')
                 && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
-            let rendered = message.map_or_else(div, |m| markdown.render(&m.document, key, short, cx));
+            let source = message.filter(|m| m.source.as_ref() == text)
+                .map_or_else(|| Arc::<str>::from(text.as_str()), |m| m.source.clone());
+            let plain = message.map_or_else(|| source.clone(), |m| m.document.plain.clone());
+            let selection = markdown.selection(key, plain, source, cx);
+            let rendered = message.map_or_else(div, |m| markdown.render(&m.document, key, short, &selection, cx));
             let content = if attachments.is_empty() {
                 rendered
             } else {
@@ -433,13 +438,14 @@ fn append_turn_item<E: ParentElement>(
                         .child(rendered)
                 }
             };
-            body.child(message_bubble(
+            let bubble = message_bubble(
                 mine,
                 short,
                 speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, editable, theme, cx),
                 mark_hit(content, hit, theme),
                 theme,
-            ))
+            );
+            body.child(selection.with_context_menu(bubble, None))
         }
         other => match item_text(other) {
             Some(text) => body.child(mark_hit(

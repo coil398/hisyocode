@@ -1254,7 +1254,7 @@ impl RootView {
     }
 
     pub(crate) fn render_fresh_chat(
-        &self,
+        &mut self,
         width: f32,
         focused: bool,
         window: &Window,
@@ -1262,7 +1262,8 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let terminal_open = self.project_terminal_open();
-        let file_open = self.file_view.is_some();
+        let file_view = self.file_view.is_some().then(|| self.render_file_view(cx));
+        let file_open = file_view.is_some();
         let heading = || div().id("fresh-heading").debug_selector(|| "fresh-heading".into())
             .font_weight(gpui::FontWeight::SEMIBOLD).mb_4()
             .text_size(crate::theme::text_units(26.)).child(self.current_workspace()
@@ -1282,7 +1283,7 @@ impl RootView {
                 .when(!file_open, |header| header.absolute().top(px(14.)).right(crate::theme::SP_4))
                 .child(self.render_terminal_toggle(cx))
                 .child(self.render_right_panel_toggle(cx)))
-            .when(file_open, |chat| chat.child(self.render_file_view(cx)))
+            .children(file_view)
             .when(!file_open, |chat| chat.child(
                 div().id("fresh-hero").flex().flex_col().min_h_0().w_full().justify_center().items_center().flex_1()
                     .overflow_hidden().child(heading().text_center())

@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, Context, Div, SharedString, Stateful, div, px, rgb};
 use hisyocode_core::{queue::QueueItem, threads::ThreadKey};
 
-use super::{RootView, Theme};
+use super::{RootView, SelectableText, TextRegion, Theme};
 use crate::theme;
 
 impl RootView {
@@ -129,7 +129,8 @@ impl RootView {
         let row_group = SharedString::from(format!("queue-row-{id}"));
         let row_group_name = row_group.clone();
         let image_count = item.images.len();
-        div()
+        let selection = SelectableText::new(TextRegion::Queue(key.clone(), id.clone()), item.text.as_str().into(), None, cx);
+        let row = div()
             .id(row_group.clone())
             .group(row_group.clone())
             .debug_selector(|| "queue-row".into())
@@ -152,7 +153,7 @@ impl RootView {
                 )
             })
             .child(
-                theme::single_line(preview)
+                selection.span(0..item.text.len()).atom(theme::single_line(preview))
                     .id("queue-preview")
                     .debug_selector(move || row_group_name.to_string().into())
                     .flex_1(),
@@ -164,7 +165,8 @@ impl RootView {
                         .text_color(rgb(theme.fg[2]))
                         .child(format!("画像 {image_count} 枚")),
                 )
-            })
+            });
+        selection.with_context_menu(row, None)
             .when(sending, |row| row.child("送信中…"))
             .when(!sending, |row| {
                 row.child(

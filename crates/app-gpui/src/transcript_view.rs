@@ -2,7 +2,7 @@ use std::{rc::Rc, sync::Arc};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, ClickEvent, ClipboardItem, Context, Div, FontWeight, InteractiveElement,
+    div, px, rgb, ClickEvent, Context, Div, FontWeight, InteractiveElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use hisyocode_core::agent::location::{unc_linux, Location};
@@ -10,8 +10,8 @@ use hisyocode_core::session::Session;
 use pulldown_cmark::Alignment;
 
 use crate::{
-    prose::{BuildLinkDrag, ContextLink, OpenLink, Prose, RichText},
-    root::{LinkItem, RootView, TranscriptMessage, TranscriptText},
+    prose::{OpenLink, Prose, RichText},
+    root::{LinkItem, RootView, SelectableText, TextRegion},
     theme::{self, Theme},
     transcript_link::Target,
     transcript_markdown::{Block, Document, Item, Line},
@@ -23,8 +23,8 @@ pub(crate) struct MarkdownView<'a> {
     thread: hisyocode_core::threads::ThreadKey,
     entity: gpui::WeakEntity<RootView>,
     open: OpenLink,
-    context: ContextLink,
-    drag: BuildLinkDrag,
+    cwd: Option<std::path::PathBuf>,
+    location: Location,
     mono: SharedString,
 }
 
@@ -58,7 +58,6 @@ impl<'a> MarkdownView<'a> {
     ) -> Self {
         let entity = cx.entity().downgrade();
         let open_entity = entity.clone();
-        let ctx_entity = entity.clone();
         let cwd = session.cwd.clone();
         let location = session
             .location
@@ -87,46 +86,28 @@ impl<'a> MarkdownView<'a> {
                 });
             },
         );
-        let ctx_cwd = cwd.clone();
-        let ctx_location = location.clone();
-        let context = Rc::new(
-            move |target: &Target,
-                  authored: &str,
-                  position,
-                  _: &mut gpui::Window,
-                  cx: &mut gpui::App| {
-                let item = transcript_link_item(
-                    target,
-                    authored,
-                    ctx_cwd.as_deref(),
-                    &ctx_location,
-                );
-                let _ = ctx_entity.update(cx, |root, cx| {
-                    root.open_link_menu(item, position);
-                    cx.notify();
-                });
-            },
-        );
-        let drag = Rc::new(move |target: &Target, authored: &str| {
-            transcript_link_item(target, authored, cwd.as_deref(), &location).drag()
-        });
         Self {
             theme,
             find_query,
             thread: hisyocode_core::threads::ThreadKey::of(session),
             entity,
             open,
-            context,
-            drag,
+            cwd,
+            location,
             mono,
         }
     }
 
-    pub(crate) fn render(&self, doc: &Document, key: (u32, usize), short: bool, cx: &mut Context<RootView>) -> Div {
-        let selection = TranscriptText::new(
-            TranscriptMessage(self.thread.clone(), key.0, key.1), doc.plain.clone(), cx,
-        );
-        let mut blocks = self.blocks(&doc.blocks, &selection, &mut 0);
+    pub(crate) fn selection(
+        &self, key: (u32, usize), text: Arc<str>, markdown: Arc<str>, cx: &Context<RootView>,
+    ) -> SelectableText {
+        SelectableText::new(TextRegion::Message(self.thread.clone(), key.0, key.1), text, Some(markdown), cx)
+    }
+
+    pub(crate) fn render(
+        &self, doc: &Document, key: (u32, usize), short: bool, selection: &SelectableText, cx: &mut Context<RootView>,
+    ) -> Div {
+        let mut blocks = self.blocks(&doc.blocks, selection, &mut 0);
         if short {
             blocks = blocks.w_auto();
         }
@@ -141,7 +122,7 @@ impl<'a> MarkdownView<'a> {
             )
     }
 
-    fn blocks(&self, blocks: &[Block], selection: &TranscriptText, next: &mut usize) -> Div {
+    fn blocks(&self, blocks: &[Block], selection: &SelectableText, next: &mut usize) -> Div {
         div()
             .flex()
             .flex_col()
@@ -151,7 +132,7 @@ impl<'a> MarkdownView<'a> {
             .children(blocks.iter().map(|block| self.block(block, selection, next)))
     }
 
-    fn block(&self, block: &Block, selection: &TranscriptText, next: &mut usize) -> Div {
+    fn block(&self, block: &Block, selection: &SelectableText, next: &mut usize) -> Div {
         let id = *next;
         *next += 1;
         let theme = self.theme;
@@ -174,7 +155,7 @@ impl<'a> MarkdownView<'a> {
                     lines
                         .iter()
                         .enumerate()
-                        .map(|(i, line)| self.line(i, line, selection)),
+                        .map(|(i, line)| self.line(i, line, selection, None)),
                 ),
             Block::Quote(blocks) => div()
                 .border_l_2()
@@ -203,24 +184,34 @@ impl<'a> MarkdownView<'a> {
             .child(div().id(("md-block", id)).child(content))
     }
 
-    fn line(&self, id: usize, line: &Arc<Line>, selection: &TranscriptText) -> gpui::Stateful<Div> {
+    fn line(&self, id: usize, line: &Arc<Line>, selection: &SelectableText, code: Option<Arc<str>>) -> gpui::Stateful<Div> {
         let theme = self.theme;
+        let span = selection.span(line.offset..line.offset + line.text.len());
+        let links = line.links.iter().map(|(range, target)| {
+            let authored = &line.text[range.clone()];
+            let link = transcript_link_item(target, authored, self.cwd.as_deref(), &self.location);
+            span.record_link(range, link.clone());
+            link
+        }).collect();
+        if let Some(code) = &code {
+            span.record_code(code.clone());
+        }
         div().id(("md-line", id)).debug_selector(|| "transcript-prose-line".into())
             .min_w_0().child(Prose::rich(
             RichText {
                 line: line.clone(),
-                span: selection.span(line.offset..line.offset + line.text.len()),
                 open: self.open.clone(),
-                context: self.context.clone(),
-                drag: self.drag.clone(),
+                links,
+                code,
                 mono: self.mono.clone(),
                 theme,
             },
+            span,
             crate::session_list::text_highlights(&line.text, theme, self.find_query),
         ))
     }
 
-    fn list(&self, items: &[Item], selection: &TranscriptText, next: &mut usize) -> Div {
+    fn list(&self, items: &[Item], selection: &SelectableText, next: &mut usize) -> Div {
         let theme = self.theme;
         let digits = items
             .last()
@@ -267,7 +258,7 @@ impl<'a> MarkdownView<'a> {
         language: Option<&str>,
         text: &Arc<str>,
         lines: &[Arc<Line>],
-        selection: &TranscriptText,
+        selection: &SelectableText,
     ) -> Div {
         let theme = self.theme;
         let copied = text.clone();
@@ -292,9 +283,8 @@ impl<'a> MarkdownView<'a> {
                     .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
                     .child("コピー")
                     .on_click(move |_: &ClickEvent, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
                         let _ = entity.update(cx, |root, cx| {
-                            root.fill.note("コードをコピー");
+                            root.copy_transcript_code(&copied, cx);
                             cx.notify();
                         });
                     }),
@@ -307,7 +297,7 @@ impl<'a> MarkdownView<'a> {
             .min_w_0()
             .overflow_x_scroll();
         scroll.style().restrict_scroll_to_axis = Some(true);
-        div()
+        let block = div()
             .flex()
             .flex_col()
             .w_full()
@@ -335,10 +325,11 @@ impl<'a> MarkdownView<'a> {
                             lines
                                 .iter()
                                 .enumerate()
-                                .map(|(i, line)| self.line(i, line, selection)),
+                                .map(|(i, line)| self.line(i, line, selection, Some(text.clone()))),
                         ),
                 ),
-            )
+            );
+        selection.with_context_menu(block, Some(text.clone()))
     }
 
     fn table(
@@ -346,7 +337,7 @@ impl<'a> MarkdownView<'a> {
         align: &[Alignment],
         rows: &[Vec<Arc<Line>>],
         widths: &[f32],
-        selection: &TranscriptText,
+        selection: &SelectableText,
     ) -> Div {
         let theme = self.theme;
         let mut scroll = div()
@@ -394,7 +385,7 @@ impl<'a> MarkdownView<'a> {
                                         .when(*alignment == Alignment::Center, |cell| {
                                             cell.justify_center()
                                         })
-                                        .child(self.line(i * align.len() + j, cell, selection))
+                                        .child(self.line(i * align.len() + j, cell, selection, None))
                                 },
                             ))
                     })),

@@ -1333,10 +1333,10 @@ mod tests {
                 slug: "github.com/coil398/hisyocode".into(),
                 branch: Some("main".into()),
             };
-            let now = Instant::now();
             root.github.source = Some(project.clone());
             root.github.fallback = root.terminal_project().ok().filter(|w| w != &project);
-            root.github.discovery.started = Some(now);
+            // Keep the injected repository and rows available throughout the UI interactions.
+            root.github.discovery.busy = true;
             root.github.repository = Some(Ok(repo.clone()));
             root.github.tab = Some(PanelTab::Issue);
             root.github.shown = Some(Query::Issues(IssueFilter::Open, String::new()));
@@ -1345,7 +1345,7 @@ mod tests {
             cache.insert(
                 Query::Issues(IssueFilter::Open, String::new()),
                 Cached {
-                    refresh: Refresh { started: Some(now), busy: false },
+                    refresh: Refresh { busy: true, ..Refresh::default() },
                     data: Some(Data::Issues(vec![github::Issue {
                         number: 42,
                         title: "リンクをドラッグする".into(),
@@ -1360,7 +1360,7 @@ mod tests {
             cache.insert(
                 Query::Pulls,
                 Cached {
-                    refresh: Refresh { started: Some(now), busy: false },
+                    refresh: Refresh { busy: true, ..Refresh::default() },
                     data: Some(Data::Pulls(vec![sample_pr()])),
                     error: None,
                 },
@@ -1368,7 +1368,7 @@ mod tests {
             cache.insert(
                 Query::BranchPull("main".into()),
                 Cached {
-                    refresh: Refresh { started: Some(now), busy: false },
+                    refresh: Refresh { busy: true, ..Refresh::default() },
                     data: Some(Data::Pulls(vec![sample_pr()])),
                     error: None,
                 },
@@ -1399,7 +1399,7 @@ mod tests {
 
         right_click(cx, "github-issue-42");
         for selector in [
-            "link-context-menu",
+            "text-context-menu",
             "link-menu-open",
             "link-menu-copy",
             "link-menu-copy-ref",
@@ -1432,7 +1432,7 @@ mod tests {
         right_click(cx, "github-issue-42");
         cx.simulate_keystrokes("escape");
         draw(cx);
-        view.read_with(cx, |root, _| assert!(root.link_menu.is_none()));
+        view.read_with(cx, |root, _| assert!(root.context_menu.is_none()));
 
         right_click(cx, "github-issue-42");
         let insert_btn = cx.debug_bounds("link-menu-insert").unwrap().center();
