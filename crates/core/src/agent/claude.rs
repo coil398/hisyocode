@@ -44,6 +44,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use super::claude_commands::Report as CommandReport;
+pub use super::claude_commands::discover as discover_commands;
+use super::SlashCommand;
+
 use super::location::{build_launch, CommandSpec, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
 use super::{
@@ -136,7 +140,12 @@ struct LiveState {
     started: bool,
     fatal_seen: bool,
     interrupt_requested: bool,
-    slash_commands: Vec<String>,
+    slash_commands: Vec<SlashCommand>,
+    command_report: Option<CommandReport>,
+    commands_reported: bool,
+    command_location: Location,
+    command_cwd: Option<PathBuf>,
+    command_folders: Vec<String>,
     model_ledger: Option<HashMap<String, (u64, u64)>>,
     context: ClaudeContext,
     reported_usage: Vec<ReportedUsage>,
@@ -259,7 +268,7 @@ impl ClaudeLive {
         lock(&self.state)
             .slash_commands
             .iter()
-            .any(|item| item == name)
+            .any(|item| item.name == name)
     }
 }
 
@@ -582,7 +591,14 @@ fn start_live(
         fatal_seen: false,
         interrupt_requested: false,
         // On resume, init (and its command list) arrives only after the first input.
-        slash_commands: params.resume_native_id.is_some().then(|| "compact".into()).into_iter().collect(),
+        slash_commands: params.resume_native_id.is_some().then(|| SlashCommand {
+            name: "compact".into(), description: String::new(),
+        }).into_iter().collect(),
+        command_report: None,
+        commands_reported: false,
+        command_location: params.location.clone(),
+        command_cwd: Some(params.cwd.clone()),
+        command_folders: params.additional_folders.clone(),
         model_ledger: None,
         context,
         reported_usage: Vec::new(),
@@ -1072,13 +1088,6 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                 st.native_id = Some(session_id.clone());
                 st.started = true;
                 st.context.model = model.clone();
-                st.slash_commands = value
-                    .get("slash_commands")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect();
                 if first {
                     let _ = events.send(AgentEvent::Started {
                         native_session_id: session_id,
@@ -1086,6 +1095,40 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
                     });
                     st.publish_turn(events);
                 }
+            }
+            if let Some(report) = CommandReport::from_init(value) {
+                let source = {
+                    let st = lock(state);
+                    if st.command_report.as_ref() == Some(&report) {
+                        return;
+                    }
+                    (st.command_location.clone(), st.command_cwd.clone(), st.command_folders.clone())
+                };
+                let (location, cwd, folders) = source;
+                let mut commands = report.commands(&location, cwd.as_deref(), &folders);
+                let mut st = lock(state);
+                st.command_report = Some(report);
+                for command in &mut commands {
+                    if command.description.is_empty() {
+                        if let Some(previous) = st.slash_commands.iter().find(|previous| previous.name == command.name) {
+                            command.description.clone_from(&previous.description);
+                        }
+                    }
+                }
+                publish_commands(&mut st, commands, events);
+            }
+        }
+        "commands_changed" => {
+            if let Some(commands) = value["commands"].as_array() {
+                let commands = commands.iter().filter_map(|item| {
+                    Some(SlashCommand {
+                        name: item["name"].as_str()?.to_owned(),
+                        description: item["description"].as_str().unwrap_or_default().to_owned(),
+                    })
+                }).collect();
+                let mut st = lock(state);
+                st.command_report = None;
+                publish_commands(&mut st, commands, events);
             }
         }
         "status" => {
@@ -1117,6 +1160,14 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
             }
         }
         _ => {}
+    }
+}
+
+fn publish_commands(state: &mut LiveState, commands: Vec<SlashCommand>, events: &Sender<AgentEvent>) {
+    if !state.commands_reported || state.slash_commands != commands {
+        state.commands_reported = true;
+        state.slash_commands = commands.clone();
+        let _ = events.send(AgentEvent::AvailableCommands { commands });
     }
 }
 
@@ -1945,6 +1996,11 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         fatal_seen: false,
         interrupt_requested: false,
         slash_commands: Vec::new(),
+        command_report: None,
+        commands_reported: false,
+        command_location: Location::Native,
+        command_cwd: None,
+        command_folders: Vec::new(),
         model_ledger: None,
         context: ClaudeContext::default(),
         reported_usage: Vec::new(),
@@ -2225,6 +2281,23 @@ mod tests {
         .unwrap();
         assert_eq!(wsl.program, "wsl.exe");
         assert!(wsl.args.windows(2).any(|w| w == ["-d", "Ubuntu"]));
+    }
+
+    #[test]
+    fn fixture_replay_publishes_init_and_replacement_slash_commands() {
+        let (events, _) = replay(include_str!("../../tests/fixtures/claude/available-commands.jsonl"));
+        let updates: Vec<_> = events.iter().filter_map(|event| match event {
+            AgentEvent::AvailableCommands { commands } => Some(commands.as_slice()),
+            _ => None,
+        }).collect();
+        let names: Vec<Vec<_>> = updates.iter().map(|commands| commands.iter().map(|item| item.name.as_str()).collect()).collect();
+        assert_eq!(names, vec![
+            vec!["compact", "project-command", "tools:review", "skill-only", "user-skill"],
+            vec!["model", "new-skill"],
+            vec![],
+        ]);
+        assert_eq!(updates[1][1].description, "New skill");
+        assert_eq!(events.iter().filter(|event| matches!(event, AgentEvent::Started { .. })).count(), 1);
     }
 
     #[test]

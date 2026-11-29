@@ -261,7 +261,7 @@ impl RootView {
             && self.live.selected_thread().is_none()
     }
 
-    fn new_composer(&self) -> bool { self.new_thread.open || self.empty_composer() }
+    pub(super) fn new_composer(&self) -> bool { self.new_thread.open || self.empty_composer() }
 
     pub(super) fn sync_empty_composer(&mut self) {
         if self.empty_composer() {
@@ -1326,6 +1326,16 @@ impl RootView {
         }
     }
 
+    pub(super) fn composer_additional_folders(&self, provider: &ProviderId, cwd: &str) -> Vec<String> {
+        self.current_workspace()
+            .filter(|_| hisyocode_core::workspaces::supports_additional_folders(&provider.0))
+            .map(|workspace| workspace.folders()
+                .filter(|folder| !same_folder(folder, cwd, &workspace.location))
+                .map(str::to_owned)
+                .collect())
+            .unwrap_or_default()
+    }
+
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
         let cwd = self.new_thread.cwd.trim();
         if cwd.is_empty() {
@@ -1346,13 +1356,7 @@ impl RootView {
             .unwrap_or(PermissionMode::Supervised);
         let params = StartParams {
             cwd: PathBuf::from(cwd),
-            additional_folders: self.current_workspace()
-                .filter(|_| hisyocode_core::workspaces::supports_additional_folders(&provider.0))
-                .map(|workspace| workspace.folders()
-                    .filter(|folder| !same_folder(folder, cwd, &workspace.location))
-                    .map(str::to_owned)
-                    .collect())
-                .unwrap_or_default(),
+            additional_folders: self.composer_additional_folders(&provider, cwd),
             model: self.composer.model.clone().filter(|id| self.current_model_exists(id)),
             permission_mode: permission,
             initial_prompt: None,

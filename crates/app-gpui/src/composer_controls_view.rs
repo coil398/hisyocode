@@ -1354,6 +1354,7 @@ impl RootView {
     pub(crate) fn render_fresh_chat(
         &self,
         composer: impl IntoElement,
+        composer_popups: Option<gpui::AnyElement>,
         readonly_focus: &gpui::FocusHandle,
         window: &Window,
         cx: &mut Context<Self>,
@@ -1424,7 +1425,7 @@ impl RootView {
                     .child(self.render_fresh_git_controls(cx))
                     .child(self.render_fresh_context(window, cx))
                     .child(self.render_composer_notices(cx))
-                    .child(composer),
+                    .child(div().relative().children(composer_popups).child(composer)),
             )
     }
 

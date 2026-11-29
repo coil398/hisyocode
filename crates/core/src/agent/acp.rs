@@ -36,7 +36,7 @@ use super::{
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
     Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemOutcome, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RunStatus, StartParams, TurnOutcome,
-    ThreadId,
+    SlashCommand, ThreadId,
 };
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -345,7 +345,7 @@ struct LiveState {
     loading: Option<(u64, Sender<Result<Value, RpcError>>)>,
     can_close: bool,
     config: SessionConfig,
-    commands: Vec<String>,
+    commands: Option<(String, Vec<SlashCommand>)>,
     builtin_compact: bool,
 }
 
@@ -557,7 +557,7 @@ impl AcpConnection {
             loading: None,
             can_close: false,
             config: SessionConfig::default(),
-            commands: Vec::new(),
+            commands: None,
             builtin_compact: profile.id == "opencode",
         }));
         let pump_rpc = Arc::clone(&rpc);
@@ -654,6 +654,7 @@ fn handshake(
     {
         let mut st = lock(state);
         st.native_id = Some(session_id.clone());
+        st.commands = st.commands.take().filter(|(id, _)| id == &session_id);
         st.config.update(&opened);
     }
     apply_permission_mode(rpc, state, &session_id, &params.permission_mode, events)?;
@@ -666,6 +667,9 @@ fn handshake(
     state.status = ConnectionStatus::Open;
     let model = state.config.current_model().unwrap_or_default().to_owned();
     let _ = events.send(AgentEvent::Started { native_session_id: session_id, model });
+    if let Some((_, commands)) = &state.commands {
+        let _ = events.send(AgentEvent::AvailableCommands { commands: commands.clone() });
+    }
     Ok(images)
 }
 
@@ -772,8 +776,8 @@ impl AcpLive {
     fn has_command(&self, name: &str) -> bool {
         lock(&self.connection().state)
             .commands
-            .iter()
-            .any(|item| item == name)
+            .as_ref()
+            .is_some_and(|(_, commands)| commands.iter().any(|item| item.name == name))
     }
 
     fn submit_blocks(&self, blocks: &[Value], is_steer: bool) -> Result<(), AgentError> {
@@ -1224,14 +1228,20 @@ fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<
             }
         }
         "available_commands_update" => {
-            let names = update
-                .get("availableCommands")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect::<Vec<_>>();
-            lock(state).commands = names;
+            let Some(commands) = update["availableCommands"].as_array() else { return };
+            let commands = commands.iter().filter_map(|item| {
+                Some(SlashCommand {
+                    name: item["name"].as_str()?.to_owned(),
+                    description: item["description"].as_str().unwrap_or_default().to_owned(),
+                })
+            }).collect::<Vec<_>>();
+            let mut st = lock(state);
+            if st.native_id.as_ref().is_none_or(|active| active == &session_id) {
+                if st.status == ConnectionStatus::Open {
+                    let _ = events.send(AgentEvent::AvailableCommands { commands: commands.clone() });
+                }
+                st.commands = Some((session_id, commands));
+            }
         }
         "config_option_update" => {
             let mut st = lock(state);
@@ -1644,7 +1654,7 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
         loading: None,
         can_close: false,
         config: SessionConfig::default(),
-        commands: Vec::new(),
+        commands: None,
         builtin_compact: false,
     }));
     handle_update(params, &state, &tx);
@@ -1662,6 +1672,28 @@ mod tests {
     use std::sync::mpsc;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn available_commands_keep_descriptions_and_match_the_acp_session() {
+        let update = |id: &str, commands: Value| json!({
+            "sessionId": id,
+            "update": {"sessionUpdate": "available_commands_update", "availableCommands": commands}
+        });
+        let commands = json!([
+            {"name":"review","description":"Review changes","input":{"hint":"path"}},
+            {"name":"compact","description":"Compact context"}
+        ]);
+        assert!(map_session_update_for_test(&update("other-session", commands.clone())).is_empty());
+        assert_eq!(
+            map_session_update_for_test(&update("sess-1", commands)),
+            [AgentEvent::AvailableCommands { commands: vec![
+                SlashCommand { name: "review".into(), description: "Review changes".into() },
+                SlashCommand { name: "compact".into(), description: "Compact context".into() },
+            ]}]
+        );
+        assert_eq!(map_session_update_for_test(&update("sess-1", json!([]))),
+            [AgentEvent::AvailableCommands { commands: vec![] }]);
+    }
 
     #[test]
     fn agy_closed_exit_uses_pid_log_reason_and_localizes_disk_full() {

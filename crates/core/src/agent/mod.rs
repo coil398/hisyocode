@@ -15,6 +15,7 @@ mod prompt;
 mod supervisor;
 pub mod codex;
 pub mod claude;
+mod claude_commands;
 pub mod acp;
 mod acp_config;
 pub mod opencode;
@@ -319,12 +320,21 @@ pub enum UsageState {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     Started {
         native_session_id: String,
         model: String,
+    },
+    AvailableCommands {
+        commands: Vec<SlashCommand>,
     },
     Status {
         status: RunStatus,

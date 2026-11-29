@@ -451,7 +451,7 @@ fn same_location_path(host: &Path, provider: &Path) -> bool {
     host == provider
 }
 
-fn installation_applies(entry: &Value, cwd: Option<&Path>) -> bool {
+pub(crate) fn installation_applies(entry: &Value, cwd: Option<&Path>) -> bool {
     match entry["scope"].as_str() {
         Some("user" | "managed") => true,
         Some("local" | "project") => entry["projectPath"].as_str().is_some_and(|project| {
@@ -464,7 +464,7 @@ fn installation_applies(entry: &Value, cwd: Option<&Path>) -> bool {
     }
 }
 
-fn installation_path(user: &Path, path: &str) -> Option<PathBuf> {
+pub(crate) fn installation_path(user: &Path, path: &str) -> Option<PathBuf> {
     if let Some((distro, _)) = location::unc_linux(&user.to_string_lossy()) {
         return location::wsl_unc(path, &distro).ok().map(PathBuf::from);
     }

@@ -16,7 +16,7 @@ use super::location::{self, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
 use super::{
     Adapter, AgentError, AgentEvent, ApprovalDecision, Availability, Capabilities, Live, ProviderId,
-    RateLimitSnapshot, RateWindow, SessionStatus,
+    RateLimitSnapshot, RateWindow, SessionStatus, SlashCommand,
     StartParams, ThreadEvent, ThreadId, UsageState, EVENT_RING,
 };
 use crate::provider_login::{self, ProviderLogin};
@@ -47,6 +47,8 @@ pub struct ThreadInfo {
     pub supports_images: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_commands: Option<Vec<SlashCommand>>,
 }
 
 /// `Supervisor` に登録したプロバイダの案内。
@@ -94,6 +96,7 @@ struct SessionRec {
     status: SessionStatus,
     pending: BTreeMap<String, super::ApprovalRequest>,
     prompt_title: Option<String>,
+    available_commands: Option<Vec<SlashCommand>>,
     started_at_ms: Timestamp,
     location: Location,
     seq: u64,
@@ -306,6 +309,7 @@ impl Supervisor {
                 status: SessionStatus::Idle,
                 pending: BTreeMap::new(),
                 prompt_title,
+                available_commands: None,
                 started_at_ms: now_ms(),
                 location,
                 seq,
@@ -320,7 +324,8 @@ impl Supervisor {
             for record in history {
                 // The inherited Started records delimit processes during replay. The
                 // provider's new Started record follows the snapshot.
-                if !matches!(record.event, AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }) {
+                if !matches!(record.event, AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }
+                    | AgentEvent::AvailableCommands { .. }) {
                     deliver_at(&self.inner, &id, provider, record.event, record.at_ms);
                 }
             }
@@ -481,6 +486,7 @@ impl Supervisor {
                 let session = guard.sessions.iter_mut().find(|session| &session.thread_id == thread_id)
                     .ok_or_else(|| AgentError::NotFound { what: thread_id.0.clone() })?;
                 session.live = Arc::from(live);
+                session.available_commands = None;
                 session.status = SessionStatus::Idle;
                 session.pending.clear();
             }
@@ -612,6 +618,7 @@ impl Supervisor {
                 });
             };
             session.live = live;
+            session.available_commands = None;
             session.params = stored;
             session.native_session_id = None;
             session.status = SessionStatus::Idle;
@@ -763,6 +770,7 @@ impl Supervisor {
                 location: session.location.clone(),
                 supports_images: session.live.supports_images(),
                 prompt_title: session.prompt_title.clone(),
+                available_commands: session.available_commands.clone(),
             })
             .collect()
     }
@@ -1171,10 +1179,14 @@ fn accept(
 
 fn apply(session: &mut SessionRec, event: &AgentEvent) {
     match event {
+        AgentEvent::AvailableCommands { commands } => {
+            session.available_commands = Some(commands.clone());
+        }
         AgentEvent::Started {
             native_session_id, ..
         } => {
             session.native_session_id = Some(native_session_id.clone());
+            session.available_commands = None;
             session.pending.clear();
         }
         AgentEvent::Title { title } if !title.trim().is_empty() => {
