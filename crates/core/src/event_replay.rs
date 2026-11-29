@@ -785,7 +785,7 @@ pub(crate) fn replay_events(
                     pos
                 });
                 turns[pos].items.push(TurnItem::Notice {
-                    text: "キャッシュが切れていたので先に圧縮".into(),
+                    text: "送信前に圧縮".into(),
                 });
             }
             AgentEvent::Error { message, fatal } => {

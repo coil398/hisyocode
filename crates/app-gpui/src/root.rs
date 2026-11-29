@@ -275,7 +275,7 @@ const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 7] = [
     ("identity", "エージェントと場所", ThreadInfoItem::Identity),
     ("folder", "フォルダ", ThreadInfoItem::Folder),
     ("branch", "ブランチ", ThreadInfoItem::Branch),
-    ("changes", "変更（差分を開く）", ThreadInfoItem::Changes),
+    ("changes", "変更", ThreadInfoItem::Changes),
     ("editor", "エディタで開く", ThreadInfoItem::Editor),
     ("model", "モデルとコンテキスト", ThreadInfoItem::Model),
     ("cost", "費用の内訳", ThreadInfoItem::Cost),
@@ -11301,7 +11301,7 @@ mod tests {
             let items = transcript.turns.iter().flat_map(|turn| &turn.items).collect::<Vec<_>>();
             assert!(!items.iter().any(|item| matches!(item, TurnItem::UserMessage { text } if text == "/compact")));
             assert_eq!(items.iter().filter(|item| matches!(item, TurnItem::Notice { text }
-                if text == "キャッシュが切れていたので先に圧縮")).count(), 1);
+                if text == "送信前に圧縮")).count(), 1);
             assert_eq!(items.iter().filter(|item| matches!(item, TurnItem::Error { message, .. }
                 if message == "圧縮のテストエラー")).count(), usize::from(matches!(outcome, TurnOutcome::Failed { .. })));
             supervisor.unsubscribe(subscription);

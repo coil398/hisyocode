@@ -15,7 +15,7 @@ pub fn by_model(sessions: &[Session]) -> ModelSummary {
 
 pub fn format(summary: &ModelSummary, model_label: impl Fn(&str) -> String) -> String {
     if summary.models.is_empty() {
-        return "使用量の記録なし".into();
+        return String::new();
     }
     let mut lines = vec!["モデル別".to_owned()];
     for (model, totals) in &summary.models {

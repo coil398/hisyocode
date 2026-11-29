@@ -1203,7 +1203,7 @@ fn chart(
         .child(grid);
     for (index, day) in report.days.iter().enumerate() {
         let target = UsageHover::Day(day.index);
-        if hovered == Some(target) {
+        if hovered == Some(target) && !day.providers.is_empty() {
             let day = Day {
                 index: day.index,
                 total: day.total.clone(),
@@ -1242,9 +1242,6 @@ fn day_tip(day: &Day, row_height: Pixels, theme: Theme) -> Div {
     );
     let header = div().font_weight(FontWeight::SEMIBOLD).child(date);
     let tip = div().flex().flex_col().gap(row_height / 4.).child(header);
-    if day.providers.is_empty() {
-        return tip.child(div().text_color(rgb(theme.fg[1])).child("記録なし"));
-    }
 
     let show_cost = day.total.cost.is_some() || day.providers.keys().any(|provider| !usage_history::is_agy(provider));
     let rows: Vec<_> = day

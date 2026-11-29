@@ -615,10 +615,8 @@ impl RootView {
                     })
                     .collect::<Vec<_>>(),
             )
-            .child(panel_heading("開発サーバー", theme));
-        if self.terminal_remote() {
-            rows = rows.child(panel_message("この PC のスレッドを選ぶ", theme));
-        } else if self.right_panel.port_project.is_some() {
+            .when(!self.terminal_remote(), |rows| rows.child(panel_heading("開発サーバー", theme)));
+        if !self.terminal_remote() && self.right_panel.port_project.is_some() {
             match &self.right_panel.ports {
                 None if self.right_panel.port_reading => {
                     rows = rows.child(panel_message("確認中…", theme));

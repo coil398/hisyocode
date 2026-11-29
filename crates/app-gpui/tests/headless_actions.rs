@@ -1345,10 +1345,9 @@ fn gaps_key_list_and_repo_result_are_shown(cx: &mut TestAppContext) {
         let lines = hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 5);
         assert_eq!(lines[0], "変更 ctrl-k → settings.open");
         model.dispatch("keys.reset").unwrap();
-        assert_eq!(
-            hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 0)[0],
-            "変更なし"
-        );
+        let lines = hisyocode::keys::summary_lines(&hisyocode_core::sys::home_dir(), 0);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("ほか "));
 
         // 新規作成の結果が新規画面と結果の行に出る。
         model.palette.query = project.display().to_string();

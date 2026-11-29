@@ -503,7 +503,7 @@ impl RootView {
         self.pending_confirm = Some(PendingConfirm {
             command: "folder.remove".into(),
             title: "一覧から消す".into(),
-            detail: format!("「{name}」のスレッド {} 件を一覧から消します。ログは残ります。", thread_keys.len()),
+            detail: format!("「{name}」のスレッド {} 件", thread_keys.len()),
             thread_keys,
         });
         Ok(())

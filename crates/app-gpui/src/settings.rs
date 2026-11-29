@@ -681,13 +681,13 @@ impl Page {
                     Row("compact-threshold", "圧縮を始める使用率", ""),
                 ]),
                 Group("送信前の圧縮", &[
-                    Row("features.toggleCacheCompact", "キャッシュ切れ後は圧縮してから送る", "既定で Claude が対象"),
-                    Row("cache-compact-tokens", "圧縮を始めるトークン数", "指定したトークン数を超えた会話が対象"),
-                    Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", "API キーなどで 5 分の設定を使う場合は変更"),
+                    Row("features.toggleCacheCompact", "キャッシュ切れ後は圧縮してから送る", ""),
+                    Row("cache-compact-tokens", "圧縮を始めるトークン数", ""),
+                    Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", ""),
                     Row("features.toggleCodexCacheCompact", "Codex でも圧縮", ""),
                     Row("cache-compact-codex-ttl", "Codex のキャッシュ期限", ""),
                     Row("features.toggleOpenCodeCacheCompact", "OpenCode でも圧縮", ""),
-                    Row("cache-compact-opencode-ttl", "OpenCode のキャッシュ期限", "使っているモデルに合わせて変更"),
+                    Row("cache-compact-opencode-ttl", "OpenCode のキャッシュ期限", ""),
                 ]),
             ],
             Self::Providers => &[
@@ -1383,8 +1383,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
         }
         "usage" => {
-            details = details.child(hint(root.settings_usage_summary(), theme)
-                .debug_selector(|| "settings-usage-summary".into()));
+            let summary = root.settings_usage_summary();
+            if !summary.is_empty() {
+                details = details.child(hint(summary, theme)
+                    .debug_selector(|| "settings-usage-summary".into()));
+            }
             crate::root::command_button(cx, "usage.open", "使用量を開く", theme).into_any_element()
         }
         "version" => {

@@ -379,9 +379,6 @@ fn describe_bindings(home: &Path, default_limit: usize, display: bool) -> Vec<(&
     for keys in &user.unassign {
         lines.push(("割り当てを外したキー", format!("外した {}", key_label(keys))));
     }
-    if lines.is_empty() {
-        lines.push(("", "変更なし".into()));
-    }
     let defaults: Vec<_> = defaults_for_this_os()
         .into_iter()
         .filter(|binding| {
@@ -414,7 +411,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let plain = summary_lines(&dir, 3);
-        assert_eq!(plain[0], "変更なし");
+        assert_eq!(plain.len(), 4);
         assert!(plain.last().unwrap().starts_with("ほか "), "{plain:?}");
         bind(&dir, "ctrl-k", "settings.open").unwrap();
         unassign(&dir, "ctrl-n").unwrap();

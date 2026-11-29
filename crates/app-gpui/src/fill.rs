@@ -768,8 +768,9 @@ impl RootView {
 
     fn show_usage_by_model(&mut self) -> Result<(), String> {
         let text = self.usage_by_model_text();
-        self.fill.usage = Some(text.clone());
-        self.fill.note(text);
+        let summary = (!text.is_empty()).then_some(text);
+        self.fill.usage = summary.clone();
+        self.fill.status = summary;
         Ok(())
     }
 
