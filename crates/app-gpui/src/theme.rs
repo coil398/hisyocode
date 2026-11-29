@@ -60,11 +60,11 @@ impl Theme {
 
     pub const DARK: Theme = Theme {
         bg: [0x171924, 0x14161F, 0x262838],
-        fg: [0xF4EFE6, 0xBDB8C2, 0x9E99A6],
+        fg: [0xF4EFE6, 0xC2BDC7, 0xABA6B4],
         card: 0x1C1E2A,
         log: 0x12141C,
-        line: 0x33343C,
-        line_strong: 0x5A5860,
+        line: 0x4A4C5A,
+        line_strong: 0x787788,
         ring: 0xC8B8E8,
         accent: 0xC8B8E8,
         on_accent: 0x14161F,
@@ -78,20 +78,20 @@ impl Theme {
 
     pub const LIGHT: Theme = Theme {
         bg: [0xEFE8DC, 0xF3EEE6, 0xEBE4D8],
-        fg: [0x2A2830, 0x605B68, 0x716C78],
+        fg: [0x2A2830, 0x57525F, 0x635E6B],
         card: 0xFFFAF4,
         log: 0xF7F2EA,
-        line: 0xDCD6CF,
-        line_strong: 0xA8A2A0,
-        ring: 0x7A6AB0,
-        accent: 0x7A6AB0,
+        line: 0xB7B0A7,
+        line_strong: 0x827C77,
+        ring: 0x63529E,
+        accent: 0x63529E,
         on_accent: 0xFFFAF4,
-        success: 0x2F9D72,
-        warn: 0xC4843A,
-        danger: 0xC45A66,
-        info: 0x2A8AA8,
-        idle: 0x7A7490,
-        done: 0x4A6EB0,
+        success: 0x1C7451,
+        warn: 0x8A5617,
+        danger: 0x9E3542,
+        info: 0x1B6780,
+        idle: 0x5C5673,
+        done: 0x3A5692,
     };
 
     /// 透過の薄い色（約 16%）。バッジや選択の下地。
@@ -189,9 +189,11 @@ pub const TEXT_SM: Pixels = px(13.);
 pub const TEXT_BASE: Pixels = px(15.);
 pub const TEXT_LG: Pixels = px(18.);
 pub const TEXT_XL: Pixels = px(22.);
+pub const TEXT_TITLE: Pixels = px(24.);
 
 /// 寸法。
 pub const TOPBAR_H: Pixels = px(48.);
+pub const CONTROL_SM_H: Pixels = px(26.);
 pub const CONTROL_H: Pixels = px(32.);
 pub const ROW_MIN_H: Pixels = px(44.);
 pub const PALETTE_W: Pixels = px(512.);
@@ -423,5 +425,75 @@ mod tests {
         assert_eq!(Theme::LIGHT.bg[1], 0xF3EEE6);
         assert_eq!(R_MD, px(10.));
         assert_eq!(TEXT_SM, px(13.));
+    }
+
+    #[test]
+    fn wcag_aa_contrast_holds_for_both_themes() {
+        fn linear_channel(c: u32) -> f64 {
+            let s = (c as f64) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn relative_luminance(rgb: u32) -> f64 {
+            let r = linear_channel((rgb >> 16) & 0xFF);
+            let g = linear_channel((rgb >> 8) & 0xFF);
+            let b = linear_channel(rgb & 0xFF);
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        fn contrast(a: u32, b: u32) -> f64 {
+            let la = relative_luminance(a);
+            let lb = relative_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        for (name, theme) in [("DARK", Theme::DARK), ("LIGHT", Theme::LIGHT)] {
+            let surfaces = [
+                ("bg[0]", theme.bg[0]),
+                ("bg[1]", theme.bg[1]),
+                ("bg[2]", theme.bg[2]),
+                ("card", theme.card),
+                ("log", theme.log),
+            ];
+            let texts = [
+                ("fg[0]", theme.fg[0]),
+                ("fg[1]", theme.fg[1]),
+                ("fg[2]", theme.fg[2]),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warn", theme.warn),
+                ("danger", theme.danger),
+                ("info", theme.info),
+                ("idle", theme.idle),
+                ("done", theme.done),
+            ];
+            for (t_name, fg_color) in texts {
+                for (s_name, bg_color) in surfaces {
+                    let ratio = contrast(fg_color, bg_color);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name} {t_name} (0x{fg_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 4.5"
+                    );
+                }
+            }
+            let on_accent_ratio = contrast(theme.on_accent, theme.accent);
+            assert!(
+                on_accent_ratio >= 4.5,
+                "{name} on_accent on accent contrast {on_accent_ratio:.2} < 4.5"
+            );
+
+            for (u_name, ui_color) in [("ring", theme.ring), ("line_strong", theme.line_strong)] {
+                for (s_name, bg_color) in surfaces {
+                    let ratio = contrast(ui_color, bg_color);
+                    assert!(
+                        ratio >= 3.0,
+                        "{name} {u_name} (0x{ui_color:06X}) on {s_name} (0x{bg_color:06X}) contrast {ratio:.2} < 3.0"
+                    );
+                }
+            }
+        }
     }
 }

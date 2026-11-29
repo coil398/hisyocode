@@ -16,7 +16,7 @@ use hisyocode_core::terminal::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{input_field, Focus, InputField, RootView};
+use super::{terminal_input_field, Focus, InputField, RootView};
 use crate::theme::Theme;
 
 const REMOTE_MESSAGE: &str = "つないだ PC の端末は未対応";
@@ -599,7 +599,10 @@ impl RootView {
                 }
             }))
             .child(canvas(
-                move |bounds, _, _| prepaint_bounds.set(bounds),
+                {
+                    let prepaint_bounds = prepaint_bounds.clone();
+                    move |bounds, _, _| prepaint_bounds.set(bounds)
+                },
                 move |bounds, (), window, cx| {
                     entity.update(cx, |root, cx| {
                         if let Some((_, tab)) = root.visible_project_terminal() {
@@ -608,17 +611,37 @@ impl RootView {
                     });
                 },
             ).size_full())
-            .when(self.focus == Focus::Terminal, |body| body.child(
-                div()
-                    .absolute()
-                    .left(width * cursor.column.0 as f32)
-                    .top(px(ROW_HEIGHT * cursor_row as f32))
-                    .right_0()
-                    .font_family(terminal_font())
-                    .text_size(px(FONT_SIZE))
-                    .line_height(px(ROW_HEIGHT))
-                    .child(input_field(&self.text_input, InputField::Terminal, "", "", cx)),
-            ))
+            .when(self.focus == Focus::Terminal, |body| {
+                let composing = self.is_composing();
+                let cursor_x = width * cursor.column.0 as f32;
+                let bounds_w = prepaint_bounds.get().size.width;
+                let left = if composing && bounds_w > px(140.) {
+                    cursor_x.min(bounds_w - px(140.))
+                } else {
+                    cursor_x
+                };
+                body.child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .top(px(ROW_HEIGHT * cursor_row as f32))
+                        .max_w_full()
+                        .when(composing, |overlay| {
+                            overlay
+                                .min_w(px(140.))
+                                .px_1()
+                                .rounded(px(4.))
+                                .bg(rgb(theme.card))
+                                .border_1()
+                                .border_color(rgb(theme.ring))
+                        })
+                        .when(!composing, |overlay| overlay.right_0())
+                        .font_family(terminal_font())
+                        .text_size(px(FONT_SIZE))
+                        .line_height(px(ROW_HEIGHT))
+                        .child(terminal_input_field(&self.text_input, "project", cx)),
+                )
+            })
     }
 }
 

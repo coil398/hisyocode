@@ -679,9 +679,9 @@ impl RootView {
                         .border_color(rgb(if self.focus == Focus::FileFilter {
                             theme.ring
                         } else {
-                            theme.line
+                            theme.line_strong
                         }))
-                        .bg(rgb(theme.bg[1]))
+                        .bg(rgb(theme.card))
                         .child(
                             input_field(
                                 &self.text_input,

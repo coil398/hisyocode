@@ -405,7 +405,7 @@ impl RootView {
             ]
             .into_iter()
             .map(|(tab, label)| {
-                choice(cx, label, page.tab == tab, theme, move |page| {
+                choice(cx, "usage-tab", label, page.tab == tab, theme, move |page| {
                     page.tab = tab;
                     page.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 })
@@ -416,7 +416,7 @@ impl RootView {
             [(false, "7日"), (true, "30日")]
                 .into_iter()
                 .map(|(long, label)| {
-                    choice(cx, label, page.long_range == long, theme, move |page| {
+                    choice(cx, "usage-range", label, page.long_range == long, theme, move |page| {
                         page.long_range = long
                     })
                 })
@@ -510,13 +510,14 @@ impl RootView {
 
 fn choice(
     cx: &mut Context<RootView>,
+    group: &'static str,
     label: &'static str,
     selected: bool,
     theme: Theme,
     change: impl Fn(&mut UsagePage) + 'static,
 ) -> gpui::Stateful<Div> {
     div()
-        .id(label)
+        .id(SharedString::from(format!("{group}:{label}")))
         .flex_shrink_0()
         .px_3()
         .py_1()
@@ -758,7 +759,7 @@ fn trend(
         }
         cards = cards.child(
             card(theme)
-                .id(label)
+                .id(("usage-stat", index))
                 .flex_1()
                 .min_w_0()
                 .p_3()
@@ -796,7 +797,7 @@ fn trend(
     ]
     .into_iter()
     .map(|(item, label)| {
-        choice(cx, label, metric == item, theme, move |page| {
+        choice(cx, "usage-metric", label, metric == item, theme, move |page| {
             page.metric = item
         })
     })
@@ -1086,7 +1087,7 @@ fn breakdown(
     ]
     .into_iter()
     .map(|(item, label)| {
-        choice(cx, label, group == item, theme, move |page| {
+        choice(cx, "usage-breakdown", label, group == item, theme, move |page| {
             page.breakdown = item
         })
     })
@@ -1589,5 +1590,41 @@ mod limit_tests {
             ("WSL2 Ubuntu", "codex", Some("ubuntu-first"), Some(45.)),
             ("WSL2 Ubuntu", "codex", Some("ubuntu-second"), Some(60.)),
         ]);
+    }
+
+    #[gpui::test]
+    fn usage_trend_renders_stat_cards_and_metric_choices_without_id_collision(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.usage_page.open = true;
+            root.usage_page.tab = Tab::Trend;
+            root.usage_page.busy = true;
+            root.usage_page.data = Some(PageData {
+                reports: [
+                    Some(UsageReport {
+                        days: (20_000..20_007)
+                            .map(|index| Day { index, ..Day::default() })
+                            .collect(),
+                        ..UsageReport::default()
+                    }),
+                    None,
+                ],
+                local: Arc::default(),
+                revision: 0,
+            });
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        for metric in [Metric::Total, Metric::Input, Metric::Cached, Metric::Output, Metric::Cost] {
+            view.update(cx, |root, cx| {
+                root.usage_page.metric = metric;
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+        }
+        assert!(cx.debug_bounds("usage-chart-plot").is_some());
     }
 }

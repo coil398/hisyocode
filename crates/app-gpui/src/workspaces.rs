@@ -468,8 +468,22 @@ impl RootView {
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if id == 0 { "ワークスペースを追加" } else { "ワークスペースを編集" }))
-                .child(div().flex_shrink_0().px_2().py_1().rounded(crate::theme::R_SM).border_1().border_color(rgb(theme.line))
-                    .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded(crate::theme::R_SM)
+                        .border_1()
+                        .cursor_text()
+                        .bg(rgb(theme.card))
+                        .border_color(rgb(if self.input_target() == Some(InputField::WorkspaceName) {
+                            theme.ring
+                        } else {
+                            theme.line_strong
+                        }))
+                        .child(input_field(&self.text_input, InputField::WorkspaceName, &draft.name, "名前", cx)),
+                )
                 .child(div().relative().flex_shrink_0()
                     .child(toolbar_button("workspace-location", &format!("{location} ▾"), "場所を選ぶ", theme)
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {

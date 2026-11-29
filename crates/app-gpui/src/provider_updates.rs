@@ -127,6 +127,7 @@ fn npm_latest(registry: &str, package: &str) -> Option<String> {
     Some(data["version"].as_str()?.to_owned())
 }
 
+#[cfg(test)]
 pub(super) fn latest_version(
     kind: ProviderLogin,
     place: &Location,

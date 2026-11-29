@@ -102,7 +102,10 @@ impl Palette {
 
     pub fn refresh(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
         self.items = if let Some((id, hint)) = self.argument {
-            let label = commands().iter().find(|(command, _)| *command == id).unwrap().1;
+            let label = commands()
+                .iter()
+                .find(|(command, _)| *command == id)
+                .map_or(id, |(_, label)| *label);
             vec![command_item(id, label, "接続", Some(hint), format!("{id}:{}", self.query.trim()))]
         } else {
             collect(&self.query, sessions, now_ms, store)

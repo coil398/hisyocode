@@ -1,0 +1,83 @@
+{
+  "version": "1.0.0",
+  "name": "hisyocode Design System",
+  "aesthetic": {
+    "direction": "Calm warm studio workbench with high information density and crisp hierarchy",
+    "principles": [
+      "ダークは深い藍灰、ライトは温かい生成り紙基調を維持する",
+      "色相の過度な主張を避け、単一の落ち着いた紫アクセントと機能的な状態色で整理する",
+      "色付きの左アクセント帯・グラデーション・濃いドロップシャドウを使わず、1px 境界線と面階調で空間を分ける",
+      "すべての文字列・UI境界は WCAG 2.1 AA（通常文字 4.5:1、操作境界・フォーカスリング 3.0:1）を満たす"
+    ],
+    "language": {
+      "locale": "ja-JP",
+      "tone": "話し言葉・体言止め基調で短く自然に表記し、翻訳調（済み・許可待ち等）を避ける"
+    }
+  },
+  "reference": {
+    "tokens": "crates/app-gpui/src/theme.rs",
+    "primitives": "crates/app-gpui/src/ui.rs",
+    "documentation": "crates/core/secretary-agent/skills/guide/docs/使い方.md"
+  },
+  "system": {
+    "themes": [
+      "Theme::DARK",
+      "Theme::LIGHT"
+    ],
+    "surfaces": [
+      "bg[0] (rail / chrome)",
+      "bg[1] (base canvas)",
+      "bg[2] (elevated / hover / active chip)",
+      "card (cards / dialogs / popovers / inputs)",
+      "log (monospaced output / terminal / code block)"
+    ],
+    "typography": {
+      "font_sans": "theme::font_sans",
+      "font_mono": "theme::font_mono",
+      "scale": {
+        "TEXT_MICRO": "11px",
+        "TEXT_XS": "12px",
+        "TEXT_SM": "13px (default)",
+        "TEXT_BASE": "15px",
+        "TEXT_LG": "18px",
+        "TEXT_XL": "22px",
+        "TEXT_TITLE": "24px"
+      }
+    },
+    "spacing_and_radii": {
+      "radii": {
+        "R_SM": "6px",
+        "R_MD": "10px",
+        "R_LG": "14px"
+      },
+      "control_heights": {
+        "CONTROL_SM_H": "26px",
+        "CONTROL_H": "32px",
+        "TOPBAR_H": "48px",
+        "ROW_MIN_H": "44px"
+      }
+    },
+    "primitives": [
+      "ui::ButtonVariant (Primary | Secondary | Ghost | Danger)",
+      "ui::button_shell",
+      "ui::compact_button",
+      "ui::input_shell",
+      "ui::popover_surface",
+      "ui::modal_surface",
+      "ui::kbd_badge",
+      "ui::error_banner",
+      "ui::section_heading",
+      "ui::empty_message"
+    ]
+  },
+  "conventions": {
+    "element_ids": "ループやタブ・同一種類の複数カード内では静的リテラル ID を使わず、行・項目ごとの一意な識別子を付与する",
+    "focus_ring": "アクティブ入力欄およびモーダル操作対象は 1px 枠線に theme.ring を適用する",
+    "ime_handling": "全テキスト入力・ターミナルで変換中（preedit）文節の区別と変換確定・取消直後の Enter/Escape 誤発火抑制を必ず行う"
+  },
+  "antipatterns": [
+    "主要画面ファイル（root.rs, session_list.rs, palette.rs, composer.rs, settings.rs, live.rs）での .border_l* / linear_gradient / .shadow_* の使用（theme::tests::no_colored_side_bars_or_gradients_on_screens で禁止）",
+    "theme.rs 外での随意な rgb(0x...) 直書き（QR 白背景など意図ある例外を除く）",
+    "各ファイルでの独自ボタン・入力枠スタイルの重複定義"
+  ]
+}

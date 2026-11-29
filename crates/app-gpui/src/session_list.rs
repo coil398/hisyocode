@@ -264,7 +264,7 @@ pub(crate) fn render_rows(
     let mono = markdown_cache.borrow().monospace(cx);
     let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
     let mut frame = markdown_cache.borrow_mut().begin(ThreadKey::of(session));
-    let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().w_full().min_w_0();
+    let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().flex_shrink_0().w_full().min_w_0();
     for (position, row) in rows.iter().enumerate() {
         let content = match row {
             TranscriptRow::Item(turn_index, index) => {

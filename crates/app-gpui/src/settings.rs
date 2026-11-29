@@ -815,7 +815,7 @@ fn row_available(root: &RootView, row: Row) -> bool {
     }
 }
 
-pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl IntoElement {
+pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context<RootView>) -> impl IntoElement {
     let jump_to = root.settings.jump_to.take();
     let settings = &root.settings;
     let page = settings.page;
@@ -858,12 +858,13 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
             }));
     }
 
+    let content_width = gpui::px((viewport_width - 212. - 48.).clamp(0., 960.));
     let mut content = div().id("settings-scroll").debug_selector(|| "settings-scroll".into())
-        .flex().flex_col().flex_1().min_h_0().overflow_y_scroll()
+        .flex().flex_col().items_center().flex_1().min_h_0().overflow_y_scroll()
         .track_scroll(settings.scroll()).px_6().pb_6();
     if page == Page::Project && cwd.is_none() {
         content = content.child(div().id("settings-project-empty").debug_selector(|| "settings-project-empty".into())
-            .pt_4().child(hint("プロジェクトを選ぶと出ます", theme)));
+            .w(content_width).min_w_0().flex_shrink_0().pt_4().child(hint("プロジェクトを選ぶと出ます", theme)));
     }
     let mut row_index = 0;
     for Group(title, rows) in page.groups() {
@@ -873,7 +874,7 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
                 settings.scroll().scroll_to_top_of_item(row_index);
             }
             row_index += 1;
-            content = content.child(div().w_full().max_w(px(960.)).mx_auto().flex_shrink_0()
+            content = content.child(div().w(content_width).min_w_0().flex_shrink_0()
                 .when(index == 0 && !title.is_empty(), |section| section.child(section_label(title, theme)))
                 .child(render_row(root, row, theme, cx)));
         }
@@ -887,8 +888,8 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
                 .font_weight(gpui::FontWeight::SEMIBOLD).child("設定"))
             .child(div().id("settings-search").debug_selector(|| "settings-search".into())
                 .min_w_0().h(px(34.)).flex().items_center().gap_2().px_2()
-                .rounded(crate::theme::R_SM).border_1().bg(rgb(theme.bg[1]))
-                .border_color(rgb(if settings.search_focused { theme.ring } else { theme.line }))
+                .rounded(crate::theme::R_SM).border_1().bg(rgb(theme.bg[1])).cursor_text()
+                .border_color(rgb(if settings.search_focused { theme.ring } else { theme.line_strong }))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, window, cx| {
                     root.hermes.editing = None;
                     root.settings.focused_filter = None;
@@ -914,7 +915,7 @@ pub(crate) fn element(root: &mut RootView, cx: &mut Context<RootView>) -> impl I
             .child(div().flex().items_start().justify_between().gap_3().px_6().pt_5().pb_3()
                 .flex_shrink_0().border_b_1().border_color(rgb(theme.line))
                 .child(div().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_size(px(23.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_size(crate::theme::TEXT_XL).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                     .when(!page.description().is_empty(), |header| header.child(hint(page.description(), theme))))
                 .child(control_button("settings-close", "×", false, theme)
                     .tab_index(2).text_size(crate::theme::TEXT_LG)
@@ -1153,8 +1154,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     if settings.link_url.is_some() { "新しい URL" } else { "URL を出す" }, theme, "settings.link")))
                 .when_some(settings.link_url.clone(), |row, url| row.child(
                     control_button("settings-link-url-copy", "コピー", false, theme)
-                        .on_click(cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            root.fill.note("URL をコピー");
+                            cx.notify();
                         }))))
                 .when(!can_issue && settings.link_url.is_none(), |row| row.child(
                     setting_value("同じネットワークで起動すると表示できます", theme)))

@@ -60,18 +60,13 @@ fn popup(child: impl IntoElement) -> impl IntoElement {
 }
 
 fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    div()
+    crate::ui::popover_surface(theme)
         .id(id)
-        .occlude()
         .flex()
         .flex_col()
         .min_w_0()
         .overflow_hidden()
-        .border_1()
-        .border_color(rgb(theme.line_strong))
         .rounded(crate::theme::R_LG)
-        .bg(rgb(theme.card))
-        .shadow_lg()
 }
 
 fn menu_row(id: impl Into<gpui::ElementId>, theme: Theme) -> gpui::Stateful<gpui::Div> {
@@ -317,14 +312,20 @@ impl RootView {
                 bar.child(self.render_permission_trigger("…", ComposerMenu::Overflow, cx))
             })
             .when(self.composer_remote().is_none(), |bar| {
+                let compact_mode = width < 560.;
+                let mode_text = if compact_mode {
+                    "≡"
+                } else {
+                    self.composer.send_mode_label()
+                };
                 bar.child(
                     toolbar_button(
                         "send-mode",
-                        "≡",
+                        mode_text,
                         &format!("送信方法 · {}", self.composer.send_mode_label()),
                         theme,
                     )
-                    .text_size(crate::theme::TEXT_BASE)
+                    .when(compact_mode, |button| button.text_size(crate::theme::TEXT_BASE))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         let _ = this.dispatch("composer.cycleSendMode");
                         cx.notify();
@@ -536,8 +537,10 @@ impl RootView {
         .w_full()
         .min_h_0();
 
+        let popup_w = px(548.).min(max_width);
+        let rail_w = if f32::from(popup_w) < 420. { px(124.) } else { px(156.) };
         popup_surface("model-picker-popup", theme)
-            .w(px(548.))
+            .w(popup_w)
             .max_w(max_width)
             .max_h(max_height)
             .child(
@@ -552,8 +555,8 @@ impl RootView {
                                 .id("picker-providers")
                                 .flex()
                                 .flex_col()
-                                .w(px(156.))
-                                .min_w(px(156.))
+                                .w(rail_w)
+                                .min_w(rail_w)
                                 .flex_shrink_0()
                                 .border_r_1()
                                 .border_color(rgb(theme.line))
@@ -858,18 +861,13 @@ impl RootView {
     ) -> impl IntoElement {
         let query = &self.picker.query;
         let focused = self.picker.focus == PickerFocus::Search;
-        div()
-            .id(id)
+        crate::ui::input_shell(id, focused, true, theme)
             .flex()
             .items_center()
             .flex_shrink_0()
-            .h(px(32.))
+            .h(crate::theme::CONTROL_H)
             .px_2()
             .gap_2()
-            .rounded(crate::theme::R_SM)
-            .border_1()
-            .border_color(rgb(if focused { theme.ring } else { theme.line }))
-            .bg(rgb(theme.bg[1]))
             .child(
                 div()
                     .text_color(rgb(theme.fg[2]))

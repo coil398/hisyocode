@@ -124,7 +124,7 @@ use file_preview::PreviewLines;
 
 #[path = "text_input.rs"]
 mod text_input;
-pub(crate) use text_input::{InputField, TextInput, TranscriptMessage, TranscriptSpan, TranscriptText, input_field, settings_filter_field};
+pub(crate) use text_input::{InputField, TextInput, TranscriptMessage, TranscriptSpan, TranscriptText, input_field, settings_filter_field, terminal_input_field};
 
 struct QueueEdit {
     key: ThreadKey,
@@ -230,6 +230,7 @@ pub struct RootView {
     detail_scroll: gpui::ScrollHandle,
     detail_list: gpui::ListState,
     detail_rows: std::rc::Rc<Vec<session_list::TranscriptRow>>,
+    detail_row_stamps: Vec<u64>,
     detail_list_key: Option<ThreadKey>,
     detail_list_hit: Option<(u32, usize)>,
     sidebar_scroll: gpui::ScrollHandle,
@@ -538,6 +539,7 @@ impl RootView {
             detail_scroll: gpui::ScrollHandle::new(),
             detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(160.)),
             detail_rows: Default::default(),
+            detail_row_stamps: Vec::new(),
             detail_list_key: None,
             detail_list_hit: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
@@ -2898,8 +2900,16 @@ impl RootView {
                             .w(crate::theme::SP_8)
                             .h(crate::theme::CONTROL_H)
                             .rounded(crate::theme::R_SM)
+                            .border_1()
+                            .border_color(rgb(theme.line))
                             .bg(rgb(theme.bg[2]))
-                            .hover(|style| style.bg(Theme::mix(theme.fg[0], theme.bg[2], 10)))
+                            .hover(|style| {
+                                style
+                                    .bg(Theme::mix(theme.fg[0], theme.bg[2], 10))
+                                    .border_color(rgb(theme.line_strong))
+                            })
+                            .cursor_pointer()
+                            .tooltip(crate::theme::tooltip("新しいスレッド"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2915,14 +2925,30 @@ impl RootView {
                             .flex_1()
                             .flex()
                             .items_center()
+                            .justify_between()
+                            .gap_1()
                             .h(crate::theme::CONTROL_H)
                             .px(crate::theme::SP_2)
                             .rounded(crate::theme::R_MD)
+                            .border_1()
+                            .border_color(rgb(theme.line))
                             .bg(rgb(theme.bg[2]))
                             .text_size(crate::theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
-                            .hover(|style| style.text_color(rgb(theme.fg[0])))
+                            .hover(|style| {
+                                style
+                                    .text_color(rgb(theme.fg[0]))
+                                    .border_color(rgb(theme.line_strong))
+                            })
+                            .cursor_pointer()
+                            .tooltip(crate::theme::tooltip("スレッドとコマンドを検索"))
                             .child(SharedString::from("検索"))
+                            .when(width >= 200., |button| {
+                                button.child(crate::ui::kbd_badge(
+                                    if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" },
+                                    theme,
+                                ))
+                            })
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let _ = this.dispatch("palette.open");
                                 cx.notify();
@@ -4805,6 +4831,126 @@ impl RootView {
         ).into_any_element()
     }
 
+    /// 仮想リスト各行の高さに関わる状態だけを軽量にハッシュ化する。
+    fn detail_row_stamps(
+        &self,
+        rows: &[session_list::TranscriptRow],
+        hit: Option<(u32, usize)>,
+    ) -> Vec<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let Some(session) = self.transcript_session() else {
+            return Vec::new();
+        };
+        let thread_key = ThreadKey::of(session);
+        let cache = self.markdown_cache.borrow();
+        let finding =
+            self.remote_selected.is_none() && self.find.open && !self.find.query.trim().is_empty();
+        rows.iter()
+            .map(|row| {
+                let mut hasher = DefaultHasher::new();
+                match row {
+                    session_list::TranscriptRow::Item(turn_index, item_index) => {
+                        let turn = &session.turns[*turn_index];
+                        let key = (turn.index, *item_index);
+                        0u8.hash(&mut hasher);
+                        (hit == Some(key)).hash(&mut hasher);
+                        finding.hash(&mut hasher);
+                        self.expanded_tools.contains(&key).hash(&mut hasher);
+                        match &turn.items[*item_index] {
+                            TurnItem::UserMessage { text }
+                            | TurnItem::AssistantMessage { text } => {
+                                let mine = matches!(
+                                    &turn.items[*item_index],
+                                    TurnItem::UserMessage { .. }
+                                );
+                                (0u8, mine, text.len(), cache.cached_source_len(&thread_key, key))
+                                    .hash(&mut hasher);
+                            }
+                            TurnItem::Error { message, .. } => {
+                                (1u8, message.len()).hash(&mut hasher);
+                            }
+                            TurnItem::Command {
+                                command, output, ..
+                            } => {
+                                (2u8, command.len(), output.as_deref().map(str::len))
+                                    .hash(&mut hasher);
+                            }
+                            other => {
+                                (
+                                    3u8,
+                                    std::mem::discriminant(other),
+                                    session_list::item_text(other).map(|text| text.len()),
+                                )
+                                    .hash(&mut hasher);
+                            }
+                        }
+                    }
+                    session_list::TranscriptRow::WorkLog { open, .. } => {
+                        (1u8, *open).hash(&mut hasher);
+                    }
+                    session_list::TranscriptRow::WorkMore { hidden, .. } => {
+                        (2u8, *hidden).hash(&mut hasher);
+                    }
+                    session_list::TranscriptRow::WorkItem(turn_index, item_index) => {
+                        let turn = &session.turns[*turn_index];
+                        let key = (turn.index, *item_index);
+                        let active = turn.status.is_active();
+                        3u8.hash(&mut hasher);
+                        (hit == Some(key)).hash(&mut hasher);
+                        finding.hash(&mut hasher);
+                        match &turn.items[*item_index] {
+                            TurnItem::Reasoning { text } => {
+                                let open = hit == Some(key)
+                                    || (self.expand_all_tools
+                                        ^ self.expanded_reasoning
+                                            .contains(&(turn.index, *item_index, active)));
+                                (0u8, open, open.then_some(text.len())).hash(&mut hasher);
+                            }
+                            TurnItem::Command {
+                                command, output, ..
+                            } => {
+                                let open = hit == Some(key)
+                                    || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
+                                (
+                                    1u8,
+                                    open,
+                                    open.then(|| (command.len(), output.as_deref().map(str::len))),
+                                )
+                                    .hash(&mut hasher);
+                            }
+                            other => {
+                                let open = hit == Some(key)
+                                    || (self.expand_all_tools ^ self.expanded_tools.contains(&key));
+                                (
+                                    2u8,
+                                    open,
+                                    open.then(|| {
+                                        session_list::item_text(other).map(|text| text.len())
+                                    }),
+                                )
+                                    .hash(&mut hasher);
+                            }
+                        }
+                    }
+                }
+                hasher.finish()
+            })
+            .collect()
+    }
+
+    /// 仮想リストの 1 行だけを再計測対象へ戻し、同じ行を読みかけの位置は保ったままにする。
+    fn invalidate_detail_list_row(list: &gpui::ListState, item_ix: usize) {
+        let count = list.item_count();
+        let top = list.logical_scroll_top();
+        let restore = (top.item_ix < count && top.item_ix == item_ix).then_some(top);
+        list.splice(item_ix..item_ix + 1, 1);
+        if let Some(top) = restore {
+            list.scroll_to(top);
+        }
+    }
+
     fn render_detail(&mut self, content_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript");
         let key = self.displayed_key();
@@ -4821,6 +4967,11 @@ impl RootView {
         let offset: f32 = self.detail_scroll.offset().y.into();
         let max: f32 = self.detail_scroll.max_offset().height.into();
         let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key);
+        let stamps = if virtualized {
+            self.detail_row_stamps(&rows, hit)
+        } else {
+            Vec::new()
+        };
         let away;
         if virtualized {
             if self.detail_list_key != key {
@@ -4828,7 +4979,7 @@ impl RootView {
                 self.detail_list.reset(rows.len() + 1);
                 self.detail_list_hit = None;
                 let previous = self.detail_follow.last_key.borrow_mut().take();
-                if key.as_ref().map(|key| &key.0) == previous.as_ref() && offset + max > 1.0 {
+                if key.as_ref().map(|key| &key.0) == previous.as_ref() && max > 0.0 && offset + max > 1.0 {
                     // The old viewport stored pixels. Keep the reader near that position
                     // when the transcript first crosses the virtualization threshold.
                     let previous_count = 32.0;
@@ -4838,14 +4989,38 @@ impl RootView {
             } else if rows != *self.detail_rows {
                 let old = &self.detail_rows;
                 let prefix = old.iter().zip(&rows).take_while(|(a, b)| a.same_slot(b)).count();
-                if prefix < old.len() || prefix < rows.len() {
+                let suffix = if prefix < old.len() || prefix < rows.len() {
                     let suffix = old[prefix..].iter().rev().zip(rows[prefix..].iter().rev())
                         .take_while(|(a, b)| a.same_slot(b)).count();
                     self.detail_list.splice(prefix + 1..old.len() - suffix + 1, rows.len() - prefix - suffix);
+                    suffix
+                } else {
+                    0
+                };
+                for index in 0..prefix {
+                    if self.detail_row_stamps.get(index) != stamps.get(index) {
+                        Self::invalidate_detail_list_row(&self.detail_list, index + 1);
+                    }
+                }
+                for suffix_offset in 0..suffix {
+                    let old_index = old.len() - suffix + suffix_offset;
+                    let new_index = rows.len() - suffix + suffix_offset;
+                    if self.detail_row_stamps.get(old_index) != stamps.get(new_index) {
+                        Self::invalidate_detail_list_row(&self.detail_list, new_index + 1);
+                    }
+                }
+            } else if stamps != self.detail_row_stamps {
+                for (index, stamp) in stamps.iter().enumerate() {
+                    if self.detail_row_stamps.get(index) != Some(stamp) {
+                        Self::invalidate_detail_list_row(&self.detail_list, index + 1);
+                    }
                 }
             }
             if rows != *self.detail_rows {
                 self.detail_rows = std::rc::Rc::new(rows);
+            }
+            if stamps != self.detail_row_stamps {
+                self.detail_row_stamps = stamps;
             }
             if hit != self.detail_list_hit {
                 self.detail_list_hit = hit;
@@ -4864,8 +5039,9 @@ impl RootView {
             detail = detail.child(
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
+                        // 各行も通常表示と同じ確定幅で測り、Flexbox の幅揺れによる見切れを防ぐ。
                         div().w_full().flex().justify_center().px(crate::theme::SP_4)
-                            .child(div().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                            .child(div().w(content_width).min_w_0()
                                 .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before() })
                                 .when(index == rows.len(), |row| row.pb(crate::theme::SP_4))
                                 .child(if index == 0 {
@@ -4879,6 +5055,7 @@ impl RootView {
             );
         } else {
             self.detail_list_key = None;
+            self.detail_row_stamps.clear();
             let follow = self.detail_follow.step(key.map(|key| key.0), offset, max);
             away = !follow && offset + max > 1.;
             if follow {
@@ -5168,6 +5345,8 @@ impl RootView {
                     .h(crate::theme::CONTROL_H)
                     .px(crate::theme::SP_2_5)
                     .rounded(crate::theme::R_MD)
+                    .border_1()
+                    .border_color(rgb(theme.line))
                     .bg(rgb(theme.bg[2]))
                     .text_size(crate::theme::TEXT_XS)
                     .child(
@@ -5175,6 +5354,17 @@ impl RootView {
                             .id("find-query")
                             .flex_1()
                             .min_w(px(0.))
+                            .px_2()
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(if self.focus == Focus::Find {
+                                theme.ring
+                            } else {
+                                theme.line_strong
+                            }))
+                            .bg(rgb(theme.card))
+                            .cursor_text()
                             .child(input_field(&self.text_input, InputField::Find, &self.find.query, "検索…", cx))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.ensure_focus(cx).focus(window);
@@ -5187,6 +5377,10 @@ impl RootView {
                         div()
                             .id("find-prev")
                             .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme.card)))
                             .child(SharedString::from("前へ"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let _ = this.dispatch("find.prev");
@@ -5197,9 +5391,25 @@ impl RootView {
                         div()
                             .id("find-next")
                             .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme.card)))
                             .child(SharedString::from("次へ"))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let _ = this.dispatch("find.next");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        crate::ui::icon_close_button("find-close", theme)
+                            .debug_selector(|| "find-close".into())
+                            .tooltip(crate::theme::tooltip("検索を閉じる"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.find.close();
+                                if this.focus == Focus::Find {
+                                    this.focus = Focus::List;
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -5336,8 +5546,20 @@ impl RootView {
                         .child(div().id("login-terminal-close").child(SharedString::from("閉じる")).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.close_provider_terminal(); cx.notify(); }))))
                     .children(hisyocode_core::terminal::display_lines(&snap.lines)
                         .map(|(line, _)| div().w_full().min_w(px(0.)).whitespace_normal().child(SharedString::from(line))))
-                    .when(self.focus == Focus::LoginTerminal, |pane| pane.child(
-                        input_field(&self.text_input, InputField::Terminal, "", "", cx))).into_any_element();
+                    .when(self.focus == Focus::LoginTerminal, |pane| {
+                        pane.child(
+                            div()
+                                .when(self.is_composing(), |overlay| {
+                                    overlay
+                                        .px_1()
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme.card))
+                                        .border_1()
+                                        .border_color(rgb(theme.ring))
+                                })
+                                .child(text_input::terminal_input_field(&self.text_input, "login", cx)),
+                        )
+                    }).into_any_element();
             }
         }
         div().into_any_element()
@@ -5452,11 +5674,33 @@ impl RootView {
             .when_some(self.last_error.as_ref(), |parent, error| {
                 let (message, detail) = error.split_once('\n').unwrap_or((error, error));
                 parent.child(
-                    div().id("conversation-error")
+                    div()
                         .px(crate::theme::SP_4)
-                        .text_color(rgb(theme.danger))
-                        .child(SharedString::from(message.to_owned()))
-                        .tooltip(crate::theme::tooltip(detail.to_owned())),
+                        .mt_1()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(
+                            crate::ui::error_banner_shell(theme)
+                                .id("conversation-error")
+                                .child(
+                                    div()
+                                        .id("conversation-error-text")
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_color(rgb(theme.danger))
+                                        .tooltip(crate::theme::tooltip(detail.to_owned()))
+                                        .child(SharedString::from(message.to_owned())),
+                                )
+                                .child(
+                                    crate::ui::icon_close_button("conversation-error-close", theme)
+                                        .debug_selector(|| "conversation-error-close".into())
+                                        .tooltip(crate::theme::tooltip("エラーを閉じる"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.last_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
             })
     }
@@ -5604,32 +5848,67 @@ impl RootView {
             .into_any()
     }
 
-    fn render_slash(&self) -> impl IntoElement {
-
+    fn render_slash(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut items = self.composer.slash_completions(&self.slash_skills);
         items.extend(self.composer.dollar_completions(&self.slash_skills));
         if items.is_empty() {
             return div().id("slash-empty").into_any();
         }
         let theme = Theme::current();
-        div()
+        crate::ui::popover_surface(theme)
+            .id("slash-completions")
             .flex()
             .flex_col()
+            .w_full()
             .max_w(crate::theme::WIDE_W)
-            .children(items.into_iter().take(6).map(|(command, description)| {
+            .p_1()
+            .gap_0p5()
+            .children(items.into_iter().take(6).enumerate().map(|(index, (command, description))| {
+                let apply_command = command.clone();
                 div()
+                    .id(("slash-item", index))
+                    .debug_selector(move || format!("slash-item-{index}"))
                     .flex()
                     .justify_between()
-                    .h(crate::theme::CONTROL_H)
                     .items_center()
-                    .px(crate::theme::SP_3)
-                    .bg(rgb(theme.card))
+                    .gap_2()
+                    .h(crate::theme::CONTROL_H)
+                    .px(crate::theme::SP_2_5)
+                    .rounded(crate::theme::R_SM)
+                    .bg(rgb(if index == 0 { theme.bg[2] } else { theme.card }))
                     .hover(|style| style.bg(rgb(theme.bg[2])))
-                    .child(SharedString::from(command))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                        if apply_command.starts_with('$') {
+                            root.composer.apply_dollar(&apply_command);
+                        } else {
+                            root.composer.apply_slash(&apply_command);
+                        }
+                        root.focus = Focus::Composer;
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .text_color(rgb(theme.fg[2]))
-                            .child(SharedString::from(description)),
+                            .font_family(crate::theme::font_mono())
+                            .text_size(crate::theme::TEXT_XS)
+                            .text_color(rgb(theme.fg[0]))
+                            .child(SharedString::from(command)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(crate::theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[1]))
+                                    .child(SharedString::from(description)),
+                            )
+                            .when(index == 0, |row| row.child(crate::ui::kbd_badge("Tab", theme))),
                     )
             }))
             .into_any()
@@ -5903,7 +6182,7 @@ impl Render for RootView {
         let chat_width = available - sidebar_width;
         let panel_width = self.right_panel_width(chat_width);
         let conversation_width = chat_width - panel_width;
-        let content_width = (conversation_width - 32.).min(f32::from(crate::theme::CHAT_W));
+        let content_width = (conversation_width - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
         self.resize_project_terminal(window, conversation_width);
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none())
             .then(|| self.render_detail(px(content_width), cx));
@@ -5940,7 +6219,7 @@ impl Render for RootView {
                 cx.notify();
             }))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
-                if event.keystroke.key == "enter" {
+                if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
                     this.ime_key_up();
                 }
             }))
@@ -6021,7 +6300,7 @@ impl Render for RootView {
                 }
                 cx.notify();
             }))
-            .when(self.settings.open, |view| view.child(crate::settings::element(self, cx)))
+            .when(self.settings.open, |view| view.child(crate::settings::element(self, available, cx)))
             .when(!self.settings.open, |view| {
                 let _span = ui_diagnostics::span("render.sidebar");
                 view.child(self.render_list(sidebar_width, sections, &parents, &children, cx))
@@ -6050,7 +6329,7 @@ impl Render for RootView {
                                     .when(!self.displaying_hermes(), |chat| chat.child(div().id("composer-context").flex().flex_col()
                                         .max_h(viewport_height * 0.18)
                                         .overflow_y_scroll()
-                                        .child(self.render_slash())
+                                        .child(self.render_slash(cx))
                                         .child(self.render_suggestions(cx))
                                         .child(self.render_queue(cx))
                                         .child(self.render_context_chips(cx))
@@ -6148,18 +6427,11 @@ impl RootView {
                     cx.notify();
                 }))
                 .child(
-                    div()
+                    crate::ui::modal_surface(theme)
                         .id("confirm-dialog-body")
                         .w(crate::theme::SHEET_W)
-                        .flex()
-                        .flex_col()
                         .gap_2()
-                        .p(crate::theme::SP_5)
                         .rounded(crate::theme::R_LG)
-                        .bg(rgb(theme.card))
-                        .border_1()
-                        .border_color(rgb(theme.line))
-                        .text_color(rgb(theme.fg[0]))
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
                         .child(
                             div()
@@ -6167,40 +6439,52 @@ impl RootView {
                                 .child(SharedString::from(pending.title.clone())),
                         )
                         .child(SharedString::from(pending.detail.clone()))
-                        .child(
+                        .child({
+                            let destructive = pending.command.contains("delete")
+                                || pending.command.contains("remove")
+                                || pending.command.contains("drop")
+                                || pending.command.contains("stop")
+                                || pending.command.contains("purge");
+                            let yes_variant = if destructive {
+                                crate::ui::ButtonVariant::Danger
+                            } else {
+                                crate::ui::ButtonVariant::Primary
+                            };
                             div()
                                 .flex()
+                                .justify_end()
                                 .gap_2()
                                 .mt_2()
                                 .child(
-                                    div()
-                                        .id("confirm-yes")
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(crate::theme::R_SM)
-                                        .bg(rgb(theme.fg[0]))
-                                        .text_color(rgb(theme.bg[1]))
-                                        .child(SharedString::from("実行する"))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            let _ = this.dispatch("confirm");
-                                            cx.notify();
-                                        })),
+                                    crate::ui::button_shell(
+                                        "confirm-no",
+                                        crate::ui::ButtonVariant::Secondary,
+                                        false,
+                                        true,
+                                        theme,
+                                    )
+                                    .debug_selector(|| "confirm-no".into())
+                                    .child(SharedString::from("やめる"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let _ = this.dispatch("palette.close");
+                                        cx.notify();
+                                    })),
                                 )
                                 .child(
-                                    div()
-                                        .id("confirm-no")
-                                        .debug_selector(|| "confirm-no".into())
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(crate::theme::R_SM)
-                                        .bg(rgb(theme.bg[2]))
-                                        .child(SharedString::from("やめる"))
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            let _ = this.dispatch("palette.close");
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                                    crate::ui::button_shell(
+                                        "confirm-yes",
+                                        yes_variant,
+                                        false,
+                                        true,
+                                        theme,
+                                    )
+                                    .child(SharedString::from("実行する"))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let _ = this.dispatch("confirm");
+                                        cx.notify();
+                                    })),
+                                )
+                        }),
                 )
         } else {
             div().id("confirm-dialog-empty")
@@ -6539,6 +6823,204 @@ mod tests {
         cx.simulate_click(latest, gpui::Modifiers::default());
         draw(cx);
         check_end(cx);
+    }
+
+    #[gpui::test]
+    fn virtual_transcript_reaches_the_end_after_long_markdown_on_wide_window(cx: &mut gpui::TestAppContext) {
+        let mut row = session("wide-virtual", "会話", TurnStatus::Completed);
+        row.turns[0].items.extend((0..40).map(|index| TurnItem::AssistantMessage {
+            text: format!("発言 {index}"),
+        }));
+        row.turns[0].items.push(TurnItem::AssistantMessage {
+            text: format!("{}\n\n", "集計結果をもう一度確認します。".repeat(20)).repeat(6),
+        });
+        row.turns.push(Turn {
+            index: 1,
+            items: vec![
+                TurnItem::UserMessage { text: "続きも見せてください".into() },
+                TurnItem::Reasoning { text: "確認中".into() },
+            ],
+            ..row.turns[0].clone()
+        });
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(3440.), px(900.)));
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.detail_list_key.is_some()));
+        assert!(cx.debug_bounds("transcript-latest").is_none());
+
+        let detail = cx.debug_bounds("detail").unwrap();
+        let check_end = |cx: &mut gpui::VisualTestContext| {
+            let work = cx.debug_bounds("work-log").unwrap();
+            assert!(work.top() >= detail.top() && work.bottom() <= detail.bottom(),
+                "work-log ends at {:?}, viewport ends at {:?}", work.bottom(), detail.bottom());
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+            });
+        };
+        check_end(cx);
+
+        let wheel = |cx: &mut gpui::VisualTestContext, delta| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(detail.left() + px(20.), detail.center().y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            draw(cx);
+        };
+        wheel(cx, 240.);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        assert!(view.read_with(cx, |root, _| {
+            root.detail_list.logical_scroll_top().item_ix < root.detail_list.item_count()
+                && root.detail_list.scroll_px_offset_for_scrollbar().y
+                    > -root.detail_list.max_offset_for_scrollbar().height
+        }));
+        wheel(cx, -240.);
+        check_end(cx);
+
+        wheel(cx, 240.);
+        let latest = cx.debug_bounds("transcript-latest").unwrap().center();
+        cx.simulate_click(latest, gpui::Modifiers::default());
+        draw(cx);
+        check_end(cx);
+
+        let before_expand = view.read_with(cx, |root, _| root.detail_list.item_count());
+        let work = cx.debug_bounds("work-log").unwrap();
+        cx.simulate_click(work.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.detail_list.item_count() > before_expand));
+    }
+
+    #[gpui::test]
+    fn virtual_transcript_remeasures_deferred_markdown_and_streaming_growth(cx: &mut gpui::TestAppContext) {
+        let mut row = session("deferred-virtual", "長い応答", TurnStatus::Running);
+        row.turns[0].items.extend((0..40).map(|index| TurnItem::AssistantMessage {
+            text: if index == 20 {
+                "途中の長い確認文。\n".repeat(12)
+            } else {
+                format!("発言 {index}")
+            },
+        }));
+        let deferred_markdown = format!(
+            "{}\n\n```sh\necho deferred-end\n```",
+            format!("{}\n\n", "長い回答の本文です。折り返しと高さ計測を確認します。".repeat(8)).repeat(26),
+        );
+        assert!(deferred_markdown.len() > 12 * 1024);
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1600.), px(900.)));
+        draw(cx);
+        view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().turns[0].items.push(TurnItem::AssistantMessage {
+                text: deferred_markdown,
+            });
+            cx.notify();
+        });
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.detail_list_key.is_some()));
+        let initial_max = view.read_with(cx, |root, _| root.detail_list.max_offset_for_scrollbar().height);
+
+        cx.run_until_parked();
+        draw(cx);
+        let parsed_max = view.read_with(cx, |root, _| root.detail_list.max_offset_for_scrollbar().height);
+        assert!(parsed_max > initial_max + px(200.), "parsed={parsed_max:?} initial={initial_max:?}");
+
+        let detail = cx.debug_bounds("detail").unwrap();
+        let code = cx.debug_bounds("transcript-code").unwrap();
+        assert!(code.top() >= detail.top() && code.bottom() <= detail.bottom(),
+            "code={code:?} detail={detail:?}");
+        assert!(cx.debug_bounds("transcript-latest").is_none());
+
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(detail.left() + px(20.), detail.center().y),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(240.))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+
+        view.update(cx, |root, cx| {
+            let items = &mut root.list.selected_session_mut().unwrap().turns[0].items;
+            if let TurnItem::AssistantMessage { text } = &mut items[40] {
+                text.push_str(&format!(
+                    "\n\n{}\n\n| 列 |\n| --- |\n| 追記末尾 |",
+                    "追記の段落です。高さ増加を確認します。\n".repeat(40),
+                ));
+            }
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        let grown_max = view.read_with(cx, |root, _| root.detail_list.max_offset_for_scrollbar().height);
+        assert!(grown_max > parsed_max + px(200.), "grown={grown_max:?} parsed={parsed_max:?}");
+        assert!(cx.debug_bounds("transcript-table").is_none_or(|table| table.bottom() > detail.bottom()));
+
+        let latest = cx.debug_bounds("transcript-latest").unwrap().center();
+        cx.simulate_click(latest, gpui::Modifiers::default());
+        draw(cx);
+        let table = cx.debug_bounds("transcript-table").unwrap();
+        assert!(table.top() >= detail.top() && table.bottom() <= detail.bottom(),
+            "table={table:?} detail={detail:?}");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+        });
+
+        // 途中の行を読んでいる最中に内容が更新されても、行内の読みかけ位置を先頭へ戻さない。
+        view.update(cx, |root, cx| {
+            root.detail_list.scroll_to(gpui::ListOffset { item_ix: 21, offset_in_item: px(25.) });
+            cx.notify();
+        });
+        draw(cx);
+        view.update(cx, |root, cx| {
+            if let TurnItem::AssistantMessage { text } = &mut root.list.selected_session_mut().unwrap().turns[0].items[20] {
+                text.push_str("\n更新行を追加");
+            }
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            let top = root.detail_list.logical_scroll_top();
+            assert_eq!(top.item_ix, 21);
+            assert_eq!(top.offset_in_item, px(25.));
+        });
+    }
+
+    #[gpui::test]
+    fn settings_scroll_reaches_the_end_on_wide_window(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session("settings-scroll", "設定", TurnStatus::Completed)]);
+            root.settings.open = true;
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1280.), px(520.)));
+        draw(cx);
+        let baseline_max = view.read_with(cx, |root, _| root.settings.scroll().max_offset().height);
+        assert!(baseline_max > px(0.));
+
+        cx.simulate_resize(size(px(3440.), px(520.)));
+        draw(cx);
+        view.update(cx, |root, cx| {
+            root.settings.scroll().scroll_to_bottom();
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            let max = root.settings.scroll().max_offset().height;
+            assert_eq!(max, baseline_max);
+            assert_eq!(root.settings.scroll().offset().y, -max);
+        });
     }
 
     #[gpui::test]
@@ -8393,5 +8875,70 @@ mod tests {
         let project = root.current_project();
         assert!(!root.providers.is_enabled(&project, "claude"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn slash_completion_click_applies_command_and_focuses_composer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.slash_skills = vec![("zyx-skill".into(), "独自手順".into())];
+            root.composer.set_draft("/zyx");
+            root.focus = Focus::List;
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let item = cx.debug_bounds("slash-item-0").unwrap().center();
+        cx.simulate_click(item, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.focus, Focus::Composer);
+            assert!(
+                root.composer.draft.starts_with("/zyx-skill"),
+                "{}",
+                root.composer.draft
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn close_buttons_dismiss_find_bar_right_panel_and_error_banner(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session(
+                "s1",
+                "閉じる確認",
+                TurnStatus::Completed,
+            )]);
+            root.list.select(0);
+            root.find.open = true;
+            root.focus = Focus::Find;
+            root.show_panel_tab(PanelTab::Files);
+            root.last_error = Some("エラー本文\n詳細".into());
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let find_close = cx.debug_bounds("find-close").unwrap().center();
+        cx.simulate_click(find_close, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let panel_close = cx.debug_bounds("right-panel-close").unwrap().center();
+        cx.simulate_click(panel_close, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let error_close = cx.debug_bounds("conversation-error-close").unwrap().center();
+        cx.simulate_click(error_close, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        view.read_with(cx, |root, _| {
+            assert!(!root.find.open);
+            assert_eq!(root.panel_tab(), None);
+            assert!(root.last_error.is_none());
+        });
     }
 }

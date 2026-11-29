@@ -21,6 +21,7 @@ pub(crate) struct MarkdownView<'a> {
     theme: Theme,
     find_query: Option<&'a str>,
     thread: hisyocode_core::threads::ThreadKey,
+    entity: gpui::WeakEntity<RootView>,
     open: OpenLink,
     mono: SharedString,
 }
@@ -34,6 +35,7 @@ impl<'a> MarkdownView<'a> {
         cx: &Context<RootView>,
     ) -> Self {
         let entity = cx.entity().downgrade();
+        let open_entity = entity.clone();
         let cwd = session.cwd.clone();
         let location = session
             .location
@@ -45,7 +47,7 @@ impl<'a> MarkdownView<'a> {
             .unwrap_or_default();
         let open = Rc::new(
             move |target: &Target, _: &mut gpui::Window, cx: &mut gpui::App| {
-                let _ = entity.update(cx, |root, cx| {
+                let _ = open_entity.update(cx, |root, cx| {
                     root.last_error = match target {
                         Target::Web(url) => hisyocode_core::sys::open_url(url),
                         Target::File { path, line } => {
@@ -61,6 +63,7 @@ impl<'a> MarkdownView<'a> {
             theme,
             find_query,
             thread: hisyocode_core::threads::ThreadKey::of(session),
+            entity,
             open,
             mono,
         }
@@ -131,7 +134,7 @@ impl<'a> MarkdownView<'a> {
                 language,
                 text,
                 lines,
-            } => self.code(language.as_deref(), text, lines, selection),
+            } => self.code(id, language.as_deref(), text, lines, selection),
             Block::Math { text, range } => selection.span(range.clone())
                 .atom(crate::session_list::display_math(text, theme)),
             Block::Table {
@@ -204,6 +207,7 @@ impl<'a> MarkdownView<'a> {
 
     fn code(
         &self,
+        id: usize,
         language: Option<&str>,
         text: &Arc<str>,
         lines: &[Arc<Line>],
@@ -211,6 +215,7 @@ impl<'a> MarkdownView<'a> {
     ) -> Div {
         let theme = self.theme;
         let copied = text.clone();
+        let entity = self.entity.clone();
         let toolbar = div()
             .flex()
             .items_center()
@@ -224,7 +229,7 @@ impl<'a> MarkdownView<'a> {
             .child(language.unwrap_or("コード").to_owned())
             .child(
                 div()
-                    .id("copy-code")
+                    .id(("copy-code", id))
                     .px_2()
                     .rounded(theme::R_SM)
                     .cursor_pointer()
@@ -232,10 +237,14 @@ impl<'a> MarkdownView<'a> {
                     .child("コピー")
                     .on_click(move |_: &ClickEvent, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
+                        let _ = entity.update(cx, |root, cx| {
+                            root.fill.note("コードをコピー");
+                            cx.notify();
+                        });
                     }),
             );
         let mut scroll = div()
-            .id("code-scroll")
+            .id(("code-scroll", id))
             .debug_selector(|| "transcript-code".into())
             .flex()
             .w_full()

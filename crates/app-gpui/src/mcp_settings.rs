@@ -180,8 +180,10 @@ fn copy(
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<gpui::Div> {
     control_button(id, "コピー", false, theme).on_click(cx.listener(
-        move |_, _: &ClickEvent, _, cx| {
+        move |root, _: &ClickEvent, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+            root.fill.note("コピーした");
+            cx.notify();
         },
     ))
 }

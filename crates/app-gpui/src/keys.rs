@@ -111,8 +111,7 @@ fn split_normalized_parts(keys: &str) -> Vec<String> {
 
 pub fn normalize(keys: &str) -> String {
     let mut parts = split_normalized_parts(keys);
-    if parts.len() > 1 {
-        let key = parts.pop().unwrap();
+    if let Some(key) = (parts.len() > 1).then(|| parts.pop()).flatten() {
         parts.sort();
         parts.push(key);
     }

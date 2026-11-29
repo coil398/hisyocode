@@ -439,13 +439,14 @@ impl RootView {
                         .flex()
                         .items_center()
                         .px_2()
-                        .bg(rgb(theme.bg[1]))
+                        .bg(rgb(theme.card))
                         .rounded(crate::theme::R_SM)
                         .border_1()
+                        .cursor_text()
                         .border_color(rgb(if editing == Some(field) {
                             theme.ring
                         } else {
-                            theme.line
+                            theme.line_strong
                         }))
                         .child(div().flex_1().min_w_0().child(input_field(
                             &self.text_input,

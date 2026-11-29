@@ -58,6 +58,14 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 内部調査は `hisyocode inspect`。バグは調べて `hisyocode bug`（画面付き Issue。送り先は `feedback.rs` の `DEFAULT_REPO`）。エージェント操作は `hisyocode fleet|send|permit|whip`。
 
+## デザインシステム
+
+正本は [design-system.config.json](design-system.config.json)、トークンは `crates/app-gpui/src/theme.rs`、共通 UI プリミティブは `crates/app-gpui/src/ui.rs`。
+
+- 色・文字サイズ・角丸は `theme.rs` の定義を使い、画面側へ生の `rgb(...)` や `.shadow_*` / `linear_gradient` / `.border_l*` を書かない
+- ボタン・入力枠・ポップオーバー・確認ダイアログ・エラーバナー・キーバッジは `ui.rs` を使う
+- 新規・更新色トークンはダーク／ライト双方で WCAG 2.1 AA（テキスト 4.5:1、操作境界・フォーカス枠 3.0:1）を満たす
+
 ## ネットワーク
 
 他PCは bridge。名前と IP を出す。送る・止める・許可も届く。

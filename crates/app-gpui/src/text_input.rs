@@ -1,6 +1,6 @@
 //! GPUI の入力メソッドと各入力欄の確定済みテキストをつなぐ。
 
-use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -15,8 +15,8 @@ use gpui::{
 use super::{Focus, RootView, Theme};
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
-#[cfg(any(windows, test))]
 const IME_ENTER_GRACE: Duration = Duration::from_millis(80);
+const TEXT_HISTORY_LIMIT: usize = 64;
 
 #[cfg(windows)]
 mod windows_ime {
@@ -57,7 +57,7 @@ mod windows_ime {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum InputField {
     Composer,
     Palette,
@@ -381,7 +381,7 @@ impl TranscriptText {
                     .unwrap_or_else(|| Selection::at(hit));
                 let (drag, selection) = SelectionDrag::start(&snapshot.text, previous, hit, event.click_count, event.modifiers.shift);
                 root.focus = Focus::List;
-                root.text_input.transcript_focus.as_ref().unwrap().focus(window);
+                root.transcript_focus(cx).focus(window);
                 root.text_input.transcript = Some(TranscriptSelection {
                     message: message.clone(),
                     layout: layout.clone(),
@@ -557,15 +557,78 @@ impl CaretBlink {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompositionEndKind {
+    Commit,
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextSnapshot {
+    text: String,
+    caret: usize,
+}
+
+#[derive(Default, Clone)]
+struct FieldHistory {
+    undo: Vec<TextSnapshot>,
+    redo: Vec<TextSnapshot>,
+    last_committed: Option<String>,
+}
+
+fn composition_highlights(
+    value: &Composition,
+    theme: Theme,
+    base_color: gpui::Rgba,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let len = value.text.len();
+    let marked = value.marked.start.min(len)..value.marked.end.min(len);
+    if marked.is_empty() {
+        return Vec::new();
+    }
+    let sel_start = value.selection.start.clamp(marked.start, marked.end);
+    let sel_end = value.selection.end.clamp(sel_start, marked.end);
+    let seg_style = HighlightStyle {
+        underline: Some(UnderlineStyle {
+            color: Some(base_color.into()),
+            thickness: px(1.),
+            wavy: false,
+        }),
+        ..Default::default()
+    };
+    let mut highlights = Vec::new();
+    if marked.start < sel_start {
+        highlights.push((marked.start..sel_start, seg_style));
+    }
+    if sel_start < sel_end {
+        highlights.push((
+            sel_start..sel_end,
+            HighlightStyle {
+                background_color: Some(rgba((theme.accent << 8) | 0x38).into()),
+                underline: Some(UnderlineStyle {
+                    color: Some(rgb(theme.accent).into()),
+                    thickness: px(2.),
+                    wavy: false,
+                }),
+                ..Default::default()
+            },
+        ));
+    }
+    if sel_end < marked.end {
+        highlights.push((sel_end..marked.end, seg_style));
+    }
+    highlights
+}
+
 #[derive(Default)]
 pub(crate) struct TextInput {
     composition: Option<Composition>,
-    #[cfg(any(windows, test))]
-    composition_ended: Option<(InputField, std::time::Instant)>,
+    composition_ended: Option<(InputField, CompositionEndKind, std::time::Instant)>,
     painted: Option<PaintedInput>,
     transcript: Option<TranscriptSelection>,
     transcript_focus: Option<FocusHandle>,
     selection: Option<InputSelection>,
+    history: HashMap<(InputField, Option<String>), FieldHistory>,
     drag: Option<(InputField, SelectionDrag)>,
     menu: Option<EditMenu>,
     single_scroll: ScrollHandle,
@@ -584,7 +647,15 @@ pub(crate) fn input_field(
     hint: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_filter(input, field, None, committed, hint, cx)
+    input_field_with_id(input, field, None, None, committed, hint, cx)
+}
+
+pub(crate) fn terminal_input_field(
+    input: &TextInput,
+    slot: &str,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    input_field_with_id(input, InputField::Terminal, None, Some(slot), "", "", cx)
 }
 
 pub(crate) fn settings_filter_field(
@@ -593,13 +664,22 @@ pub(crate) fn settings_filter_field(
     committed: &str,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    input_field_with_filter(input, InputField::SettingsFilter, Some(id), committed, "モデルを絞り込む", cx)
+    input_field_with_id(
+        input,
+        InputField::SettingsFilter,
+        Some(id),
+        Some(id),
+        committed,
+        "モデルを絞り込む",
+        cx,
+    )
 }
 
-fn input_field_with_filter(
+fn input_field_with_id(
     input: &TextInput,
     field: InputField,
     filter: Option<&str>,
+    id_tag: Option<&str>,
     committed: &str,
     hint: &str,
     cx: &mut Context<RootView>,
@@ -612,7 +692,7 @@ fn input_field_with_filter(
     let visible = composition.map_or(committed, |value| &value.text);
     let empty = visible.is_empty();
     let theme = Theme::current();
-    let color = rgb(if empty { theme.fg[2] } else { theme.fg[0] });
+    let base_color = rgb(if empty { theme.fg[2] } else { theme.fg[0] });
     let visible = SharedString::from(visible.to_owned());
     let mut text = StyledText::new(if empty {
         hint.to_owned().into()
@@ -620,17 +700,7 @@ fn input_field_with_filter(
         visible.clone()
     });
     if let Some(value) = composition {
-        text = text.with_highlights([(
-            value.marked.clone(),
-            HighlightStyle {
-                underline: Some(UnderlineStyle {
-                    color: Some(color.into()),
-                    thickness: px(1.),
-                    wavy: false,
-                }),
-                ..Default::default()
-            },
-        )]);
+        text = text.with_highlights(composition_highlights(value, theme, base_color));
     }
     let layout = text.layout().clone();
     let left_layout = layout.clone();
@@ -640,15 +710,19 @@ fn input_field_with_filter(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = !matches!(field, InputField::Composer | InputField::Terminal);
+    let single_line = field != InputField::Composer;
     let input_scroll = input.single_scroll.clone();
+    let elem_id: SharedString = match filter.or(id_tag) {
+        Some(tag) => format!("text-input-{}-{tag}", field as usize).into(),
+        None => format!("text-input-{}", field as usize).into(),
+    };
     div()
-        .id(("text-input", field as usize))
+        .id(elem_id)
         .relative()
         .min_w_0()
         .pr(px(3.))
         .cursor_text()
-        .text_color(color)
+        .text_color(base_color)
         .when(single_line, |input| {
             input.w_full().flex().whitespace_nowrap().overflow_x_scroll()
                 .when(active, |input| input.track_scroll(&input_scroll))
@@ -703,12 +777,18 @@ fn input_field_with_filter(
                             let viewport = scroll.bounds();
                             let offset = scroll.offset();
                             let mut next = offset;
-                            if single_line {
+                            if single_line && viewport.size.width > px(0.) {
                                 next.x += (viewport.right() - caret_position.x - px(3.)).min(px(0.))
                                     + (viewport.left() - caret_position.x).max(px(0.));
-                            } else if field == InputField::Composer {
+                                let content_w = layout.bounds().size.width + px(6.);
+                                let min_x = (viewport.size.width - content_w).min(px(0.));
+                                next.x = next.x.clamp(min_x, px(0.));
+                            } else if field == InputField::Composer && viewport.size.height > px(0.) {
                                 next.y += (viewport.bottom() - caret_position.y - layout.line_height()).min(px(0.))
                                     + (viewport.top() - caret_position.y).max(px(0.));
+                                let content_h = rows.height.max(layout.line_height());
+                                let min_y = (viewport.size.height - content_h).min(px(0.));
+                                next.y = next.y.clamp(min_y, px(0.));
                             }
                             if next != offset {
                                 scroll.set_offset(next);
@@ -837,43 +917,50 @@ impl RootView {
     }
 
     pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
-        #[cfg(any(windows, test))]
-        {
-            // GPUI maps VK_PROCESSKEY to the original key. The commit callback can
-            // clear the marked range before that key reaches the window listener.
-            let target = self.input_target();
-            self.text_input.composition_ended.take().is_some_and(|(field, at)| {
-                key == "enter" && target == Some(field)
-                    && cx.background_executor().now().saturating_duration_since(at) < IME_ENTER_GRACE
-            })
+        // 変換確定の Enter や変換取消の Escape 直後にプラットフォームから追従キーが届く場合を抑止する。
+        let Some((field, kind, at)) = self.text_input.composition_ended else {
+            return false;
+        };
+        let target = self.input_target();
+        let now = cx.background_executor().now();
+        if target != Some(field) || now.saturating_duration_since(at) >= IME_ENTER_GRACE {
+            self.text_input.composition_ended = None;
+            return false;
         }
-        #[cfg(not(any(windows, test)))]
-        {
-            let _ = (key, cx);
-            false
+        let matches_key = match kind {
+            CompositionEndKind::Commit => key == "enter",
+            CompositionEndKind::Cancel => matches!(key, "enter" | "escape"),
+        };
+        if matches_key {
+            self.text_input.composition_ended = None;
+            return true;
         }
+        if matches!(key, "shift" | "control" | "alt" | "super" | "meta") {
+            return false;
+        }
+        self.text_input.composition_ended = None;
+        false
     }
 
     pub(super) fn ime_key_up(&mut self) {
-        #[cfg(any(windows, test))]
-        {
-            self.text_input.composition_ended = None;
-        }
+        self.text_input.composition_ended = None;
     }
 
-    fn note_composition_end(&mut self, field: InputField, cx: &Context<Self>) {
-        #[cfg(any(windows, test))]
-        {
-            self.text_input.composition_ended = Some((field, cx.background_executor().now()));
-        }
-        #[cfg(not(any(windows, test)))]
-        let _ = (field, cx);
+    fn note_composition_end(&mut self, field: InputField, kind: CompositionEndKind, cx: &Context<Self>) {
+        self.text_input.composition_ended = Some((field, kind, cx.background_executor().now()));
+    }
+
+    fn recent_composition_end(&self, field: InputField, cx: &Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        self.text_input.composition_ended.is_some_and(|(ended_field, _, at)| {
+            ended_field == field && now.saturating_duration_since(at) < IME_ENTER_GRACE
+        })
     }
 
     fn cancel_composition(&mut self, field: InputField, cx: &mut Context<Self>) {
         if self.composition_for(Some(field)).is_some() {
             self.text_input.composition = None;
-            self.note_composition_end(field, cx);
+            self.note_composition_end(field, CompositionEndKind::Cancel, cx);
             self.text_input.reveal_caret = true;
             self.reset_text_caret();
             cx.notify();
@@ -958,7 +1045,83 @@ impl RootView {
         self.commit_input(field, value, start + text.len());
     }
 
+    fn history_key(&self, field: InputField) -> (InputField, Option<String>) {
+        let filter = (field == InputField::SettingsFilter)
+            .then(|| self.settings.focused_filter.clone())
+            .flatten();
+        (field, filter)
+    }
+
+    fn record_text_history(&mut self, field: InputField, old_text: String, old_caret: usize, new_text: &str) {
+        if field == InputField::Terminal || old_text == new_text {
+            return;
+        }
+        let key = self.history_key(field);
+        let entry = self.text_input.history.entry(key).or_default();
+        if entry.last_committed.as_deref() != Some(old_text.as_str()) {
+            entry.undo.clear();
+            entry.redo.clear();
+        }
+        entry.undo.push(TextSnapshot { text: old_text, caret: old_caret });
+        if entry.undo.len() > TEXT_HISTORY_LIMIT {
+            entry.undo.remove(0);
+        }
+        entry.redo.clear();
+        entry.last_committed = Some(new_text.to_owned());
+    }
+
+    fn apply_text_history(&mut self, field: InputField, redo: bool) -> bool {
+        if field == InputField::Terminal {
+            return false;
+        }
+        let key = self.history_key(field);
+        let current = self.committed_input(field).to_owned();
+        let cur_caret = self
+            .text_input
+            .selection
+            .as_ref()
+            .filter(|state| state.field == field && state.text == current)
+            .map_or(current.len(), |state| state.selection.head.byte);
+        let Some(entry) = self.text_input.history.get_mut(&key) else {
+            return false;
+        };
+        if entry.last_committed.as_deref() != Some(current.as_str()) {
+            entry.undo.clear();
+            entry.redo.clear();
+            entry.last_committed = None;
+            return false;
+        }
+        let next = if redo {
+            entry.redo.pop()
+        } else {
+            entry.undo.pop()
+        };
+        let Some(target) = next else {
+            return false;
+        };
+        let opposite = if redo { &mut entry.undo } else { &mut entry.redo };
+        opposite.push(TextSnapshot { text: current, caret: cur_caret });
+        if opposite.len() > TEXT_HISTORY_LIMIT {
+            opposite.remove(0);
+        }
+        entry.last_committed = Some(target.text.clone());
+        self.apply_committed_input(field, target.text, target.caret);
+        true
+    }
+
     fn commit_input(&mut self, field: InputField, text: String, caret: usize) {
+        let old_text = self.committed_input(field).to_owned();
+        let old_caret = self
+            .text_input
+            .selection
+            .as_ref()
+            .filter(|state| state.field == field && state.text == old_text)
+            .map_or(old_text.len(), |state| state.selection.head.byte);
+        self.record_text_history(field, old_text, old_caret, &text);
+        self.apply_committed_input(field, text, caret);
+    }
+
+    fn apply_committed_input(&mut self, field: InputField, text: String, caret: usize) {
         self.reset_text_caret();
         self.text_input.composition = None;
         match field {
@@ -1209,6 +1372,20 @@ impl RootView {
             self.text_edit_action(field, action, cx);
             return true;
         }
+        if matches!(stroke, "ctrl-z" | "cmd-z") {
+            if self.apply_text_history(field, false) {
+                self.text_input.menu = None;
+                return true;
+            }
+            return false;
+        }
+        if matches!(stroke, "ctrl-shift-z" | "cmd-shift-z") {
+            if self.apply_text_history(field, true) {
+                self.text_input.menu = None;
+                return true;
+            }
+            return false;
+        }
         let (text, selection, _) = self.current_input(field);
         let range = selection.range();
         if field == InputField::Folder && text.is_empty() && matches!(stroke, "left" | "right" | "backspace") {
@@ -1392,7 +1569,7 @@ impl EntityInputHandler for RootView {
             .take()
             .filter(|value| Some(value.field) == target)
         {
-            self.note_composition_end(value.field, cx);
+            self.note_composition_end(value.field, CompositionEndKind::Commit, cx);
             self.commit_input(value.field, value.text, value.selection.end);
             cx.notify();
         }
@@ -1406,21 +1583,20 @@ impl EntityInputHandler for RootView {
         cx: &mut Context<Self>,
     ) {
         if let Some(field) = self.platform_input_target(window) {
-            // Windows sends an empty replacement when composition disappears.
-            // Restore the committed buffer and selection, including on a second end notification.
             if range.is_none() && text.is_empty() {
-                if cfg!(any(windows, test)) {
+                if self.composition_for(Some(field)).is_some() {
                     self.cancel_composition(field, cx);
                     return;
                 }
-                if self.composition_for(Some(field)).is_none() && self.current_input(field).1.range().is_empty() {
+                if self.recent_composition_end(field, cx) || self.current_input(field).1.range().is_empty() {
                     return;
                 }
             }
-            if self.composition_for(Some(field)).is_some() {
-                self.note_composition_end(field, cx);
-            }
+            let ended_composition = self.composition_for(Some(field)).is_some();
             let (value, start) = self.edit_input(field, range, text);
+            if ended_composition {
+                self.note_composition_end(field, CompositionEndKind::Commit, cx);
+            }
             self.commit_input(field, value, start + text.len());
             cx.notify();
         }
@@ -1438,7 +1614,14 @@ impl EntityInputHandler for RootView {
             return;
         };
         if text.is_empty() {
-            self.cancel_composition(field, cx);
+            if let Some(range) = range {
+                let (value, start) = self.edit_input(field, Some(range), "");
+                self.note_composition_end(field, CompositionEndKind::Cancel, cx);
+                self.commit_input(field, value, start);
+                cx.notify();
+            } else {
+                self.cancel_composition(field, cx);
+            }
             return;
         }
         if self.composition_for(Some(field)).is_none() {
@@ -1491,8 +1674,27 @@ impl EntityInputHandler for RootView {
             let caret = if byte == selection.head.byte { selection.head } else { byte.into() };
             rows.position(caret)
         };
-        let start = position(bytes.start).unwrap_or(bounds.origin);
-        let end = position(bytes.end).filter(|end| end.y == start.y).unwrap_or(start);
+        let mut start = position(bytes.start).unwrap_or(bounds.origin);
+        let mut end = position(bytes.end).filter(|end| end.y == start.y).unwrap_or(start);
+        let viewport = if field == InputField::Composer {
+            self.text_input.composer_scroll.bounds()
+        } else {
+            self.text_input.single_scroll.bounds()
+        };
+        if viewport.size.width > px(0.) && viewport.size.height > px(0.) && viewport.intersects(&bounds) {
+            let max_x = (viewport.right() - px(1.)).max(viewport.left());
+            let max_y = (viewport.bottom() - line_height).max(viewport.top());
+            start.x = start.x.clamp(viewport.left(), max_x);
+            start.y = start.y.clamp(viewport.top(), max_y);
+            end.x = end.x.clamp(start.x, viewport.right());
+            end.y = start.y;
+        }
+        let win = window.viewport_size();
+        if win.width > px(0.) && win.height > px(0.) {
+            start.x = start.x.clamp(px(0.), (win.width - px(1.)).max(px(0.)));
+            start.y = start.y.clamp(px(0.), (win.height - line_height).max(px(0.)));
+            end.x = end.x.clamp(start.x, win.width);
+        }
         Some(Bounds::new(
             start,
             size((end.x - start.x).max(px(1.)), line_height),
@@ -2075,5 +2277,81 @@ mod tests {
             view.read_with(cx, |root, _| root.picker.query.clone()),
             "x横浜"
         );
+    }
+
+    #[test]
+    fn composition_highlights_separates_selected_clause() {
+        let value = Composition {
+            field: InputField::Composer,
+            text: "あいうえお".into(),
+            marked: 3..12,
+            selection: 6..9,
+        };
+        let theme = Theme::DARK;
+        let hl = composition_highlights(&value, theme, rgb(theme.fg[0]));
+        assert_eq!(hl.len(), 3);
+        assert_eq!(hl[0].0, 3..6);
+        assert!(hl[0].1.background_color.is_none());
+        assert_eq!(hl[0].1.underline.as_ref().unwrap().thickness, px(1.));
+        assert_eq!(hl[1].0, 6..9);
+        assert!(hl[1].1.background_color.is_some());
+        assert_eq!(hl[1].1.underline.as_ref().unwrap().thickness, px(2.));
+        assert_eq!(hl[2].0, 9..12);
+        assert!(hl[2].1.background_color.is_none());
+        assert_eq!(hl[2].1.underline.as_ref().unwrap().thickness, px(1.));
+    }
+
+    #[gpui::test]
+    fn ime_cancel_guards_trailing_escape_and_range_empty_deletes_range(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("abcd");
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(None, "仮", None, window, cx);
+            input.replace_text_in_range(None, "", window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        cx.update(|_, cx| {
+            assert!(!view.update(cx, |root, cx| root.ime_commit_key("shift", cx)));
+            assert!(view.update(cx, |root, cx| root.ime_commit_key("escape", cx)));
+        });
+        cx.update(|window, cx| {
+            input.replace_and_mark_text_in_range(Some(1..3), "", None, window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "ad"));
+    }
+
+    #[gpui::test]
+    fn text_undo_and_redo_fall_back_to_thread_undo_when_empty(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.composer.set_draft("");
+            root
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| {
+            assert!(!view.update(cx, |root, cx| root.on_text_edit_key("ctrl-z", window, cx)));
+        });
+        cx.simulate_keystrokes("a b c backspace");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "ab"));
+        cx.simulate_keystrokes("ctrl-z");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "abc"));
+        cx.simulate_keystrokes("ctrl-z");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "ab"));
+        cx.simulate_keystrokes("ctrl-shift-z");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "abc"));
+        cx.update(|window, cx| {
+            view.update(cx, |root, _| {
+                let _ = root.composer.take_sent();
+            });
+            assert!(!view.update(cx, |root, cx| root.on_text_edit_key("ctrl-z", window, cx)));
+        });
     }
 }

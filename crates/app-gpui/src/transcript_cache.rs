@@ -97,6 +97,14 @@ impl MarkdownCache {
         (*model.source == *source).then_some(&model.document.plain)
     }
 
+    /// 仮想リストの行高さ無効化判定向けに、キャッシュ済み原文長だけを O(1) で返す。
+    pub(crate) fn cached_source_len(&self, thread: &ThreadKey, key: MessageKey) -> Option<usize> {
+        if self.thread.as_ref() != Some(thread) {
+            return None;
+        }
+        self.models.get(&key).map(|model| model.source.len())
+    }
+
     pub(crate) fn document(
         &mut self,
         frame: &mut Frame,

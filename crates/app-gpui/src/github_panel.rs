@@ -565,9 +565,10 @@ impl RootView {
                             .px_2()
                             .py_1()
                             .rounded(crate::theme::R_SM)
-                            .bg(rgb(theme.bg[0]))
+                            .cursor_text()
+                            .bg(rgb(theme.card))
                             .border_1()
-                            .border_color(rgb(if focused { theme.accent } else { theme.line }))
+                            .border_color(rgb(if focused { theme.ring } else { theme.line_strong }))
                             .child(input_field(
                                 &self.text_input,
                                 InputField::IssueSearch,
@@ -577,8 +578,9 @@ impl RootView {
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|root, _: &MouseDownEvent, _, cx| {
+                                cx.listener(|root, _: &MouseDownEvent, window, cx| {
                                     root.focus = Focus::IssueSearch;
+                                    root.ensure_focus(cx).focus(window);
                                     cx.notify();
                                 }),
                             ),

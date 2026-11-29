@@ -194,7 +194,8 @@ impl RootView {
                                 |(button, icon, description, command, enabled)| {
                                     let id = id.clone();
                                     let key = row_key.clone();
-                                    queue_button(button, icon, description, enabled, theme)
+                                    let elem_id: SharedString = format!("{button}-{id}").into();
+                                    queue_button(elem_id, icon, description, enabled, theme)
                                         .debug_selector({
                                             let id = id.clone();
                                             move || format!("{command}-{id}").into()
@@ -230,7 +231,7 @@ impl RootView {
 }
 
 fn queue_button(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: &'static str,
     description: &'static str,
     enabled: bool,
@@ -288,5 +289,31 @@ mod tests {
         cx.simulate_click(toggle, gpui::Modifiers::default());
         draw(cx);
         assert!(view.read_with(cx, |root, _| root.queue_collapsed.is_empty()));
+    }
+
+    #[gpui::test]
+    fn queue_row_buttons_target_their_own_row(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = crate::root::test_session("queue-ids", "キュー", TurnStatus::Running);
+            let key = ThreadKey::of(&session);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.queue.enqueue(key.clone(), "一番目", 1).unwrap();
+            root.queue.enqueue(key.clone(), "二番目", 1).unwrap();
+            root.queue.hold(&key);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let second_id = view.read_with(cx, |root, _| root.queue_items()[1].id.clone());
+        let row_selector: &'static str = Box::leak(format!("queue-row-{second_id}").into_boxed_str());
+        let row = cx.debug_bounds(row_selector).unwrap().center();
+        cx.simulate_mouse_move(row, None, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let selector: &'static str = Box::leak(format!("queue.edit-{second_id}").into_boxed_str());
+        let edit_btn = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_click(edit_btn, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "二番目"));
     }
 }

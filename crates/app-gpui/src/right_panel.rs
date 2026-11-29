@@ -127,16 +127,36 @@ impl RootView {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .flex_shrink_0()
                     .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
                     .gap_1()
                     .pl_2()
                     .pr_1()
                     .py_1()
                     .border_b_1()
                     .border_color(rgb(theme.line))
-                    .children(tabs),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .children(tabs),
+                    )
+                    .child(
+                        crate::ui::icon_close_button("right-panel-close", theme)
+                            .debug_selector(|| "right-panel-close".into())
+                            .tooltip(crate::theme::tooltip("パネルを閉じる"))
+                            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                if let Some(tab) = root.panel_tab() {
+                                    let _ = root.toggle_panel_tab(tab);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             )
             .child(body)
             .child(
@@ -320,11 +340,12 @@ impl RootView {
                             .py_1()
                             .rounded(crate::theme::R_SM)
                             .border_1()
-                            .bg(rgb(theme.bg[1]))
+                            .cursor_text()
+                            .bg(rgb(theme.card))
                             .border_color(rgb(if self.focus == Focus::BrowserAddress {
                                 theme.ring
                             } else {
-                                theme.line
+                                theme.line_strong
                             }))
                             .cursor_text()
                             .child(input_field(
@@ -700,9 +721,11 @@ fn browser_link(
         )
         .child(
             toolbar_button("browser-copy", "コピー", "URL をコピー", theme).on_click(
-                move |_, _, cx| {
+                cx.listener(move |root, _: &ClickEvent, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                },
+                    root.fill.note("URL をコピー");
+                    cx.notify();
+                }),
             ),
         )
 }
