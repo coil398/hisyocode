@@ -185,6 +185,7 @@ mod tests {
             location: Location::Native,
             supports_images: false,
             prompt_title: None,
+            available_commands: None,
         };
         let events = events
             .into_iter()

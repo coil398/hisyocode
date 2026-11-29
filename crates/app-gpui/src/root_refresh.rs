@@ -1084,12 +1084,8 @@ impl RootView {
         self.start_limit_refresh();
         let client = self.live.client();
         let supervisor = client.supervisor_handle();
-        let home = self
-            .term_base
-            .clone()
-            .unwrap_or_else(hisyocode_core::sys::home_dir);
         cx.spawn(async move |this, cx| {
-            let (providers, locations, skills) = cx
+            let (providers, locations) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Err(error) = hisyocode_core::pi::seed() {
@@ -1100,19 +1096,7 @@ impl RootView {
                             hisyocode_core::dlog::err("secretary.queue.start", &error.to_string());
                         }
                     }
-                    let providers = client.providers();
-                    let locations = client.locations();
-                    let skills = if extra::get_in(&home).skills {
-                        hisyocode_core::skills::list()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter(|skill| skill.enabled)
-                            .map(|skill| (skill.id, skill.description))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    (providers, locations, skills)
+                    (client.providers(), client.locations())
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -1129,7 +1113,6 @@ impl RootView {
                     }
                     Err(error) => root.live.last_error = Some(error),
                 }
-                root.slash_skills = skills;
                 cx.notify();
             });
         })

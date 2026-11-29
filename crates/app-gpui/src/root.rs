@@ -12,7 +12,7 @@ use gpui::{ExternalPaths,
 };
 use hisyocode_core::queue::{QueueItem, QueueStore, ThreadState};
 use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
-use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashOp, ThreadId, TurnOptions};
+use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, ThreadId, ThreadInfo, TurnOptions};
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
@@ -194,6 +194,13 @@ use file_preview::{FileTabScope, FileTabs};
 #[path = "text_input.rs"]
 mod text_input;
 pub(crate) use text_input::{InputField, TextInput, SelectableSpan, SelectableText, TextRegion, input_field, plugin_url_field, settings_filter_field, terminal_input_field};
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClaudeCommandSource {
+    location: Location,
+    cwd: Option<std::path::PathBuf>,
+    additional_folders: Vec<String>,
+}
 
 struct QueueEdit {
     key: ThreadKey,
@@ -431,7 +438,7 @@ pub struct RootView {
     project_files: ProjectFiles,
     right_panel: RightPanel,
     github: github_panel::GithubPanel,
-    slash_skills: Vec<(String, String)>,
+    discovered_slash: Option<(ClaudeCommandSource, Vec<SlashCommand>)>,
     term_base: Option<std::path::PathBuf>,
     new_thread: FreshThread,
     pub settings: Settings,
@@ -699,7 +706,7 @@ impl RootView {
             project_files: ProjectFiles::default(),
             right_panel: RightPanel::default(),
             github: github_panel::GithubPanel::default(),
-            slash_skills: Vec::new(),
+            discovered_slash: None,
             term_base: None,
             new_thread: FreshThread::default(),
             settings: Settings::new(),
@@ -3152,9 +3159,98 @@ impl RootView {
         }
     }
 
+    fn composer_command_thread(&self) -> Option<&ThreadInfo> {
+        if self.new_composer() {
+            return None;
+        }
+        if let Some((remote, id)) = self.selected_remote() {
+            return remote.panel.thread_info(id.as_str());
+        }
+        match self.list.selected_session() {
+            Some(session) => self.live.thread_info(&session.id.0),
+            None => self.live.selected_thread(),
+        }
+    }
+
+    fn claude_command_source(&self, provider: &ProviderId) -> Option<ClaudeCommandSource> {
+        if provider.as_str() != "claude" || self.composer_remote().is_some() {
+            return None;
+        }
+        let cwd = if self.new_composer() {
+            let cwd = self.new_thread.cwd.trim();
+            (!cwd.is_empty()).then(|| cwd.into())
+        } else {
+            self.active_cwd()
+        };
+        let additional_folders = if self.new_composer() {
+            self.composer_additional_folders(provider, &self.new_thread.cwd)
+        } else {
+            Vec::new()
+        };
+        Some(ClaudeCommandSource { location: self.composer_location(), cwd, additional_folders })
+    }
+
+    fn refresh_discovered_slash(&mut self, cx: &mut Context<Self>) {
+        let source = self.composer.slash_query().and_then(|_| {
+            if self.composer_command_thread().is_some_and(|thread| thread.available_commands.is_some()) {
+                return None;
+            }
+            self.composer_provider().and_then(|provider| self.claude_command_source(&provider))
+        });
+        let Some(source) = source else {
+            self.discovered_slash = None;
+            return;
+        };
+        if self.discovered_slash.as_ref().is_some_and(|(current, _)| current == &source) {
+            return;
+        }
+        self.discovered_slash = Some((source.clone(), Vec::new()));
+        cx.spawn(async move |view, cx| {
+            let discover = source.clone();
+            let commands = cx.background_executor().spawn(async move {
+                hisyocode_core::agent::claude::discover_commands(
+                    &discover.location, discover.cwd.as_deref(), &discover.additional_folders,
+                )
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                if let Some((current, items)) = &mut root.discovered_slash {
+                    if current == &source {
+                        *items = commands;
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+
+    fn slash_commands(&self) -> &[SlashCommand] {
+        if self.composer.slash_query().is_none() {
+            return &[];
+        }
+        if let Some(commands) = self.composer_command_thread()
+            .and_then(|thread| thread.available_commands.as_deref())
+        {
+            return commands;
+        }
+        let Some(provider) = self.composer_provider() else { return &[] };
+        match provider.as_str() {
+            "claude" => self.discovered_slash.as_ref()
+                .filter(|(source, _)| self.claude_command_source(&provider).as_ref() == Some(source))
+                .filter(|(_, commands)| !commands.is_empty())
+                .map_or_else(|| hisyocode_core::agent::claude::builtin_commands(), |(_, commands)| commands.as_slice()),
+            "codex" => {
+                static COMMANDS: std::sync::LazyLock<[SlashCommand; 3]> = std::sync::LazyLock::new(|| {
+                    [("goal", "目標を書く"), ("compact", "会話を圧縮する"), ("clear", "同じスレッドで新しいセッション")]
+                        .map(|(name, description)| SlashCommand { name: name.into(), description: description.into() })
+                });
+                COMMANDS.as_slice()
+            }
+            _ => &[],
+        }
+    }
+
     fn slash_keys_active(&self) -> bool {
-        self.focus == Focus::Composer && !self.new_thread.open
-            && !self.displaying_hermes() && !self.displaying_web_plugin()
+        self.focus == Focus::Composer && !self.displaying_hermes() && !self.displaying_web_plugin()
             && !self.palette.open && !self.settings.open && !self.usage_page.open
             && self.pending_confirm.is_none() && self.composer_menu.is_none()
     }
@@ -3163,7 +3259,7 @@ impl RootView {
         if !self.slash_keys_active() {
             return false;
         }
-        let count = self.composer.completions(&self.slash_skills).count();
+        let count = self.composer.slash_completions(self.slash_commands()).count();
         if count == 0 {
             return false;
         }
@@ -3178,7 +3274,7 @@ impl RootView {
         if !self.slash_keys_active() {
             return false;
         }
-        let items: Vec<_> = self.composer.completions(&self.slash_skills).collect();
+        let items: Vec<_> = self.composer.slash_completions(self.slash_commands()).collect();
         if items.is_empty() {
             return false;
         }
@@ -3188,11 +3284,7 @@ impl RootView {
     }
 
     fn apply_completion(&mut self, command: &str) {
-        if command.starts_with('$') {
-            self.composer.apply_dollar(command);
-        } else {
-            self.composer.apply_slash(command);
-        }
+        self.composer.apply_slash(command);
         self.slash_draft.clear();
         self.reset_slash_highlight();
     }
@@ -6898,7 +6990,8 @@ impl RootView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let items: Vec<_> = self.composer.completions(&self.slash_skills).collect();
+        self.refresh_discovered_slash(cx);
+        let items: Vec<_> = self.composer.slash_completions(self.slash_commands()).collect();
         if items.is_empty() {
             if !self.slash_draft.is_empty() {
                 self.slash_draft.clear();
@@ -6921,6 +7014,7 @@ impl RootView {
                     .enumerate()
                     .map(|(index, (command, description))| {
                         let apply_command = command.clone();
+                        let command_label = SharedString::from(command);
                         div()
                             .id(("slash-item", index))
                             .debug_selector(move || format!("slash-item-{index}"))
@@ -6949,7 +7043,9 @@ impl RootView {
                                     .font_family(crate::theme::font_mono())
                                     .text_size(crate::theme::TEXT_XS)
                                     .text_color(rgb(theme.fg[0]))
-                                    .child(SharedString::from(command)),
+                                    .id(("slash-command", index))
+                                    .debug_selector(|| format!("slash-command-{command_label}"))
+                                    .child(command_label),
                             )
                             .child(
                                 div()
@@ -6993,7 +7089,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let slash = self.render_slash(viewport_height * 0.5, window, cx);
-        let suggestions = self.render_suggestions(cx);
+        let suggestions = (!self.new_thread.open).then(|| self.render_suggestions(cx)).flatten();
         if slash.is_none() && suggestions.is_none() {
             return None;
         }
@@ -7621,8 +7717,7 @@ impl Render for RootView {
             .when(!self.settings.open && self.usage_page.open, |view| view.child(self.render_usage(cx)))
             .when(!self.settings.open && !self.usage_page.open, |view| {
                 let readonly_focus = self.readonly_focus(cx);
-                let composer_popups = (!self.new_thread.open && !self.displaying_hermes()
-                    && !self.displaying_web_plugin())
+                let mut composer_popups = (!self.displaying_hermes() && !self.displaying_web_plugin())
                     .then(|| self.render_composer_popups(px(content_width), viewport_height, window, cx))
                     .flatten();
                 let header_data = self.thread_header_data();
@@ -7636,7 +7731,9 @@ impl Render for RootView {
                         .bg(rgb(theme.bg[1]))
                         .child(self.render_file_tabs(pane_title.as_deref(), cx))
                         .when(self.new_thread.open, |chat| chat.child(
-                            self.render_fresh_chat(views.composer.clone(), &readonly_focus, window, cx)))
+                            self.render_fresh_chat(
+                                views.composer.clone(), composer_popups.take(), &readonly_focus, window, cx,
+                            )))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.2, px(content_width), &header_data, cx))
                         .child(
@@ -11076,7 +11173,7 @@ mod tests {
             root.queue = QueueStore::default();
             root.queue.enqueue(root.queue_key().unwrap(), "queued follow-up", 1).unwrap();
             root.focus_composer();
-            root.slash_skills = vec![("zyx-skill".into(), "独自手順".into())];
+            root.live.threads[0].available_commands = Some(vec![slash_command("zyx-skill", "独自手順")]);
             root
         });
         cx.simulate_resize(size(px(3456.), px(1408.)));
@@ -12011,13 +12108,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn slash_command(name: &str, description: &str) -> SlashCommand {
+        SlashCommand { name: name.into(), description: description.into() }
+    }
+
+    fn completion_thread(id: &str, provider: &str, commands: Vec<SlashCommand>) -> ThreadInfo {
+        ThreadInfo {
+            thread_id: ThreadId(id.into()),
+            provider: ProviderId(provider.into()),
+            native_session_id: None,
+            status: SessionStatus::Idle,
+            pending_approvals_count: 0,
+            started_at_ms: 0,
+            location: Location::Native,
+            supports_images: false,
+            prompt_title: None,
+            available_commands: Some(commands),
+        }
+    }
+
+    fn root_with_slash_commands(row: Session, commands: Vec<SlashCommand>) -> RootView {
+        let thread = completion_thread(&row.id.0, session_list::runtime_name(&row.agent), commands);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.live.threads.push(thread);
+        root
+    }
+
+    fn scrollable_slash_commands() -> Vec<SlashCommand> {
+        (0..20).map(|index| slash_command(&format!("skill-{index:02}"), &format!("説明 {index}"))).collect()
+    }
+
+    #[gpui::test]
+    fn claude_slash_popup_uses_the_selected_threads_report(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut claude = session("claude-1", "Claude", TurnStatus::Completed);
+            claude.agent = AgentKind::Claude;
+            let mut other = session("claude-2", "Other Claude", TurnStatus::Completed);
+            other.agent = AgentKind::Claude;
+            let mut acp = session("acp-1", "Cursor", TurnStatus::Completed);
+            acp.agent = AgentKind::Cursor;
+            let mut root = RootView::with_sessions(vec![claude, other, acp]);
+            root.live.threads = vec![
+                completion_thread("claude-1", "claude", vec![
+                    slash_command("compact", "Compact context"),
+                    slash_command("tools:review", "Review changes"),
+                ]),
+                completion_thread("claude-2", "claude", vec![slash_command("other-project", "")]),
+                completion_thread("acp-1", "cursor", vec![slash_command("acp-command", "ACP description")]),
+            ];
+            root.select_key(&ThreadKey("claude/claude-1".into()));
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_input("/");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("slash-completions-popup").is_some());
+        assert!(cx.debug_bounds("slash-command-/compact").is_some());
+        assert!(cx.debug_bounds("slash-command-/tools:review").is_some());
+        assert!(cx.debug_bounds("slash-item-2").is_none());
+        assert!(cx.debug_bounds("slash-command-/hisyocode-guide").is_none());
+
+        for (id, selector) in [
+            ("claude/claude-2", "slash-command-/other-project"),
+            ("cursor/acp-1", "slash-command-/acp-command"),
+        ] {
+            view.update(cx, |root, cx| {
+                root.select_key(&ThreadKey(id.into()));
+                root.composer.set_draft("/");
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            assert!(cx.debug_bounds(selector).is_some());
+            view.read_with(cx, |root, _| assert_eq!(root.slash_commands().len(), 1));
+        }
+
+        view.update(cx, |root, cx| {
+            root.select_key(&ThreadKey("claude/claude-1".into()));
+            root.live.threads[0].available_commands = Some(vec![slash_command("new-skill", "New skill")]);
+            root.composer.set_draft("/");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let row = cx.debug_bounds("slash-command-/new-skill").unwrap().center();
+        cx.simulate_click(row, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "/new-skill "));
+    }
+
+    #[gpui::test]
+    fn fresh_claude_slash_popup_loads_the_project_before_launch(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(".claude/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fixture-project.md"), "---\ndescription: Project command\n---\n").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+                id: ProviderId("claude".into()),
+                capabilities: Capabilities::none(),
+                availability: hisyocode_core::agent::Availability::Ready { version: "fixture".into() },
+            });
+            root.open_folder_path(project.path()).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_input("/context");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("slash-command-/context").is_some());
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_input("/fixture-project");
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("slash-command-/fixture-project").is_some());
+        cx.simulate_keystrokes("tab");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "/fixture-project ");
+            assert!(root.live.threads.is_empty());
+        });
+    }
+
     #[gpui::test]
     fn slash_completion_click_applies_command_and_focuses_composer(
         cx: &mut gpui::TestAppContext,
     ) {
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(Vec::new());
-            root.slash_skills = vec![("zyx-skill".into(), "独自手順".into())];
+            let mut root = root_with_slash_commands(
+                session("slash-click", "Slash", TurnStatus::Completed),
+                vec![slash_command("zyx-skill", "独自手順")],
+            );
             root.composer.set_draft("/zyx");
             root.focus = Focus::List;
             root
@@ -12040,10 +12265,9 @@ mod tests {
     #[gpui::test]
     fn slash_completion_wheel_scrolls_past_ten_rows(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(Vec::new());
-            root.slash_skills = (0..20)
-                .map(|index| (format!("skill-{index:02}"), format!("説明 {index}")))
-                .collect();
+            let mut root = root_with_slash_commands(
+                session("slash-list", "Slash", TurnStatus::Completed), scrollable_slash_commands(),
+            );
             root.composer.set_draft("/");
             root
         });
@@ -12068,10 +12292,9 @@ mod tests {
     #[gpui::test]
     fn slash_completion_down_keeps_highlighted_row_visible(cx: &mut gpui::TestAppContext) {
         let (_view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(Vec::new());
-            root.slash_skills = (0..20)
-                .map(|index| (format!("skill-{index:02}"), format!("説明 {index}")))
-                .collect();
+            let mut root = root_with_slash_commands(
+                session("slash-list", "Slash", TurnStatus::Completed), scrollable_slash_commands(),
+            );
             root.composer.set_draft("/");
             root
         });
@@ -12089,11 +12312,9 @@ mod tests {
     #[gpui::test]
     fn slash_completion_wheel_does_not_scroll_transcript(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(vec![session_with_user("slash-scroll", "本文\n".repeat(80).as_str())]);
-            root.list.select(0);
-            root.slash_skills = (0..20)
-                .map(|index| (format!("skill-{index:02}"), format!("説明 {index}")))
-                .collect();
+            let mut root = root_with_slash_commands(
+                session_with_user("slash-scroll", "本文\n".repeat(80).as_str()), scrollable_slash_commands(),
+            );
             root.composer.set_draft("/");
             root
         });

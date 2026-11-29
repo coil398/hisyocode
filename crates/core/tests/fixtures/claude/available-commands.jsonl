@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"fixture-session","model":"opus","slash_commands":["compact","project-command","tools:review","skill-only"],"skills":["skill-only","user-skill"],"plugins":[]}
+{"type":"system","subtype":"commands_changed","session_id":"fixture-session","commands":[{"name":"model","description":"Change the model"},{"name":"new-skill","description":"New skill"}]}
+{"type":"system","subtype":"init","session_id":"fixture-session","model":"opus","slash_commands":[],"skills":[],"plugins":[]}

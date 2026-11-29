@@ -1,5 +1,6 @@
 //! 入力欄・添付・モデルと権限の切替。送信文は既存の `send` に渡す。
 
+use hisyocode_core::agent::SlashCommand;
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::*;
@@ -227,24 +228,14 @@ impl Composer {
         Some(rest)
     }
 
-    pub fn slash_completions(&self, skills: &[(String, String)]) -> Vec<(String, String)> {
-        self.slash_matches(skills).collect()
-    }
-
-    fn slash_matches<'a>(&'a self, skills: &'a [(String, String)]) -> impl Iterator<Item = (String, String)> + 'a {
+    pub(crate) fn slash_completions<'a>(&'a self, commands: &'a [SlashCommand]) -> impl Iterator<Item = (String, String)> + 'a {
         self.slash_query().into_iter().flat_map(move |query| {
-            [
-                ("goal", "目標を書く"),
-                ("compact", "会話を圧縮する"),
-                ("clear", "同じスレッドで新しいセッション"),
-            ].into_iter()
-                .chain(skills.iter().map(|(id, description)| (id.as_str(), description.as_str())))
-                .filter(move |(id, description)| {
-                    !id.is_empty() && (id.contains(query)
-                        || query.strip_prefix('/').is_some_and(|prefix| id.starts_with(prefix))
-                        || description.contains(query))
-                })
-                .map(|(id, description)| (format!("/{id}"), description.to_owned()))
+            commands.iter().filter(move |command| {
+                let name = command.name.trim_start_matches('/');
+                !name.is_empty() && (name.contains(query)
+                    || query.strip_prefix('/').is_some_and(|prefix| name.starts_with(prefix))
+                    || command.description.contains(query))
+            }).map(|command| (format!("/{}", command.name.trim_start_matches('/')), command.description.clone()))
         })
     }
 
@@ -262,35 +253,6 @@ impl Composer {
         self.draft = format!("{}{next}", &self.draft[..prefix_len]);
         self.history_index = None;
         self.stash = None;
-    }
-
-    pub fn dollar_query(&self) -> Option<&str> {
-        let draft = self.draft.trim_start();
-        let rest = draft.strip_prefix('$')?;
-        if rest.contains(char::is_whitespace) {
-            return None;
-        }
-        Some(rest)
-    }
-
-    pub fn dollar_completions(&self, skills: &[(String, String)]) -> Vec<(String, String)> {
-        self.dollar_matches(skills).collect()
-    }
-
-    fn dollar_matches<'a>(&'a self, skills: &'a [(String, String)]) -> impl Iterator<Item = (String, String)> + 'a {
-        self.dollar_query().into_iter().flat_map(move |query| {
-            skills.iter()
-                .filter(move |(id, description)| !id.is_empty() && (id.contains(query) || description.contains(query)))
-                .map(|(id, description)| (format!("${id}"), description.clone()))
-        })
-    }
-
-    pub(crate) fn completions<'a>(&'a self, skills: &'a [(String, String)]) -> impl Iterator<Item = (String, String)> + 'a {
-        self.slash_matches(skills).chain(self.dollar_matches(skills))
-    }
-
-    pub fn apply_dollar(&mut self, command: &str) {
-        self.apply_slash(command);
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -739,35 +701,23 @@ mod tests {
     }
 
     #[test]
-    fn slash_completions_include_builtins_and_skills() {
+    fn slash_completion_filters_the_supplied_commands() {
         let mut composer = Composer::new();
+        let commands = [
+            SlashCommand { name: "guide".into(), description: "手順".into() },
+            SlashCommand { name: "plugin:review".into(), description: "レビュー".into() },
+        ];
         assert!(composer.slash_query().is_none());
-        composer.set_draft("/g");
-        let items = composer.slash_completions(&[("guide".into(), "手順".into())]);
-        assert!(items.iter().any(|(command, _)| command == "/goal"), "{items:?}");
-        assert!(!items.iter().any(|(command, _)| command == "/compact"), "{items:?}");
+        composer.set_draft("/");
+        assert_eq!(composer.slash_completions(&commands).count(), 2);
         composer.set_draft("/gui");
-        let items = composer.slash_completions(&[("guide".into(), "手順".into())]);
-        assert_eq!(items[0].0, "/guide");
+        assert_eq!(composer.slash_completions(&commands).collect::<Vec<_>>(), [("/guide".into(), "手順".into())]);
         composer.apply_slash("/guide");
         assert_eq!(composer.draft, "/guide ");
+        composer.set_draft("/レビュー");
+        assert_eq!(composer.slash_completions(&commands).next().unwrap().0, "/plugin:review");
         composer.set_draft("/foo bar");
         assert!(composer.slash_query().is_none());
-    }
-
-    #[test]
-    fn dollar_completions_filter_skills() {
-        let mut composer = Composer::new();
-        assert!(composer.dollar_query().is_none());
-        composer.set_draft("$gu");
-        let items = composer.dollar_completions(&[("guide".into(), "手順".into()), ("other".into(), "別".into())]);
-        assert_eq!(items[0].0, "$guide");
-        composer.apply_dollar("$guide");
-        assert_eq!(composer.draft, "$guide ");
-        composer.set_draft("");
-        composer.insert_text("@codex/docs-1");
-        composer.insert_text("続き");
-        assert_eq!(composer.draft, "@codex/docs-1 続き");
     }
 
     #[test]
