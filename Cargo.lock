@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode"
-version = "0.8.70"
+version = "0.8.71"
 dependencies = [
  "base64",
  "embed-resource",
@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-core"
-version = "0.8.70"
+version = "0.8.71"
 dependencies = [
  "alacritty_terminal",
  "async-std",
@@ -3076,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-relay"
-version = "0.8.70"
+version = "0.8.71"
 dependencies = [
  "sha2 0.10.9",
  "subtle",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "hisyocode-server"
-version = "0.8.70"
+version = "0.8.71"
 dependencies = [
  "base64",
  "chacha20poly1305",
