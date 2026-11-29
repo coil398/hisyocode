@@ -161,7 +161,15 @@ impl Settings {
     }
 
     pub fn with_pairing_file(pairing_file: PathBuf) -> Self {
-        let (light, theme_preset) = load_theme_pref(&theme_file_for(&pairing_file));
+        let (theme, lan_ips) = Self::startup_preferences(&pairing_file);
+        Self::from_startup(pairing_file, theme, lan_ips)
+    }
+
+    pub(crate) fn startup_preferences(pairing_file: &Path) -> ((bool, ThemePreset), Vec<String>) {
+        (load_theme_pref(&theme_file_for(pairing_file)), hisyocode_core::sys::listen_ips())
+    }
+
+    pub(crate) fn from_startup(pairing_file: PathBuf, (light, theme_preset): (bool, ThemePreset), lan_ips: Vec<String>) -> Self {
         Self {
             open: false,
             mcp: crate::mcp_settings::McpSettings::new(),
@@ -178,7 +186,7 @@ impl Settings {
             focused_filter: None,
             jump_to: None,
             lan: false,
-            lan_ips: hisyocode_core::sys::listen_ips(),
+            lan_ips,
             selected_lan: 0,
             status: "停止中".into(),
             addr: None,
@@ -222,17 +230,16 @@ impl Settings {
     pub fn toggle_light(&mut self) {
         self.light = !self.light;
         Theme::set_light(self.light);
-        save_theme_pref(&theme_file_for(&self.pairing_file), self.light, self.theme_preset);
     }
 
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.theme_preset = preset;
         Theme::set_preset(preset);
-        save_theme_pref(&theme_file_for(&self.pairing_file), self.light, self.theme_preset);
     }
 
-    pub fn cycle_theme_preset(&mut self) {
-        self.set_theme_preset(self.theme_preset.next());
+    pub(crate) fn theme_save(&self) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let (path, light, preset) = (theme_file_for(&self.pairing_file), self.light, self.theme_preset);
+        move || save_theme_pref(&path, light, preset)
     }
 
     pub fn is_running(&self) -> bool {
@@ -684,11 +691,11 @@ fn provider_status_view(status: &hisyocode_core::provider_status::ProviderStatus
     (label.into(), status.installed != Some(false) && status.auth != hisyocode_core::provider_status::AuthState::Authenticated)
 }
 
-fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) {
+fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        let _ = fs::create_dir_all(dir);
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
-    let _ = fs::write(path, format_theme_pref(light, preset));
+    fs::write(path, format_theme_pref(light, preset)).map_err(|error| error.to_string())
 }
 
 pub(crate) struct PanelData {
@@ -1236,6 +1243,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                     .child(preset.label())
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                         root.settings.set_theme_preset(preset);
+                        root.last_error = root.save_state_file("preferences.theme.save", root.settings.theme_save()).err();
                         cx.set_global(Theme::current());
                         cx.notify();
                     }))
@@ -2303,7 +2311,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ui-theme");
-        save_theme_pref(&path, true, ThemePreset::Codex);
+        save_theme_pref(&path, true, ThemePreset::Codex).unwrap();
         assert_eq!(load_theme_pref(&path), (true, ThemePreset::Codex));
         let _ = fs::remove_dir_all(&dir);
     }

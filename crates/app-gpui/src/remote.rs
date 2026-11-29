@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::agent::{
-    ApprovalDecision, EventWindow, PromptPart, ProviderId, ProviderInfo, StartParams, ThreadEvent,
+    ApprovalDecision, ApprovalRequest, EventWindow, PromptPart, ProviderId, ProviderInfo, StartParams, ThreadEvent,
     ThreadId, ThreadInfo, UsageState,
 };
 use hisyocode_core::event_replay::ThreadMeta;
@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::live::{AgentClient, LivePanel};
+use crate::root::TurnProgress;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -151,6 +152,15 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_remote_poll_does_not_match_a_recreated_connection() {
+        use super::*;
+        let remote = Remote { id: "pc".into(), name: "PC".into(), origin: "http://localhost".into(), token: String::new() };
+        let mut panel = RemotePanel::new(remote.clone());
+        let poll = panel.begin_poll(0, false).unwrap();
+        assert!(poll.same_connection(&panel));
+        assert!(!poll.same_connection(&RemotePanel::new(remote)));
+    }
     use super::*;
 
     #[test]
@@ -433,51 +443,130 @@ pub(crate) struct RemotePanel {
     pub models: ModelCatalog,
     refresh_models: bool,
     pub state: RemoteState,
-    history: HashMap<ThreadId, RemoteHistory>,
+    pub(super) sidebar_revision: u64,
+    history: HashMap<ThreadId, Arc<RemoteHistory>>,
+    replay: Arc<Mutex<RemoteReplay>>,
     refreshing: bool,
     next_poll_ms: u64,
 }
 
 struct RemoteHistory {
+    session: Arc<Session>,
+    usage: Arc<hisyocode_core::usage_history::ThreadUsage>,
+    latest_turn_id: Option<String>,
+    progress: Option<TurnProgress>,
+    plan: crate::session_list::TranscriptPlan,
+}
+
+#[derive(Default)]
+struct RemoteReplay {
+    threads: HashMap<ThreadId, RemoteEvents>,
+}
+
+struct RemoteEvents {
     events: Vec<ThreadEvent>,
-    session: std::sync::Arc<Session>,
-    usage: std::sync::Arc<hisyocode_core::usage_history::ThreadUsage>,
+    view: Arc<RemoteHistory>,
+    pending: Vec<ApprovalRequest>,
 }
 
 pub(crate) struct RemotePoll {
     agent: RemoteAgent,
     catalog: bool,
     models: Option<(Option<u64>, bool)>,
-    cursors: HashMap<ThreadId, u64>,
+    replay: Arc<Mutex<RemoteReplay>>,
+    section: String,
 }
 
 pub(crate) struct RemoteSnapshot {
     catalog: Option<(Vec<ProviderInfo>, Vec<Location>)>,
     models: Option<Result<Option<ModelCatalog>, String>>,
-    threads: Vec<(ThreadInfo, EventWindow)>,
+    threads: Vec<ThreadInfo>,
+    history: HashMap<ThreadId, Arc<RemoteHistory>>,
+    pending: Vec<(ThreadId, ApprovalRequest)>,
     usage: Option<Vec<(ProviderId, UsageState)>>,
 }
 
 impl RemotePoll {
-    pub fn fetch(self) -> Result<RemoteSnapshot, String> {
+    pub(super) fn same_connection(&self, panel: &RemotePanel) -> bool {
+        Arc::ptr_eq(&self.replay, &panel.replay)
+    }
+
+    pub fn fetch(&self) -> Result<RemoteSnapshot, String> {
+        let _span = hisyocode_core::dlog::slow("remote.poll");
         let threads = self.agent.list()?;
         let catalog = if self.catalog {
             Some((self.agent.providers()?, self.agent.locations()?))
         } else {
             None
         };
-        let threads = threads
+        let mut replay = self.replay.lock().unwrap();
+        let windows = threads
             .into_iter()
             .map(|info| {
-                let seq = self.cursors.get(&info.thread_id).copied().unwrap_or(0);
+                let seq = replay.threads.get(&info.thread_id).and_then(|entry| entry.events.last())
+                    .map_or(0, |event| event.seq);
                 let window = self.agent.events_since(&info.thread_id, seq)?;
                 Ok((info, window))
             })
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<Vec<_>, String>>()?;
         let models = self.models.map(|(after, refresh)| {
             self.agent.call("agent.models", json!({ "after": after, "refresh": refresh }))
         });
-        Ok(RemoteSnapshot { catalog, models, threads, usage: self.agent.usage().ok() })
+        let mut snapshot = RemoteSnapshot {
+            catalog, models, threads: Vec::with_capacity(windows.len()),
+            history: HashMap::with_capacity(windows.len()), pending: Vec::new(), usage: self.agent.usage().ok(),
+        };
+        replay.apply(&self.section, windows, &mut snapshot);
+        Ok(snapshot)
+    }
+}
+
+impl RemoteReplay {
+    fn apply(&mut self, section: &str, windows: Vec<(ThreadInfo, EventWindow)>, snapshot: &mut RemoteSnapshot) {
+        let _span = hisyocode_core::dlog::slow("remote.replay");
+        let mut replayed = HashMap::with_capacity(windows.len());
+        for (info, window) in windows {
+            let id = &info.thread_id;
+            let previous = self.threads.remove(id);
+            let entry = match previous {
+                Some(entry) if !window.truncated && window.events.is_empty()
+                    && info.prompt_title.as_ref().is_none_or(|title| entry.view.session.title.as_ref() == Some(title)) => entry,
+                previous => {
+                    let (mut events, previous_title) = previous.map(|entry| {
+                        (entry.events, entry.view.session.title.clone())
+                    }).unwrap_or_default();
+                    if window.truncated {
+                        events.clear();
+                    }
+                    events.extend(window.events);
+                    let meta = ThreadMeta {
+                        thread_id: id.0.clone(), agent: info.provider.0.clone(), cwd: None,
+                        location: Some(info.location.clone()), title: info.prompt_title.clone().or(previous_title),
+                        native_session_id: None, model: None, parent: None,
+                    };
+                    let (mut session, usage) = hisyocode_core::usage_history::from_events(&id.0, Some(&meta), &events, 0);
+                    if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
+                        session.title = hisyocode_core::titles::suggest(&session);
+                    }
+                    session.id.0 = format!("{section}:{}", id.0);
+                    let latest_turn_id = hisyocode_core::event_replay::visible_turn_ids(&events,
+                        session.agent == hisyocode_core::session::AgentKind::Claude).pop();
+                    let progress = session.turns.last().filter(|turn| turn.status.is_active()).map(TurnProgress::from_turn);
+                    let plan = crate::session_list::TranscriptPlan::prepare(&session, None);
+                    let pending = crate::live::pending_approvals(&events);
+                    RemoteEvents { events, pending, view: Arc::new(RemoteHistory {
+                        session: Arc::new(session), usage: Arc::new(usage), latest_turn_id, progress, plan,
+                    }) }
+                }
+            };
+            if info.pending_approvals_count > 0 {
+                snapshot.pending.extend(entry.pending.iter().cloned().map(|request| (id.clone(), request)));
+            }
+            snapshot.history.insert(id.clone(), entry.view.clone());
+            replayed.insert(id.clone(), entry);
+            snapshot.threads.push(info);
+        }
+        self.threads = replayed;
     }
 }
 
@@ -491,7 +580,9 @@ impl RemotePanel {
             models: ModelCatalog { refreshing: true, ..ModelCatalog::default() },
             refresh_models: false,
             state: RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 },
+            sidebar_revision: 0,
             history: HashMap::new(),
+            replay: Default::default(),
             refreshing: false,
             next_poll_ms: 0,
         }
@@ -558,8 +649,15 @@ impl RemotePanel {
     }
 
     pub fn latest_turn_id(&self, thread: &ThreadId) -> Option<String> {
-        let entry = self.history.get(thread)?;
-        hisyocode_core::event_replay::visible_turn_ids(&entry.events, entry.session.agent == hisyocode_core::session::AgentKind::Claude).pop()
+        self.history.get(thread)?.latest_turn_id.clone()
+    }
+
+    pub(super) fn progress(&self, thread: &ThreadId) -> Option<&TurnProgress> {
+        self.history.get(thread)?.progress.as_ref()
+    }
+
+    pub(super) fn transcript_plan(&self, thread: &ThreadId) -> Option<&crate::session_list::TranscriptPlan> {
+        Some(&self.history.get(thread)?.plan)
     }
 
     pub fn refresh_models(&mut self) {
@@ -585,11 +683,8 @@ impl RemotePanel {
                 (!catalog && self.models.revision != 0).then_some(self.models.revision),
                 refresh,
             )),
-            cursors: self
-                .history
-                .iter()
-                .filter_map(|(id, entry)| Some((id.clone(), entry.events.last()?.seq)))
-                .collect(),
+            replay: self.replay.clone(),
+            section: self.section(),
         })
     }
 
@@ -600,6 +695,7 @@ impl RemotePanel {
         notify: bool,
     ) {
         self.refreshing = false;
+        self.sidebar_revision += 1;
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(err) => {
@@ -636,59 +732,9 @@ impl RemotePanel {
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
         }
-        let mut history = HashMap::new();
-        let mut pending = Vec::new();
-        self.panel.threads.clear();
-        for (info, window) in snapshot.threads {
-            let id = &info.thread_id;
-            let previous = self.history.remove(id);
-            let entry = match previous {
-                Some(entry) if window.events.is_empty() && info.prompt_title.as_ref().is_none_or(|title| {
-                    entry.session.title.as_ref() == Some(title)
-                }) => entry,
-                previous => {
-                    let (mut events, previous_title) = previous.map(|entry| {
-                        (entry.events, entry.session.title.clone())
-                    }).unwrap_or_default();
-                    if window.truncated {
-                        events.clear();
-                    }
-                    events.extend(window.events);
-                    let meta = ThreadMeta {
-                        thread_id: id.0.clone(),
-                        agent: info.provider.0.clone(),
-                        cwd: None,
-                        location: Some(info.location.clone()),
-                        title: info.prompt_title.clone().or(previous_title),
-                        native_session_id: None,
-                        model: None,
-                        parent: None,
-                    };
-                    let (mut session, usage) =
-                        hisyocode_core::usage_history::from_events(&id.0, Some(&meta), &events, 0);
-                    if session.title.as_deref().is_none_or(|title| title.trim().is_empty()) {
-                        session.title = hisyocode_core::titles::suggest(&session);
-                    }
-                    session.id.0 = self.key(id).0;
-                    RemoteHistory {
-                        events,
-                        session: std::sync::Arc::new(session),
-                        usage: std::sync::Arc::new(usage),
-                    }
-                }
-            };
-            if info.pending_approvals_count > 0 {
-                pending.extend(
-                    crate::live::pending_approvals(&entry.events)
-                        .into_iter()
-                        .map(|request| (id.clone(), request)),
-                );
-            }
-            history.insert(id.clone(), entry);
-            self.panel.threads.push(info);
-        }
-        self.history = history;
-        self.panel.pending = pending;
+        self.panel.threads = snapshot.threads;
+        self.history = snapshot.history;
+        self.panel.pending = snapshot.pending;
         self.panel.enable_os_notify(notify);
         self.panel.emit_notices(&format!("{}: ", self.remote.name));
     }

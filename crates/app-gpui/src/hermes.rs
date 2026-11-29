@@ -7,6 +7,7 @@ use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, Detail, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct HermesPanel {
@@ -15,8 +16,11 @@ pub(crate) struct HermesPanel {
     status: Option<Status>,
     caps: Capabilities,
     rows: Vec<SessionRow>,
-    detail: Option<Detail>,
+    detail: Option<Arc<Detail>>,
     transcript: Option<Session>,
+    progress: Option<super::TurnProgress>,
+    transcript_plan: Option<crate::session_list::TranscriptPlan>,
+    detail_generation: u64,
     loading_transcript: bool,
     pub(super) selected: Option<String>,
     pub(crate) editing: Option<InputField>,
@@ -46,7 +50,10 @@ impl HermesPanel {
     }
 
     fn configure(&mut self, config: Config) {
-        self.client = None;
+        if let Some(client) = self.client.take() {
+            client.request_stop();
+            std::thread::spawn(move || drop(client));
+        }
         self.status = config.enabled.then_some(Status::Connecting);
         self.host = config.host.clone();
         self.profile = config.profile.clone();
@@ -61,13 +68,12 @@ impl HermesPanel {
         self.creating = false;
     }
 
-    pub(super) fn stop(&mut self) {
-        self.client = None;
-    }
-
     fn clear_detail(&mut self) {
+        self.detail_generation += 1;
         self.detail = None;
         self.transcript = None;
+        self.progress = None;
+        self.transcript_plan = None;
         self.loading_transcript = false;
         self.approval = None;
         self.approval_answer_pending = false;
@@ -102,15 +108,26 @@ impl HermesPanel {
         self.transcript.as_ref()
     }
 
+    pub(super) fn progress(&self) -> Option<&super::TurnProgress> {
+        self.progress.as_ref()
+    }
+
+    fn apply_transcript(&mut self, generation: u64, session: Session, progress: Option<super::TurnProgress>, plan: crate::session_list::TranscriptPlan) -> bool {
+        if self.detail_generation != generation {
+            return false;
+        }
+        self.transcript = Some(session);
+        self.progress = progress;
+        self.transcript_plan = Some(plan);
+        self.loading_transcript = false;
+        true
+    }
+
     pub(super) fn can_interrupt(&self) -> bool {
         self.caps.interrupt && matches!(self.status, Some(Status::Connected(_)))
     }
 
-    fn refresh_detail(&mut self) {
-        self.transcript = self
-            .detail
-            .as_ref()
-            .map(|detail| detail.session(self.row(&detail.id)));
+    fn refresh_approval(&mut self) {
         self.approval = self
             .detail
             .as_ref()
@@ -196,11 +213,11 @@ struct HermesInputSpec<'a> {
 }
 
 impl RootView {
-    pub(super) fn start_hermes(&mut self, home: &std::path::Path, cx: &mut Context<Self>) {
-        self.hermes.configure(Config::load(home));
-        cx.on_app_quit(|root, _| {
-            root.hermes.stop();
-            async {}
+    pub(super) fn start_hermes(&mut self, config: Config, cx: &mut Context<Self>) {
+        self.hermes.configure(config);
+        cx.on_app_quit(|root, cx| {
+            let client = root.hermes.client.take();
+            cx.background_executor().spawn(async move { drop(client); })
         })
         .detach();
     }
@@ -255,7 +272,8 @@ impl RootView {
             .term_base
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
-        next.save(&home)?;
+        let snapshot = next.clone();
+        self.save_state_file("hermes.settings.save", move || snapshot.save(&home))?;
         self.hermes.config.source_filter = next.source_filter;
         Ok(())
     }
@@ -266,7 +284,8 @@ impl RootView {
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let enabled = next.enabled;
-        next.save(&home)?;
+        let snapshot = next.clone();
+        self.save_state_file("hermes.settings.save", move || snapshot.save(&home))?;
         self.hermes.editing = None;
         self.hermes.configure(next);
         if enabled {
@@ -295,6 +314,8 @@ impl RootView {
                 .send(Action::Open(id.clone()))?;
         }
         if self.hermes.selected.as_ref() != Some(&id) {
+            self.selection_revision += 1;
+            self.refresh.live_select = None;
             self.hermes.clear_detail();
         }
         self.cancel_queue_edit();
@@ -345,7 +366,6 @@ impl RootView {
                     refresh_detail = true;
                 }
                 Update::Detail(detail) if self.hermes.selected.as_ref() == Some(&detail.id) => {
-                    self.hermes.loading_transcript = false;
                     let old = self
                         .hermes
                         .detail
@@ -356,7 +376,7 @@ impl RootView {
                         self.hermes.approval_answer_pending = false;
                         self.hermes.answers.clear();
                     }
-                    self.hermes.detail = Some(detail);
+                    self.hermes.detail = Some(Arc::new(detail));
                     refresh_detail = true;
                 }
                 Update::Detail(_) => {}
@@ -384,7 +404,28 @@ impl RootView {
             }
         }
         if refresh_detail {
-            self.hermes.refresh_detail();
+            self.hermes.refresh_approval();
+            self.hermes.detail_generation += 1;
+            if let Some(detail) = self.hermes.detail.clone() {
+                let generation = self.hermes.detail_generation;
+                let row = self.hermes.row(&detail.id).cloned();
+                let job = cx.background_executor().spawn(async move {
+                    let _span = hisyocode_core::dlog::slow("hermes.transcript");
+                    let session = detail.session(row.as_ref());
+                    let progress = session.turns.last().filter(|turn| turn.status.is_active())
+                        .map(super::TurnProgress::from_turn);
+                    let plan = crate::session_list::TranscriptPlan::prepare(&session, None);
+                    (session, progress, plan)
+                });
+                cx.spawn(async move |this, cx| {
+                    let (session, progress, plan) = job.await;
+                    let _ = this.update(cx, |root, cx| {
+                        if root.hermes.apply_transcript(generation, session, progress, plan) {
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
         }
         cx.notify();
     }
@@ -446,7 +487,7 @@ impl RootView {
             if !answer.is_empty() {
                 self.composer.set_draft("");
             }
-            self.hermes.refresh_detail();
+            self.hermes.refresh_approval();
             return Ok(());
         }
         self.hermes.action(Action::Respond {
@@ -1496,6 +1537,7 @@ impl RootView {
                 None,
                 &self.expanded_tools,
                 self.selected_work_logs(),
+                self.hermes.transcript_plan.as_ref(),
                 &self.expanded_reasoning,
                 &self.markdown_cache,
                 self.visible_live_durations(),
@@ -1558,6 +1600,18 @@ fn activity_label(at: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_transcript_does_not_replace_a_reopened_hermes_session() {
+        use super::*;
+        let mut panel = HermesPanel::new();
+        panel.selected = Some("same-id".into());
+        let old = panel.detail_generation;
+        panel.clear_detail();
+        let session = crate::root::test_session("same-id", "old", hisyocode_core::session::TurnStatus::Running);
+        let plan = crate::session_list::TranscriptPlan::prepare(&session, None);
+        assert!(!panel.apply_transcript(old, session, None, plan));
+        assert!(panel.transcript().is_none());
+    }
     use super::*;
     use gpui::size;
     use hisyocode_core::hermes::{Config, SessionRow, Status};

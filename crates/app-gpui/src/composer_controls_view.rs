@@ -956,11 +956,10 @@ impl RootView {
                                             move |root, _: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
                                                 let home = hisyocode_core::sys::home_dir();
-                                                root.last_error = model_prefs::toggle_favorite(
-                                                    &home,
-                                                    root.scoped_model(&provider, &model),
-                                                )
-                                                .err();
+                                                let favorite = root.scoped_model(&provider, &model);
+                                                root.last_error = root.manual_command("preferences.models.favorite", move || {
+                                                    model_prefs::toggle_favorite(&home, favorite)
+                                                }, |_, _| Ok(())).err();
                                                 cx.notify();
                                             },
                                         )),

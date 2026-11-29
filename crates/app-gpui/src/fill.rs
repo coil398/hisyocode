@@ -263,17 +263,17 @@ impl RootView {
     fn save_preset(&mut self) -> Result<(), String> {
         let name = query(self);
         let name = if name.trim().is_empty() { "default" } else { name.trim() };
-        hisyocode_core::presets::upsert(
-            &home(),
-            hisyocode_core::presets::Preset {
-                name: name.into(),
-                cwd: self.active_cwd().map(|path| path.display().to_string()).unwrap_or_default(),
-                model: self.current_model_id().unwrap_or_default(),
-                permission: format!("{:?}", self.current_permission()).to_ascii_lowercase(),
-            },
-        )?;
-        self.fill.note(format!("プリセットを保存した: {name}"));
-        Ok(())
+        let preset = hisyocode_core::presets::Preset {
+            name: name.into(),
+            cwd: self.active_cwd().map(|path| path.display().to_string()).unwrap_or_default(),
+            model: self.current_model_id().unwrap_or_default(),
+            permission: format!("{:?}", self.current_permission()).to_ascii_lowercase(),
+        };
+        self.manual_command("preferences.preset.save", move || {
+            let name = preset.name.clone();
+            hisyocode_core::presets::upsert(&home(), preset)?;
+            Ok(name)
+        }, |root, name| { root.fill.note(format!("プリセットを保存した: {name}")); Ok(()) })
     }
 
     fn apply_preset(&mut self) -> Result<(), String> {
@@ -357,6 +357,10 @@ impl RootView {
 
     fn show_defaults(&mut self) -> Result<(), String> {
         let defaults = hisyocode_core::defaults::load(&home());
+        self.report_defaults(defaults)
+    }
+
+    fn report_defaults(&mut self, defaults: hisyocode_core::defaults::Defaults) -> Result<(), String> {
         self.fill.note(format!(
             "既定 · モデル {} / 思考量 {} / サービス区分 {} / 承認方法 {}",
             empty_as_dash(self.models.display_name_for_id(&defaults.model)),
@@ -369,22 +373,23 @@ impl RootView {
 
     fn set_defaults(&mut self) -> Result<(), String> {
         let raw = query(self);
-        let mut defaults = hisyocode_core::defaults::load(&home());
-        // `model=opus tier=flex effort=high permission=supervised`
-        for part in raw.split_whitespace() {
-            if let Some((key, value)) = part.split_once('=') {
-                match key {
-                    "model" => defaults.model = value.into(),
-                    "effort" => defaults.effort = value.into(),
-                    "tier" => defaults.service_tier = value.into(),
-                    "permission" => defaults.permission = value.into(),
-                    _ => return Err("不明な項目".into()),
+        self.manual_command("preferences.defaults.edit", move || {
+            let mut defaults = hisyocode_core::defaults::load(&home());
+            // `model=opus tier=flex effort=high permission=supervised`
+            for part in raw.split_whitespace() {
+                if let Some((key, value)) = part.split_once('=') {
+                    match key {
+                        "model" => defaults.model = value.into(),
+                        "effort" => defaults.effort = value.into(),
+                        "tier" => defaults.service_tier = value.into(),
+                        "permission" => defaults.permission = value.into(),
+                        _ => return Err("不明な項目".into()),
+                    }
                 }
             }
-        }
-        hisyocode_core::defaults::save(&home(), &defaults)?;
-        self.fill.note("既定を保存した");
-        self.show_defaults()
+            hisyocode_core::defaults::save(&home(), &defaults)?;
+            Ok(defaults)
+        }, Self::report_defaults)
     }
 
     fn cite_terminal(&mut self) -> Result<(), String> {
@@ -623,6 +628,10 @@ impl RootView {
 
     fn list_instances(&mut self) -> Result<(), String> {
         let store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
+        self.report_instances(store)
+    }
+
+    fn report_instances(&mut self, store: hisyocode_core::instances::InstanceStore) -> Result<(), String> {
         let text = if store.items.is_empty() {
             "インスタンスなし".into()
         } else {
@@ -676,29 +685,31 @@ impl RootView {
         if label.is_empty() {
             label = id.clone();
         }
-        let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
-        store.upsert(hisyocode_core::instances::ProviderInstance {
+        let instance = hisyocode_core::instances::ProviderInstance {
             id,
             provider,
             label,
             bin,
             extra_args,
             extra_env,
-        }).map_err(|e| e.to_string())?;
-        store.save(&home()).map_err(|e| e.to_string())?;
-        self.fill.note("インスタンスを保存した");
-        self.list_instances()
+        };
+        self.manual_command("preferences.instance.save", move || {
+            let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
+            store.upsert(instance).map_err(|e| e.to_string())?;
+            store.save(&home()).map_err(|e| e.to_string())?;
+            Ok(store)
+        }, Self::report_instances)
     }
 
     fn remove_instance(&mut self) -> Result<(), String> {
         let id = query(self);
-        let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
-        if !store.remove(id.trim()) {
-            return Err("インスタンスがない".into());
-        }
-        store.save(&home()).map_err(|e| e.to_string())?;
-        self.fill.note("インスタンスを消した");
-        Ok(())
+        self.manual_command("preferences.instance.remove", move || {
+            let mut store = hisyocode_core::instances::InstanceStore::load(&home()).unwrap_or_default();
+            if !store.remove(id.trim()) {
+                return Err("インスタンスがない".into());
+            }
+            store.save(&home()).map_err(|e| e.to_string())
+        }, |root, ()| { root.fill.note("インスタンスを消した"); Ok(()) })
     }
 
     fn open_in_editor(&mut self) -> Result<(), String> {
@@ -720,25 +731,24 @@ impl RootView {
         if raw.trim().is_empty() {
             return Err("タイトルがない".into());
         }
-        let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
-        let job = hisyocode_core::work::add(title.trim(), body);
-        self.fill.note(format!("ジョブを作った: {}", job.id));
-        Ok(())
+        self.manual_command("work.add", move || {
+            let (title, body) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
+            Ok(hisyocode_core::work::add(title.trim(), body).id)
+        }, |root, id| { root.fill.note(format!("ジョブを作った: {id}")); Ok(()) })
     }
 
     fn assign_job(&mut self) -> Result<(), String> {
         let raw = query(self);
-        let (job_id, agent_id) = raw.split_once(' ').ok_or("形式は job agent")?;
-        hisyocode_core::work::assign(job_id.trim(), agent_id.trim())?;
-        self.fill.note("ジョブを割り当てた");
-        Ok(())
+        self.manual_command("work.assign", move || {
+            let (job_id, agent_id) = raw.split_once(' ').ok_or("形式は job agent")?;
+            hisyocode_core::work::assign(job_id.trim(), agent_id.trim()).map(|_| ())
+        }, |root, ()| { root.fill.note("ジョブを割り当てた"); Ok(()) })
     }
 
     fn done_job(&mut self) -> Result<(), String> {
         let id = query(self);
-        hisyocode_core::work::done(id.trim())?;
-        self.fill.note("ジョブを完了にした");
-        Ok(())
+        self.manual_command("work.done", move || hisyocode_core::work::done(id.trim()).map(|_| ()),
+            |root, ()| { root.fill.note("ジョブを完了にした"); Ok(()) })
     }
 
     fn list_jobs(&mut self) -> Result<(), String> {
@@ -783,9 +793,15 @@ impl RootView {
 
     fn set_env_setting(&mut self) -> Result<(), String> {
         let raw = query(self);
-        let (key, value) = raw.split_once(' ').ok_or("形式は key value")?;
-        hisyocode_core::env_settings::set(&home(), key.trim(), value)?;
-        self.show_env_settings()
+        self.manual_command("preferences.environment.save", move || {
+            let (key, value) = raw.split_once(' ').ok_or("形式は key value")?;
+            hisyocode_core::env_settings::set(&home(), key.trim(), value)?;
+            Ok(hisyocode_core::env_settings::format(&hisyocode_core::env_settings::load(&home())))
+        }, |root, text| {
+            root.fill.env_settings = Some(text.clone());
+            root.fill.note(text);
+            Ok(())
+        })
     }
 
     fn resize_sidebar(&mut self, delta: i32) -> Result<(), String> {

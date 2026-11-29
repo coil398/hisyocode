@@ -39,6 +39,15 @@ pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_c
     load_owned_thread(home, id, supervisor).map(|(session, _)| session)
 }
 
+pub(super) fn session_metadata(session: &Session) -> Session {
+    Session {
+        id: session.id.clone(), agent: session.agent.clone(), cwd: session.cwd.clone(),
+        location: session.location.clone(), model: session.model.clone(), title: None, git: None,
+        parent: None, turns: Vec::new(), pending_approvals: Vec::new(), usage: Default::default(),
+        context: None, context_updated_at: None, started_at: None, updated_at: None,
+    }
+}
+
 pub(crate) fn load_owned_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_core::agent::Supervisor>) -> Option<(Session, bool)> {
     let session = event_replay::replay_with_supervisor(home, id, supervisor).ok()?;
     Some(finish_owned_thread(home, id, session))
@@ -77,7 +86,8 @@ pub struct SessionList {
     pub selected: Option<usize>,
     indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
-    detail: Option<(usize, Session)>,
+    detail: Option<(usize, Arc<Session>)>,
+    pub(super) sidebar_revision: u64,
 }
 
 impl SessionList {
@@ -86,7 +96,7 @@ impl SessionList {
         for (index, session) in sessions.iter().enumerate() {
             indices.entry(ThreadKey::of(session)).or_insert(index);
         }
-        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None, sidebar_revision: 0 }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -98,12 +108,12 @@ impl SessionList {
         }
     }
 
-    pub(crate) fn take_detail(&mut self) -> Option<Session> {
+    pub(crate) fn take_detail(&mut self) -> Option<Arc<Session>> {
         self.detail.take().map(|(_, detail)| detail)
     }
 
-    pub(crate) fn set_detail(&mut self, detail: Session) {
-        self.detail = self.selected.map(|index| (index, detail));
+    pub(crate) fn set_detail(&mut self, detail: impl Into<Arc<Session>>) {
+        self.detail = self.selected.map(|index| (index, detail.into()));
     }
 
     pub fn selected_session(&self) -> Option<&Session> {
@@ -117,8 +127,19 @@ impl SessionList {
     pub fn selected_session_mut(&mut self) -> Option<&mut Session> {
         let index = self.selected?;
         match &mut self.detail {
-            Some((loaded, detail)) if *loaded == index => Some(detail),
-            _ => self.sessions.get_mut(index),
+            Some((loaded, detail)) if *loaded == index => Some(Arc::make_mut(detail)),
+            _ => {
+                self.sidebar_revision += 1;
+                self.sessions.get_mut(index)
+            }
+        }
+    }
+
+    pub(super) fn selected_snapshot(&self) -> Option<Arc<Session>> {
+        let index = self.selected?;
+        match &self.detail {
+            Some((loaded, detail)) if *loaded == index => Some(detail.clone()),
+            _ => self.sessions.get(index).map(|session| Arc::new(session.clone())),
         }
     }
 
@@ -129,6 +150,7 @@ impl SessionList {
     }
 
     pub(crate) fn push(&mut self, session: Session) {
+        self.sidebar_revision += 1;
         self.indices.entry(ThreadKey::of(&session)).or_insert(self.sessions.len());
         self.sessions.push(session);
     }
@@ -139,6 +161,7 @@ impl SessionList {
                 return false;
             }
             self.sessions[index] = session;
+            self.sidebar_revision += 1;
             if self.selected == Some(index) {
                 self.detail = None;
             }
@@ -192,15 +215,16 @@ pub(crate) fn session_detail(
     find_query: Option<&str>,
     expanded: &BTreeSet<(u32, usize)>,
     work_logs: Option<&WorkLogs>,
+    plan: Option<&TranscriptPlan>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
-    let rows = transcript_rows(session, expand_all, find_hit, work_logs);
+    let rows = windowed_rows(session, expand_all, find_hit, work_logs, None, plan);
     session_detail_header(session, sessions, cx).child(render_rows(
         session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
-        markdown_cache, &[], live_durations, cx,
+        markdown_cache, &[], live_durations, plan, cx,
     ))
 }
 
@@ -257,7 +281,47 @@ pub(crate) fn transcript_rows(
     find_hit: Option<(u32, usize)>,
     work_logs: Option<&WorkLogs>,
 ) -> Vec<TranscriptRow> {
-    windowed_rows(session, expand_all, find_hit, work_logs, None)
+    windowed_rows(session, expand_all, find_hit, work_logs, None, None)
+}
+
+pub(crate) struct TranscriptPlan {
+    parts: Vec<TranscriptPart>,
+    work_logs: BTreeMap<WorkLogKey, WorkLogPresentation>,
+    work_items: HashMap<(usize, usize), WorkPresentation>,
+    default_rows: Arc<Vec<TranscriptRow>>,
+    latest_active: Option<WorkLogTurn>,
+}
+
+enum TranscriptPart {
+    Row(TranscriptRow),
+    Work { turn: usize, key: WorkLogKey, range: Range<usize>, entries: Vec<usize> },
+}
+
+impl TranscriptPlan {
+    pub(super) fn prepare(session: &Session, stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>) -> Self {
+        let _span = hisyocode_core::dlog::slow("transcript.rows.prepare");
+        let mut parts = Vec::new();
+        let mut work_logs = BTreeMap::new();
+        let mut work_items = HashMap::new();
+        transcript_parts(session, stubs, |part| {
+            if let TranscriptPart::Work { key, turn, range, entries } = &part {
+                let turn_data = &session.turns[*turn];
+                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries));
+                work_items.extend(entries.iter().map(|&item| ((*turn, item), WorkPresentation::new(turn_data, item))));
+            }
+            parts.push(part);
+        });
+        let latest_active = session.turns.last().filter(|turn| turn.status.is_active()).map(WorkLogTurn::from);
+        let mut plan = Self { parts, work_logs, work_items, default_rows: Arc::default(), latest_active };
+        plan.default_rows = Arc::new(windowed_rows(session, false, None, None, stubs, Some(&plan)));
+        plan
+    }
+
+    pub(super) fn default_rows(&self, expand_all: bool, hit: Option<(u32, usize)>, logs: Option<&WorkLogs>) -> Option<Arc<Vec<TranscriptRow>>> {
+        (!expand_all && hit.is_none() && logs.is_none_or(|logs| {
+            logs.choices.is_empty() && (logs.auto_open.is_none() || logs.auto_open == self.latest_active)
+        })).then(|| self.default_rows.clone())
+    }
 }
 
 pub(super) fn windowed_rows(
@@ -266,51 +330,63 @@ pub(super) fn windowed_rows(
     find_hit: Option<(u32, usize)>,
     work_logs: Option<&WorkLogs>,
     stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>,
+    plan: Option<&TranscriptPlan>,
 ) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
+    let mut append = |part: &TranscriptPart| match part {
+        TranscriptPart::Row(row) => rows.push(row.clone()),
+        TranscriptPart::Work { turn, key, range, entries } => {
+            let auto_open = session.turns[*turn].status.is_active()
+                || work_logs.is_some_and(|logs| logs.auto_open == Some(key.turn));
+            let state = work_logs.and_then(|logs| logs.choices.get(key)).copied().unwrap_or_default();
+            let hit = find_hit.is_some_and(|(t, i)| t == key.turn.index && entries.binary_search(&i).is_ok());
+            let open = hit || state.open.unwrap_or(auto_open || expand_all);
+            rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
+            if open {
+                let hidden = if auto_open && !hit && !expand_all && !state.show_all {
+                    entries.len().saturating_sub(RECENT_WORK_ENTRIES)
+                } else { 0 };
+                if hidden > 0 {
+                    rows.push(TranscriptRow::WorkMore { key: *key, hidden });
+                }
+                rows.extend(entries[hidden..].iter().map(|&item| TranscriptRow::WorkItem(*turn, item)));
+            }
+        }
+    };
+    if let Some(plan) = plan {
+        plan.parts.iter().for_each(append);
+    } else {
+        transcript_parts(session, stubs, |part| append(&part));
+    }
+    rows
+}
+
+fn transcript_parts(
+    session: &Session,
+    stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>,
+    mut append: impl FnMut(TranscriptPart),
+) {
     for (turn_index, turn) in session.turns.iter().enumerate() {
         if let Some(stub) = stubs.and_then(|stubs| stubs.get(&turn_index)) {
             if stub.items != 0 {
-                rows.push(TranscriptRow::History(turn_index));
+                append(TranscriptPart::Row(TranscriptRow::History(turn_index)));
             }
             continue;
         }
         let mut block = 0;
-        let auto_open = turn.status.is_active()
-            || work_logs.is_some_and(|logs| logs.auto_open == Some(turn.into()));
         for segment in timeline_segments(&turn.items) {
-            match segment {
-                TimelineSegment::Item(index) => rows.push(TranscriptRow::Item(turn_index, index)),
-                TimelineSegment::Attachments(range) => {
-                    rows.push(TranscriptRow::Attachments { turn: turn_index, range });
-                }
+            append(match segment {
+                TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(turn_index, index)),
+                TimelineSegment::Attachments(range) => TranscriptPart::Row(TranscriptRow::Attachments { turn: turn_index, range }),
                 TimelineSegment::Work(range) => {
                     let key = WorkLogKey::new(turn, block);
                     block += 1;
-                    let state = work_logs.and_then(|logs| logs.choices.get(&key)).copied().unwrap_or_default();
-                    let hit = find_hit.is_some_and(|(t, i)| {
-                        t == turn.index && range.contains(&i) && shows_in_detail(&turn.items[i])
-                    });
-                    let open = hit || state.open.unwrap_or(auto_open || expand_all);
-                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
-                    rows.push(TranscriptRow::WorkLog { key, turn: turn_index, range, open });
-                    if open {
-                        if auto_open && !hit && !expand_all && !state.show_all {
-                            let entries: Vec<_> = entries.collect();
-                            let hidden = entries.len().saturating_sub(RECENT_WORK_ENTRIES);
-                            if hidden > 0 {
-                                rows.push(TranscriptRow::WorkMore { key, hidden });
-                            }
-                            rows.extend(entries[hidden..].iter().map(|&index| TranscriptRow::WorkItem(turn_index, index)));
-                        } else {
-                            rows.extend(entries.map(|index| TranscriptRow::WorkItem(turn_index, index)));
-                        }
-                    }
+                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect();
+                    TranscriptPart::Work { key, turn: turn_index, range, entries }
                 }
-            }
+            });
         }
     }
-    rows
 }
 
 pub(crate) fn render_rows(
@@ -325,6 +401,7 @@ pub(crate) fn render_rows(
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     pending: &[crate::root::PendingPrompt],
     live_durations: Option<&LiveDurations>,
+    plan: Option<&TranscriptPlan>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
@@ -396,7 +473,16 @@ pub(crate) fn render_rows(
                 ))
             }
             TranscriptRow::WorkLog { key, turn, range, open } => {
-                div().child(work_log_header(*key, &session.turns[*turn], range.clone(), *open, theme, live_durations, cx))
+                let on_demand;
+                let presentation = if let Some(header) = plan.and_then(|plan| plan.work_logs.get(key)) {
+                    header
+                } else {
+                    let turn = &session.turns[*turn];
+                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect::<Vec<_>>();
+                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), &entries);
+                    &on_demand
+                };
+                div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
             }
             TranscriptRow::WorkMore { key, hidden } => {
                 let key = *key;
@@ -409,14 +495,23 @@ pub(crate) fn render_rows(
             TranscriptRow::History(_) => unreachable!("history placeholders are rendered by the virtual list"),
             TranscriptRow::WorkItem(turn_index, index) => {
                 let turn = &session.turns[*turn_index];
+                let on_demand;
+                let presentation = if let Some(presentation) = plan.and_then(|plan| plan.work_items.get(&(*turn_index, *index))) {
+                    presentation
+                } else {
+                    on_demand = WorkPresentation::new(turn, *index);
+                    &on_demand
+                };
                 let index = *index;
                 let key = (turn.index, index);
                 let hit = find_hit == Some(key);
-                div().pl_3().child(match &turn.items[index] {
-                    TurnItem::Reasoning { text } => reasoning_block(turn, index, text, hit,
+                div().pl_3().child(match presentation {
+                    WorkPresentation::Reasoning { closed_title } => reasoning_block(turn, index, closed_title, hit,
                         find_query, expand_all, expanded_reasoning, theme, cx),
-                    _ => tool_row(turn, index, hit || (expand_all ^ expanded.contains(&key)),
-                        hit, find_query, theme, cx),
+                    WorkPresentation::Tool(tool) => {
+                        let open = hit || (expand_all ^ expanded.contains(&key));
+                        tool_row(turn, index, tool, (open, hit), find_query, theme, cx)
+                    }
                 })
             }
         };
@@ -889,62 +984,76 @@ fn work_log_header_label(tools: usize, thoughts: usize, hooks: usize) -> String 
     parts.join(" · ")
 }
 
+struct WorkLogPresentation {
+    title: String,
+    summary: String,
+    failed: bool,
+    running_since: Option<u64>,
+}
+
+impl WorkLogPresentation {
+    fn from_turn(turn: &Turn, range: Range<usize>, entries: &[usize]) -> Self {
+        let active = turn.status.is_active();
+        let mut tools = 0;
+        let mut hooks = 0;
+        let mut failed = 0;
+        for &index in entries {
+            if tool_view::is_tool(&turn.items[index]) {
+                tools += 1;
+                failed += usize::from(matches!(tool_status_in_turn(turn, index),
+                    Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
+            } else if let TurnItem::Hook(run) = &turn.items[index] {
+                use hisyocode_core::agent::HookStatus;
+                hooks += 1;
+                failed += usize::from(matches!(run.status, HookStatus::Failed | HookStatus::Blocked));
+            }
+        }
+        let thoughts = entries.len() - tools - hooks;
+        let mut title = work_log_header_label(tools, thoughts, hooks);
+        if active {
+            let activity = match &turn.items[*entries.last().expect("visible work entry")] {
+                TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
+                TurnItem::Hook(run) if run.status == hisyocode_core::agent::HookStatus::Running => {
+                    Some(format!("実行中 {}", run.event))
+                }
+                _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
+            };
+            if let Some(activity) = activity {
+                title.push_str(" · ");
+                title.push_str(&activity);
+            }
+        }
+        let mut summary = Vec::new();
+        if failed > 0 {
+            summary.push(format!("失敗 {failed} 件"));
+        }
+        if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
+            summary.push(tool_view::elapsed_text(start, end));
+        }
+        Self {
+            title, summary: summary.join(" · "), failed: failed > 0,
+            running_since: turn.started_at.filter(|_| active && turn.completed_at.is_none()),
+        }
+    }
+}
+
 fn work_log_header(
     key: WorkLogKey,
-    turn: &Turn,
-    range: Range<usize>,
+    presentation: &WorkLogPresentation,
     open: bool,
     theme: crate::theme::Theme,
     live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let active = turn.status.is_active();
-    let entries: Vec<_> = range.clone().filter(|&i| shows_in_detail(&turn.items[i])).collect();
-    let mut tools = 0;
-    let mut hooks = 0;
-    let mut failed = 0;
-    for &index in &entries {
-        if tool_view::is_tool(&turn.items[index]) {
-            tools += 1;
-            failed += usize::from(matches!(tool_status_in_turn(turn, index),
-                Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
-        } else if let TurnItem::Hook(run) = &turn.items[index] {
-            use hisyocode_core::agent::HookStatus;
-            hooks += 1;
-            failed += usize::from(matches!(run.status, HookStatus::Failed | HookStatus::Blocked));
-        }
-    }
-    let thoughts = entries.len() - tools - hooks;
-    let mut title = work_log_header_label(tools, thoughts, hooks);
-    if active {
-        let activity = match &turn.items[*entries.last().expect("visible work entry")] {
-            TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
-            TurnItem::Hook(run) if run.status == hisyocode_core::agent::HookStatus::Running => {
-                Some(format!("実行中 {}", run.event))
-            }
-            _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
-        };
-        if let Some(activity) = activity {
-            title.push_str(" · ");
-            title.push_str(&activity);
-        }
-    }
-    let mut summary = Vec::new();
-    if failed > 0 {
-        summary.push(format!("失敗 {failed} 件"));
-    }
-    if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
-        summary.push(tool_view::elapsed_text(start, end));
-    }
-    let color = if failed > 0 { theme.danger } else { theme.fg[1] };
+    let color = if presentation.failed { theme.danger } else { theme.fg[1] };
     disclosure(
-        format!("work-log-{}", key.element_id()), open, "", title, summary.join(" · "),
+        format!("work-log-{}", key.element_id()), open, "", presentation.title.clone(), presentation.summary.clone(),
         color, theme, cx,
         move |root| root.toggle_work_log(key, open),
     )
-    .when_some(turn.started_at.filter(|_| active && turn.completed_at.is_none()), |row, start| {
+    .when_some(presentation.running_since, |row, start| {
         row.child(div().flex().items_center().gap_1().flex_shrink_0().text_color(rgb(color))
-            .when(failed > 0, |summary| summary.child("·"))
+            .when(presentation.failed, |summary| summary.child("·"))
             .child(live_duration::label(live_durations, start, live_duration::Format::Clock)))
     })
 }
@@ -956,7 +1065,7 @@ fn reasoning_block_heading(active: bool) -> &'static str {
 fn reasoning_block(
     turn: &Turn,
     index: usize,
-    text: &str,
+    closed_title: &str,
     hit: bool,
     find_query: Option<&str>,
     expand_all: bool,
@@ -967,11 +1076,8 @@ fn reasoning_block(
     let active = turn.status.is_active();
     let key = (turn.index, index, active);
     let open = hit || (expand_all ^ expanded.contains(&key));
-    let mut title = reasoning_block_heading(active).to_owned();
-    if !open {
-        title.push_str(" · ");
-        title.push_str(tool_view::reasoning_preview(text));
-    }
+    let TurnItem::Reasoning { text } = &turn.items[index] else { unreachable!("reasoning row") };
+    let title = if open { reasoning_block_heading(active) } else { closed_title }.to_owned();
     div().w_full().min_w_0()
         .child(disclosure(
             format!("reasoning-{}-{index}", turn.index), open, "", title, String::new(),
@@ -1030,65 +1136,111 @@ fn tool_status_in_turn(turn: &Turn, index: usize) -> Option<CommandStatus> {
     })
 }
 
+enum WorkPresentation {
+    Reasoning { closed_title: String },
+    Tool(ToolPresentation),
+}
+
+impl WorkPresentation {
+    fn new(turn: &Turn, index: usize) -> Self {
+        if let TurnItem::Reasoning { text } = &turn.items[index] {
+            let heading = reasoning_block_heading(turn.status.is_active());
+            Self::Reasoning { closed_title: format!("{heading} · {}", tool_view::reasoning_preview(text)) }
+        } else {
+            Self::Tool(ToolPresentation::new(turn, index))
+        }
+    }
+}
+
+struct ToolPresentation {
+    icon: &'static str,
+    title: String,
+    preview: String,
+    summary: String,
+    tone: crate::theme::StatusTone,
+}
+
+impl ToolPresentation {
+    fn new(turn: &Turn, index: usize) -> Self {
+        use crate::theme::StatusTone;
+        let item = &turn.items[index];
+        let status = tool_status_in_turn(turn, index);
+        let (icon, kind) = tool_kind(item).expect("tool row");
+        let (mut label, mut tone) = match status.as_ref() {
+            Some(CommandStatus::Running) => ("実行中".into(), StatusTone::Running),
+            Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), StatusTone::Idle),
+            Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), StatusTone::Error),
+            Some(CommandStatus::Failed(None)) => ("失敗".into(), StatusTone::Error),
+            Some(CommandStatus::Rejected) => ("拒否".into(), StatusTone::Error),
+            Some(CommandStatus::Unknown) | None => (String::new(), StatusTone::Idle),
+        };
+        let title = match item {
+            TurnItem::Command { command, .. } => command.clone(),
+            TurnItem::Hook(run) => {
+                use hisyocode_core::agent::HookStatus;
+                let (result, result_color) = match run.status {
+                    HookStatus::Running => ("実行中", StatusTone::Running),
+                    HookStatus::Succeeded => ("成功", StatusTone::Idle),
+                    HookStatus::Blocked => ("ブロック", StatusTone::Error),
+                    HookStatus::Failed => ("失敗", StatusTone::Error),
+                    HookStatus::Stopped => ("中断", StatusTone::Idle),
+                    HookStatus::Unknown => ("", StatusTone::Idle),
+                };
+                label = match run.exit_code {
+                    Some(code) if result.is_empty() => format!("exit {code}"),
+                    Some(code) => format!("{result}（{code}）"),
+                    None => result.to_owned(),
+                };
+                tone = result_color;
+                format!("フック · {}", run.heading())
+            }
+            _ => item_text(item).unwrap_or_default(),
+        };
+        let summary = match tool_output(item) {
+            Some(text) if label.is_empty() => format!("{} 行", text.lines().count()),
+            Some(text) => format!("{label} · {} 行", text.lines().count()),
+            None => label,
+        };
+        let first_line = title.lines().next().filter(|line| !line.is_empty()).unwrap_or(kind);
+        let preview = if title.lines().nth(1).is_some() { format!("{first_line}…") } else { first_line.to_owned() };
+        Self { icon, title, preview, summary, tone }
+    }
+}
+
+fn tool_output(item: &TurnItem) -> Option<&str> {
+    match item {
+        TurnItem::Command { output, .. } => output.as_deref(),
+        TurnItem::Hook(run) => Some(run.output.as_str()).filter(|text| !text.is_empty()),
+        _ => None,
+    }
+}
+
 fn tool_row(
     turn: &Turn,
     index: usize,
-    open: bool,
-    hit: bool,
+    tool: &ToolPresentation,
+    (open, hit): (bool, bool),
     find_query: Option<&str>,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
+    use crate::theme::StatusTone;
     let item = &turn.items[index];
-    let status = tool_status_in_turn(turn, index);
     let turn = turn.index;
-    let (icon, kind) = tool_kind(item).expect("tool row");
-    let (mut label, mut color) = match status.as_ref() {
-        Some(CommandStatus::Running) => ("実行中".into(), theme.info),
-        Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), theme.fg[1]),
-        Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), theme.danger),
-        Some(CommandStatus::Failed(None)) => ("失敗".into(), theme.danger),
-        Some(CommandStatus::Rejected) => ("拒否".into(), theme.danger),
-        Some(CommandStatus::Unknown) | None => (String::new(), theme.fg[1]),
+    let color = match tool.tone {
+        StatusTone::Running => theme.info,
+        StatusTone::Error => theme.danger,
+        _ => theme.fg[1],
     };
-    let (title, output) = match item {
-        TurnItem::Command { command, output, .. } => (command.clone(), output.as_deref()),
-        TurnItem::Hook(run) => {
-            use hisyocode_core::agent::HookStatus;
-            let (result, result_color) = match run.status {
-                HookStatus::Running => ("実行中", theme.info),
-                HookStatus::Succeeded => ("成功", theme.fg[1]),
-                HookStatus::Blocked => ("ブロック", theme.danger),
-                HookStatus::Failed => ("失敗", theme.danger),
-                HookStatus::Stopped => ("中断", theme.fg[1]),
-                HookStatus::Unknown => ("", theme.fg[1]),
-            };
-            label = match run.exit_code {
-                Some(code) if result.is_empty() => format!("exit {code}"),
-                Some(code) => format!("{result}（{code}）"),
-                None => result.to_owned(),
-            };
-            color = result_color;
-            (format!("フック · {}", run.heading()), Some(run.output.as_str()).filter(|text| !text.is_empty()))
-        }
-        _ => (item_text(item).unwrap_or_default(), None),
-    };
-    let summary = match output {
-        Some(text) if label.is_empty() => format!("{} 行", text.lines().count()),
-        Some(text) => format!("{label} · {} 行", text.lines().count()),
-        None => label,
-    };
-    let first_line = title.lines().next().filter(|line| !line.is_empty()).unwrap_or(kind);
-    let preview = if title.lines().nth(1).is_some() { format!("{first_line}…") } else { first_line.to_owned() };
     let mut row = div().flex().flex_col().gap_1().w_full().min_w_0().rounded(crate::theme::R_SM)
         .bg(rgb(theme.log))
         .child(disclosure(
-            format!("tool-toggle-{turn}-{index}"), open, icon, preview, summary, color, theme, cx,
+            format!("tool-toggle-{turn}-{index}"), open, tool.icon, tool.preview.clone(), tool.summary.clone(), color, theme, cx,
             move |root| root.toggle_tool(turn, index),
         ));
     if open {
-        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &title, theme, find_query));
-        if let Some(output) = output.filter(|output| !output.is_empty()) {
+        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &tool.title, theme, find_query));
+        if let Some(output) = tool_output(item).filter(|output| !output.is_empty()) {
             row = row.child(code_block(format!("tool-output-{turn}-{index}"), None, output, theme, find_query));
         }
     }
@@ -1909,7 +2061,7 @@ mod tool_filter_tests {
             let tail = start.elapsed();
             detail = history.snapshot(None);
             let snapshot = start.elapsed();
-            let rows = windowed_rows(&detail.0, false, None, None, Some(&detail.1));
+            let rows = windowed_rows(&detail.0, false, None, None, Some(&detail.1), None);
             std::hint::black_box(rows);
             let elapsed = start.elapsed();
             for (samples, duration) in samples.iter_mut().zip([tail, snapshot-tail, elapsed-snapshot, elapsed]) {

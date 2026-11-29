@@ -58,12 +58,16 @@ impl Render for WindowRegion {
                 RegionKind::Sidebar => {
                     let _span = ui_diagnostics::span("render.sidebar");
                     let layout = root.cached_sidebar_layout();
-                    let (sections, parents, children) = layout.as_ref();
+                    let rem = window.rem_size();
+                    let status_font = crate::theme::TEXT_XS.to_pixels(rem);
+                    let status_line = window.text_style().line_height.to_pixels(status_font.into(), rem);
+                    let content_height = (window.line_height() + status_line.max(px(14.))).max(px(24.));
+                    let row_height = crate::theme::ROW_MIN_H.to_pixels(rem)
+                        .max(content_height + crate::theme::SP_2 * 2. + px(2.));
                     root.render_list(
                         root.window_widths(window).sidebar,
-                        sections,
-                        parents,
-                        children,
+                        row_height,
+                        layout.as_ref(),
                         cx,
                     )
                     .into_any_element()
@@ -96,11 +100,12 @@ impl RootView {
             return;
         }
         self.window_regions = Some(WindowRegions::new(cx));
+        self.request_sidebar_index(cx);
         // GPUI visits ancestors of a dirty view, so composer edits still pass through
         // the root layout. The sibling views can replay their cached frames until a
         // root notification or a change to their bounds invalidates them.
         cx.observe_self(|root, cx| {
-            root.sidebar_layout_cache = None;
+            root.request_sidebar_index(cx);
             root.turn_progress_cache.take();
             root.fill_panel_cache.take();
             let views = root.window_regions.as_ref().unwrap();
@@ -135,12 +140,12 @@ impl RootView {
         }
     }
 
-    pub(super) fn cached_sidebar_layout(&mut self) -> Rc<SidebarLayout> {
+    pub(super) fn cached_sidebar_layout(&mut self) -> Rc<SidebarIndex> {
         if let Some(layout) = &self.sidebar_layout_cache {
             return layout.clone();
         }
         let _span = ui_diagnostics::span("render.sidebar.layout");
-        let layout = Rc::new(self.sidebar_layout());
+        let layout = Rc::new(if self.desktop_services { SidebarIndex::default() } else { self.compute_sidebar_index() });
         self.sidebar_layout_cache = Some(layout.clone());
         layout
     }

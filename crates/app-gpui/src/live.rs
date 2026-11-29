@@ -1038,10 +1038,15 @@ impl LivePanel {
     }
 
     pub(crate) fn thread_status(&self, thread: &ThreadInfo) -> crate::session_list::RowStatus {
-        use crate::session_list::{AttentionReason, RowStatus};
         let pending = (!thread.status.is_exited() && thread.pending_approvals_count > 0)
             .then(|| self.pending_status(&thread.thread_id)).flatten();
-        pending.unwrap_or_else(|| match thread.status {
+        Self::thread_status_with_pending(thread, pending)
+    }
+
+    pub(crate) fn thread_status_with_pending(thread: &ThreadInfo, pending: Option<crate::session_list::RowStatus>) -> crate::session_list::RowStatus {
+        use crate::session_list::{AttentionReason, RowStatus};
+        let pending = pending.filter(|_| !thread.status.is_exited() && thread.pending_approvals_count > 0);
+        pending.unwrap_or(match thread.status {
             SessionStatus::Idle => RowStatus::Completed,
             SessionStatus::Running => RowStatus::Running,
             SessionStatus::WaitingApproval => RowStatus::Running,

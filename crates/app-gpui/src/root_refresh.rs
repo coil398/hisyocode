@@ -36,12 +36,26 @@ pub(super) struct RefreshState {
     pub frame: FrameData,
     project_revision: u64,
     live_busy: bool,
+    pub(super) live_select: Option<ThreadId>,
     schedule_busy: bool,
     git_busy: bool,
-    pr_busy: BTreeSet<(PathBuf, u64)>,
     terminals_saving: bool,
     pub(super) queue_sending: Option<PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
+}
+
+pub(super) struct WatchedPull {
+    generation: u64,
+    next_tick: u64,
+    polling: bool,
+    watch: hisyocode_core::pr_watch::PrWatch,
+}
+
+impl WatchedPull {
+    pub(super) fn new(cwd: PathBuf, number: u64, generation: u64) -> Self {
+        Self { generation, next_tick: 0, polling: false, watch: hisyocode_core::pr_watch::PrWatch::new(cwd, number) }
+    }
+
 }
 
 pub(super) struct ThreadJob<T>(pub(super) mpsc::Receiver<Result<T, String>>);
@@ -143,6 +157,8 @@ struct OwnedEntry {
 struct WindowedHistory {
     key: ThreadKey,
     stubs: BTreeMap<usize, TurnStub>,
+    plan: session_list::TranscriptPlan,
+    source: std::sync::Weak<Session>,
     progress: Option<TurnProgress>,
     query: hisyocode_core::search::Query,
     archived_hits: Vec<hisyocode_core::search::SessionHit>,
@@ -425,6 +441,11 @@ impl RootView {
         (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
     }
 
+    pub(super) fn owned_transcript_plan(&self, session: &Session) -> Option<&session_list::TranscriptPlan> {
+        let history = self.refresh.history.as_ref()?;
+        std::ptr::eq(session, history.source.as_ptr()).then_some(&history.plan)
+    }
+
     pub(super) fn archived_find_hits(&mut self) -> &[hisyocode_core::search::SessionHit] {
         let Some(history) = &self.refresh.history else { return &[] };
         if !self.find.open || self.list.selected_session().is_none_or(|session| ThreadKey::of(session) != history.key) {
@@ -480,6 +501,11 @@ impl RootView {
 
     /// Explicit commands can read complete history without keeping it in the view.
     pub(super) fn owned_history_for(&self, session: &Session) -> Option<Session> {
+        let home = self.owned_history_target(session)?;
+        session_list::load_thread(home, &session.id.0, self.live.supervisor_handle().as_ref())
+    }
+
+    pub(super) fn owned_history_target(&self, session: &Session) -> Option<&Path> {
         let home = self.owned_history_home()?;
         // Membership is tracked in the displayed summaries, including while the watcher is busy.
         let key = ThreadKey::of(session);
@@ -487,7 +513,7 @@ impl RootView {
             || self.fresh_launches.contains_key(&key) || self.list.index_of(&key).is_none() {
             return None;
         }
-        session_list::load_thread(home, &session.id.0, self.live.supervisor_handle().as_ref())
+        Some(home)
     }
 
     pub(super) fn owned_history_home(&self) -> Option<&Path> {
@@ -615,10 +641,14 @@ impl RootView {
                             .then(|| entry.history.thread_usage());
                         let progress = session.turns.last().filter(|turn| turn.status.is_active())
                             .map(TurnProgress::from_turn);
-                        Some(((session, WindowedHistory { key: background_key, stubs, progress, query, archived_hits }), usage))
+                        let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
+                        let session = Arc::new(session);
+                        let source = Arc::downgrade(&session);
+                        let history = WindowedHistory { key: background_key, stubs, plan, source, progress, query, archived_hits };
+                        Some(((session, history), usage))
                     });
                     let (detail, replay_usage) = loaded.map_or((None, None), |(detail, usage)| (Some(detail), usage));
-                    let Some(session) = detail.as_ref().map(|(session, _)| session).or(session.as_ref()) else {
+                    let Some(session) = detail.as_ref().map(|(session, _)| session.as_ref()).or(session.as_ref()) else {
                         return (None, None, None);
                     };
                     let prefs = hisyocode_core::model_prefs::load_from(&home);
@@ -754,10 +784,17 @@ impl RootView {
         let settings_open = self.settings.open;
         let settings_cwd = settings_open.then(|| self.settings_project_path()).flatten();
         let project_revision = self.refresh.project_revision;
+        let selection_revision = self.selection_revision;
+        let writes = self.state_writer.as_ref().map(StateWriter::file_revision);
+        let saved = self.state_writer.as_ref().and_then(StateWriter::after_pending_files);
         cx.spawn(async move |this, cx| {
             let mut frame = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(saved) = saved {
+                        let _ = saved.recv();
+                    }
+                    let _span = hisyocode_core::dlog::slow("settings.refresh");
                     let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut features = extra::get_in(&home);
                     resolved.apply_to(&mut features);
@@ -784,6 +821,10 @@ impl RootView {
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.frame_busy = false;
+                if root.selection_revision != selection_revision
+                    || root.state_writer.as_ref().map(StateWriter::file_revision) != writes {
+                    return;
+                }
                 if root.refresh.project_revision != project_revision {
                     frame.projects = std::mem::take(&mut root.refresh.frame.projects);
                 }
@@ -818,6 +859,12 @@ impl RootView {
                 let threads = root.live.threads.clone();
                 if !root.live.finish_poll(snapshot) {
                     return;
+                }
+                if let Some(index) = root.refresh.live_select.as_ref().and_then(|id| {
+                    root.live.threads.iter().position(|thread| &thread.thread_id == id)
+                }) {
+                    root.live.select_thread(index);
+                    root.refresh.live_select = None;
                 }
                 if let Some(session) = root.list.selected_session().filter(|_| root.live.selected_thread.is_none()) {
                     root.live.selected_thread = root.live.threads.iter()
@@ -859,38 +906,25 @@ impl RootView {
     }
 
     pub(super) fn refresh_pr_watches(&mut self, ticks: u64, cx: &mut Context<Self>) {
-        for watch in &self.pr_watches {
-            let key = (watch.cwd.clone(), watch.number);
-            if ticks < self.pr_watch_next_tick.get(&key).copied().unwrap_or(0)
-                || !self.refresh.pr_busy.insert(key.clone())
-            {
+        for (key, current) in &mut self.pr_watches {
+            if ticks < current.next_tick || current.polling {
                 continue;
             }
-            self.pr_watch_next_tick
-                .insert(key.clone(), ticks.wrapping_add(120));
+            current.polling = true;
+            current.next_tick = ticks.wrapping_add(120);
+            let generation = current.generation;
+            let mut watch = current.watch.clone();
+            let key = key.clone();
+            let notify = self.refresh.frame.features.notify;
             cx.spawn(async move |this, cx| {
-                let (cwd, number) = key;
-                let poll_cwd = cwd.clone();
-                let status = cx
-                    .background_executor()
-                    .spawn(async move { hisyocode_core::pr_open::status(&poll_cwd, Some(number)) })
-                    .await;
-                let notice = this.update(cx, |root, cx| {
-                    root.refresh.pr_busy.remove(&(cwd.clone(), number));
-                    let status = status.ok()?;
-                    let index = root
-                        .pr_watches
-                        .iter()
-                        .position(|watch| watch.cwd == cwd && watch.number == number)?;
-                    if matches!(status.state.as_str(), "MERGED" | "CLOSED") {
-                        root.pr_watches.remove(index);
-                        root.pr_watch_next_tick.remove(&(cwd, number));
-                        return None;
-                    }
-                    let event = root.pr_watches[index].step(&status)?;
+                let (watch, closed, notice, os_enabled) = cx.background_executor().spawn(async move {
                     use hisyocode_core::notify::Kind;
                     use hisyocode_core::pr_watch::WatchEvent;
-                    let (kind, text) = match event {
+                    let _span = hisyocode_core::dlog::slow("gh.pr.watch.poll");
+                    let number = watch.number;
+                    let status = hisyocode_core::pr_open::status(&watch.cwd, Some(number));
+                    let closed = status.as_ref().is_ok_and(|status| matches!(status.state.as_str(), "MERGED" | "CLOSED"));
+                    let notice = status.ok().filter(|_| !closed).and_then(|status| watch.step(&status)).map(|event| match event {
                         WatchEvent::ChecksDone { passed, failed } if failed.is_empty() => (
                             Kind::Completed,
                             format!("PR #{number}: チェック完了（通過 {passed}）"),
@@ -906,10 +940,18 @@ impl RootView {
                                 if value.is_empty() { "更新" } else { &value },
                             ),
                         ),
-                    };
+                    });
+                    let os_enabled = notice.is_some() && notify && hisyocode_core::notify::os_enabled();
+                    (watch, closed, notice, os_enabled)
+                }).await;
+                let notice = this.update(cx, |root, cx| {
+                    if !root.finish_pr_watch(&key, generation, watch, closed) || closed {
+                        return None;
+                    }
+                    let (kind, text) = notice?;
                     root.fill.note(text.clone());
                     cx.notify();
-                    (root.refresh.frame.features.notify && hisyocode_core::notify::os_enabled()).then_some((kind, text))
+                    (root.refresh.frame.features.notify && os_enabled).then_some((kind, text))
                 });
                 if let Ok(Some((kind, text))) = notice {
                     cx.background_executor()
@@ -922,6 +964,19 @@ impl RootView {
             })
             .detach();
         }
+    }
+
+    fn finish_pr_watch(&mut self, key: &(PathBuf, u64), generation: u64, watch: hisyocode_core::pr_watch::PrWatch, closed: bool) -> bool {
+        let Some(current) = self.pr_watches.get_mut(key).filter(|current| current.generation == generation) else {
+            return false;
+        };
+        if closed {
+            self.pr_watches.remove(key);
+        } else {
+            current.polling = false;
+            current.watch = watch;
+        }
+        true
     }
 
     pub(super) fn refresh_git_background(&mut self, cx: &mut Context<Self>) {
@@ -1066,6 +1121,8 @@ enum StateSave {
     Queue(QueueStore),
     Preferences(Box<hisyocode_core::ui_prefs::UiPrefs>),
     Sidebar(hisyocode_core::sidebar_layout::SidebarLayout),
+    File(&'static str, Box<dyn FnOnce() -> Result<(), String> + Send>),
+    Barrier(mpsc::Sender<()>),
 }
 
 pub(super) struct StateWriter {
@@ -1073,9 +1130,20 @@ pub(super) struct StateWriter {
     errors: mpsc::Receiver<String>,
     worker: Option<std::thread::JoinHandle<()>>,
     queue_loaded: bool,
+    file_revision: std::cell::Cell<u64>,
 }
 
 impl StateWriter {
+    fn file_revision(&self) -> u64 {
+        self.file_revision.get()
+    }
+
+    fn after_pending_files(&self) -> Option<mpsc::Receiver<()>> {
+        let (finished, ready) = mpsc::channel();
+        self.sender.as_ref()?.send(StateSave::Barrier(finished)).ok()?;
+        Some(ready)
+    }
+
     pub fn save_queue(&self, queue: &QueueStore) {
         if let Some(sender) = self.sender.as_ref().filter(|_| self.queue_loaded) {
             let _ = sender.send(StateSave::Queue(queue.clone()));
@@ -1093,8 +1161,14 @@ impl Drop for StateWriter {
 }
 
 impl RootView {
+    #[cfg(test)]
     pub(super) fn start_state_writer(&mut self, home: PathBuf) {
-        let queue_loaded = match QueueStore::load(&home) {
+        let queue = QueueStore::load(&home);
+        self.start_loaded_state_writer(home, queue);
+    }
+
+    pub(super) fn start_loaded_state_writer(&mut self, home: PathBuf, queue: Result<QueueStore, &'static str>) {
+        let queue_loaded = match queue {
             Ok(mut queue) => {
                 queue.hold_all();
                 self.queue = queue;
@@ -1128,6 +1202,14 @@ impl RootView {
                             let _ = errors.send(error);
                         }
                     }
+                    StateSave::File(name, save) => {
+                        let _span = hisyocode_core::dlog::slow(name);
+                        if let Err(error) = save() {
+                            hisyocode_core::dlog::err(name, &error);
+                            let _ = errors.send(error);
+                        }
+                    }
+                    StateSave::Barrier(ready) => { let _ = ready.send(()); }
                 }
             }
         });
@@ -1136,7 +1218,19 @@ impl RootView {
             errors: received_errors,
             worker: Some(worker),
             queue_loaded,
+            file_revision: Default::default(),
         });
+    }
+
+    pub(crate) fn save_state_file(&self, name: &'static str, save: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+        if let Some(writer) = self.state_writer.as_ref() {
+            let sender = writer.sender.as_ref().ok_or("設定を保存できない")?;
+            sender.send(StateSave::File(name, Box::new(save))).map_err(|_| "設定を保存できない")?;
+            writer.file_revision.set(writer.file_revision() + 1);
+            Ok(())
+        } else {
+            save()
+        }
     }
 
     pub(super) fn save_sidebar_layout(&self) -> Result<(), String> {
@@ -1166,8 +1260,8 @@ impl RootView {
         }
     }
 
-    pub(super) fn start_desktop_services(&mut self, cx: &mut Context<Self>) {
-        self.live = LivePanel::desktop();
+    pub(super) fn start_desktop_services(&mut self, live: LivePanel, cx: &mut Context<Self>) {
+        self.live = live;
         self.start_limit_refresh();
         let client = self.live.client();
         let supervisor = client.supervisor_handle();
@@ -1545,6 +1639,38 @@ pub(super) fn wait_agent_jobs(root: &mut RootView) {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn state_file_reads_wait_for_saves_in_submission_order() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = RootView::new();
+        root.start_state_writer(home.path().to_owned());
+        let path = home.path().join("settings");
+        for value in ["first", "second"] {
+            let path = path.clone();
+            root.save_state_file("test.settings.save", move || std::fs::write(path, value).map_err(|error| error.to_string())).unwrap();
+        }
+        let writer = root.state_writer.as_ref().unwrap();
+        writer.after_pending_files().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(writer.file_revision(), 2);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "second");
+    }
+
+    #[test]
+    fn old_pr_poll_cannot_close_a_restarted_watch() {
+        use hisyocode_core::pr_watch::PrWatch;
+        let mut root = RootView::new();
+        let key = (PathBuf::from("project"), 7);
+        let old = WatchedPull::new(key.0.clone(), key.1, 1);
+        root.pr_watches.insert(key.clone(), old);
+        let old = root.pr_watches.remove(&key).unwrap().watch;
+        root.pr_watches.insert(key.clone(), WatchedPull::new(key.0.clone(), key.1, 2));
+        assert!(!root.finish_pr_watch(&key, 1, old, true));
+        assert!(root.pr_watches.contains_key(&key));
+        let current = PrWatch::new(key.0.clone(), key.1);
+        assert!(root.finish_pr_watch(&key, 2, current, true));
+        assert!(!root.pr_watches.contains_key(&key));
+    }
     use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, ItemKind, StartParams, TurnOutcome, ThreadEvent};
     use hisyocode_core::event_replay::{self, MetaHint};
     use std::time::{Duration, Instant};
@@ -2213,6 +2339,7 @@ mod owned_watch_tests {
             start.elapsed().as_secs_f64() * 1000.);
         assert!(first_frame);
         let pending_bounds = cx.debug_bounds("pending-user-message").unwrap();
+        let pending_progress = cx.debug_bounds("turn-progress").map_or(px(0.), |bounds| bounds.size.height);
         while view.read_with(cx, |root, _| root.pending_prompts.contains_key(&key)) {
             assert!(start.elapsed() < Duration::from_secs(5), "pending prompt was not replaced");
             std::thread::sleep(Duration::from_millis(5));
@@ -2224,7 +2351,9 @@ mod owned_watch_tests {
             draw(cx);
         }
         let confirmed_bounds = cx.debug_bounds("user-message-bubble").unwrap();
-        assert_eq!(pending_bounds.origin.y, confirmed_bounds.origin.y);
+        let confirmed_progress = cx.debug_bounds("turn-progress").map_or(px(0.), |bounds| bounds.size.height);
+        assert_eq!(pending_bounds.origin.y + pending_progress,
+            confirmed_bounds.origin.y + confirmed_progress);
         view.read_with(cx, |root, _| {
             assert!(!root.pending_prompts.contains_key(&key));
             let messages = root.transcript_session().unwrap().turns.iter().flat_map(|turn| &turn.items)

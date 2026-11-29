@@ -8,7 +8,7 @@ use gpui::{
 };
 use hisyocode_core::agent::{Capabilities, ProviderId, StartParams, ThreadId};
 use hisyocode_core::handoff::{self, Budget};
-use hisyocode_core::session::TurnItem;
+use hisyocode_core::session::{Session, TurnItem};
 use hisyocode_core::threads::{AutoSettle, Placement, ThreadKey};
 
 use super::{PendingConfirm, RootView, SidebarContext, Theme, keys};
@@ -352,75 +352,90 @@ impl RootView {
 
     pub(super) fn fork_thread(&mut self) -> Result<(), String> {
         let project = self.terminal_project()?;
-        let session = self.list.selected_session().ok_or("未選択")?;
-        let provider = session_provider(session);
+        let session = self.list.selected_snapshot().ok_or("未選択")?;
+        let provider = session_provider(&session);
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let history_home = self.owned_history_target(&session).map(std::path::Path::to_owned);
         let parent = session.id.0.clone();
-        let saved = hisyocode_core::event_replay::load_meta(&home, &parent);
-        let live = self.live.thread_info(&parent);
-        if live.is_some_and(|thread| !thread.status.is_exited()
-            && thread.status != hisyocode_core::agent::SessionStatus::Idle)
-        {
-            return Err("応答が終わってからフォーク".into());
-        }
-        let native_id = live.and_then(|info| info.native_session_id.clone())
-            .or_else(|| saved.as_ref().and_then(|meta| meta.native_session_id.clone()))
-            .or_else(|| (!parent.starts_with("h-")).then(|| parent.clone()));
+        let target = self.displayed_key();
+        let generation = self.selection_revision;
+        let live = self.live.thread_info(&parent).cloned();
         let caps = self.live.providers.iter().find(|row| row.id == provider)
             .map_or_else(Capabilities::none, |row| row.capabilities);
-        let model = session.model.model.clone();
-        let path = session.cwd.clone().unwrap_or(project.cwd);
-        let location = live.map(|info| info.location.clone())
-            .or_else(|| saved.as_ref().and_then(|meta| meta.location.clone()))
-            .or_else(|| session.location.clone())
-            .unwrap_or(project.location);
-        let title = format!("{}（分岐）", self.presented_title(session));
-        let mut params = StartParams {
-            cwd: path.clone(),
-            additional_folders: Vec::new(),
-            model: model.clone(),
-            permission_mode: self.current_permission(),
-            initial_prompt: None,
-            resume_native_id: None,
-            fork_from_native_id: None,
-            effort: None,
-            location: location.clone(),
+        let title = format!("{}（分岐）", self.presented_title(&session));
+        let permission = self.current_permission();
+        let client = self.live.client();
+        let work = move || {
+            use hisyocode_core::agent::SessionStatus;
+            let supervisor = client.supervisor_handle();
+            let live_status = supervisor.as_ref().and_then(|supervisor| {
+                supervisor.status(live.as_ref().map_or(&ThreadId(parent.clone()), |info| &info.thread_id))
+            }).or_else(|| live.as_ref().map(|info| info.status));
+            if live_status.is_some_and(|status| !status.is_exited() && status != SessionStatus::Idle) {
+                return Err("応答が終わってからフォーク".into());
+            }
+            let saved = hisyocode_core::event_replay::load_meta(&home, &parent);
+            let native_id = live.as_ref().and_then(|info| info.native_session_id.clone())
+                .or_else(|| saved.as_ref().and_then(|meta| meta.native_session_id.clone()))
+                .or_else(|| (!parent.starts_with("h-")).then(|| parent.clone()));
+            let model = session.model.model.clone();
+            let path = session.cwd.clone().unwrap_or(project.cwd);
+            let location = live.map(|info| info.location)
+                .or_else(|| saved.and_then(|meta| meta.location))
+                .or_else(|| session.location.clone())
+                .unwrap_or(project.location);
+            let mut params = StartParams {
+                cwd: path.clone(), additional_folders: Vec::new(), model: model.clone(),
+                permission_mode: permission, initial_prompt: None, resume_native_id: None,
+                fork_from_native_id: None, effort: None, location: location.clone(),
+            };
+            let full = history_home.filter(|_| !caps.fork).and_then(|home|
+                super::session_list::load_thread(&home, &parent, supervisor.as_ref()));
+            let plan = handoff::plan(full.as_ref().unwrap_or(&session), &provider.0, caps, Budget::default());
+            let thread = if caps.fork {
+                params.fork_from_native_id = Some(native_id.ok_or("会話 ID がない")?);
+                let supervisor = supervisor.as_ref().ok_or("会話をフォークできない")?;
+                let history = hisyocode_core::event_replay::fork_history(&home, &session)?;
+                supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history)
+                    .map_err(|error| error.to_string())?
+            } else {
+                params.initial_prompt = plan.initial_prompt;
+                client.start(&provider, params)?
+            };
+            let native_session_id = supervisor.as_ref()
+                .and_then(|supervisor| supervisor.start_meta(&thread)).and_then(|(_, _, native)| native);
+            let meta = hisyocode_core::event_replay::ThreadMeta {
+                thread_id: thread.0, agent: provider.0, cwd: Some(path.to_string_lossy().into_owned()),
+                location: Some(location), title: Some(title), native_session_id, model, parent: Some(parent),
+            };
+            let session = super::session_list::load_thread(&home, &meta.thread_id, supervisor.as_ref());
+            Ok((meta, session, plan.parent))
         };
-        let full = (!caps.fork).then(|| self.owned_history_for(session)).flatten();
-        let plan = handoff::plan(full.as_ref().unwrap_or(session), &provider.0, caps, Budget::default());
-        let thread = if caps.fork {
-            params.fork_from_native_id = Some(native_id.ok_or("会話 ID がない")?);
-            let supervisor = self.live.supervisor_handle().ok_or("会話をフォークできない")?;
-            let history = hisyocode_core::event_replay::fork_history(&home, session)?;
-            supervisor.fork_owned(&provider, params, ThreadId(parent.clone()), title.clone(), history)
-                .map_err(|error| error.to_string())?
-        } else {
-            params.initial_prompt = plan.initial_prompt;
-            self.live.client().start(&provider, params)?
+        let complete = move |root: &mut Self, result: Result<(_, Option<Session>, ThreadKey), String>| {
+            let current = root.selection_revision == generation && root.displayed_key() == target;
+            let (meta, session, parent): (hisyocode_core::event_replay::ThreadMeta, _, _) = match result {
+                Ok(result) => result,
+                Err(error) if current => return Err(error),
+                Err(_) => return Ok(()),
+            };
+            if !root.desktop_services {
+                root.live.refresh();
+            }
+            let session = session.unwrap_or_else(|| root.provisional_session(&meta));
+            let key = ThreadKey::of(&session);
+            if root.list.index_of(&key).is_none() {
+                root.provisional_owned.insert(meta.thread_id.clone(), meta);
+                root.list.push(session);
+            }
+            root.sidebar.store.set_parent(key.clone(), Some(parent), root.sidebar.now_ms);
+            root.sidebar.persist_now();
+            if current {
+                root.select_key(&key);
+                root.focus_composer();
+            }
+            Ok(())
         };
-        let native_session_id = self.live.supervisor_handle()
-            .and_then(|supervisor| supervisor.start_meta(&thread)).and_then(|(_, _, native)| native);
-        let meta = hisyocode_core::event_replay::ThreadMeta {
-            thread_id: thread.0.clone(),
-            agent: provider.0,
-            cwd: Some(path.to_string_lossy().into_owned()),
-            location: Some(location),
-            title: Some(title),
-            native_session_id,
-            model,
-            parent: Some(parent),
-        };
-        self.live.refresh();
-        self.provisional_owned.insert(thread.0, meta.clone());
-        let session = crate::session_list::load_thread(&home, &meta.thread_id, self.live.supervisor_handle().as_ref())
-            .unwrap_or_else(|| self.provisional_session(&meta));
-        let key = ThreadKey::of(&session);
-        self.sidebar.store.set_parent(key.clone(), Some(plan.parent), self.sidebar.now_ms);
-        self.sidebar.persist_now();
-        self.list.push(session);
-        self.select_key(&key);
-        self.focus_composer();
-        Ok(())
+        self.serial_command("thread.fork", work, complete)
     }
 }
 

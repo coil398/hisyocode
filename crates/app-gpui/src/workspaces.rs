@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::path::Path;
 
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, IntoElement, SharedString, Window};
 use hisyocode_core::{
@@ -7,7 +9,7 @@ use hisyocode_core::{
     workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
-use super::{disclosure_icon, ComposerMenu, Focus, ListMode, PendingConfirm, RootView, RowStatus, SidebarContext};
+use super::{disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
 use crate::{
     root::text_input::{input_field, InputField},
     root::toolbar_button,
@@ -28,7 +30,7 @@ fn workspace_section_id(section: &str) -> Option<u64> {
     group.strip_prefix("workspace:")?.parse().ok()
 }
 
-fn folder_key_part(value: &str) -> String {
+pub(super) fn folder_key_part(value: &str) -> String {
     value.replace('%', "%25").replace('/', "%2F").replace(':', "%3A")
 }
 
@@ -93,12 +95,17 @@ pub(super) fn attention_dot(section: &str, theme: Theme) -> gpui::Div {
 }
 
 impl RootView {
+    #[cfg(test)]
     pub(super) fn load_workspaces(&mut self, home: &Path) {
-        match Workspaces::load(home) {
+        self.apply_workspaces(Workspaces::load(home), RecentFolders::load(home));
+    }
+
+    pub(super) fn apply_workspaces(&mut self, workspaces: Result<Workspaces, String>, folders: Result<RecentFolders, String>) {
+        match workspaces {
             Ok(workspaces) => self.workspaces = workspaces,
             Err(error) => self.workspace_error = Some(error),
         }
-        match RecentFolders::load(home) {
+        match folders {
             Ok(folders) => self.recent_folders = folders,
             Err(error) => hisyocode_core::dlog::err("recent_folders_load", &error),
         }
@@ -106,8 +113,9 @@ impl RootView {
 
     pub(super) fn record_recent_folder(&mut self, location: &Location, remote: Option<&str>, path: &str) {
         self.recent_folders.record(location, remote, path);
-        if let Some(home) = &self.term_base {
-            if let Err(error) = self.recent_folders.save(home) {
+        if let Some(home) = self.term_base.clone() {
+            let folders = self.recent_folders.clone();
+            if let Err(error) = self.save_state_file("preferences.recent-folders.save", move || folders.save(&home)) {
                 hisyocode_core::dlog::err("recent_folders_save", &error);
             }
         }
@@ -128,8 +136,9 @@ impl RootView {
         }
         let mut next = self.workspaces.clone();
         change(&mut next);
-        if let Some(home) = &self.term_base {
-            next.save(home)?;
+        if let Some(home) = self.term_base.clone() {
+            let snapshot = next.clone();
+            self.save_state_file("preferences.workspaces.save", move || snapshot.save(&home))?;
         }
         self.workspaces = next;
         Ok(())
@@ -180,60 +189,25 @@ impl RootView {
         self.workspace_for_key(&self.displayed_key()?)
     }
 
-    fn sidebar_group_for_key(&self, key: &ThreadKey) -> (String, String) {
-        if let Some(workspace) = self.workspace_grouped().then(|| self.workspace_for_key(key)).flatten() {
-            return (format!("workspace:{}", workspace.id), workspace.name.clone());
-        }
-        let remote = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
-            .and_then(|(id, _)| self.remotes.iter().find(|panel| panel.remote.id == id));
-        let session = self.sidebar_session(key);
-        let location = session.map(|session| remote.map_or_else(
-            || self.live.session_location(session),
-            |remote| remote.panel.session_location(session),
-        )).unwrap_or_default();
-        let cwd = session.and_then(|session| session.cwd.as_deref());
-        let path = cwd.map(|path| path.to_string_lossy()).unwrap_or_default();
-        let mut name = if path.is_empty() { "その他".into() } else { folder_name(&path) };
-        if self.list_mode == ListMode::Project && remote.is_none() {
-            let meta = cwd.and_then(|cwd| hisyocode_core::project_meta::get(&self.refresh.frame.projects, cwd));
-            name = hisyocode_core::project_meta::label(meta, &name);
-        }
-        let host = if let Some(remote) = remote {
-            name = format!("{name} · {} · {}", remote.location_label(&location), remote.connection_label());
-            format!("remote:{}", folder_key_part(&remote.remote.id))
-        } else {
-            "local".to_owned()
-        };
-        let location = match location {
-            Location::Native => "native".to_owned(),
-            Location::Wsl { distro } => format!("wsl:{}", folder_key_part(&distro)),
-        };
-        let trimmed = path.trim_end_matches(['/', '\\']);
-        let path = folder_key_part(if trimmed.is_empty() { &path } else { trimmed });
-        (format!("folder:{host}:{location}:{path}"), name)
-    }
-
     pub(super) fn grouped_sidebar_sections(
-        &self,
+        workspaces: &Workspaces,
         sections: Sections,
+        membership: &BTreeMap<ThreadKey, (String, String)>,
         parents: &mut BTreeMap<ThreadKey, ThreadKey>,
         children: &mut BTreeMap<ThreadKey, Vec<ThreadKey>>,
-    ) -> Sections {
-        let membership: BTreeMap<_, _> = sections
-            .iter()
-            .flat_map(|(_, _, keys)| keys)
-            .map(|key| (key.clone(), self.sidebar_group_for_key(key)))
-            .collect();
+        own: &BTreeMap<ThreadKey, RowStatus>,
+    ) -> (Sections, super::sidebar_index::SidebarStatuses) {
         parents.retain(|child, parent| membership[child].0 == membership[parent].0);
         children.retain(|parent, keys| {
             keys.retain(|child| parents.get(child) == Some(parent));
             !keys.is_empty()
         });
+        let statuses = super::sidebar_index::SidebarStatuses::build(children, own);
         type StatusBuckets = BTreeMap<&'static str, Vec<ThreadKey>>;
         let mut groups: Vec<(String, String, StatusBuckets)> = Vec::new();
         let mut indices = BTreeMap::new();
-        if self.workspace_grouped() {
-            for workspace in &self.workspaces.workspaces {
+        if workspaces.grouped() {
+            for workspace in &workspaces.workspaces {
                 let group = format!("workspace:{}", workspace.id);
                 indices.insert(group.clone(), groups.len());
                 groups.push((group, workspace.name.clone(), Default::default()));
@@ -254,7 +228,7 @@ impl RootView {
                 let status = match (group.starts_with("workspace:"), section.as_str()) {
                     (false, "pinned") => "pinned",
                     (false, "snoozed") => "snoozed",
-                    _ => match self.tree_row_status(&key, children) {
+                    _ => match statuses.get(&key) {
                         RowStatus::Attention(_) => "active",
                         RowStatus::Running => "working",
                         RowStatus::Completed => "settled",
@@ -274,13 +248,13 @@ impl RootView {
             for &status in order {
                 let Some(mut keys) = buckets.remove(status) else { continue };
                 if matches!(status, "pinned" | "snoozed") {
-                    keys.sort_by_key(|key| self.tree_row_status(key, children).priority());
+                    keys.sort_by_key(|key| statuses.get(key).priority());
                 }
                 result.push((format!("{group}/{status}"), crate::sidebar::Sidebar::section_label(status).into(), keys));
             }
         }
         result.extend(empty_remotes);
-        result
+        (result, statuses)
     }
 
     pub(super) fn sidebar_group_open(&self, group: &str) -> bool {

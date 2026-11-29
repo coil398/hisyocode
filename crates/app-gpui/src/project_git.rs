@@ -582,9 +582,11 @@ impl RootView {
                 return Err("作業場所が変わった".into());
             }
             let path = hisyocode_core::project_files::relative_label(path);
-            let cwd = self.diff_comment_cwd()?;
-            hisyocode_core::diff_comments::add(&hisyocode_core::sys::home_dir(), &cwd, &path, *line, body)?;
-            Ok(())
+            let (project, line, body) = (project.clone(), *line, body.to_owned());
+            self.save_state_file("diff.comment.add", move || {
+                let cwd = hisyocode_core::project_files::filesystem_root(&project)?;
+                hisyocode_core::diff_comments::add(&hisyocode_core::sys::home_dir(), &cwd, &path, line, &body).map(|_| ())
+            })
         })())
     }
 }

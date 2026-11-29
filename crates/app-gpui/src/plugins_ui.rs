@@ -98,9 +98,14 @@ impl RootView {
             .unwrap_or_else(hisyocode_core::sys::home_dir)
     }
 
+    #[cfg(test)]
     pub(super) fn start_plugins(&mut self, home: &Path) {
-        self.plugins.descriptors = sidebar_plugins::load_descriptors(home);
-        self.plugins.config = sidebar_plugins::load_config(home);
+        self.apply_plugins(home, sidebar_plugins::load_descriptors(home), sidebar_plugins::load_config(home));
+    }
+
+    pub(super) fn apply_plugins(&mut self, home: &Path, descriptors: Vec<PluginDescriptor>, config: SidebarPluginsConfig) {
+        self.plugins.descriptors = descriptors;
+        self.plugins.config = config;
         self.plugins
             .webview
             .borrow_mut()
@@ -247,6 +252,10 @@ impl RootView {
             }
             return Ok(());
         }
+        if self.plugins.selected.as_deref() != Some(id) {
+            self.selection_revision += 1;
+            self.refresh.live_select = None;
+        }
         self.leave_hermes();
         self.usage_page.open = false;
         self.cancel_queue_edit();
@@ -285,7 +294,8 @@ impl RootView {
 
     fn save_plugins_config(&self) -> Result<(), String> {
         let home = self.plugins_home();
-        sidebar_plugins::save_config(&home, &self.plugins.config)
+        let config = self.plugins.config.clone();
+        self.save_state_file("preferences.plugins.save", move || sidebar_plugins::save_config(&home, &config))
     }
 
     pub(super) fn mark_hermes_connected_visible(&mut self) {
@@ -557,40 +567,49 @@ impl RootView {
 
     pub(super) fn add_custom_plugin(&mut self) -> Result<(), String> {
         let home = self.plugins_home();
-        let desc = sidebar_plugins::save_custom_manifest(
-            &home,
-            &self.plugins.custom_name,
-            &self.plugins.custom_url,
-        )?;
-        self.plugins.descriptors = sidebar_plugins::load_descriptors(&home);
-        {
-            let state = self.plugins.config.state_mut(&desc.id);
+        let name = self.plugins.custom_name.clone();
+        let url = self.plugins.custom_url.clone();
+        self.serial_command("preferences.plugin.add", move || {
+            let desc = sidebar_plugins::save_custom_manifest(&home, &name, &url)?;
+            Ok((desc.id, sidebar_plugins::load_descriptors(&home), name, url))
+        }, |root, result| {
+            let (id, descriptors, name, url) = result?;
+            root.plugins.descriptors = descriptors;
+            let state = root.plugins.config.state_mut(&id);
             state.enabled = true;
             state.hidden = false;
-        }
-        self.plugins.config.hidden = false;
-        self.save_plugins_config()?;
-        self.plugins.sync_url_drafts();
-        self.plugins.custom_name.clear();
-        self.plugins.custom_url.clear();
-        self.plugins.settings_editing = None;
-        self.fill.note("追加した");
-        Ok(())
+            root.plugins.config.hidden = false;
+            root.save_plugins_config()?;
+            root.plugins.sync_url_drafts();
+            if root.plugins.custom_name == name && root.plugins.custom_url == url {
+                root.plugins.custom_name.clear();
+                root.plugins.custom_url.clear();
+                root.plugins.settings_editing = None;
+            }
+            root.fill.note("追加した");
+            Ok(())
+        })
     }
 
     pub(super) fn remove_custom_plugin(&mut self, id: &str) -> Result<(), String> {
         let home = self.plugins_home();
-        sidebar_plugins::remove_custom_manifest(&home, id)?;
-        self.plugins.config.plugins.remove(id);
-        self.plugins.url_drafts.remove(id);
-        self.plugins.webview.borrow_mut().remove(id);
-        if self.plugins.selected.as_deref() == Some(id) {
-            self.leave_plugin();
-        }
-        self.plugins.descriptors = sidebar_plugins::load_descriptors(&home);
-        self.save_plugins_config()?;
-        self.fill.note("削除した");
-        Ok(())
+        let id = id.to_owned();
+        self.serial_command("preferences.plugin.remove", move || {
+            sidebar_plugins::remove_custom_manifest(&home, &id)?;
+            Ok((id, sidebar_plugins::load_descriptors(&home)))
+        }, |root, result| {
+            let (id, descriptors) = result?;
+            root.plugins.config.plugins.remove(&id);
+            root.plugins.url_drafts.remove(&id);
+            root.plugins.webview.borrow_mut().remove(&id);
+            if root.plugins.selected.as_deref() == Some(&id) {
+                root.leave_plugin();
+            }
+            root.plugins.descriptors = descriptors;
+            root.save_plugins_config()?;
+            root.fill.note("削除した");
+            Ok(())
+        })
     }
 
     pub(super) fn open_plugin_mcp(&mut self, id: &str) -> Result<(), String> {
