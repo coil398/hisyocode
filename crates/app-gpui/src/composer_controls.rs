@@ -2206,11 +2206,11 @@ mod tests {
             });
             root
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("workspace-new-1").is_none());
         let header = cx.debug_bounds("section-workspace:1").unwrap();
         cx.simulate_mouse_move(header.center(), None, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let plus = cx.debug_bounds("workspace-new-1").unwrap();
         cx.simulate_click(plus.center(), gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
@@ -2435,7 +2435,7 @@ mod tests {
             cx.notify();
             (key, supervisor)
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("fresh-starting").is_some());
         assert!(cx.debug_bounds("user-message-bubble").is_some());
         assert!(cx.debug_bounds("pending-user-message").is_some());
@@ -2483,7 +2483,7 @@ mod tests {
             assert_eq!(root.displayed_key().as_ref(), Some(&key));
             assert!(root.render_fresh_launch_status().is_none());
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("user-message-bubble").is_some());
     }
 

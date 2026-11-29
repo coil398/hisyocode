@@ -898,7 +898,7 @@ mod tests {
             root
         });
         cx.simulate_resize(gpui::size(px(1400.), px(800.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let start = cx.debug_bounds("right-panel-resize").unwrap().center();
         let end = gpui::point(start.x - px(80.), start.y);
         cx.simulate_event(gpui::MouseDownEvent { position: start, click_count: 1, ..Default::default() });

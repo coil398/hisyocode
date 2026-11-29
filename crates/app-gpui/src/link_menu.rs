@@ -354,7 +354,7 @@ mod tests {
     fn transcript_and_browser_links_support_right_click_and_drag_to_composer(
         cx: &mut gpui::TestAppContext,
     ) {
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut session = crate::root::tests::session("links-1", "リンク確認", TurnStatus::Completed);
             session.turns[0].items.push(TurnItem::AssistantMessage {

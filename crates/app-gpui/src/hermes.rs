@@ -1619,7 +1619,7 @@ mod tests {
             root
         });
         cx.simulate_resize(size(px(1200.), px(760.)));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         view.read_with(cx, |root, _| {
             assert_eq!(root.hermes.config.source_filter, "desktop");
@@ -1632,7 +1632,7 @@ mod tests {
 
         let open_btn = cx.debug_bounds("hermes-open-panel").unwrap().center();
         cx.simulate_click(open_btn, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         view.read_with(cx, |root, _| {
             assert_eq!(root.panel_tab(), Some(PanelTab::Hermes));
@@ -1651,7 +1651,7 @@ mod tests {
 
         let all_btn = cx.debug_bounds("hermes-source-all").unwrap().center();
         cx.simulate_click(all_btn, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         view.read_with(cx, |root, _| {
             assert_eq!(root.hermes.config.source_filter, "all");
@@ -1663,7 +1663,7 @@ mod tests {
 
         let more_btn = cx.debug_bounds("hermes-more").unwrap().center();
         cx.simulate_click(more_btn, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("hermes-row-s-gui").is_some());
 
         let saved_all: Config = serde_json::from_str(
@@ -1674,7 +1674,7 @@ mod tests {
 
         let tg_btn = cx.debug_bounds("hermes-source-telegram").unwrap().center();
         cx.simulate_click(tg_btn, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         view.read_with(cx, |root, _| {
             assert_eq!(root.hermes.config.source_filter, "telegram");

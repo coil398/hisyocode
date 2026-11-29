@@ -1352,7 +1352,7 @@ mod tests {
             root.show_panel_tab(PanelTab::Subagents);
             root
         });
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.simulate_resize(gpui::size(px(1200.), px(720.)));
         draw(cx);
         cx.run_until_parked();

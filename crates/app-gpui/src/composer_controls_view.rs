@@ -1343,8 +1343,7 @@ impl RootView {
 
     pub(crate) fn render_fresh_chat(
         &self,
-        width: f32,
-        focused: bool,
+        composer: impl IntoElement,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1414,13 +1413,7 @@ impl RootView {
                     .child(self.render_fresh_git_controls(cx))
                     .child(self.render_fresh_context(window, cx))
                     .child(self.render_composer_notices(cx))
-                    .child(self.composer.element(
-                        &self.text_input,
-                        self.render_composer_bar(width, window, cx),
-                        focused && self.composer_menu.is_none(),
-                        self.composer_supports_images(),
-                        cx,
-                    )),
+                    .child(composer),
             )
     }
 

@@ -72,7 +72,7 @@ fn animated_icon(color: u32) -> AnimationElement<Svg> {
 }
 
 pub(super) struct TurnSpinnerWindow {
-    root: Entity<RootView>,
+    pub(super) root: Entity<RootView>,
     spinner: TurnSpinner,
     durations: LiveDurations,
 }
@@ -91,10 +91,9 @@ impl TurnSpinnerWindow {
 
 impl Render for TurnSpinnerWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Keep the app adjacent to the animation layer so ticks reuse its layout and paint.
-        let root = AnyView::from(self.root.clone()).cached(
-            div().size_full().min_w(crate::theme::WIDE_W).style().clone(),
-        );
+        // GPUI forces descendants to repaint when a cached parent is dirty.
+        // Keep the shell uncached so the composer and animation reuse its child caches.
+        let root = AnyView::from(self.root.clone());
         let placement = self.spinner.0.clone();
         let durations = self.durations.clone();
         let handle = cx.weak_entity();
@@ -145,7 +144,7 @@ fn spinner_uses_gpui_animation_element() {
 #[cfg(test)]
 #[gpui::test]
 fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
-    use crate::ui_diagnostics::ROOT_RENDER_COUNT;
+    use crate::ui_diagnostics::{draw_for_bounds, measure_frame};
     use hisyocode_core::{event_replay::session_from_events, session::TurnStatus};
     use std::time::Instant;
 
@@ -165,13 +164,12 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
         TurnSpinnerWindow::new(root, cx)
     });
     let root = layer.read_with(cx, |layer, _| layer.root.clone());
-    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(draw_for_bounds);
     cx.simulate_resize(gpui::size(px(960.), px(720.)));
     draw(cx);
     draw(cx);
     assert!(cx.debug_bounds("turn-progress").is_some());
 
-    ROOT_RENDER_COUNT.set(0);
     let mut previous = ANIMATION_PHASE.take().unwrap();
     let mut costs = [Duration::ZERO; 60];
     for cost in &mut costs {
@@ -179,19 +177,20 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
         // GPUI's animation frame callback once for each simulated frame.
         clock.advance_clock(Duration::from_secs_f64(1. / 60.));
         let started = Instant::now();
-        layer.update(cx, |_, cx| cx.notify());
+        let spans = measure_frame(|| layer.update(cx, |_, cx| cx.notify()));
         *cost = started.elapsed();
+        assert!(!spans.iter().any(|(name, _)| matches!(
+            *name, "render.transcript" | "render.sidebar" | "render.right_panel"
+        )));
         let phase = ANIMATION_PHASE.take().expect("spinner advanced");
         assert_ne!(phase, previous);
         previous = phase;
     }
     costs.sort();
-    let renders = ROOT_RENDER_COUNT.get();
     eprintln!(
-        "spinner: {renders} render.root spans per 60 frames, draw p50={:?} p95={:?} max={:?}",
+        "spinner: 60 frames, draw p50={:?} p95={:?} max={:?}",
         costs[30], costs[56], costs[59],
     );
-    assert_eq!(renders, 0);
 
     for open in [true, false] {
         root.update(cx, |root, cx| {
@@ -201,7 +200,6 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
         assert_eq!(ANIMATION_PHASE.take().is_none(), open);
     }
 
-    ROOT_RENDER_COUNT.set(0);
     root.update(cx, |root, cx| {
         root.list
             .selected_session_mut()
@@ -212,7 +210,6 @@ fn spinner_frames_reuse_the_running_turn_layout(cx: &mut gpui::TestAppContext) {
             .status = TurnStatus::Completed;
         cx.notify();
     });
-    assert_eq!(ROOT_RENDER_COUNT.get(), 1);
     assert!(layer.read_with(cx, |layer, _| layer.spinner.0.get().is_none()));
     assert!(ANIMATION_PHASE.take().is_none());
 }

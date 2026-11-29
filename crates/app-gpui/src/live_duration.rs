@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{
-    canvas, div, prelude::*, App, BackgroundExecutor, Bounds, ContentMask, Div, Pixels, ShapedLine,
+    canvas, div, prelude::*, App, BackgroundExecutor, Bounds, ContentMask, Div, EntityId, Pixels, ShapedLine,
     Task, TextStyle, Window,
 };
 use hisyocode_core::{session::Timestamp, tool_view::elapsed_text};
@@ -59,6 +59,7 @@ pub(crate) fn label(durations: Option<&LiveDurations>, start: Timestamp, format:
                     let style = window.text_style();
                     let font_size = style.font_size.to_pixels(window.rem_size());
                     durations.state.borrow_mut().labels.push(Label {
+                        view: window.current_view(),
                         start,
                         format,
                         bounds,
@@ -79,6 +80,7 @@ pub(crate) fn label(durations: Option<&LiveDurations>, start: Timestamp, format:
 }
 
 struct Label {
+    view: EntityId,
     start: Timestamp,
     format: Format,
     bounds: Bounds<Pixels>,
@@ -118,8 +120,8 @@ impl LiveDurations {
         }
     }
 
-    pub(super) fn clear(&self) {
-        self.state.borrow_mut().labels.clear();
+    pub(super) fn retain(&self, keep: impl Fn(EntityId) -> bool) {
+        self.state.borrow_mut().labels.retain(|label| keep(label.view));
     }
 
     #[cfg(not(test))]
@@ -139,8 +141,7 @@ impl LiveDurations {
         self.now().as_millis() as Timestamp
     }
 
-    // Paint outside the cached RootView. GPUI propagates a child view's
-    // invalidation to its ancestors, so ticks notify the window wrapper.
+    // Tick the window overlay while the cached transcript and panels reuse their paint.
     pub(super) fn paint(
         &self,
         window: &mut Window,
@@ -206,7 +207,7 @@ fn shape(label: &Label, seconds: u64, window: &mut Window) -> ShapedLine {
 fn visible_elapsed_labels_tick_without_rendering_root(cx: &mut gpui::TestAppContext) {
     use crate::{
         root::{tests::session, RootView},
-        ui_diagnostics::ROOT_RENDER_COUNT,
+        ui_diagnostics::measure_frame,
     };
     use hisyocode_core::session::{TurnItem, TurnStatus};
 
@@ -246,7 +247,6 @@ fn visible_elapsed_labels_tick_without_rendering_root(cx: &mut gpui::TestAppCont
     assert_eq!(initial.len(), 3, "sidebar, work log, and turn progress");
     assert!(initial.iter().all(|(_, text)| text.as_ref() == "9:59"));
 
-    ROOT_RENDER_COUNT.set(0);
     for (ms, expected) in [
         (749, "9:59"),
         (1, "10:00"),
@@ -255,12 +255,16 @@ fn visible_elapsed_labels_tick_without_rendering_root(cx: &mut gpui::TestAppCont
         (1000, "10:02"),
     ] {
         clock.advance_clock(Duration::from_millis(ms));
-        cx.run_until_parked();
-        for ((original, _), (bounds, text)) in initial.iter().zip(labels()) {
-            assert_eq!(*original, bounds);
+        let spans = measure_frame(|| cx.run_until_parked());
+        let current = labels();
+        assert_eq!(current.len(), initial.len());
+        for (bounds, text) in current {
+            assert!(initial.iter().any(|(original, _)| *original == bounds));
             assert_eq!(text.as_ref(), expected);
         }
-        assert_eq!(ROOT_RENDER_COUNT.get(), 0);
+        assert!(!spans.iter().any(|(name, _)| matches!(
+            *name, "render.transcript" | "render.sidebar" | "render.right_panel"
+        )));
     }
 
     root.update(cx, |root, cx| {

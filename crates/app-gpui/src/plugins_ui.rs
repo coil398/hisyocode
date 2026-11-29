@@ -2199,7 +2199,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (_home, view, cx) = setup_root(cx, Vec::new());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("plugins-group").is_none());
 
         view.update(cx, |root, cx| {
@@ -2207,7 +2207,7 @@ mod tests {
             root.dispatch("plugin.toggle:grok-bot").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("plugins-group").is_some());
         assert!(cx.debug_bounds("plugin-row-muse").is_some());
         assert!(cx.debug_bounds("plugin-row-grok-bot").is_some());
@@ -2220,13 +2220,13 @@ mod tests {
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("plugin-row-muse").is_some());
         let expanded_h = cx.debug_bounds("plugins-group").unwrap().size.height;
 
         let toggle = cx.debug_bounds("plugins-group-toggle").unwrap().center();
         cx.simulate_click(toggle, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let collapsed_h = cx.debug_bounds("plugins-group").unwrap().size.height;
         assert!(collapsed_h < expanded_h);
         assert!(view.read_with(cx, |root, _| root.plugins.config.collapsed));
@@ -2234,7 +2234,7 @@ mod tests {
 
         let toggle = cx.debug_bounds("plugins-group-toggle").unwrap().center();
         cx.simulate_click(toggle, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(cx.debug_bounds("plugins-group").unwrap().size.height, expanded_h);
         assert!(view.read_with(cx, |root, _| !root.plugins.config.collapsed));
         assert!(!sidebar_plugins::load_config(&home.0).collapsed);
@@ -2254,14 +2254,14 @@ mod tests {
             root.dispatch("plugin.toggle:grok-bot").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let plugins_before = cx.debug_bounds("plugins-group").unwrap();
         let ws_before = cx.debug_bounds("workspace-heading").unwrap();
         assert!(plugins_before.top() < ws_before.top());
 
         let hide = cx.debug_bounds("plugins-hide").unwrap().center();
         cx.simulate_click(hide, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let ws_hidden = cx.debug_bounds("workspace-heading").unwrap();
         assert!(ws_hidden.top() < ws_before.top());
         assert!(view.read_with(cx, |root, _| {
@@ -2275,7 +2275,7 @@ mod tests {
             root.dispatch("plugins.toggleVisible").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         let plugins_after = cx.debug_bounds("plugins-group").unwrap();
         let ws_after = cx.debug_bounds("workspace-heading").unwrap();
         assert!(plugins_after.top() < ws_after.top());
@@ -2298,7 +2298,7 @@ mod tests {
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         let plugins = cx.debug_bounds("plugins-group").unwrap();
         let workspace = cx.debug_bounds("workspace-heading").unwrap();
@@ -2306,7 +2306,7 @@ mod tests {
 
         let move_btn = cx.debug_bounds("plugins-position-toggle").unwrap().center();
         cx.simulate_click(move_btn, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         let plugins = cx.debug_bounds("plugins-group").unwrap();
         let workspace = cx.debug_bounds("workspace-heading").unwrap();
@@ -2314,7 +2314,7 @@ mod tests {
 
         let move_btn = cx.debug_bounds("plugins-position-toggle").unwrap().center();
         cx.simulate_click(move_btn, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         let plugins = cx.debug_bounds("plugins-group").unwrap();
         let workspace = cx.debug_bounds("workspace-heading").unwrap();
@@ -2332,11 +2332,11 @@ mod tests {
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         let row = cx.debug_bounds("plugin-row-muse").unwrap().center();
         cx.simulate_click(row, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("plugin-page-header").is_some());
         assert!(cx.debug_bounds("plugin-page-body").is_some());
         assert!(cx.debug_bounds("detail-header").is_none());
@@ -2346,7 +2346,7 @@ mod tests {
             root.select_key(&key);
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("detail-header").is_some());
         assert!(view.read_with(cx, |root, _| {
             !root.displaying_web_plugin() && root.displayed_key() == Some(key.clone())
@@ -2363,7 +2363,7 @@ mod tests {
             root.settings.select_page(Page::Plugins);
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         for selector in [
             "settings-row-plugins-visibility",
@@ -2383,7 +2383,7 @@ mod tests {
             root.dispatch("settings.close").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("plugin-row-my-docs").is_some());
     }
 
@@ -2396,7 +2396,7 @@ mod tests {
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         let row = cx.debug_bounds("plugin-row-muse").unwrap().center();
         cx.simulate_click(row, gpui::Modifiers::default());
