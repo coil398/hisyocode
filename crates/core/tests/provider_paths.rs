@@ -7,7 +7,7 @@ use hisyocode_core::{
     agent::{location::Location, AgentEvent, ThreadEvent, ThreadId},
     event_replay::{self, ThreadMeta},
     plugins, scan,
-    session_hooks::{self, Provider},
+    session_hooks::{self, Filesystems, Provider},
     session_prompts::{self, Query},
 };
 
@@ -137,8 +137,9 @@ fn check_overrides(home: &Path) {
     assert!(listed
         .iter()
         .any(|row| row.runtime == "opencode" && row.session_id == "ses_profile"));
+    let filesystem = Filesystems::default().resolve(home.to_owned(), &Location::Native).unwrap();
     for (provider, directory) in [(Provider::Claude, &claude), (Provider::Codex, &codex)] {
-        let rows = session_hooks::Reader::default().read(provider, &Location::Native, None);
+        let rows = session_hooks::Reader::default().read(&[provider], &filesystem, &Location::Native, None);
         assert!(
             rows.iter().any(|row| row.source.starts_with(directory)),
             "{provider:?}: {} hooks",
@@ -153,6 +154,7 @@ fn check_overrides(home: &Path) {
                 thread: "test".into(),
                 native_id: None,
             },
+            &filesystem,
         );
         assert!(prompts
             .instructions

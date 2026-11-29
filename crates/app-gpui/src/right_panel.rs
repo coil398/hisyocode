@@ -1388,6 +1388,7 @@ fn elapsed_time(start: Option<Timestamp>, end: Option<Timestamp>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use super::*;
     use crate::root::tests::{session, temp_home};
     use hisyocode_core::{event_replay, session::{AgentKind, TurnStatus}};
