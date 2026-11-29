@@ -2985,7 +2985,7 @@ impl RootView {
                     .border_b_1()
                     .border_color(rgb(theme.line))
                     .when(width >= if self.app_update_available() { 340. } else { 240. }, |bar| {
-                        bar.child(div().flex().items_center().flex_shrink_0().gap_1()
+                        bar.child(div().flex().items_center().flex_shrink_0().gap_1().whitespace_nowrap()
                             .child(gpui::img(crate::theme::logo()).size(px(16.)))
                             .child(div().text_size(crate::theme::TEXT_XS).font_weight(gpui::FontWeight::MEDIUM)
                                 .child(hisyocode_core::app_name())))
@@ -2997,6 +2997,7 @@ impl RootView {
                     .child(
                         div()
                             .id("search")
+                            .debug_selector(|| "sidebar-search".into())
                             .flex_1()
                             .flex()
                             .items_center()
@@ -3017,7 +3018,13 @@ impl RootView {
                             })
                             .cursor_pointer()
                             .tooltip(crate::theme::tooltip("スレッドとコマンドを検索"))
-                            .child(SharedString::from("検索"))
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .child(div().flex().items_center().gap_1().min_w_0().overflow_hidden()
+                                .child(crate::ui::icon(crate::ui::Icon::Search, px(13.), theme.fg[1]).flex_shrink_0())
+                                // 狭いときは文字を出さず、虫眼鏡だけにする（文字を縦に折り返さない）。
+                                .when(width >= 150., |label| label.child(crate::theme::single_line("検索")
+                                    .debug_selector(|| "sidebar-search-label".into()))))
                             .when(width >= 200., |button| {
                                 button.child(crate::ui::kbd_badge(
                                     if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" },
@@ -7464,6 +7471,26 @@ mod tests {
         assert!(wide.size.width < cx.debug_bounds("transcript-rows").unwrap().size.width * 0.88);
         assert!(narrow.size.width < wide.size.width);
         assert_eq!(draw_bubble(cx, 720., 2.).size, narrow.size);
+    }
+
+    #[gpui::test]
+    fn sidebar_header_stays_on_one_line_at_every_width(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        for width in [140_u32, 180, 220, 260, 320] {
+            view.update(cx, |root, cx| {
+                root.fill.sidebar.width = width.into();
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            let search = cx.debug_bounds("sidebar-search").unwrap();
+            assert!(search.size.height <= crate::theme::CONTROL_H + px(1.), "width {width}: {search:?}");
+            // 文字を出すときは 1 行に収める（「検/索」と縦に折り返さない）。
+            if let Some(label) = cx.debug_bounds("sidebar-search-label") {
+                assert!(label.size.height < px(22.), "width {width}: {label:?}");
+                assert!(label.right() <= search.right(), "width {width}: {label:?} {search:?}");
+            }
+        }
     }
 
     #[test]
