@@ -205,7 +205,7 @@ def main():
         p = home / "state/repo.txt"
         print(p.read_text().strip() if p.exists() else "")
     elif cmd == "help":
-        p = home / "skills/hisyocode-guide/docs/使い方.md"
+        p = home / "skills/hisyocode-guide/docs/usage.md"
         if p.exists():
             print(p.read_text())
         else:

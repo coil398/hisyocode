@@ -14,7 +14,7 @@
 | memories/USER.md | ユーザーの好み |
 | memories/journal/ | 今日 |
 | skills/ | 手順。ON の SKILL.md だけ会話に載る |
-| skills/hisyocode-guide/docs/使い方.md | アプリの説明書。人が読む |
+| skills/hisyocode-guide/docs/usage.md | アプリの説明書。人が読む |
 | bin/hisyocode | エージェントと操作 |
 | state/fleet.json | いまのエージェント |
 | work/ | 仕事 |
@@ -23,7 +23,7 @@ HISYOCODE アプリのソースは触らない。足りない動きは skills/ �
 
 ## 使い方を聞かれたら
 
-1. `docs/使い方.md` を読む。無ければ `hisyocode help`
+1. `docs/usage.md` を読む。無ければ `hisyocode help`
 2. 聞かれたところだけ短く答える
 3. 画面に無い機能は知らないと言う。メニュー名を作らない
 

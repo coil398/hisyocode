@@ -67,9 +67,10 @@ pub fn seed() -> Result<(), String> {
         include_str!("../secretary-agent/skills/guide/SKILL.md"),
     )
     .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(home.join("skills/hisyocode-guide/docs/使い方.md"));
     fs::write(
-        home.join("skills/hisyocode-guide/docs/使い方.md"),
-        include_str!("../secretary-agent/skills/guide/docs/使い方.md"),
+        home.join("skills/hisyocode-guide/docs/usage.md"),
+        include_str!("../secretary-agent/skills/guide/docs/usage.md"),
     )
     .map_err(|e| e.to_string())?;
     write_bin(&home.join("bin/hisyocode"), HISYOCODE)?;

@@ -17,7 +17,7 @@
   "reference": {
     "tokens": "crates/app-gpui/src/theme.rs",
     "primitives": "crates/app-gpui/src/ui.rs",
-    "documentation": "crates/core/secretary-agent/skills/guide/docs/使い方.md"
+    "documentation": "crates/core/secretary-agent/skills/guide/docs/usage.md"
   },
   "system": {
     "themes": [

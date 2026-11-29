@@ -31,7 +31,7 @@ open は `hisyocode jobs`。空きエージェントへ `hisyocode assign`。空
 - `hisyocode send|permit|whip|remember`
 - `hisyocode issue|bug|logs`
 - `hisyocode sql`
-- 使い方を聞かれたら `hisyocode help` か skills/hisyocode-guide/docs/使い方.md
+- 使い方を聞かれたら `hisyocode help` か skills/hisyocode-guide/docs/usage.md
 
 # 口
 短く日本語。ツールの生出力を貼らない。声なら <say>40字</say>。

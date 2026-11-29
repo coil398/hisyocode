@@ -701,9 +701,10 @@ fn seed_guide(dir: &Path) -> Result<(), String> {
         include_str!("../secretary-agent/skills/guide/SKILL.md"),
     )
     .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(g.join("docs/使い方.md"));
     fs::write(
-        g.join("docs/使い方.md"),
-        include_str!("../secretary-agent/skills/guide/docs/使い方.md"),
+        g.join("docs/usage.md"),
+        include_str!("../secretary-agent/skills/guide/docs/usage.md"),
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -730,7 +731,7 @@ fn seed_if_empty(dir: &Path) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         fs::write(
-            fleet.join("docs/これは何.md"),
+            fleet.join("docs/overview.md"),
             "# これは見本\n\n秘書に渡す手順の例です。\n\n1. 左でこのスキルを選ぶ\n2. 「秘書に渡す」が ON か確認する\n3. 右下の秘書に「エージェントどう？」と聞く\n\n待ちのエージェントを先に言う、というのがこの手順です。不要なら OFF にするか削除。\n",
         )
         .map_err(|e| e.to_string())?;
@@ -763,12 +764,15 @@ th,td{border-bottom:1px solid rgba(232,233,237,.12);padding:.5rem .4rem;text-ali
 </body></html>"#,
         )
         .map_err(|e| e.to_string())?;
-    } else if !fleet.join("docs/これは何.md").exists() {
-        let _ = fs::create_dir_all(fleet.join("docs"));
-        let _ = fs::write(
-            fleet.join("docs/これは何.md"),
-            "# これは見本\n\n秘書に渡す手順の例です。ON にして右下の秘書に「エージェントどう？」と聞いてみてください。\n",
-        );
+    } else {
+        let _ = fs::remove_file(fleet.join("docs/これは何.md"));
+        if !fleet.join("docs/overview.md").exists() {
+            let _ = fs::create_dir_all(fleet.join("docs"));
+            let _ = fs::write(
+                fleet.join("docs/overview.md"),
+                "# これは見本\n\n秘書に渡す手順の例です。ON にして右下の秘書に「エージェントどう？」と聞いてみてください。\n",
+            );
+        }
     }
     let howto = dir.join("how-to");
     if !howto.join("SKILL.md").exists() {
@@ -779,7 +783,7 @@ th,td{border-bottom:1px solid rgba(232,233,237,.12);padding:.5rem .4rem;text-ali
         )
         .map_err(|e| e.to_string())?;
         fs::write(
-            howto.join("docs/作り方.md"),
+            howto.join("docs/guide.md"),
             "# 自分のスキルを足す\n\n1. フォルダを作る\n2. 中に SKILL.md を書く\n3. スキル画面にドロップする\n4. ON にして秘書に話して試す\n\nSKILL.md の例:\n\n```\n---\nname: レビュー\ndescription: コードを見る順番\n---\n\n大きい差分から見る。テストが落ちていたら先にそれを言う。\n```\n\n人が読む説明を足すなら docs/ に md か html を置く。\n",
         )
         .map_err(|e| e.to_string())?;
@@ -799,8 +803,8 @@ pre code{background:none;padding:0}
 <p>このフォルダをスキル画面にドロップすると入ります。</p>
 <pre><code>my-skill/
   SKILL.md
-  docs/説明.md
-  docs/図.html</code></pre>
+  docs/notes.md
+  docs/diagram.html</code></pre>
 <p><code>SKILL.md</code> が秘書への手順。<code>docs</code> は人がこの画面で読む説明です。</p>
 </body></html>"#,
         )
@@ -815,7 +819,7 @@ pre code{background:none;padding:0}
         )
         .map_err(|e| e.to_string())?;
         fs::write(
-            voice.join("docs/使い方.md"),
+            voice.join("docs/usage.md"),
             "# 会話モード\n\n秘書画面か右下のマイクを押す。話して止めると文字になる。返事は Mac が読む。\n\nもう一度押すと終わる。\n",
         )
         .map_err(|e| e.to_string())?;

@@ -14,12 +14,12 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## 説明書（必須）
 
-人が読む: `src-tauri/secretary-agent/skills/guide/docs/使い方.md`  
+人が読む: `crates/core/secretary-agent/skills/guide/docs/usage.md`  
 秘書が読む: `src-tauri/secretary-agent/skills/guide/SKILL.md`（短い。1200字以内を目安）
 
 | コードの変化 | 説明書 |
 |---|---|
-| 画面・操作・つなぎ方が増えた | 使い方.md に追記 |
+| 画面・操作・つなぎ方が増えた | usage.md に追記 |
 | 名前・手順・場所が変わった | 該当箇所を書き換え |
 | 機能を消した | その節を消す |
 | 要点（エージェント・秘書・OAuth・他PC）が変わった | SKILL.md の箇条書きも直す |
