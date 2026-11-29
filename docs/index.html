@@ -18,24 +18,24 @@
       } catch {}
     })();
   </script>
-  <title>hisyocode — 複数のエージェントを、静かな司令塔に。</title>
-  <meta name="description" content="Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓で束ねる Rust + GPUI ネイティブアプリ。会話管理、コマンド承認、差分、内蔵ターミナル、使用量監視までローカル完結。">
+  <title>hisyocode — 複数のコーディングエージェントを1つのアプリで</title>
+  <meta name="description" content="Claude Code、Codex、Antigravity などの公式 CLI を1つの画面で使えるデスクトップアプリ。会話、承認、Git 差分、内蔵ターミナル、使用量確認までローカルで動作します。">
   <link rel="canonical" href="https://coil398.github.io/hisyocode/">
   <link rel="icon" href="logo.svg" type="image/svg+xml">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="ja_JP">
-  <meta property="og:title" content="hisyocode — 複数のエージェントを、静かな司令塔に。">
-  <meta property="og:description" content="Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓で束ねるデスクトップアプリ。会話、承認、差分、内蔵ターミナル、使用量までローカル完結で操れる。">
+  <meta property="og:title" content="hisyocode — 複数のコーディングエージェントを1つのアプリで">
+  <meta property="og:description" content="Claude Code、Codex、Antigravity などの公式 CLI を1つの画面で使えるデスクトップアプリ。会話、承認、Git 差分、内蔵ターミナル、使用量確認に対応しています。">
   <meta property="og:url" content="https://coil398.github.io/hisyocode/">
   <meta property="og:image" content="https://coil398.github.io/hisyocode/img/ogp.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="hisyocode — 複数のコーディングエージェントを 1 つの窓で操る静かな司令塔">
+  <meta property="og:image:alt" content="hisyocode — 複数のコーディングエージェントを1つの画面で使えるデスクトップアプリ">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="hisyocode — 複数のエージェントを、静かな司令塔に。">
-  <meta name="twitter:description" content="Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓で束ねる Rust + GPUI デスクトップアプリ。">
+  <meta name="twitter:title" content="hisyocode — 複数のコーディングエージェントを1つのアプリで">
+  <meta name="twitter:description" content="Claude Code、Codex、Antigravity などの公式 CLI を1つの画面で使える Rust + GPUI デスクトップアプリ。">
   <meta name="twitter:image" content="https://coil398.github.io/hisyocode/img/ogp.png">
-  <meta name="twitter:image:alt" content="hisyocode — 複数のコーディングエージェントを 1 つの窓で操る静かな司令塔">
+  <meta name="twitter:image:alt" content="hisyocode — 複数のコーディングエージェントを1つの画面で使えるデスクトップアプリ">
   <link rel="stylesheet" href="style.css">
   <script src="download.js" defer></script>
   <script src="interactive.js" defer></script>
@@ -136,7 +136,7 @@
         <a href="#capabilities">できること</a>
         <a href="#themes">カラーセット</a>
         <a href="#providers">対応エージェント</a>
-        <a href="#download">ダウンロード</a>
+        <a href="#download">インストール</a>
         <a href="#faq">FAQ</a>
       </nav>
 
@@ -154,7 +154,7 @@
         <a class="icon-btn" href="https://github.com/coil398/hisyocode" aria-label="GitHub リポジトリ">
           <svg class="ui-icon" aria-hidden="true"><use href="#ico-github"/></svg>
         </a>
-        <a class="header-cta" href="#download">導入する</a>
+        <a class="header-cta" href="#download">ダウンロード</a>
       </div>
     </div>
   </header>
@@ -163,14 +163,14 @@
     <section class="wrap hero" aria-labelledby="hero-title">
       <div class="hero-copy">
         <p class="hero-kicker">
-          <span>Rust + GPUI ネイティブ</span>
+          <span>Rust + GPUI</span>
           <span aria-hidden="true">·</span>
-          <span>ローカル完結</span>
+          <span>ローカル動作</span>
           <span aria-hidden="true">·</span>
           <span>MIT</span>
         </p>
-        <h1 class="hero-title" id="hero-title">複数のエージェントを、<br>静かな司令塔に。</h1>
-        <p class="hero-lead">Claude Code、Codex、Antigravity など 7 つの公式 CLI を 1 つの窓へ。<br class="desktop-br">会話、承認、差分、内蔵ターミナル、使用量までローカル完結で操れる。</p>
+        <h1 class="hero-title" id="hero-title">複数の AI エージェントを<br>1つのアプリで使う</h1>
+        <p class="hero-lead">Claude Code、Codex、Antigravity など 7 つの公式 CLI に対応。<br class="desktop-br">会話、承認、Git 差分、内蔵ターミナル、使用量まで1画面で確認できます。</p>
 
         <div class="hero-actions">
           <a id="primary-download" class="button" href="#download">
@@ -342,7 +342,7 @@
                 <div class="chat-scroll">
                   <div class="msg-user">
                     <span class="msg-meta">あなた · ここから編集 · 引用</span>
-                    <p>古い資格情報の読み込みを外して、公式 CLI ログインだけを使う形へ整理してください。</p>
+                    <p>古い認証情報の読み込みを外して、公式 CLI のログインだけを使うように直してください。</p>
                   </div>
 
                   <div class="work-summary">
@@ -352,7 +352,7 @@
 
                   <div class="msg-assistant">
                     <span class="msg-meta">アシスタント</span>
-                    <p>認証経路を公式 CLI ログインと環境変数のみに統一しました。変更内容の最終差分を確認します。</p>
+                    <p>認証を公式 CLI ログインと環境変数のみに統一しました。変更の差分を確認します。</p>
                   </div>
 
                   <!-- リアルな承認カード -->
@@ -372,7 +372,7 @@
                     </div>
                     <div class="approval-done" id="demo-approval-done" hidden>
                       <span id="demo-approval-result">許可してコマンドを実行しました。</span>
-                      <button type="button" class="appr-reset" id="demo-approval-reset">体験を戻す</button>
+                      <button type="button" class="appr-reset" id="demo-approval-reset">元に戻す</button>
                     </div>
                   </div>
                 </div>
@@ -423,7 +423,7 @@
             <div class="stage-terminal" id="stage-terminal" hidden>
               <div class="stage-term-bar">
                 <span class="stage-term-tab">hisyocode · bash</span>
-                <span class="stage-term-hint">端末抜粋を入力欄へ追加可</span>
+                <span class="stage-term-hint">出力を入力欄へ貼り付け可能</span>
               </div>
               <pre class="stage-term-log"><code>$ git status --short
  M crates/core/src/auth.rs
@@ -504,9 +504,9 @@ test result: ok. 84 passed; 0 failed</code></pre>
                 <div class="rp-card">
                   <div class="rp-pr-head">
                     <strong>#142 認証経路を公式 CLI へ統一</strong>
-                    <span class="state-badge state-badge--done">チェック通過 4/4</span>
+                    <span class="state-badge state-badge--done">チェック 4/4 通過</span>
                   </div>
-                  <p class="rp-pr-desc">変更 3 ファイル · レビューコメント 2 件をスレッド下書きへ取り込み可能。</p>
+                  <p class="rp-pr-desc">変更 3 ファイル · レビューコメント 2 件を入力欄へ取り込めます。</p>
                 </div>
               </div>
 
@@ -558,7 +558,7 @@ test result: ok. 84 passed; 0 failed</code></pre>
       <dl class="facts">
         <div class="fact-item">
           <dt>描画エンジン</dt>
-          <dd>Rust + GPUI ネイティブ</dd>
+          <dd>Rust + GPUI</dd>
         </div>
         <div class="fact-item">
           <dt>対応エージェント</dt>
@@ -569,8 +569,8 @@ test result: ok. 84 passed; 0 failed</code></pre>
           <dd>ローカル / WSL / 他 PC</dd>
         </div>
         <div class="fact-item">
-          <dt>保存とプライバシー</dt>
-          <dd>ローカル完結・送信なし</dd>
+          <dt>データ保存</dt>
+          <dd>ローカル保存のみ・送信なし</dd>
         </div>
       </dl>
     </section>
@@ -578,20 +578,20 @@ test result: ok. 84 passed; 0 failed</code></pre>
     <!-- 機能ディープダイブ -->
     <section class="wrap section" id="capabilities" aria-labelledby="capabilities-title">
       <div class="section-head">
-        <h2 id="capabilities-title">複数の並列作業を、破綻なく束ねる。</h2>
-        <p>スレッドの状態管理から、モデル選択・承認・差分・使用量・他 PC 連携まで、開発のリズムを止めない道具を一画面に揃えた。</p>
+        <h2 id="capabilities-title">できること</h2>
+        <p>複数のエージェントを並行して動かすときに必要な、会話管理・モデル選択・承認・Git 差分・使用量確認・他 PC 連携を1つの画面にまとめています。</p>
       </div>
 
       <!-- 章 1: モデル・思考量・承認方法（インタラクティブ 3 列ピッカー） -->
       <article class="feature-split">
         <div class="feature-copy">
-          <p class="feature-eyebrow">モデルと思考量 · 4 段階承認</p>
-          <h3>切り替えも、許可の粒度も、<br>同じ手触りで揃う。</h3>
-          <p>プロバイダー、モデル、思考量を 3 列ピッカーから選び、よく使う組み合わせは <code>Ctrl+1〜9</code> で即呼び出し。プロバイダーごとの承認方法も、4 つの基準で同じ感覚のまま選べる。</p>
+          <p class="feature-eyebrow">モデル選択 · 承認設定</p>
+          <h3>モデルや承認方法を<br>同じ操作で切り替え</h3>
+          <p>プロバイダー・モデル・思考量を一覧から選べます。よく使う組み合わせは <code>Ctrl+1〜9</code> で切り替えられ、プロバイダーごとの承認方法も 4 段階から共通の操作で選べます。</p>
           <ul class="feature-list">
-            <li><strong>キューと割り込み送信</strong>：作業中の追加指示はキューに溜めるか、対応プロバイダーへ即割り込み</li>
-            <li><strong>フォークと巻き戻し</strong>：Claude Code と Codex で履歴を引き継いだ分岐やターン編集に対応</li>
-            <li><strong>日本語 IME 最適化</strong>：変換確定の Enter や取消の Esc で誤送信しない全 OS 対応入力欄</li>
+            <li><strong>キューと割り込み送信</strong>：実行中の追加指示はキューに積むか、対応エージェントへそのまま割り込めます。</li>
+            <li><strong>フォークと巻き戻し</strong>：Claude Code と Codex では、途中のやり取りから会話を分岐したりやり直したりできます。</li>
+            <li><strong>日本語 IME に対応</strong>：変換確定の Enter やキャンセルの Esc で誤送信しない入力欄です。</li>
           </ul>
         </div>
 
@@ -653,9 +653,9 @@ test result: ok. 84 passed; 0 failed</code></pre>
       <div class="bento-grid">
         <article class="bento-card bento-card--wide">
           <div class="bento-copy">
-            <p class="feature-eyebrow">右パネル · Worktree · GitHub</p>
-            <h3>会話の隣に、作業の全貌を置く。</h3>
-            <p>ファイル一覧、行単位の差分とレビューコメント、内蔵ターミナル、ブランチ切替・worktree 作成、<code>gh</code> 連携の Issue / PR / Actions 再実行まで、別の窓を開かず完結する。</p>
+            <p class="feature-eyebrow">差分 · ファイル · GitHub · ターミナル</p>
+            <h3>ファイル・差分・ターミナルも横に表示</h3>
+            <p>ファイル一覧、行ごとの Git 差分とレビューコメント、内蔵ターミナル、ブランチ切替や worktree 作成、<code>gh</code> を使った Issue / PR 確認や Actions の再実行まで、別ウィンドウを開かずに使えます。</p>
           </div>
           <div class="bento-visual bento-visual--panels">
             <div class="mini-panel">
@@ -663,30 +663,30 @@ test result: ok. 84 passed; 0 failed</code></pre>
                 <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-diff"/></svg>
                 <span>ターン差分 · ブランチ比較</span>
               </div>
-              <p class="mini-panel-body">編集箇所に <code>path:行</code> コメントを残してレビュー案内を生成。</p>
+              <p class="mini-panel-body">変更された行にコメントを付けて、そのままエージェントへ修正を依頼できます。</p>
             </div>
             <div class="mini-panel">
               <div class="mini-panel-title">
                 <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-branch"/></svg>
                 <span>GitHub Issue · PR · Actions</span>
               </div>
-              <p class="mini-panel-body">Issue からスレッド起票、PR チェック監視、失敗ジョブのその場再実行。</p>
+              <p class="mini-panel-body">Issue からスレッドを作ったり、PR のチェック結果確認や失敗したジョブの再実行ができます。</p>
             </div>
             <div class="mini-panel">
               <div class="mini-panel-title">
                 <svg class="ui-icon-xs" aria-hidden="true"><use href="#ico-terminal"/></svg>
                 <span>内蔵ターミナル</span>
               </div>
-              <p class="mini-panel-body">WSL2 や作業フォルダ直結シェルを常駐し、出力の末尾を会話へ抜粋。</p>
+              <p class="mini-panel-body">作業フォルダや WSL2 のシェルをアプリ内で開き、出力を会話の入力欄へ貼り付けられます。</p>
             </div>
           </div>
         </article>
 
         <article class="bento-card">
           <div class="bento-copy">
-            <p class="feature-eyebrow">キーボード中心</p>
-            <h3>手を離さず捌く。</h3>
-            <p>検索も承認も端末も、よく使う操作はキーひとつで届く。</p>
+            <p class="feature-eyebrow">ショートカット</p>
+            <h3>キーボード操作</h3>
+            <p>検索、承認、ターミナル開閉など、よく使う操作をショートカットキーで実行できます。</p>
           </div>
           <dl class="kbd-list">
             <div class="kbd-row">
@@ -720,9 +720,9 @@ test result: ok. 84 passed; 0 failed</code></pre>
       <!-- 章 3: 使用量と利用枠 -->
       <article class="feature-split feature-split--reverse">
         <div class="feature-copy">
-          <p class="feature-eyebrow">使用量 · リミット</p>
-          <h3>消費ペースも残り枠も、<br>場所をまたいで見える。</h3>
-          <p>直近 7 日・30 日の入力・キャッシュ・出力トークンと概算コストを、プロバイダーやワークスペース別に集計。この PC・WSL2・つないだ PC ごとの 5 時間枠・週間枠とリセット時刻まで一目で追える。</p>
+          <p class="feature-eyebrow">使用量 · 利用枠</p>
+          <h3>トークン使用量と利用枠を<br>まとめて確認</h3>
+          <p>直近 7 日・30 日のトークン数（入力・キャッシュ・出力）と概算コストを、プロバイダー別やフォルダ別に集計します。この PC・WSL2・接続した他 PC ごとの 5 時間枠や週間枠、リセット時刻も確認できます。</p>
         </div>
 
         <div class="usage-card" aria-label="使用量とリミットのプレビュー">
@@ -777,34 +777,34 @@ test result: ok. 84 passed; 0 failed</code></pre>
       <!-- 章 4: ローカルを超えた連携（WSL / 他 PC / スマホ / MCP） -->
       <article class="topology-band">
         <div class="topology-head">
-          <p class="feature-eyebrow">1 台の枠を超える</p>
-          <h3>ローカルも、WSL も、別 PC も、スマホも。<br>そして他のエージェントからも。</h3>
-          <p>内蔵サーバーとブリッジで離れた場所のエージェントも同じ一覧に並び、承認操作までそのまま届く。</p>
+          <p class="feature-eyebrow">WSL · 他 PC · スマホ · MCP</p>
+          <h3>WSL や別の PC、スマホからも操作</h3>
+          <p>内蔵サーバーを使うことで、WSL2 や別の PC で動くエージェントも一覧に表示し、会話の確認や承認操作を行えます。</p>
         </div>
 
         <div class="topology-grid">
           <div class="topo-node">
-            <h4>この PC &amp; WSL2</h4>
-            <p>Windows 版と WSL ディストロ内の公式 CLI を自動で判別し、1 つのサイドバーに混在表示。</p>
+            <h4>ローカルと WSL2</h4>
+            <p>Windows 側と WSL2 内の公式 CLI を自動で見分け、同じ一覧に並べて表示します。</p>
           </div>
           <div class="topo-node topo-node--core">
             <div class="topo-core-mark">
               <img src="logo.svg" width="22" height="22" alt="">
               <strong>hisyocode</strong>
             </div>
-            <p>ローカル状態・履歴 <code>~/.hisyocode</code> と <code>hisyocode-server</code> が仲介。</p>
+            <p>履歴と設定は <code>~/.hisyocode</code> に保存し、他端末との連携は <code>hisyocode-server</code> で行います。</p>
           </div>
           <div class="topo-node">
             <h4>他の PC（LAN / Tailscale）</h4>
-            <p>共有 URL で別マシンを接続。会話の確認だけでなく、送信・中断・許可も手元から届く。</p>
+            <p>共有 URL で別の PC と接続できます。会話の閲覧だけでなく、送信・中断・承認も行えます。</p>
           </div>
           <div class="topo-node">
-            <h4>スマホ Web（QR ペアリング）</h4>
-            <p>設定の QR を読むだけでブラウザから進行確認、メッセージ送信、承認応答に対応。</p>
+            <h4>スマホ Web（QR コード）</h4>
+            <p>設定画面の QR コードを読み込むだけで、スマホのブラウザから状況確認・送信・承認ができます。</p>
           </div>
           <div class="topo-node">
             <h4>外部 MCP クライアント</h4>
-            <p>OAuth または 30 日トークンで連携。「読み取りのみ / 監督 / 全権」の 3 段階権限を制御。</p>
+            <p>OAuth またはトークンで連携できます。権限は「読み取りのみ / 監督 / 全権」の 3 段階から選べます。</p>
           </div>
         </div>
       </article>
@@ -814,8 +814,8 @@ test result: ok. 84 passed; 0 failed</code></pre>
     <section class="section-band" id="themes" aria-labelledby="themes-title">
       <div class="wrap section">
         <div class="section-head">
-          <h2 id="themes-title">長時間開いていても疲れない、5 つのカラーセット。</h2>
-          <p>無彩色 95% の面階調をベースに、控えめなアクセントだけを操作点へ配した設計。ダーク／ライト双方で WCAG 2.1 AA のコントラスト基準を満たす。押すとページ全体の配色に切り替わる。</p>
+          <h2 id="themes-title">5 種類のカラーセット</h2>
+          <p>ダーク・ライトの両方に対応した 5 種類の配色を用意しています。どの配色も読みやすいコントラスト比（WCAG 2.1 AA）を満たしています。カードを押すと、このページの配色も切り替わります。</p>
         </div>
 
         <div class="theme-cards" role="group" aria-label="カラーセットの選択">
@@ -892,10 +892,10 @@ test result: ok. 84 passed; 0 failed</code></pre>
       <div class="providers-layout">
         <div class="providers-intro">
           <h2 id="providers-title">対応エージェント</h2>
-          <p>各プロバイダーの公式 CLI でログインして使う（一部は環境変数の API キーにも対応）。アプリ内の設定画面から導入状態やログイン確認、CLI の更新も実行できる。</p>
+          <p>各プロバイダーの公式 CLI でログインして使います（一部は環境変数の API キーにも対応しています）。設定画面からインストール状況やログイン状態の確認、CLI の更新も行えます。</p>
           <p class="providers-trust">
             <svg class="ui-icon" aria-hidden="true"><use href="#ico-shield-check"/></svg>
-            <span>他ツールの認証ファイルを読み込んだり収集したりすることは一切ない。</span>
+            <span>他ツールの認証ファイルを勝手に読み込んだり、外部へ送信したりすることはありません。</span>
           </p>
         </div>
 
@@ -960,37 +960,37 @@ test result: ok. 84 passed; 0 failed</code></pre>
       </div>
     </section>
 
-    <!-- ローカル完結・安心の原則 -->
-    <section class="section-band section-band--subtle" aria-label="設計上の約束">
+    <!-- プライバシーと安全性 -->
+    <section class="section-band section-band--subtle" aria-label="プライバシーと安全性">
       <div class="wrap trust-strip">
         <div class="trust-item">
-          <strong>テレメトリ 0</strong>
-          <p>アプリ本体にもこのページにも利用計測や外部トラッカーはない。</p>
+          <strong>利用データの送信なし</strong>
+          <p>アプリ本体にもこのページにも、アクセス解析やトラッカーは入っていません。</p>
         </div>
         <div class="trust-item">
           <strong>ローカル保存のみ</strong>
-          <p>履歴・添付画像・設定はすべて <code>~/.hisyocode</code> に保存。</p>
+          <p>履歴・添付画像・設定はすべて <code>~/.hisyocode</code> に保存されます。</p>
         </div>
         <div class="trust-item">
-          <strong>検証付きアップデート</strong>
-          <p>配布版は <code>SHA256SUMS</code> を公開。アプリ内更新でも検証して差し替える。</p>
+          <strong>SHA256 検証付き更新</strong>
+          <p>配布ファイルには <code>SHA256SUMS</code> を公開しており、アプリ内更新時にも検証します。</p>
         </div>
         <div class="trust-item">
-          <strong>MIT オープンソース</strong>
-          <p>全コードを GitHub で公開。ビルド手順と動作要件も透明に開示。</p>
+          <strong>MIT ライセンス</strong>
+          <p>ソースコード、ビルド手順、動作要件はすべて GitHub で公開しています。</p>
         </div>
       </div>
     </section>
 
-    <!-- ダウンロード & 導入 -->
+    <!-- ダウンロード & インストール -->
     <section class="wrap section" id="download" aria-labelledby="download-title">
       <div class="section-head">
-        <h2 id="download-title">ダウンロードと導入</h2>
-        <p>アーカイブを展開してそのまま起動できる。Windows・Linux 配布版はアプリ内からの自動更新にも対応している。</p>
+        <h2 id="download-title">ダウンロードとインストール</h2>
+        <p>アーカイブを展開するだけで起動できます。Windows・Linux 配布版はアプリ内からの自動更新にも対応しています。</p>
       </div>
 
       <div class="os-tabs">
-        <div class="os-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="OS ごとの導入手順">
+        <div class="os-tablist" focusgroup="tablist nomemory" role="tablist" aria-label="OS ごとのインストール手順">
           <button type="button" role="tab" id="os-tab-windows" aria-selected="true" data-os-tab="windows" focusgroupstart>Windows (x86_64)</button>
           <button type="button" role="tab" id="os-tab-linux" aria-selected="false" data-os-tab="linux">Linux (x86_64)</button>
           <button type="button" role="tab" id="os-tab-macos" aria-selected="false" data-os-tab="macos">macOS (ビルド)</button>
@@ -1002,7 +1002,7 @@ test result: ok. 84 passed; 0 failed</code></pre>
               <div class="install-head">
                 <div>
                   <h3>Windows 版をダウンロード</h3>
-                  <p><code>hisyocode-windows-x86_64.zip</code> — 展開して <code>hisyocode.exe</code> を実行するだけ。WSL なしでも単体で動く。</p>
+                  <p><code>hisyocode-windows-x86_64.zip</code> を展開して <code>hisyocode.exe</code> を実行します。WSL がなくても単体で動きます。</p>
                 </div>
                 <a class="button" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-windows-x86_64.zip">Windows 版 (.zip) ↓</a>
               </div>
@@ -1019,7 +1019,7 @@ test result: ok. 84 passed; 0 failed</code></pre>
               <div class="install-head">
                 <div>
                   <h3>Linux 版をダウンロード</h3>
-                  <p><code>hisyocode-linux-x86_64.tar.gz</code> — X11・<code>libxkbcommon-x11</code>・Vulkan ドライバー環境で動作。</p>
+                  <p><code>hisyocode-linux-x86_64.tar.gz</code> — X11・<code>libxkbcommon-x11</code>・Vulkan ドライバーが必要です。</p>
                 </div>
                 <a class="button" href="https://github.com/coil398/hisyocode/releases/latest/download/hisyocode-linux-x86_64.tar.gz">Linux 版 (.tar.gz) ↓</a>
               </div>
@@ -1042,7 +1042,7 @@ test result: ok. 84 passed; 0 failed</code></pre>
               <div class="install-head">
                 <div>
                   <h3>macOS 版（arm64 配布版は準備中）</h3>
-                  <p>現在はリポジトリからビルドしてすぐ利用できます（Xcode 本体は不要、Command Line Tools と Rust stable で構築）。</p>
+                  <p>現在はリポジトリからビルドして利用できます（Xcode 本体は不要で、Command Line Tools と Rust stable でビルドできます）。</p>
                 </div>
                 <a class="button-secondary" href="https://github.com/coil398/hisyocode#readme">README を見る</a>
               </div>
@@ -1061,7 +1061,7 @@ test result: ok. 84 passed; 0 failed</code></pre>
       <div class="update-row" id="updates">
         <div>
           <h3>アプリ内アップデート</h3>
-          <p>Windows・Linux 配布版は起動時と 6 時間ごとに新バージョンを確認します。更新がある場合は、サイドバーや設定の「情報」から SHA256 検証と再起動までアプリ内で完結します。</p>
+          <p>Windows・Linux 配布版は起動時と 6 時間ごとに新バージョンを確認します。更新がある場合は、サイドバーや設定の「情報」から SHA256 の検証と再起動までアプリ内で行えます。</p>
         </div>
         <a class="button-secondary" href="https://github.com/coil398/hisyocode/releases/latest">リリースノート</a>
       </div>

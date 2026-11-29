@@ -192,7 +192,7 @@
       apprStatus.classList.remove("approval-note--ok", "approval-note--deny");
 
       if (mode === "deny") {
-        apprStatus.textContent = "拒否済み";
+        apprStatus.textContent = "拒否しました";
         apprStatus.classList.add("approval-note--deny");
         apprResult.textContent = "コマンドの実行を拒否し、次の指示を待っています。";
       } else {
@@ -319,8 +319,8 @@
   const permDescMap = {
     ask: "すべての編集とコマンドを実行前に確認します。",
     edit: "ファイルの読み取りと編集だけを自動許可し、コマンドは確認します。",
-    auto: "編集と安全なコマンドを自動許可し、不可逆な操作だけ確認します。",
-    bypass: "許可の選択肢がある承認要求に自動で答えます。",
+    auto: "編集と安全なコマンドを自動許可し、大きな影響がある操作だけ確認します。",
+    bypass: "確認なしで自動で許可します。",
   };
 
   const permDescEl = document.getElementById("picker-perm-desc");
@@ -366,9 +366,9 @@
       const orig = label.textContent;
       try {
         await navigator.clipboard.writeText(text);
-        label.textContent = "コピーした";
+        label.textContent = "コピーしました";
       } catch {
-        label.textContent = "手動コピー";
+        label.textContent = "コピー失敗";
       }
       window.setTimeout(() => {
         label.textContent = orig;
