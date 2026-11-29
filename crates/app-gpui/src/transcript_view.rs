@@ -152,7 +152,8 @@ impl<'a> MarkdownView<'a> {
 
     fn line(&self, id: usize, line: &Arc<Line>, selection: &TranscriptText) -> gpui::Stateful<Div> {
         let theme = self.theme;
-        div().id(("md-line", id)).min_w_0().child(Prose::rich(
+        div().id(("md-line", id)).debug_selector(|| "transcript-prose-line".into())
+            .min_w_0().child(Prose::rich(
             RichText {
                 line: line.clone(),
                 span: selection.span(line.offset..line.offset + line.text.len()),

@@ -276,11 +276,8 @@ impl IntoElement for Prose {
 }
 
 pub(crate) struct ProseLayoutState {
-    measured: Rc<RefCell<(Option<Pixels>, Vec<ShapedLine>)>>,
+    lines: Rc<RefCell<Vec<ShapedLine>>>,
     line_height: Pixels,
-    font_size: Pixels,
-    runs: Vec<TextRun>,
-    white_space: WhiteSpace,
 }
 
 impl Element for Prose {
@@ -308,10 +305,9 @@ impl Element for Prose {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
         let runs = self.runs(&style);
-        let measured_runs = runs.clone();
         let text = self.text.clone();
-        let measured = Rc::new(RefCell::new((None, Vec::new())));
-        let measured_in_layout = measured.clone();
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        let measured_lines = lines.clone();
         let white_space = style.white_space;
         let id =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
@@ -323,7 +319,7 @@ impl Element for Prose {
                 } else {
                     None
                 };
-                let shaped = shape(window, &text, font_size, &measured_runs, width);
+                let shaped = shape(window, &text, font_size, &runs, width);
                 let widest = shaped
                     .iter()
                     .map(|line| line.width)
@@ -333,17 +329,14 @@ impl Element for Prose {
                     width.map_or(widest, |width| width.min(widest)),
                     height * shaped.len() as f32,
                 );
-                *measured_in_layout.borrow_mut() = (width, shaped);
+                *measured_lines.borrow_mut() = shaped;
                 dimensions
             });
         (
             id,
             ProseLayoutState {
-                measured,
+                lines,
                 line_height: height,
-                font_size,
-                runs,
-                white_space,
             },
         )
     }
@@ -357,23 +350,6 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        if state.white_space == WhiteSpace::Normal && bounds.size.width > px(0.) {
-            let measured_width = state.measured.borrow().0;
-            let mismatch = match measured_width {
-                Some(width) => (width - bounds.size.width).abs() > px(0.5),
-                None => true,
-            };
-            if mismatch {
-                let shaped = shape(
-                    window,
-                    &self.text,
-                    state.font_size,
-                    &state.runs,
-                    Some(bounds.size.width),
-                );
-                *state.measured.borrow_mut() = (Some(bounds.size.width), shaped);
-            }
-        }
         let rich = self.rich.as_ref()?;
         let clip = window.content_mask().bounds;
         if rich.line.text.is_empty() || !clip.intersects(&bounds) {
@@ -383,7 +359,7 @@ impl Element for Prose {
         let mut links = Vec::new();
         let mut link_ranges = rich.line.links.iter().enumerate().peekable();
         let mut start = 0;
-        for (index, line) in state.measured.borrow().1.iter().enumerate() {
+        for (index, line) in state.lines.borrow().iter().enumerate() {
             let end = start + line.len();
             let y = bounds.origin.y + height * index as f32;
             while let Some((link_index, (range, target))) = link_ranges.peek() {
@@ -428,8 +404,7 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let measured = state.measured.borrow();
-        let lines = &measured.1;
+        let lines = state.lines.borrow();
         let height = state.line_height;
         let mut code = self.rich.as_ref().map(|rich| {
             (rich.line.styles.iter().filter(|(_, style)| style.code).peekable(), rich.theme.bg[2])
@@ -460,7 +435,7 @@ impl Element for Prose {
             start = end;
         }
         if let Some(interaction) = interaction {
-            self.rich.as_ref().unwrap().span.paint_prose(bounds, lines, height, window, cx);
+            self.rich.as_ref().unwrap().span.paint_prose(bounds, &lines, height, window, cx);
             for overlay in &mut interaction.links {
                 overlay.paint(window, cx);
             }

@@ -5039,9 +5039,9 @@ impl RootView {
             detail = detail.child(
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
-                        // 各行も通常表示と同じ確定幅で測り、Flexbox の幅揺れによる見切れを防ぐ。
-                        div().w_full().flex().justify_center().px(crate::theme::SP_4)
-                            .child(div().w(content_width).min_w_0()
+                        // リストの内在幅の計測でも、吹き出しの割合は会話の幅を基準にする。
+                        div().w_full().px(crate::theme::SP_4)
+                            .child(div().w(content_width).mx_auto()
                                 .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before() })
                                 .when(index == rows.len(), |row| row.pb(crate::theme::SP_4))
                                 .child(if index == 0 {
@@ -6734,6 +6734,54 @@ mod tests {
             assert_eq!(root.local_jobs.len(), 1);
             assert_eq!(root.live.pending.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    fn short_user_message_bubble_wraps_in_scroll_view(cx: &mut gpui::TestAppContext) {
+        check_short_user_message_bubble(cx, false);
+    }
+
+    #[gpui::test]
+    fn short_user_message_bubble_wraps_in_virtual_list(cx: &mut gpui::TestAppContext) {
+        check_short_user_message_bubble(cx, true);
+    }
+
+    fn check_short_user_message_bubble(cx: &mut gpui::TestAppContext, virtualized: bool) {
+        let message = "これとか画像貼ってるんだからサムネイル出して欲しい";
+        assert!(session_list::is_short_message(message));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("short-user-message", "会話", TurnStatus::Completed);
+            if virtualized {
+                row.turns[0].items.extend((0..40).map(|index| TurnItem::AssistantMessage {
+                    text: format!("発言 {index}"),
+                }));
+            }
+            row.turns[0].items.push(TurnItem::UserMessage { text: message.into() });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.fill.sidebar.width = 430;
+            root
+        });
+        let draw_bubble = |cx: &mut gpui::VisualTestContext, width, lines| {
+            cx.simulate_resize(size(px(width), px(720.)));
+            cx.update(|window, cx| window.draw(cx).clear());
+            assert_eq!(view.read_with(cx, |root, _| root.detail_list_key.is_some()), virtualized);
+            let bubble = cx.debug_bounds("user-message-bubble").unwrap();
+            let prose = cx.debug_bounds("transcript-prose-line").unwrap();
+            let line_height = crate::theme::TEXT_BASE * 1.55;
+            let text_bottom = prose.bottom().max(prose.top() + line_height * lines);
+            assert!(prose.top() >= bubble.top()
+                && text_bottom <= bubble.bottom() - crate::theme::SP_2 + px(0.5),
+                "prose {prose:?} extends past the bubble's bottom padding {bubble:?}");
+            assert!((prose.size.height - line_height * lines).abs() <= px(0.5),
+                "expected {lines} lines at {line_height:?}, got {prose:?}");
+            bubble
+        };
+        let narrow = draw_bubble(cx, 720., 2.);
+        let wide = draw_bubble(cx, 1200., 1.);
+        assert!(wide.size.width < cx.debug_bounds("transcript-rows").unwrap().size.width * 0.88);
+        assert!(narrow.size.width < wide.size.width);
+        assert_eq!(draw_bubble(cx, 720., 2.).size, narrow.size);
     }
 
     #[gpui::test]

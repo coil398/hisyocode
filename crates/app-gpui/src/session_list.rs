@@ -395,7 +395,7 @@ fn append_turn_item<E: ParentElement>(
     }
 }
 
-/// 一行で収まる短い発言。折り返さずに中身の幅で吹き出しを作る。
+/// 横幅に余裕があれば一行で収まる短い発言。
 pub(crate) fn is_short_message(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
@@ -433,7 +433,7 @@ fn message_bubble(
         .child(content);
     // 相手の発言は囲まずに本文として置く（カードを重ねない）。自分の発言だけ控えめな面に載せる。
     let bubble = if mine {
-        bubble.bg(rgb(theme.bg[2]))
+        bubble.bg(rgb(theme.bg[2])).debug_selector(|| "user-message-bubble".into())
     } else {
         bubble.px(px(0.))
     };
