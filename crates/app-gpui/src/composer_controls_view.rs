@@ -316,8 +316,9 @@ impl RootView {
                             window.viewport_size().height * 0.45,
                             |bounds| (bounds.top() - px(16.)).max(px(0.)),
                         );
+                        // チップの左端はモデル名の長さで動くので、位置の変わらない右端に合わせて開く。
                         trigger.child(popup_above(
-                            Corner::BottomLeft,
+                            Corner::BottomRight,
                             self.render_model_picker(
                                 max_height,
                                 window.viewport_size().width - px(16.),
@@ -687,6 +688,7 @@ impl RootView {
         let popup_w = px(548.).min(max_width);
         let rail_w = if f32::from(popup_w) < 420. { px(124.) } else { px(156.) };
         popup_surface("model-picker-popup", theme)
+            .debug_selector(|| "model-picker-popup".into())
             .w(popup_w)
             .max_w(max_width)
             .max_h(max_height)

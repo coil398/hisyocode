@@ -7511,6 +7511,23 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn model_picker_opens_from_the_fixed_right_edge_of_its_chip(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.open_model_picker();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let chip = cx.debug_bounds("composer-model").unwrap();
+        let popup = cx.debug_bounds("model-picker-popup").unwrap();
+        // モデル名の長さで左端が動いても、パネルは動かない右端にそろう。
+        assert!((popup.right() - chip.right()).abs() < px(1.), "{popup:?} {chip:?}");
+        assert!(popup.bottom() <= chip.top(), "{popup:?} {chip:?}");
+    }
+
     #[test]
     fn send_key_setting_swaps_enter_and_shift_enter_in_the_composer() {
         let mut root = RootView::with_sessions(vec![session("send-key", "会話", TurnStatus::Completed)]);
