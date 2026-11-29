@@ -279,7 +279,7 @@ impl RootView {
                 existing.or_else(|| self.plugin_url(&desc.id)).unwrap_or_default();
         }
         self.plugins.selected = Some(desc.id.clone());
-        self.focus_composer();
+        self.show_conversation();
         Ok(())
     }
 
@@ -2351,6 +2351,96 @@ mod tests {
         assert!(view.read_with(cx, |root, _| {
             !root.displaying_web_plugin() && root.displayed_key() == Some(key.clone())
         }));
+    }
+
+    #[gpui::test]
+    fn muse_webview_reopens_with_file_tabs_and_after_context_menu(cx: &mut gpui::TestAppContext) {
+        let session = crate::root::tests::session("s-muse", "thread one", TurnStatus::Completed);
+        let key = ThreadKey::of(&session);
+        let (home, view, cx) = setup_root(cx, vec![session]);
+        let file = home.0.join("notes.txt");
+        fs::write(&file, "notes").unwrap();
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggle:muse").unwrap();
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let position = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(position, gpui::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear());
+        };
+        let assert_muse_visible = |cx: &mut gpui::VisualTestContext| {
+            assert!(cx.debug_bounds("plugin-page-body").is_some());
+            assert!(cx.debug_bounds("plugin-webview-canvas").is_some());
+            view.read_with(cx, |root, _| {
+                assert!(root.file_view().is_none(), "Muse still has a file selected");
+                let webview = root.plugins.webview.borrow();
+                assert_eq!(webview.active_id(), Some("muse"));
+                assert!(webview.is_visible());
+                let bounds = webview.last_bounds("muse").unwrap();
+                assert!(bounds.width > 1.0 && bounds.height > 1.0);
+            });
+        };
+        let select_thread = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |root, cx| {
+                root.select_key(&key);
+                cx.notify();
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        let open_file = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |root, cx| {
+                root.load_file_view(&file).unwrap();
+                cx.notify();
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            assert!(cx.debug_bounds("file-view").is_some());
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.file_view().map(|open| &open.path), Some(&file));
+                assert!(!root.plugins.webview.borrow().is_visible());
+            });
+        };
+
+        click(cx, "plugin-row-muse");
+        assert_muse_visible(cx);
+
+        select_thread(cx);
+        open_file(cx);
+        click(cx, "plugin-row-muse");
+        assert_muse_visible(cx);
+        select_thread(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.file_view().map(|open| &open.path), Some(&file));
+        });
+
+        click(cx, "plugin-row-muse");
+        open_file(cx);
+        click(cx, "plugin-row-muse");
+        assert_muse_visible(cx);
+        assert!(cx.debug_bounds("file-tab-0").is_some());
+        click(cx, "file-tab-0");
+        assert!(view.read_with(cx, |root, _| !root.plugins.webview.borrow().is_visible()));
+        click(cx, "conversation-tab");
+        assert_muse_visible(cx);
+
+        click(cx, "plugin-page-url");
+        let url = cx.debug_bounds("plugin-page-url").unwrap().center();
+        cx.simulate_mouse_down(url, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(url, gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("text-context-menu").is_some());
+        assert!(cx.debug_bounds("plugin-page-body").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(root.context_menu.is_some());
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(view.read_with(cx, |root, _| root.context_menu.is_none()));
+        assert_muse_visible(cx);
     }
 
     #[gpui::test]
