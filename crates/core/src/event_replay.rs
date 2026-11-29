@@ -1431,6 +1431,24 @@ pub fn owned_start_params(
     permission: crate::session::PermissionMode, options: &crate::agent::TurnOptions,
     resume: bool,
 ) -> Result<(crate::agent::StartParams, u64), String> {
+    let (mut params, seq, previous) = owned_params(base, thread, session, permission, options)?;
+    if resume {
+        params.resume_native_id = Some(previous.ok_or("会話 ID がない")?);
+    }
+    Ok((params, seq))
+}
+
+pub fn owned_restart_params(
+    base: &Path, thread: &crate::agent::ThreadId, session: &Session,
+    permission: crate::session::PermissionMode,
+) -> Result<(crate::agent::StartParams, u64, Option<String>), String> {
+    owned_params(base, thread, session, permission, &Default::default())
+}
+
+fn owned_params(
+    base: &Path, thread: &crate::agent::ThreadId, session: &Session,
+    permission: crate::session::PermissionMode, options: &crate::agent::TurnOptions,
+) -> Result<(crate::agent::StartParams, u64, Option<String>), String> {
     let history = events::load(base, &thread.0).map_err(|_| "会話の履歴を読めない")?;
     let meta = load_meta(base, &thread.0);
     if history.is_empty() && meta.is_none() {
@@ -1439,26 +1457,19 @@ pub fn owned_start_params(
     let saved = session_from_events(&thread.0, meta.as_ref(), &history);
     let cwd = saved.cwd.or_else(|| session.cwd.clone()).ok_or("フォルダがない")?;
     let location = saved.location.or_else(|| session.location.clone()).unwrap_or_default();
-    let resume_native_id = if resume {
-        if saved.id.0 == thread.0 {
-            return Err("会話 ID がない".into());
-        }
-        Some(saved.id.0)
-    } else {
-        None
-    };
+    let previous = (saved.id.0 != thread.0).then_some(saved.id.0);
     let params = crate::agent::StartParams {
         cwd,
         additional_folders: Vec::new(),
         model: options.model.clone().or(saved.model.model).or_else(|| session.model.model.clone()),
         permission_mode: options.permission_mode.clone().unwrap_or(permission),
         initial_prompt: None,
-        resume_native_id,
+        resume_native_id: None,
         fork_from_native_id: None,
         effort: options.effort.clone(),
         location,
     };
-    Ok((params, history.iter().map(|event| event.seq).max().unwrap_or(0)))
+    Ok((params, history.iter().map(|event| event.seq).max().unwrap_or(0), previous))
 }
 
 pub fn trim_after_turn(session: &mut Session, before_index: u32) {
@@ -1707,9 +1718,11 @@ mod tests {
         assert_eq!(seq, 1);
         assert_eq!(params.resume_native_id.as_deref(), Some("native"));
         assert_wsl_launch(&params);
-        let (restart, _) = owned_start_params(
-            &base, &id, &session, PermissionMode::Supervised, &Default::default(), false,
+        let (restart, restart_seq, previous) = owned_restart_params(
+            &base, &id, &session, PermissionMode::Supervised,
         ).unwrap();
+        assert_eq!(restart_seq, seq);
+        assert_eq!(previous.as_deref(), Some("native"));
         assert_eq!(restart.resume_native_id, None);
         assert_wsl_launch(&restart);
 

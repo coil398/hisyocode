@@ -252,7 +252,7 @@ impl Drop for WinPty {
     }
 }
 
-fn join_args(program: &str, args: &[String]) -> String {
+pub(crate) fn join_args(program: &str, args: &[String]) -> String {
     let mut out = quote(program);
     for arg in args {
         out.push(' ');

@@ -556,6 +556,42 @@ pub fn build_launch(location: &Location, spec: &CommandSpec, host: HostOs) -> Re
     }
 }
 
+/// Add the lifetime monitor after the login shell has resolved PATH and before the agent.
+#[cfg(any(windows, test))]
+pub(super) fn wsl_agent_launch(spec: &LaunchSpec, watcher: &str) -> Result<LaunchSpec, LocationError> {
+    const ISOLATE: &str = r#"exec setsid --wait bash -p -c "$1" hisyocode-agent "$PPID" linux "${@:2}""#;
+    let mut launch = spec.clone();
+    let Some(index) = launch.args.iter().position(|arg| arg == LOGIN_EXEC) else {
+        return Err(LocationError::InvalidProgram);
+    };
+    launch.args.splice(index + 1..index + 1, [
+        "bash".into(), "-c".into(), ISOLATE.into(), "hisyocode-agent".into(), watcher.into(),
+    ]);
+    Ok(launch)
+}
+
+#[cfg(test)]
+#[test]
+fn wsl_agent_monitor_preserves_login_cwd_env_and_argv() {
+    let location = Location::Wsl { distro: "Ubuntu".into() };
+    let spec = build_launch(&location, &CommandSpec {
+        program: "/home/user/agent".into(),
+        args: vec!["--resume".into(), "id with spaces; $(false)".into()],
+        cwd: Some("/home/user/project space".into()),
+        env: vec![("PATH".into(), "/home/user/bin:/usr/bin".into())],
+    }, HostOs::Windows).unwrap();
+    let launch = wsl_agent_launch(&spec, "monitor script").unwrap();
+    assert_eq!(launch.program, "wsl.exe");
+    assert_eq!(&launch.args[..8], &spec.args[..8]);
+    assert_eq!(&launch.args[8..10], ["bash", "-c"]);
+    assert!(launch.args[10].contains("setsid --wait"));
+    assert_eq!(launch.args[11], "hisyocode-agent");
+    assert_eq!(launch.args[12], "monitor script");
+    assert_eq!(&launch.args[13..], &spec.args[8..]);
+    assert_eq!(launch.cwd, spec.cwd);
+    assert_eq!(launch.env, spec.env);
+}
+
 /// `wsl.exe -l -q`。標準出力は UTF-16LE のことがある。
 pub fn quiet_distro_query() -> LaunchSpec {
     LaunchSpec {

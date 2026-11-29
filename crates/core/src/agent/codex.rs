@@ -434,7 +434,7 @@ fn start_live(
             message: err.to_string(),
         })?;
     let launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current())?;
-    let rpc = Arc::new(RpcClient::spawn(&launch, WireStyle::Lite)?);
+    let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
         None => {
@@ -453,6 +453,10 @@ fn start_live(
         Ok(v) => v,
         Err(err) => return Err(rpc.failed_start(err)),
     };
+
+    if let Err(err) = rpc.bind_session(&native_id.id) {
+        return Err(rpc.failed_start(err));
+    }
 
     let _ = events.send(AgentEvent::Started {
         native_session_id: native_id.id.clone(),

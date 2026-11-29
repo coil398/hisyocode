@@ -588,10 +588,10 @@ impl LivePanel {
                 return self.fail("このスレッドはアプリから操作できない");
             }
             let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
-            let (params, seq) = hisyocode_core::event_replay::owned_start_params(
-                home, &id, session, permission, &Default::default(), false,
+            let (params, seq, previous) = hisyocode_core::event_replay::owned_restart_params(
+                home, &id, session, permission,
             )?;
-            supervisor.resume_owned(&provider, params, id, seq).map_err(|error| error.to_string())?;
+            supervisor.restart_owned(&provider, params, id, seq, previous.as_deref()).map_err(|error| error.to_string())?;
         }
         self.refresh();
         Ok(())

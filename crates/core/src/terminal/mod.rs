@@ -10,6 +10,8 @@ mod shells;
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::join_args as windows_command_line;
 
 use std::path::{Path, PathBuf};
 
