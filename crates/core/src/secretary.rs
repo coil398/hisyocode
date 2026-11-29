@@ -62,9 +62,7 @@ pub fn home_dir() -> PathBuf {
 pub fn ensure() -> Result<PathBuf, String> {
     let root = home_dir();
     fs::create_dir_all(root.join("memories/journal")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(root.join("skills")).map_err(|e| e.to_string())?;
     fs::create_dir_all(root.join("inbox")).map_err(|e| e.to_string())?;
-    let _ = crate::skills::ensure();
     fs::create_dir_all(root.join("sessions")).map_err(|e| e.to_string())?;
     write_if_absent(&root.join("SOUL.md"), SOUL)?;
     write_if_absent(&root.join("IDENTITY.md"), IDENTITY)?;
@@ -73,7 +71,7 @@ pub fn ensure() -> Result<PathBuf, String> {
     write_if_absent(&root.join("memories/USER.md"), USER)?;
     write_if_absent(&root.join("memories/events.jsonl"), "")?;
     write_if_absent(&root.join("chat.jsonl"), "")?;
-    let _ = crate::pi::seed();
+    crate::pi::ensure()?;
     Ok(root)
 }
 
@@ -209,13 +207,15 @@ pub fn ask(text: String, fleet: String, voice: bool, images: Vec<ShotIn>) -> Res
         spoken = format!("{say}\n{spoken}").trim().into();
     }
     for cmd in parsed.dos {
-        let _ = run_do(&cmd);
+        if let Err(error) = enqueue_do(&cmd) {
+            crate::dlog::err("secretary.enqueue", &error);
+        }
     }
     if let Some(m) = parsed.memory {
-        append_bullet(&root.join("memories/MEMORY.md"), &m, 8000);
+        let _ = append_bullet(&root.join("memories/MEMORY.md"), &m, 8000);
     }
     if let Some(u) = parsed.user {
-        append_bullet(&root.join("memories/USER.md"), &u, 4000);
+        let _ = append_bullet(&root.join("memories/USER.md"), &u, 4000);
     }
     let replied_at = now_ms();
     append_chat(&root, replied_at, "secretary", &spoken, &[])?;
@@ -253,55 +253,22 @@ fn clip_say(s: &str) -> String {
     line.chars().take(80).collect()
 }
 
-fn run_do(cmd: &str) -> Result<(), String> {
-    let cmd = cmd.trim();
-    let agents = crate::scan::last_list();
-    if let Some(rest) = cmd.strip_prefix("send:") {
-        let (id, text) = rest.split_once(':').ok_or("send の型が違う")?;
-        let s = find_agent(&agents, id).ok_or("エージェントがない")?;
-        crate::send::send(crate::send::SendReq {
-            runtime: s.runtime,
-            session_id: s.session_id,
-            cwd: s.cwd,
-            text: text.to_string(),
-            mode: String::new(),
-            client_id: String::new(),
-        })?;
-        return Ok(());
-    }
-    if let Some(rest) = cmd.strip_prefix("permit:") {
-        let (id, action) = rest.split_once(':').ok_or("permit の型が違う")?;
-        let s = find_agent(&agents, id).ok_or("エージェントがない")?;
-        crate::permit::decide(crate::permit::DecideReq {
-            runtime: s.runtime,
-            session_id: s.session_id,
-            cwd: s.cwd,
-            action: action.trim().into(),
-            call_id: s.permit.call_id,
-        })?;
-        return Ok(());
-    }
-    if let Some(id) = cmd.strip_prefix("whip:") {
-        let s = find_agent(&agents, id).ok_or("エージェントがない")?;
-        crate::send::send(crate::send::SendReq {
-            runtime: s.runtime,
-            session_id: s.session_id,
-            cwd: s.cwd,
-            text: "やれ。止まらず続けて。".into(),
-            mode: "now".into(),
-            client_id: String::new(),
-        })?;
-        return Ok(());
-    }
-    Err("知らないコマンド".into())
-}
-
-fn find_agent(agents: &[crate::scan::Agent], key: &str) -> Option<crate::scan::Agent> {
-    let key = key.trim();
-    agents
-        .iter()
-        .find(|s| s.id == key || s.session_id == key || s.name == key)
-        .cloned()
+pub(crate) fn enqueue_do(cmd: &str) -> Result<(), String> {
+    use serde_json::json;
+    let (op, args) = cmd.trim().split_once(':').ok_or("操作タグの型が違う")?;
+    let operation = match op {
+        "send" => {
+            let (id, text) = args.split_once(':').ok_or("send の型が違う")?;
+            json!({"op": op, "id": id.trim(), "text": text})
+        }
+        "permit" => {
+            let (id, action) = args.split_once(':').ok_or("permit の型が違う")?;
+            json!({"op": op, "id": id.trim(), "action": action.trim()})
+        }
+        "whip" => json!({"op": op, "id": args.trim()}),
+        _ => return Err("知らないコマンド".into()),
+    };
+    crate::extra::enqueue_secretary_op(operation)
 }
 
 pub fn note(kind: String, text: String) -> Result<(), String> {
@@ -319,12 +286,10 @@ pub fn note(kind: String, text: String) -> Result<(), String> {
         return Ok(());
     }
     if kind == "user" {
-        append_bullet(&root.join("memories/USER.md"), &text, 4000);
-        return Ok(());
+        return append_bullet(&root.join("memories/USER.md"), &text, 4000);
     }
     if kind == "memory" {
-        append_bullet(&root.join("memories/MEMORY.md"), &text, 8000);
-        return Ok(());
+        return append_bullet(&root.join("memories/MEMORY.md"), &text, 8000);
     }
     let line = format!("{kind}: {text}");
     append_journal(&root, &line)?;
@@ -476,16 +441,16 @@ fn extract_long_term(root: &Path, old: &[ChatLine]) {
         let parsed = split_tags(&raw);
         if let Some(m) = parsed.memory {
             for line in m.lines() {
-                append_bullet(&root.join("memories/MEMORY.md"), line, 8000);
+                let _ = append_bullet(&root.join("memories/MEMORY.md"), line, 8000);
             }
         }
         if let Some(u) = parsed.user {
             for line in u.lines() {
-                append_bullet(&root.join("memories/USER.md"), line, 4000);
+                let _ = append_bullet(&root.join("memories/USER.md"), line, 4000);
             }
         }
         if let Some(s) = parsed.summary {
-            append_bullet(
+            let _ = append_bullet(
                 &root.join("memories/MEMORY.md"),
                 &format!("圧縮 {}: {}", chrono_today(), s.replace('\n', " / ")),
                 8000,
@@ -493,7 +458,7 @@ fn extract_long_term(root: &Path, old: &[ChatLine]) {
         }
         return;
     }
-    append_bullet(
+    let _ = append_bullet(
         &root.join("memories/MEMORY.md"),
         &format!("会話を圧縮した（{}）", chrono_today()),
         8000,
@@ -685,14 +650,25 @@ fn take_tag(raw: &str, name: &str) -> (String, Option<String>) {
     (raw.to_string(), None)
 }
 
-fn append_bullet(path: &Path, line: &str, max: usize) {
+fn append_bullet(path: &Path, line: &str, max: usize) -> Result<(), String> {
+    static MEMORY_WRITE: Mutex<()> = Mutex::new(());
     let line = line.trim();
     if line.is_empty() {
-        return;
+        return Ok(());
     }
-    let existing = fs::read_to_string(path).unwrap_or_default();
-    if existing.lines().any(|l| l.trim_start().trim_start_matches('-').trim() == line) {
-        return;
+    let _guard = MEMORY_WRITE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let existing = match fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    if existing
+        .lines()
+        .any(|l| l.trim_start().trim_start_matches('-').trim() == line)
+    {
+        return Ok(());
     }
     let mut body = existing;
     if !body.ends_with('\n') && !body.is_empty() {
@@ -708,7 +684,7 @@ fn append_bullet(path: &Path, line: &str, max: usize) {
             body = format!("{head}{rest}");
         }
     }
-    let _ = fs::write(path, body);
+    crate::events::save_atomic(path.parent().unwrap(), path, body.as_bytes()).map_err(str::to_owned)
 }
 
 fn append_chat(root: &Path, at: u64, role: &str, text: &str, images: &[String]) -> Result<(), String> {
@@ -944,7 +920,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("u.md");
         // 先頭行自体が max を超えると切り捨てられず丸ごと残る。panic しないことが目的
-        append_bullet(&p, &"日本語の長い行".repeat(500), 4000);
+        append_bullet(&p, &"日本語の長い行".repeat(500), 4000).unwrap();
         let s = fs::read_to_string(&p).unwrap();
         assert!(s.contains("日本語の長い行"));
         let _ = fs::remove_dir_all(&dir);

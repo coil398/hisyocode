@@ -842,6 +842,7 @@ impl RootView {
     pub(super) fn start_desktop_services(&mut self, cx: &mut Context<Self>) {
         self.live = LivePanel::desktop();
         let client = self.live.client();
+        let supervisor = client.supervisor_handle();
         let home = self
             .term_base
             .clone()
@@ -850,6 +851,14 @@ impl RootView {
             let (providers, locations, skills) = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Err(error) = hisyocode_core::pi::seed() {
+                        hisyocode_core::dlog::err("secretary.seed", &error);
+                    }
+                    if let Some(supervisor) = supervisor {
+                        if let Err(error) = hisyocode_core::worker::start_secretary_queue(supervisor) {
+                            hisyocode_core::dlog::err("secretary.queue.start", &error.to_string());
+                        }
+                    }
                     let providers = client.providers();
                     let locations = client.locations();
                     let skills = if extra::get_in(&home).skills {

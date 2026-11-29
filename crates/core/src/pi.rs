@@ -1,7 +1,8 @@
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,71 +10,27 @@ use std::time::{Duration, Instant};
 const HISYOCODE: &str = include_str!("../secretary-agent/hisyocode");
 const SYSTEM: &str = include_str!("../secretary-agent/SYSTEM.md");
 const AGENTS: &str = include_str!("../secretary-agent/AGENTS.md");
-const SKILL_OPS: &str = include_str!("../secretary-agent/skills/ops/SKILL.md");
-const SKILL_MEM: &str = include_str!("../secretary-agent/skills/memory/SKILL.md");
-const SKILL_VOICE: &str = include_str!("../secretary-agent/skills/voice/SKILL.md");
 
 pub fn available() -> bool {
     which("pi")
 }
 
 pub fn seed() -> Result<(), String> {
+    crate::skills::sync_bundled()?;
+    ensure()
+}
+
+pub(crate) fn ensure() -> Result<(), String> {
+    crate::skills::ensure()?;
     let home = crate::secretary::home_dir();
-    for d in [
-        ".pi",
-        "bin",
-        "state",
-        "work",
-        "memories/journal",
-        "skills/hisyocode-ops",
-        "skills/hisyocode-memory",
-        "skills/hisyocode-voice",
-        "skills/hisyocode-extend",
-        "skills/hisyocode-db",
-        "skills/hisyocode-inspect",
-        "skills/hisyocode-guide",
-        "skills/hisyocode-bug",
-    ] {
-        fs::create_dir_all(home.join(d)).map_err(|e| e.to_string())?;
+    for dir in [".pi", "bin", "state", "work", "memories/journal"] {
+        fs::create_dir_all(home.join(dir)).map_err(|error| error.to_string())?;
     }
-    fs::write(home.join(".pi/SYSTEM.md"), SYSTEM).map_err(|e| e.to_string())?;
-    fs::write(home.join("AGENTS.md"), AGENTS).map_err(|e| e.to_string())?;
-    write_if_absent(&home.join("skills/hisyocode-ops/SKILL.md"), SKILL_OPS);
-    write_if_absent(&home.join("skills/hisyocode-memory/SKILL.md"), SKILL_MEM);
-    write_if_absent(&home.join("skills/hisyocode-voice/SKILL.md"), SKILL_VOICE);
-    fs::write(
-        home.join("skills/hisyocode-extend/SKILL.md"),
-        include_str!("../secretary-agent/skills/extend/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        home.join("skills/hisyocode-db/SKILL.md"),
-        include_str!("../secretary-agent/skills/db/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        home.join("skills/hisyocode-inspect/SKILL.md"),
-        include_str!("../secretary-agent/skills/inspect/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    fs::write(
-        home.join("skills/hisyocode-bug/SKILL.md"),
-        include_str!("../secretary-agent/skills/bug/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = fs::create_dir_all(home.join("skills/hisyocode-guide/docs"));
-    fs::write(
-        &home.join("skills/hisyocode-guide/SKILL.md"),
-        include_str!("../secretary-agent/skills/guide/SKILL.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(home.join("skills/hisyocode-guide/docs/使い方.md"));
-    fs::write(
-        home.join("skills/hisyocode-guide/docs/usage.md"),
-        include_str!("../secretary-agent/skills/guide/docs/usage.md"),
-    )
-    .map_err(|e| e.to_string())?;
-    write_bin(&home.join("bin/hisyocode"), HISYOCODE)?;
+    let cli = home.join("bin/hisyocode");
+    write_changed(&cli, HISYOCODE)?;
+    make_executable(&cli)?;
+    write_changed(&home.join(".pi/SYSTEM.md"), SYSTEM)?;
+    write_changed(&home.join("AGENTS.md"), AGENTS)?;
     Ok(())
 }
 
@@ -104,13 +61,48 @@ pub fn write_fleet(agents: &[crate::scan::Agent]) {
             })
         })
         .collect();
-    let _ = fs::write(
-        home.join("state/fleet.json"),
-        serde_json::to_string_pretty(&slim).unwrap_or_else(|_| "[]".into()),
-    );
+    if let Err(error) = save_fleet(&home, &slim) {
+        crate::dlog::err("secretary.fleet", &error);
+    }
     if let Some(repo) = crate::update::repo_path() {
         let _ = fs::write(home.join("state/repo.txt"), repo.to_string_lossy().as_bytes());
     }
+}
+
+pub(crate) fn write_owned_fleet(threads: &[crate::agent::ThreadInfo]) -> Result<(), String> {
+    use crate::agent::SessionStatus;
+    let home = crate::secretary::home_dir();
+    let rows = threads
+        .iter()
+        .filter(|thread| !thread.status.is_exited())
+        .map(|thread| {
+            let status = match thread.status {
+                SessionStatus::Running => "running",
+                SessionStatus::WaitingApproval => "waiting",
+                _ => "idle",
+            };
+            serde_json::json!({
+                "id": thread.thread_id.0,
+                "name": thread.prompt_title.as_deref().unwrap_or(&thread.thread_id.0),
+                "runtime": thread.provider.0,
+                "session": thread.native_session_id,
+                "status": status,
+                "started": thread.started_at_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    save_fleet(&home, &rows)
+}
+
+fn save_fleet(home: &Path, rows: &[Value]) -> Result<(), String> {
+    let dir = home.join("state");
+    let path = dir.join("fleet.json");
+    let bytes = serde_json::to_vec_pretty(rows).map_err(|error| error.to_string())?;
+    if fs::read(&path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    crate::events::save_atomic(&dir, &path, &bytes).map_err(str::to_owned)
 }
 
 pub fn write_issues(rows: &[crate::feedback::FeedbackIssue]) {
@@ -148,10 +140,13 @@ pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<Stri
         return Err("pi がない。npm i -g @mariozechner/pi-coding-agent".into());
     }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    seed()?;
+    ensure()?;
     let home = crate::secretary::home_dir();
-    write_fleet(&crate::scan::last_list());
-    let path = format!("{}:{}", home.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(home.join("bin")).chain(std::env::split_paths(&inherited_path)),
+    )
+    .map_err(|error| error.to_string())?;
     let cont = home.join(".pi/session").exists();
     let mut args: Vec<String> = vec![
         "-p".into(),
@@ -163,6 +158,7 @@ pub fn run(append: &str, user: &str, model: &str, provider: &str) -> Result<Stri
         "--tools".into(),
         "read,write,edit,bash".into(),
     ];
+    args.extend(skill_args(crate::skills::enabled_skill_files()?));
     if cont {
         args.push("--continue".into());
     }
@@ -196,7 +192,7 @@ pub fn provider_flag(id: &str) -> &'static str {
     }
 }
 
-fn spawn(home: &Path, path: &str, args: &[String]) -> Result<String, String> {
+fn spawn(home: &Path, path: &OsStr, args: &[String]) -> Result<String, String> {
     let mut cmd = crate::sys::cmd("pi");
     cmd.args(args)
         .current_dir(home)
@@ -283,18 +279,63 @@ fn text_of(v: &Value) -> String {
     String::new()
 }
 
-fn write_if_absent(path: &Path, body: &str) {
-    if !path.exists() {
-        let _ = fs::write(path, body);
+fn skill_args(paths: Vec<PathBuf>) -> Vec<String> {
+    let mut args = vec!["--no-skills".into()];
+    for path in paths {
+        args.push("--skill".into());
+        args.push(path.to_string_lossy().into_owned());
     }
+    args
 }
 
-fn write_bin(path: &Path, body: &str) -> Result<(), String> {
-    fs::write(path, body).map_err(|e| e.to_string())?;
-    let _ = crate::sys::cmd("chmod").args(["+x", &path.to_string_lossy()]).status();
+fn write_changed(path: &Path, body: &str) -> Result<(), String> {
+    if fs::read(path).is_ok_and(|old| old == body.as_bytes()) {
+        return Ok(());
+    }
+    crate::events::save_atomic(path.parent().unwrap(), path, body.as_bytes()).map_err(str::to_owned)
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .permissions();
+    if permissions.mode() & 0o100 == 0 {
+        permissions.set_mode(permissions.mode() | 0o100);
+        fs::set_permissions(path, permissions).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
 fn which(bin: &str) -> bool {
     crate::sys::has_bin(bin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secretary_pi_passes_explicit_skill_file_arguments() {
+        let args = skill_args(vec![
+            PathBuf::from("home with spaces/skills/hisyocode-ops/SKILL.md"),
+            PathBuf::from("home with spaces/skills/my-skill/SKILL.md"),
+        ]);
+        assert_eq!(
+            args,
+            [
+                "--no-skills",
+                "--skill",
+                "home with spaces/skills/hisyocode-ops/SKILL.md",
+                "--skill",
+                "home with spaces/skills/my-skill/SKILL.md",
+            ]
+        );
+    }
 }
