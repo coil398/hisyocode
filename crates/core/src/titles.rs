@@ -22,7 +22,7 @@ pub fn suggest(session: &Session) -> Option<String> {
     from_prompt(text)
 }
 
-pub(crate) fn from_prompt(text: &str) -> Option<String> {
+pub fn from_prompt(text: &str) -> Option<String> {
     let collapsed: String = text
         .split_whitespace()
         .collect::<Vec<_>>()

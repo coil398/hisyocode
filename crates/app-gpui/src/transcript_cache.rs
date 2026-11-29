@@ -191,7 +191,7 @@ impl MarkdownCache {
     }
 }
 
-fn build(source: Arc<str>) -> Arc<Message> {
+pub(crate) fn build(source: Arc<str>) -> Arc<Message> {
     let _span = crate::ui_diagnostics::span("markdown.parse");
     let document = transcript_markdown::parse(&source);
     Arc::new(Message { source, document })
