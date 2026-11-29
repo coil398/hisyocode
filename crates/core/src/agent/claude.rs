@@ -412,21 +412,8 @@ pub(crate) fn native_turns(
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できない".into());
     }
-    let projects = match location {
-        Location::Native => {
-            let config = if home == crate::sys::home_dir() {
-                env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
-            } else {
-                None
-            };
-            config.unwrap_or_else(|| home.join(".claude")).join("projects")
-        }
-        Location::Wsl { distro } => {
-            let linux_home = super::location::wsl_home(distro).map_err(|err| err.to_string())?;
-            let unc = super::location::wsl_unc(&linux_home, distro).map_err(|err| err.to_string())?;
-            PathBuf::from(unc).join(".claude/projects")
-        }
-    };
+    let projects = crate::provider_paths::ProviderPaths::resolve(home, location)
+        .map_err(|err| err.to_string())?.claude().join("projects");
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
     let path = transcript_path(&projects, Some(&normalized), native_id)

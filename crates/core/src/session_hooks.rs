@@ -75,19 +75,17 @@ impl Reader {
         cwd: Option<&Path>,
     ) -> Vec<Hook> {
         let _span = crate::dlog::slow("session_hooks.read");
-        let (home, cwd, system) = match location {
+        let Ok(paths) = crate::provider_paths::ProviderPaths::resolve(&crate::sys::home_dir(), location) else {
+            return Vec::new();
+        };
+        let (cwd, system) = match location {
             Location::Native => (
-                crate::sys::home_dir(),
                 cwd.filter(|path| path.is_absolute()).map(Path::to_owned),
                 system_directory(provider),
             ),
             Location::Wsl { distro } => {
                 let as_host_path =
                     |path: &str| location::wsl_unc(path, distro).ok().map(PathBuf::from);
-                let home = location::wsl_home(distro)
-                    .ok()
-                    .and_then(|home| as_host_path(&home));
-                let Some(home) = home else { return Vec::new() };
                 let cwd = cwd
                     .and_then(|path| {
                         location::location_cwd(&path.to_string_lossy(), location, HostOs::current())
@@ -95,19 +93,17 @@ impl Reader {
                     })
                     .and_then(|path| as_host_path(&path));
                 let system = linux_system_directory(provider).and_then(as_host_path);
-                (home, cwd, system)
+                (cwd, system)
             }
         };
-        let user_override = match (location, provider) {
-            (Location::Native, Provider::Claude) => std::env::var_os("CLAUDE_CONFIG_DIR"),
-            (Location::Native, Provider::Codex) => std::env::var_os("CODEX_HOME"),
+        let user_override = match provider {
+            Provider::Claude => Some(paths.claude().to_owned()),
+            Provider::Codex => Some(paths.codex().to_owned()),
             _ => None,
-        }
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+        };
         let hooks = self.read_sources(
             provider,
-            &home,
+            &paths.home,
             cwd.as_deref(),
             system.as_deref(),
             user_override,

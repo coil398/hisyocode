@@ -347,6 +347,7 @@ struct Monitor {
     directories: HashSet<PathBuf>,
     missing: HashSet<PathBuf>,
     coverage: HashMap<ScanRoot, bool>,
+    targets: HashMap<ScanRoot, HashMap<PathBuf, PathBuf>>,
     fallback: HashSet<PathBuf>,
 }
 
@@ -360,6 +361,7 @@ impl Monitor {
             directories: HashSet::new(),
             missing: HashSet::new(),
             coverage: HashMap::new(),
+            targets: HashMap::new(),
             fallback: HashSet::new(),
         }
     }
@@ -387,6 +389,7 @@ impl Monitor {
             true
         });
         self.coverage.retain(|root, _| roots.contains(root));
+        self.targets.retain(|root, _| roots.contains(root));
         if let Some(watcher) = &mut self.watcher {
             let parents: HashSet<_> = self
                 .missing
@@ -395,7 +398,7 @@ impl Monitor {
                 .collect();
             self.directories.retain(|path| {
                 if parents.contains(path.as_path())
-                    || roots.iter().any(|root| path.starts_with(&root.path))
+                    || self.targets.values().any(|targets| targets.contains_key(path))
                 {
                     return true;
                 }
@@ -449,45 +452,64 @@ impl Monitor {
         let Some(watcher) = &mut self.watcher else {
             return false;
         };
+        let path = if root.kind == "opencode-file" {
+            root.path.parent().unwrap_or(path)
+        } else {
+            path
+        };
         let base_depth = path
             .strip_prefix(&root.path)
             .map_or(0, |part| part.components().count());
         let max_depth = match root.kind.as_str() {
             "sai-runs" => scan::MAX_DEPTH + 8,
             "owned-events" => usize::MAX,
-            "claude-status" => 0,
-            "opencode-db" => scan::MAX_DEPTH + 1, // project/data から MAX_DEPTH
+            "claude-status" | "opencode-file" => 0,
+            "opencode-db" | "opencode-storage" => scan::MAX_DEPTH + 1, // project/data から MAX_DEPTH
             _ => scan::MAX_DEPTH,
         };
+        let targets = self.targets.entry(root.clone()).or_default();
+        if path == root.path || root.kind == "opencode-file" {
+            targets.clear();
+        }
         let mut covered = true;
-        let walk = WalkDir::new(path).max_depth(max_depth.saturating_sub(base_depth));
+        let mut visited = HashMap::new();
+        let walk = WalkDir::new(path)
+            .max_depth(max_depth.saturating_sub(base_depth))
+            .follow_links(root.is_provider())
+            .sort_by(|a, b| a.path_is_symlink().cmp(&b.path_is_symlink()).then_with(|| a.file_name().cmp(b.file_name())));
         for entry in walk.into_iter().filter_entry(|entry| {
-            entry.depth() == 0 || entry.file_type().is_dir() && watchable_dir(root, entry.path())
+            entry.file_type().is_dir()
+                && (entry.depth() == 0 || watchable_dir(root, entry.path()))
+                && scan::visit_session_dir(entry.path(), entry.depth(), &mut visited)
         }) {
             let entry = match entry {
                 Ok(entry) => entry,
+                Err(error) if error.loop_ancestor().is_some() => continue,
                 Err(error) => {
                     crate::dlog::err("watch.walk", &error.to_string());
                     covered = false;
                     continue;
                 }
             };
-            if self.directories.contains(entry.path()) {
-                continue;
-            }
-            if self.directories.len() == MAX_WATCHES {
-                crate::dlog::kv("watch.capped", &[("r", &root.path.to_string_lossy())]);
-                return false;
-            }
-            match watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    self.directories.insert(entry.into_path());
+            let logical = entry.into_path();
+            let target = std::fs::canonicalize(&logical).unwrap_or_else(|_| logical.clone());
+            if !self.directories.contains(&target) {
+                if self.directories.len() == MAX_WATCHES {
+                    crate::dlog::kv("watch.capped", &[("r", &root.path.to_string_lossy())]);
+                    return false;
                 }
-                Err(error) => {
-                    crate::dlog::err("watch.register", &error.to_string());
-                    covered = false;
+                match watcher.watch(&target, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        self.directories.insert(target.clone());
+                    }
+                    Err(error) => {
+                        crate::dlog::err("watch.register", &error.to_string());
+                        covered = false;
+                        continue;
+                    }
                 }
             }
+            targets.entry(target).or_insert(logical);
         }
         covered
     }
@@ -513,14 +535,64 @@ impl Monitor {
         }
         let mut matched = false;
         for path in &event.paths {
-            // OS によって remove/rename の path にファイル種別が付かない。
-            let removed_dir = topology && self.directories.contains(path) && !path.is_dir();
-            let removed_sai = removed_dir
-                && self
-                    .directories
-                    .iter()
-                    .any(|dir| dir.starts_with(path) && in_sai(dir));
-            if removed_dir {
+            for root in roots {
+                if self.fallback.contains(&root.path) {
+                    continue;
+                }
+                let targets = self.targets.get(root);
+                let logical = path.parent().zip(path.file_name())
+                    .and_then(|(parent, name)| {
+                        Some(targets?.get(parent)?.join(name))
+                    })
+                    .or_else(|| targets?.get(path).cloned())
+                    .or_else(|| path.starts_with(&root.path).then(|| path.clone()));
+                let Some(logical) = logical else { continue };
+                let known_dir = topology && targets.is_some_and(|targets| {
+                    targets.contains_key(path) || targets.values().any(|dir| *dir == logical)
+                });
+                let removed_dir = known_dir && !logical.is_dir();
+                let new_dir = topology && !known_dir
+                    && watchable_dir(root, &logical) && logical.is_dir();
+                let alias = (new_dir || known_dir && !removed_dir)
+                    && std::fs::symlink_metadata(&logical).is_ok_and(|meta| meta.is_symlink());
+                let retargeted = alias && known_dir && logical.canonicalize().ok().is_some_and(|target| {
+                    targets.is_some_and(|targets| !targets.contains_key(&target))
+                });
+                let removed_sai = removed_dir && targets.is_some_and(|targets| {
+                    targets.values().any(|dir| dir.starts_with(&logical) && in_sai(dir))
+                });
+                if removed_dir {
+                    if let Some(targets) = self.targets.get_mut(root) {
+                        targets.retain(|target, dir| !target.starts_with(path) && !dir.starts_with(&logical));
+                    }
+                    self.coverage.remove(root);
+                }
+                // Resolve a new directory alias against the full tree so a symlink
+                // to an ancestor does not create extra watches.
+                let registration = if alias {
+                    &root.path
+                } else {
+                    &logical
+                };
+                if (new_dir || retargeted) && !self.register(root, registration) {
+                    self.coverage.insert(root.clone(), false);
+                    self.fallback.insert(root.path.clone());
+                    crate::dlog::kv("watch.fallback", &[("r", &root.path.to_string_lossy())]);
+                    continue;
+                }
+                let directory_may_contain_sessions = root.kind != "sai-runs"
+                    || removed_sai
+                    || new_dir && self.targets.get(root).is_some_and(|targets| {
+                        targets.values().any(|dir| dir.starts_with(&logical) && in_sai(dir))
+                    });
+                if ((new_dir || removed_dir || retargeted) && directory_may_contain_sessions)
+                    || session_file(root, &logical)
+                {
+                    changed.insert(root.path.clone());
+                    matched = true;
+                }
+            }
+            if topology && self.directories.contains(path) && !path.is_dir() {
                 if let Some(watcher) = &mut self.watcher {
                     self.directories.retain(|dir| {
                         if dir.starts_with(path) {
@@ -529,36 +601,6 @@ impl Monitor {
                         }
                         true
                     });
-                }
-                self.coverage.retain(|root, _| !root.path.starts_with(path));
-            }
-            for root in roots.iter().filter(|root| path.starts_with(&root.path)) {
-                if self.fallback.contains(&root.path) {
-                    continue;
-                }
-                let new_dir = topology
-                    && !removed_dir
-                    && !self.directories.contains(path)
-                    && watchable_dir(root, path)
-                    && path.is_dir();
-                if new_dir && !self.register(root, path) {
-                    self.coverage.insert(root.clone(), false);
-                    self.fallback.insert(root.path.clone());
-                    crate::dlog::kv("watch.fallback", &[("r", &root.path.to_string_lossy())]);
-                    continue;
-                }
-                let directory_may_contain_sessions = root.kind != "sai-runs"
-                    || removed_sai
-                    || new_dir
-                        && self
-                            .directories
-                            .iter()
-                            .any(|dir| dir.starts_with(path) && in_sai(dir));
-                if (new_dir || removed_dir) && directory_may_contain_sessions
-                    || session_file(root, path)
-                {
-                    changed.insert(root.path.clone());
-                    matched = true;
                 }
             }
         }
@@ -572,7 +614,12 @@ impl Monitor {
                 || error
                     .paths
                     .iter()
-                    .any(|path| path.starts_with(&root.path) || root.path.starts_with(path))
+                    .any(|path| {
+                        path.starts_with(&root.path) || root.path.starts_with(path)
+                            || self.targets.get(root).is_some_and(|targets| {
+                                targets.keys().any(|target| path.starts_with(target) || target.starts_with(path))
+                            })
+                    })
             {
                 self.coverage.insert(root.clone(), false);
                 self.fallback.insert(root.path.clone());
@@ -602,7 +649,7 @@ fn in_sai(path: &Path) -> bool {
 }
 
 fn watchable_dir(root: &ScanRoot, path: &Path) -> bool {
-    if root.kind == "claude-status" {
+    if matches!(root.kind.as_str(), "claude-status" | "opencode-file") {
         return false;
     }
     let name = path
@@ -646,6 +693,8 @@ fn session_file(root: &ScanRoot, path: &Path) -> bool {
             && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.parse::<u32>().is_ok()),
         "owned-events" => jsonl || name.ends_with(".meta.json"),
         "opencode-db" => jsonl || json || sqlite,
+        "opencode-storage" => jsonl || json,
+        "opencode-file" => path == root.path || path == scan::wal_path(&root.path),
         "devin-db" => matches!(name, "sessions.db" | "sessions.db-wal"),
         "agy-db" => matches!(name, "conversation_summaries.db" | "conversation_summaries.db-wal"),
         "sqlite-walk" => sqlite,
@@ -716,7 +765,7 @@ mod tests {
         };
         assert!(monitor.register(&root, &root.path));
         for path in ["", "ok", "ok/sub", "repo/.sai", "repo/.sai/runs"] {
-            assert!(monitor.directories.contains(&home.0.join(path)));
+            assert!(monitor.directories.contains(&home.0.join(path).canonicalize().unwrap()));
         }
         for path in ["node_modules", "repo/.git", "repo/src"] {
             assert!(!monitor.directories.contains(&home.0.join(path)));
@@ -760,6 +809,54 @@ mod tests {
             scanned.recv_timeout(Duration::from_secs(3)),
             Err(RecvTimeoutError::Timeout),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_watch_rescans_when_a_link_target_changes() {
+        use std::os::unix::fs::symlink;
+        let home = TestHome::new();
+        let root = home.0.join(".codex/sessions");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        symlink(outside.path(), root.join("linked")).unwrap();
+        symlink(&root, outside.path().join("cycle")).unwrap();
+        let (scans, scanned) = mpsc::channel();
+        let _watcher = spawn(home.0.clone(), false, move |_, changed, _| {
+            if scans.send(changed.clone()).is_ok() { Continue(None) } else { Break(()) }
+        });
+        assert!(scanned.recv_timeout(Duration::from_secs(5)).unwrap().contains(&root));
+        std::fs::write(outside.path().join("rollout.jsonl"), "{}\n").unwrap();
+        let expected = HashSet::from([root.clone()]);
+        assert_eq!(scanned.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
+        let next = tempfile::tempdir().unwrap();
+        let replacement = home.0.join("replacement");
+        symlink(next.path(), &replacement).unwrap();
+        std::fs::rename(replacement, root.join("linked")).unwrap();
+        assert_eq!(scanned.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
+        std::fs::write(next.path().join("rollout.jsonl"), "{}\n").unwrap();
+        assert_eq!(scanned.recv_timeout(Duration::from_secs(5)).unwrap(), expected);
+    }
+
+    #[test]
+    fn opencode_watch_matches_only_the_configured_database_and_its_wal() {
+        let home = TestHome::new();
+        let root = ScanRoot {
+            path: home.0.join("custom.sqlite"),
+            runtime: "opencode".into(),
+            kind: "opencode-file".into(),
+        };
+        std::fs::create_dir_all(&home.0).unwrap();
+        std::fs::write(&root.path, "fixture").unwrap();
+        let mut monitor = Monitor::new(RecommendedWatcher::new(|_| {}, notify::Config::default()));
+        assert!(monitor.register(&root, &root.path));
+        let mut changed = HashSet::new();
+        let wal = scan::wal_path(&root.path);
+        let event = Event::new(EventKind::Any)
+            .add_path(wal.parent().unwrap().canonicalize().unwrap().join(wal.file_name().unwrap()));
+        assert!(monitor.change(std::slice::from_ref(&root), event, &mut changed));
+        assert_eq!(changed, HashSet::from([root.clone().path]));
+        assert!(!session_file(&root, &home.0.join("opencode.db-wal")));
     }
 
     fn write_claude_log(path: &Path, id: &str) {

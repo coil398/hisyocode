@@ -268,6 +268,17 @@ pub fn save_plugin_settings(
     enabled: bool,
     mode: Option<String>,
 ) -> Result<Vec<Plugin>, String> {
+    save_plugin_settings_at(id, model, effort, enabled, mode, &crate::agent::location::Location::Native)
+}
+
+pub fn save_plugin_settings_at(
+    id: &str,
+    model: Option<String>,
+    effort: Option<String>,
+    enabled: bool,
+    mode: Option<String>,
+    location: &crate::agent::location::Location,
+) -> Result<Vec<Plugin>, String> {
     let home = crate::sys::home_dir();
     let mut cfg = load_config(&home);
     cfg.plugins.insert(
@@ -282,10 +293,10 @@ pub fn save_plugin_settings(
     if !enabled {
         cfg.disabled.push(id.to_string());
     }
-    save_config(&home, &cfg)?;
-    if let Some(m) = mode.as_ref().filter(|s| !s.is_empty()) {
-        let _ = crate::permit::apply_mode(id, m);
+    if let Some(m) = mode.as_deref() {
+        crate::permit::apply_mode_at(id, m, location)?;
     }
+    save_config(&home, &cfg)?;
     Ok(load(&home))
 }
 

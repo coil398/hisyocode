@@ -51,19 +51,8 @@ pub(super) fn finish_owned_thread(home: &Path, id: &str, mut session: Session) -
     if session.agent == AgentKind::OpenCode && session.id.0 != id
         && session.turns.iter().any(|turn| turn.usage.is_none())
     {
-        use hisyocode_core::agent::location::Location;
-        let data_home = match session.location.as_ref() {
-            Some(Location::Wsl { distro }) => hisyocode_core::agent::location::wsl_home(distro).ok().map(|home| {
-                std::path::PathBuf::from(format!(r"\\wsl.localhost\{}", distro))
-                    .join(home.trim_start_matches('/')).join(".local/share")
-            }),
-            _ => Some(std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty())
-                .map(std::path::PathBuf::from).unwrap_or_else(|| home.join(".local/share"))),
-        };
-        if let Some(path) = data_home.map(|base| base.join("opencode/opencode.db")).filter(|path| path.is_file()) {
-            if let Err(error) = hisyocode_core::scan::read_opencode_usage(&path, &mut session) {
-                hisyocode_core::dlog::err("app.owned.opencode-usage", &format!("thread={id} {error}"));
-            }
+        if let Err(error) = hisyocode_core::scan::complete_opencode_usage(home, &mut session) {
+            hisyocode_core::dlog::err("app.owned.opencode-usage", &format!("thread={id} {error}"));
         }
     }
     let reconnectable = session.id.0 != id && session.cwd.is_some()

@@ -845,26 +845,69 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
     if home.as_os_str().is_empty() {
         return vec![];
     }
+    use crate::provider_paths::ProviderPaths;
+
     let mut roots = Vec::new();
+    let native = ProviderPaths::native(home);
     #[cfg(windows)]
-    let wsl = wsl_homes();
+    let (distros, wsl_homes) = wsl_homes();
+    #[cfg(windows)]
+    let wsl: Vec<_> = distros.iter().filter_map(|distro| {
+        let location = crate::agent::location::Location::Wsl { distro: distro.clone() };
+        ProviderPaths::resolve(home, &location).ok()
+    }).collect();
     for plugin in crate::plugins::load(home) {
         if !plugin.enabled {
             continue;
         }
+        let mut add = |path: PathBuf, kind: &str| {
+            roots.push(ScanRoot {
+                path: std::path::absolute(&path).unwrap_or(path),
+                runtime: plugin.id.clone(),
+                kind: kind.into(),
+            });
+        };
         for spec in &plugin.roots {
-            let mut add = |path: PathBuf| {
-                roots.push(ScanRoot {
-                    path: std::path::absolute(&path).unwrap_or(path),
-                    runtime: plugin.id.clone(),
-                    kind: plugin.kind.clone(),
-                });
-            };
-            add(crate::plugins::expand_root(home, spec));
-            #[cfg(windows)]
-            for wh in &wsl {
-                if let Some(dir) = crate::agent::location::under_home(&wh.to_string_lossy(), spec) {
-                    add(PathBuf::from(dir));
+            match (plugin.id.as_str(), spec.as_str()) {
+                ("claude", "~/.claude/projects") => {
+                    add(native.claude().join("projects"), &plugin.kind);
+                    #[cfg(windows)]
+                    for paths in &wsl {
+                        add(paths.claude().join("projects"), &plugin.kind);
+                    }
+                }
+                ("codex", "~/.codex/sessions") => {
+                    add(native.codex().join("sessions"), &plugin.kind);
+                    #[cfg(windows)]
+                    for paths in &wsl {
+                        add(paths.codex().join("sessions"), &plugin.kind);
+                    }
+                }
+                ("opencode", "~/.local/share/opencode") if plugin.kind == "opencode-db" => {
+                    #[cfg(windows)]
+                    let all = std::iter::once(&native).chain(&wsl);
+                    #[cfg(not(windows))]
+                    let all = std::iter::once(&native);
+                    for paths in all {
+                        add(paths.opencode_data().to_owned(), "opencode-storage");
+                        for path in paths.opencode_databases() {
+                            add(path, "opencode-file");
+                        }
+                    }
+                }
+                _ => {
+                    let kind = if plugin.id == "opencode" && spec == "~/.opencode" && plugin.kind == "opencode-db" {
+                        "opencode-storage"
+                    } else {
+                        &plugin.kind
+                    };
+                    add(crate::plugins::expand_root(home, spec), kind);
+                    #[cfg(windows)]
+                    for wh in &wsl_homes {
+                        if let Some(dir) = crate::agent::location::under_home(&wh.to_string_lossy(), spec) {
+                            add(PathBuf::from(dir), kind);
+                        }
+                    }
                 }
             }
         }
@@ -882,9 +925,11 @@ fn claude_status_dir(root: &ScanRoot) -> Option<PathBuf> {
     if root.runtime != "claude" {
         return None;
     }
-    root.path
-        .ancestors()
-        .find(|path| path.file_name().is_some_and(|name| name == ".claude"))
+    if root.path.ends_with("projects") {
+        return root.path.parent().map(|path| path.join("sessions"));
+    }
+    root.path.ancestors()
+        .find(|path| path.ends_with(".claude"))
         .map(|path| path.join("sessions"))
 }
 
@@ -1230,7 +1275,16 @@ fn collect_root(root: &ScanRoot, now: u128, budget: &mut usize) -> ScannedRoot {
     result.agents = match root.kind.as_str() {
         "jsonl" | "mixed" | "cursor" => scan_jsonl(path, runtime, now, budget, files),
         "json-dir" | "hisyocode-agents" => scan_json_dir(path, runtime, now, budget, files),
-        "opencode-db" => scan_opencode(path, now, budget, files, dbs),
+        "opencode-db" => {
+            let mut agents = scan_sqlite_walk(path.clone(), runtime, now, budget, dbs);
+            agents.extend(scan_opencode_storage(path, now, budget, files));
+            agents
+        }
+        "opencode-storage" => scan_opencode_storage(path, now, budget, files),
+        "opencode-file" => {
+            let cand = db_candidate(path, now);
+            scan_database_candidates(cand, runtime, now, budget, dbs, true)
+        }
         "devin-db" => scan_devin(path, now, dbs),
         "agy-db" => agy_scan::collect(&path, now),
         "sai-runs" => take_cached_or_parse(
@@ -1463,7 +1517,7 @@ fn warn_push(msg: String) {
 
 // WAL が異常に育っている=チェックポイントが滞っている可能性。
 fn wal_note(db: &Path) {
-    let Ok(m) = fs::metadata(db.with_extension("db-wal")) else {
+    let Ok(m) = fs::metadata(wal_path(db)) else {
         return;
     };
     const WAL_WARN: u64 = 512 * 1024 * 1024;
@@ -1553,7 +1607,7 @@ pub(crate) fn skip_dir(name: &str) -> bool {
 
 // Windows: WSL distro のホーム UNC (\\wsl.localhost\<distro>\home\<user>) を列挙
 #[cfg(windows)]
-fn wsl_homes() -> Vec<PathBuf> {
+fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
     let mut distros = Vec::new();
     for base in [r"\\wsl.localhost", r"\\wsl$"] {
         if let Ok(rd) = fs::read_dir(base) {
@@ -1595,6 +1649,8 @@ fn wsl_homes() -> Vec<PathBuf> {
             }
         }
     }
+    distros.sort_unstable();
+    distros.dedup();
     out.sort_unstable();
     out.dedup();
     crate::dlog::kv(
@@ -1604,7 +1660,7 @@ fn wsl_homes() -> Vec<PathBuf> {
             ("homes", &out.len().to_string()),
         ],
     );
-    out
+    (distros, out)
 }
 
 /// sai の run.json 探索。<dir>/.sai/runs/<id>/run.json を探す。
@@ -1614,8 +1670,9 @@ fn wsl_homes() -> Vec<PathBuf> {
 fn walk_sai_runs(root: &Path, now: u128) -> Vec<Cand> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = HashMap::new();
     while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_DEPTH + 4 {
+        if depth > MAX_DEPTH + 4 || !visit_session_dir(&dir, depth, &mut visited) {
             continue;
         }
         if dir.file_name().and_then(|n| n.to_str()) == Some(".sai") {
@@ -1629,16 +1686,19 @@ fn walk_sai_runs(root: &Path, now: u128) -> Vec<Cand> {
         for e in rd.flatten() {
             let name = e.file_name();
             let name = name.to_str().unwrap_or("");
-            let ft = e.file_type().map(|t| (t.is_dir(), t.is_file())).unwrap_or_default();
+            let path = e.path();
+            let ft = e.file_type().and_then(|kind| {
+                if kind.is_symlink() { fs::metadata(&path).map(|meta| meta.file_type()) } else { Ok(kind) }
+            }).map(|kind| (kind.is_dir(), kind.is_file())).unwrap_or_default();
             if name == ".git" && ft.0 || name == ".sai" && ft.0 {
                 boundary = true;
                 if name == ".sai" {
-                    collect_sai_run_jsons(&e.path(), now, &mut out);
+                    collect_sai_run_jsons(&path, now, &mut out);
                 }
             } else if name == ".git" && ft.1 {
                 boundary = true;
             } else if ft.0 && !name.starts_with('.') && !skip_dir(name) {
-                subs.push(e.path());
+                subs.push(path);
             }
         }
         if boundary {
@@ -1691,6 +1751,20 @@ enum FileKind {
     SaiRun,
 }
 
+pub(crate) fn visit_session_dir(
+    path: &Path,
+    depth: usize,
+    visited: &mut HashMap<PathBuf, usize>,
+) -> bool {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let shortest = visited.entry(canonical).or_insert(usize::MAX);
+    if depth >= *shortest {
+        return false;
+    }
+    *shortest = depth;
+    true
+}
+
 fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
     if !root.exists() {
         return vec![];
@@ -1702,28 +1776,34 @@ fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
     } else {
         MAX_DEPTH
     };
+    let mut visited = HashMap::new();
     let walker = WalkDir::new(root)
         .max_depth(depth)
-        .follow_links(false)
+        .follow_links(true)
+        .sort_by(|a, b| a.path_is_symlink().cmp(&b.path_is_symlink()).then_with(|| a.file_name().cmp(b.file_name())))
         .into_iter()
         .filter_entry(|e| {
-            if e.depth() > 0 && e.file_type().is_dir() {
+            if e.file_type().is_dir() {
+                if e.depth() == 0 {
+                    return visit_session_dir(e.path(), e.depth(), &mut visited);
+                }
                 let name = e.file_name().to_str().unwrap_or("");
                 // sai 探索では .sai 以外の隠し dir は入らない(9P/ネットワーク経由でも軽くする)
                 if matches!(kind, FileKind::SaiRun) && name.starts_with('.') && name != ".sai" {
                     return false;
                 }
-                !skip_dir(name)
+                !skip_dir(name) && visit_session_dir(e.path(), e.depth(), &mut visited)
             } else {
                 true
             }
         });
     let mut logged_err = false;
+    let mut seen_files = HashSet::new();
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                if !logged_err {
+                if !logged_err && e.loop_ancestor().is_none() {
                     logged_err = true;
                     crate::dlog::kv(
                         "walk.err",
@@ -1734,7 +1814,7 @@ fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
             }
         };
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_file() {
             continue;
         }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1778,7 +1858,9 @@ fn walk_files(root: &Path, kind: FileKind, now: u128) -> Vec<Cand> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        if now.saturating_sub(modified) > walk_ms() {
+        if now.saturating_sub(modified) > walk_ms()
+            || !seen_files.insert(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
+        {
             continue;
         }
         out.push(Cand {
@@ -2142,8 +2224,8 @@ fn link_logged_parents(agents: &mut [Agent]) {
             let p = Path::new(path);
             let wal = match p.extension().and_then(|ext| ext.to_str()) {
                 Some("jsonl") => None,
-                Some("db") if matches!(parent.runtime.as_str(), "agy" | "opencode") =>
-                    file_stamp(&p.with_extension("db-wal")),
+                _ if parent.runtime == "opencode" => file_stamp(&wal_path(p)),
+                Some("db") if parent.runtime == "agy" => file_stamp(&wal_path(p)),
                 _ => return None,
             };
             Some(EvidenceSource { path: path.clone(), file: file_stamp(p)?, wal })
@@ -2573,13 +2655,35 @@ fn scan_sqlite_walk(
     budget: &mut usize,
     seen: &mut HashSet<String>,
 ) -> Vec<Agent> {
+    scan_database_candidates(walk_files(&root, FileKind::Db, now), runtime, now, budget, seen, false)
+}
+
+fn db_candidate(path: PathBuf, now: u128) -> Option<Cand> {
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let wal_mtime = fs::metadata(wal_path(&path)).ok().and_then(|meta| meta.modified().ok());
+    let recent = meta.modified().ok().max(wal_mtime)?;
+    let mtime = recent.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    (now.saturating_sub(mtime) <= walk_ms()).then_some(Cand { path, mtime, len: meta.len() })
+}
+
+fn scan_database_candidates(
+    candidates: impl IntoIterator<Item = Cand>,
+    runtime: &str,
+    now: u128,
+    budget: &mut usize,
+    seen: &mut HashSet<String>,
+    opencode_file: bool,
+) -> Vec<Agent> {
     let mut out = Vec::new();
-    for c in walk_files(&root, FileKind::Db, now) {
+    for c in candidates {
         let key = c.path.to_string_lossy().into_owned();
         seen.insert(key.clone());
         wal_note(&c.path);
         // WAL モードでは書き込みは -wal に行き本体の mtime は checkpoint まで動かない
-        let wal_mtime = fs::metadata(c.path.with_extension("db-wal"))
+        let wal_mtime = fs::metadata(wal_path(&c.path))
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -2610,7 +2714,7 @@ fn scan_sqlite_walk(
         }
         *budget = budget.saturating_sub(1);
         let name = c.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let mut agents = if name == "opencode.db" {
+        let mut agents = if opencode_file || name == "opencode.db" {
             scan_opencode_db(&c.path, now).unwrap_or_default()
         } else if let Some(mut agent) = scan_cursor_store(&c.path, runtime, c.mtime, now) {
             agent.runtime = runtime.into();
@@ -2671,15 +2775,13 @@ fn scan_json_dir(
     )
 }
 
-fn scan_opencode(
+fn scan_opencode_storage(
     root: PathBuf,
     now: u128,
     budget: &mut usize,
     seen_files: &mut HashSet<String>,
-    seen_dbs: &mut HashSet<String>,
 ) -> Vec<Agent> {
-    let mut out = scan_sqlite_walk(root.clone(), "opencode", now, budget, seen_dbs);
-    out.extend(scan_jsonl(root.join("project"), "opencode", now, budget, seen_files));
+    let mut out = scan_jsonl(root.join("project"), "opencode", now, budget, seen_files);
     out.extend(scan_json_dir(root.join("project"), "opencode", now, budget, seen_files));
     out.extend(scan_json_dir(root.join("data"), "opencode", now, budget, seen_files));
     out
@@ -2835,7 +2937,7 @@ fn is_unc_scan_db(path: &Path) -> bool {
         .is_some_and(|(server, share)| !matches!(server, "" | "." | "?") && !share.is_empty())
 }
 
-fn wal_path(path: &Path) -> PathBuf {
+pub(crate) fn wal_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push("-wal");
     name.into()
@@ -3919,6 +4021,30 @@ fn opencode_message_usage(message: &Value) -> Option<TokenUsage> {
     })
 }
 
+/// Read omitted usage from the OpenCode database for the session's location.
+pub fn complete_opencode_usage(home: &Path, session: &mut crate::session::Session) -> Result<(), String> {
+    use crate::agent::location::Location;
+    let location = session.location.as_ref().unwrap_or(&Location::Native);
+    let paths = crate::provider_paths::ProviderPaths::resolve(home, location)
+        .map_err(|error| error.to_string())?;
+    let needs_usage = |session: &crate::session::Session| {
+        session.turns.iter().filter(|turn| turn.usage.is_none()).count()
+    };
+    let missing = needs_usage(session);
+    let mut error = None;
+    for path in paths.opencode_databases().into_iter().filter(|path| path.is_file()) {
+        match read_opencode_usage(&path, session) {
+            Ok(()) if needs_usage(session) < missing => return Ok(()),
+            Ok(()) => {}
+            Err(err) => error = Some(err.to_string()),
+        }
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Fill usage omitted by ACP from messages for a single owned OpenCode session.
 pub fn read_opencode_usage(path: &Path, session: &mut crate::session::Session) -> rusqlite::Result<()> {
     let db = open_scan_db(path)?;
@@ -4395,14 +4521,15 @@ fn parse_toml_model(raw: &str) -> String {
     String::new()
 }
 
-fn codex_config_model() -> String {
-    static C: OnceLock<String> = OnceLock::new();
-    C.get_or_init(|| {
-        let home = crate::sys::home_dir();
-        let raw = fs::read_to_string(PathBuf::from(home).join(".codex/config.toml")).unwrap_or_default();
-        parse_toml_model(&raw)
-    })
-    .clone()
+fn codex_config_model(session_path: &Path) -> String {
+    use crate::agent::location::{self, Location};
+    let location = location::unc_linux(&session_path.to_string_lossy())
+        .map_or(Location::Native, |(distro, _)| Location::Wsl { distro });
+    let home = crate::sys::home_dir();
+    crate::provider_paths::ProviderPaths::resolve(&home, &location)
+        .ok()
+        .and_then(|paths| fs::read_to_string(paths.codex().join("config.toml")).ok())
+        .map_or_else(String::new, |raw| parse_toml_model(&raw))
 }
 
 fn json_num(v: Option<&Value>) -> u64 {
@@ -6133,7 +6260,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     }
     token_stats.fill();
     if model.is_empty() && runtime == "codex" {
-        model = codex_config_model();
+        model = codex_config_model(path);
     }
     if full {
         if logs.len() > 200 {
@@ -7632,6 +7759,25 @@ pub(crate) mod parsers {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn session_walk_follows_target_directories_once_and_ignores_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join("sessions");
+        let target = workspace.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("session.jsonl"), "{}\n").unwrap();
+        symlink(&target, root.join("linked")).unwrap();
+        symlink(&target, root.join("second-alias")).unwrap();
+        symlink(&root, target.join("cycle")).unwrap();
+        let files = walk_files(&root, FileKind::Jsonl, now_ms());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, root.join("linked/session.jsonl"));
+    }
 
     fn agent_from(name: &str, lines: &str) -> Agent {
         let p = std::env::temp_dir().join(format!("hisyocode-reason-{name}-{}.jsonl", std::process::id()));

@@ -68,7 +68,6 @@ struct CachedTranscript {
 
 #[derive(Default)]
 pub struct Reader {
-    wsl_homes: HashMap<String, PathBuf>,
     files: HashMap<PathBuf, (Stamp, Arc<str>)>,
     transcript: Option<CachedTranscript>,
 }
@@ -107,10 +106,11 @@ impl Reader {
     }
 
     fn paths(&mut self, home: &Path, query: &Query) -> Option<SessionPaths> {
-        let native = query.location == Location::Native;
-        let (home, cwd, managed) = match &query.location {
+        let paths = crate::provider_paths::ProviderPaths::resolve(home, &query.location)
+            .map_err(|error| crate::dlog::err("session_prompts.location", &error.to_string()))
+            .ok()?;
+        let (cwd, managed) = match &query.location {
             Location::Native => (
-                home.to_owned(),
                 query
                     .cwd
                     .as_ref()
@@ -119,19 +119,6 @@ impl Reader {
                 session_hooks::system_directory(query.provider),
             ),
             Location::Wsl { distro } => {
-                let home = match self.wsl_homes.get(distro) {
-                    Some(home) => home.clone(),
-                    None => {
-                        let linux = location::wsl_home(distro)
-                            .map_err(|error| {
-                                crate::dlog::err("session_prompts.location", &error.to_string());
-                            })
-                            .ok()?;
-                        let path = PathBuf::from(location::wsl_unc(&linux, distro).ok()?);
-                        self.wsl_homes.insert(distro.clone(), path.clone());
-                        path
-                    }
-                };
                 let cwd = query
                     .cwd
                     .as_ref()
@@ -148,22 +135,16 @@ impl Reader {
                 let managed = location::wsl_unc("/etc/claude-code", distro)
                     .ok()
                     .map(PathBuf::from);
-                (home, cwd, managed)
+                (cwd, managed)
             }
         };
-        let (config_var, directory) = match query.provider {
-            Provider::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            Provider::Codex => ("CODEX_HOME", ".codex"),
-            Provider::Antigravity | Provider::Cursor => ("", ".gemini/antigravity-cli"),
+        let config = match query.provider {
+            Provider::Claude => paths.claude().to_owned(),
+            Provider::Codex => paths.codex().to_owned(),
+            Provider::Antigravity | Provider::Cursor => paths.home.join(".gemini/antigravity-cli"),
         };
-        let config = (native && !config_var.is_empty() && home == crate::sys::home_dir())
-            .then(|| std::env::var_os(config_var))
-            .flatten()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(directory));
         Some(SessionPaths {
-            home,
+            home: paths.home,
             cwd,
             config,
             managed,
@@ -598,9 +579,13 @@ fn transcript_path(query: &Query, paths: &SessionPaths, id: &str) -> Option<Path
             ["sessions", "archived_sessions"]
                 .into_iter()
                 .find_map(|dir| {
+                    let mut visited = HashMap::new();
                     walkdir::WalkDir::new(paths.config.join(dir))
                         .max_depth(4)
+                        .follow_links(true)
                         .into_iter()
+                        .filter_entry(|entry| !entry.file_type().is_dir()
+                            || scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
                         .filter_map(Result::ok)
                         .find(|entry| {
                             entry.file_name().to_string_lossy().ends_with(&suffix)

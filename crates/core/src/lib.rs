@@ -49,6 +49,7 @@ pub mod pr_open;
 pub mod pr_watch;
 pub mod project_meta;
 pub mod provider_probe;
+pub mod provider_paths;
 pub mod prompt_suggest;
 pub mod providers;
 pub mod queue;

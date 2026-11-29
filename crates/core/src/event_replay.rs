@@ -245,9 +245,14 @@ fn restore_legacy_codex_location(session: &mut Session, roots: impl IntoIterator
     let suffix = format!("-{}.jsonl", session.id.0);
     let mut matched = None;
     for (location, root) in roots {
-        if walkdir::WalkDir::new(root).max_depth(4).into_iter().filter_map(Result::ok).any(|entry| {
-            entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(&suffix)
-        }) {
+        let mut visited = std::collections::HashMap::new();
+        if walkdir::WalkDir::new(root).max_depth(4).follow_links(true)
+            .into_iter()
+            .filter_entry(|entry| !entry.file_type().is_dir()
+                || crate::scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(&suffix))
+        {
             if matched.as_ref().is_some_and(|previous| previous != &location) {
                 return;
             }

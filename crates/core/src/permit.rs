@@ -27,12 +27,23 @@ pub fn decide(req: DecideReq) -> Result<String, String> {
 }
 
 pub fn apply_mode(runtime: &str, mode: &str) -> Result<(), String> {
+    apply_mode_at(runtime, mode, &crate::agent::location::Location::Native)
+}
+
+pub fn apply_mode_at(
+    runtime: &str,
+    mode: &str,
+    location: &crate::agent::location::Location,
+) -> Result<(), String> {
     let mode = mode.trim();
-    let home = crate::sys::home_dir();
+    if mode.is_empty() || !matches!(runtime, "claude" | "codex") {
+        return Ok(());
+    }
+    let paths = crate::provider_paths::ProviderPaths::resolve(&crate::sys::home_dir(), location)
+        .map_err(|err| err.to_string())?;
     match runtime {
-        "claude" => set_claude_mode(&home, mode),
-        "codex" => set_codex_mode(&home, mode),
-        _ => Ok(()),
+        "claude" => set_claude_mode(paths.claude(), mode),
+        _ => set_codex_mode(paths.codex(), mode),
     }
 }
 
@@ -238,11 +249,8 @@ fn timed(mut cmd: Command, ms: u64) -> Option<String> {
     }
 }
 
-fn set_claude_mode(home: &Path, mode: &str) -> Result<(), String> {
-    if mode.is_empty() {
-        return Ok(());
-    }
-    let path = home.join(".claude/settings.json");
+fn set_claude_mode(config_dir: &Path, mode: &str) -> Result<(), String> {
+    let path = config_dir.join("settings.json");
     let mut v = if let Ok(raw) = fs::read_to_string(&path) {
         serde_json::from_str::<serde_json::Value>(&raw).unwrap_or(serde_json::json!({}))
     } else {
@@ -274,11 +282,8 @@ fn is_toml_key(line: &str, key: &str) -> bool {
     rest.starts_with('=')
 }
 
-fn set_codex_mode(home: &Path, mode: &str) -> Result<(), String> {
-    if mode.is_empty() {
-        return Ok(());
-    }
-    let path = home.join(".codex/config.toml");
+fn set_codex_mode(config_dir: &Path, mode: &str) -> Result<(), String> {
+    let path = config_dir.join("config.toml");
     let raw = fs::read_to_string(&path).unwrap_or_default();
     let line = format!("approval_policy = \"{mode}\"");
     let lines: Vec<&str> = raw.lines().collect();

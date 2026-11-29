@@ -1,6 +1,6 @@
 //! Local process usage. Sampling does OS I/O and belongs on a background thread.
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
@@ -8,6 +8,8 @@ use crate::agent::{ProviderId, ThreadId};
 
 #[cfg(any(target_os = "linux", windows))]
 mod procfs;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -79,23 +81,27 @@ pub struct Sample {
 
 #[derive(Default)]
 pub struct Sampler {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     cpu: CpuDeltas,
+    #[cfg(target_os = "macos")]
+    started: Option<Instant>,
     #[cfg(windows)]
     windows: windows::Sampler,
     thresholds: Thresholds,
 }
 
 impl Sampler {
-    pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
+    pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
     pub fn sample(&mut self, agents: &[AgentProcess]) -> Sample {
         let at = Instant::now();
         #[cfg(target_os = "linux")]
         let sample = procfs::sample(at, &mut self.cpu, agents);
+        #[cfg(target_os = "macos")]
+        let sample = macos::sample(at, *self.started.get_or_insert(at), &mut self.cpu, agents);
         #[cfg(windows)]
         let sample = self.windows.sample(at, agents);
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let sample = {
             let _ = agents;
             Sample {
@@ -181,17 +187,17 @@ fn log_threshold(app: &Process, metric: &str, limit: &str, seconds: u64) {
     crate::dlog::kv("resources.threshold", &fields);
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 struct Entry {
     parent: u32,
     name: String,
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 type ProcessTable = HashMap<u32, Entry>;
 
 /// Assign each descendant to its nearest explicitly owned root, at most once.
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn owned_processes(table: &ProcessTable, roots: Vec<(u32, Owner)>) -> Vec<(u32, Owner)> {
     let explicit: HashMap<_, _> = roots
         .into_iter()
@@ -227,7 +233,7 @@ fn owned_processes(table: &ProcessTable, roots: Vec<(u32, Owner)>) -> Vec<(u32, 
     owned
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 #[derive(Default)]
 struct CpuDeltas {
     previous: HashMap<u32, (u64, u64)>,
@@ -235,7 +241,7 @@ struct CpuDeltas {
     previous_system: Option<u64>,
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 impl CpuDeltas {
     fn process(&mut self, pid: u32, born: u64, ticks: u64, system: Option<u64>) -> Option<f64> {
         self.current.insert(pid, (born, ticks));

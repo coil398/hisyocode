@@ -140,11 +140,8 @@ pub(crate) struct ClaudeCompactSettings {
 impl ClaudeCompactSettings {
     pub(crate) fn load(cwd: Option<&Path>) -> Self {
         let home = crate::sys::home_dir();
-        let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
-            .ok()
-            .filter(|dir| !dir.trim().is_empty())
-            .map(|dir| PathBuf::from(dir.trim()))
-            .unwrap_or_else(|| home.join(".claude"));
+        let paths = crate::provider_paths::ProviderPaths::native(&home);
+        let config_dir = paths.claude();
         let mut paths = Vec::new();
         if let Some(cwd) = cwd {
             if let Some(root) = claude_local_settings_root(cwd).filter(|root| root != cwd && root != &home) {

@@ -189,7 +189,7 @@ impl Reader {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json")
-                || !entry.file_type()?.is_file()
+                || !path.is_file()
             {
                 continue;
             }
@@ -216,7 +216,7 @@ impl Reader {
         cache: &mut BTreeMap<Uuid, CachedTranscript>,
     ) -> io::Result<Arc<Transcript>> {
         let path = self.brain.join(id.to_string()).join(".system_generated/logs/transcript.jsonl");
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => meta,
             Ok(_) => return Ok(Arc::default()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Arc::default()),
@@ -390,6 +390,31 @@ mod tests {
             "spawnStepIndex": 12,
             "workspaceUris": ["file:///example"],
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_linked_descriptor_and_transcript() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut reader = Reader::open(home.path(), &Location::Native, PARENT).unwrap();
+        let descriptors = reader.brain.join(PARENT).join(".system_generated/subagents");
+        let logs = reader.brain.join(CHILD).join(".system_generated/logs");
+        let descriptor_path = reader.brain.join("linked-descriptor.json");
+        let transcript_path = reader.brain.join("linked-transcript.jsonl");
+        fs::create_dir_all(&descriptors).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(&descriptor_path, descriptor(CHILD, "SUBAGENT_STATE_ALIVE").to_string()).unwrap();
+        fs::write(&transcript_path, r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"linked-model","content":"Done"}"#).unwrap();
+        symlink(&descriptor_path, descriptors.join(format!("{CHILD}.json"))).unwrap();
+        symlink(&transcript_path, logs.join("transcript.jsonl")).unwrap();
+
+        let children = reader.read().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, CHILD);
+        assert_eq!(children[0].transcript.model.as_deref(), Some("linked-model"));
+        assert_eq!(children[0].transcript.items, [TurnItem::AssistantMessage { text: "Done".into() }]);
     }
 
     #[test]

@@ -54,6 +54,7 @@ extern "C" fn init() {
     }
     // The CLI uses its default .codex directory under the current test HOME.
     env::remove_var("CODEX_HOME");
+    env::remove_var("OPENCODE_DB");
     env::set_var("HISYOCODE_RESIDENT_APPLY", "0");
 }
 
