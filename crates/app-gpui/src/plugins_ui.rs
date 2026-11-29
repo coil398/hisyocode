@@ -1000,11 +1000,10 @@ impl RootView {
                     .py_1()
                     .rounded(crate::theme::R_SM)
                     .cursor_pointer()
-                    .text_size(crate::theme::TEXT_XS)
                     .text_color(rgb(theme.fg[1]))
                     .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
                     .child(icon(Icon::Bookmark, px(12.), theme.fg[1]))
-                    .child(crate::theme::single_line(item.title.clone()).flex_1())
+                    .child(crate::theme::single_line(item.title.clone()).flex_1().text_size(crate::theme::TEXT_XS))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         root.last_error = root
                             .select_plugin_with_url(&open_plugin, Some(&target_url))

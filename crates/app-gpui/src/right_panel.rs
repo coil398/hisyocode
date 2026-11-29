@@ -20,7 +20,10 @@ use hisyocode_core::{
 };
 
 use super::link_menu::{with_link_actions, LinkItem};
-use super::{input_field, toolbar_button, Focus, InputField, RootView, Theme};
+use super::{
+    input_field, toolbar_button, toolbar_button_label, toolbar_button_shell, Focus, InputField,
+    RootView, Theme,
+};
 use crate::{session_list, theme::single_line};
 use crate::ui::{icon_button, ButtonVariant, Icon};
 
@@ -95,16 +98,17 @@ impl RootView {
             .into_iter()
             .enumerate()
             .map(|(index, (item, label))| {
-                toolbar_button(("right-panel-tab", index), label, label, theme)
+                toolbar_button_shell(("right-panel-tab", index), label, label, theme)
                     .debug_selector(move || format!("right-panel-tab-{index}"))
-                    .text_size(crate::theme::TEXT_XS)
                     .min_w_0()
                     .px_1()
                     .when(item == tab, |button| {
                         button.bg(rgb(theme.bg[2]))
                             .text_color(rgb(theme.fg[0]))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
+                    .child(toolbar_button_label(label).when(item == tab, |label| {
+                        label.font_weight(gpui::FontWeight::SEMIBOLD)
+                    }))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                         if root.panel_tab() != Some(item) {
                             root.show_panel_tab(item);
@@ -115,17 +119,18 @@ impl RootView {
             .collect::<Vec<_>>();
         if self.hermes.enabled() || self.displaying_hermes() || tab == PanelTab::Hermes {
             tabs.push(
-                toolbar_button("right-panel-tab-hermes", "Hermes", "Hermes メニュー", theme)
+                toolbar_button_shell("right-panel-tab-hermes", "Hermes", "Hermes メニュー", theme)
                     .debug_selector(|| "right-panel-tab-hermes".into())
-                    .text_size(crate::theme::TEXT_XS)
                     .min_w_0()
                     .px_1()
                     .when(tab == PanelTab::Hermes, |button| {
                         button
                             .bg(rgb(theme.bg[2]))
                             .text_color(rgb(theme.fg[0]))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
+                    .child(toolbar_button_label("Hermes").when(tab == PanelTab::Hermes, |label| {
+                        label.font_weight(gpui::FontWeight::SEMIBOLD)
+                    }))
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.open_hermes_panel();
                         cx.notify();

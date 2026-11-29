@@ -796,7 +796,9 @@ impl RootView {
                             .py_1()
                             .text_size(crate::theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
-                            .hover(|style| style.text_color(rgb(theme.fg[0])))
+                            .hover(|style| {
+                                style.text_color(rgb(theme.fg[0])).text_size(crate::theme::TEXT_XS)
+                            })
                             .child(format!(
                                 "{} ほか {} 件",
                                 if self.hermes.expanded { "▾" } else { "›" },

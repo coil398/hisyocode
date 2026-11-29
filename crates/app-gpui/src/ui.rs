@@ -334,10 +334,8 @@ pub fn icon_close_button(id: impl Into<ElementId>, theme: Theme) -> Stateful<Div
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(TEXT_SM)
-        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme.fg[1]))
-        .child("×")
+        .child(div().text_size(TEXT_SM).font_weight(FontWeight::MEDIUM).child("×"))
 }
 
 /// 統一テキスト入力枠。フォーカス中は `theme.ring`、通常時は `theme.line_strong` で境界を示す。

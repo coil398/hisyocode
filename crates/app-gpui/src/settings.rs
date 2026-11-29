@@ -1003,15 +1003,20 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
 
 fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
     let selector = id.clone();
+    let caption = div().flex().items_center().gap_2().child(label);
+    #[cfg(test)]
+    let caption = crate::theme::hover_test::measure_label(caption, label.into());
     div().id(SharedString::from(id)).debug_selector(move || selector.clone())
         .flex().flex_col().justify_center().min_h(px(36.)).flex_shrink_0().px_2().py_1()
         .rounded(crate::theme::R_SM).cursor_pointer()
         .bg(rgb(if active { theme.bg[2] } else { theme.bg[0] }))
         .text_color(rgb(if active { theme.fg[0] } else { theme.fg[1] }))
         .when(active, |item| item.font_weight(gpui::FontWeight::SEMIBOLD))
-        .hover(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
-        .child(div().flex().items_center().gap_2().child(label),
-        )
+        .hover(move |style| {
+            let style = style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]));
+            if active { style.font_weight(gpui::FontWeight::SEMIBOLD) } else { style }
+        })
+        .child(caption)
 }
 
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {

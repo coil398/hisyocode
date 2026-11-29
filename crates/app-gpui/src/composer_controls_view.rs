@@ -289,7 +289,7 @@ impl RootView {
                         .children(provider.as_ref()
                             .and_then(|id| crate::ui::provider_logo(id.as_str(), px(14.)))
                             .map(|logo| logo.debug_selector(|| "composer-provider-logo".into())))
-                        .child(crate::theme::single_line(model_trigger))
+                        .child(toolbar_button_label(model_trigger))
                         .when_some(effort, |button, effort| {
                             button
                                 .gap_2()
@@ -590,18 +590,18 @@ impl RootView {
                             .items_center()
                             .justify_center()
                             .gap_1()
-                            .text_size(crate::theme::TEXT_XS)
                             .when(selected, |row| {
                                 row.bg(rgb(theme.bg[2]))
                                     .text_color(rgb(theme.fg[0]))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(crate::theme::dot(theme.accent))
                             })
                             .when(!selected, |row| {
                                 row.bg(gpui::rgba(0x0000_0000))
                                     .text_color(rgb(theme.fg[1]))
                             })
-                            .child(crate::theme::single_line(label.to_owned()))
+                            .child(crate::theme::single_line(label.to_owned())
+                                .text_size(crate::theme::TEXT_XS)
+                                .when(selected, |label| label.font_weight(gpui::FontWeight::SEMIBOLD)))
                             .when(can_change, |row| {
                                 row.cursor_pointer()
                                     .hover(|style| {
