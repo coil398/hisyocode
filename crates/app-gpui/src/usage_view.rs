@@ -14,7 +14,7 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::session::{AgentKind, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
-use hisyocode_core::usage::{format_exact_tokens, format_tokens, format_usage_tokens, format_usage_usd, format_usd, quote_usage};
+use hisyocode_core::usage::{format_exact_tokens, format_usage_tokens, format_usage_usd, quote_usage};
 use hisyocode_core::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
     UsageReport, UsageThread,

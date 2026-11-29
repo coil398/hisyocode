@@ -27,7 +27,7 @@ use crate::palette::Palette;
 use crate::remote::{RemoteAgent, RemotePanel};
 use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
-use crate::sidebar::{DropTarget, Sidebar};
+use crate::sidebar::{ARCHIVE_SECTION, DropTarget, Sidebar};
 use crate::theme::{Theme, ThemePreset};
 use crate::ui::{icon, icon_button, ButtonVariant, Icon};
 use hisyocode_core::ui_prefs::TextSize;
@@ -312,6 +312,7 @@ pub struct RootView {
     sidebar_scroll: gpui::ScrollHandle,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
+    reveal_sidebar_archive: std::cell::Cell<bool>,
     detail_follow: DetailFollow,
     follow_work_log: bool,
     pub title: SharedString,
@@ -633,6 +634,7 @@ impl RootView {
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_drag: None,
             reveal_sidebar_selection: std::cell::Cell::new(false),
+            reveal_sidebar_archive: std::cell::Cell::new(false),
             detail_follow: DetailFollow::default(),
             follow_work_log: false,
             refresh: RefreshState::default(),
@@ -1296,6 +1298,16 @@ impl RootView {
             "sidebar.toggle" => {
                 self.sidebar.collapsed = !self.sidebar.collapsed;
                 let _ = self.save_sidebar_width();
+                Ok(())
+            }
+            "sidebar.openArchive" => {
+                self.reveal_sidebar_section(ARCHIVE_SECTION)?;
+                if self.sidebar.collapsed {
+                    self.sidebar.collapsed = false;
+                    self.save_sidebar_width()?;
+                }
+                self.reveal_sidebar_archive.set(true);
+                self.focus = Focus::List;
                 Ok(())
             }
             "service.install" => self.install_service(),
@@ -3273,6 +3285,7 @@ impl RootView {
         }).filter(|_| !self.workspaces.workspaces.is_empty());
         list = list.child(self.workspace_sidebar_heading(workspace_summary, theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
+        let reveal_archive = self.reveal_sidebar_archive.replace(false);
         let mut item_index = 1 + usize::from(plugins_top);
         let mut list_loading = self.initial_list_pending();
         if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.has_visible_sidebar_plugins()
@@ -3282,6 +3295,19 @@ impl RootView {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
             for (name, label, keys) in &section_list {
+                let archived = name == ARCHIVE_SECTION;
+                if archived {
+                    if std::mem::take(&mut list_loading) {
+                        list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
+                            .child(list_loading_indicator(theme)));
+                        item_index += 1;
+                    }
+                    list = list.child(div().flex_1().flex_shrink_0());
+                    item_index += 1;
+                    if reveal_archive {
+                        self.sidebar_scroll.scroll_to_top_of_item(item_index);
+                    }
+                }
                 let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
                 let group = workspaces::sidebar_group(name);
@@ -3304,7 +3330,7 @@ impl RootView {
                 let accepts_drop = !is_remote && keys.iter().any(|key| !key.0.starts_with('@'));
                 let open_section = self.section_open(name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
-                if count == 0 && !is_remote {
+                if count == 0 && !is_remote && !archived {
                     continue;
                 }
                 let header_section = section_status.to_owned();
@@ -3338,6 +3364,7 @@ impl RootView {
                             })
                             .child(
                                 div().flex_shrink_0().px_2().rounded_full()
+                                    .debug_selector(|| format!("section-count-{name}-{count}"))
                                     .font_family(crate::theme::font_mono())
                                     .when(section_status == "active" && !workspace_section && count > 0, |badge| {
                                         badge.bg(Theme::tint(theme.warn)).text_color(rgb(theme.warn))
@@ -3355,7 +3382,7 @@ impl RootView {
                 for (_, key, depth, kid_count, open) in &rows {
                     let session = self.sidebar_session(key);
                     let selected = selected_key.as_ref() == Some(key);
-                    if selected && reveal {
+                    if selected && reveal && !reveal_archive {
                         self.sidebar_scroll.scroll_to_item(item_index);
                     }
                     item_index += 1;
@@ -3376,8 +3403,10 @@ impl RootView {
                     let row_key = key.clone();
                     let menu_key = key.clone();
                     let drop_key = key.clone();
+                    let row_id = SharedString::from(format!("thread-{}", key.0));
                     let row = div()
-                        .id(SharedString::from(format!("thread-{}", key.0)))
+                        .id(row_id.clone())
+                        .when(archived, |row| row.group(row_id.clone()))
                         .debug_selector(|| format!("thread-{}", key.0))
                         .flex()
                         .items_center()
@@ -3489,6 +3518,26 @@ impl RootView {
                     );
                     if let Some(toggle) = toggle {
                         row = row.child(toggle);
+                    }
+                    if archived {
+                        row = row.child(
+                            div().flex().items_center().gap_1().flex_shrink_0().invisible()
+                                .group_hover(row_id, |style| style.visible())
+                                .children([
+                                    ("thread.unarchive", Icon::ArrowUp, "アーカイブ解除"),
+                                    ("thread.delete", Icon::EyeOff, "一覧から外す"),
+                                ].into_iter().map(|(command, glyph, label)| {
+                                    let key = key.clone();
+                                    icon_button(command, glyph, label, ButtonVariant::Ghost, false, true, theme)
+                                        .size(px(22.))
+                                        .debug_selector(|| format!("{command}-{}", key.0))
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.last_error = this.run_thread_menu_action(&key, command).err();
+                                            cx.notify();
+                                        }))
+                                })),
+                        );
                     }
                     list = list.child(row);
                 }
@@ -4830,7 +4879,12 @@ impl RootView {
                 .collect();
             (remote.section(), format!("{} · {state}", remote.remote.name), keys)
         }));
-        let sections = self.grouped_sidebar_sections(sections, &mut parents, &mut children);
+        let mut sections = self.grouped_sidebar_sections(sections, &mut parents, &mut children);
+        sections.push((
+            ARCHIVE_SECTION.into(),
+            Sidebar::section_label(ARCHIVE_SECTION).into(),
+            placements.archived,
+        ));
         (sections, parents, children)
     }
 
@@ -4842,6 +4896,9 @@ impl RootView {
     }
 
     fn section_open(&self, name: &str) -> bool {
+        if name == ARCHIVE_SECTION {
+            return self.workspaces.archive_expanded;
+        }
         workspaces::sidebar_group(name).is_none_or(|group| self.sidebar_group_open(group))
             && !self.workspaces.collapsed_sections.contains(name)
     }
@@ -4849,6 +4906,7 @@ impl RootView {
     fn reveal_thread_in_sidebar(&mut self, key: &ThreadKey, has_parent: bool) {
         if !has_parent && !self.workspaces.all_collapsed
             && self.workspaces.collapsed.is_empty() && self.workspaces.collapsed_sections.is_empty()
+            && (self.workspaces.archive_expanded || !threads::is_archived(self.sidebar.store.threads.get(key)))
         {
             return;
         }
@@ -9542,6 +9600,151 @@ mod tests {
         assert_eq!(visible(cx), ["codex/outside"]);
     }
 
+    #[gpui::test]
+    fn archive_is_last_collapsed_and_uses_thread_rows(cx: &mut gpui::TestAppContext) {
+        let home = temp_home("archive-sidebar");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut active = session("active", "Active", TurnStatus::Running);
+            active.cwd = Some("/projects/main".into());
+            let outside = session("outside", "Outside", TurnStatus::Completed);
+            let mut old = session("old", "Old archive", TurnStatus::Completed);
+            old.cwd = active.cwd.clone();
+            old.parent = Some(active.id.clone());
+            let new = session("new", "New archive", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![active, outside, old, new]);
+            root.term_base = Some(home.clone());
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Main".into(),
+                folder: "/projects/main".into(),
+                ..Default::default()
+            });
+            let old = ThreadKey("codex/old".into());
+            root.sidebar.store.pin(old.clone(), 1);
+            root.sidebar.store.archive(old, 2);
+            root.sidebar.store.archive(ThreadKey("codex/new".into()), 3);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_move(point, None, gpui::Modifiers::default());
+            draw(cx);
+            cx.simulate_click(point, gpui::Modifiers::default());
+            draw(cx);
+        };
+        let archive_rows = [ThreadKey("codex/new".into()), ThreadKey("codex/old".into())];
+        view.update(cx, |root, _| {
+            for mode in [ListMode::Project, root.list_mode] {
+                root.list_mode = mode;
+                let sections = root.sidebar_sections();
+                let ((name, _, keys), ordinary) = sections.split_last().unwrap();
+                assert_eq!(name, ARCHIVE_SECTION);
+                assert_eq!(keys, &archive_rows);
+                assert!(ordinary.iter().flat_map(|(_, _, keys)| keys).all(|key| !archive_rows.contains(key)));
+            }
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        draw(cx);
+        let header = cx.debug_bounds("section-archive").unwrap();
+        let viewport = view.read_with(cx, |root, _| root.sidebar_scroll.bounds());
+        assert!(header.top() > cx.debug_bounds("thread-codex/outside").unwrap().bottom());
+        assert_eq!(viewport.bottom() - header.bottom(), crate::theme::SP_3);
+        assert!(cx.debug_bounds("section-count-archive-2").is_some());
+        assert!(cx.debug_bounds("thread-codex/old").is_none());
+        assert!(cx.debug_bounds("thread-codex/new").is_none());
+
+        click(cx, "section-archive");
+        let new = cx.debug_bounds("thread-codex/new").unwrap();
+        let old = cx.debug_bounds("thread-codex/old").unwrap();
+        assert!(new.top() < old.top());
+        assert!(cx.debug_bounds("thread-provider-logo-codex/new").is_some());
+        assert!(cx.debug_bounds("thread-title-codex/new").is_some());
+        click(cx, "section-folder:local:native:/settled");
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        cx.simulate_keystrokes("space");
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| !root.section_open(ARCHIVE_SECTION)
+            && !root.visible_sidebar_keys().contains(&archive_rows[0])));
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.section_open(ARCHIVE_SECTION)));
+        click(cx, "thread-codex/new");
+        assert_eq!(view.read_with(cx, |root, _| root.selected_key()), Some(archive_rows[0].clone()));
+
+        let old = cx.debug_bounds("thread-codex/old").unwrap().center();
+        cx.simulate_mouse_move(old, None, gpui::Modifiers::default());
+        draw(cx);
+        click(cx, "thread.unarchive-codex/old");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.selected_key(), Some(archive_rows[0].clone()));
+            let sections = root.sidebar_sections();
+            assert!(sections.iter().any(|(name, _, keys)| name.starts_with("workspace:1/")
+                && keys.contains(&archive_rows[1])));
+            assert_eq!(sections.last().unwrap().2, archive_rows[..1]);
+        });
+        assert!(cx.debug_bounds("section-count-archive-1").is_some());
+        let new = cx.debug_bounds("thread-codex/new").unwrap().center();
+        cx.simulate_mouse_move(new, None, gpui::Modifiers::default());
+        draw(cx);
+        click(cx, "thread.delete-codex/new");
+        assert!(cx.debug_bounds("section-count-archive-0").is_some());
+        assert!(view.read_with(cx, |root, _| !root.visible_sidebar_keys().contains(&archive_rows[0])));
+
+        let mut restarted = RootView::with_sessions(Vec::new());
+        restarted.term_base = Some(home.clone());
+        restarted.load_workspaces(&home);
+        assert!(restarted.section_open(ARCHIVE_SECTION));
+        restarted.toggle_sidebar_section(ARCHIVE_SECTION).unwrap();
+        restarted.load_workspaces(&home);
+        assert!(!restarted.section_open(ARCHIVE_SECTION));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn archive_palette_command_scrolls_and_search_reveals_the_selected_thread(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut sessions: Vec<_> = (0..40).map(|index| {
+                session(&format!("row-{index:02}"), &format!("Row {index}"), TurnStatus::Completed)
+            }).collect();
+            sessions.push(session("archived", "Archived target", TurnStatus::Completed));
+            let mut root = RootView::with_sessions(sessions);
+            root.sidebar.store.archive(ThreadKey("codex/archived".into()), 1);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        let inside_sidebar = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let item = cx.debug_bounds(selector).unwrap();
+            let viewport = view.read_with(cx, |root, _| root.sidebar_scroll.bounds());
+            item.top() >= viewport.top() && item.bottom() <= viewport.bottom()
+        };
+        draw(cx);
+        assert!(!inside_sidebar(cx, "section-archive"));
+
+        view.update(cx, |root, cx| {
+            root.dispatch("palette.open").unwrap();
+            root.type_text("アーカイブを開く");
+            root.handle_key("enter").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(inside_sidebar(cx, "section-archive"));
+        assert!(inside_sidebar(cx, "thread-codex/archived"));
+
+        view.update(cx, |root, cx| {
+            assert!(root.section_open(ARCHIVE_SECTION));
+            root.toggle_sidebar_section(ARCHIVE_SECTION).unwrap();
+            root.sidebar_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            root.dispatch("palette.searchThreads").unwrap();
+            root.type_text("Archived target");
+            root.handle_key("enter").unwrap();
+            assert_eq!(root.selected_key(), Some(ThreadKey("codex/archived".into())));
+            cx.notify();
+        });
+        draw(cx);
+        assert!(inside_sidebar(cx, "thread-codex/archived"));
+    }
+
     #[test]
     fn saved_sidebar_folds_reopen_only_the_selected_threads_path() {
         let home = temp_home("sidebar-folds");
@@ -9667,7 +9870,9 @@ mod tests {
         check(&root, &format!("{}/settled", folders[0].0), &["other"]);
         check(&root, &format!("{}/settled", folders[1].0), &["same-name"]);
         check(&root, &format!("{}/settled", sidebar_folder_group(&root, "mainland")), &["outside-prefix"]);
-        assert!(sections.iter().all(|(id, _, _)| workspaces::sidebar_group(id).is_some()));
+        let (archive, ordinary) = sections.split_last().unwrap();
+        assert_eq!(archive.0, ARCHIVE_SECTION);
+        assert!(ordinary.iter().all(|(id, _, _)| workspaces::sidebar_group(id).is_some()));
         root.workspaces.collapsed.insert(1);
         assert_eq!(root.visible_sidebar_keys().len(), 5);
         root.workspaces.grouped = Some(false);
@@ -9840,8 +10045,12 @@ mod tests {
         ] {
             assert!(cx.debug_bounds(section).is_none(), "{section}");
         }
-        assert!(view.read_with(cx, |root, _| root.sidebar_sections().iter()
-            .all(|(id, _, _)| id.starts_with("workspace:"))));
+        view.read_with(cx, |root, _| {
+            let sections = root.sidebar_sections();
+            let (archive, ordinary) = sections.split_last().unwrap();
+            assert_eq!(archive.0, ARCHIVE_SECTION);
+            assert!(ordinary.iter().all(|(id, _, _)| id.starts_with("workspace:")));
+        });
 
         let heading = cx.debug_bounds("section-workspace:2").unwrap().center();
         cx.simulate_mouse_move(heading, None, gpui::Modifiers::default());

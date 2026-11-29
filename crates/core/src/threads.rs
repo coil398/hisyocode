@@ -442,6 +442,10 @@ pub fn is_deleted(meta: Option<&ThreadMeta>) -> bool {
     matches!(meta.map(|item| item.placement), Some(Placement::Deleted { .. }))
 }
 
+pub fn is_archived(meta: Option<&ThreadMeta>) -> bool {
+    matches!(meta.map(|item| item.placement), Some(Placement::Archived { .. }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sections {
     pub pinned: Vec<ThreadKey>,
@@ -449,6 +453,7 @@ pub struct Sections {
     pub active: Vec<ThreadKey>,
     pub snoozed: Vec<ThreadKey>,
     pub settled: Vec<ThreadKey>,
+    pub archived: Vec<ThreadKey>,
 }
 
 pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sections {
@@ -457,12 +462,14 @@ pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sect
     let mut active = Vec::new();
     let mut snoozed = Vec::new();
     let mut settled = Vec::new();
+    let mut archived = Vec::new();
 
     for session in sessions {
         let key = ThreadKey::of(session);
         let meta = store.threads.get(&key);
         match resolved(session, meta, now) {
-            Placement::Archived { .. } | Placement::Deleted { .. } => {}
+            Placement::Archived { at } => archived.push((at, key)),
+            Placement::Deleted { .. } => {}
             Placement::Snoozed { until } => snoozed.push((until, key)),
             Placement::Settled { at } => settled.push((at, key)),
             Placement::Active => {
@@ -481,6 +488,7 @@ pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sect
     active.sort_by(|a, b| order_rank(a.0).cmp(&order_rank(b.0)).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
     snoozed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     settled.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    archived.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
 
     Sections {
         pinned: pinned.into_iter().map(|(_, key)| key).collect(),
@@ -488,6 +496,7 @@ pub fn sections(sessions: &[Session], store: &MetaStore, now: Timestamp) -> Sect
         active: active.into_iter().map(|(_, _, key)| key).collect(),
         snoozed: snoozed.into_iter().map(|(_, key)| key).collect(),
         settled: settled.into_iter().map(|(_, key)| key).collect(),
+        archived: archived.into_iter().map(|(_, key)| key).collect(),
     }
 }
 
@@ -502,13 +511,14 @@ pub fn project_label(session: &Session) -> String {
         .unwrap_or_else(|| "その他".into())
 }
 
-/// プロジェクトごとの一覧。削除済みは除き、新しいものから並べる。
+/// プロジェクトごとの通常スレッドを、新しいものから並べる。
 pub fn project_groups(sessions: &[Session], store: &MetaStore) -> Vec<(String, Vec<ThreadKey>)> {
     let mut buckets: std::collections::BTreeMap<String, Vec<(u64, ThreadKey)>> =
         std::collections::BTreeMap::new();
     for session in sessions {
         let key = ThreadKey::of(session);
-        if is_deleted(store.threads.get(&key)) {
+        let meta = store.threads.get(&key);
+        if is_deleted(meta) || is_archived(meta) {
             continue;
         }
         let at = session.updated_at.or(session.started_at).unwrap_or(0);

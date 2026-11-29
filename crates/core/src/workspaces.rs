@@ -38,6 +38,7 @@ pub struct Workspaces {
     pub collapsed: BTreeSet<u64>,
     pub all_collapsed: bool,
     pub collapsed_sections: BTreeSet<String>,
+    pub archive_expanded: bool,
 }
 
 impl Workspaces {
