@@ -1006,7 +1006,10 @@ impl RefreshState {
 
 enum StateSave {
     Queue(QueueStore),
-    Preferences(Box<hisyocode_core::ui_prefs::UiPrefs>),
+    Preferences {
+        prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
+        saved: Option<mpsc::Sender<Result<(), String>>>,
+    },
 }
 
 pub(super) struct StateWriter {
@@ -1034,7 +1037,7 @@ impl Drop for StateWriter {
 }
 
 impl RootView {
-    pub(super) fn start_state_writer(&mut self, home: PathBuf) {
+    pub(crate) fn start_state_writer(&mut self, home: PathBuf) {
         let queue_loaded = match QueueStore::load(&home) {
             Ok(mut queue) => {
                 queue.hold_all();
@@ -1058,8 +1061,11 @@ impl RootView {
                             hisyocode_core::dlog::err("queue.save", error);
                         }
                     }
-                    StateSave::Preferences(prefs) => {
-                        if let Err(error) = hisyocode_core::ui_prefs::save(&home, &prefs) {
+                    StateSave::Preferences { prefs, saved } => {
+                        let result = hisyocode_core::ui_prefs::save(&home, &prefs);
+                        if let Some(saved) = saved {
+                            let _ = saved.send(result);
+                        } else if let Err(error) = result {
                             let _ = errors.send(error);
                         }
                     }
@@ -1075,10 +1081,25 @@ impl RootView {
     }
 
     pub(crate) fn save_ui_preferences(&self) -> Result<(), String> {
+        self.save_ui_preferences_inner(false)
+    }
+
+    pub(crate) fn save_ui_preferences_before_launch(&self) -> Result<(), String> {
+        self.save_ui_preferences_inner(true)
+    }
+
+    fn save_ui_preferences_inner(&self, wait: bool) -> Result<(), String> {
         let _span = ui_diagnostics::span("preferences.save");
         if let Some(sender) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
-            sender.send(StateSave::Preferences(Box::new(self.fill.prefs.clone())))
-                .map_err(|_| "設定を保存できない".into())
+            let (saved, result) = mpsc::channel();
+            sender.send(StateSave::Preferences {
+                prefs: Box::new(self.fill.prefs.clone()),
+                saved: wait.then_some(saved),
+            }).map_err(|_| "設定を保存できない".to_string())?;
+            if wait {
+                return result.recv().map_err(|_| "設定を保存できない".to_string())?;
+            }
+            Ok(())
         } else {
             hisyocode_core::ui_prefs::save(&hisyocode_core::sys::home_dir(), &self.fill.prefs)
         }

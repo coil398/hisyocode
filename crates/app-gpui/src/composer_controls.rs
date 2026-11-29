@@ -313,7 +313,7 @@ impl RootView {
             .map(|thread| (thread.provider.clone(), thread.location.clone()))
     }
 
-    pub(super) fn composer_location(&self) -> Location {
+    pub(crate) fn composer_location(&self) -> Location {
         if self.new_composer() {
             if let Some(workspace) = self.current_workspace() {
                 return workspace.location.clone();

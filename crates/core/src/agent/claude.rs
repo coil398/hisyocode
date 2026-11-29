@@ -212,6 +212,7 @@ struct ClaudeLive {
     state: Arc<Mutex<LiveState>>,
     prompt_gate: Mutex<()>,
     events: Sender<AgentEvent>,
+    _mcp_config: Option<tempfile::TempPath>,
 }
 
 impl ClaudeLive {
@@ -390,10 +391,11 @@ pub(super) fn start_claude(
     branch_title: Option<&str>,
     resume_at: Option<&str>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    let spec = launch_spec(&params, resume_at)?;
+    let mcp = crate::mcp_selection::claude_launch(&crate::sys::home_dir(), &params.location, &params.cwd)?;
+    let spec = launch_spec(&params, resume_at, &mcp)?;
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
     let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
-    start_live(proc, params, events, title)
+    start_live(proc, params, events, title, mcp.config)
 }
 
 pub(crate) struct NativeTurn {
@@ -555,6 +557,7 @@ fn start_live(
     params: StartParams,
     events: Sender<AgentEvent>,
     branch_title: Option<&str>,
+    mcp_config: Option<tempfile::TempPath>,
 ) -> Result<Box<dyn Live>, AgentError> {
     let context = ClaudeContext {
         settings: ClaudeCompactSettings::load(Some(&params.cwd)),
@@ -611,7 +614,7 @@ fn start_live(
         .name("claude-pump".into())
         .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
 
-    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), events };
+    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), events, _mcp_config: mcp_config };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
             let _ = live.stop();
@@ -620,7 +623,11 @@ fn start_live(
     }
     Ok(Box::new(live))
 }
-fn launch_spec(params: &StartParams, resume_at: Option<&str>) -> Result<super::location::LaunchSpec, AgentError> {
+fn launch_spec(
+    params: &StartParams,
+    resume_at: Option<&str>,
+    mcp: &crate::mcp_selection::ClaudeLaunch,
+) -> Result<super::location::LaunchSpec, AgentError> {
     if let (Some(resume), Some(fork)) = (&params.resume_native_id, &params.fork_from_native_id) {
         if resume != fork {
             return Err(AgentError::Protocol {
@@ -628,10 +635,8 @@ fn launch_spec(params: &StartParams, resume_at: Option<&str>) -> Result<super::l
             });
         }
     }
-    launch_with_args(params, branch_args(params, resume_at))
-}
-
-fn launch_with_args(params: &StartParams, mut args: Vec<String>) -> Result<super::location::LaunchSpec, AgentError> {
+    let mut args = branch_args(params, resume_at);
+    args.extend(mcp.args.iter().cloned());
     if matches!(params.location, Location::Wsl { .. }) {
         let mut idx = 0;
         while idx + 1 < args.len() {
@@ -652,12 +657,13 @@ fn launch_with_args(params: &StartParams, mut args: Vec<String>) -> Result<super
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let env = match &params.location {
+    let mut env = match &params.location {
         Location::Wsl { distro } => super::location::wsl_login_path(distro)
             .map(|path| vec![("PATH".to_string(), path)])
             .unwrap_or_default(),
         Location::Native => Vec::new(),
     };
+    env.extend(mcp.env.iter().cloned());
     let (program, args) = if matches!(params.location, Location::Native) {
         native_claude_command(args)
     } else {
@@ -1910,7 +1916,7 @@ pub(super) fn start_live_for_test(
     params: StartParams,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    start_live(ChildProc::spawn(&spec)?, params, events, None)
+    start_live(ChildProc::spawn(&spec)?, params, events, None, None)
 }
 
 #[cfg(test)]
@@ -2143,7 +2149,7 @@ mod tests {
     fn claude_rewind_command_resumes_and_forks_at_the_previous_assistant() {
         let mut params = sample_start("/tmp/example");
         params.fork_from_native_id = Some("source-session".into());
-        let spec = launch_spec(&params, Some("previous-assistant")).unwrap();
+        let spec = launch_spec(&params, Some("previous-assistant"), &Default::default()).unwrap();
         assert!(spec.args.windows(2).any(|args| args == ["--resume", "source-session"]));
         assert!(spec.args.iter().any(|arg| arg == "--fork-session"));
         assert!(spec.args.windows(2).any(|args| args == ["--resume-session-at", "previous-assistant"]));
@@ -2194,7 +2200,7 @@ mod tests {
     fn launch_spec_passes_each_workspace_folder_as_its_own_argument() {
         let mut params = sample_start(if cfg!(windows) { r"C:\work" } else { "/work" });
         params.additional_folders = vec!["/shared one".into(), "/shared-two".into()];
-        let spec = launch_spec(&params, None).unwrap();
+        let spec = launch_spec(&params, None, &Default::default()).unwrap();
         assert_eq!(spec.cwd.as_deref(), Some(params.cwd.as_path()));
         let folders: Vec<_> = spec.args.windows(2).filter(|pair| pair[0] == "--add-dir")
             .map(|pair| pair[1].as_str()).collect();
@@ -2203,7 +2209,7 @@ mod tests {
 
     #[test]
     fn launch_spec_invokes_claude_on_native() {
-        let spec = launch_spec(&sample_start("/tmp/example"), None).unwrap();
+        let spec = launch_spec(&sample_start("/tmp/example"), None, &Default::default()).unwrap();
         assert_eq!(spec.program, "claude");
         assert_eq!(spec.args[0], "-p");
         assert_eq!(

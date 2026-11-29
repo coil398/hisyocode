@@ -353,6 +353,7 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
             env.extend([
                 ("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-cli".into()),
                 ("DISABLE_TELEMETRY".into(), "1".into()),
+                (crate::mcp_selection::CLAUDE_CONNECTORS.into(), "false".into()),
                 (
                     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
                     "1".into(),
