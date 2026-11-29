@@ -3,6 +3,9 @@
 use crate::session::{ApprovalRequest, Session, SessionId, Timestamp, TurnItem};
 use serde::{Deserialize, Serialize};
 
+#[path = "agy_subagents.rs"]
+pub mod agy;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {

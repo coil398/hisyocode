@@ -1,10 +1,13 @@
 //! 日別の使用量。ターンの累積スナップショットは、再生後の値を一度だけ集計する。
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agent::{AgentEvent, RateWindow, ThreadEvent, UsageState};
+use crate::agent::location::Location;
+use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
 use crate::event_replay::{self, ThreadMeta};
 use crate::model_prefs::ModelPrefs;
 use crate::session::{Session, Timestamp, TokenUsage};
@@ -25,6 +28,75 @@ pub struct UsageRecord {
 pub struct ThreadUsage {
     pub records: Vec<UsageRecord>,
     pub limits: Option<UsageState>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct LimitCache {
+    pub local: Vec<LocatedLimit>,
+    pub remotes: BTreeMap<String, Vec<LocatedLimit>>,
+}
+
+impl LimitCache {
+    pub fn load(home: &Path) -> Self {
+        let path = home.join(".hisyocode/usage-limits.json");
+        let result = std::fs::read(path).and_then(|bytes| {
+            serde_json::from_slice(&bytes).map_err(std::io::Error::from)
+        });
+        match result {
+            Ok(cache) => cache,
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    crate::dlog::err("app.usage.cache_read", &error.to_string());
+                }
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(mut self, home: &Path) -> Result<(), String> {
+        self.local.retain(|limit| limit_time(&limit.state).is_some());
+        self.remotes.retain(|_, limits| {
+            limits.retain(|limit| limit_time(&limit.state).is_some());
+            !limits.is_empty()
+        });
+        let dir = home.join(".hisyocode");
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
+        crate::events::save_atomic(&dir, &dir.join("usage-limits.json"), &bytes).map_err(str::to_owned)
+    }
+
+    /// Returns true when the persisted observation changes. Unknown results only affect the UI.
+    pub fn merge(&mut self, remote: Option<&str>, location: &Location, provider: &str, state: &UsageState) -> bool {
+        let limits = match remote {
+            Some(host) => self.remotes.entry(host.to_owned()).or_default(),
+            None => &mut self.local,
+        };
+        let provider = if provider == "antigravity" { "agy" } else { provider };
+        let at = limit_time(state);
+        let current = limits.iter_mut().find(|limit| {
+            limit.provider.as_str() == provider && match (&limit.location, location) {
+                (Location::Wsl { distro: saved }, Location::Wsl { distro }) => saved.eq_ignore_ascii_case(distro),
+                (saved, location) => saved == location,
+            }
+        });
+        match current {
+            Some(limit) if at > limit_time(&limit.state) => limit.state = state.clone(),
+            Some(_) => return false,
+            None => limits.push(LocatedLimit {
+                location: location.clone(),
+                provider: ProviderId(provider.to_owned()),
+                state: if at.is_some() { state.clone() } else { UsageState::Unknown },
+            }),
+        }
+        at.is_some()
+    }
+}
+
+fn limit_time(state: &UsageState) -> Option<Timestamp> {
+    match state {
+        UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some(*at_ms),
+        _ => None,
+    }
 }
 
 pub fn from_events(

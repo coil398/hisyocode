@@ -8,12 +8,14 @@ use gpui::{
     div, point, px, relative, rgb, size, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
     FontWeight, Pixels, Point, ScrollHandle, SharedString, Size, Window,
 };
-use hisyocode_core::agent::{location::Location, Availability, LocatedLimit, RateWindow, UsageState};
+use hisyocode_core::agent::{
+    location::Location, Availability, LocatedLimit, RateLimitSnapshot, RateWindow, UsageState,
+};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_tokens, format_usd};
 use hisyocode_core::usage_history::{
-    self, day_label, Day, Project, ThreadUsage, Totals, UsageReport, UsageThread,
+    self, day_label, Day, LimitCache, Project, ThreadUsage, Totals, UsageReport, UsageThread,
 };
 use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
 
@@ -35,7 +37,11 @@ pub(super) struct UsagePage {
     data: Option<PageData>,
     busy: bool,
     next_refresh: Option<Instant>,
-    limits: Option<Vec<LocatedLimit>>,
+    limits: LimitCache,
+    limit_cache_loaded: bool,
+    limit_cache_loading: bool,
+    limit_cache_dirty: bool,
+    limit_cache_saving: bool,
     limits_busy: bool,
     next_limit_probe: Option<Instant>,
 }
@@ -219,9 +225,12 @@ impl RootView {
     }
 
     pub(super) fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        if let Some(home) = self.term_base.clone().filter(|_| self.desktop_services) {
+            self.refresh_limit_cache(home, cx);
+        }
         self.refresh_limit_probes(cx);
         let page = &mut self.usage_page;
-        if !page.open || self.settings.open || page.busy {
+        if !page.open || self.settings.open || page.busy || page.limit_cache_loading {
             return;
         }
         let revision = self.refresh.revision;
@@ -252,6 +261,14 @@ impl RootView {
                 })
             })
             .collect();
+        for host in &self.remotes {
+            for limit in remote_limit_probes(&host.panel) {
+                page.limit_cache_dirty |= page.limits.merge(
+                    Some(&host.remote.id), &limit.location, limit.provider.as_str(), &limit.state,
+                );
+            }
+        }
+        page.merge_history_limits(&remote);
         cx.spawn(async move |root, cx| {
             let data = cx
                 .background_executor()
@@ -305,13 +322,52 @@ impl RootView {
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
-                root.usage_page.busy = false;
-                root.usage_page.data = Some(data);
-                root.usage_page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
+                let page = &mut root.usage_page;
+                page.merge_history_limits(&data.local.threads);
+                page.busy = false;
+                page.data = Some(data);
+                page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn refresh_limit_cache(&mut self, home: std::path::PathBuf, cx: &mut Context<Self>) {
+        let page = &mut self.usage_page;
+        if !page.limit_cache_loaded {
+            if page.limit_cache_loading {
+                return;
+            }
+            page.limit_cache_loading = true;
+            cx.spawn(async move |root, cx| {
+                let limits = cx.background_executor().spawn(async move { LimitCache::load(&home) }).await;
+                let _ = root.update(cx, |root, cx| {
+                    let page = &mut root.usage_page;
+                    page.limits = limits;
+                    page.limit_cache_loaded = true;
+                    page.limit_cache_loading = false;
+                    cx.notify();
+                });
+            }).detach();
+        } else if page.limit_cache_dirty && !page.limit_cache_saving {
+            page.limit_cache_dirty = false;
+            page.limit_cache_saving = true;
+            let limits = page.limits.clone();
+            cx.spawn(async move |root, cx| {
+                cx.background_executor().spawn(async move {
+                    if let Err(error) = limits.save(&home) {
+                        dlog::err("app.usage.cache_write", &error);
+                    }
+                }).await;
+                let _ = root.update(cx, |root, cx| {
+                    root.usage_page.limit_cache_saving = false;
+                    if root.usage_page.limit_cache_dirty {
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        }
     }
 
     fn refresh_limit_probes(&mut self, cx: &mut Context<Self>) {
@@ -319,6 +375,7 @@ impl RootView {
         if !self.desktop_services
             || !page.open
             || page.tab != Tab::Limits
+            || !page.limit_cache_loaded
             || page.limits_busy
             || page.next_limit_probe.is_some_and(|at| Instant::now() < at)
         {
@@ -328,14 +385,28 @@ impl RootView {
             return;
         };
         page.limits_busy = true;
+        page.limits.local.retain(|limit| matches!(limit.state, UsageState::Known { .. }));
+        let results = supervisor.probe_limits();
         cx.spawn(async move |root, cx| {
-            let limits = cx
-                .background_executor()
-                .spawn(async move { supervisor.probe_limits() })
-                .await;
+            let mut results = results;
+            loop {
+                let (result, receiver) = cx.background_executor().spawn(async move {
+                    (results.recv(), results)
+                }).await;
+                results = receiver;
+                let Ok(limit) = result else { break };
+                if root.update(cx, |root, cx| {
+                    let page = &mut root.usage_page;
+                    page.limit_cache_dirty |= page.limits.merge(
+                        None, &limit.location, limit.provider.as_str(), &limit.state,
+                    );
+                    cx.notify();
+                }).is_err() {
+                    return;
+                }
+            }
             let _ = root.update(cx, |root, cx| {
                 let page = &mut root.usage_page;
-                page.limits = Some(limits);
                 page.limits_busy = false;
                 page.next_limit_probe = Some(Instant::now() + Duration::from_secs(60));
                 cx.notify();
@@ -506,6 +577,18 @@ impl RootView {
                             .child(body),
                     ),
             )
+    }
+}
+
+impl UsagePage {
+    fn merge_history_limits(&mut self, sources: &[Source]) {
+        for source in sources {
+            if let Some(state) = source.usage.limits.as_ref() {
+                self.limit_cache_dirty |= self.limits.merge(
+                    source.remote.as_deref(), &source.location, &source.provider, state,
+                );
+            }
+        }
     }
 }
 
@@ -1271,128 +1354,76 @@ fn cell(text: impl Into<gpui::SharedString>, width: f32) -> Div {
 impl RootView {
     fn render_limits(&self, theme: Theme) -> Div {
         let page = &self.usage_page;
-        let local = page
-            .data
-            .as_ref()
-            .into_iter()
-            .flat_map(|data| data.local.threads.iter())
-            .filter_map(|source| {
-                Some((
-                    &source.location,
-                    source.provider.as_str(),
-                    source.title.as_str(),
-                    source.usage.limits.as_ref()?,
-                ))
+        let hosts = std::iter::once((None, page.limits.local.as_slice())).chain(
+            self.remotes.iter().filter_map(|remote| {
+                let limits = page.limits.remotes.get(&remote.remote.id)?;
+                Some((Some(remote.remote.name.as_str()), limits.as_slice()))
+            }),
+        );
+        let mut cards = Vec::new();
+        let mut missing = Vec::new();
+        for (host, limits) in hosts {
+            let mut limits: Vec<_> = limits.iter().collect();
+            limits.sort_by_key(|limit| {
+                let distro = match &limit.location {
+                    Location::Native => None,
+                    Location::Wsl { distro } => Some(distro.as_str()),
+                };
+                (distro, limit.provider.as_str())
             });
-        let render = |row: LimitCard<'_>| {
-            limit_card(
-                row.place, row.provider, row.source, row.state, self.sidebar.now_ms, theme,
-            )
-        };
-        let mut cards: Vec<_> = collect_limits(page.limits.as_deref().unwrap_or_default(), local, None)
-            .into_iter()
-            .map(render)
-            .collect();
-        for remote in &self.remotes {
-            let histories: Vec<_> = remote
-                .panel
-                .threads
-                .iter()
-                .filter_map(|thread| {
-                    let session = remote.session(&thread.thread_id)?;
-                    Some((
-                        thread,
-                        display_title(session),
-                        remote.usage_history(&thread.thread_id)?,
-                    ))
-                })
-                .collect();
-            let probes = remote_limit_probes(&remote.panel);
-            let histories = histories.iter().filter_map(|(thread, title, usage)| {
-                Some((
-                    &thread.location,
-                    thread.provider.as_str(),
-                    *title,
-                    usage.limits.as_ref()?,
-                ))
-            });
-            cards.extend(
-                collect_limits(&probes, histories, Some(&remote.remote.name))
-                    .into_iter()
-                    .map(render),
-            );
+
+            let mut unavailable = BTreeMap::<_, Vec<_>>::new();
+            for limit in limits {
+                let place = limit_place(host, &limit.location);
+                let provider = limit.provider.as_str();
+                match &limit.state {
+                    UsageState::Known { snapshot, at_ms } => cards.push(
+                        limit_card(place, provider, snapshot, *at_ms, self.sidebar.now_ms, theme)
+                            .id(("usage-limit-card", cards.len()))
+                            .debug_selector(|| "usage-limit-card".into()),
+                    ),
+                    UsageState::Unknown => unavailable.entry(place).or_default().push(provider_label(provider)),
+                }
+            }
+            missing.extend(unavailable.into_iter().map(|(place, providers)| {
+                div()
+                    .text_size(theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1]))
+                    .child(format!("{place} · {}", providers.join("、")))
+            }));
         }
-        let empty = cards.is_empty();
+
+        let has_cards = !cards.is_empty();
+        let has_missing = !missing.is_empty();
+        let updating = page.limit_cache_loading || page.limits_busy || page.busy;
         div()
             .flex()
-            .flex_wrap()
+            .flex_col()
             .gap_3()
-            .items_start()
-            .children(cards)
-            .when(empty, |list| {
-                let message = if page.limits_busy || page.busy {
-                    "読み込み中…"
-                } else {
-                    "不明"
-                };
-                list.child(card(theme).p_4().child(message))
+            .when(has_cards, |list| {
+                list.child(div().flex().flex_wrap().gap_2().items_start().children(cards))
+            })
+            .when(has_missing, |list| {
+                list.child(
+                    div().flex().flex_col().gap_1()
+                        .child(crate::ui::section_heading("不明", theme))
+                        .children(missing),
+                )
+            })
+            .when(updating || (!has_cards && !has_missing), |list| {
+                list.child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child(
+                    if updating { "読み込み中…" } else { "不明" },
+                ))
             })
     }
 }
 
-struct LimitCard<'a> {
-    place: String,
-    provider: &'a str,
-    source: Option<&'a str>,
-    state: &'a UsageState,
-}
-
-fn distro_key(location: &Location) -> Option<String> {
-    match location {
-        Location::Native => None,
-        Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
+fn limit_place(host: Option<&str>, location: &Location) -> String {
+    match (host, location) {
+        (Some(host), Location::Native) => host.to_owned(),
+        (Some(host), location) => format!("{host} · {}", location_label(location)),
+        (None, location) => location_label(location),
     }
-}
-
-fn collect_limits<'a>(
-    probes: &'a [LocatedLimit],
-    histories: impl Iterator<Item = (&'a Location, &'a str, &'a str, &'a UsageState)>,
-    host: Option<&str>,
-) -> Vec<LimitCard<'a>> {
-    let mut installed: BTreeMap<_, _> = probes
-        .iter()
-        .map(|probe| {
-            let key = (distro_key(&probe.location), probe.provider.as_str());
-            (key, (probe, Vec::new()))
-        })
-        .collect();
-    for (location, provider, title, state) in histories {
-        if let Some((_, rows)) = installed.get_mut(&(distro_key(location), provider)) {
-            rows.push((title, state));
-        }
-    }
-    let mut cards = Vec::new();
-    for ((_, provider), (probe, mut rows)) in installed {
-        let place = match (host, &probe.location) {
-            (Some(host), Location::Native) => host.to_owned(),
-            (Some(host), location) => format!("{host} · {}", location_label(location)),
-            (None, location) => location_label(location),
-        };
-        let is_new_snapshot = matches!(probe.state, UsageState::Known { .. })
-            && !rows.iter().any(|(_, state)| *state == &probe.state);
-        if is_new_snapshot || rows.is_empty() {
-            rows.insert(0, ("現在の利用枠", &probe.state));
-        }
-        // A plan name alone cannot identify the account behind a thread's snapshot.
-        let multiple = rows.len() > 1;
-        cards.extend(rows.into_iter().map(|(title, state)| LimitCard {
-            place: place.clone(),
-            provider,
-            source: multiple.then_some(title),
-            state,
-        }));
-    }
-    cards
 }
 
 fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
@@ -1422,62 +1453,56 @@ fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
 fn limit_card(
     place: String,
     provider: &str,
-    source: Option<&str>,
-    state: &UsageState,
+    snapshot: &RateLimitSnapshot,
+    at_ms: u64,
     now: u64,
     theme: Theme,
 ) -> Div {
-    let plan = match state {
-        UsageState::Known { snapshot, .. } => snapshot.plan.as_deref(),
-        UsageState::Unknown => None,
+    let caption = match snapshot.plan.as_deref() {
+        Some(plan) if !plan.is_empty() => format!("{place} · {plan}"),
+        _ => place,
     };
-    let caption = plan
-        .filter(|plan| !plan.is_empty())
-        .map_or(place.clone(), |plan| format!("{place} · {plan}"));
-    let mut card = card(theme)
-        .w(px(302.))
+    card(theme)
+        .w(px(264.))
         .max_w_full()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
+        .gap_2()
+        .p_3()
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(theme::dot(provider_color(provider, theme)))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(provider_label(provider).to_owned()),
-                )
-                .child(
-                    theme::single_line(caption)
-                        .ml_auto()
-                        .text_color(rgb(theme.fg[1]))
-                        .text_size(theme::TEXT_XS),
-                ),
-        )
-        .when_some(source, |card, source| {
-            card.child(
-                theme::single_line(source.to_owned())
-                    .text_color(rgb(theme.fg[1]))
-                    .text_size(theme::TEXT_XS),
+            div().flex().flex_col().gap_1().child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x_2()
+                    .child(
+                        div().flex().items_center().gap_1p5()
+                            .child(theme::dot(provider_color(provider, theme)))
+                            .child(
+                                div().text_size(theme::TEXT_SM).font_weight(FontWeight::SEMIBOLD)
+                                    .child(provider_label(provider).to_owned()),
+                            ),
+                    )
+                    .child(
+                        div().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_MICRO)
+                            .child(limit_age(at_ms, now)),
+                    ),
             )
-        });
-    if let UsageState::Known { snapshot, .. } = state {
-        if !snapshot.windows.is_empty() {
-            return card.children(
-                snapshot
-                    .windows
-                    .iter()
-                    .map(|window| limit_window(window, now, theme)),
-            );
-        }
+            .child(div().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_XS).child(caption)),
+        )
+        .children(snapshot.windows.iter().map(|window| limit_window(window, now, theme)))
+}
+
+fn limit_age(at_ms: u64, now: u64) -> String {
+    let minutes = now.saturating_sub(at_ms) / 60_000;
+    match minutes {
+        0 => "取得したばかり".into(),
+        1..=59 => format!("{minutes}分前に取得"),
+        60..=1_439 => format!("{}時間前に取得", minutes / 60),
+        _ => format!("{}日前に取得", minutes / 1_440),
     }
-    card = card.child(div().text_color(rgb(theme.fg[1])).child("不明"));
-    card
 }
 
 fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
@@ -1504,13 +1529,15 @@ fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_x_2()
                 .text_size(theme::TEXT_XS)
                 .child(label)
                 .child(
                     div()
+                        .flex_shrink_0()
                         .font_weight(FontWeight::MEDIUM)
                         .child(format!("{} 使用", display.percent)),
                 ),
@@ -1539,11 +1566,11 @@ fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
-    use hisyocode_core::agent::{ProviderId, ThreadEvent};
+    use hisyocode_core::agent::ThreadEvent;
     use hisyocode_core::event_replay::ThreadMeta;
 
     #[test]
-    fn limit_cards_keep_thread_locations_and_hide_uninstalled_providers() {
+    fn limit_rows_keep_the_latest_snapshot_per_provider_and_location() {
         let mut meta: ThreadMeta = serde_json::from_str(include_str!(
             "../../core/tests/fixtures/usage/h-usage-codex.meta.json"
         )).unwrap();
@@ -1551,46 +1578,94 @@ mod limit_tests {
             .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
         let debian = Location::Wsl { distro: "Debian".into() };
+        let mut page = UsagePage::default();
         let mut local = LocalUsage::default();
-        for (id, location, percent) in [
-            ("native", None, 20.),
-            ("ubuntu-first", Some(ubuntu.clone()), 45.),
-            ("ubuntu-second", Some(ubuntu.clone()), 60.),
-            ("debian", Some(debian.clone()), 80.),
+        for (id, location, at, percent) in [
+            ("native", None, 8, 20.),
+            ("ubuntu-new", Some(ubuntu.clone()), 9, 60.),
+            ("ubuntu-old", Some(Location::Wsl { distro: "ubuntu".into() }), 2, 45.),
         ] {
             meta.location = location;
-            meta.title = Some(id.into());
             let mut records = records.clone();
             for record in &mut records {
                 if let hisyocode_core::agent::AgentEvent::RateLimits { snapshot } = &mut record.event {
+                    record.at_ms = at;
                     snapshot.windows[0].used_percent = percent;
                 }
             }
             let (session, usage) = usage_history::from_events(id, Some(&meta), &records, 0);
             local.threads.push(Source::from_session(&session, ThreadKey(id.into()), Arc::new(usage)));
         }
-        let probes = [
-            LocatedLimit { location: Location::Native, provider: ProviderId("codex".into()), state: UsageState::Unknown },
-            LocatedLimit { location: ubuntu.clone(), provider: ProviderId("codex".into()), state: UsageState::Unknown },
-            LocatedLimit { location: debian, provider: ProviderId("claude".into()), state: UsageState::Unknown },
-        ];
-        let histories = local.threads.iter().filter_map(|source| {
-            Some((&source.location, source.provider.as_str(), source.title.as_str(), source.usage.limits.as_ref()?))
-        });
-        let cards = collect_limits(&probes, histories, None);
-        let rows: Vec<_> = cards.iter().map(|card| {
-            let percent = match card.state {
-                UsageState::Known { snapshot, .. } => Some(snapshot.windows[0].used_percent),
+        let cached = known_limit(4, 31.);
+        page.limits.merge(None, &ubuntu, "codex", &cached);
+        page.limits.merge(None, &debian, "claude", &UsageState::Unknown);
+        page.limits.merge(Some("remote"), &Location::Native, "codex", &cached);
+        page.merge_history_limits(&local.threads);
+        // A failed live probe retains the latest known limit.
+        page.limits.merge(None, &ubuntu, "codex", &UsageState::Unknown);
+        let rows: Vec<_> = page.limits.local.iter().map(|limit| {
+            let measured = match &limit.state {
+                UsageState::Known { snapshot, at_ms } => Some((*at_ms, snapshot.windows[0].used_percent)),
                 UsageState::Unknown => None,
             };
-            (card.place.as_str(), card.provider, card.source, percent)
+            (&limit.location, limit.provider.as_str(), measured)
         }).collect();
         assert_eq!(rows, [
-            ("この PC", "codex", None, Some(20.)),
-            ("WSL2 Debian", "claude", None, None),
-            ("WSL2 Ubuntu", "codex", Some("ubuntu-first"), Some(45.)),
-            ("WSL2 Ubuntu", "codex", Some("ubuntu-second"), Some(60.)),
+            (&ubuntu, "codex", Some((9, 60.))),
+            (&debian, "claude", None),
+            (&Location::Native, "codex", Some((8, 20.))),
         ]);
+        assert_eq!(page.limits.remotes["remote"][0].state, cached);
+        let probed = known_limit(10, 72.);
+        assert!(page.limits.merge(None, &ubuntu, "codex", &probed));
+        assert_eq!(page.limits.local[0].state, probed);
+    }
+
+    fn known_limit(at_ms: u64, used_percent: f32) -> UsageState {
+        UsageState::Known {
+            at_ms,
+            snapshot: RateLimitSnapshot {
+                plan: Some("Plus".into()),
+                windows: vec![RateWindow {
+                    label: "Weekly".into(),
+                    used_percent,
+                    window_minutes: Some(10_080),
+                    resets_at_ms: None,
+                }],
+            },
+        }
+    }
+
+    #[gpui::test]
+    fn limits_tab_renders_saved_data_while_probes_are_pending(cx: &mut gpui::TestAppContext) {
+        let home = super::super::tests::temp_home("usage-limit");
+        let mut limits = LimitCache::default();
+        let cached = known_limit(1_795_948_419_000, 32.);
+        limits.merge(None, &Location::Native, "codex", &cached);
+        limits.save(&home).unwrap();
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut root = RootView::new();
+            root.usage_page.open = true;
+            root.usage_page.tab = Tab::Limits;
+            root.usage_page.limits_busy = true;
+            root.usage_page.busy = true;
+            root.refresh_limit_cache(home.clone(), cx);
+            root
+        });
+        cx.simulate_resize(size(px(520.), px(540.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        let card = cx.debug_bounds("usage-limit-card").unwrap();
+        let page = cx.debug_bounds("usage-page").unwrap();
+        assert!(card.left() >= page.left() && card.right() <= page.right());
+        view.update(cx, |root, _| {
+            let page = &root.usage_page;
+            assert!(page.limits_busy && page.data.is_none());
+            assert_eq!(page.limits.local[0].state, cached);
+        });
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[gpui::test]

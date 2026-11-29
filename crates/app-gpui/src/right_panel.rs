@@ -10,9 +10,10 @@ use gpui::{
     MouseDownEvent,
 };
 use hisyocode_core::{
+    agent::location::Location,
     file_view, project_files, project_ports,
-    session::{Session, Timestamp},
-    subagents,
+    session::{Session, Timestamp, TurnItem},
+    subagents::{self, agy},
     terminal::ProjectDirectory,
     thread_details::{self, ArtifactSource},
     threads::ThreadKey,
@@ -21,31 +22,18 @@ use hisyocode_core::{
 use super::{input_field, toolbar_button, Focus, InputField, RootView, Theme};
 use crate::{session_list, theme::single_line};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PanelTab {
-    #[default]
-    Files,
-    Diff,
-    Browser,
-    Artifacts,
-    Subagents,
-    Issue,
-    Pull,
-    Actions,
-}
+pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
-impl PanelTab {
-    const TABS: [(Self, &'static str); 8] = [
-        (Self::Files, "ファイル"),
-        (Self::Diff, "差分"),
-        (Self::Browser, "ブラウザ"),
-        (Self::Artifacts, "アーティファクト"),
-        (Self::Subagents, "サブエージェント"),
-        (Self::Issue, "Issue"),
-        (Self::Pull, "PR"),
-        (Self::Actions, "Actions"),
-    ];
-}
+const TABS: [(PanelTab, &str); 8] = [
+    (PanelTab::Files, "ファイル"),
+    (PanelTab::Diff, "差分"),
+    (PanelTab::Browser, "ブラウザ"),
+    (PanelTab::Artifacts, "アーティファクト"),
+    (PanelTab::Subagents, "サブエージェント"),
+    (PanelTab::Issue, "Issue"),
+    (PanelTab::Pull, "PR"),
+    (PanelTab::Actions, "Actions"),
+];
 
 #[derive(Default)]
 pub(super) struct RightPanel {
@@ -55,6 +43,24 @@ pub(super) struct RightPanel {
     ports: Option<Result<BTreeSet<u16>, String>>,
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
+    agy: AgySubagents,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AgySource {
+    thread_id: String,
+    native_id: Option<String>,
+    location: Location,
+}
+
+#[derive(Default)]
+struct AgySubagents {
+    source: Option<AgySource>,
+    reader: Option<agy::Reader>,
+    children: Vec<agy::Child>,
+    checked_at: Option<Instant>,
+    reading: bool,
+    error: Option<String>,
 }
 
 impl RootView {
@@ -83,7 +89,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current();
-        let tabs = PanelTab::TABS
+        let tabs = TABS
             .into_iter()
             .enumerate()
             .map(|(index, (item, label))| {
@@ -162,6 +168,7 @@ impl RootView {
             .child(
                 div()
                     .id("right-panel-resize")
+                    .debug_selector(|| "right-panel-resize".into())
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -188,6 +195,96 @@ impl RootView {
         } else {
             self.list.selected_session()
         }
+    }
+
+    fn agy_source(&self) -> Option<AgySource> {
+        if self.panel_tab() != Some(PanelTab::Subagents) || self.selected_remote().is_some() {
+            return None;
+        }
+        let session = self.panel_session()?;
+        if !matches!(session_list::runtime_name(&session.agent), "agy" | "antigravity") {
+            return None;
+        }
+        let info = self.live.thread_info(&session.id.0);
+        Some(AgySource {
+            thread_id: session.id.0.clone(),
+            native_id: info.and_then(|info| info.native_session_id.clone()),
+            location: self.live.session_location(session),
+        })
+    }
+
+    pub(super) fn sync_agy_subagents(&mut self, cx: &mut Context<Self>) {
+        let source = self.agy_source();
+        let state = &mut self.right_panel.agy;
+        if state.source != source {
+            *state = AgySubagents {
+                source: source.clone(),
+                reading: state.reading,
+                ..Default::default()
+            };
+        }
+        if state.reading || state.checked_at.is_some_and(|at| {
+            at.elapsed() < Duration::from_millis(super::REFRESH_TICK_MS)
+        }) {
+            return;
+        }
+        let (Some(source), Some(home)) = (source, self.term_base.clone()) else { return };
+        state.reading = true;
+        let reader = state.reader.take();
+        let previous_error = state.error.clone();
+        cx.spawn(async move |view, cx| {
+            let queried = source.clone();
+            let (reader, children) = cx.background_executor().spawn(async move {
+                let opened = match reader {
+                    Some(reader) => Ok(Some(reader)),
+                    None => {
+                        let native_id = queried.native_id.or_else(|| {
+                            hisyocode_core::event_replay::native_session_id(&home, &queried.thread_id)
+                        });
+                        native_id.map(|id| agy::Reader::open(&home, &queried.location, &id)).transpose()
+                    }
+                };
+                let (reader, children) = match opened {
+                    Ok(Some(mut reader)) => {
+                        let children = reader.read().map_err(|error| error.to_string());
+                        (Some(reader), children)
+                    }
+                    Ok(None) => (None, Ok(Vec::new())),
+                    Err(error) => (None, Err(error)),
+                };
+                if let Err(error) = &children {
+                    if previous_error.as_ref() != Some(error) {
+                        hisyocode_core::dlog::err("agy.subagents.read", &format!("thread={} {error}", queried.thread_id));
+                    }
+                }
+                (reader, children)
+            }).await;
+            let _ = view.update(cx, |root, cx| {
+                let state = &mut root.right_panel.agy;
+                state.reading = false;
+                if state.source.as_ref() != Some(&source) {
+                    cx.notify();
+                    return;
+                }
+                state.reader = reader;
+                let first_read = state.checked_at.replace(Instant::now()).is_none();
+                match children {
+                    Ok(children) => {
+                        let recovered = state.error.take().is_some();
+                        if state.children != children || first_read || recovered {
+                            state.children = children;
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        if first_read || state.error.as_ref() != Some(&error) {
+                            cx.notify();
+                        }
+                        state.error = Some(error);
+                    }
+                }
+            });
+        }).detach();
     }
 
     pub(super) fn sync_browser_ports(&mut self, cx: &mut Context<Self>) {
@@ -509,7 +606,7 @@ impl RootView {
     }
 
     fn render_subagents_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        use session_list::{AttentionReason, RowStatus};
+        use session_list::RowStatus;
 
         let mut rows = panel_scroll("thread-subagents");
         let Some(parent) = self.panel_session() else {
@@ -547,23 +644,28 @@ impl RootView {
                 );
             }
         }
-        let reports: Vec<_> = subagents::reports(parent)
-            .filter(|report| {
-                !children.contains_key(report.id.as_str())
-                    && !children.values().any(|(child, _, _)| {
-                        let panel = self
-                            .selected_remote()
-                            .map_or(&self.live, |(remote, _)| &remote.panel);
-                        panel
-                            .thread_info(&child.id.0)
-                            .and_then(|info| info.native_session_id.as_deref())
-                            == Some(report.id.as_str())
-                    })
-            })
+        let panel = self.selected_remote().map_or(&self.live, |(remote, _)| &remote.panel);
+        let mut known_ids: BTreeSet<_> = children.keys().copied().collect();
+        known_ids.extend(children.values().filter_map(|(child, _, _)| {
+            panel.thread_info(&child.id.0)?.native_session_id.as_deref()
+        }));
+        let agy = &self.right_panel.agy;
+        let agy_children: Vec<_> = agy.children.iter()
+            .filter(|child| known_ids.insert(child.id.as_str()))
             .collect();
-        if children.is_empty() && reports.is_empty() {
+        let reports: Vec<_> = subagents::reports(parent)
+            .filter(|report| !known_ids.contains(report.id.as_str()))
+            .collect();
+        if children.is_empty() && reports.is_empty() && agy_children.is_empty() {
+            let message = if agy.reading && agy.checked_at.is_none() {
+                "読み込み中"
+            } else if agy.error.is_some() {
+                "サブエージェントを読み込めませんでした"
+            } else {
+                "サブエージェントなし"
+            };
             return rows
-                .child(panel_message("サブエージェントなし", theme))
+                .child(panel_message(message, theme))
                 .into_any_element();
         }
 
@@ -611,18 +713,13 @@ impl RootView {
             );
         }
 
-        let parent_key = ThreadKey::of(parent);
+        let parent_key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(parent));
         for (index, report) in reports.into_iter().enumerate() {
-            let status = match report.status {
-                subagents::Status::Running => RowStatus::Running,
-                subagents::Status::Attention => RowStatus::Attention(AttentionReason::Failure),
-                subagents::Status::Completed => RowStatus::Completed,
-            };
+            let status = provider_status(report.status);
             let key = (parent_key.clone(), report.id.clone());
             let expanded = self.right_panel.expanded.contains(&key);
             let title = report.title.as_deref().unwrap_or(&report.id);
-            rows = rows.child(
-                subagent_row(
+            let row = subagent_row(
                     ("provider-child", index),
                     title,
                     &session_list::agent_label(&parent.agent),
@@ -645,18 +742,74 @@ impl RootView {
                                 report.summary.clone()
                             }),
                     )
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    if !root.right_panel.expanded.remove(&key) {
-                        root.right_panel.expanded.insert(key.clone());
-                    }
-                    cx.notify();
-                })),
-            );
+                });
+            rows = rows.child(expandable_subagent(row, key, cx));
+        }
+        for child in agy_children {
+            let status = provider_status(child.status());
+            let transcript = &child.transcript;
+            let title = [&child.role, &child.type_name, &child.id].into_iter()
+                .map(|label| label.trim()).find(|label| !label.is_empty()).unwrap_or(&child.id);
+            let provider = transcript.model.as_deref().unwrap_or("Antigravity");
+            let activity = transcript.items.last().and_then(session_list::item_text).unwrap_or_default();
+            let key = (parent_key.clone(), child.id.clone());
+            let expanded = self.right_panel.expanded.contains(&key);
+            let id = child.id.clone();
+            let row = subagent_row(
+                gpui::SharedString::from(format!("agy-child-{id}")), title, provider, status,
+                elapsed(status, transcript.started_at, transcript.updated_at), &activity, theme,
+            )
+            .debug_selector(move || format!("agy-child-{id}"))
+            .when(expanded, |row| {
+                row.child(agy_subagent_detail(child, self.sidebar.now_ms, theme))
+            });
+            rows = rows.child(expandable_subagent(row, key, cx));
         }
         rows.into_any_element()
     }
+}
+
+fn provider_status(status: subagents::Status) -> session_list::RowStatus {
+    use session_list::{AttentionReason, RowStatus};
+    match status {
+        subagents::Status::Running => RowStatus::Running,
+        subagents::Status::Attention => RowStatus::Attention(AttentionReason::Failure),
+        subagents::Status::Completed => RowStatus::Completed,
+    }
+}
+
+fn expandable_subagent(
+    row: gpui::Stateful<gpui::Div>,
+    key: (ThreadKey, String),
+    cx: &mut Context<RootView>,
+) -> gpui::Stateful<gpui::Div> {
+    row.cursor_pointer().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+        if !root.right_panel.expanded.remove(&key) {
+            root.right_panel.expanded.insert(key.clone());
+        }
+        cx.notify();
+    }))
+}
+
+fn agy_subagent_detail(child: &agy::Child, now: Timestamp, theme: Theme) -> gpui::Div {
+    let transcript = &child.transcript;
+    let activity = transcript.updated_at.map_or_else(|| "最終活動 不明".into(), |at| {
+        format!("最終活動 {}前", elapsed_time(Some(at), Some(now)))
+    });
+    let id = child.id.clone();
+    div()
+        .debug_selector(move || format!("agy-child-detail-{id}"))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .text_color(rgb(theme.fg[1]))
+        .child(format!("{} · {} ステップ · {activity}", child.type_name, transcript.steps))
+        .when(!transcript.task.is_empty(), |detail| detail.child(transcript.task.clone()))
+        .children(transcript.items.iter().filter_map(|item| match item {
+            TurnItem::OtherTool { name } => Some(format!("ツール · {name}")),
+            _ => session_list::item_text(item),
+        }))
 }
 
 pub(super) fn panel_scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -820,5 +973,94 @@ fn elapsed_time(start: Option<Timestamp>, end: Option<Timestamp>) -> String {
         format!("{}分{}秒", seconds / 60, seconds % 60)
     } else {
         format!("{}時間{}分", seconds / 3600, (seconds / 60) % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::root::tests::{session, temp_home};
+    use hisyocode_core::{event_replay, session::{AgentKind, TurnStatus}};
+    use std::fs;
+
+    #[gpui::test]
+    fn agy_subagents_load_expand_and_refresh_for_the_selected_thread(cx: &mut gpui::TestAppContext) {
+        const PARENT: &str = "11111111-1111-4111-8111-111111111111";
+        const CHILD: &str = "22222222-2222-4222-8222-222222222222";
+        const ROW: &str = "agy-child-22222222-2222-4222-8222-222222222222";
+        const DETAIL: &str = "agy-child-detail-22222222-2222-4222-8222-222222222222";
+
+        let home = temp_home("agy-subagents");
+        event_replay::save_meta(&home, &event_replay::ThreadMeta {
+            thread_id: "h-parent".into(),
+            agent: "agy".into(),
+            cwd: None,
+            location: Some(Location::Native),
+            title: None,
+            native_session_id: Some(PARENT.into()),
+            model: None,
+            parent: None,
+        }).unwrap();
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        let descriptor = brain.join(PARENT).join(format!(".system_generated/subagents/{CHILD}.json"));
+        fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        let set_state = |state: &str| {
+            fs::write(&descriptor, serde_json::json!({
+                "conversationId": CHILD, "state": state,
+                "subagentDescriptor": {"role": "Auditor", "typeName": "research"},
+            }).to_string()).unwrap();
+        };
+        set_state("SUBAGENT_STATE_ALIVE");
+        let transcript = brain.join(CHILD).join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(transcript, concat!(
+            "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Review fixtures.\"}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"example-model\",\"content\":\"Done.\"}\n",
+        )).unwrap();
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("h-parent", "Parent", TurnStatus::Running);
+            parent.agent = AgentKind::Other("agy".into());
+            let other = session("other", "Other", TurnStatus::Completed);
+            let mut root = RootView::with_sessions(vec![parent, other]);
+            root.term_base = Some(home.clone());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Subagents);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds(DETAIL).is_none());
+        let row_center = cx.debug_bounds(ROW).unwrap().center();
+        cx.simulate_click(row_center, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds(DETAIL).is_some());
+        assert_eq!(view.read_with(cx, |root, _| root.right_panel.agy.children[0].status()), subagents::Status::Running);
+
+        set_state("SUBAGENT_STATE_DEAD");
+        view.update(cx, |root, cx| {
+            root.right_panel.agy.checked_at = None;
+            root.sync_agy_subagents(cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds(DETAIL).is_some());
+        assert_eq!(view.read_with(cx, |root, _| root.right_panel.agy.children[0].status()), subagents::Status::Completed);
+
+        view.update(cx, |root, cx| {
+            root.select_key(&ThreadKey("codex/other".into()));
+            assert_eq!(root.list.selected_session().unwrap().id.0, "other");
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.right_panel.agy.source.is_none());
+            assert!(root.right_panel.agy.children.is_empty());
+            assert_eq!(root.panel_tab(), Some(PanelTab::Subagents));
+        });
+        fs::remove_dir_all(home).unwrap();
     }
 }
