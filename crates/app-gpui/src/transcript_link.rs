@@ -74,10 +74,11 @@ impl Target {
             Self::Web(url) if authored.is_empty() => url.clone(),
             Self::Web(_) => authored.to_owned(),
             Self::File { path, line } => {
-                let name = path
-                    .rsplit(['/', '\\'])
-                    .find(|part| !part.is_empty())
-                    .unwrap_or(path);
+                let name = if drive_path(path) || unc_linux(path).is_some() {
+                    path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path)
+                } else {
+                    Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path)
+                };
                 with_line(name, *line)
             }
         }
@@ -167,6 +168,28 @@ pub(crate) fn resolve_file(
     unix_wsl: Option<&str>,
 ) -> Result<PathBuf, String> {
     let error = || "ファイルの場所を特定できない".to_owned();
+    if host == HostOs::Unix
+        && !drive_path(path)
+        && !path.starts_with(r"\\")
+        && !path.starts_with("//")
+        && (path.starts_with('/') || path.starts_with("~/") || cwd.is_some_and(|cwd| {
+            let cwd = cwd.to_string_lossy();
+            !drive_path(&cwd) && unc_linux(&cwd).is_none()
+        }))
+    {
+        // Unix resolves `..` after following a directory symlink.
+        let path = if let Some(relative) = path.strip_prefix("~/") {
+            home.ok_or_else(error)?.join(relative)
+        } else if path.starts_with('/') {
+            PathBuf::from(path)
+        } else {
+            cwd.ok_or_else(error)?.join(path)
+        };
+        if !path.to_string_lossy().starts_with('/') || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(error());
+        }
+        return Ok(path);
+    }
     let path = if let Some(relative) = path.strip_prefix("~/") {
         if host == HostOs::Windows && matches!(location, Location::Wsl { .. }) {
             // A WSL session's home can be recovered from its Linux working directory.
@@ -240,6 +263,28 @@ mod tests {
         assert!(Target::parse("file:///tmp/%00", true).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_preview_resolves_parent_after_the_symlink() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        symlink(outside.join("nested"), cwd.join("link")).unwrap();
+        fs::write(cwd.join(r"a\b.txt"), "lexical path").unwrap();
+        fs::write(outside.join(r"a\b.txt"), "real path").unwrap();
+        let target = Target::parse(r"./link/../a\b.txt:1", true).unwrap();
+        assert_eq!(target.label(""), r"a\b.txt:1");
+        let Target::File { path, .. } = target else { panic!() };
+        let resolved = resolve_file(&path, Some(&cwd), &Location::Native, HostOs::Unix, None, None).unwrap();
+        let canonical = resolved.canonicalize().unwrap();
+        assert_eq!(canonical, outside.canonicalize().unwrap().join(r"a\b.txt"));
+        assert_eq!(hisyocode_core::file_view::load(&canonical).unwrap().text, "real path");
+        assert!(hisyocode_core::file_view::load_limited(&canonical, 1).is_err());
+    }
+
     #[test]
     fn resolves_relative_native_and_wsl_paths() {
         let wsl = Location::Wsl {
@@ -253,7 +298,7 @@ mod tests {
                 &native,
                 HostOs::Unix,
                 None,
-                "/a/b.rs",
+                "/a/src/../b.rs",
             ),
             (
                 "./b.rs",

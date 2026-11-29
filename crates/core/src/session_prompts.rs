@@ -282,14 +282,14 @@ impl SessionPaths {
             Provider::Antigravity | Provider::Cursor => ".gemini/antigravity-cli",
         };
         Self {
-            home: filesystem.home.clone(),
+            home: filesystem.home().to_owned(),
             cwd: query
                 .cwd
                 .as_deref()
                 .and_then(|cwd| filesystem.project(cwd, &query.location)),
             config: filesystem
                 .config_override(query.provider)
-                .unwrap_or_else(|| filesystem.home.join(directory)),
+                .unwrap_or_else(|| filesystem.home().join(directory)),
             managed: filesystem.system(query.provider),
         }
     }
@@ -567,9 +567,13 @@ fn transcript_path(query: &Query, paths: &SessionPaths, id: &str) -> Option<Path
             ["sessions", "archived_sessions"]
                 .into_iter()
                 .find_map(|dir| {
+                    let mut visited = HashMap::new();
                     walkdir::WalkDir::new(paths.config.join(dir))
                         .max_depth(4)
+                        .follow_links(true)
                         .into_iter()
+                        .filter_entry(|entry| !entry.file_type().is_dir()
+                            || scan::visit_session_dir(entry.path(), entry.depth(), &mut visited))
                         .filter_map(Result::ok)
                         .find(|entry| {
                             entry.file_name().to_string_lossy().ends_with(&suffix)

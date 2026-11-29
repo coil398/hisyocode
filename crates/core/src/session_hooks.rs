@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::location::{self, HostOs, Location, LocationError, WslPathCfg};
+use crate::provider_paths::ProviderPaths;
 use crate::session::AgentKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +39,15 @@ impl Provider {
 
 #[derive(Clone)]
 pub struct Filesystem {
-    pub(crate) home: PathBuf,
+    paths: ProviderPaths,
     wsl_root: Option<PathBuf>,
 }
 
 impl Filesystem {
+    pub fn home(&self) -> &Path {
+        &self.paths.home
+    }
+
     fn wsl_path(root: &Path, linux: &str) -> PathBuf {
         let separator = std::path::MAIN_SEPARATOR_STR;
         let mut path = root.to_owned();
@@ -83,17 +88,11 @@ impl Filesystem {
     }
 
     pub(crate) fn config_override(&self, provider: Provider) -> Option<PathBuf> {
-        if self.wsl_root.is_some() || self.home != crate::sys::home_dir() {
-            return None;
+        match provider {
+            Provider::Claude => Some(self.paths.claude().to_owned()),
+            Provider::Codex => Some(self.paths.codex().to_owned()),
+            _ => None,
         }
-        let name = match provider {
-            Provider::Claude => "CLAUDE_CONFIG_DIR",
-            Provider::Codex => "CODEX_HOME",
-            _ => return None,
-        };
-        std::env::var_os(name)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
     }
 }
 
@@ -104,7 +103,7 @@ pub struct Filesystems(Arc<Mutex<HashMap<String, Filesystem>>>);
 impl Filesystems {
     pub fn remember_wsl(&self, distro: &str, root: PathBuf, linux_home: &str) -> Filesystem {
         let filesystem = Filesystem {
-            home: Filesystem::wsl_path(&root, linux_home),
+            paths: ProviderPaths::native(&Filesystem::wsl_path(&root, linux_home)),
             wsl_root: Some(root),
         };
         self.0
@@ -117,22 +116,24 @@ impl Filesystems {
     pub fn resolve(&self, home: PathBuf, location: &Location) -> Option<Filesystem> {
         let Location::Wsl { distro } = location else {
             return Some(Filesystem {
-                home,
+                paths: ProviderPaths::native(&home),
                 wsl_root: None,
             });
         };
         if let Some(filesystem) = self.0.lock().unwrap().get(distro).cloned() {
             return Some(filesystem);
         }
-        match location::wsl_home(distro) {
-            Ok(linux_home) => {
+        match ProviderPaths::resolve(&home, location) {
+            Ok(paths) => {
                 let root = location::wsl_unc("/", distro).expect("absolute Linux root");
-                Some(self.remember_wsl(distro, PathBuf::from(root), &linux_home))
+                let filesystem = Filesystem { paths, wsl_root: Some(PathBuf::from(root)) };
+                self.0.lock().unwrap().insert(distro.clone(), filesystem.clone());
+                Some(filesystem)
             }
             Err(error) => {
                 // WSL stderr may include shell startup output.
                 let message = match error {
-                    LocationError::Spawn(_) => "wsl.exe failed to resolve HOME".into(),
+                    LocationError::Spawn(_) => "wsl.exe failed to resolve provider paths".into(),
                     other => other.to_string(),
                 };
                 crate::dlog::kv(
@@ -192,7 +193,7 @@ impl Reader {
         for &provider in providers {
             let rows = self.read_sources(
                 provider,
-                &filesystem.home,
+                filesystem.home(),
                 cwd.as_deref(),
                 filesystem.system(provider).as_deref(),
                 filesystem.config_override(provider),
@@ -201,7 +202,7 @@ impl Reader {
                 "session_hooks.read",
                 &[
                     ("provider", &format!("{provider:?}")),
-                    ("home", &filesystem.home.to_string_lossy()),
+                    ("home", &filesystem.home().to_string_lossy()),
                     (
                         "cwd",
                         &cwd.as_deref()

@@ -104,15 +104,20 @@ pub(super) fn sample(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess]) 
             .filter(|release| release.to_ascii_lowercase().contains("microsoft"))
             .map(|_| std::env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "WSL".into()))
     });
+    sample_host(at, cpu, agents, distro.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn sample_host(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess], distro: Option<String>) -> super::Sample {
+    use std::fs;
+
     let mut proc = Procfs {
         system: fs::read_to_string("/proc/stat")
             .ok()
             .as_deref()
             .and_then(|stat| stat.lines().next())
             .and_then(cpu_total),
-        used_memory: distro
-            .as_ref()
-            .and_then(|_| fs::read_to_string("/proc/meminfo").ok())
+        used_memory: fs::read_to_string("/proc/meminfo").ok()
             .as_deref()
             .and_then(used_memory),
         ..Default::default()
@@ -147,7 +152,7 @@ pub(super) fn sample(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess]) 
             .iter()
             .map(|agent| (agent.pid, Owner::Agent(agent.clone()))),
     );
-    let host = proc.domain(at, distro.clone(), roots, cpu, |pid| {
+    let host = proc.domain(at, distro, roots, cpu, |pid| {
         fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()?
             .lines()
@@ -247,6 +252,36 @@ mod tests {
             used_memory("MemTotal: 9000 kB\nMemFree: 1000 kB\nMemAvailable: 5000 kB\n"),
             Some(4_096_000)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_sampler_reads_app_agent_cpu_rss_and_system_memory() {
+        use crate::agent::{location::Location, ProviderId, ThreadId};
+        use std::{process::Command, time::Duration};
+
+        let mut child = Command::new("sleep").arg("10").spawn().unwrap();
+        let agent = AgentProcess {
+            pid: child.id(), provider: ProviderId("codex".into()), thread: ThreadId("test".into()),
+            title: None, native_session_id: None, location: Location::Native, guest_pid: None,
+        };
+        let mut cpu = CpuDeltas::default();
+        sample_host(Instant::now(), &mut cpu, std::slice::from_ref(&agent), None);
+        std::thread::sleep(Duration::from_millis(40));
+        let sample = sample_host(Instant::now(), &mut cpu, std::slice::from_ref(&agent), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(sample.host.distro, None);
+        assert!(sample.host.used_memory.is_some_and(|value| value > 0));
+        assert!(sample.guests.is_empty());
+        let rows = sample.host.processes;
+        let app = rows.iter().find(|row| matches!(row.owner, Owner::App)).unwrap();
+        let agent_row = rows.iter().find(|row| matches!(&row.owner, Owner::Agent(owner) if owner.pid == agent.pid)).unwrap();
+        for row in [app, agent_row] {
+            assert!(row.usage.memory.is_some_and(|value| value > 0));
+            assert!(row.usage.cpu.is_some());
+        }
     }
 
     #[cfg(target_os = "linux")]

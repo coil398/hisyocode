@@ -30,10 +30,7 @@ IFS= read -r ready && [[ $ready = start && $closed = 0 ]] || exit 125
 monitor=$$
 exec 3<&0
 set -m
-(
-    printf '__hisyocode_provider_pid__ %s\n' "$BASHPID"
-    exec "$@"
-) < <(exec 2>/dev/null; /bin/cat <&3; exec 1>&-; /bin/sleep 1; kill -TERM "$monitor") 3<&- &
+/bin/sh -c 'printf "__hisyocode_provider_pid__ %s\n" "$$"; exec "$@"' hisyocode-provider "$@" < <(exec 2>/dev/null; /bin/cat <&3; exec 1>&-; /bin/sleep 1; kill -TERM "$monitor") 3<&- &
 agent=$!
 # Linux native launches also arm PR_SET_PDEATHSIG. Polling here covers
 # macOS and the Linux parent of wsl.exe, even if the forwarding pipe backs up.

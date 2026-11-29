@@ -352,7 +352,7 @@ impl RootView {
                     section = section.child(
                         group(theme)
                             .child(summary(
-                                "WSL 全体のメモリ",
+                                if domain.distro.is_some() { "WSL 全体のメモリ" } else { "システムメモリ" },
                                 Usage {
                                     memory: Some(bytes),
                                     ..Usage::default()

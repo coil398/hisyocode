@@ -605,6 +605,31 @@ mod tests {
         read_item(reader, max).unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn watcher_reports_provider_pid_without_bashpid() {
+        use std::io::Write;
+
+        let mut child = std::process::Command::new("/bin/bash")
+            .args(["-c", &format!("unset BASHPID\n{WATCH_AGENT}"), "watcher", "0", "macos",
+                "/bin/sh", "-c", r#"printf '%s\n' "$$""#])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"start\n").unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert!(line.starts_with("__hisyocode_agent__ "));
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        let reported: u32 = line.trim_end().strip_prefix(PROVIDER_PID_PREFIX).unwrap().parse().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end().parse::<u32>().unwrap(), reported);
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn lines_strip_crlf_and_keep_exact_max() {
         let mut reader = Cursor::new(&b"ab\r\n\nxy\n"[..]);

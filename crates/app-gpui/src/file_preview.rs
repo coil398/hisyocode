@@ -200,6 +200,7 @@ impl RootView {
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
             Some(&hisyocode_core::sys::home_dir()), std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
         )?;
+        let path = path.canonicalize().map_err(|_| "ファイルがない".to_owned())?;
         self.load_file_view_at(&path, line)
     }
 

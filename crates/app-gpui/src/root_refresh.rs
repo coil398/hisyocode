@@ -38,7 +38,6 @@ pub(super) struct RefreshState {
     pub(super) live_select: Option<ThreadId>,
     schedule_busy: bool,
     git_busy: bool,
-    pr_busy: BTreeSet<(PathBuf, u64)>,
     pub(super) queue_sending: Option<PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
 }
