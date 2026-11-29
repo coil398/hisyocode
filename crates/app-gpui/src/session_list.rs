@@ -945,7 +945,9 @@ fn disclosure(
         .text_size(crate::theme::TEXT_XS)
         .text_color(rgb(theme.fg[1]))
         .hover(move |style| style.bg(rgb(theme.bg[2])))
-        .focus(move |style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent)))
+        .focus(move |style| {
+            style.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent)).text_size(crate::theme::TEXT_XS)
+        })
         .child(div().flex_shrink_0().child(if open { "▾" } else { "▸" }))
         .when(!icon.is_empty(), |row| row.child(div().flex_shrink_0().child(icon)))
         .child(crate::theme::single_line(title).flex_1())

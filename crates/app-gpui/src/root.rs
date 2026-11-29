@@ -3044,7 +3044,6 @@ impl RootView {
                             .border_1()
                             .border_color(rgb(theme.line))
                             .bg(rgb(theme.log))
-                            .text_size(crate::theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
                             .hover(|style| {
                                 style
@@ -3053,7 +3052,7 @@ impl RootView {
                             })
                             .cursor_pointer()
                             .tooltip(crate::theme::tooltip("スレッドとコマンドを検索"))
-                            .child(SharedString::from("検索"))
+                            .child(div().text_size(crate::theme::TEXT_XS).child("検索"))
                             .when(width >= 200., |button| {
                                 button.child(crate::ui::kbd_badge(
                                     if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" },
@@ -6306,7 +6305,12 @@ pub(crate) fn toolbar_button(
     tooltip: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    toolbar_button_shell(id, label, tooltip, theme).child(crate::theme::single_line(label.to_owned()))
+    toolbar_button_shell(id, label, tooltip, theme).child(toolbar_button_label(label.to_owned()))
+}
+
+fn toolbar_button_label(label: impl Into<SharedString>) -> gpui::Div {
+    // GPUI replaces the shell's text refinement when the hover color applies.
+    crate::theme::single_line(label).text_size(crate::theme::TEXT_XS)
 }
 
 fn toolbar_button_shell(
@@ -6320,7 +6324,7 @@ fn toolbar_button_shell(
     })
         .flex().items_center().justify_center().flex_shrink_0()
         .min_w(px(28.)).h(px(28.)).px_2().rounded(crate::theme::R_SM)
-        .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
+        .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1]))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
 }
@@ -7165,6 +7169,68 @@ pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn hover_keeps_label_dimensions(cx: &mut gpui::TestAppContext) {
+        use crate::theme::hover_test::Labels;
+        use gpui::{point, Modifiers, VisualTestContext};
+
+        let diff_labels = [
+            ("ファイル", true),
+            ("差分", false),
+            ("ターンの差分", true),
+            ("ブランチを比較", true),
+            ("レビュー案内", true),
+        ];
+        let settings_labels = [("一般", false), ("キー", true)];
+        let palette_labels = [("レビュー案内を見る", true)];
+        cx.update(|app| app.set_global(Labels(
+            diff_labels.iter().chain(&settings_labels).chain(&palette_labels)
+                .map(|(label, _)| (SharedString::from(*label), None)).collect(),
+        )));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.show_panel_tab(PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+
+        let check_labels = |cx: &mut VisualTestContext, labels: &[(&str, bool)]| {
+            let draw = |cx: &mut VisualTestContext, label: &str| cx.update(|window, app| {
+                *app.global_mut::<Labels>().0.get_mut(label).unwrap() = None;
+                window.draw(app).clear();
+                app.global::<Labels>().0[label].unwrap_or_else(|| panic!("{label} was not painted"))
+            });
+            for &(label, changes_color) in labels {
+                cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
+                let before = draw(cx, label);
+                assert!(before.bounds.size.width > px(0.) && before.bounds.size.height > px(0.), "{label}");
+                cx.simulate_mouse_move(before.bounds.center(), None, Modifiers::default());
+                let hovered = draw(cx, label);
+                if changes_color {
+                    assert_ne!(before.color, hovered.color, "{label}: hover did not reach the label");
+                }
+                assert_eq!(before.bounds.size, hovered.bounds.size, "{label}: layout dimensions");
+                assert_eq!(before.text_size, hovered.text_size, "{label}: painted text dimensions");
+                assert_eq!(before.weight, hovered.weight, "{label}: font weight");
+            }
+        };
+
+        check_labels(cx, &diff_labels);
+        view.update(cx, |root, cx| {
+            root.settings.select_page(crate::settings::Page::General);
+            root.settings.open = true;
+            cx.notify();
+        });
+        check_labels(cx, &settings_labels);
+        view.update(cx, |root, cx| {
+            root.settings.open = false;
+            root.dispatch("palette.open").unwrap();
+            root.type_text("レビュー");
+            cx.notify();
+        });
+        check_labels(cx, &palette_labels);
+    }
+
     #[gpui::test]
     fn sidebar_and_composer_show_provider_logos(cx: &mut gpui::TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| {

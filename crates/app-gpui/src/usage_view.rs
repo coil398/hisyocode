@@ -624,7 +624,7 @@ fn choice(
         } else {
             rgb(theme.bg[2]).into()
         })
-        .hover(|button| button.text_color(rgb(theme.fg[0])))
+        .hover(|button| button.text_color(rgb(theme.fg[0])).text_size(theme::TEXT_XS))
         .child(label)
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             root.usage_page.hovered = None;
