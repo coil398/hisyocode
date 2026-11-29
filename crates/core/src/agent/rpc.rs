@@ -227,6 +227,16 @@ impl RpcClient {
     pub fn stop(&self, grace: Duration) -> Result<(), AgentError> {
         self.proc.stop(grace)
     }
+
+    /// Close all pending RPCs even when the peer never closes its stdout.
+    pub(super) fn abort(&self) -> Result<(), AgentError> {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        let result = self.stop(Duration::ZERO);
+        if let Some(handle) = lock(&self.dispatcher).take() {
+            let _ = handle.join();
+        }
+        result
+    }
 }
 
 impl Drop for RpcClient {

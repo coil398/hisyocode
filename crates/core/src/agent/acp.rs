@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -35,11 +35,13 @@ use super::{
     bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
     Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, ItemKind, ItemOutcome, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RunStatus, StartParams, TurnOutcome,
+    ThreadId,
 };
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 const AUTH_REQUIRED: i64 = -32000;
 const ACP_VERSION: u64 = 1;
 
@@ -320,6 +322,14 @@ struct PromptTurn {
     initial_request: u64,
     requests: Vec<u64>,
     outcome: Option<TurnOutcome>,
+    cancel_done: Option<Sender<()>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ConnectionStatus {
+    Opening,
+    Open,
+    Closed,
 }
 
 struct LiveState {
@@ -328,35 +338,98 @@ struct LiveState {
     permission_mode: PermissionMode,
     unknown: AtomicU64,
     stopped: bool,
-    turn_seq: AtomicU64,
+    status: ConnectionStatus,
     turn: Option<PromptTurn>,
     loading: Option<(u64, Sender<Result<Value, RpcError>>)>,
     can_close: bool,
     config: SessionConfig,
     commands: Vec<String>,
-    images: bool,
     builtin_compact: bool,
 }
 
-struct AcpLive {
+struct AcpConnection {
     rpc: Arc<RpcClient>,
     state: Arc<Mutex<LiveState>>,
+    pump: Mutex<Option<thread::JoinHandle<()>>>,
+    retired: Arc<AtomicBool>,
+    wsl_group: Option<WslProcessGroup>,
+    images: bool,
+}
+
+// Killing wsl.exe does not reliably stop a wedged Linux agent. The wrapper
+// owns a Linux process group and keeps its unique pid file path in argv.
+const WSL_AGENT: &str = r#"
+    pid_file=$1
+    shift
+    (umask 077; printf '%s\n' "$$" > "$pid_file") || exit
+    "$@"
+    status=$?
+    rm -f -- "$pid_file"
+    exit "$status"
+"#;
+
+const WSL_KILL_AGENT: &str = r#"
+    if [[ -f "$1" ]]; then
+        read -r pid < "$1" || exit
+        [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [[ "$pid" != 1 ]] || exit 1
+        if [[ -d "/proc/$pid" ]]; then
+            grep -zFxq -- "$1" "/proc/$pid/cmdline" || exit
+            kill -KILL -- "-$pid" || exit
+        fi
+        rm -f -- "$1"
+    fi
+"#;
+
+struct WslProcessGroup {
+    distro: String,
+    pid_file: String,
+}
+
+impl WslProcessGroup {
+    fn wrap(location: &Location, spec: &mut LaunchSpec) -> Option<Self> {
+        let Location::Wsl { distro } = location else { return None };
+        let pid_file = format!("/tmp/hisyocode-acp-{}.pid", uuid::Uuid::new_v4());
+        let command = spec.args.iter().position(|arg| arg == "-lc")
+            .expect("WSL ACP launch uses the login shell") + 2;
+        spec.args.splice(command..command, [
+            "setsid".into(), "--wait".into(), "bash".into(), "-c".into(),
+            WSL_AGENT.into(), "hisyocode-acp".into(), pid_file.clone(),
+        ]);
+        Some(Self { distro: distro.clone(), pid_file })
+    }
+
+    fn kill(&self) -> Result<(), AgentError> {
+        location::capture_wsl(&[
+            "-d".into(), self.distro.clone(), "--exec".into(), "bash".into(), "-c".into(),
+            WSL_KILL_AGENT.into(), "hisyocode-acp".into(), self.pid_file.clone(),
+        ]).map(|_| ()).map_err(|error| AgentError::Io { message: error.to_string() })
+    }
+}
+
+struct AcpLive {
+    connection: Mutex<Arc<AcpConnection>>,
+    spec: LaunchSpec,
+    params: StartParams,
+    cwd: String,
+    profile: AcpProfile,
     events: Sender<AgentEvent>,
-    steer: bool,
+    turn_seq: AtomicU64,
+    control_gate: Mutex<()>,
     prompt_gate: Mutex<()>,
 }
 
 impl Live for AcpLive {
     fn native_session_id(&self) -> Option<String> {
-        lock(&self.state).native_id.clone()
+        lock(&self.connection().state).native_id.clone()
     }
 
-    fn supports_images(&self) -> bool { lock(&self.state).images }
+    fn supports_images(&self) -> bool { self.connection().images }
 
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
-        let session_id = lock(&self.state).native_id.clone().ok_or(AgentError::NotRunning)?;
-        apply_permission_mode(&self.rpc, &self.state, &session_id, mode, &self.events)
+        let connection = self.connection_after_control();
+        let session_id = lock(&connection.state).native_id.clone().ok_or(AgentError::NotRunning)?;
+        apply_permission_mode(&connection.rpc, &connection.state, &session_id, mode, &self.events)
     }
 
     fn send(&self, text: &str) -> Result<(), AgentError> {
@@ -368,7 +441,7 @@ impl Live for AcpLive {
     }
 
     fn send_prompt_with_options(&self, parts: &[PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
-        let images = lock(&self.state).images;
+        let images = self.supports_images();
         self.submit_blocks_with_options(&acp_blocks(parts, images)?, false, options)
     }
 
@@ -386,7 +459,7 @@ impl Live for AcpLive {
     }
 
     fn compact(&self) -> Result<(), AgentError> {
-        if !self.has_command("compact") && !lock(&self.state).builtin_compact {
+        if !self.has_command("compact") && !lock(&self.connection().state).builtin_compact {
             return Err(AgentError::Unsupported { op: "compact".into() });
         }
         self.send("/compact")
@@ -397,47 +470,25 @@ impl Live for AcpLive {
     }
 
     fn steer_prompt(&self, parts: &[PromptPart]) -> Result<(), AgentError> {
-        if !self.steer {
+        if !self.profile.steer {
             return Err(AgentError::Unsupported { op: "steer".into() });
         }
-        let images = lock(&self.state).images;
+        let images = self.supports_images();
         self.submit_blocks(&acp_blocks(parts, images)?, true)
     }
 
     fn interrupt(&self) -> Result<(), AgentError> {
-        let (session_id, pending) = {
-            let mut state = lock(&self.state);
-            if state.stopped {
-                return Err(AgentError::NotRunning);
-            }
-            let id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
-            let pending: Vec<(String, Value)> = state
-                .pending
-                .drain()
-                .map(|(key, item)| (key, item.id))
-                .collect();
-            (id, pending)
-        };
-        for (approval_id, rpc_id) in pending {
-            if self
-                .rpc
-                .respond(&rpc_id, json!({ "outcome": { "outcome": "cancelled" } }))
-                .is_ok()
-            {
-                let _ = self.events.send(AgentEvent::ApprovalResolved {
-                    approval_id,
-                    decision: Some(ApprovalDecision::Cancel),
-                });
-            }
-        }
-        self.rpc
-            .notify("session/cancel", json!({ "sessionId": session_id }))
-            .map_err(map_rpc)
+        self.cancel(None)
+    }
+
+    fn interrupt_thread(&self, thread: &ThreadId) -> Result<(), AgentError> {
+        self.cancel(Some(thread))
     }
 
     fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError> {
+        let connection = self.connection();
         let pending = {
-            let mut state = lock(&self.state);
+            let mut state = lock(&connection.state);
             state
                 .pending
                 .remove(approval_id)
@@ -446,12 +497,16 @@ impl Live for AcpLive {
                 })?
         };
         let result = permission_result(&pending.options, decision)?;
-        self.rpc.respond(&pending.id, result).map_err(map_rpc)?;
+        connection.rpc.respond(&pending.id, result).map_err(map_rpc)?;
+        let state = lock(&connection.state);
+        if state.stopped || state.status == ConnectionStatus::Closed {
+            return Err(AgentError::NotRunning);
+        }
         let _ = self.events.send(AgentEvent::ApprovalResolved {
             approval_id: approval_id.to_string(),
             decision: Some(decision),
         });
-        if lock(&self.state).pending.is_empty() {
+        if state.turn.is_some() && state.pending.is_empty() {
             let _ = self.events.send(AgentEvent::Status {
                 status: RunStatus::Running,
             });
@@ -460,24 +515,26 @@ impl Live for AcpLive {
     }
 
     fn stop(&self) -> Result<(), AgentError> {
+        let _control = self.control_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let connection = self.connection();
         let (session_id, can_close) = {
-            let mut state = lock(&self.state);
+            let mut state = lock(&connection.state);
             if state.stopped {
                 return Ok(());
             }
             state.stopped = true;
-            (state.native_id.clone(), state.can_close)
+            (state.native_id.clone(), state.can_close && state.status == ConnectionStatus::Open)
         };
         if can_close {
             if let Some(id) = session_id {
-                let _ = self.rpc.request(
+                let _ = connection.rpc.request(
                     "session/close",
                     json!({ "sessionId": id }),
                     SESSION_TIMEOUT,
                 );
             }
         }
-        self.rpc.stop(STOP_GRACE)
+        connection.rpc.stop(STOP_GRACE)
     }
 }
 
@@ -494,58 +551,85 @@ fn start_live(
     profile: AcpProfile,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::JsonRpc2)?);
-    let incoming = match rpc.take_incoming() {
-        Some(rx) => rx,
-        None => {
-            let _ = rpc.stop(Duration::ZERO);
-            return Err(AgentError::Io {
-                message: "incoming receiver missing".into(),
-            });
-        }
-    };
-    let state = Arc::new(Mutex::new(LiveState {
-        native_id: None,
-        pending: HashMap::new(),
-        permission_mode: params.permission_mode.clone(),
-        unknown: AtomicU64::new(0),
-        stopped: false,
-        turn_seq: AtomicU64::new(1),
-        turn: None,
-        loading: None,
-        can_close: false,
-        config: SessionConfig::default(),
-        commands: Vec::new(),
-        images: false,
-        builtin_compact: profile.id == "opencode",
-    }));
-    let pump_rpc = Arc::clone(&rpc);
-    let pump_state = Arc::clone(&state);
-    let pump_events = events.clone();
-    if let Err(error) = thread::Builder::new()
-        .name(format!("{}-acp-pump", profile.id))
-        .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events))
-    {
-        return Err(rpc.failed_start(AgentError::Io { message: error.to_string() }));
-    }
-
-    if let Err(err) = handshake(&rpc, &state, &params, &cwd, &profile, &events) {
-        return Err(rpc.failed_start(err));
-    }
+    let connection = AcpConnection::open(&spec, &params, &cwd, &profile, &events)?;
     let live = AcpLive {
-        rpc,
-        state,
+        connection: Mutex::new(Arc::new(connection)),
+        spec,
+        params,
+        cwd,
+        profile,
         events,
-        steer: profile.steer,
+        turn_seq: AtomicU64::new(1),
+        control_gate: Mutex::new(()),
         prompt_gate: Mutex::new(()),
     };
-    if let Some(prompt) = params.initial_prompt.as_deref() {
+    if let Some(prompt) = live.params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
             let _ = live.stop();
             return Err(err);
         }
     }
     Ok(Box::new(live))
+}
+
+impl AcpConnection {
+    fn open(
+        spec: &LaunchSpec,
+        params: &StartParams,
+        cwd: &str,
+        profile: &AcpProfile,
+        events: &Sender<AgentEvent>,
+    ) -> Result<Self, AgentError> {
+        let mut spec = spec.clone();
+        let wsl_group = WslProcessGroup::wrap(&params.location, &mut spec);
+        let rpc = Arc::new(RpcClient::spawn(&spec, WireStyle::JsonRpc2)?);
+        let incoming = match rpc.take_incoming() {
+            Some(rx) => rx,
+            None => {
+                let _ = rpc.stop(Duration::ZERO);
+                return Err(AgentError::Io {
+                    message: "incoming receiver missing".into(),
+                });
+            }
+        };
+        let state = Arc::new(Mutex::new(LiveState {
+            native_id: None,
+            pending: HashMap::new(),
+            permission_mode: params.permission_mode.clone(),
+            unknown: AtomicU64::new(0),
+            stopped: false,
+            status: ConnectionStatus::Opening,
+            turn: None,
+            loading: None,
+            can_close: false,
+            config: SessionConfig::default(),
+            commands: Vec::new(),
+            builtin_compact: profile.id == "opencode",
+        }));
+        let pump_rpc = Arc::clone(&rpc);
+        let pump_state = Arc::clone(&state);
+        let pump_events = events.clone();
+        let retired = Arc::new(AtomicBool::new(false));
+        let pump_retired = Arc::clone(&retired);
+        let pump = thread::Builder::new()
+            .name(format!("{}-acp-pump", profile.id))
+            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired))
+            .map_err(|error| rpc.failed_start(AgentError::Io { message: error.to_string() }))?;
+
+        let images = match handshake(&rpc, &state, params, cwd, profile, events) {
+            Ok(images) => images,
+            Err(error) => {
+                retired.store(true, Ordering::Release);
+                if let Some(group) = &wsl_group {
+                    if let Err(error) = group.kill() {
+                        dlog::kv("agent.acp.kill_failed", &[("provider", profile.id), ("error", &error.to_string())]);
+                    }
+                }
+                return Err(rpc.failed_start(error));
+            }
+        };
+        Ok(Self { rpc, state, pump: Mutex::new(Some(pump)), retired, wsl_group, images })
+    }
 }
 
 fn initialize(rpc: &RpcClient) -> Result<Value, RpcError> {
@@ -595,14 +679,11 @@ fn handshake(
     cwd: &str,
     profile: &AcpProfile,
     events: &Sender<AgentEvent>,
-) -> Result<(), AgentError> {
+) -> Result<bool, AgentError> {
     let caps = initialize(rpc).map_err(map_rpc)?;
-    {
-        let mut st = lock(state);
-        st.can_close = can_close(&caps);
-        // Grok accepts image blocks in session/prompt even though initialize omits image support.
-        st.images = profile.id == "grok" || caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
-    }
+    lock(state).can_close = can_close(&caps);
+    // Grok accepts image blocks in session/prompt even though initialize omits image support.
+    let images = profile.id == "grok" || caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
 
     let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
     let opened = match resume {
@@ -627,9 +708,14 @@ fn handshake(
     apply_permission_mode(rpc, state, &session_id, &params.permission_mode, events)?;
     apply_session_options(rpc, state, &session_id, params.model.as_deref(), params.effort.as_deref())?;
 
-    let model = lock(state).config.current_model().unwrap_or_default().to_owned();
+    let mut state = lock(state);
+    if state.status == ConnectionStatus::Closed {
+        return Err(AgentError::NotRunning);
+    }
+    state.status = ConnectionStatus::Open;
+    let model = state.config.current_model().unwrap_or_default().to_owned();
     let _ = events.send(AgentEvent::Started { native_session_id: session_id, model });
-    Ok(())
+    Ok(images)
 }
 
 fn load_session(rpc: &RpcClient, state: &Arc<Mutex<LiveState>>, params: Value) -> Result<Value, RpcError> {
@@ -660,20 +746,81 @@ fn opened_session_id(opened: &Value, resumed: Option<&str>) -> Result<String, Ag
 }
 
 impl AcpLive {
+    fn connection(&self) -> Arc<AcpConnection> {
+        Arc::clone(&self.connection.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+
+    fn connection_after_control(&self) -> Arc<AcpConnection> {
+        let _control = self.control_gate.lock().unwrap_or_else(|error| error.into_inner());
+        self.connection()
+    }
+
+    fn cancel(&self, thread_id: Option<&ThreadId>) -> Result<(), AgentError> {
+        let _control = self.control_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let connection = self.connection();
+        let (done, result) = mpsc::channel();
+        let worker = Arc::clone(&connection);
+        let events = self.events.clone();
+        let started = Instant::now();
+        // A wedged agent can also stop reading stdin. Give the cancel write
+        // and the prompt response one deadline, independent of the stdin lock.
+        thread::Builder::new().name("acp-cancel".into()).spawn(move || {
+            let _ = done.send(worker.cancel_and_wait(&events));
+        }).map_err(|error| AgentError::Io { message: error.to_string() })?;
+        match result.recv_timeout(CANCEL_TIMEOUT.saturating_sub(started.elapsed())) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(AgentError::Io { message: "ACP cancel worker stopped".into() });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let thread_id = thread_id.map_or("", |id| id.0.as_str());
+        dlog::kv("agent.cancel.timeout", &[
+            ("thread", thread_id), ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        connection.retired.store(true, Ordering::Release);
+        let group_stop = connection.wsl_group.as_ref().map_or(Ok(()), WslProcessGroup::kill);
+        let stopped = connection.rpc.abort();
+        // Drain the old pump before publishing Idle or accepting any updates
+        // from the replacement connection.
+        connection.join_pump();
+        let mut state = lock(&connection.state);
+        if state.status == ConnectionStatus::Closed {
+            // The normal close won the race with the cancel deadline.
+            return Err(AgentError::NotRunning);
+        }
+        state.stopped = true;
+        finish_turn(&mut state, &self.events, Some(TurnOutcome::Interrupted));
+        let mut params = self.params.clone();
+        params.initial_prompt = None;
+        params.resume_native_id = state.native_id.clone();
+        params.permission_mode = state.permission_mode.clone();
+        params.model = state.config.current_model().map(str::to_owned);
+        params.effort = state.config.current_effort().map(str::to_owned);
+        drop(state);
+        dlog::kv("agent.cancel.forced", &[
+            ("thread", thread_id), ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ]);
+        let restored = group_stop.and(stopped).and_then(|()| {
+            AcpConnection::open(&self.spec, &params, &self.cwd, &self.profile, &self.events)
+        });
+        match restored {
+            Ok(connection) => {
+                *self.connection.lock().unwrap_or_else(|error| error.into_inner()) = Arc::new(connection);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = self.events.send(AgentEvent::Exited { code: None });
+                Err(error)
+            }
+        }
+    }
+
     fn has_command(&self, name: &str) -> bool {
-        lock(&self.state)
+        lock(&self.connection().state)
             .commands
             .iter()
             .any(|item| item == name)
-    }
-
-    fn apply_turn_options(&self, session_id: &str, options: &super::TurnOptions) -> Result<(), AgentError> {
-        if let Some(mode) = &options.permission_mode {
-            apply_permission_mode(&self.rpc, &self.state, session_id, mode, &self.events)?;
-        }
-        apply_session_options(
-            &self.rpc, &self.state, session_id, options.model.as_deref(), options.effort.as_deref(),
-        )
     }
 
     fn submit_blocks(&self, blocks: &[Value], is_steer: bool) -> Result<(), AgentError> {
@@ -684,25 +831,34 @@ impl AcpLive {
         &self, blocks: &[Value], is_steer: bool, options: &super::TurnOptions,
     ) -> Result<(), AgentError> {
         let _gate = self.prompt_gate.lock().unwrap_or_else(|error| error.into_inner());
+        let connection = self.connection_after_control();
         let session_id = {
-            let state = lock(&self.state);
+            let state = lock(&connection.state);
             if state.stopped {
                 return Err(AgentError::NotRunning);
             }
             state.native_id.clone().ok_or(AgentError::NotRunning)?
         };
         if !is_steer {
-            if lock(&self.state).turn.is_some() {
+            if lock(&connection.state).turn.is_some() {
                 return Err(AgentError::Rejected { message: "a prompt is already active".into() });
             }
-            self.apply_turn_options(&session_id, options)?;
+            if let Some(mode) = &options.permission_mode {
+                apply_permission_mode(&connection.rpc, &connection.state, &session_id, mode, &self.events)?;
+            }
+            apply_session_options(
+                &connection.rpc, &connection.state, &session_id,
+                options.model.as_deref(), options.effort.as_deref(),
+            )?;
         }
 
-        let mut state = lock(&self.state);
-        if state.stopped || (is_steer && state.turn.is_none()) {
+        let mut state = lock(&connection.state);
+        if state.stopped || connection.retired.load(Ordering::Acquire)
+            || (is_steer && state.turn.is_none())
+        {
             return Err(AgentError::NotRunning);
         }
-        let request = self.rpc.request_stream(
+        let request = connection.rpc.request_stream(
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": blocks }),
         ).map_err(map_rpc)?;
@@ -710,13 +866,14 @@ impl AcpLive {
             turn.requests.push(request);
             turn.id.clone()
         } else {
-            let n = state.turn_seq.fetch_add(1, Ordering::Relaxed);
+            let n = self.turn_seq.fetch_add(1, Ordering::Relaxed);
             let turn_id = format!("turn-{n}");
             state.turn = Some(PromptTurn {
                 id: turn_id.clone(),
                 initial_request: request,
                 requests: vec![request],
                 outcome: None,
+                cancel_done: None,
             });
             let _ = self.events.send(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
             turn_id
@@ -740,6 +897,61 @@ impl AcpLive {
             let _ = self.events.send(AgentEvent::Status { status: RunStatus::Running });
         }
         Ok(())
+    }
+}
+
+impl AcpConnection {
+    fn cancel_and_wait(&self, events: &Sender<AgentEvent>) -> Result<(), AgentError> {
+        let (session_id, pending, completed) = {
+            let mut state = lock(&self.state);
+            if state.stopped || state.status == ConnectionStatus::Closed || self.retired.load(Ordering::Acquire) {
+                return Err(AgentError::NotRunning);
+            }
+            let id = state.native_id.clone().ok_or(AgentError::NotRunning)?;
+            let completed = state.turn.as_mut().map(|turn| {
+                let (done, completed) = mpsc::channel();
+                turn.cancel_done = Some(done);
+                completed
+            });
+            let pending: Vec<_> = state.pending.drain().collect();
+            (id, pending, completed)
+        };
+        for (approval_id, approval) in pending {
+            if self.rpc.respond(&approval.id, json!({ "outcome": { "outcome": "cancelled" } })).is_ok() {
+                let state = lock(&self.state);
+                if state.stopped || state.status == ConnectionStatus::Closed {
+                    return Err(AgentError::NotRunning);
+                }
+                let _ = events.send(AgentEvent::ApprovalResolved {
+                    approval_id, decision: Some(ApprovalDecision::Cancel),
+                });
+            }
+        }
+        let notified = self.rpc.notify("session/cancel", json!({ "sessionId": session_id }));
+        // Dropping the sender also wakes us when the transport closes.
+        if let Some(completed) = completed {
+            let _ = completed.recv();
+        }
+        notified.map_err(map_rpc)
+    }
+
+    fn join_pump(&self) {
+        if let Some(pump) = self.pump.lock().unwrap_or_else(|error| error.into_inner()).take() {
+            let _ = pump.join();
+        }
+    }
+}
+
+fn finish_turn(state: &mut LiveState, events: &Sender<AgentEvent>, outcome: Option<TurnOutcome>) {
+    state.pending.clear();
+    let Some(turn) = state.turn.take() else { return };
+    let _ = events.send(AgentEvent::TurnCompleted {
+        turn_id: turn.id,
+        outcome: outcome.or(turn.outcome).unwrap_or(TurnOutcome::Interrupted),
+    });
+    let _ = events.send(AgentEvent::Status { status: RunStatus::Idle });
+    if let Some(done) = turn.cancel_done {
+        let _ = done.send(());
     }
 }
 
@@ -823,8 +1035,12 @@ fn pump(
     rpc: Arc<RpcClient>,
     state: Arc<Mutex<LiveState>>,
     events: Sender<AgentEvent>,
+    retired: Arc<AtomicBool>,
 ) {
     for item in incoming {
+        if retired.load(Ordering::Acquire) {
+            break;
+        }
         match item {
             Incoming::Notification { method, params } => match method.as_str() {
                 "session/update" => {
@@ -861,6 +1077,9 @@ fn pump(
                     continue;
                 }
                 let Some(turn) = &mut state.turn else { continue };
+                if !turn.requests.contains(&id) {
+                    continue;
+                }
                 turn.requests.retain(|request| *request != id);
                 let auth_required = matches!(&result, Err(RpcError::Remote { code: AUTH_REQUIRED, .. }));
                 let outcome = prompt_outcome(result);
@@ -878,21 +1097,15 @@ fn pump(
                     });
                 }
                 if turn.requests.is_empty() {
-                    if let Some(turn) = state.turn.take() {
-                        let _ = events.send(AgentEvent::TurnCompleted {
-                            turn_id: turn.id,
-                            outcome: turn.outcome.unwrap_or(TurnOutcome::Interrupted),
-                        });
-                    }
-                    state.pending.clear();
-                    let _ = events.send(AgentEvent::Status { status: RunStatus::Idle });
+                    finish_turn(&mut state, &events, None);
                 }
             }
             Incoming::Closed { code, stderr_tail } => {
                 let mut state = lock(&state);
                 state.loading.take();
-                let unexpected = !state.stopped;
-                if unexpected {
+                let was_open = state.status == ConnectionStatus::Open;
+                state.status = ConnectionStatus::Closed;
+                if was_open && !state.stopped {
                     let message = if stderr_tail.is_empty() {
                         "acp agent exited".into()
                     } else {
@@ -904,7 +1117,10 @@ fn pump(
                     });
                 }
                 state.turn.take();
-                let _ = events.send(AgentEvent::Exited { code });
+                state.pending.clear();
+                if was_open {
+                    let _ = events.send(AgentEvent::Exited { code });
+                }
                 break;
             }
         }
@@ -1380,13 +1596,12 @@ fn map_session_update_for_test(params: &Value) -> Vec<AgentEvent> {
         permission_mode: PermissionMode::Supervised,
         unknown: AtomicU64::new(0),
         stopped: false,
-        turn_seq: AtomicU64::new(1),
+        status: ConnectionStatus::Open,
         turn: None,
         loading: None,
         can_close: false,
         config: SessionConfig::default(),
         commands: Vec::new(),
-        images: false,
         builtin_compact: false,
     }));
     handle_update(params, &state, &tx);
@@ -1879,12 +2094,13 @@ mod tests {
         let mut records: Vec<ThreadEvent> = include_str!("../../tests/fixtures/acp/resume-history.jsonl")
             .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let base = tempfile::tempdir().unwrap();
+        let log = base.path().join("wire.jsonl");
         let thread = ThreadId("h-acp-resume".into());
         let (tx, rx) = mpsc::channel();
         let mut params = sample_start("/tmp/example");
         params.resume_native_id = Some("sess-resume".into());
         let live = start_live_for_test(
-            launch_mock(true, None),
+            launch_mock(true, Some(&log)),
             params,
             "/tmp/example".into(),
             test_profile(false),
@@ -1935,6 +2151,11 @@ mod tests {
             )
         });
         live.stop().unwrap();
+        let wire: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(wire.iter().filter(|row| row["method"] == "initialize").count(), 1);
+        assert!(wire.iter().any(|row| row["method"] == "session/cancel"
+            && row["params"]["sessionId"] == "sess-resume"));
     }
 
     #[cfg(unix)]
@@ -1948,6 +2169,23 @@ mod tests {
             tx,
         ).unwrap();
         (live, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_acp_ignored_cancel_ends_the_turn_and_accepts_the_next_prompt() {
+        let (live, rx) = mock_live(false);
+        live.send("ignore cancel").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Delta { .. }));
+        live.interrupt().unwrap();
+        recv_until(&rx, Duration::from_secs(6), |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Interrupted, ..
+        }));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), AgentEvent::Status { status: RunStatus::Idle });
+        live.send("finish immediately").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Completed, ..
+        }));
     }
 
     #[cfg(unix)]

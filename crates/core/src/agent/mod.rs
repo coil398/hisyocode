@@ -555,6 +555,9 @@ pub trait Live: Send + Sync {
         }
     }
     fn interrupt(&self) -> Result<(), AgentError>;
+    fn interrupt_thread(&self, _thread: &ThreadId) -> Result<(), AgentError> {
+        self.interrupt()
+    }
     fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError>;
     /// 正常終了を試し、残っていれば止める。繰り返しても結果は同じ。
     fn stop(&self) -> Result<(), AgentError>;

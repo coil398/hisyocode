@@ -1059,6 +1059,9 @@ impl RootView {
 
     pub(super) fn flush_queue_background(&mut self, cx: &mut Context<Self>) {
         let _span = ui_diagnostics::span("queue.flush");
+        if self.poll_agent_jobs() {
+            cx.notify();
+        }
         self.refresh.queue_flush_skips.retain(|key, (id, _)| {
             self.queue.threads.get(key).and_then(|queue| queue.items.first())
                 .is_some_and(|item| &item.id == id)
@@ -1331,6 +1334,101 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(root.queue.list(&key).is_empty());
         expect_prompt(&events);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn ignored_acp_cancel_restarts_the_process_and_flushes_the_queue(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::acp::{AcpAdapter, AcpProfile};
+        use hisyocode_core::agent::RunStatus;
+
+        let home = super::super::tests::temp_home("queue-acp-cancel");
+        std::fs::create_dir_all(&home).unwrap();
+        let provider = ProviderId("acp-test".into());
+        let thread = ThreadId(THREAD.into());
+        let mut row = super::super::test_session(THREAD, "queue", TurnStatus::Running);
+        row.agent = AgentKind::Other(provider.0.clone());
+        let key = ThreadKey::of(&row);
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.live = LivePanel::without_refresh(Box::new(crate::live::LocalAgent::new(vec![
+            Arc::new(AcpAdapter::new(AcpProfile {
+                id: "acp-test", program: "env", steer: false,
+                resume_method: Some("session/load"), images: false, fork: false, rate_limits: false,
+                args: |params| vec![
+                    format!("MOCK_LOG={}", params.cwd.join("wire.jsonl").display()),
+                    "python3".into(), "-u".into(),
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/acp/mock-acp.py").into(),
+                ],
+            })),
+        ])));
+        let supervisor = root.live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.clone(), &supervisor);
+        let (tx, events) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |record| { let _ = tx.send(record.event.clone()); }));
+        supervisor.start_reserved(&provider, StartParams {
+            cwd: home.clone(), additional_folders: Vec::new(), model: None, effort: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised,
+            initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
+            location: Location::Native,
+        }, thread.clone()).unwrap();
+        root.composer.set_draft("ignore cancel");
+        root.schedule_local_send("ignore cancel".into(), Vec::new(), false).unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::Delta { .. }));
+        root.live.refresh();
+        root.queue.enqueue(key.clone(), "finish immediately", 1).unwrap();
+        assert!(!root.try_start_queue_send(&key).unwrap());
+        assert_eq!(root.refresh.queue_flush_skips[&key].1, "send_in_flight");
+        root.dispatch("thread.interrupt").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !root.thread_controls.is_empty() {
+            root.finish_thread_controls();
+            assert!(Instant::now() < deadline, "ACP interrupt did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        expect_event(&events, |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Interrupted, ..
+        }));
+        expect_event(&events, |event| event == (AgentEvent::Status { status: RunStatus::Idle }));
+        expect_event(&events, |event| matches!(event, AgentEvent::Started { native_session_id, .. }
+            if native_session_id == "sess-1"));
+        assert_eq!(supervisor.status(&thread), Some(SessionStatus::Idle));
+        let replay = event_replay::replay(&home, &thread.0).unwrap();
+        assert_eq!(replay.turns.last().unwrap().status, TurnStatus::Interrupted);
+        root.list.set_detail(replay);
+        root.live.refresh();
+        assert!(root.progress_turn().is_none());
+        assert_eq!(root.sidebar_row_status(&key), RowStatus::Completed);
+
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            root.flush_queue_background(cx);
+            assert!(root.refresh.queue_sending.is_some());
+            wait_agent_jobs(root);
+            assert!(root.queue.list(&key).is_empty());
+            assert!(!root.thread_send_pending(&key));
+            assert!(root.last_error.is_none());
+        });
+        expect_event(&events, |event| matches!(event, AgentEvent::TurnCompleted {
+            outcome: TurnOutcome::Completed, ..
+        }));
+        let wire: Vec<serde_json::Value> = std::fs::read_to_string(home.join("wire.jsonl")).unwrap()
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let pids: Vec<_> = wire.iter().filter(|row| row["method"] == "initialize")
+            .map(|row| row["mock_pid"].as_u64().unwrap() as u32).collect();
+        assert_eq!(pids.len(), 2);
+        assert_ne!(pids[0], pids[1]);
+        assert!(!hisyocode_core::sys::pid_alive(pids[0]));
+        assert!(wire.iter().any(|row| row["method"] == "session/cancel" && row["mock_pid"] == pids[0]));
+        assert!(wire.iter().any(|row| row["method"] == "session/load"
+            && row["mock_pid"] == pids[1] && row["params"]["sessionId"] == "sess-1"));
+        let prompts: Vec<_> = wire.iter().filter(|row| row["method"] == "session/prompt")
+            .map(|row| (row["mock_pid"].as_u64().unwrap() as u32,
+                row["params"]["prompt"][0]["text"].as_str().unwrap())).collect();
+        assert_eq!(prompts, [(pids[0], "ignore cancel"), (pids[1], "finish immediately")]);
+        supervisor.stop(&thread).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[gpui::test]
