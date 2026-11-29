@@ -6042,15 +6042,17 @@ impl RootView {
             .into_any()
     }
 
-    fn render_suggestions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if self.suggestions.is_empty() {
-            return div().id("suggest-empty").into_any();
+            return None;
         }
         let theme = Theme::current();
-        div()
+        Some(div()
             .id("prompt-suggestions")
+            .debug_selector(|| "prompt-suggestions".into())
             .flex()
             .flex_wrap()
+            .flex_shrink_0()
             .gap_2()
             .px(crate::theme::SP_4)
             .pb(crate::theme::SP_1)
@@ -6058,6 +6060,7 @@ impl RootView {
                 let command_index = index + 1;
                 div()
                     .id(SharedString::from(format!("suggest-{index}")))
+                    .occlude()
                     .px_2()
                     .rounded(crate::theme::R_SM)
                     .bg(rgb(theme.bg[2]))
@@ -6069,20 +6072,21 @@ impl RootView {
                         cx.notify();
                     }))
             }))
-            .into_any()
+            .into_any())
     }
 
-    fn render_slash(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_slash(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let mut items = self.composer.slash_completions(&self.slash_skills);
         items.extend(self.composer.dollar_completions(&self.slash_skills));
         if items.is_empty() {
-            return div().id("slash-empty").into_any();
+            return None;
         }
         let theme = Theme::current();
-        crate::ui::popover_surface(theme)
+        Some(crate::ui::popover_surface(theme)
             .id("slash-completions")
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .w_full()
             .max_w(crate::theme::WIDE_W)
             .p_1()
@@ -6135,9 +6139,31 @@ impl RootView {
                             .when(index == 0, |row| row.child(crate::ui::kbd_badge("Tab", theme))),
                     )
             }))
-            .into_any()
+            .into_any())
     }
 
+    fn render_composer_popups(
+        &self,
+        width: gpui::Pixels,
+        max_height: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let slash = self.render_slash(cx);
+        let suggestions = self.render_suggestions(cx);
+        if slash.is_none() && suggestions.is_none() {
+            return None;
+        }
+        Some(div().absolute().top_0().left(crate::theme::SP_4).child(
+            gpui::deferred(gpui::anchored()
+                .anchor(gpui::Corner::BottomLeft)
+                .snap_to_window_with_margin(crate::theme::SP_2)
+                .child(div().id("composer-popups").flex().flex_col().w(width)
+                    .max_h(max_height).overflow_y_scroll()
+                    .children(slash)
+                    .children(suggestions)))
+                .with_priority(1),
+        ))
+    }
 
 }
 
@@ -6511,6 +6537,8 @@ impl Render for RootView {
         let panel_width = self.right_panel_width(chat_width);
         let conversation_width = chat_width - panel_width;
         let content_width = (conversation_width - 32.).clamp(0., f32::from(crate::theme::CHAT_W));
+        let composer_column = || div().flex().flex_col().w_full().min_w_0().mx_auto()
+            .max_w(crate::theme::CHAT_W + crate::theme::SP_4 * 2.).px(crate::theme::SP_4);
         self.resize_project_terminal(window, conversation_width);
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none())
             .then(|| self.render_detail(px(content_width), cx));
@@ -6647,35 +6675,41 @@ impl Render for RootView {
                             self.render_fresh_chat(content_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&children, px(content_width), cx))
-                        .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
-                        .children(detail)
-                        .child(self.render_project_terminal(window, cx))
                         .child(
-                            div().flex().justify_center().w_full().min_w_0().flex_shrink_0().px(crate::theme::SP_4)
-                                .pb(crate::theme::SP_6)
-                                .child(div().flex().flex_col().w_full().min_w_0().max_w(crate::theme::CHAT_W)
-                                    .when(!self.displaying_hermes(), |chat| chat.child(div().id("composer-context").flex().flex_col()
-                                        .max_h(viewport_height * 0.18)
-                                        .overflow_y_scroll()
-                                        .child(self.render_slash(cx))
-                                        .child(self.render_suggestions(cx))
-                                        .child(self.render_queue(cx))
-                                        .child(self.render_context_chips(cx))
-                                        .child(self.render_fill_panel())
-                                        .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
-                                    .child(self.render_composer_notices(cx))
-                                    .child(self.render_approval_dock(cx))
-                                    .when(self.file_view.is_none(), |chat| chat
+                            div().flex().flex_col().flex_1().min_h_0()
+                                .child(div().id("conversation-content").flex().flex_col()
+                                    .flex_1().min_h_0().overflow_y_scroll()
+                                    .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
+                                    .children(detail)
+                                    .child(self.render_project_terminal(window, cx)))
+                                .child(composer_column().relative().min_h_0()
+                                    .when(!self.displaying_hermes(), |stack| stack.children(
+                                        self.render_composer_popups(px(content_width), viewport_height * 0.18, cx)))
+                                    .child(div().id("composer-dock").flex().flex_col().min_h_0().overflow_y_scroll()
+                                        .when(!self.displaying_hermes(), |dock| dock.child(
+                                            div().id("composer-context").flex().flex_col().flex_shrink_0()
+                                                .max_h(viewport_height * 0.18).overflow_y_scroll()
+                                                .child(self.render_queue(cx))
+                                                .child(self.render_context_chips(cx))
+                                                .child(self.render_fill_panel())
+                                                .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
+                                        .child(self.render_composer_notices(cx))
+                                        .child(self.render_approval_dock(cx)))
+                                    .when(self.file_view.is_none(), |stack| stack
                                         .children(self.render_turn_progress(cx))
-                                        .children(self.render_acp_reconnect()))
-                                    .when(!self.displaying_hermes() || self.hermes.can_compose(), |chat| chat.child(self.composer.element(
+                                        .children(self.render_acp_reconnect()))),
+                        )
+                        .child(
+                            composer_column().flex_shrink_0().pb(crate::theme::SP_6)
+                                .when(!self.displaying_hermes() || self.hermes.can_compose(), |footer| footer.child(
+                                    self.composer.element(
                                         &self.text_input,
                                         if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
                                         else { self.render_composer_bar(content_width, window, cx).into_any_element() },
                                         self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
                                         self.composer_supports_images(),
                                         cx,
-                                    )))),
+                                    ))),
                         ))
                 )
                 .when_some(self.panel_tab(), |root, tab| {
@@ -9106,6 +9140,109 @@ mod tests {
                 assert!(queue.top() < composer.top());
             }
         }
+    }
+
+    #[gpui::test]
+    fn running_thread_composer_stays_at_the_bottom_while_editing(cx: &mut gpui::TestAppContext) {
+        let (mut live, id) = start_waiting_child();
+        let pending = std::mem::take(&mut live.pending);
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut row = session(&id.0, "Layout", TurnStatus::Running);
+            row.agent = AgentKind::Other("agy".into());
+            row.turns[0].items.push(TurnItem::AssistantMessage { text: "Transcript".into() });
+            for index in 1..40 {
+                let mut turn = row.turns[0].clone();
+                turn.index = index;
+                row.turns.push(turn);
+            }
+            let mut root = RootView::with_sessions(vec![row]);
+            root.live = live;
+            root.list.select(0);
+            root.queue = QueueStore::default();
+            root.queue.enqueue(root.queue_key().unwrap(), "queued follow-up", 1).unwrap();
+            root.focus_composer();
+            root.slash_skills = vec![("zyx-skill".into(), "独自手順".into())];
+            root
+        });
+        cx.simulate_resize(size(px(3456.), px(1408.)));
+        let measure = |cx: &mut gpui::VisualTestContext, state| {
+            let window_bottom = cx.update(|window, app| {
+                window.draw(app).clear();
+                window.viewport_size().height
+            });
+            let composer = cx.debug_bounds("composer").unwrap();
+            let detail = cx.debug_bounds("detail").unwrap();
+            let queue = cx.debug_bounds("queue-panel").unwrap();
+            let progress = cx.debug_bounds("turn-progress").unwrap();
+            assert_eq!(
+                composer.bottom(),
+                window_bottom - crate::theme::SP_6,
+                "{state}: window bottom={window_bottom:?}, detail={detail:?}, composer={composer:?}",
+            );
+            assert!(queue.bottom() <= progress.top() && progress.bottom() <= composer.top(), "{state}");
+            (composer, detail)
+        };
+
+        let (empty, detail) = measure(cx, "empty");
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("Antigra");
+            cx.notify();
+        });
+        assert_eq!(measure(cx, "set draft"), (empty, detail));
+
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("");
+            cx.notify();
+        });
+        measure(cx, "reset");
+        cx.simulate_keystrokes("shift-a");
+        cx.simulate_input("ntigra");
+        view.read_with(cx, |root, _| assert_eq!(root.composer.draft, "Antigra"));
+        assert_eq!(measure(cx, "platform input"), (empty, detail));
+
+        view.update(cx, |root, cx| {
+            root.toggle_composer_menu(ComposerMenu::Actions);
+            cx.notify();
+        });
+        assert_eq!(measure(cx, "actions menu"), (empty, detail));
+        assert!(cx.debug_bounds("composer.sendAndNew").is_some());
+        cx.simulate_keystrokes("escape");
+
+        view.update(cx, |root, cx| {
+            root.live.pending = pending;
+            cx.notify();
+        });
+        let (with_dock, dock_detail) = measure(cx, "approval dock");
+        assert_eq!(with_dock, empty);
+        assert!(dock_detail.bottom() < detail.bottom());
+        let dock = cx.debug_bounds("approval-dock").unwrap();
+        assert!(dock_detail.bottom() <= dock.top() && dock.bottom() <= with_dock.top());
+
+        view.update(cx, |root, cx| {
+            root.suggestions = vec!["状況を確認".into()];
+            cx.notify();
+        });
+        let suggestions_layout = measure(cx, "suggestions");
+        assert!(cx.debug_bounds("prompt-suggestions").unwrap().bottom() <= dock_detail.bottom());
+        view.update(cx, |root, cx| {
+            root.composer.set_draft("/zyx");
+            cx.notify();
+        });
+        let slash_layout = measure(cx, "slash completion");
+        assert!(cx.debug_bounds("slash-item-0").unwrap().bottom() <= dock_detail.bottom());
+
+        view.update(cx, |root, cx| {
+            root.suggestions.clear();
+            root.composer.set_draft("first line\nsecond line\nthird line\nfourth line\nfifth line");
+            cx.notify();
+        });
+        let (multiline, multiline_detail) = measure(cx, "multiline");
+        assert!(multiline.size.height > empty.size.height);
+        assert!(multiline_detail.bottom() < dock_detail.bottom());
+        cx.simulate_resize(size(px(720.), px(480.)));
+        measure(cx, "multiline with approval at minimum window size");
+        assert_eq!(suggestions_layout, (with_dock, dock_detail));
+        assert_eq!(slash_layout, (with_dock, dock_detail));
     }
 
     #[gpui::test]
