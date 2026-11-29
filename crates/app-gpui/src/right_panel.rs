@@ -1,8 +1,9 @@
 //! One project panel for files, diffs and thread details.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
 
 use gpui::prelude::*;
 use gpui::{
@@ -55,6 +56,42 @@ pub(super) struct RightPanel {
     agy: AgySubagents,
     hooks: HookPanel,
     prompts: PromptPanel,
+    artifacts: Artifacts,
+}
+
+#[derive(Default)]
+struct Artifacts {
+    source: Option<ArtifactQuery>,
+    generation: u64,
+    job: Option<gpui::Task<()>>,
+    rows: Vec<ArtifactRow>,
+    rows_generation: u64,
+}
+
+struct ArtifactQuery {
+    scope: super::file_preview::FileTabScope,
+    local_revision: (u64, u64),
+    remote_history: Weak<Session>,
+    git_revision: u64,
+}
+
+impl PartialEq for ArtifactQuery {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.local_revision == other.local_revision
+            && Weak::ptr_eq(&self.remote_history, &other.remote_history)
+            && self.git_revision == other.git_revision
+    }
+}
+
+struct ArtifactRow {
+    index: usize,
+    label: String,
+    detail: String,
+    kind: &'static str,
+    path: Option<PathBuf>,
+    thumb: Option<PathBuf>,
+    git: bool,
 }
 
 #[derive(Default)]
@@ -97,6 +134,60 @@ struct AgySubagents {
     checked_at: Option<Instant>,
     reading: bool,
     error: Option<String>,
+}
+
+fn load_artifacts(
+    session: Option<&Session>, location: Option<Location>, remote: bool,
+    git: Option<(ProjectDirectory, Vec<(PathBuf, bool)>)>,
+) -> Vec<ArtifactRow> {
+    let _span = hisyocode_core::dlog::slow("artifacts.scan");
+    let mut rows = Vec::new();
+    let mut listed = BTreeSet::new();
+    if let Some((session, location)) = session.zip(location) {
+        for (index, (path, source)) in thread_details::artifacts(session).into_iter().enumerate() {
+            let full = (!remote).then(|| {
+                let full = if path.has_root() { path.clone() } else { session.cwd.as_ref()?.join(&path) };
+                if full.is_absolute() && full.is_file() {
+                    Some(full)
+                } else {
+                    ProjectDirectory::new(&full, location.clone()).ok()
+                        .and_then(|project| project_files::filesystem_root(&project).ok())
+                }
+            }).flatten();
+            if let Some(full) = &full {
+                listed.insert(full.clone());
+            }
+            let detail = path.display().to_string();
+            let label = if path.has_root() {
+                path.file_name().map_or_else(|| detail.clone(), |name| name.to_string_lossy().into_owned())
+            } else {
+                project_files::relative_label(&path)
+            };
+            let kind = match source {
+                ArtifactSource::Change if !file_view::is_image(&path) => "ファイル",
+                ArtifactSource::Change | ArtifactSource::Image => "画像",
+                ArtifactSource::Attachment => "添付",
+            };
+            let thumb = full.as_ref().filter(|path| file_view::is_image(path) && path.is_file()).cloned();
+            rows.push(ArtifactRow { index, label, detail, kind, path: full, thumb, git: false });
+        }
+    }
+    if let Some((project, files)) = git {
+        if let Ok(root) = project_files::filesystem_root(&project) {
+            for (index, (path, deleted)) in files.into_iter().enumerate() {
+                if listed.contains(&root.join(&path)) {
+                    continue;
+                }
+                let label = project_files::relative_label(&path);
+                rows.push(ArtifactRow {
+                    index, detail: label.clone(), label,
+                    kind: if deleted { "削除" } else { "Git" },
+                    path: (!deleted).then_some(path), thumb: None, git: true,
+                });
+            }
+        }
+    }
+    rows
 }
 
 impl RootView {
@@ -697,136 +788,113 @@ impl RootView {
             .into_any_element()
     }
 
-    fn panel_artifact_path(&self, session: &Session, path: &Path) -> Result<PathBuf, String> {
-        let location = self.live.session_location(session);
-        let path = if path.has_root() {
-            path.to_path_buf()
-        } else {
-            session.cwd.as_ref().ok_or("作業フォルダがない")?.join(path)
-        };
-        if path.is_absolute() && path.is_file() {
-            return Ok(path);
+    fn artifact_query(&self) -> ArtifactQuery {
+        let remote = self.selected_remote().and_then(|(remote, thread)| remote.session_ref(thread));
+        ArtifactQuery {
+            scope: self.file_tab_scope(),
+            local_revision: (self.refresh.revision, self.list.detail_revision),
+            remote_history: remote.as_ref().map_or_else(Weak::new, Arc::downgrade),
+            git_revision: self.project_git.files_revision,
         }
-        ProjectDirectory::new(&path, location)
-            .and_then(|project| project_files::filesystem_root(&project))
+    }
+
+    pub(super) fn sync_artifacts(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tab() != Some(PanelTab::Artifacts) {
+            let artifacts = &mut self.right_panel.artifacts;
+            if artifacts.source.take().is_some() {
+                artifacts.generation += 1;
+                artifacts.job = None;
+                artifacts.rows.clear();
+            }
+            return;
+        }
+        let source = self.artifact_query();
+        let artifacts = &mut self.right_panel.artifacts;
+        if artifacts.source.as_ref() == Some(&source) {
+            return;
+        }
+        artifacts.generation += 1;
+        let generation = artifacts.generation;
+        if artifacts.source.as_ref().is_none_or(|old| old.scope != source.scope) {
+            artifacts.rows.clear();
+        }
+        artifacts.source = Some(source);
+        let remote = self.terminal_remote();
+        let session = if self.new_thread.open {
+            None
+        } else if let Some((remote, thread)) = self.selected_remote() {
+            remote.session_ref(thread)
+        } else {
+            self.list.selected_snapshot()
+        };
+        let location = session.as_ref().map(|session| self.live.session_location(session));
+        let git = self.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
+            .zip(self.project_git.branches.as_ref())
+            .and_then(|(files, branches)| {
+                let project = self.terminal_project().ok()?;
+                let repo = ProjectDirectory::new(&branches.root, project.location).ok()?;
+                Some((repo, files.iter().map(|file| (file.path.clone(), file.deleted)).collect()))
+            });
+        self.right_panel.artifacts.job = Some(cx.spawn(async move |root, cx| {
+            let rows = cx.background_executor().spawn(async move {
+                load_artifacts(session.as_deref(), location, remote, git)
+            }).await;
+            let _ = root.update(cx, |root, cx| {
+                if !root.current_artifact_rows(generation) {
+                    return;
+                }
+                root.right_panel.artifacts.rows = rows;
+                root.right_panel.artifacts.rows_generation = generation;
+                root.right_panel.artifacts.job = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn current_artifact_rows(&self, generation: u64) -> bool {
+        self.panel_tab() == Some(PanelTab::Artifacts)
+            && self.right_panel.artifacts.generation == generation
+            && self.right_panel.artifacts.source.as_ref() == Some(&self.artifact_query())
     }
 
     fn render_artifacts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = panel_scroll("thread-artifacts");
-        let mut listed = BTreeSet::new();
-        let artifacts = self
-            .panel_session()
-            .map(thread_details::artifacts)
-            .unwrap_or_default();
+        let mut list = panel_scroll("thread-artifacts");
         if self.terminal_remote() {
-            rows = rows.child(panel_message("つないだ PC のファイルは未対応", theme));
+            list = list.child(panel_message("つないだ PC のファイルは未対応", theme));
         }
-        let has_thread_artifacts = !artifacts.is_empty();
-        if has_thread_artifacts {
-            rows = rows.child(panel_heading("スレッドの成果物", theme));
-        }
-        for (index, (path, source)) in artifacts.into_iter().enumerate() {
-            let full = (!self.terminal_remote())
-                .then(|| {
-                    self.panel_session()
-                        .and_then(|session| self.panel_artifact_path(session, &path).ok())
-                })
-                .flatten();
-            if let Some(full) = &full {
-                listed.insert(full.clone());
+        let artifacts = &self.right_panel.artifacts;
+        let generation = artifacts.rows_generation;
+        let mut section = None;
+        for row in &artifacts.rows {
+            if section != Some(row.git) {
+                section = Some(row.git);
+                let label = if row.git { "作業ツリーの変更" } else { "スレッドの成果物" };
+                list = list.child(panel_heading(label, theme));
             }
-            let detail = path.display().to_string();
-            let label = if path.has_root() {
-                path.file_name().map_or_else(
-                    || detail.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                )
-            } else {
-                project_files::relative_label(&path)
-            };
-            let kind = match source {
-                ArtifactSource::Change if !file_view::is_image(&path) => "ファイル",
-                ArtifactSource::Change | ArtifactSource::Image => "画像",
-                ArtifactSource::Attachment => "添付",
-            };
-            let thumb = full
-                .as_ref()
-                .filter(|path| file_view::is_image(path) && path.is_file())
-                .cloned();
-            let mut row = artifact_row(("thread-artifact", index), label, detail, kind, theme)
-                .when_some(thumb, |row, path| {
-                    row.child(
-                        img(path)
-                            .w_full()
-                            .h(px(96.))
-                            .object_fit(gpui::ObjectFit::Contain),
-                    )
+            let id = if row.git { "git-artifact" } else { "thread-artifact" };
+            let mut item = artifact_row((id, row.index), row.label.clone(), row.detail.clone(), row.kind, theme)
+                .when_some(row.thumb.clone(), |row, path| {
+                    row.child(img(path).w_full().h(px(96.)).object_fit(gpui::ObjectFit::Contain))
                 });
-            if let Some(path) = full {
-                row = row
-                    .cursor_pointer()
-                    .hover(|row| row.bg(rgb(theme.bg[2])))
+            if let Some(path) = row.path.clone() {
+                let git = row.git;
+                item = item.cursor_pointer().hover(|row| row.bg(rgb(theme.bg[2])))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.last_error = root.load_file_view(&path).err();
+                        if !root.current_artifact_rows(generation) {
+                            return;
+                        }
+                        root.last_error = if git { root.open_diff_file(&path) } else { root.load_file_view(&path) }.err();
                         cx.notify();
                     }));
             }
-            rows = rows.child(row);
+            list = list.child(item);
         }
-
-        let mut git_count = 0;
-        if let Some(Ok(files)) = &self.project_git.files {
-            if let Some(root) = self
-                .project_git
-                .branches
-                .as_ref()
-                .and_then(|branches| {
-                    self.terminal_project().ok().and_then(|project| {
-                        ProjectDirectory::new(&branches.root, project.location).ok()
-                    })
-                })
-                .and_then(|project| project_files::filesystem_root(&project).ok())
-            {
-                for (index, file) in files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, file)| !listed.contains(&root.join(&file.path)))
-                {
-                    if git_count == 0 {
-                        rows = rows.child(panel_heading("作業ツリーの変更", theme));
-                    }
-                    git_count += 1;
-                    let label = project_files::relative_label(&file.path);
-                    let path = file.path.clone();
-                    let mut row = artifact_row(
-                        ("git-artifact", index),
-                        label.clone(),
-                        label,
-                        if file.deleted { "削除" } else { "Git" },
-                        theme,
-                    );
-                    if !file.deleted {
-                        row = row
-                            .cursor_pointer()
-                            .hover(|row| row.bg(rgb(theme.bg[2])))
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.open_diff_file(&path).err();
-                                cx.notify();
-                            }));
-                    }
-                    rows = rows.child(row);
-                }
-            }
-        }
-        if !has_thread_artifacts
-            && !self.terminal_remote()
-            && self.project_git.files.is_none()
-            && self.project_git.branches.is_some()
-            && self.project_git.reading
+        if section.is_none() && !self.terminal_remote() && self.project_git.files.is_none()
+            && self.project_git.branches.is_some() && self.project_git.reading
         {
-            rows = rows.child(panel_message("確認中…", theme));
+            list = list.child(panel_message("確認中…", theme));
         }
-        rows.into_any_element()
+        list.into_any_element()
     }
 
     fn render_subagents_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1252,6 +1320,45 @@ mod tests {
     use crate::root::tests::{session, temp_home};
     use hisyocode_core::{event_replay, session::{AgentKind, TurnStatus}};
     use std::fs;
+
+    #[gpui::test]
+    fn artifacts_only_apply_for_the_current_thread(cx: &mut gpui::TestAppContext) {
+        use super::super::tests::session;
+        use hisyocode_core::session::TurnStatus;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut first = session("artifact-from", "前のスレッド", TurnStatus::Completed);
+        let mut second = session("artifact-to", "次のスレッド", TurnStatus::Completed);
+        for (session, name) in [(&mut first, "first.png"), (&mut second, "second.png")] {
+            let path = home.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            session.cwd = Some(home.path().to_path_buf());
+            session.turns[0].items.push(TurnItem::Attachment { path });
+        }
+        let next = ThreadKey::of(&second);
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![first, second]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Artifacts);
+            root
+        });
+        let obsolete = view.update(cx, |root, cx| {
+            root.sync_artifacts(cx);
+            let generation = root.right_panel.artifacts.generation;
+            root.select_key(&next);
+            root.show_panel_tab(PanelTab::Artifacts);
+            root.sync_artifacts(cx);
+            generation
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert!(!root.current_artifact_rows(obsolete));
+            let rows = &root.right_panel.artifacts.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label, "second.png");
+            assert_eq!(rows[0].thumb.as_deref(), Some(home.path().join("second.png").as_path()));
+        });
+    }
 
     #[gpui::test]
     fn prompts_tab_renders_and_expands_sections_for_the_selected_thread(cx: &mut gpui::TestAppContext) {

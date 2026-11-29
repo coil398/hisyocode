@@ -421,6 +421,8 @@ mod tests {
                     cx.notify();
                 });
                 cx.update(|window, cx| window.draw(cx).clear());
+                cx.run_until_parked();
+                cx.update(|window, cx| window.draw(cx).clear());
                 assert!(view.read_with(cx, |root, _| root.file_view().is_some()));
             }
             let bounds = cx.debug_bounds(selector).unwrap();

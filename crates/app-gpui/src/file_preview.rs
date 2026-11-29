@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use crate::ui::{self, ButtonVariant, Icon};
 
 use super::{RootView, SelectableText, TextRegion, Theme};
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum FileTabScope {
     Thread(ThreadKey),
     Draft(String),
@@ -35,7 +36,9 @@ pub(super) struct FileTabs {
 impl FileTabs {
     pub(super) fn remeasure_prose(&self, scale_change: f32) {
         for preview in &self.files {
-            crate::theme::remeasure_text_rows(&preview.lines.prose, scale_change);
+            if let Some(prose) = &preview.lines.prose {
+                crate::theme::remeasure_text_rows(prose, scale_change);
+            }
         }
     }
 
@@ -65,33 +68,23 @@ struct FilePreview {
 }
 
 struct PreviewLines {
-    ranges: Vec<Range<usize>>,
-    widest: usize,
-    prose: ListState,
-    fenced: Vec<bool>,
+    index: LineIndex,
+    prose: Option<ListState>,
     code_scroll: UniformListScrollHandle,
     target: Option<usize>,
 }
 
-impl Default for PreviewLines {
-    fn default() -> Self {
-        Self {
-            ranges: Vec::new(),
-            widest: 0,
-            prose: ListState::new(0, ListAlignment::Top, px(200.)),
-            fenced: Vec::new(),
-            code_scroll: UniformListScrollHandle::default(),
-            target: None,
-        }
-    }
+#[derive(Default)]
+struct LineIndex {
+    ranges: Vec<Range<usize>>,
+    widest: usize,
+    fenced: Vec<bool>,
 }
 
-impl PreviewLines {
-    fn set_text(&mut self, text: &str, markdown: bool) {
-        self.ranges.clear();
-        self.fenced.clear();
+impl LineIndex {
+    fn new(text: &str, markdown: bool) -> Self {
+        let mut index = Self::default();
         let mut fence = None;
-        self.widest = 0;
         let mut start = 0;
         let mut max_width = 0;
         for line in text.split('\n') {
@@ -101,7 +94,7 @@ impl PreviewLines {
                 let count = line.chars().take_while(|c| *c == ch).count();
                 (count >= 3).then(|| (ch, count, line[count..].trim().is_empty()))
             }).flatten();
-            self.fenced.push(fence.is_some() || marker.is_some());
+            index.fenced.push(fence.is_some() || marker.is_some());
             match (fence, marker) {
                 (None, Some((ch, count, _))) => fence = Some((ch, count)),
                 (Some((open, min)), Some((ch, count, true))) if ch == open && count >= min => fence = None,
@@ -121,18 +114,53 @@ impl PreviewLines {
                 })
                 .sum();
             if width > max_width {
-                self.widest = self.ranges.len();
+                index.widest = index.ranges.len();
                 max_width = width;
             }
-            self.ranges.push(start..end);
+            index.ranges.push(start..end);
             start += line.len() + 1;
         }
-        self.prose.reset(self.ranges.len());
+        index
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PreviewLoading {
+    scope: Option<FileTabScope>,
+    requests: VecDeque<PreviewRequest>,
+    in_flight_palette: Option<u64>,
+    generation: u64,
+    job: Option<gpui::Task<()>>,
+}
+
+struct PreviewRequest {
+    path: PathBuf,
+    line: Option<usize>,
+    palette: Option<u64>,
+}
+
+struct LoadedPreview {
+    file: file_view::TextFile,
+    text: Arc<str>,
+    index: LineIndex,
+}
+
+impl LoadedPreview {
+    fn load(path: &Path) -> Result<Self, String> {
+        let _span = hisyocode_core::dlog::slow("file_preview.load");
+        let file = file_view::load(path)?;
+        Ok(Self::prepare(file))
+    }
+
+    fn prepare(file: file_view::TextFile) -> Self {
+        let text = Arc::from(file.text.as_str());
+        let index = LineIndex::new(&text, markdown_path(&file.path));
+        Self { file, text, index }
     }
 }
 
 impl RootView {
-    fn file_tab_scope(&self) -> FileTabScope {
+    pub(super) fn file_tab_scope(&self) -> FileTabScope {
         if self.new_thread.open {
             FileTabScope::Draft(self.new_thread.cwd.clone())
         } else if let Some(key) = self.displayed_key() {
@@ -176,26 +204,125 @@ impl RootView {
     }
 
     fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
+        self.queue_file_preview(path, line, None)
+    }
+
+    pub(super) fn load_file_view_from_palette(&mut self, path: &Path) -> Result<(), String> {
+        self.queue_file_preview(path, None, Some(self.palette.generation))
+    }
+
+    fn queue_file_preview(&mut self, path: &Path, line: Option<usize>, palette: Option<u64>) -> Result<(), String> {
         let path = std::path::absolute(path).map_err(|err| err.to_string())?;
         let scope = self.file_tab_scope();
-        let existing = self.file_tabs.get(&scope)
-            .and_then(|tabs| tabs.files.iter().position(|preview| preview.file.path == path));
-        let mut file = file_view::load(&path)?;
-        if file.kind == Kind::Pdf {
-            file.text = file_view::open_external(&path)?;
+        if self.preview_loading.scope.as_ref() != Some(&scope) {
+            self.cancel_file_preview();
+            self.preview_loading.scope = Some(scope);
         }
-        let mut lines = PreviewLines::default();
-        lines.set_text(&file.text, markdown_path(&path));
-        lines.target = line.map(|line| line.saturating_sub(1).min(lines.ranges.len() - 1));
-        if let Some(index) = lines.target {
-            if is_prose(&file) {
-                lines.prose.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
+        let pending = &mut self.preview_loading;
+        if palette.is_some() && (pending.in_flight_palette == palette
+            || pending.requests.iter().any(|request| request.palette == palette))
+        {
+            return Ok(());
+        }
+        pending.requests.push_back(PreviewRequest { path, line, palette });
+        Ok(())
+    }
+
+    fn preview_palette_current(&self, palette: Option<u64>) -> bool {
+        palette.is_none_or(|generation| self.palette.open && self.palette.generation == generation)
+    }
+
+    fn cancel_file_preview(&mut self) {
+        let generation = self.preview_loading.generation + 1;
+        self.preview_loading = PreviewLoading { generation, ..Default::default() };
+    }
+
+    fn file_preview_pending(&self) -> bool {
+        let pending = &self.preview_loading;
+        pending.scope.as_ref() == Some(&self.file_tab_scope())
+            && (pending.job.is_some() || !pending.requests.is_empty())
+    }
+
+    pub(super) fn file_preview_visible(&self) -> bool {
+        self.file_preview_pending() || self.file_view().is_some()
+    }
+
+    pub(super) fn sync_file_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_loading.scope.is_none() {
+            return;
+        }
+        let scope = self.file_tab_scope();
+        if self.preview_loading.scope.as_ref() != Some(&scope) {
+            self.cancel_file_preview();
+            return;
+        }
+        if !self.preview_palette_current(self.preview_loading.in_flight_palette) {
+            self.preview_loading.in_flight_palette = None;
+            self.preview_loading.job = None;
+        }
+        if self.preview_loading.job.is_some() {
+            return;
+        }
+        let request = loop {
+            let Some(request) = self.preview_loading.requests.pop_front() else { return };
+            if self.preview_palette_current(request.palette) {
+                break request;
+            }
+        };
+        let PreviewRequest { path, line, palette } = request;
+        let generation = self.preview_loading.generation;
+        self.preview_loading.in_flight_palette = palette;
+        self.preview_loading.job = Some(cx.spawn(async move |root, cx| {
+            let worker = cx.background_executor().clone();
+            let mut result = worker.spawn(async move { LoadedPreview::load(&path) }).await;
+            let current = |root: &RootView| {
+                root.preview_loading.generation == generation && root.file_tab_scope() == scope
+            };
+            if result.as_ref().is_ok_and(|preview| preview.file.kind == Kind::Pdf)
+                && root.update(cx, |root, _| current(root) && root.preview_palette_current(palette)).unwrap_or(false)
+            {
+                let mut file = result.expect("PDF preview loaded").file;
+                result = worker.spawn(async move {
+                    let _span = hisyocode_core::dlog::slow("file_preview.pdf");
+                    file.text = file_view::open_external(&file.path)?;
+                    Ok(LoadedPreview::prepare(file))
+                }).await;
+            }
+            let _ = root.update(cx, |root, cx| {
+                if current(root) {
+                    root.preview_loading.job = None;
+                    root.preview_loading.in_flight_palette = None;
+                    if root.preview_palette_current(palette) {
+                        root.last_error = result.map(|preview| root.apply_file_preview(scope.clone(), preview, line)).err();
+                        if palette.is_some() && root.last_error.is_none() {
+                            root.palette.close();
+                            root.clear_diff_comment_target();
+                            root.focus = if root.settings.open { super::Focus::Settings } else { super::Focus::Composer };
+                            root.settings.focus_nav = root.settings.open;
+                        }
+                    }
+                    root.sync_file_preview(cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>) {
+        let LoadedPreview { file, text, index } = loaded;
+        let target = line.map(|line| line.saturating_sub(1).min(index.ranges.len() - 1));
+        let prose = is_prose(&file).then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
+        let lines = PreviewLines { index, prose, code_scroll: UniformListScrollHandle::default(), target };
+        if let Some(index) = target {
+            if let Some(prose) = &lines.prose {
+                prose.scroll_to(ListOffset { item_ix: index, offset_in_item: px(0.) });
             } else {
                 lines.code_scroll.scroll_to_item_strict(index, ScrollStrategy::Center);
             }
         }
         let tabs = self.file_tabs.entry(scope).or_default();
-        let preview = Rc::new(FilePreview { text: file.text.as_str().into(), file, lines });
+        let existing = tabs.files.iter().position(|preview| preview.file.path == file.path);
+        let preview = Rc::new(FilePreview { text, file, lines });
         let index = existing.unwrap_or(tabs.files.len());
         if existing.is_some() {
             tabs.files[index] = preview;
@@ -205,10 +332,10 @@ impl RootView {
         tabs.select(Some(index));
         self.clear_readonly_selection();
         self.context_menu = None;
-        Ok(())
     }
 
     pub(super) fn show_conversation(&mut self) {
+        self.cancel_file_preview();
         if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
             tabs.select(None);
         }
@@ -218,6 +345,10 @@ impl RootView {
     }
 
     pub(super) fn close_active_file_tab(&mut self) {
+        if self.file_preview_pending() {
+            self.cancel_file_preview();
+            return;
+        }
         if let Some(index) = self.file_tabs.get(&self.file_tab_scope()).and_then(|tabs| tabs.active) {
             self.close_file_tab(index);
         }
@@ -236,6 +367,7 @@ impl RootView {
     }
 
     pub(super) fn cycle_file_tabs(&mut self, backwards: bool) {
+        self.cancel_file_preview();
         if let Some(tabs) = self.file_tabs.get_mut(&self.file_tab_scope()) {
             let current = tabs.active.map_or(0, |index| index + 1);
             let count = tabs.files.len() + 1;
@@ -289,6 +421,7 @@ impl RootView {
                                 .text_size(theme::TEXT_XS).flex_shrink_0()
                                 .tooltip(theme::tooltip(path.display().to_string()))
                                 .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.cancel_file_preview();
                                     let scope = root.file_tab_scope();
                                     if let Some(tabs) = root.file_tabs.get_mut(&scope) {
                                         tabs.select(Some(index));
@@ -323,6 +456,10 @@ impl RootView {
     }
 
     pub(super) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.file_preview_pending() {
+            return div().id("file-view").debug_selector(|| "file-view".into())
+                .flex_1().w_full().into_any_element();
+        }
         let Some(preview) = self.active_file_preview() else {
             return div().into_any_element();
         };
@@ -344,11 +481,11 @@ impl RootView {
                 .into_any_element(),
             Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
-                let digits = lines.ranges.len().to_string().len();
+                let digits = lines.index.ranges.len().to_string().len();
                 let preview = preview.clone();
                 let selection = selection.clone();
-                list(lines.prose.clone(), move |index, _, _| {
-                    let Some(range) = preview.lines.ranges.get(index) else {
+                list(lines.prose.as_ref().expect("prose preview has list state").clone(), move |index, _, _| {
+                    let Some(range) = preview.lines.index.ranges.get(index) else {
                         return div().into_any_element();
                     };
                     let lines = &preview.lines;
@@ -360,7 +497,7 @@ impl RootView {
                         .child(div().text_right().text_color(rgb(theme.fg[2]))
                             .w(crate::theme::text_units((digits as f32 + 1.5) * 8.)).flex_shrink_0()
                             .child((index + 1).to_string()))
-                        .child(if lines.fenced[index] {
+                        .child(if lines.index.fenced[index] {
                             div().id(("file-preview-code", index)).flex_1().min_w_0().overflow_x_scroll()
                                 .font_family(crate::theme::font_mono()).whitespace_nowrap()
                                 .child(span.file_line(line, line.replace('\t', "    "), Vec::new())).into_any_element()
@@ -372,7 +509,7 @@ impl RootView {
                 .text_size(crate::theme::TEXT_XS).flex_1().w_full().min_h_0().into_any_element()
             }
             Kind::Text | Kind::Html => {
-                let digits = lines.ranges.len().to_string().len();
+                let digits = lines.index.ranges.len().to_string().len();
                 let syntax = if file.kind == Kind::Text {
                     Syntax::for_path(&file.path)
                 } else {
@@ -382,12 +519,12 @@ impl RootView {
                 let selection = selection.clone();
                 uniform_list(
                     std::sync::Arc::<Path>::from(file.path.as_path()),
-                    lines.ranges.len(),
+                    lines.index.ranges.len(),
                     move |range, _, _| {
                         let lines = &preview.lines;
                         range
                             .filter_map(|index| {
-                                let range = lines.ranges.get(index)?.clone();
+                                let range = lines.index.ranges.get(index)?.clone();
                                 let line = preview.text.get(range.clone())?;
                                 let display = line.replace('\t', "    ");
                                 let highlight = syntax.map_or_else(Vec::new, |syntax| {
@@ -417,7 +554,7 @@ impl RootView {
                     },
                 )
                 .track_scroll(lines.code_scroll.clone())
-                .with_width_from_item(Some(lines.widest))
+                .with_width_from_item(Some(lines.index.widest))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .font_family(crate::theme::font_mono())
                 .text_size(crate::theme::TEXT_XS)
@@ -622,6 +759,8 @@ mod tests {
             let position = cx.debug_bounds(selector).unwrap().center();
             cx.simulate_click(position, gpui::Modifiers::default());
             cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
         };
         let active = |cx: &gpui::VisualTestContext| {
             view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone()))
@@ -707,6 +846,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[gpui::test]
+    fn preview_loads_tabs_in_order_and_cancels_obsolete_line_jump(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("first.txt");
+        let second = home.path().join("second.rs");
+        std::fs::write(&first, "one\ntwo").unwrap();
+        std::fs::write(&second, "one\ntwo").unwrap();
+        let view = cx.new(|_| RootView::new());
+        view.update(cx, |root, cx| {
+            root.load_file_view(&first).unwrap();
+            root.load_file_view_at(&second, Some(2)).unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            let tabs = &root.file_tabs[&root.file_tab_scope()];
+            assert_eq!(tabs.files[0].file.path, first);
+            assert_eq!(tabs.files[1].file.path, second);
+            assert_eq!(root.active_file_preview().unwrap().lines.target, Some(1));
+            root.load_file_view_at(&first, Some(2)).unwrap();
+            root.sync_file_preview(cx);
+            root.show_conversation();
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert!(root.file_view().is_none());
+            let tabs = &root.file_tabs[&root.file_tab_scope()];
+            assert!(tabs.files[0].lines.target.is_none());
+            root.load_file_view(&home.path().join("missing.txt")).unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert_eq!(root.last_error.as_deref(), Some("ファイルがない"));
+            assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 2);
+        });
+    }
+
     #[test]
     fn japanese_markdown_lines_wrap_outside_code_fences() {
         let text = "日本語の文章
@@ -716,8 +893,7 @@ mod tests {
 まだコード
 ````
 続きの文章";
-        let mut lines = PreviewLines::default();
-        lines.set_text(text, true);
+        let lines = LineIndex::new(text, true);
         assert_eq!(lines.fenced, [false, true, true, true, true, true, false]);
         assert_eq!(&text[lines.ranges[0].clone()], "日本語の文章");
         assert_eq!(&text[lines.ranges[6].clone()], "続きの文章");

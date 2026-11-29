@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -32,13 +33,16 @@ struct Tree {
     root: Result<PathBuf, String>,
     id: u64,
     expanded: BTreeSet<PathBuf>,
-    listings: Listings,
+    listings: Arc<Listings>,
     git: GitFiles,
     watcher: Option<ProjectWatcher>,
     watch_initialized: bool,
     query: String,
-    index: Option<SearchIndex>,
-    rows: Rc<Vec<Entry>>,
+    index: Option<Arc<SearchIndex>>,
+    rows: Arc<Vec<Entry>>,
+    rank_generation: u64,
+    rank_dirty: bool,
+    rank_job: Option<gpui::Task<()>>,
     selected: Option<PathBuf>,
     menu: Option<PathBuf>,
     scroll: UniformListScrollHandle,
@@ -54,13 +58,16 @@ impl Tree {
             root,
             id,
             expanded: BTreeSet::from([PathBuf::new()]),
-            listings: BTreeMap::new(),
+            listings: Arc::default(),
             git: GitFiles::default(),
             watcher: None,
             watch_initialized: false,
             query: String::new(),
             index: None,
-            rows: Rc::default(),
+            rows: Arc::default(),
+            rank_generation: 0,
+            rank_dirty: false,
+            rank_job: None,
             selected: None,
             menu: None,
             scroll: UniformListScrollHandle::new(),
@@ -75,27 +82,19 @@ impl Tree {
     }
 
     fn update_rows(&mut self) {
-        let rows = if self.filtering() {
-            let listed = self
-                .listings
-                .values()
-                .filter_map(|result| result.as_ref().ok())
-                .flatten()
-                .filter(|entry| !entry.directory)
-                .map(|entry| &entry.path);
-            let indexed = self.index.iter().flat_map(|index| &index.files);
-            project_files::ranked_paths(listed.chain(indexed), &self.query)
-                .into_iter()
-                .map(|path| Entry {
-                    path,
-                    directory: false,
-                })
-                .collect()
+        self.rank_generation += 1;
+        self.rank_job = None;
+        self.rank_dirty = self.filtering();
+        if self.rank_dirty {
+            self.rows = Arc::default();
         } else {
             let mut rows = Vec::new();
             append_rows(Path::new(""), &self.listings, &mut rows);
-            rows
-        };
+            self.apply_rows(rows);
+        }
+    }
+
+    fn apply_rows(&mut self, rows: Vec<Entry>) {
         if self
             .selected
             .as_ref()
@@ -103,7 +102,7 @@ impl Tree {
         {
             self.selected = rows.first().map(|entry| entry.path.clone());
         }
-        self.rows = Rc::new(rows);
+        self.rows = Arc::new(rows);
     }
 
     fn select(&mut self, index: usize) {
@@ -119,10 +118,24 @@ impl Tree {
 
     fn collapse(&mut self, path: &Path) {
         self.expanded.retain(|entry| !entry.starts_with(path));
-        self.listings.retain(|entry, _| !entry.starts_with(path));
+        Arc::make_mut(&mut self.listings).retain(|entry, _| !entry.starts_with(path));
         self.sync_watches = true;
         self.update_rows();
     }
+}
+
+fn rank_rows(listings: &Listings, index: Option<&SearchIndex>, query: &str) -> Vec<Entry> {
+    let _span = hisyocode_core::dlog::slow("project_files.rank");
+    let listed = listings.values()
+        .filter_map(|result| result.as_ref().ok())
+        .flatten()
+        .filter(|entry| !entry.directory)
+        .map(|entry| &entry.path);
+    let indexed = index.into_iter().flat_map(|index| &index.files);
+    project_files::ranked_paths(listed.chain(indexed), query)
+        .into_iter()
+        .map(|path| Entry { path, directory: false })
+        .collect()
 }
 
 fn append_rows(parent: &Path, listings: &Listings, rows: &mut Vec<Entry>) {
@@ -239,6 +252,7 @@ impl RootView {
                 self.focus = Focus::Files;
             }
         }
+        self.sync_project_file_rank(cx);
         let tree = self.project_files.active.as_mut().expect("open file panel");
         let Ok(root) = tree.root.clone() else { return };
         if tree.busy {
@@ -303,7 +317,7 @@ impl RootView {
                         })
                         .collect();
                     let git = refresh_git.then(|| project_files::git_files(&project));
-                    let index = search.then(|| project_files::index(&root));
+                    let index = search.then(|| Arc::new(project_files::index(&root)));
                     if let Some(watcher) = &mut watcher {
                         let current_git_dir = git
                             .as_ref()
@@ -375,7 +389,7 @@ impl RootView {
                 }
                 for (path, rows) in listings {
                     if tree.expanded.contains(&path) {
-                        tree.listings.insert(path, rows);
+                        Arc::make_mut(&mut tree.listings).insert(path, rows);
                     }
                 }
                 let missing = tree
@@ -402,6 +416,35 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    fn sync_project_file_rank(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = &mut self.project_files.active else { return };
+        if !std::mem::take(&mut tree.rank_dirty) {
+            return;
+        }
+        let (id, generation) = (tree.id, tree.rank_generation);
+        let (listings, index, query) = (tree.listings.clone(), tree.index.clone(), tree.query.clone());
+        tree.rank_job = Some(cx.spawn(async move |root, cx| {
+            let worker = cx.background_executor().clone();
+            worker.timer(Duration::from_millis(40)).await;
+            let rows = worker.spawn(async move {
+                rank_rows(&listings, index.as_deref(), &query)
+            }).await;
+            let _ = root.update(cx, |root, cx| {
+                if !root.current_project_file_rows(id, generation) {
+                    return;
+                }
+                let tree = root.project_files.active.as_mut().expect("current project file rows");
+                let first = tree.selected.is_none();
+                tree.apply_rows(rows);
+                tree.rank_job = None;
+                if first {
+                    tree.select(0);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub(super) fn poll_project_files(&mut self) -> bool {
@@ -474,10 +517,15 @@ impl RootView {
             return None;
         }
         let from_filter = self.focus == Focus::FileFilter;
-        self.focus = Focus::Files;
-        let Some(tree) = &mut self.project_files.active else {
+        let Some(tree) = &self.project_files.active else {
             return Some(Ok(()));
         };
+        if self.terminal_project().ok().is_none_or(|project| project.key() != tree.key)
+            || self.panel_tab() != Some(PanelTab::Files)
+        {
+            return Some(Ok(()));
+        }
+        let tree = self.project_files.active.as_mut().expect("current project file panel");
         tree.menu = None;
         let index = tree
             .rows
@@ -487,6 +535,7 @@ impl RootView {
         let Some(entry) = tree.rows.get(index).cloned() else {
             return Some(Ok(()));
         };
+        self.focus = Focus::Files;
         match stroke {
             "up" | "down" if from_filter => tree.select(index),
             "up" => tree.select(index.saturating_sub(1)),
@@ -518,6 +567,14 @@ impl RootView {
             _ => {}
         }
         Some(Ok(()))
+    }
+
+    fn current_project_file_rows(&self, id: u64, generation: u64) -> bool {
+        self.panel_tab() == Some(PanelTab::Files)
+            && self.project_files.active.as_ref().is_some_and(|tree| {
+                tree.id == id && tree.rank_generation == generation
+                    && self.terminal_project().ok().is_some_and(|project| project.key() == tree.key)
+            })
     }
 
     fn activate_project_file(&mut self, entry: Entry) -> Result<(), String> {
@@ -586,6 +643,7 @@ impl RootView {
         } else if let Some(tree) = &self.project_files.active {
             let rows = tree.rows.clone();
             let id = tree.id;
+            let generation = tree.rank_generation;
             let message = tree
                 .root
                 .as_ref()
@@ -602,7 +660,7 @@ impl RootView {
                         .and_then(|path| tree.listings.get(path))
                         .and_then(|result| result.as_ref().err().map(String::as_str))
                 })
-                .or_else(|| (rows.is_empty() && tree.busy).then_some("読み込み中…"));
+                .or_else(|| (rows.is_empty() && (tree.busy || tree.rank_dirty || tree.rank_job.is_some())).then_some("読み込み中…"));
             contents = contents
                 .child(
                     div()
@@ -652,6 +710,9 @@ impl RootView {
                         ("project-file-rows", id),
                         rows.len(),
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            if !this.project_files.active.as_ref().is_some_and(|tree| tree.id == id && tree.rank_generation == generation) {
+                                return Vec::new();
+                            }
                             range
                                 .filter_map(|index| {
                                     rows.get(index)
@@ -690,6 +751,7 @@ impl RootView {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::current();
         let tree = self.project_files.active.as_ref().expect("file panel rows");
+        let (id, generation) = (tree.id, tree.rank_generation);
         let path = entry.path.clone();
         let selected = tree.selected.as_ref() == Some(&path);
         let filtering = tree.filtering();
@@ -763,6 +825,9 @@ impl RootView {
                         let path = path.clone();
                         move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
+                            if !this.current_project_file_rows(id, generation) {
+                                return;
+                            }
                             this.show_file_menu(path.clone());
                             this.ensure_focus(cx).focus(window);
                             cx.notify();
@@ -781,6 +846,9 @@ impl RootView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
+                    if !this.current_project_file_rows(id, generation) {
+                        return;
+                    }
                     this.show_file_menu(path.clone());
                     this.ensure_focus(cx).focus(window);
                     cx.stop_propagation();
@@ -788,6 +856,9 @@ impl RootView {
                 }),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if !this.current_project_file_rows(id, generation) {
+                    return;
+                }
                 this.last_error = this.activate_project_file(entry.clone()).err();
                 this.ensure_focus(cx).focus(window);
                 cx.notify();
@@ -927,6 +998,55 @@ mod tests {
         assert_eq!(restored.panel_tab(), Some(PanelTab::Subagents));
         assert_eq!(restored.right_panel_width(1000.), 440.);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn project_file_filter_orders_ready_rows_and_blocks_stale_activation(cx: &mut gpui::TestAppContext) {
+        use super::super::tests::session;
+        use hisyocode_core::session::TurnStatus;
+
+        let home = tempfile::tempdir().unwrap();
+        let clock = cx.executor();
+        let view = cx.new(|_| {
+            let mut session = session("filter", "検索", TurnStatus::Completed);
+            session.cwd = Some(home.path().to_path_buf());
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Files);
+            root.focus_file_filter();
+            let mut tree = Tree::new(root.terminal_project().unwrap().key(), Ok(home.path().to_path_buf()), 1);
+            tree.index = Some(Arc::new(SearchIndex {
+                files: vec!["a-first.rs".into(), "src/second.rs".into(), "second.rs".into(), "a-second.rs".into()],
+                ..Default::default()
+            }));
+            root.project_files.active = Some(tree);
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.set_project_file_query("first".into());
+            root.sync_project_file_rank(cx);
+        });
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            let tree = root.project_files.active.as_ref().unwrap();
+            let (id, generation) = (tree.id, tree.rank_generation);
+            assert_eq!(tree.rows[0].path, Path::new("a-first.rs"));
+            root.set_project_file_query("second.rs".into());
+            root.sync_project_file_rank(cx);
+            assert!(!root.current_project_file_rows(id, generation));
+            assert!(root.project_files_key("enter").unwrap().is_ok());
+            assert!(!root.file_preview_visible());
+        });
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            let tree = root.project_files.active.as_ref().unwrap();
+            let ordered: Vec<_> = tree.rows.iter().map(|entry| entry.path.as_path()).collect();
+            assert_eq!(ordered, [Path::new("second.rs"), Path::new("src/second.rs"), Path::new("a-second.rs")]);
+        });
     }
 
     #[test]

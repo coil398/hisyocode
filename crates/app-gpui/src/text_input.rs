@@ -1618,12 +1618,7 @@ impl RootView {
                 self.focus = Focus::Composer;
             }
             InputField::Palette => {
-                self.palette.set_query(
-                    text,
-                    &self.list.sessions,
-                    self.sidebar.now_ms,
-                    Some(&self.sidebar.store),
-                );
+                self.palette.edit_query(text);
                 self.palette_scroll.scroll_to_item(0);
             }
             InputField::SettingsSearch => self.settings.set_query(text),
@@ -1636,11 +1631,7 @@ impl RootView {
             InputField::PluginPageUrl => self.plugins.page_url_draft = text,
             InputField::PluginBookmarkTitle => self.plugins.bookmark_title = text,
             InputField::PluginBookmarkUrl => self.plugins.bookmark_url = text,
-            InputField::Find => {
-                self.find.query = text;
-                self.find.index = 0;
-                self.refresh_find();
-            }
+            InputField::Find => self.set_find_query(text),
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,
@@ -2040,6 +2031,11 @@ impl RootView {
         true
     }
 
+    #[cfg(windows)]
+    pub(super) fn paste_composer_text(&mut self, text: &str) {
+        self.insert_input(InputField::Composer, &text.replace("\r\n", "\n").replace('\r', "\n"));
+    }
+
     pub(super) fn text_edit_action(&mut self, field: InputField, action: EditMenuAction, cx: &mut Context<Self>) {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
@@ -2056,22 +2052,27 @@ impl RootView {
             }
             EditMenuAction::Paste => {
                 #[cfg(windows)]
-                let image = (field == InputField::Composer).then(crate::windows_clipboard::read_image).flatten();
-                #[cfg(not(windows))]
-                let image: Option<ClipboardItem> = None;
-                let Some(item) = image.or_else(|| cx.read_from_clipboard()) else { return };
                 if field == InputField::Composer {
-                    let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-                    let images_supported = self.composer_supports_images();
-                    if images_supported || item.text().is_none() {
-                        match self.composer.attach_clipboard(&home, &item, images_supported) {
-                            Ok(false) => {}
-                            Ok(true) => { self.last_error = None; return; }
-                            Err(error) => { self.last_error = Some(error); return; }
-                        }
+                    if let Some(image) = crate::windows_clipboard::capture_image() {
+                        let fallback = matches!(&image, crate::windows_clipboard::RawImage::Dib(_))
+                            .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
+                            .flatten();
+                        self.attach_windows_clipboard_image(image, fallback, cx);
+                        return;
                     }
                 }
-                if let Some(text) = item.text() {
+                let Some(item) = cx.read_from_clipboard() else { return };
+                let text = item.text();
+                if field == InputField::Composer && (self.composer_supports_images() || text.is_none()) {
+                    if let Some(image) = item.into_entries().find_map(|entry| match entry {
+                        gpui::ClipboardEntry::Image(image) => Some(image),
+                        _ => None,
+                    }) {
+                        self.attach_clipboard_image(image, cx);
+                        return;
+                    }
+                }
+                if let Some(text) = text {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if field == InputField::Composer {
                         self.insert_input(field, &text);
@@ -2669,7 +2670,11 @@ mod tests {
             for expected in [TextSize::Standard, TextSize::Large] {
                 root.dispatch("palette.open").unwrap();
                 root.type_text("文字の大きさを切り替え");
-                assert_eq!(root.palette.selected_item().unwrap().id, "settings.cycleTextSize");
+                let items = crate::palette::collect_with(
+                    &root.palette.query, &root.list.sessions, root.sidebar.now_ms, None, |_| None,
+                );
+                assert_eq!(items.first().unwrap().id, "settings.cycleTextSize");
+                assert!(root.palette.apply(root.palette.generation, items));
                 root.handle_key("enter").unwrap();
                 assert_eq!(root.fill.prefs.text_size, expected);
             }

@@ -48,7 +48,24 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn read_image() -> Option<gpui::ClipboardItem> {
+pub(crate) enum RawImage {
+    Png(Vec<u8>),
+    Dib(Vec<Vec<u8>>),
+}
+
+#[cfg(windows)]
+impl RawImage {
+    pub(crate) fn into_png(self) -> Option<Vec<u8>> {
+        let _span = hisyocode_core::dlog::slow("composer.clipboard.convert");
+        match self {
+            Self::Png(bytes) => Some(bytes),
+            Self::Dib(candidates) => candidates.into_iter().find_map(|bytes| dib_to_png(&bytes)),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_image() -> Option<RawImage> {
     use windows_sys::Win32::System::{
         DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW},
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -60,6 +77,7 @@ pub(crate) fn read_image() -> Option<gpui::ClipboardItem> {
             return None;
         }
         let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
+        let mut dibs = Vec::new();
         let data = [png, u32::from(CF_DIBV5), u32::from(CF_DIB)]
             .into_iter()
             .filter(|format| *format != 0)
@@ -78,21 +96,20 @@ pub(crate) fn read_image() -> Option<gpui::ClipboardItem> {
                     return None;
                 }
                 let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
-                let decoded = if format == png {
+                let image = if format == png {
                     bytes
                         .starts_with(b"\x89PNG\r\n\x1a\n")
-                        .then(|| bytes.to_vec())
+                        .then(|| RawImage::Png(bytes.to_vec()))
                 } else {
-                    dib_to_png(bytes)
+                    dibs.push(bytes.to_vec());
+                    None
                 };
                 GlobalUnlock(handle);
-                decoded
+                image
             })
             .next();
         CloseClipboard();
-        data.map(|bytes| {
-            gpui::ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
-        })
+        data.or_else(|| (!dibs.is_empty()).then_some(RawImage::Dib(dibs)))
     }
 }
 

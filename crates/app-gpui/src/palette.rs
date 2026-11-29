@@ -1,5 +1,7 @@
 //! コマンドパレット。コマンドとスレッド検索を同じ入力で絞る。
 
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, div, px, rgb};
 use hisyocode_core::search::{self, Query, Recents};
@@ -21,7 +23,7 @@ pub struct PaletteItem {
     hint: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Default)]
 pub struct Palette {
     pub open: bool,
     pub query: String,
@@ -29,19 +31,10 @@ pub struct Palette {
     pub items: Vec<PaletteItem>,
     pub(crate) threads_only: bool,
     pub(crate) argument: Option<(&'static str, &'static str)>,
-}
-
-impl Default for Palette {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            selected: 0,
-            items: Vec::new(),
-            threads_only: false,
-            argument: None,
-        }
-    }
+    pub(crate) generation: u64,
+    pub(crate) job: Option<gpui::Task<()>>,
+    pub(crate) shortcut_focus: Option<&'static str>,
+    pub(crate) cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Palette {
@@ -49,40 +42,59 @@ impl Palette {
         Self::default()
     }
 
-    pub fn open(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+    pub(crate) fn begin(&mut self, threads_only: bool) {
+        self.close();
         self.open = true;
-        self.argument = None;
-        self.threads_only = false;
-        self.query.clear();
-        self.selected = 0;
-        self.refresh(sessions, now_ms, store);
+        self.threads_only = threads_only;
     }
 
     pub fn close(&mut self) {
         self.open = false;
-        self.query.clear();
-        self.selected = 0;
-        self.items.clear();
+        self.shortcut_focus = None;
         self.argument = None;
         self.threads_only = false;
+        self.edit_query(String::new());
     }
 
-    pub fn set_query(&mut self, query: impl Into<String>, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
-        self.query = query.into();
+    pub(crate) fn edit_query(&mut self, query: String) {
+        self.query = query;
         self.selected = 0;
-        self.refresh(sessions, now_ms, store);
+        self.invalidate_search();
+        if let Some(item) = self.argument_item() {
+            self.items.push(item);
+        }
     }
 
-    pub fn insert(&mut self, text: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
+    pub(crate) fn invalidate_search(&mut self) {
+        self.generation += 1;
+        if let Some(cancelled) = self.cancelled.take() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        self.job = None;
+        self.items.clear();
+    }
+
+    pub(crate) fn delete_last(&mut self) {
         let mut query = self.query.clone();
-        query.push_str(text);
-        self.set_query(query, sessions, now_ms, store);
+        query.pop();
+        self.edit_query(query);
     }
 
-    pub fn backspace(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
-        self.query.pop();
-        self.selected = 0;
-        self.refresh(sessions, now_ms, store);
+    fn argument_item(&self) -> Option<PaletteItem> {
+        let (id, hint) = self.argument?;
+        let label = commands().iter().find(|(command, _)| *command == id).map_or(id, |(_, label)| *label);
+        Some(command_item(id, label, "接続", Some(hint), format!("{id}:{}", self.query.trim())))
+    }
+
+    pub(crate) fn apply(&mut self, generation: u64, items: Vec<PaletteItem>) -> bool {
+        if !self.open || self.generation != generation || self.argument.is_some() {
+            return false;
+        }
+        let selected = self.selected_item()
+            .and_then(|item| items.iter().position(|found| found.id == item.id));
+        self.selected = selected.unwrap_or(0);
+        self.items = items;
+        true
     }
 
     pub fn move_down(&mut self) {
@@ -100,31 +112,6 @@ impl Palette {
         self.items.get(self.selected)
     }
 
-    pub fn refresh(&mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>) {
-        self.refresh_with(sessions, now_ms, store, |_| None);
-    }
-
-    pub(super) fn refresh_with(
-        &mut self, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
-        load: impl Fn(&Session) -> Option<Session>,
-    ) {
-        self.items = if let Some((id, hint)) = self.argument {
-            let label = commands()
-                .iter()
-                .find(|(command, _)| *command == id)
-                .map_or(id, |(_, label)| *label);
-            vec![command_item(id, label, "接続", Some(hint), format!("{id}:{}", self.query.trim()))]
-        } else {
-            collect_with(&self.query, sessions, now_ms, store, load)
-        };
-        if self.threads_only {
-            self.items.retain(|item| item.thread_key.is_some());
-        }
-        if self.selected >= self.items.len() {
-            self.selected = self.items.len().saturating_sub(1);
-        }
-    }
-
     pub(crate) fn element(
         &self,
         input: &TextInput,
@@ -138,11 +125,13 @@ impl Palette {
         let mut rows = div().id("palette-items").flex().flex_col()
             .min_h_0().max_h(max_height).overflow_y_scroll().track_scroll(scroll)
             .px_2().py_2().text_size(crate::theme::TEXT_XS);
+        let generation = self.generation;
         for (index, item) in self.items.iter().enumerate() {
             let group = item.group;
             // 見出しと先頭行を同じスクロール項目にする。
             let starts_group = index == 0 || self.items[index - 1].group != group;
             let selected = index == self.selected;
+            let id = item.id.clone();
             let shortcut = item.command.as_deref().and_then(|id| shortcuts.get(id));
             rows = rows.child(div().flex_shrink_0()
                 .when(starts_group, |section| section.child(
@@ -161,8 +150,12 @@ impl Palette {
                     .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))
                     .when_some(shortcut, |row, shortcut| row.child(crate::ui::kbd_badge(shortcut.clone(), theme)))
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        root.palette.selected = index;
-                        root.confirm_palette_click(cx);
+                        if root.palette.generation == generation && root.palette.open
+                            && root.palette.items.get(index).is_some_and(|item| item.id == id)
+                        {
+                            root.palette.selected = index;
+                            root.confirm_palette_click(cx);
+                        }
                     }))));
         }
         div().id("palette-panel")
@@ -471,10 +464,11 @@ fn collect(query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaSt
     collect_with(query, sessions, now_ms, store, |_| None)
 }
 
-fn collect_with(
+pub(crate) fn collect_with(
     query: &str, sessions: &[Session], now_ms: u64, store: Option<&MetaStore>,
     load: impl Fn(&Session) -> Option<Session>,
 ) -> Vec<PaletteItem> {
+    let _span = hisyocode_core::dlog::slow("palette.search");
     let needle = query.trim().to_lowercase();
     for (command, label) in [("remote.link", "他の PC をつなぐ"), ("remote.unlink", "他の PC を外す")] {
         for prefix in [command, label] {
@@ -604,6 +598,39 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn pending_palette_query_blocks_enter_and_discards_old_rows(cx: &mut gpui::TestAppContext) {
+        use std::time::Duration;
+        let clock = cx.executor();
+        let view = cx.new(|_| {
+            RootView::with_sessions(vec![session("a", "first title", ""), session("b", "second title", "")])
+        });
+        let old_generation = view.update(cx, |root, cx| {
+            root.dispatch("palette.searchThreads").unwrap();
+            root.palette.edit_query("first title".into());
+            root.refresh_palette_history(cx);
+            root.palette.generation
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            root.palette.edit_query("second title".into());
+            root.refresh_palette_history(cx);
+            root.handle_key("enter").unwrap();
+            assert!(root.palette.open);
+            assert!(root.palette.selected_item().is_none());
+        });
+        cx.run_until_parked();
+        clock.advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            let old = collect("first title", &root.list.sessions, 0, None);
+            assert!(!root.palette.apply(old_generation, old));
+            assert_eq!(root.palette.selected_item().unwrap().label, "second title");
+            root.handle_key("enter").unwrap();
+            assert_eq!(root.list.selected_session().unwrap().id.0, "b");
+        });
+    }
+
     #[test]
     fn filters_commands_and_threads() {
         let sessions = vec![
@@ -611,13 +638,16 @@ mod tests {
             session("b", "review", "look at the change"),
         ];
         let mut palette = Palette::new();
-        palette.open(&sessions, 10, None);
+        palette.begin(false);
+        assert!(palette.apply(palette.generation, collect("", &sessions, 10, None)));
         assert!(palette.items.iter().any(|item| item.id == "thread.pin"));
-        palette.set_query("ピン留め", &sessions, 10, None);
+        palette.edit_query("ピン留め".into());
+        assert!(palette.apply(palette.generation, collect(&palette.query, &sessions, 10, None)));
         assert_eq!(palette.items.len(), 2);
         assert_eq!(palette.items[0].id, "thread.pin");
         assert_eq!(palette.items[1].id, "project.pin");
-        palette.set_query("typo", &sessions, 10, None);
+        palette.edit_query("typo".into());
+        assert!(palette.apply(palette.generation, collect(&palette.query, &sessions, 10, None)));
         assert!(palette.items.iter().any(|item| item.label == "fix typo"));
         palette.move_down();
         palette.move_down();

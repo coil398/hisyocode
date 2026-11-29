@@ -463,6 +463,8 @@ pub struct RootView {
     pending_open: Option<std::path::PathBuf>,
     pending_open_frames: u8,
     file_tabs: BTreeMap<FileTabScope, FileTabs>,
+    preview_loading: file_preview::PreviewLoading,
+    attachment_jobs: composer_controls::AttachmentJobs,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
     pub last_pr: Option<String>,
@@ -739,6 +741,8 @@ impl RootView {
             pending_open: None,
             pending_open_frames: 0,
             file_tabs: BTreeMap::new(),
+            preview_loading: Default::default(),
+            attachment_jobs: Default::default(),
             last_action: None,
             running_actions: BTreeMap::new(),
             last_pr: None,
@@ -876,9 +880,9 @@ impl RootView {
             && self.pending_confirm.is_none()
         {
             if normalized == "backspace" {
-                self.find.query.pop();
-                self.find.index = 0;
-                self.refresh_find();
+                let mut query = self.find.query.clone();
+                query.pop();
+                self.set_find_query(query);
                 return Ok(());
             }
             if normalized == "enter" {
@@ -903,7 +907,7 @@ impl RootView {
                 "up" => self.palette.move_up(),
                 "down" => self.palette.move_down(),
                 "enter" => return self.dispatch("confirm"),
-                "backspace" => self.palette.backspace(&self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store)),
+                "backspace" => self.palette.delete_last(),
                 _ => {
                     return self.lookup_key(keystroke)
                         .ok_or_else(|| "unbound".to_string())
@@ -1013,6 +1017,15 @@ impl RootView {
         let editing_queue = self.queue_editing.is_some();
         let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew")
             || (command == "confirm" && self.pending_confirm.is_none() && !self.palette.open);
+        let attachment_send = match command {
+            "composer.sendAndNew" => Some("composer.sendAndNew"),
+            "queue.applyEdit" => Some("queue.applyEdit"),
+            _ if sends_prompt => Some("composer.send"),
+            _ => None,
+        };
+        if attachment_send.is_some_and(|command| self.defer_send_for_attachments(command)) {
+            return Ok(());
+        }
         if sends_prompt && !editing_queue {
             if let Some(key) = self.queue_key().filter(|key| self.thread_send_pending(key)) {
                 // A new input event can arrive before the next UI tick consumes the result.
@@ -1090,13 +1103,10 @@ impl RootView {
                     self.fill.cards_for = None;
                     self.pending_confirm = None;
                 }
-                self.palette.open(&self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store));
-                if command == "palette.searchThreads" {
-                    self.palette.threads_only = true;
-                    self.palette.items.retain(|item| item.thread_key.is_some());
-                }
+                self.palette.begin(command == "palette.searchThreads");
                 self.last_error = None;
-                self.palette_shortcuts = keys::shortcut_labels(shortcut_focus.name());
+                self.palette.shortcut_focus = Some(shortcut_focus.name());
+                self.palette_shortcuts.clear();
                 self.palette_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.focus = Focus::Palette;
                 Ok(())
@@ -1118,7 +1128,7 @@ impl RootView {
                     self.close_settings();
                 } else if self.usage_page.open {
                     return self.dispatch_inner("usage.close");
-                } else if self.file_view().is_some() {
+                } else if self.file_preview_visible() {
                     self.show_conversation();
                 } else if self.new_thread.open {
                     return self.dispatch_inner("thread.newClose");
@@ -1516,6 +1526,7 @@ impl RootView {
         self.composer_menu = None;
         self.pending_confirm = None;
         self.settings.refresh_ips();
+        self.settings.data_generation += 1;
         self.settings.open = true;
         self.settings.focus_nav = true;
         self.focus = Focus::Settings;
@@ -1564,14 +1575,17 @@ impl RootView {
     pub(crate) fn edit_settings_key(&mut self, command: &'static str) {
         let _ = self.dispatch("palette.open");
         self.palette.argument = crate::palette::argument_prompt(command);
-        self.palette.set_query("", &self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store));
+        self.palette.edit_query(String::new());
     }
 
     pub(crate) fn set_default_permission(&mut self, mode: hisyocode_core::session::PermissionMode) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
         let mut defaults = hisyocode_core::defaults::load(&home);
-        defaults.set_permission_mode(mode);
-        hisyocode_core::defaults::save(&home, &defaults)
+        defaults.set_permission_mode(mode.clone());
+        hisyocode_core::defaults::save(&home, &defaults)?;
+        self.refresh.frame.default_permission = Some(mode);
+        self.settings.data_generation += 1;
+        Ok(())
     }
 
     pub(crate) fn close_overlays(&mut self) {
@@ -1747,14 +1761,6 @@ impl RootView {
             self.focus_composer();
         }
         self.refresh_find();
-    }
-
-    pub(crate) fn refresh_find(&mut self) {
-        let _span = ui_diagnostics::span("transcript.find");
-        let archived = self.archived_find_hits().to_vec();
-        let cache = self.markdown_cache.borrow();
-        let visible = self.find.open.then_some(&*cache);
-        self.find.refresh_with_archived(self.list.selected_session(), visible, archived);
     }
 
     fn on_window_key(&mut self, event: &KeyDownEvent, stroke: &str, cx: &mut Context<Self>) -> bool {
@@ -2768,6 +2774,7 @@ impl RootView {
             match id {
                 "remote.link" => self.link_remote(&value)?,
                 "remote.unlink" => self.unlink_remote_named(&value)?,
+                "file.open" => return self.dispatch(id),
                 _ => self.dispatch(id)?,
             }
             self.palette.close();
@@ -2785,7 +2792,7 @@ impl RootView {
             return Ok(());
         } else if let Some(prompt) = crate::palette::argument_prompt(&command) {
             self.palette.argument = Some(prompt);
-            self.palette.set_query("", &self.list.sessions, self.sidebar.now_ms, Some(&self.sidebar.store));
+            self.palette.edit_query(String::new());
             self.palette_scroll.set_offset(gpui::point(px(0.), px(0.)));
             return Ok(());
         }
@@ -4030,7 +4037,11 @@ impl RootView {
         if raw.is_empty() {
             return Err("パスが空".into());
         }
-        self.load_file_view(std::path::Path::new(&raw))?;
+        let path = std::path::Path::new(&raw);
+        if self.palette.open && self.palette.argument.is_some_and(|(id, _)| id == "file.open") {
+            return self.load_file_view_from_palette(path);
+        }
+        self.load_file_view(path)?;
         self.palette.close();
         Ok(())
     }
@@ -4046,12 +4057,14 @@ impl RootView {
         hisyocode_core::model_prefs::set_price(
             &hisyocode_core::sys::home_dir(), model, input, output, cache_read, cache_write,
         )?;
+        self.settings.data_generation += 1;
         self.palette.close();
         Ok(())
     }
 
     fn clear_model_price(&mut self) -> Result<(), String> {
         hisyocode_core::model_prefs::clear_price(&hisyocode_core::sys::home_dir(), &self.palette_query())?;
+        self.settings.data_generation += 1;
         self.palette.close();
         Ok(())
     }
@@ -4063,6 +4076,7 @@ impl RootView {
         } else {
             model_prefs::hide(&home, model)?
         };
+        self.settings.data_generation += 1;
         if self.composer.model.as_deref().is_some_and(|current| prefs.is_hidden(current)) {
             self.composer.set_model(None);
         }
@@ -4073,6 +4087,7 @@ impl RootView {
         &mut self, targets: &[model_prefs::FavoriteModel], visible: bool,
     ) -> Result<(), String> {
         let prefs = model_prefs::set_group_visibility(&hisyocode_core::sys::home_dir(), targets, visible)?;
+        self.settings.data_generation += 1;
         if let Some((model, provider)) = self.current_model().zip(self.composer_provider()) {
             if prefs.is_catalog_model_hidden(model, |id| self.scoped_model(&provider, id)) {
                 self.composer.set_model(None);
@@ -5269,6 +5284,7 @@ impl RootView {
         let keys = parts.next().unwrap_or("");
         let command = parts.next().unwrap_or("");
         crate::keys::bind(&hisyocode_core::sys::home_dir(), keys, command)?;
+        self.settings.data_generation += 1;
         self.fill.note(format!("キーを割り当てた: {keys} → {command}"));
         self.palette.close();
         Ok(())
@@ -5277,6 +5293,7 @@ impl RootView {
     fn unassign_key(&mut self) -> Result<(), String> {
         let keys = self.palette_query();
         crate::keys::unassign(&hisyocode_core::sys::home_dir(), &keys)?;
+        self.settings.data_generation += 1;
         self.fill.note(format!("割り当てを外した: {keys}"));
         self.palette.close();
         Ok(())
@@ -5292,6 +5309,7 @@ impl RootView {
 
     fn reset_keys(&mut self) -> Result<(), String> {
         crate::keys::reset(&hisyocode_core::sys::home_dir())?;
+        self.settings.data_generation += 1;
         self.fill.note("キー割り当てを既定に戻した");
         self.palette.close();
         Ok(())
@@ -7399,12 +7417,18 @@ impl Render for RootView {
         self.sidebar.sync_clock();
         self.refresh_usage(cx);
         self.refresh_detail(cx);
+        self.sync_settings_data(cx);
+        self.sync_model_picker(cx);
+        self.sync_find(cx);
         self.refresh_palette_history(cx);
         Theme::set_light(self.settings.light);
         Theme::set_preset(self.settings.theme_preset);
         self.open_pending_folder(cx);
+        self.sync_composer_attachments();
+        self.sync_file_preview(cx);
         self.sync_project_files(cx);
         self.sync_project_git(cx);
+        self.sync_artifacts(cx);
         self.sync_browser_ports(cx);
         self.sync_agy_subagents(cx);
         self.sync_session_hooks(cx);
@@ -7445,7 +7469,7 @@ impl Render for RootView {
         let composer_column = || div().flex().flex_col().w_full().min_w_0().mx_auto()
             .max_w(crate::theme::CHAT_W + crate::theme::SP_4 * 2.).px(crate::theme::SP_4);
         self.resize_project_terminal(window, widths.conversation);
-        let file_open = self.file_view().is_some();
+        let file_open = self.file_preview_visible();
         let show_info = self.show_thread_info_card();
         let info_column = widths.info_column;
         let wide_info = info_column > 0.;
@@ -7550,7 +7574,7 @@ impl Render for RootView {
                 }
                 if event.keystroke.key == "escape" && tool_focused && !this.thread_actions_open && !this.thread_info_open
                     && !this.settings.open && !this.palette.open && !this.new_thread.open && this.composer_menu.is_none()
-                    && this.file_view().is_none()
+                    && !this.file_preview_visible()
                 {
                     this.ensure_focus(cx).focus(window);
                     return;
@@ -8025,6 +8049,7 @@ mod tests {
             diff_labels.iter().chain(&settings_labels).chain(&palette_labels)
                 .map(|(label, _)| (SharedString::from(*label), None)).collect(),
         )));
+        let clock = cx.executor();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.show_panel_tab(PanelTab::Diff);
@@ -8066,6 +8091,10 @@ mod tests {
             root.type_text("レビュー");
             cx.notify();
         });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
         check_labels(cx, &palette_labels);
     }
 
@@ -8325,6 +8354,7 @@ mod tests {
         use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};
         use hisyocode_core::session::{ContextWindow, GitContext};
 
+        let clock = cx.executor();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("header-info", &"長いスレッド名".repeat(30), TurnStatus::Completed);
             row.cwd = Some(std::env::temp_dir().join("header-project"));
@@ -8388,6 +8418,10 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-k");
         cx.simulate_input("スレッド情報");
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         draw(cx);
         assert!(view.read_with(cx, |root, _| root.thread_info_open));
@@ -9102,6 +9136,8 @@ mod tests {
 
         cx.simulate_click(thumb.center(), gpui::Modifiers::default());
         draw(cx);
+        cx.run_until_parked();
+        draw(cx);
         view.read_with(cx, |root, _| {
             let file = root.file_view().expect("image preview opened");
             assert_eq!(file.kind, hisyocode_core::file_view::Kind::Image);
@@ -9481,6 +9517,7 @@ mod tests {
 
     #[gpui::test]
     fn active_work_log_keeps_its_toggle_during_streaming_and_reveals_older_entries(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("active-work", "作業", TurnStatus::Running);
             row.turns[0].items.extend([
@@ -9514,6 +9551,10 @@ mod tests {
             root.type_text("古い検索対象");
             cx.notify();
         });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("reasoning-text").is_some());
         assert!(transcript_rows_height(cx) > preview_height);
@@ -9577,6 +9618,7 @@ mod tests {
 
     #[gpui::test]
     fn virtual_work_log_remeasures_disclosures_and_follows_the_bottom(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("virtual-work", "作業", TurnStatus::Running);
             row.turns[0].items.extend((0..40).map(|index| TurnItem::AssistantMessage {
@@ -9623,6 +9665,10 @@ mod tests {
             root.type_text("古い検索対象");
             cx.notify();
         });
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
         draw(cx);
         let reason = cx.debug_bounds("reasoning-text").unwrap();
         assert!(reason.top() >= cx.debug_bounds("detail").unwrap().top());
@@ -9759,6 +9805,8 @@ mod tests {
         let open = cx.debug_bounds("link-menu-open").unwrap().center();
         cx.simulate_click(open, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
         assert_eq!(view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone())),
             Some(path.clone()));
         view.update(cx, |root, cx| {
@@ -9768,6 +9816,8 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         let link = cx.debug_bounds("transcript-link").unwrap().center();
         cx.simulate_click(link, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone())),
             Some(path.clone()));
@@ -10176,6 +10226,7 @@ mod tests {
 
     #[gpui::test]
     fn archive_palette_command_scrolls_and_search_reveals_the_selected_thread(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut sessions: Vec<_> = (0..40).map(|index| {
                 session(&format!("row-{index:02}"), &format!("Row {index}"), TurnStatus::Completed)
@@ -10197,6 +10248,13 @@ mod tests {
         view.update(cx, |root, cx| {
             root.dispatch("palette.open").unwrap();
             root.type_text("アーカイブを開く");
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
             root.handle_key("enter").unwrap();
             cx.notify();
         });
@@ -10210,6 +10268,13 @@ mod tests {
             root.sidebar_scroll.set_offset(gpui::point(px(0.), px(0.)));
             root.dispatch("palette.searchThreads").unwrap();
             root.type_text("Archived target");
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
             root.handle_key("enter").unwrap();
             assert_eq!(root.selected_key(), Some(ThreadKey("codex/archived".into())));
             cx.notify();
@@ -10254,6 +10319,7 @@ mod tests {
         assert!(restarted.visible_sidebar_keys().is_empty());
         restarted.dispatch("palette.searchThreads").unwrap();
         restarted.type_text("Find this child");
+        complete_palette_fixture(&mut restarted);
         restarted.handle_key("enter").unwrap();
         assert_eq!(restarted.selected_key(), Some(child_key.clone()));
         assert_eq!(restarted.visible_sidebar_keys(), [parent_key, child_key]);
@@ -10474,6 +10540,7 @@ mod tests {
             root.select_key(&parent_key);
             root.dispatch("palette.open").unwrap();
             root.type_text("フォルダを一覧から消す");
+            complete_palette_fixture(root);
             assert_eq!(root.palette.selected_item().unwrap().id, "folder.remove");
             root.handle_key("enter").unwrap();
             assert_eq!(root.pending_confirm.as_ref().unwrap().command, "folder.remove");
@@ -10544,6 +10611,7 @@ mod tests {
 
     #[gpui::test]
     fn workspace_grouping_toggle_in_general_and_palette_updates_sidebar(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(Vec::new());
             root.workspaces.put(hisyocode_core::workspaces::Workspace {
@@ -10567,6 +10635,13 @@ mod tests {
         view.update(cx, |root, cx| {
             root.dispatch("palette.open").unwrap();
             root.type_text("ワークスペースでまとめる");
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
             assert_eq!(root.palette.selected_item().unwrap().id, "workspace.toggleGrouping");
             root.handle_key("enter").unwrap();
             cx.notify();
@@ -10752,6 +10827,16 @@ mod tests {
         std::env::temp_dir().join(format!("hisyocode-{name}-{}-{suffix}", std::process::id()))
     }
 
+    fn complete_palette_fixture(root: &mut RootView) {
+        let mut items = crate::palette::collect_with(
+            &root.palette.query, &root.list.sessions, root.sidebar.now_ms, Some(&root.sidebar.store), |_| None,
+        );
+        if root.palette.threads_only {
+            items.retain(|item| item.thread_key.is_some());
+        }
+        assert!(root.palette.apply(root.palette.generation, items));
+    }
+
     #[test]
     fn palette_and_sidebar_and_keys() {
         let mut root = RootView::with_sessions(vec![
@@ -10762,12 +10847,14 @@ mod tests {
         root.handle_key("ctrl-k").unwrap();
         assert!(root.palette.open);
         root.type_text("ピン");
+        complete_palette_fixture(&mut root);
         assert_eq!(root.palette.items[0].id, "thread.pin");
         // no selection yet
         assert_eq!(root.dispatch("confirm"), Err("未選択".into()));
         root.list.select(0);
         root.handle_key("ctrl-k").unwrap();
         root.type_text("ピン");
+        complete_palette_fixture(&mut root);
         root.handle_key("enter").unwrap();
         let key = ThreadKey::of(&root.list.sessions[0]);
         assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key.clone()]);
@@ -10846,7 +10933,7 @@ mod tests {
 
     #[gpui::test]
     fn project_settings_only_show_content_for_the_selected_folder(cx: &mut gpui::TestAppContext) {
-        use crate::settings::{Page, PanelData};
+        use crate::settings::Page;
         let home = hisyocode_core::sys::home_dir();
         let project = home.join("project-settings-qa");
         std::fs::create_dir_all(&project).unwrap();
@@ -10867,7 +10954,6 @@ mod tests {
             root.open_new_thread().unwrap();
             root.set_fresh_folder(project.display().to_string());
             root.settings.open = true;
-            root.refresh.frame.settings = PanelData::load(&home, Some(&project));
             root.last_issues = Some((project.clone(), "完了".into()));
             cx.notify();
         });
@@ -10916,6 +11002,8 @@ mod tests {
             root.settings.select_page(crate::settings::Page::Connection);
             cx.notify();
         });
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
         let link = cx.debug_bounds("remote.link").unwrap();
         cx.simulate_click(link.center(), gpui::Modifiers::default());
@@ -11273,7 +11361,8 @@ mod tests {
         root.handle_key("ctrl-,").unwrap();
         assert!(root.settings.open);
         root.dispatch("palette.open").unwrap();
-        root.palette.set_query("設定", &root.list.sessions, root.sidebar.now_ms, None);
+        root.palette.edit_query("設定".into());
+        complete_palette_fixture(&mut root);
         root.dispatch("confirm").unwrap();
         assert!(!root.settings.open);
         assert!(!root.palette.open);
@@ -11286,6 +11375,7 @@ mod tests {
         root.type_text("draft");
         root.dispatch("palette.open").unwrap();
         root.type_text("usage.open");
+        complete_palette_fixture(&mut root);
         root.handle_key("enter").unwrap();
         assert!(root.usage_page.open && root.new_thread.open);
         assert!(root.input_target().is_none());
@@ -11310,6 +11400,7 @@ mod tests {
         let mut root = RootView::with_sessions(vec![]);
         root.dispatch("palette.open").unwrap();
         root.type_text("remote.link");
+        complete_palette_fixture(&mut root);
         root.handle_key("enter").unwrap();
         assert_eq!(root.palette.argument.map(|(id, _)| id), Some("remote.link"));
         assert!(root.palette.query.is_empty());
@@ -11493,8 +11584,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dest);
     }
 
-    #[test]
-    fn find_stash_cite_queue_group_and_ref() {
+    #[gpui::test]
+    fn find_stash_cite_queue_group_and_ref(cx: &mut gpui::TestAppContext) {
+        let clock = cx.executor();
         let mut docs = session_with_user("docs-1", "README のセットアップ手順を更新");
         docs.cwd = Some(std::path::PathBuf::from("/tmp/example/docs"));
         docs.updated_at = Some(20);
@@ -11503,87 +11595,98 @@ mod tests {
         });
         let mut api = session("api-1", "レート制限", TurnStatus::Running);
         api.cwd = Some(std::path::PathBuf::from("/tmp/example/api-server"));
-        let mut root = RootView::with_sessions(vec![docs, api]);
-        root.list.select(0);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![docs, api]);
+            root.list.select(0);
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.dispatch("list.toggleGroup").unwrap();
+            assert_eq!(root.list_mode, ListMode::Project);
+            let groups = threads::project_groups(&root.list.sessions, &root.sidebar.store);
+            assert_eq!(groups[0].0, "docs");
 
-        root.dispatch("list.toggleGroup").unwrap();
-        assert_eq!(root.list_mode, ListMode::Project);
-        let groups = threads::project_groups(&root.list.sessions, &root.sidebar.store);
-        assert_eq!(groups[0].0, "docs");
+            root.handle_key("ctrl-f").unwrap();
+            assert!(root.find.open);
+            assert_eq!(root.focus, Focus::Find);
+            root.type_text("ミドルウェア");
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.run_until_parked();
+        clock.advance_clock(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert_eq!(root.find.hits.len(), 1);
+            assert_eq!(root.find.status(), "1 / 1");
+            root.handle_key("escape").unwrap();
+            assert!(!root.find.open);
 
-        root.handle_key("ctrl-f").unwrap();
-        assert!(root.find.open);
-        assert_eq!(root.focus, Focus::Find);
-        root.type_text("ミドルウェア");
-        assert_eq!(root.find.hits.len(), 1);
-        assert_eq!(root.find.status(), "1 / 1");
-        root.handle_key("escape").unwrap();
-        assert!(!root.find.open);
+            root.composer.set_draft("下書き");
+            root.handle_key("ctrl-s").unwrap();
+            assert_eq!(root.composer.draft, "");
+            assert!(root.composer.has_prompt_stash());
+            root.handle_key("ctrl-s").unwrap();
+            assert_eq!(root.composer.draft, "下書き");
 
-        root.composer.set_draft("下書き");
-        root.handle_key("ctrl-s").unwrap();
-        assert_eq!(root.composer.draft, "");
-        assert!(root.composer.has_prompt_stash());
-        root.handle_key("ctrl-s").unwrap();
-        assert_eq!(root.composer.draft, "下書き");
+            root.composer.draft.clear();
+            root.dispatch("composer.cite").unwrap();
+            assert!(root.composer.draft.contains("> ミドルウェアを追加"), "{}", root.composer.draft);
 
-        root.composer.draft.clear();
-        root.dispatch("composer.cite").unwrap();
-        assert!(root.composer.draft.contains("> ミドルウェアを追加"), "{}", root.composer.draft);
+            root.dispatch("thread.copyRef").unwrap();
+            assert_eq!(root.last_copied.as_deref(), Some("codex/docs-1"));
 
-        root.dispatch("thread.copyRef").unwrap();
-        assert_eq!(root.last_copied.as_deref(), Some("codex/docs-1"));
+            root.dispatch("detail.cycleTools").unwrap();
+            assert!(root.expand_all_tools);
+            root.dispatch("detail.cycleTools").unwrap();
+            assert!(!root.expand_all_tools);
 
-        root.dispatch("detail.cycleTools").unwrap();
-        assert!(root.expand_all_tools);
-        root.dispatch("detail.cycleTools").unwrap();
-        assert!(!root.expand_all_tools);
+            root.list.select(1);
+            root.composer.set_draft("続けて確認して");
+            root.dispatch("composer.sendAndNew").unwrap();
+            let key = ThreadKey::of(&root.list.sessions[1]);
+            assert_eq!(root.queue.list(&key).len(), 1);
+            assert!(root.new_thread.open);
+            assert!(root.composer.draft.is_empty());
 
-        root.list.select(1);
-        root.composer.set_draft("続けて確認して");
-        root.dispatch("composer.sendAndNew").unwrap();
-        let key = ThreadKey::of(&root.list.sessions[1]);
-        assert_eq!(root.queue.list(&key).len(), 1);
-        assert!(root.new_thread.open);
-        assert!(root.composer.draft.is_empty());
+            root.close_new_thread();
+            root.composer.set_draft("あとで見る");
+            root.dispatch("composer.send").unwrap();
+            let items = root.queue.list(&key);
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].text, "続けて確認して");
+            assert_eq!(items[1].text, "あとで見る");
 
-        root.close_new_thread();
-        root.composer.set_draft("あとで見る");
-        root.dispatch("composer.send").unwrap();
-        let items = root.queue.list(&key);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].text, "続けて確認して");
-        assert_eq!(items[1].text, "あとで見る");
+            root.queue_selected = Some(items[1].id.clone());
+            assert_eq!(
+                root.dispatch("queue.sendNow").unwrap_err(),
+                "このスレッドはアプリから操作できない",
+            );
+            let items = root.queue.list(&key);
+            assert_eq!(items[0].text, "あとで見る");
+            assert_eq!(items[1].text, "続けて確認して");
 
-        root.queue_selected = Some(items[1].id.clone());
-        assert_eq!(
-            root.dispatch("queue.sendNow").unwrap_err(),
-            "このスレッドはアプリから操作できない",
-        );
-        let items = root.queue.list(&key);
-        assert_eq!(items[0].text, "あとで見る");
-        assert_eq!(items[1].text, "続けて確認して");
+            root.queue_selected = Some(items[0].id.clone());
+            root.dispatch("queue.moveDown").unwrap();
+            let items = root.queue.list(&key);
+            assert_eq!(items[0].text, "続けて確認して");
+            assert_eq!(items[1].text, "あとで見る");
 
-        root.queue_selected = Some(items[0].id.clone());
-        root.dispatch("queue.moveDown").unwrap();
-        let items = root.queue.list(&key);
-        assert_eq!(items[0].text, "続けて確認して");
-        assert_eq!(items[1].text, "あとで見る");
-
-        root.queue_selected = Some(items[1].id.clone());
-        root.dispatch("queue.hold").unwrap();
-        assert!(root.queue_is_held());
-        root.dispatch("queue.edit").unwrap();
-        assert_eq!(root.composer.draft, "あとで見る");
-        assert_eq!(root.queue_editing.as_ref().map(|edit| &edit.id), Some(&items[1].id));
-        assert_eq!(root.queue.list(&key).len(), 2);
-        root.composer.set_draft("あとで見る（改）");
-        root.handle_key("enter").unwrap();
-        assert!(root.queue_editing.is_none());
-        assert!(root.composer.draft.is_empty());
-        let items = root.queue.list(&key);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1].text, "あとで見る（改）");
+            root.queue_selected = Some(items[1].id.clone());
+            root.dispatch("queue.hold").unwrap();
+            assert!(root.queue_is_held());
+            root.dispatch("queue.edit").unwrap();
+            assert_eq!(root.composer.draft, "あとで見る");
+            assert_eq!(root.queue_editing.as_ref().map(|edit| &edit.id), Some(&items[1].id));
+            assert_eq!(root.queue.list(&key).len(), 2);
+            root.composer.set_draft("あとで見る（改）");
+            root.handle_key("enter").unwrap();
+            assert!(root.queue_editing.is_none());
+            assert!(root.composer.draft.is_empty());
+            let items = root.queue.list(&key);
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[1].text, "あとで見る（改）");
+        });
     }
 
     #[test]

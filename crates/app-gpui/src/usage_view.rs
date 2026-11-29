@@ -37,6 +37,7 @@ pub(super) struct UsagePage {
     hovered: Option<UsageHover>,
     scroll: ScrollHandle,
     data: Option<PageData>,
+    pub(super) data_revision: u64,
     pub(super) agy: Arc<Mutex<AgyCache>>,
     busy: bool,
     next_refresh: Option<Instant>,
@@ -452,6 +453,7 @@ impl RootView {
                 page.merge_history_limits(&data.local.threads);
                 page.busy = false;
                 page.data = Some(data);
+                page.data_revision += 1;
                 page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
                 cx.notify();
             });
@@ -467,11 +469,14 @@ impl RootView {
         self.usage_page.data.as_ref().map(|data| &data.summary)
     }
 
-    pub(crate) fn settings_usage_summary(&self) -> String {
-        if self.desktop_services && self.saved_usage_summary().is_none() {
-            "集計中…".to_owned()
+    pub(super) fn settings_usage_input(&self) -> crate::settings::UsageInput {
+        use crate::settings::UsageInput;
+        if let Some(summary) = self.saved_usage_summary() {
+            UsageInput::Saved(ModelSummary { total: summary.total.clone(), models: summary.models.clone() })
+        } else if self.desktop_services {
+            UsageInput::Pending
         } else {
-            self.usage_by_model_text()
+            UsageInput::Sessions(self.list.sessions.clone())
         }
     }
 

@@ -10,7 +10,10 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use hisyocode_core::agent::Supervisor;
+use hisyocode_core::{
+    agent::Supervisor, model_prefs::ModelPrefs, session::PermissionMode,
+    usage_history::ModelSummary,
+};
 use hisyocode_server::backend::CoreBackend;
 use hisyocode_server::launch::{self, Env};
 use hisyocode_server::pairing::OsIssuer;
@@ -46,6 +49,7 @@ impl Write for ListenWriter {
 /// 設定パネル。接続サーバーの実行スレッドを持つ。チケットはデバッグ表示しない。
 pub struct Settings {
     pub open: bool,
+    pub(crate) data_generation: u64,
     pub(crate) mcp: crate::mcp_settings::McpSettings,
     page: Page,
     pub(crate) return_focus: Focus,
@@ -122,6 +126,7 @@ impl Settings {
         let (light, theme_preset) = load_theme_pref(&theme_file_for(&pairing_file));
         Self {
             open: false,
+            data_generation: 0,
             mcp: crate::mcp_settings::McpSettings::new(),
             page: Page::General,
             return_focus: Focus::Composer,
@@ -558,8 +563,41 @@ fn save_theme_pref(path: &Path, light: bool, preset: ThemePreset) {
     let _ = fs::write(path, format_theme_pref(light, preset));
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PanelRequest {
+    pub generation: u64,
+    pub page: Page,
+    pub cwd: Option<PathBuf>,
+    pub share_url: Option<String>,
+    pub data_revision: (u64, u64, u64),
+}
+
+pub(crate) enum UsageInput {
+    Pending,
+    Saved(ModelSummary),
+    Sessions(Vec<hisyocode_core::session::Session>),
+}
+
+impl UsageInput {
+    pub(crate) fn load(self, models: &hisyocode_core::model_catalog::ModelCatalog) -> String {
+        use hisyocode_core::usage_dash;
+        let summary = match self {
+            Self::Pending => return "集計中…".to_owned(),
+            Self::Saved(summary) => summary,
+            Self::Sessions(sessions) => usage_dash::by_model(&sessions),
+        };
+        usage_dash::format(&summary, |id| models.display_name_for_id(id).to_owned())
+    }
+}
+
 pub(crate) struct PanelData {
-    model_prices: BTreeMap<String, hisyocode_core::model_prefs::ModelPrice>,
+    pub request: Option<PanelRequest>,
+    preferences: Arc<ModelPrefs>,
+    key_groups: BTreeMap<&'static str, Vec<String>>,
+    history_files: Option<u32>,
+    usage_summary: String,
+    qr: Option<Arc<qr::Qr>>,
+    service_supported: bool,
     project_cwd: Option<PathBuf>,
     repo_lines: Vec<String>,
     comment_lines: Vec<String>,
@@ -572,7 +610,9 @@ pub(crate) struct PanelData {
 impl Default for PanelData {
     fn default() -> Self {
         Self {
-            project_cwd: None, model_prices: BTreeMap::new(), repo_lines: Vec::new(), comment_lines: Vec::new(),
+            request: None, preferences: Arc::default(),
+            key_groups: BTreeMap::new(), history_files: None, usage_summary: String::new(), qr: None,
+            service_supported: false, project_cwd: None, repo_lines: Vec::new(), comment_lines: Vec::new(),
             action_lines: Vec::new(), schedule_lines: String::new(),
             service: hisyocode_core::resident::Status::unregistered(), links: Vec::new(),
         }
@@ -580,13 +620,32 @@ impl Default for PanelData {
 }
 
 impl PanelData {
-    pub fn load(home: &std::path::Path, cwd: Option<&std::path::Path>) -> Self {
-        use hisyocode_core::{model_prefs, diff_comments, project_actions, schedule};
-        let prefs = model_prefs::load_from(home);
+    pub(crate) fn load(
+        home: &Path, request: PanelRequest, prefs: Arc<ModelPrefs>, usage_summary: String,
+        prior_qr: Option<Arc<qr::Qr>>, history_files: Option<u32>,
+    ) -> Self {
+        use hisyocode_core::{diff_comments, project_actions, schedule};
+        let _span = hisyocode_core::dlog::slow("settings.page.load");
+        let cwd = request.cwd.as_deref();
+        let qr = prior_qr.or_else(|| request.share_url.as_deref().and_then(|url| {
+            let _span = hisyocode_core::dlog::slow("settings.share.qr");
+            qr::encode(url).ok().map(Arc::new)
+        }));
+        let history_files = if request.page == Page::Data {
+            history_files.or_else(|| {
+                let _span = hisyocode_core::dlog::slow("settings.history.count");
+                Some(hisyocode_core::event_replay::usage(home).files)
+            })
+        } else {
+            None
+        };
         let mut data = Self {
-            model_prices: prefs.prices, service: hisyocode_core::resident::status(home),
+            preferences: prefs,
+            key_groups: crate::keys::display_groups(home),
+            service_supported: hisyocode_core::resident::detect().is_some(),
+            service: hisyocode_core::resident::status(home),
             links: hisyocode_core::links::list().unwrap_or_default(),
-            ..Default::default()
+            usage_summary, qr, history_files, ..Default::default()
         };
         if let Some(cwd) = cwd {
             data.project_cwd = Some(cwd.to_path_buf());
@@ -603,7 +662,20 @@ impl PanelData {
                 .map(|job| format!("{} {} {}分", job.id, job.action_id, job.every_mins))
                 .collect::<Vec<_>>().join(" / ");
         }
+        data.request = Some(request);
         data
+    }
+
+    pub(crate) fn cached_qr(&self, request: &PanelRequest) -> Option<Arc<qr::Qr>> {
+        self.request.as_ref().filter(|old| old.share_url == request.share_url)?;
+        self.qr.clone()
+    }
+
+    pub(crate) fn cached_history_count(&self, request: &PanelRequest) -> Option<u32> {
+        self.request.as_ref().filter(|old| {
+            old.generation == request.generation && old.data_revision.0 == request.data_revision.0
+        })?;
+        self.history_files
     }
 }
 
@@ -873,7 +945,7 @@ fn row_available(root: &RootView, row: Row) -> bool {
         "project-providers" => root.settings_cwd().is_some(),
         "listen-address" => settings.lan && !settings.lan_ips.is_empty(),
         "share-qr" => settings.share_url().is_some(),
-        "login-startup" => hisyocode_core::resident::detect().is_some(),
+        "login-startup" => data.service_supported,
         "project.identity" | "repository" | "project-actions" | "schedule" | "issues" | "settings.resetProject" =>
             root.settings_project_path().is_some(),
         "diff-comments" => project_loaded && !data.comment_lines.is_empty(),
@@ -1035,7 +1107,7 @@ fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui
 }
 
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
-    use hisyocode_core::{event_replay, settings_layers::Layer, sys};
+    use hisyocode_core::settings_layers::Layer;
     let Row(id, label, description) = row;
     if id == "resources" { return root.resource_page(theme).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
@@ -1049,8 +1121,6 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let frame = root.frame_data();
     let features = &frame.features;
     let data = &frame.settings;
-    let home = sys::home_dir();
-
     let mut details = div().flex().flex_col().min_w_0().pl_3();
     let mut subtitle = description.to_owned();
     let control = match id {
@@ -1246,11 +1316,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             setting_value(title, theme).into_any_element()
         }
         "model-visibility" => {
-            details = details.children(model_visibility_groups(root, &home, theme, cx));
+            details = details.children(model_visibility_groups(root, &data.preferences, theme, cx));
             div().into_any_element()
         }
         "model-prices" => {
-            details = details.children(data.model_prices.iter().map(|(id, price)| {
+            details = details.children(data.preferences.prices.iter().map(|(id, price)| {
                 let id = id.clone();
                 let label = root.models.display_name_for_id(&id).to_owned();
                 let price = format!("入力 {} / 出力 {}", price.input, price.output);
@@ -1259,11 +1329,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             commands(cx, &[("models.setPrice", "価格を編集")], theme).into_any_element()
         }
         "default-permission" => {
-            let selected = hisyocode_core::defaults::load(&home).permission_mode();
+            let selected = frame.default_permission.as_ref().unwrap_or(&PermissionMode::Supervised);
             div().flex().flex_wrap().justify_end().gap_1()
                 .children(hisyocode_core::mode_filter::ALL.into_iter().map(|mode| {
                     let label = crate::composer::permission_label(None, &mode);
-                    control_button(format!("settings-permission-{label}"), label, selected == mode, theme)
+                    control_button(format!("settings-permission-{label}"), label, *selected == mode, theme)
                         .tooltip(crate::theme::tooltip(crate::composer::permission_description(None, &mode)))
                         .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                             root.last_error = root.set_default_permission(mode.clone()).err();
@@ -1273,14 +1343,14 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .into_any_element()
         }
         "keys.list" => {
-            details = details.children(crate::keys::display_groups(&home).into_iter().map(|(category, lines)| {
+            details = details.children(data.key_groups.iter().map(|(category, lines)| {
                 let id = format!("keys-group-{category}");
                 let title = format!("{category} · {} 件", lines.len());
                 let group = collapsible_group(&id, title, settings, theme, cx);
                 group.when(settings.expanded_groups.contains(&id), |group| {
-                    group.children(lines.into_iter().map(|line| match line.split_once(" → ") {
+                    group.children(lines.iter().map(|line| match line.split_once(" → ") {
                         Some((key, action)) => setting_row(action.to_owned(), "", setting_value(key.to_owned(), theme), theme),
-                        None => setting_row(line, "", div(), theme),
+                        None => setting_row(line.clone(), "", div(), theme),
                     }))
                 })
             }));
@@ -1313,10 +1383,10 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .into_any_element()
         }
         "listen-address" => lan_ip_row(settings, theme, cx).into_any_element(),
-        "share-qr" => match settings.share_url().and_then(|url| qr::encode(url).ok()) {
-            Some(qr) => qr_grid(&qr, theme).into_any_element(),
-            None => div().into_any_element(),
-        },
+        "share-qr" => data.request.as_ref()
+            .filter(|request| request.share_url.as_deref() == settings.share_url())
+            .and(data.qr.as_deref())
+            .map_or_else(|| div().into_any_element(), |qr| qr_grid(qr, theme).into_any_element()),
         "link-url" => {
             let can_issue = settings.is_running() && settings.lan;
             if let Some(url) = settings.link_url.clone() {
@@ -1369,7 +1439,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 details = details.child(hint(format!("{dropped} 件削除"), theme));
             }
             div().flex().items_center().gap_2()
-                .child(setting_value(format!("{} 件", event_replay::usage(&home).files), theme))
+                .children(data.history_files.map(|count| setting_value(format!("{count} 件"), theme)))
                 .child(chip(cx, "storage-prune", "古い記録を消す", theme, "storage.prune"))
                 .into_any_element()
         }
@@ -1390,9 +1460,8 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }
         }
         "usage" => {
-            let summary = root.settings_usage_summary();
-            if !summary.is_empty() {
-                details = details.child(hint(summary, theme)
+            if !data.usage_summary.is_empty() {
+                details = details.child(hint(data.usage_summary.clone(), theme)
                     .debug_selector(|| "settings-usage-summary".into()));
             }
             crate::root::command_button(cx, "usage.open", "使用量を開く", theme).into_any_element()
@@ -1544,10 +1613,9 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
 }
 
 fn model_visibility_groups(
-    root: &RootView, home: &Path, theme: Theme, cx: &mut Context<RootView>,
+    root: &RootView, prefs: &ModelPrefs, theme: Theme, cx: &mut Context<RootView>,
 ) -> Vec<gpui::Div> {
-    use hisyocode_core::{agent::ProviderId, model_prefs::{self, FavoriteModel}};
-    let prefs = model_prefs::load_from(home);
+    use hisyocode_core::{agent::ProviderId, model_prefs::FavoriteModel};
     let mut groups = Vec::new();
     for entry in &root.models.entries {
         if entry.models.is_empty() { continue; }
@@ -1889,6 +1957,8 @@ mod tests {
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
         let category = "keys-group-スレッド";
         let before = cx.debug_bounds("settings-row-keys.list").unwrap().size.height;
         let click = cx.debug_bounds(category).unwrap().center();
@@ -1896,6 +1966,37 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("settings-row-keys.list").unwrap().size.height > before);
         assert_eq!(view.read_with(cx, |root, _| root.settings.expanded_groups.len()), 1);
+    }
+
+    #[gpui::test]
+    fn settings_qr_drops_a_finished_load_for_a_replaced_url(cx: &mut gpui::TestAppContext) {
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.settings.open = true;
+            root.settings.select_page(Page::Connection);
+            root
+        });
+        let old = "http://old.local/#k=one";
+        let new = "http://new.local/#k=two";
+        view.update(cx, |root, cx| {
+            root.settings.share_url = Some(old.into());
+            root.refresh_frame(cx);
+            root.settings.share_url = Some(new.into());
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert!(root.frame_data().settings.qr.is_none());
+            root.refresh_frame(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            let data = &root.frame_data().settings;
+            assert_eq!(data.request.as_ref().unwrap().share_url.as_deref(), Some(new));
+            let expected = qr::encode(new).unwrap();
+            let actual = data.qr.as_ref().unwrap();
+            assert_eq!(actual.size, expected.size);
+            assert!((0..actual.size).all(|row| (0..actual.size).all(|col| actual.module(row, col) == expected.module(row, col))));
+        });
     }
 
     #[test]
