@@ -17,6 +17,11 @@ use crate::{
 
 pub(super) type Sections = Vec<(String, String, Vec<ThreadKey>)>;
 
+fn workspace_section_id(section: &str) -> Option<u64> {
+    let group = section.split('/').next()?;
+    group.strip_prefix("workspace:")?.parse().ok()
+}
+
 #[derive(Default)]
 pub(super) struct WorkspaceEditor {
     pub(super) draft: Workspace,
@@ -31,6 +36,50 @@ fn workspace_button(
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
     toolbar_button(id, label, tooltip, theme).size(px(22.)).min_w(px(22.)).px_0()
+}
+
+pub(super) fn disclosure_header(
+    id: impl Into<gpui::ElementId>,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+    toggle: impl Fn(&mut RootView) -> Result<(), String> + Clone + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let toggle_by_click = toggle.clone();
+    div().id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .rounded(crate::theme::R_SM)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .hover(move |style| style.bg(rgb(theme.bg[2])))
+        .focus(move |style| style.border_color(rgb(theme.ring)))
+        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, _, _| {
+            root.focus = Focus::List;
+        }))
+        .on_click(cx.listener(move |root, event: &ClickEvent, _, cx| {
+            if matches!(event, ClickEvent::Mouse(_)) {
+                root.last_error = toggle_by_click(root).err();
+                cx.notify();
+            }
+        }))
+        .on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
+            let stroke = &event.keystroke;
+            if root.focus == Focus::List && !root.palette.open && root.pending_confirm.is_none()
+                && !stroke.modifiers.modified() && matches!(stroke.key.as_str(), "enter" | "space")
+            {
+                if !event.is_held {
+                    root.last_error = toggle(root).err();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+        }))
+}
+
+pub(super) fn attention_dot(section: &str, theme: Theme) -> gpui::Div {
+    let selector = format!("section-attention-{section}");
+    crate::theme::dot(theme.status_bar(crate::theme::StatusTone::Watching))
+        .debug_selector(|| selector)
 }
 
 impl RootView {
@@ -154,10 +203,30 @@ impl RootView {
     }
 
     pub(super) fn workspace_section_open(&self, section: &str) -> bool {
-        let group = section.split('/').next().unwrap_or(section);
-        group.strip_prefix("workspace:")
-            .and_then(|id| id.parse::<u64>().ok())
-            .is_none_or(|id| !self.workspaces.all_collapsed && !self.workspaces.collapsed.contains(&id))
+        workspace_section_id(section).is_none_or(|id| {
+            !self.workspaces.all_collapsed && !self.workspaces.collapsed.contains(&id)
+        })
+    }
+
+    pub(super) fn toggle_sidebar_section(&mut self, section: &str) -> Result<(), String> {
+        self.change_workspaces(|workspaces| {
+            if !workspaces.collapsed_sections.remove(section) {
+                workspaces.collapsed_sections.insert(section.to_owned());
+            }
+        })
+    }
+
+    pub(super) fn reveal_sidebar_section(&mut self, section: &str) -> Result<(), String> {
+        if self.section_open(section) {
+            return Ok(());
+        }
+        self.change_workspaces(|workspaces| {
+            if let Some(id) = workspace_section_id(section) {
+                workspaces.all_collapsed = false;
+                workspaces.collapsed.remove(&id);
+            }
+            workspaces.collapsed_sections.remove(section);
+        })
     }
 
     fn toggle_all_workspaces(&mut self) -> Result<(), String> {
@@ -174,9 +243,23 @@ impl RootView {
 
     pub(super) fn workspace_sidebar_heading(
         &self,
+        summary: Option<(usize, bool)>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let heading = if let Some((count, attention)) = summary {
+            let open = !self.workspaces.all_collapsed;
+            disclosure_header("workspace-collapse-all", theme, cx, Self::toggle_all_workspaces)
+                .debug_selector(|| "workspace-collapse-all".into())
+                .flex().flex_1().items_center().gap_1()
+                .child(div().flex_shrink_0().child(if open { "▾" } else { "▸" }))
+                .child(div().flex_1().child("ワークスペース"))
+                .when(attention, |heading| heading.child(attention_dot("workspaces", theme)))
+                .child(div().flex_shrink_0().px_2().child(count.to_string()))
+                .into_any_element()
+        } else {
+            div().child("ワークスペース").into_any_element()
+        };
         div()
             .flex()
             .justify_between()
@@ -185,41 +268,28 @@ impl RootView {
             .px_3()
             .py_1()
             .flex_shrink_0()
-            .child(div().text_size(crate::theme::TEXT_MICRO)
-                .text_color(rgb(theme.fg[1])).child("ワークスペース"))
-            .child(div().flex().items_center().flex_shrink_0().gap_1()
-                .when(self.workspace_grouped() && !self.workspaces.workspaces.is_empty(), |actions| {
-                    let (icon, label) = if self.workspaces.all_collapsed {
-                        ("▸", "すべてのワークスペースを開く")
-                    } else {
-                        ("▾", "すべてのワークスペースを折りたたむ")
-                    };
-                    actions.child(workspace_button("workspace-collapse-all", icon, label, theme)
-                        .debug_selector(|| "workspace-collapse-all".into())
-                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            root.last_error = root.toggle_all_workspaces().err();
-                            cx.notify();
-                        })))
-                })
-                .child(workspace_button("workspace-create", "+", "ワークスペースを追加", theme)
+            .text_size(crate::theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[1]))
+            .child(heading)
+            .child(
+                workspace_button("workspace-create", "+", "ワークスペースを追加", theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.edit_workspace(None);
                         cx.notify();
-                    }))))
+                    })),
+            )
     }
 
     pub(super) fn workspace_group_header(
         &self,
         group: String,
         name: String,
-        count: usize,
+        (count, attention): (usize, bool),
         selected_workspace: Option<u64>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = group
-            .strip_prefix("workspace:")
-            .and_then(|id| id.parse::<u64>().ok());
+        let id = workspace_section_id(&group).expect("workspace group id");
         let open = self.section_open(&group);
         let hover_group = SharedString::from(group.clone());
         let selector = format!("section-{group}");
@@ -232,8 +302,7 @@ impl RootView {
             .min_w_0()
             .px_1()
             .child(
-                div()
-                    .id("workspace-group-name")
+                disclosure_header("workspace-group-name", theme, cx, move |root| root.toggle_workspace(id))
                     .debug_selector(|| selector)
                     .flex()
                     .flex_1()
@@ -242,55 +311,45 @@ impl RootView {
                     .gap_1()
                     .px_1()
                     .py_1()
-                    .cursor_pointer()
-                    .rounded(crate::theme::R_SM)
-                    .hover(|style| style.bg(rgb(theme.bg[2])))
                     .child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(if open {
                         "▾"
                     } else {
                         "▸"
                     }))
                     .child(crate::theme::single_line(name))
-                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                        if let Some(id) = id {
-                            root.last_error = root.toggle_workspace(id).err();
-                        }
-                        cx.notify();
-                    })),
+                    .when(attention, |heading| heading.child(attention_dot(&group, theme))),
             )
-            .when_some(id, |row, id| {
-                row.child(
-                    div().id("workspace-actions").flex().flex_shrink_0().gap_1()
-                        .when(selected_workspace != Some(id), |actions| {
-                            actions.invisible().group_hover(hover_group, |style| style.visible())
-                        })
-                        .child(
-                            workspace_button(
-                                SharedString::from(format!("workspace-new-{id}")),
-                                "+",
-                                "ここで新規スレッド",
-                                theme,
-                            )
-                            .debug_selector(move || format!("workspace-new-{id}"))
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.open_workspace_thread(id).err();
-                                cx.notify();
-                            })),
+            .child(
+                div().id("workspace-actions").flex().flex_shrink_0().gap_1()
+                    .when(selected_workspace != Some(id), |actions| {
+                        actions.invisible().group_hover(hover_group, |style| style.visible())
+                    })
+                    .child(
+                        workspace_button(
+                            SharedString::from(format!("workspace-new-{id}")),
+                            "+",
+                            "ここで新規スレッド",
+                            theme,
                         )
-                        .child(
-                            workspace_button(
-                                SharedString::from(format!("workspace-edit-{id}")),
-                                "…",
-                                "ワークスペースを編集",
-                                theme,
-                            )
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.edit_workspace(Some(id));
-                                cx.notify();
-                            })),
-                        ),
-                )
-            })
+                        .debug_selector(move || format!("workspace-new-{id}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_workspace_thread(id).err();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        workspace_button(
+                            SharedString::from(format!("workspace-edit-{id}")),
+                            "…",
+                            "ワークスペースを編集",
+                            theme,
+                        )
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.edit_workspace(Some(id));
+                            cx.notify();
+                        })),
+                    ),
+            )
             .child(div().flex_shrink_0().px_2().text_size(crate::theme::TEXT_MICRO)
                 .text_color(rgb(theme.fg[1])).child(count.to_string()))
     }
