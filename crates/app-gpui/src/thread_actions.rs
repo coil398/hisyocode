@@ -417,7 +417,7 @@ impl RootView {
         let key = ThreadKey::of(&session);
         self.sidebar.store.set_parent(key.clone(), Some(plan.parent), self.sidebar.now_ms);
         self.sidebar.persist_now();
-        self.list.sessions.push(session);
+        self.list.push(session);
         self.select_key(&key);
         self.focus_composer();
         Ok(())

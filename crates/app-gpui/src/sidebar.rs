@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 use hisyocode_core::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::{
-    self, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, Undo,
+    self, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -42,8 +42,14 @@ impl DropTarget {
 }
 
 #[derive(Debug)]
-struct SidebarWriter {
-    sender: Option<mpsc::Sender<(MetaStore, Vec<PendingOp>, u64)>>,
+enum MetadataUpdate {
+    Changes(Vec<(ThreadKey, Option<ThreadMeta>)>),
+    Snapshot(MetaStore),
+}
+
+#[derive(Debug)]
+pub(crate) struct SidebarWriter {
+    sender: Option<mpsc::Sender<(MetadataUpdate, Vec<PendingOp>, u64)>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -134,8 +140,22 @@ impl Sidebar {
         let (sender, snapshots) = mpsc::channel();
         let base = self.base();
         let mut pending = std::mem::take(&mut self.pending);
+        let mut store = self.store.clone();
         let worker = std::thread::spawn(move || {
-            while let Ok((store, ops, now)) = snapshots.recv() {
+            while let Ok((update, ops, now)) = snapshots.recv() {
+                let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
+                match update {
+                    MetadataUpdate::Snapshot(snapshot) => store = snapshot,
+                    MetadataUpdate::Changes(changes) => {
+                        for (key, meta) in changes {
+                            if let Some(meta) = meta {
+                                store.threads.insert(key, meta);
+                            } else {
+                                store.threads.remove(&key);
+                            }
+                        }
+                    }
+                }
                 Self::save_snapshot(&base, &store, &mut pending, ops, now);
             }
         });
@@ -423,7 +443,7 @@ impl Sidebar {
         let undos = std::mem::take(&mut self.last_undos);
         self.store.restore_all(&undos);
         self.toast = None;
-        self.persist()?;
+        self.persist_or_enqueue(Some(&undos), Vec::new());
         Ok(())
     }
 
@@ -458,12 +478,12 @@ impl Sidebar {
         if !changed {
             return;
         }
+        self.persist_or_enqueue(Some(&undos), ops);
         self.last_undos = undos;
         self.toast = Some(Toast {
             message: message.to_owned(),
             expires_at: self.now_ms.saturating_add(TOAST_MS),
         });
-        self.persist_or_enqueue(ops);
     }
 
     fn persist_undos(&mut self, undos: Vec<Undo>, ops: Vec<PendingOp>) {
@@ -473,28 +493,30 @@ impl Sidebar {
         if !changed {
             return;
         }
-        self.persist_or_enqueue(ops);
-    }
-
-    fn persist(&mut self) -> Result<(), String> {
-        if !self.persist {
-            return Ok(());
-        }
-        self.persist_or_enqueue(Vec::new());
-        Ok(())
+        self.persist_or_enqueue(Some(&undos), ops);
     }
 
     pub(crate) fn persist_now(&mut self) {
-        self.persist_or_enqueue(Vec::new());
+        self.persist_or_enqueue(None, Vec::new());
     }
 
-    fn persist_or_enqueue(&mut self, ops: Vec<PendingOp>) {
+    pub(crate) fn take_writer(&mut self) -> Option<Arc<SidebarWriter>> {
+        self.writer.take()
+    }
+
+    fn persist_or_enqueue(&mut self, changed: Option<&[Undo]>, ops: Vec<PendingOp>) {
         if !self.persist {
             return;
         }
-        if let Some(writer) = &self.writer {
-            if let Some(sender) = &writer.sender {
-                let _ = sender.send((self.store.clone(), ops, self.now_ms));
+        if let Some(sender) = self.writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
+            let update = changed.map_or_else(
+                || MetadataUpdate::Snapshot(self.store.clone()),
+                |undos| MetadataUpdate::Changes(undos.iter().map(|undo| {
+                    (undo.key.clone(), self.store.threads.get(&undo.key).cloned())
+                }).collect()),
+            );
+            if sender.send((update, ops, self.now_ms)).is_err() {
+                hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
             }
         } else {
             Self::save_snapshot(&self.base(), &self.store, &mut self.pending, ops, self.now_ms);
@@ -685,6 +707,28 @@ mod tests {
             .drop_keys(&sessions, &[key], DropTarget::Section("nope".into()))
             .unwrap_err();
         assert_eq!(err, "移動先が見つからない");
+    }
+
+    #[test]
+    fn writer_persists_metadata_changes_and_undo_in_submission_order() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = [
+            session("first", "first", TurnStatus::Completed),
+            session("second", "second", TurnStatus::Completed),
+        ];
+        let first = ThreadKey::of(&sessions[0]);
+        let second = ThreadKey::of(&sessions[1]);
+        let mut sidebar = Sidebar::load_from(home.path().to_owned());
+        sidebar.now_ms = 10;
+        sidebar.start_background_saves();
+        sidebar.pin(&sessions, &first).unwrap();
+        sidebar.archive(&sessions, &second).unwrap();
+        sidebar.undo().unwrap();
+        drop(sidebar.take_writer());
+        let stored = MetaStore::load(home.path()).unwrap();
+        assert_eq!(stored.threads, sidebar.store.threads);
+        assert!(stored.threads[&first].pin.is_some());
+        assert!(!stored.threads.contains_key(&second));
     }
 
     #[test]

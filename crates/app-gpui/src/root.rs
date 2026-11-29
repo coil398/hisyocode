@@ -1,6 +1,6 @@
 use crate::ui_diagnostics;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -348,6 +348,17 @@ struct TurnProgress {
     activity: SharedString,
 }
 
+impl TurnProgress {
+    fn from_turn(turn: &hisyocode_core::session::Turn) -> Self {
+        use hisyocode_core::tool_view::{activity_counts, current_activity};
+        let _span = hisyocode_core::dlog::slow("transcript.progress");
+        let (files, commands) = activity_counts(turn);
+        let activity = current_activity(turn, 0..turn.items.len())
+            .map_or_else(|| "作業中".into(), |activity| activity.label(true).into());
+        Self { files, commands, activity }
+    }
+}
+
 pub struct RootView {
     turn_spinner: Option<TurnSpinner>,
     live_durations: Option<live_duration::LiveDurations>,
@@ -379,6 +390,9 @@ pub struct RootView {
     pub(crate) plugins: plugins_ui::PluginsPanel,
     remote_job: Option<RemoteJob>,
     local_jobs: Vec<(&'static str, RemoteJob)>,
+    manual_jobs: VecDeque<(&'static str, RemoteJob)>,
+    manual_job_busy: bool,
+    pending_merge_cwd: Option<std::path::PathBuf>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
     pending_prompts: BTreeMap<ThreadKey, Vec<PendingPrompt>>,
@@ -639,6 +653,9 @@ impl RootView {
             plugins: plugins_ui::PluginsPanel::new(),
             remote_job: None,
             local_jobs: Vec::new(),
+            manual_jobs: VecDeque::new(),
+            manual_job_busy: false,
+            pending_merge_cwd: None,
             sending_threads: BTreeMap::new(),
             recent_sent_prompts: BTreeMap::new(),
             pending_prompts: BTreeMap::new(),
@@ -699,7 +716,7 @@ impl RootView {
             desktop_services: false,
             provisional_owned: BTreeMap::new(),
             detail_scroll: gpui::ScrollHandle::new(),
-            detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(160.)).measure_all(),
+            detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, TRANSCRIPT_OVERDRAW),
             detail_list_widths: None,
             detail_rows: Default::default(),
             detail_row_stamps: Vec::new(),
@@ -1179,7 +1196,7 @@ impl RootView {
                 let supervisor = self.live.supervisor_handle().ok_or_else(|| "接続サーバーを起動できない".to_string())?;
                 self.settings.start(supervisor)
             }
-            "settings.stop" => self.settings.stop(),
+            "settings.stop" => self.settings.stop_background(),
             "hermes.toggle" => self.toggle_hermes(),
             "hermes.save" => self.save_hermes(self.hermes.enabled()),
             "hermes.reconnect" => self.reconnect_hermes(),
@@ -1860,13 +1877,26 @@ impl RootView {
                 Ok(Box::new(|_| Ok(())))
             });
         }
-        if let Some(session) = self.list.selected_session().cloned() {
+        if let Some(session) = self.list.selected.and_then(|index| self.list.sessions.get(index)) {
             let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-            let permission = self.session_permission(&session);
-            return self.live.restart_session(&home, &session, permission);
+            let permission = self.session_permission(session);
+            let session = session.clone();
+            if !self.desktop_services {
+                return self.live.restart_session(&home, &session, permission);
+            }
+            let id = self.live.find_thread(&session.id.0).unwrap_or_else(|| ThreadId(session.id.0.clone()));
+            let client = self.live.client();
+            return self.manual_command("thread.restart",
+                move || LivePanel::restart_session_in(client.as_ref(), &home, &session, permission, id),
+                |_, ()| Ok(()));
         }
         self.select_local_control_target()?;
-        self.live.clear()
+        if !self.desktop_services {
+            return self.live.clear();
+        }
+        let id = self.live.selected_thread().ok_or("未選択")?.thread_id.clone();
+        let client = self.live.client();
+        self.manual_command("thread.restart", move || client.clear(&id), |_, ()| Ok(()))
     }
 
     fn select_local_control_target(&mut self) -> Result<(), String> {
@@ -3025,6 +3055,58 @@ impl RootView {
         });
     }
 
+    fn manual_command<T: Send + 'static>(
+        &mut self, name: &'static str,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        if !self.desktop_services {
+            return apply(self, work()?);
+        }
+        let key = self.displayed_key();
+        let cwd = self.active_cwd();
+        let palette = (self.palette.open, self.palette.argument, self.palette.query.clone());
+        self.manual_jobs.push_back((name, Box::new(move || {
+            let result = work();
+            Ok(Box::new(move |root| {
+                if root.displayed_key() == key && root.active_cwd() == cwd
+                    && (!root.palette.open || (root.palette.open, root.palette.argument, &root.palette.query)
+                        == (palette.0, palette.1, &palette.2))
+                {
+                    apply(root, result?)?;
+                }
+                Ok(())
+            }))
+        })));
+        Ok(())
+    }
+
+    fn drive_manual_jobs(&mut self, cx: &mut Context<Self>) {
+        if self.manual_job_busy {
+            return;
+        }
+        let Some((name, job)) = self.manual_jobs.pop_front() else { return };
+        self.manual_job_busy = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let _span = hisyocode_core::dlog::slow(name);
+                job()
+            }).await;
+            let _ = this.update(cx, |root, cx| {
+                root.manual_job_busy = false;
+                if let Err(error) = result.and_then(|apply| apply(root)) {
+                    root.fill.announce(hisyocode_core::announce::error(&error));
+                    root.last_error = Some(error);
+                }
+                if name.starts_with("thread.") || name == "events.rollback" {
+                    root.refresh_live(cx);
+                }
+                cx.notify();
+                root.drive_manual_jobs(cx);
+            });
+        }).detach();
+    }
+
     fn drive_local_jobs(&mut self, cx: &mut Context<Self>) {
         for (name, job) in std::mem::take(&mut self.local_jobs) {
             cx.spawn(async move |this, cx| {
@@ -3323,8 +3405,7 @@ impl RootView {
     pub(crate) fn save_sidebar_width(&mut self) -> Result<(), String> {
         let _span = ui_diagnostics::span("preferences.sidebar");
         self.fill.sidebar.collapsed = self.sidebar.collapsed;
-        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        hisyocode_core::sidebar_layout::save(&base, &self.fill.sidebar)
+        self.save_sidebar_layout()
     }
 
     fn sidebar_width(&self, available: f32) -> f32 {
@@ -4094,7 +4175,6 @@ impl RootView {
     }
 
     fn clone_repo(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("git.clone");
         let query = self.palette_query();
         let (url, dest) = match query.split_once(char::is_whitespace) {
             Some((url, dest)) => (url.to_string(), dest.trim().to_string()),
@@ -4103,28 +4183,25 @@ impl RootView {
         if url.is_empty() {
             return Err("URL が空".into());
         }
-        let dest = if dest.is_empty() {
-            let name = url
-                .trim_end_matches('/')
-                .trim_end_matches(".git")
-                .rsplit('/')
-                .next()
-                .unwrap_or("repo");
-            let base = hisyocode_core::plugins::load_config(&hisyocode_core::sys::home_dir())
-                .clone_path
-                .filter(|value| !value.trim().is_empty())
-                .map(std::path::PathBuf::from)
-                .or_else(|| self.active_cwd())
-                .ok_or_else(|| "複製先が空".to_string())?;
-            base.join(name)
-        } else {
-            std::path::PathBuf::from(dest)
-        };
-        let path = hisyocode_core::git_ops::clone(&url, &dest)?;
-        self.open_folder_path(&path)?;
-        self.report_repo(format!("複製した: {}", path.display()));
-        self.palette.close();
-        Ok(())
+        let cwd = self.active_cwd();
+        self.manual_command("git.clone", move || {
+            let dest = if dest.is_empty() {
+                let name = url.trim_end_matches('/').trim_end_matches(".git")
+                    .rsplit('/').next().unwrap_or("repo");
+                let base = hisyocode_core::plugins::load_config(&hisyocode_core::sys::home_dir())
+                    .clone_path.filter(|value| !value.trim().is_empty()).map(std::path::PathBuf::from)
+                    .or(cwd).ok_or("複製先が空")?;
+                base.join(name)
+            } else {
+                std::path::PathBuf::from(dest)
+            };
+            hisyocode_core::git_ops::clone(&url, &dest)
+        }, |root, path| {
+            root.open_fresh_local_folder(path.display().to_string())?;
+            root.report_repo(format!("複製した: {}", path.display()));
+            root.palette.close();
+            Ok(())
+        })
     }
 
     /// clone / 新規作成 / push の結果。新規スレッドのシートの中と、結果の行の両方に出す。
@@ -4134,28 +4211,24 @@ impl RootView {
     }
 
     fn init_repo(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("git.init");
         let raw = self.palette_query();
-        let path = if raw.is_empty() {
-            self.require_cwd()?
-        } else {
-            std::path::PathBuf::from(raw)
-        };
-        let path = hisyocode_core::git_ops::init(&path)?;
-        self.open_folder_path(&path)?;
-        self.report_repo(format!("リポジトリを作った: {}", path.display()));
-        self.palette.close();
-        Ok(())
+        let path = if raw.is_empty() { self.require_cwd()? } else { raw.into() };
+        self.manual_command("git.init", move || hisyocode_core::git_ops::init(&path), |root, path| {
+            root.open_fresh_local_folder(path.display().to_string())?;
+            root.report_repo(format!("リポジトリを作った: {}", path.display()));
+            root.palette.close();
+            Ok(())
+        })
     }
 
     fn publish_repo(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("git.publish");
         let cwd = self.require_cwd()?;
         let url = self.palette_query();
-        let out = hisyocode_core::git_ops::publish(&cwd, &url)?;
-        self.report_repo(if out.is_empty() { "公開した".into() } else { out });
-        self.palette.close();
-        Ok(())
+        self.manual_command("git.publish", move || hisyocode_core::git_ops::publish(&cwd, &url), |root, out| {
+            root.report_repo(if out.is_empty() { "公開した".into() } else { out });
+            root.palette.close();
+            Ok(())
+        })
     }
 
     fn add_project_repo(&mut self) -> Result<(), String> {
@@ -4251,24 +4324,24 @@ impl RootView {
     fn run_project_action(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         let id = self.palette_query();
-        let out = hisyocode_core::project_actions::run(&cwd, &id)?;
-        self.fill.note(action_summary(&out));
-        self.last_action = Some(out);
-        self.palette.close();
-        Ok(())
+        self.manual_command("project.action.run", move || hisyocode_core::project_actions::run(&cwd, &id), |root, out| {
+            root.fill.note(action_summary(&out));
+            root.last_action = Some(out);
+            root.palette.close();
+            Ok(())
+        })
     }
 
     fn stop_project_action(&mut self) -> Result<(), String> {
         let id = self.palette_query();
         let key = (self.settings_project_path(), id.clone());
-        let child = self.running_actions.remove(&key).or_else(|| self.running_actions.remove(&(None, id)));
-        if let Some(mut child) = child {
+        let mut child = self.running_actions.remove(&key)
+            .or_else(|| self.running_actions.remove(&(None, id))).ok_or("アクションがない")?;
+        self.manual_command("project.action.stop", move || {
             let _ = child.kill();
             let _ = child.wait();
-            self.palette.close();
-            return Ok(());
-        }
-        Err("アクションがない".into())
+            Ok(())
+        }, |root, ()| { root.palette.close(); Ok(()) })
     }
 
     fn remove_project_action(&mut self) -> Result<(), String> {
@@ -4278,66 +4351,52 @@ impl RootView {
         Ok(())
     }
 
+    fn report_pr(&mut self, text: String) -> Result<(), String> {
+        self.fill.note(text.clone());
+        self.last_pr = Some(text);
+        self.palette.close();
+        Ok(())
+    }
+
     fn create_pull_request(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("gh.pr.create");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
         let project = self.terminal_project()?;
         let title = self.palette_query();
-        let text = hisyocode_core::pr_open::create_in(&project, &title, &self.composer.draft)?;
-        self.fill.note(text.clone());
-        self.last_pr = Some(text);
-        self.palette.close();
-        Ok(())
+        let draft = self.composer.draft.clone();
+        self.manual_command("gh.pr.create",
+            move || hisyocode_core::pr_open::create_in(&project, &title, &draft), Self::report_pr)
     }
 
     fn list_pr_stack(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("gh.pr.stack");
-        if !hisyocode_core::pr_open::available() {
-            return Err("gh がない".into());
-        }
         let cwd = self.require_cwd()?;
-        let stacks = hisyocode_core::pr_open::list_stack(&cwd)?;
-        self.last_pr = Some(hisyocode_core::pr_open::format_stack(&stacks));
-        if let Some(text) = self.last_pr.clone() {
-            self.fill.note(text);
-        }
-        self.palette.close();
-        Ok(())
+        self.manual_command("gh.pr.stack", move || {
+            if !hisyocode_core::pr_open::available() {
+                return Err("gh がない".into());
+            }
+            hisyocode_core::pr_open::list_stack(&cwd).map(|stacks| hisyocode_core::pr_open::format_stack(&stacks))
+        }, Self::report_pr)
     }
 
     fn show_pr_status(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("gh.pr.status");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
         }
         let project = self.terminal_project()?;
-        let text = hisyocode_core::pr_open::status_in(&project, None)?.summary();
-        self.fill.note(text.clone());
-        self.last_pr = Some(text);
-        self.palette.close();
-        Ok(())
+        self.manual_command("gh.pr.status",
+            move || hisyocode_core::pr_open::status_in(&project, None).map(|status| status.summary()),
+            Self::report_pr)
     }
 
     fn show_pr_logs(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("gh.pr.logs");
         let cwd = self.require_cwd()?;
-        let text = hisyocode_core::pr_open::failed_logs(&cwd, None, 80)?;
-        self.last_pr = Some(text.clone());
-        self.fill.note(text);
-        self.palette.close();
-        Ok(())
+        self.manual_command("gh.pr.logs", move || hisyocode_core::pr_open::failed_logs(&cwd, None, 80), Self::report_pr)
     }
 
     fn rerun_pr_checks(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("gh.pr.rerun");
         let cwd = self.require_cwd()?;
-        let text = hisyocode_core::pr_open::rerun_failed(&cwd, None)?;
-        self.last_pr = Some(text.clone());
-        self.fill.note(text);
-        self.palette.close();
-        Ok(())
+        self.manual_command("gh.pr.rerun", move || hisyocode_core::pr_open::rerun_failed(&cwd, None), Self::report_pr)
     }
 
     fn watch_pr(&mut self) -> Result<(), String> {
@@ -4501,35 +4560,36 @@ impl RootView {
     }
 
     fn review_pull_request(&mut self) -> Result<(), String> {
-        if !hisyocode_core::pr_open::available() {
-            return Err("gh がない".into());
-        }
         let cwd = self.require_cwd()?;
         let action = hisyocode_core::pr_open::ReviewAction::parse(&self.palette_query())?;
         let body = self.composer.draft.clone();
-        let text = hisyocode_core::pr_open::review(&cwd, action, &body)?;
-        self.last_pr = Some(text);
-        if let Some(text) = self.last_pr.clone() {
-            self.fill.note(text);
-        }
-        self.palette.close();
-        Ok(())
+        self.manual_command("gh.pr.review", move || {
+            if !hisyocode_core::pr_open::available() {
+                return Err("gh がない".into());
+            }
+            hisyocode_core::pr_open::review(&cwd, action, &body)
+        }, Self::report_pr)
     }
 
     fn request_merge_pull_request(&mut self) -> Result<(), String> {
-        if !hisyocode_core::pr_open::available() {
-            return Err("gh がない".into());
-        }
         let cwd = self.require_cwd()?;
-        let view = hisyocode_core::pr_open::status(&cwd, None)?;
-        self.pending_confirm = Some(PendingConfirm {
-            command: format!("merge:{}:{}", self.palette_query(), view.head_sha),
-            title: "PR をマージ".into(),
-            detail: format!("PR #{}「{}」を {} へマージ\nHEAD {}", view.number, view.title, view.base_ref, &view.head_sha[..view.head_sha.len().min(7)]),
-            thread_keys: Vec::new(),
-        });
-        self.palette.close();
-        Ok(())
+        let method = self.palette_query();
+        self.manual_command("gh.pr.merge.prepare", move || {
+            if !hisyocode_core::pr_open::available() {
+                return Err("gh がない".into());
+            }
+            hisyocode_core::pr_open::status(&cwd, None).map(|status| (cwd, status))
+        }, move |root, (cwd, view)| {
+            root.pending_merge_cwd = Some(cwd);
+            root.pending_confirm = Some(PendingConfirm {
+                command: format!("merge:{method}:{}", view.head_sha),
+                title: "PR をマージ".into(),
+                detail: format!("PR #{}「{}」を {} へマージ\nHEAD {}", view.number, view.title, view.base_ref, &view.head_sha[..view.head_sha.len().min(7)]),
+                thread_keys: Vec::new(),
+            });
+            root.palette.close();
+            Ok(())
+        })
     }
 
     pub fn confirm_pending(&mut self) -> Result<(), String> {
@@ -4549,14 +4609,12 @@ impl RootView {
         if pending.command.starts_with("merge:") {
             let value = pending.command.trim_start_matches("merge:");
             let (method, expected_head) = value.split_once(':').ok_or_else(|| "マージ対象が不明".to_string())?;
-            let cwd = self.require_cwd()?;
+            let cwd = self.pending_merge_cwd.take().ok_or("マージ対象が不明")?;
             let method = hisyocode_core::pr_open::MergeMethod::parse(method)?;
-            let text = hisyocode_core::pr_open::merge(&cwd, method, expected_head)?;
-            self.last_pr = Some(text);
-            if let Some(text) = self.last_pr.clone() {
-                self.fill.note(text);
-            }
-            return Ok(());
+            let expected_head = expected_head.to_owned();
+            return self.manual_command("gh.pr.merge", move || {
+                hisyocode_core::pr_open::merge(&cwd, method, &expected_head)
+            }, Self::report_pr);
         }
         Err("確認するものがない".into())
     }
@@ -4638,7 +4696,6 @@ impl RootView {
     }
 
     fn rollback_thread(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("events.rollback");
         if let Some((remote, thread)) = self.selected_remote() {
             let before = remote.latest_turn_id(thread).ok_or("巻き戻すターンがない")?;
             let agent = remote.agent();
@@ -4659,28 +4716,38 @@ impl RootView {
             .unwrap_or_else(Capabilities::none);
         hisyocode_core::rollback::conversation(caps, &provider)?;
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-        let session_id = Self::event_thread_id(&self.list.sessions[index]);
-        let turn_ids = hisyocode_core::event_replay::turn_ids(&home, &session_id);
-        let before = turn_ids
-            .last()
-            .cloned()
-            .ok_or_else(|| "巻き戻すターンがない".to_string())?;
-        let permission = self.session_permission(&self.list.sessions[index]);
-        let thread_id = match self.live.thread_info(&session_id) {
-            Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
-            _ => self.live.resume_session_with_options(&home, &self.list.sessions[index], &Default::default(), permission)?,
-        };
-        self.live.revert_thread(&thread_id, &before)?;
-        let detail = session_list::load_thread(&home, &session_id, self.live.supervisor_handle().as_ref())
-            .ok_or("巻き戻し後の履歴を読めない")?;
-        self.list.sessions[index] = detail.clone();
-        self.list.set_detail(detail);
-        self.last_rollback = Some("最後のターンを巻き戻した".into());
-        if let Some(text) = self.last_rollback.clone() {
-            self.fill.note(text);
-        }
-        self.palette.close();
-        Ok(())
+        let session = self.list.sessions[index].clone();
+        let session_id = Self::event_thread_id(&session);
+        let permission = self.session_permission(&session);
+        let key = ThreadKey::of(&session);
+        let client = self.live.client();
+        self.manual_command("events.rollback", move || {
+            let before = hisyocode_core::event_replay::turn_ids(&home, &session_id)
+                .pop().ok_or("巻き戻すターンがない")?;
+            // Resolve the live instance when this operation reaches the head of the queue.
+            let threads = client.list()?;
+            let thread_id = match threads.iter().rev().find(|info| info.thread_id.0 == session_id
+                || info.native_session_id.as_deref() == Some(&session_id))
+            {
+                Some(info) if provider == "claude" || !info.status.is_exited() => info.thread_id.clone(),
+                _ => LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), permission)?,
+            };
+            client.revert(&thread_id, &before)?;
+            session_list::load_thread(&home, &session_id, client.supervisor_handle().as_ref())
+                .ok_or("巻き戻し後の履歴を読めない".into())
+        }, move |root, detail| {
+            if let Some(index) = root.list.index_of(&key) {
+                root.list.sessions[index] = detail.clone();
+                root.list.set_detail(detail);
+            }
+            root.last_rollback = Some("最後のターンを巻き戻した".into());
+            root.fill.note("最後のターンを巻き戻した");
+            root.palette.close();
+            if !root.desktop_services {
+                root.live.refresh();
+            }
+            Ok(())
+        })
     }
 
     fn compact_thread(&mut self) -> Result<(), String> {
@@ -4697,13 +4764,16 @@ impl RootView {
         let Some(thread_id) = self.live.find_thread(&session_id) else {
             return Err("起動中のセッションだけで圧縮できる".into());
         };
-        self.live.compact_thread(&thread_id)?;
-        self.last_compact = Some("圧縮した".into());
-        if let Some(text) = self.last_compact.clone() {
-            self.fill.note(text);
-        }
-        self.palette.close();
-        Ok(())
+        let client = self.live.client();
+        self.manual_command("thread.compact", move || client.compact(&thread_id), |root, ()| {
+            if !root.desktop_services {
+                root.live.refresh();
+            }
+            root.last_compact = Some("圧縮した".into());
+            root.fill.note("圧縮した");
+            root.palette.close();
+            Ok(())
+        })
     }
 
     fn auto_compact_targets(&mut self, features: hisyocode_core::extra::Features) -> Vec<(String, ThreadId)> {
@@ -4907,25 +4977,25 @@ impl RootView {
         Ok(())
     }
 
-    fn list_issues(&mut self) -> Result<(), String> {
-        let _span = ui_diagnostics::span("gh.issue.list");
-        let cwd = self.require_cwd()?;
-        let text = hisyocode_core::issues::list(&cwd)?;
+    fn report_issues(&mut self, (cwd, text): (std::path::PathBuf, String)) -> Result<(), String> {
         self.fill.note(text.clone());
         self.last_issues = Some((cwd, text));
         self.palette.close();
         Ok(())
     }
 
+    fn list_issues(&mut self) -> Result<(), String> {
+        let cwd = self.require_cwd()?;
+        self.manual_command("gh.issue.list",
+            move || hisyocode_core::issues::list(&cwd).map(|text| (cwd, text)), Self::report_issues)
+    }
+
     fn create_issue(&mut self) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         let title = self.palette_query();
         let body = self.composer.draft.clone();
-        let text = hisyocode_core::issues::create(&cwd, &title, &body)?;
-        self.fill.note(text.clone());
-        self.last_issues = Some((cwd, text));
-        self.palette.close();
-        Ok(())
+        self.manual_command("gh.issue.create",
+            move || hisyocode_core::issues::create(&cwd, &title, &body).map(|text| (cwd, text)), Self::report_issues)
     }
 
     pub(crate) fn project_issues(&self) -> Option<&str> {
@@ -5225,7 +5295,7 @@ impl RootView {
             let remote = self.remotes.iter().find(|remote| remote.remote.id == remote_id)?;
             return remote.session(&ThreadId(thread_id.to_string()));
         }
-        self.list.sessions.iter().find(|session| ThreadKey::of(session) == *key)
+        self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
     }
 
     /// プロジェクトごとの見出し。名前・アイコン・ピン・アーカイブを反映する。
@@ -5233,15 +5303,9 @@ impl RootView {
         let store = &self.refresh.frame.projects;
         let mut rows: Vec<(bool, String, String, Vec<ThreadKey>)> = Vec::new();
         for (name, keys) in threads::project_groups(&self.list.sessions, &self.sidebar.store) {
-            let cwd = keys.first().and_then(|key| {
-                self.list
-                    .sessions
-                    .iter()
-                    .find(|s| ThreadKey::of(s) == *key)
-                    .and_then(|s| s.cwd.clone())
-            });
-            let meta = cwd
-                .as_deref()
+            let meta = keys.first()
+                .and_then(|key| self.sidebar_session(key))
+                .and_then(|session| session.cwd.as_deref())
                 .and_then(|cwd| hisyocode_core::project_meta::get(store, cwd));
             if meta.is_some_and(|m| m.archived) {
                 continue;
@@ -5501,17 +5565,11 @@ impl RootView {
                                     &turn.items[*item_index],
                                     TurnItem::UserMessage { .. }
                                 );
-                                let attachment_count = if mine {
-                                    session_list::user_message_attachments(turn, *item_index).len()
-                                } else {
-                                    0
-                                };
                                 (
                                     0u8,
                                     mine,
-                                    attachment_count,
                                     text.len(),
-                                    cache.cached_source_len(&thread_key, key),
+                                    cache.row_versions(&thread_key, key),
                                 )
                                     .hash(&mut hasher);
                             }
@@ -5534,10 +5592,12 @@ impl RootView {
                             }
                         }
                     }
-                    session_list::TranscriptRow::Attachments { range, .. } => {
-                        (4u8, range.len()).hash(&mut hasher);
+                    session_list::TranscriptRow::Attachments { turn, range } => {
+                        (4u8, range.len(), cache.row_versions(&thread_key, (session.turns[*turn].index, range.start)))
+                            .hash(&mut hasher);
                     }
-                    session_list::TranscriptRow::Pending(id) => (5u8, id).hash(&mut hasher),
+                    session_list::TranscriptRow::Pending(id) =>
+                        (5u8, id, cache.row_versions(&thread_key, (u32::MAX, *id))).hash(&mut hasher),
                     session_list::TranscriptRow::WorkLog { open, .. } => {
                         (1u8, *open).hash(&mut hasher);
                     }
@@ -5749,11 +5809,6 @@ impl RootView {
                     }
                 }
             }
-            if rows_changed || stamps_changed {
-                // Splices leave zero-height entries until measured, including offscreen rows.
-                // measure_all reuses the cached sizes of the unchanged entries.
-                self.detail_list.clone().measure_all();
-            }
             if rows_changed {
                 self.detail_rows = std::rc::Rc::new(rows);
             }
@@ -5788,6 +5843,7 @@ impl RootView {
             let rows = self.detail_rows.clone();
             let root = cx.entity();
             let measure_root = root.clone();
+            let scroll_root = root.downgrade();
             detail = detail.child(
                 // Run before the list's prepaint, using the laid-out width even when
                 // the transcript column is already capped at its maximum width.
@@ -5797,15 +5853,45 @@ impl RootView {
                         let previous = root.detail_list_widths.replace((width, content_width));
                         if let Some((old_width, old_content_width)) = previous {
                             let list = &root.detail_list;
-                            if old_width != width {
-                                // GPUI will discard the old heights in the list's prepaint.
-                                list.clone().measure_all();
-                            } else if old_content_width != content_width {
+                            if old_width == width && old_content_width != content_width {
                                 crate::theme::remeasure_text_rows(list, 1.);
                             }
                         }
                     });
-                }, |_, (), _, _| {}).absolute().inset_0(),
+                }, move |bounds, (), window, _| {
+                    window.on_mouse_event(move |event: &gpui::ScrollWheelEvent, phase, _, cx| {
+                        let delta = event.delta.pixel_delta(px(20.)).y;
+                        if phase != gpui::DispatchPhase::Capture
+                            || delta <= TRANSCRIPT_OVERDRAW
+                            || !bounds.contains(&event.position)
+                        {
+                            return;
+                        }
+                        let _ = scroll_root.update(cx, |root, cx| {
+                            let list = &root.detail_list;
+                            let top = list.logical_scroll_top();
+                            let known_offset = if top.item_ix == list.item_count() {
+                                list.max_offset_for_scrollbar().height
+                            } else {
+                                -list.scroll_px_offset_for_scrollbar().y
+                            };
+                            if delta <= known_offset {
+                                return;
+                            }
+                            // GPUI's pixel offset ignores unmeasured rows. Continue beyond
+                            // the measured prefix using the nominal height of a history row.
+                            list.scroll_by(-delta - list.viewport_bounds().size.height);
+                            let start = list.logical_scroll_top().item_ix;
+                            let remaining = f32::from(delta - known_offset);
+                            let advance = (remaining / 56.).ceil() as usize;
+                            list.scroll_to(gpui::ListOffset {
+                                item_ix: start.saturating_sub(advance), offset_in_item: px(0.),
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        });
+                    });
+                }).absolute().inset_0(),
             ).child(
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
@@ -6310,15 +6396,11 @@ impl RootView {
     }
 
     fn render_turn_progress(&self) -> Option<gpui::Stateful<gpui::Div>> {
-        use hisyocode_core::tool_view::{activity_counts, current_activity};
         let turn = self.progress_turn()?;
         let theme = Theme::current();
-        let TurnProgress { files, commands, activity } = self.turn_progress_cache.get_or_init(|| {
-            let (files, commands) = activity_counts(turn);
-            let activity = current_activity(turn, 0..turn.items.len())
-                .map_or_else(|| "作業中".into(), |activity| activity.label(true).into());
-            TurnProgress { files, commands, activity }
-        });
+        let TurnProgress { files, commands, activity } = self.displayed_key()
+            .and_then(|key| self.refresh.progress_for(&key))
+            .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
         Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
@@ -7830,6 +7912,7 @@ impl RootView {
 }
 
 pub fn open(cx: &mut App) {
+    hisyocode_core::dlog::start_background_writer();
     let monitor = ui_diagnostics::Monitor::start();
     let _span = ui_diagnostics::span("startup");
     let started = std::time::Instant::now();
@@ -7864,9 +7947,15 @@ pub fn open(cx: &mut App) {
                 root.load_workspaces(&home);
                 root.start_hermes(&home, cx);
                 root.start_plugins(&home);
-                cx.on_app_quit(|root, _| {
+                cx.on_app_quit(|root, cx| {
                     root.plugins.webview.borrow_mut().clear();
-                    async {}
+                    let state = root.state_writer.take();
+                    let sidebar = root.sidebar.take_writer();
+                    cx.background_executor().spawn(async move {
+                        drop(state);
+                        drop(sidebar);
+                        hisyocode_core::dlog::flush();
+                    })
                 })
                 .detach();
                 root.refresh.frame.projects = hisyocode_core::project_meta::load(&home);
@@ -7984,12 +8073,16 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
             if this.update(cx, |root, cx| {
                 ui_diagnostics::beat();
                 let _span = ui_diagnostics::span("terminal.tick");
+                root.drive_manual_jobs(cx);
                 root.drive_local_jobs(cx);
                 if root.poll_agent_jobs() {
                     root.refresh_live(cx);
                     cx.notify();
                 }
                 root.poll_state_save(cx);
+                if root.settings.poll_server() {
+                    cx.notify();
+                }
                 if root.poll_project_terminals() | root.poll_project_files() | root.poll_project_git() {
                     cx.notify();
                 }
@@ -8001,12 +8094,59 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
 }
 
 const REFRESH_TICK_MS: u64 = 500;
+const TRANSCRIPT_OVERDRAW: gpui::Pixels = px(768.);
 
 #[cfg(test)]
 pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn manual_operations_apply_in_order_and_drop_results_for_previous_selection(cx: &mut gpui::TestAppContext) {
+        use std::sync::Mutex;
+
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(vec![
+                session("manual-a", "A", TurnStatus::Completed),
+                session("manual-b", "B", TurnStatus::Completed),
+            ]);
+            root.desktop_services = true;
+            root.list.select(0);
+            root
+        });
+        let order = Arc::new(Mutex::new(Vec::new()));
+        view.update(cx, |root, cx| {
+            for id in [1, 2] {
+                let order = order.clone();
+                root.manual_command("test.manual", move || {
+                    order.lock().unwrap().push(id);
+                    Ok(id)
+                }, |root, id| {
+                    let applied = root.fill.status.get_or_insert_with(String::new);
+                    applied.push_str(&id.to_string());
+                    Ok(())
+                }).unwrap();
+            }
+            root.drive_manual_jobs(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
+        assert_eq!(view.read_with(cx, |root, _| root.fill.status.clone()).as_deref(), Some("12"));
+
+        view.update(cx, |root, cx| {
+            let order = order.clone();
+            root.manual_command("test.manual", move || {
+                order.lock().unwrap().push(3);
+                Err::<(), _>("old target".into())
+            }, |_, ()| unreachable!()).unwrap();
+            root.drive_manual_jobs(cx);
+            root.list.select(1);
+        });
+        cx.run_until_parked();
+        assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+        assert!(view.read_with(cx, |root, _| root.last_error.is_none()));
+    }
+
     #[gpui::test]
     fn hover_keeps_label_dimensions(cx: &mut gpui::TestAppContext) {
         use crate::theme::hover_test::Labels;
@@ -8457,7 +8597,8 @@ mod tests {
             let cache = root.markdown_cache.borrow();
             assert_eq!(cache.display_text(&key, (row.turns[0].index, 79), markdown),
                 Some("Heading\nBody\necho value\n"));
-            assert_eq!(cache.display_text(&key, (row.turns[0].index, 0), "発言 0"), Some("発言 0\n"));
+            assert!(cache.display_text(&key, (row.turns[0].index, 0), "発言 0").is_none(),
+                "opening the transcript at the end should leave the first row unprepared");
         });
         let code = cx.debug_bounds("transcript-code-text").unwrap();
         let start = gpui::point(code.left() + px(14.), code.top() + px(12.));
@@ -8904,10 +9045,8 @@ mod tests {
         let new_count = count + 41;
         view.read_with(cx, |root, _| {
             assert_eq!(root.detail_list.item_count(), new_count);
-            for index in count..new_count {
-                assert!(root.detail_list.bounds_for_item(index).is_some_and(|bounds| bounds.size.height > px(0.)),
-                    "appended row {index} has no height while offscreen");
-            }
+            assert!(root.detail_list.bounds_for_item(new_count - 1).is_none(),
+                "appending offscreen should not lay out the tail while reading the header");
         });
         for _ in 0..42 {
             wheel(cx, -wheel_step);
@@ -8916,6 +9055,8 @@ mod tests {
             }
         }
         assert_eq!(top(cx), (new_count, px(0.)));
+        cx.run_until_parked();
+        draw(cx);
         let code = cx.debug_bounds("transcript-code").unwrap();
         let detail = cx.debug_bounds("detail").unwrap();
         assert!(code.top() >= detail.top() && code.bottom() <= detail.bottom());

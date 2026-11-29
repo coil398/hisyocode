@@ -10,6 +10,7 @@ use hisyocode_core::usage_history::ThreadBreakdown;
 #[derive(Default)]
 pub(super) struct RefreshState {
     owned_watcher: Option<OwnedWatcher>,
+    owned_start: Option<ThreadJob<Result<OwnedWatcher, SessionList>>>,
     first_list_paint: Option<std::time::Instant>,
     pub revision: u64,
     pub(super) reconnecting: BTreeMap<ThreadKey, ThreadJob<ThreadId>>,
@@ -95,8 +96,35 @@ fn acp_lost_turn(session: &Session) -> bool {
 
 struct OwnedWatcher {
     _watcher: hisyocode_core::watch::OwnedEventWatcher,
-    results: mpsc::Receiver<SessionList>,
+    results: OwnedResults,
     histories: Arc<Mutex<OwnedHistories>>,
+}
+
+struct OwnedResults {
+    latest: Arc<Mutex<Option<SessionList>>>,
+    wake: mpsc::Receiver<()>,
+}
+
+impl OwnedResults {
+    fn try_recv(&self) -> Result<SessionList, mpsc::TryRecvError> {
+        loop {
+            self.wake.try_recv()?;
+            if let Some(list) = self.latest.lock().unwrap().take() {
+                return Ok(list);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(&self, timeout: Duration) -> Result<SessionList, mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            if let Some(list) = self.latest.lock().unwrap().take() {
+                return Ok(list);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -115,6 +143,7 @@ struct OwnedEntry {
 struct WindowedHistory {
     key: ThreadKey,
     stubs: BTreeMap<usize, TurnStub>,
+    progress: Option<TurnProgress>,
     query: hisyocode_core::search::Query,
     archived_hits: Vec<hisyocode_core::search::SessionHit>,
 }
@@ -146,7 +175,9 @@ impl HistoryStamp {
 
 impl OwnedWatcher {
     fn start(home: PathBuf, supervisor: Option<hisyocode_core::agent::Supervisor>) -> std::io::Result<Self> {
-        let (finished, results) = mpsc::channel();
+        let (finished, wake) = mpsc::sync_channel(1);
+        let latest = Arc::new(Mutex::new(None));
+        let published = latest.clone();
         let histories = Arc::new(Mutex::new(OwnedHistories::default()));
         let watched = histories.clone();
         let mut first = true;
@@ -190,17 +221,19 @@ impl OwnedWatcher {
                 if entry.reconnectable {
                     list.reconnectable.insert(ThreadKey::of(&entry.summary));
                 }
-                list.sessions.push(entry.summary.clone());
+                list.push(entry.summary.clone());
             }
             hisyocode_core::dlog::kv("app.owned.load", &[
                 ("n", &list.sessions.len().to_string()),
                 ("replayed", &replayed.to_string()),
                 ("ms", &started.elapsed().as_millis().to_string()),
             ]);
-            finished.send(list).is_ok()
+            let replaced = published.lock().unwrap().replace(list);
+            drop(replaced);
+            !matches!(finished.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))
         })?;
         hisyocode_core::dlog::kv("app.owned.watch", &[("root", &watcher.root().to_string_lossy())]);
-        Ok(Self { _watcher: watcher, results, histories })
+        Ok(Self { _watcher: watcher, results: OwnedResults { latest, wake }, histories })
     }
 }
 
@@ -217,24 +250,24 @@ pub(crate) struct FrameData {
 
 impl RootView {
     pub(super) fn initial_list_pending(&self) -> bool {
-        self.refresh.revision == 0 && self.refresh.owned_watcher.is_some()
+        self.refresh.revision == 0
+            && (self.refresh.owned_watcher.is_some() || self.refresh.owned_start.is_some())
     }
 
     pub(super) fn start_owned_list(&mut self, home: PathBuf, started: std::time::Instant) {
         self.refresh.home = Some(home.clone());
         self.desktop_services = true;
-        match OwnedWatcher::start(home.clone(), self.live.client().supervisor_handle()) {
-            Ok(watcher) => {
-                self.refresh.first_list_paint = Some(started);
-                self.refresh.owned_watcher = Some(watcher);
-            }
-            Err(error) => {
+        self.refresh.first_list_paint = Some(started);
+        let supervisor = self.live.supervisor_handle();
+        match ThreadJob::spawn("owned.start", move || {
+            let _span = hisyocode_core::dlog::slow("owned.start");
+            Ok(OwnedWatcher::start(home.clone(), supervisor.as_ref().map(|supervisor| supervisor.handle())).map_err(|error| {
                 hisyocode_core::dlog::err("app.owned.watch", &error.to_string());
-                self.last_error = Some("一覧の変更を見張れない".into());
-                self.list = session_list::load_owned(&home, self.live.client().supervisor_handle().as_ref());
-                self.refresh.revision += 1;
-                self.refresh.first_list_paint = Some(started);
-            }
+                session_list::load_owned(&home, supervisor.as_ref())
+            }))
+        }) {
+            Ok(job) => self.refresh.owned_start = Some(job),
+            Err(error) => self.last_error = Some(error),
         }
     }
 
@@ -254,11 +287,29 @@ impl RootView {
 
     pub(super) fn poll_owned_list(&mut self, cx: &mut Context<Self>) {
         let _span = ui_diagnostics::span("owned.apply");
+        if let Some(result) = self.refresh.owned_start.as_ref().and_then(ThreadJob::poll) {
+            self.refresh.owned_start = None;
+            match result {
+                Ok(Ok(watcher)) => self.refresh.owned_watcher = Some(watcher),
+                Ok(Err(list)) => {
+                    self.list = list;
+                    self.refresh.revision += 1;
+                    self.last_error = Some("一覧の変更を見張れない".into());
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    self.last_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let Some(watcher) = self.refresh.owned_watcher.as_mut() else {
             return;
         };
         let next = match watcher.results.try_recv() {
-            Ok(list) => watcher.results.try_iter().last().unwrap_or(list),
+            Ok(list) => list,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.refresh.owned_watcher = None;
@@ -282,6 +333,7 @@ impl RootView {
                 }
             }
         }
+        cx.background_executor().spawn(async move { drop(old); }).detach();
         self.reconcile_background_prompts();
         self.refresh_find();
         if first {
@@ -561,7 +613,9 @@ impl RootView {
                         let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                         let usage = (!is_agy && session.parent.is_none())
                             .then(|| entry.history.thread_usage());
-                        Some(((session, WindowedHistory { key: background_key, stubs, query, archived_hits }), usage))
+                        let progress = session.turns.last().filter(|turn| turn.status.is_active())
+                            .map(TurnProgress::from_turn);
+                        Some(((session, WindowedHistory { key: background_key, stubs, progress, query, archived_hits }), usage))
                     });
                     let (detail, replay_usage) = loaded.map_or((None, None), |(detail, usage)| (Some(detail), usage));
                     let Some(session) = detail.as_ref().map(|(session, _)| session).or(session.as_ref()) else {
@@ -620,7 +674,7 @@ impl RootView {
             let _ = this.update(cx, |root, cx| {
                 let _span = ui_diagnostics::span("owned.detail.apply");
                 root.refresh.detail_busy = false;
-                if root.selected_key().as_ref() == Some(&key)
+                if root.refresh.revision == revision && root.selected_key().as_ref() == Some(&key)
                     && root.remote_selected.is_none() && !root.displaying_hermes() && !root.displaying_web_plugin()
                 {
                     root.refresh.detail = Some((key, revision));
@@ -989,6 +1043,10 @@ impl RefreshState {
         self.project_revision += 1;
     }
 
+    pub(super) fn progress_for(&self, key: &ThreadKey) -> Option<&TurnProgress> {
+        self.history.as_ref().filter(|history| &history.key == key)?.progress.as_ref()
+    }
+
     pub fn usage_for(&self, key: &ThreadKey) -> Option<&Arc<ThreadBreakdown>> {
         self.detail
             .as_ref()
@@ -1007,6 +1065,7 @@ impl RefreshState {
 enum StateSave {
     Queue(QueueStore),
     Preferences(Box<hisyocode_core::ui_prefs::UiPrefs>),
+    Sidebar(hisyocode_core::sidebar_layout::SidebarLayout),
 }
 
 pub(super) struct StateWriter {
@@ -1063,6 +1122,12 @@ impl RootView {
                             let _ = errors.send(error);
                         }
                     }
+                    StateSave::Sidebar(layout) => {
+                        let _span = hisyocode_core::dlog::slow("preferences.sidebar.save");
+                        if let Err(error) = hisyocode_core::sidebar_layout::save(&home, &layout) {
+                            let _ = errors.send(error);
+                        }
+                    }
                 }
             }
         });
@@ -1072,6 +1137,16 @@ impl RootView {
             worker: Some(worker),
             queue_loaded,
         });
+    }
+
+    pub(super) fn save_sidebar_layout(&self) -> Result<(), String> {
+        if let Some(sender) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
+            sender.send(StateSave::Sidebar(self.fill.sidebar.clone()))
+                .map_err(|_| "サイドバーを保存できない".into())
+        } else {
+            let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+            hisyocode_core::sidebar_layout::save(&base, &self.fill.sidebar)
+        }
     }
 
     pub(crate) fn save_ui_preferences(&self) -> Result<(), String> {

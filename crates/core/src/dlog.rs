@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -15,6 +15,40 @@ const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 static WRITE: Mutex<()> = Mutex::new(());
 static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
+static WRITER: OnceLock<Option<mpsc::Sender<LogWrite>>> = OnceLock::new();
+
+enum LogWrite {
+    Entry { at: u128, kind: String, fields: Vec<(String, String)> },
+    Flush(mpsc::Sender<()>),
+}
+
+/// The desktop enables this before creating any views. Short-lived CLI commands
+/// continue to write immediately so they can exit without a separate flush.
+pub fn start_background_writer() {
+    WRITER.get_or_init(|| {
+        let (sender, writes) = mpsc::channel();
+        std::thread::Builder::new().name("dlog-writer".into()).spawn(move || {
+            while let Ok(write) = writes.recv() {
+                match write {
+                    LogWrite::Entry { at, kind, fields } => {
+                        write_entry(at, &kind, fields.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+                    }
+                    LogWrite::Flush(done) => { let _ = done.send(()); }
+                }
+            }
+        }).ok()?;
+        Some(sender)
+    });
+}
+
+pub fn flush() {
+    if let Some(writer) = WRITER.get().and_then(Option::as_ref) {
+        let (done, wait) = mpsc::channel();
+        if writer.send(LogWrite::Flush(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -32,21 +66,28 @@ pub fn boot() {
 }
 
 pub fn kv(kind: &str, fields: &[(&str, &str)]) {
-    let mut o = json!({
-        "at": now_ms(),
-        "kind": kind,
-    });
-    if let Some(map) = o.as_object_mut() {
-        for (k, v) in fields {
-            if skip_key(k) {
-                map.insert((*k).into(), json!("…"));
-            } else {
-                map.insert((*k).into(), json!(clip(v, 400)));
-            }
+    let at = now_ms();
+    if let Some(writer) = WRITER.get().and_then(Option::as_ref) {
+        let fields = fields.iter().map(|&(key, value)| {
+            (key.into(), if skip_key(key) { "…".into() } else { value.into() })
+        }).collect();
+        let _ = writer.send(LogWrite::Entry { at, kind: kind.into(), fields });
+    } else {
+        write_entry(at, kind, fields.iter().copied());
+    }
+}
+
+fn write_entry<'a>(at: u128, kind: &str, fields: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    let mut entry = json!({ "at": at, "kind": kind });
+    if let Some(map) = entry.as_object_mut() {
+        for (key, value) in fields {
+            let value = if skip_key(key) { "…".into() } else { clip(value, 400) };
+            map.insert(key.into(), Value::String(value));
         }
     }
-    write_line(&o);
+    write_line(&entry);
 }
+
 
 pub struct SlowOperation {
     span: &'static str,
@@ -91,6 +132,7 @@ pub fn agents(n: usize, running: usize, waiting: usize, remote: usize, ms: u128)
 }
 
 pub fn stat() -> Stat {
+    flush();
     maybe_sweep();
     let dir = dir();
     let mut bytes = 0u64;
@@ -122,6 +164,7 @@ pub fn stat() -> Stat {
 }
 
 pub fn clear() -> Stat {
+    flush();
     let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(rd) = fs::read_dir(dir()) {
         for e in rd.flatten() {
@@ -143,6 +186,7 @@ pub fn open() -> Result<(), String> {
 }
 
 pub fn tail(n: usize) -> String {
+    flush();
     let d = dir();
     let mut files: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(&d) {
@@ -164,6 +208,7 @@ pub fn tail(n: usize) -> String {
 
 /// 診断ログだけを `dest` にコピーする。テレメトリは送らない。他ツールのファイルは含めない。
 pub fn export(dest: &std::path::Path) -> Result<Stat, String> {
+    flush();
     maybe_sweep();
     if dest.exists() && !dest.is_dir() {
         return Err("エクスポート先はフォルダ".into());

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,7 +29,7 @@ pub(crate) fn load_owned(home: &Path, supervisor: Option<&hisyocode_core::agent:
             if reconnectable {
                 list.reconnectable.insert(ThreadKey::of(&session));
             }
-            list.sessions.push(session);
+            list.push(session);
         }
     }
     list
@@ -75,13 +75,18 @@ pub(super) fn finish_owned_thread(home: &Path, id: &str, mut session: Session) -
 pub struct SessionList {
     pub sessions: Vec<Session>,
     pub selected: Option<usize>,
+    indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
     detail: Option<(usize, Session)>,
 }
 
 impl SessionList {
     pub fn new(sessions: Vec<Session>) -> Self {
-        Self { sessions, selected: None, reconnectable: BTreeSet::new(), detail: None }
+        let mut indices = HashMap::with_capacity(sessions.len());
+        for (index, session) in sessions.iter().enumerate() {
+            indices.entry(ThreadKey::of(session)).or_insert(index);
+        }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -118,7 +123,14 @@ impl SessionList {
     }
 
     pub fn index_of(&self, key: &ThreadKey) -> Option<usize> {
-        self.sessions.iter().position(|session| ThreadKey::of(session) == *key)
+        self.indices.get(key).copied()
+            .filter(|&index| self.sessions.get(index).is_some_and(|session| ThreadKey::of(session) == *key))
+            .or_else(|| self.sessions.iter().position(|session| ThreadKey::of(session) == *key))
+    }
+
+    pub(crate) fn push(&mut self, session: Session) {
+        self.indices.entry(ThreadKey::of(&session)).or_insert(self.sessions.len());
+        self.sessions.push(session);
     }
 
     pub(super) fn upsert_provisional(&mut self, key: &ThreadKey, session: Session) -> bool {
@@ -131,7 +143,7 @@ impl SessionList {
                 self.detail = None;
             }
         } else {
-            self.sessions.push(session);
+            self.push(session);
         }
         true
     }
@@ -318,7 +330,7 @@ pub(crate) fn render_rows(
     let theme = crate::theme::Theme::current();
     let mono = markdown_cache.borrow().monospace(cx);
     let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
-    let mut frame = markdown_cache.borrow_mut().begin(ThreadKey::of(session));
+    markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().flex_shrink_0().w_full().min_w_0();
     for (position, row) in rows.iter().enumerate() {
         let content = match row {
@@ -327,25 +339,38 @@ pub(crate) fn render_rows(
                 let index = *index;
                 let item = &turn.items[index];
                 let key = (turn.index, index);
-                let attachments = if matches!(item, TurnItem::UserMessage { .. }) {
-                    user_message_attachments(turn, index)
-                } else {
-                    Vec::new()
+                let (document, attachments) = match item {
+                    TurnItem::AssistantMessage { text } => (
+                        markdown_cache.borrow_mut().document(key, text, false), None,
+                    ),
+                    TurnItem::UserMessage { text } => {
+                        let mut cache = markdown_cache.borrow_mut();
+                        let document = cache.document(key, text, session.agent == AgentKind::Claude);
+                        let attachments = cache.attachments(
+                            key, AttachmentContext::of(session, local), adjacent_attachments(turn, index),
+                            true,
+                        );
+                        (document, attachments)
+                    }
+                    _ => (None, None),
                 };
-                let document = match item {
-                    TurnItem::AssistantMessage { text } | TurnItem::UserMessage { text } =>
-                        markdown_cache.borrow_mut().document(&mut frame, key, text),
-                    _ => None,
-                };
-                append_turn_item(div(), turn.index, index, item, &attachments, local, theme, find_hit == Some(key),
-                    find_query, expanded, interrupted_message_index(turn) == Some(index),
+                append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
+                    theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
                     session, &markdown, document.as_deref(), false, cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
+                let TurnItem::UserMessage { text } = &prompt.item else { unreachable!("pending prompt item") };
+                let key = (u32::MAX, *id);
+                let mut cache = markdown_cache.borrow_mut();
+                let document = cache.document(key, text, false);
+                let attachments = cache.attachments(key, AttachmentContext::of(session, local), prompt.images.clone(), false)
+                    .unwrap_or_else(|| prompt.images.iter().map(|path| {
+                        PreparedAttachment::from_path(path, local.then(|| path.clone()))
+                    }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
-                    div(), u32::MAX, *id, &prompt.item, &prompt.images, local, theme, false, None,
-                    expanded, false, session, &markdown, Some(&prompt.message), true, cx,
+                    div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
+                    expanded, false, session, &markdown, document.as_deref(), true, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -357,11 +382,15 @@ pub(crate) fn render_rows(
                         _ => None,
                     })
                     .collect();
+                let attachments = markdown_cache.borrow_mut().attachments(
+                    (turn_obj.index, range.start), AttachmentContext::of(session, local), paths, false,
+                );
+                let attachments = attachments.as_deref().unwrap_or_default();
                 div().child(message_bubble(
                     true,
-                    paths.len() <= 1,
+                    attachments.len() <= 1,
                     speaker_row("あなた", None, turn_obj.index, range.start, false, theme, cx),
-                    render_attachments(turn_obj.index, range.start, &paths, session, local, theme, cx),
+                    render_attachments(turn_obj.index, range.start, attachments, theme, cx),
                     theme,
                     false,
                 ))
@@ -393,7 +422,7 @@ pub(crate) fn render_rows(
         };
         body = body.child(content.w_full().min_w_0().when(position > 0, |content| content.pt(row.gap_before())));
     }
-    crate::transcript_cache::MarkdownCache::finish(markdown_cache, frame, find_query.is_some(), cx);
+    crate::transcript_cache::MarkdownCache::finish(markdown_cache, cx);
     body
 }
 
@@ -410,8 +439,7 @@ fn append_turn_item<E: ParentElement>(
     turn: u32,
     item_index: usize,
     item: &TurnItem,
-    attachments: &[PathBuf],
-    local: bool,
+    attachments: &[PreparedAttachment],
     theme: crate::theme::Theme,
     hit: bool,
     find_query: Option<&str>,
@@ -425,22 +453,15 @@ fn append_turn_item<E: ParentElement>(
 ) -> E {
     match item {
         TurnItem::UserMessage { text } | TurnItem::AssistantMessage { text } => {
-            use hisyocode_core::scan::{decode_message_entities, injected_user_turn};
             let mine = matches!(item, TurnItem::UserMessage { .. });
             let key = (turn, item_index);
-            if let Some(label) = (mine && session.agent == AgentKind::Claude)
-                .then(|| injected_user_turn(text)).flatten()
-            {
+            if let Some((summary, decoded)) = message.and_then(|model| model.system_note.as_ref()) {
                 let expanded = hit || expanded.contains(&key);
-                let summary = text.split_once("<summary>").and_then(|(_, rest)| rest.split_once("</summary>"))
-                    .and_then(|(summary, _)| summary.trim().lines().next())
-                    .filter(|line| !line.is_empty())
-                    .map_or_else(|| label.to_owned(), |line| format!("{label} · {}", decode_message_entities(line)));
                 return body.child(div().w_full().min_w_0()
-                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, "", summary,
+                    .child(disclosure(format!("system-note-{turn}-{item_index}"), expanded, "", summary.clone(),
                         String::new(), theme.fg[2], theme, cx, move |root| root.toggle_tool(turn, item_index)))
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
-                        .child(stacked_text(&decode_message_entities(text), theme, find_query)))));
+                        .child(stacked_text(decoded, theme, find_query)))));
             }
             let speaker = match (mine, interrupted) {
                 (true, true) => "あなた · 中断",
@@ -448,11 +469,9 @@ fn append_turn_item<E: ParentElement>(
                 (false, true) => "アシスタント · 中断",
                 (false, false) => "アシスタント",
             };
-            let short = attachments.len() <= 1
-                && message.is_some_and(|message| matches!(
-                    message.document.blocks.as_slice(),
-                    [crate::transcript_markdown::Block::Text { heading: 0, lines }] if lines.len() == 1
-                ) && is_short_message(&message.source));
+            let preview = message.is_none().then(|| crate::transcript_cache::plain_preview(text)).flatten();
+            let message = message.or(preview.as_ref());
+            let short = attachments.len() <= 1 && message.is_some_and(|message| message.short);
             // 会話を巻き戻す公式の手順があるプロバイダーだけ「ここから編集」を出す。
             let editable = mine && !pending && !session.id.0.starts_with('@')
                 && hisyocode_core::rollback::official_method(runtime_name(&session.agent)).is_some();
@@ -464,7 +483,7 @@ fn append_turn_item<E: ParentElement>(
             let content = if attachments.is_empty() {
                 rendered
             } else {
-                let thumbs = render_attachments(turn, item_index, attachments, session, local, theme, cx);
+                let thumbs = render_attachments(turn, item_index, attachments, theme, cx);
                 if text.trim().is_empty() {
                     thumbs
                 } else {
@@ -626,6 +645,14 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 
 /// ユーザー発言の直前・直後の添付と、本文内 `添付画像:` 行を重複なく集める。
 pub(crate) fn user_message_attachments(turn: &Turn, item_index: usize) -> Vec<PathBuf> {
+    let mut out = adjacent_attachments(turn, item_index);
+    if let TurnItem::UserMessage { text } = &turn.items[item_index] {
+        append_text_attachments(&mut out, text);
+    }
+    out
+}
+
+fn adjacent_attachments(turn: &Turn, item_index: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut before = Vec::new();
     for item in turn.items[..item_index].iter().rev() {
@@ -653,58 +680,84 @@ pub(crate) fn user_message_attachments(turn: &Turn, item_index: usize) -> Vec<Pa
             push_unique_path(&mut out, path);
         }
     }
-    if let TurnItem::UserMessage { text } = &turn.items[item_index] {
-        let mut in_images = false;
-        for line in text.lines() {
-            if line == "添付画像:" {
-                in_images = true;
-            } else if in_images {
-                let path = Path::new(line);
-                in_images = path.has_root() || line.as_bytes().get(1) == Some(&b':');
-                if in_images {
-                    push_unique_path(&mut out, path.to_path_buf());
-                }
-            }
-        }
-    }
     out
 }
 
-fn resolve_attachment_path(session: &Session, path: &Path, local: bool) -> Option<PathBuf> {
-    if !local {
-        return None;
+pub(crate) fn append_text_attachments(out: &mut Vec<PathBuf>, text: &str) {
+    let mut in_images = false;
+    for line in text.lines() {
+        if line == "添付画像:" {
+            in_images = true;
+        } else if in_images {
+            let path = Path::new(line);
+            in_images = path.has_root() || line.as_bytes().get(1) == Some(&b':');
+            if in_images {
+                push_unique_path(out, path.to_path_buf());
+            }
+        }
     }
-    if path.is_file() {
-        return Some(path.to_path_buf());
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AttachmentContext {
+    local: bool,
+    cwd: Option<PathBuf>,
+    location: Option<hisyocode_core::agent::location::Location>,
+}
+
+pub(crate) struct PreparedAttachment {
+    name: String,
+    resolved: Option<PathBuf>,
+    is_image: bool,
+}
+
+impl PreparedAttachment {
+    fn from_path(path: &Path, resolved: Option<PathBuf>) -> Self {
+        let name = path.file_name()
+            .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let is_image = hisyocode_core::file_view::is_image(resolved.as_deref().unwrap_or(path));
+        Self { name, resolved, is_image }
     }
-    let location = session
-        .location
-        .clone()
-        .or_else(|| {
+}
+
+impl AttachmentContext {
+    fn of(session: &Session, local: bool) -> Self {
+        Self { local, cwd: session.cwd.clone(), location: session.location.clone() }
+    }
+
+    pub(crate) fn prepare(&self, paths: &[PathBuf]) -> Arc<[PreparedAttachment]> {
+        let _span = hisyocode_core::dlog::slow("transcript.attachments");
+        paths.iter().map(|path| PreparedAttachment::from_path(path, self.resolve(path))).collect()
+    }
+
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        if !self.local {
+            return None;
+        }
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        let location = self.location.clone().or_else(|| {
             let (distro, _) = hisyocode_core::agent::location::unc_linux(
-                &session.cwd.as_ref()?.to_string_lossy(),
+                &self.cwd.as_ref()?.to_string_lossy(),
             )?;
             Some(hisyocode_core::agent::location::Location::Wsl { distro })
-        })
-        .unwrap_or_default();
-    crate::transcript_link::resolve_file(
-        &path.to_string_lossy(),
-        session.cwd.as_deref(),
-        &location,
-        hisyocode_core::agent::location::HostOs::current(),
-        Some(&hisyocode_core::sys::home_dir()),
-        std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
-    )
-    .ok()
-    .filter(|resolved| resolved.is_file())
+        }).unwrap_or_default();
+        crate::transcript_link::resolve_file(
+            &path.to_string_lossy(),
+            self.cwd.as_deref(),
+            &location,
+            hisyocode_core::agent::location::HostOs::current(),
+            Some(&hisyocode_core::sys::home_dir()),
+            std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
+        ).ok().filter(|resolved| resolved.is_file())
+    }
 }
 
 fn render_attachments(
     turn: u32,
     item_index: usize,
-    paths: &[PathBuf],
-    session: &Session,
-    local: bool,
+    paths: &[PreparedAttachment],
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
@@ -714,14 +767,10 @@ fn render_attachments(
         .gap(crate::theme::SP_2)
         .pt(crate::theme::SP_1)
         .min_w_0();
-    for (index, raw_path) in paths.iter().enumerate() {
-        let name = raw_path
-            .file_name()
-            .map_or_else(|| raw_path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let resolved = resolve_attachment_path(session, raw_path, local);
-        let is_img = hisyocode_core::file_view::is_image(resolved.as_deref().unwrap_or(raw_path));
-        if is_img {
-            if let Some(file_path) = resolved {
+    for (index, attachment) in paths.iter().enumerate() {
+        let PreparedAttachment { name, resolved, is_image } = attachment;
+        if *is_image {
+            if let Some(file_path) = resolved.clone() {
                 let thumb = div()
                     .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
                     .debug_selector(|| "transcript-attachment-thumb".into())
@@ -745,7 +794,7 @@ fn render_attachments(
                 continue;
             }
         }
-        let kind = if is_img { "画像" } else { "添付" };
+        let kind = if *is_image { "画像" } else { "添付" };
         let mut chip = div()
             .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
             .debug_selector(|| "transcript-attachment-chip".into())
@@ -762,7 +811,7 @@ fn render_attachments(
             .text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[1]))
             .child(crate::theme::single_line(format!("{kind} · {name}")));
-        if let Some(file_path) = resolved {
+        if let Some(file_path) = resolved.clone() {
             chip = chip
                 .cursor_pointer()
                 .hover(move |style| style.border_color(rgb(theme.line_strong)))

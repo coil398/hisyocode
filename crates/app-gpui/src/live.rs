@@ -580,12 +580,24 @@ impl LivePanel {
         permission: PermissionMode,
     ) -> Result<(), String> {
         let id = self.find_thread(&session.id.0).unwrap_or_else(|| ThreadId(session.id.0.clone()));
-        let supervisor = self.client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+        Self::restart_session_in(self.client.as_ref(), home, session, permission, id)?;
+        self.refresh();
+        Ok(())
+    }
+
+    pub(crate) fn restart_session_in(
+        client: &dyn AgentClient,
+        home: &std::path::Path,
+        session: &hisyocode_core::session::Session,
+        permission: PermissionMode,
+        id: ThreadId,
+    ) -> Result<(), String> {
+        let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
         if supervisor.start_meta(&id).is_some() {
             supervisor.clear(&id).map_err(|error| error.to_string())?;
         } else {
             if hisyocode_core::event_replay::thread_id_for(home, &id.0).is_none() {
-                return self.fail("このスレッドはアプリから操作できない");
+                return Err("このスレッドはアプリから操作できない".into());
             }
             let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
             let (params, seq, previous) = hisyocode_core::event_replay::owned_restart_params(
@@ -593,7 +605,6 @@ impl LivePanel {
             )?;
             supervisor.restart_owned(&provider, params, id, seq, previous.as_deref()).map_err(|error| error.to_string())?;
         }
-        self.refresh();
         Ok(())
     }
 
