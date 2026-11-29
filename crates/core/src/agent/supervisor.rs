@@ -58,12 +58,17 @@ pub struct ProviderInfo {
     pub availability: Availability,
 }
 
-/// A provider installed at this location, with the result of its account probe.
+/// A provider's limit observation at a specific location.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LocatedLimit {
     pub location: Location,
     pub provider: ProviderId,
     pub state: UsageState,
+}
+
+pub enum LimitEvent {
+    TurnCompleted { location: Location, provider: ProviderId },
+    Observed(LocatedLimit),
 }
 
 #[derive(Clone)]
@@ -820,21 +825,37 @@ impl Supervisor {
         self.lock().usage.clone()
     }
 
-    /// Probe each installed CLI independently. Session-only limits arrive via RateLimits events.
-    pub fn probe_limits(&self) -> Receiver<LocatedLimit> {
-        let providers: Vec<_> = self.registered.iter().map(|reg| reg.id.clone()).collect();
+    /// Session-only limits arrive via RateLimits events.
+    pub fn limit_events(&self) -> Receiver<LimitEvent> {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _slow = crate::dlog::slow("agent.usage.probe_all");
-            stream_probed_limits(
-                || location::list_location_choices(HostOs::current()).into_iter()
-                    .filter(|location| matches!(location, Location::Wsl { .. })),
-                &providers,
-                probe_limit_at,
-                &tx,
-            );
-        });
+        let inner = Arc::downgrade(&self.inner);
+        self.subscribe(Arc::new(move |event| {
+            if !matches!(event.event, AgentEvent::TurnCompleted { .. } | AgentEvent::RateLimits { .. }) {
+                return;
+            }
+            let Some(inner) = inner.upgrade() else { return };
+            let (location, provider) = {
+                let guard = lock_of(&inner);
+                let Some(session) = find(&guard.sessions, &event.thread_id) else { return };
+                (session.location.clone(), session.provider.clone())
+            };
+            let update = match &event.event {
+                AgentEvent::RateLimits { snapshot } => LimitEvent::Observed(LocatedLimit {
+                    location,
+                    provider,
+                    state: UsageState::Known { snapshot: snapshot.clone(), at_ms: event.at_ms },
+                }),
+                _ => LimitEvent::TurnCompleted { location, provider },
+            };
+            let _ = tx.send(update);
+        }));
         rx
+    }
+
+    pub fn limit_probe_providers(&self) -> Vec<ProviderId> {
+        self.registered.iter().filter(|reg| {
+            matches!(provider_login::from_name(reg.id.as_str()), Some(ProviderLogin::Codex | ProviderLogin::Agy))
+        }).map(|reg| reg.id.clone()).collect()
     }
 
     pub fn shutdown(&self) {
@@ -906,34 +927,11 @@ fn find<'a>(sessions: &'a [SessionRec], thread_id: &ThreadId) -> Option<&'a Sess
     sessions.iter().find(|session| &session.thread_id == thread_id)
 }
 
-fn stream_probed_limits<L: IntoIterator<Item = Location>>(
-    wsl_locations: impl FnOnce() -> L,
-    providers: &[ProviderId],
-    probe: impl Fn(&Location, &ProviderId) -> Option<UsageState> + Sync,
-    tx: &mpsc::Sender<LocatedLimit>,
-) {
-    std::thread::scope(|scope| {
-        let probe = &probe;
-        let start = |location: Location| {
-            for provider in providers {
-                let location = location.clone();
-                scope.spawn(move || {
-                    if let Some(state) = probe(&location, provider) {
-                        let _ = tx.send(LocatedLimit { location, provider: provider.clone(), state });
-                    }
-                });
-            }
-        };
-        start(Location::Native);
-        for location in wsl_locations() {
-            start(location);
-        }
-    });
-}
-
-fn probe_limit_at(location: &Location, provider: &ProviderId) -> Option<UsageState> {
+pub fn probe_limit_at(location: &Location, provider: &ProviderId) -> Result<Option<UsageState>, &'static str> {
     let started = Instant::now();
-    let kind = provider_login::from_name(provider.as_str())?;
+    let Some(kind @ (ProviderLogin::Codex | ProviderLogin::Agy)) = provider_login::from_name(provider.as_str()) else {
+        return Ok(None);
+    };
     let command = provider_login::login_cmd(kind);
     let program = match location {
         Location::Native => Ok([command.program.as_str(), command.official_name]
@@ -942,7 +940,7 @@ fn probe_limit_at(location: &Location, provider: &ProviderId) -> Option<UsageSta
             .map(str::to_owned)),
         Location::Wsl { distro } => location::program_in_distro(distro, command.official_name),
     };
-    let (outcome, state) = match program {
+    let result = match program {
         Ok(Some(program)) => {
             let snapshot = match kind {
                 ProviderLogin::Codex => super::codex::probe_rate_limits(location)
@@ -951,15 +949,20 @@ fn probe_limit_at(location: &Location, provider: &ProviderId) -> Option<UsageSta
                 _ => Ok(None),
             };
             match snapshot {
-                Ok(Some(snapshot)) if !snapshot.windows.is_empty() => (
-                    "known", Some(UsageState::Known { snapshot, at_ms: now_ms() }),
-                ),
-                Ok(_) => ("unavailable", Some(UsageState::Unknown)),
-                Err(reason) => (reason, Some(UsageState::Unknown)),
+                Ok(Some(snapshot)) if !snapshot.windows.is_empty() => {
+                    Ok(Some(UsageState::Known { snapshot, at_ms: now_ms() }))
+                }
+                Ok(_) => Err("rate_output_missing"),
+                Err(reason) => Err(reason),
             }
         }
-        Ok(None) => ("not_installed", None),
-        Err(_) => ("install_probe_failed", None),
+        Ok(None) => Ok(None),
+        Err(_) => Err("install_probe_failed"),
+    };
+    let outcome = match result {
+        Ok(Some(_)) => "known",
+        Ok(None) => "not_installed",
+        Err(reason) => reason,
     };
     let place = match location {
         Location::Native => "native",
@@ -971,7 +974,7 @@ fn probe_limit_at(location: &Location, provider: &ProviderId) -> Option<UsageSta
         ("result", outcome),
         ("ms", &started.elapsed().as_millis().to_string()),
     ]);
-    state
+    result
 }
 
 fn probe_agy_limits(location: &Location, program: String) -> Result<RateLimitSnapshot, &'static str> {
@@ -1648,54 +1651,41 @@ mod tests {
     }
 
     #[test]
-    fn probes_each_location_and_omits_missing_installations() {
-        let ubuntu = Location::Wsl { distro: "Ubuntu".into() };
-        let debian = Location::Wsl { distro: "Debian".into() };
-        let locations = [ubuntu.clone(), debian.clone()];
-        let providers = [ProviderId("codex".into()), ProviderId("claude".into())];
-        let attempts = Mutex::new(Vec::new());
-        let (tx, rx) = mpsc::channel();
-        stream_probed_limits(|| locations.clone(), &providers, |location, provider| {
-            attempts.lock().unwrap().push((location.clone(), provider.clone()));
-            if provider == &providers[1] {
-                return (location == &debian).then_some(UsageState::Unknown);
-            }
-            let used_percent = match location {
-                Location::Native => 15.,
-                Location::Wsl { distro } if distro == "Ubuntu" => 42.,
-                _ => return None,
-            };
-            Some(UsageState::Known {
-                at_ms: 1,
-                snapshot: crate::agent::RateLimitSnapshot {
-                    plan: Some("plus".into()),
-                    windows: vec![crate::agent::RateWindow {
-                        label: "Weekly".into(),
-                        used_percent,
-                        window_minutes: Some(10080),
-                        resets_at_ms: None,
-                    }],
-                },
-            })
-        }, &tx);
-        assert_eq!(attempts.into_inner().unwrap().len(), (locations.len() + 1) * providers.len());
-        let limits: Vec<_> = rx.try_iter().collect();
-        let mut rows: Vec<_> = limits.iter().map(|limit| {
-            let percent = match &limit.state {
-                UsageState::Known { snapshot, .. } => Some(snapshot.windows[0].used_percent),
-                UsageState::Unknown => None,
-            };
-            (&limit.location, limit.provider.as_str(), percent)
-        }).collect();
-        rows.sort_by_key(|(location, _, _)| match location {
-            Location::Native => "",
-            Location::Wsl { distro } => distro.as_str(),
+    fn limit_events_keep_the_completed_turn_and_session_observation_location() {
+        let snapshot = RateLimitSnapshot {
+            plan: None,
+            windows: vec![RateWindow {
+                label: "Weekly".into(),
+                used_percent: 25.,
+                window_minutes: Some(10_080),
+                resets_at_ms: None,
+            }],
+        };
+        let mut script = FakeScript::new("limits");
+        script.after_start.push(AgentEvent::RateLimits { snapshot: snapshot.clone() });
+        script.rules.push(FakeRule {
+            text: "finish".into(),
+            events: vec![AgentEvent::TurnCompleted {
+                turn_id: "turn".into(),
+                outcome: TurnOutcome::Completed,
+            }],
         });
-        assert_eq!(rows, [
-            (&Location::Native, "codex", Some(15.)),
-            (&debian, "claude", None),
-            (&ubuntu, "codex", Some(42.)),
-        ]);
+        let (_fake, sup) = boot(script);
+        let rx = sup.limit_events();
+        let id = sup.start(&provider(), params()).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(WAIT).unwrap(),
+            LimitEvent::Observed(LocatedLimit {
+                location: Location::Native, provider: source,
+                state: UsageState::Known { snapshot: observed, at_ms },
+            }) if source == provider() && observed == snapshot && at_ms > 0
+        ));
+        sup.send(&id, "finish").unwrap();
+        assert!(matches!(
+            rx.recv_timeout(WAIT).unwrap(),
+            LimitEvent::TurnCompleted { location: Location::Native, provider: source }
+                if source == provider()
+        ));
     }
 
     #[test]
@@ -1710,6 +1700,9 @@ mod tests {
             "CLI diagnostic\n",
         );
         let windows: Vec<_> = output.lines().filter_map(parse_agy_limit).map(|window| {
+            if window.label.starts_with("Claude・GPT") {
+                assert_eq!(crate::usage_history::limit_display(&window, 1_795_948_419_000).reset, None);
+            }
             (window.label, window.used_percent, window.window_minutes, window.resets_at_ms)
         }).collect();
         assert_eq!(windows, [

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -9,7 +9,8 @@ use gpui::{
     FontWeight, Pixels, Point, ScrollHandle, SharedString, Size, Window,
 };
 use hisyocode_core::agent::{
-    location::Location, Availability, LocatedLimit, RateLimitSnapshot, RateWindow, UsageState,
+    location::Location, probe_limit_at, Availability, LimitEvent, LocatedLimit, ProviderId,
+    RateWindow, UsageState,
 };
 use hisyocode_core::session::{AgentKind, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
@@ -44,8 +45,79 @@ pub(super) struct UsagePage {
     limit_cache_loading: bool,
     limit_cache_dirty: bool,
     limit_cache_saving: bool,
-    limits_busy: bool,
-    next_limit_probe: Option<Instant>,
+    limit_events: Option<mpsc::Receiver<LimitEvent>>,
+    limit_providers: Vec<ProviderId>,
+    limit_probes: Vec<LimitProbe>,
+}
+
+const LIMIT_VISIBLE_INTERVAL: Duration = Duration::from_secs(60);
+const LIMIT_BACKGROUND_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const LIMIT_TURN_INTERVAL: Duration = Duration::from_secs(30);
+const LIMIT_ERROR_DURATION: Duration = Duration::from_secs(15);
+
+type LimitResult = Result<Option<UsageState>, &'static str>;
+
+struct LimitProbe {
+    location: Location,
+    provider: ProviderId,
+    last_started: Option<Instant>,
+    result: Option<mpsc::Receiver<LimitResult>>,
+    failed_at: Option<Instant>,
+    turn_pending: bool,
+}
+
+impl LimitProbe {
+    fn new(location: Location, provider: ProviderId) -> Self {
+        Self { location, provider, last_started: None, result: None, failed_at: None, turn_pending: false }
+    }
+
+    fn matches(&self, location: &Location, provider: &ProviderId) -> bool {
+        self.provider == *provider && match (&self.location, location) {
+            (Location::Wsl { distro: left }, Location::Wsl { distro: right }) => left.eq_ignore_ascii_case(right),
+            (left, right) => left == right,
+        }
+    }
+
+    fn start(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        run: impl FnOnce(&Location, &ProviderId) -> mpsc::Receiver<LimitResult>,
+    ) {
+        let interval = if self.turn_pending { LIMIT_TURN_INTERVAL } else { interval };
+        if self.result.is_some() || self.last_started.is_some_and(|last| now - last < interval) {
+            return;
+        }
+        self.last_started = Some(now);
+        self.turn_pending = false;
+        self.result = Some(run(&self.location, &self.provider));
+    }
+
+    fn finish(&mut self, now: Instant) -> Option<UsageState> {
+        let result = match self.result.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                dlog::err("agent.usage.probe", "result=worker_disconnected");
+                Err("worker_disconnected")
+            }
+        };
+        self.result = None;
+        match result {
+            Ok(state) => {
+                self.failed_at = None;
+                state
+            }
+            Err(_) => {
+                self.failed_at = Some(now);
+                None
+            }
+        }
+    }
+
+    fn failed(&self, now: Instant) -> bool {
+        self.failed_at.is_some_and(|at| now - at < LIMIT_ERROR_DURATION)
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -236,15 +308,15 @@ impl RootView {
     }
 
     pub(super) fn refresh_usage(&mut self, cx: &mut Context<Self>) {
-        if let Some(home) = self.term_base.clone().filter(|_| self.desktop_services) {
-            self.refresh_limit_cache(home, cx);
-        }
-        self.refresh_limit_probes(cx);
-        let show_cost = !self.settings.open && self.show_thread_info_cost();
+        let needed = if self.settings.open {
+            self.desktop_services && self.settings.page() == crate::settings::Page::Data
+        } else {
+            self.usage_page.open || self.show_thread_info_cost()
+        };
         let page = &mut self.usage_page;
-        let summary_open = self.desktop_services && self.settings.open
-            && self.settings.page() == crate::settings::Page::Data;
-        if !(page.open || summary_open || show_cost) || page.busy || (page.limit_cache_loading && !summary_open) {
+        if !needed || page.busy
+            || (self.desktop_services && self.term_base.is_some() && !page.limit_cache_loaded)
+        {
             return;
         }
         let revision = self.refresh.revision;
@@ -433,49 +505,66 @@ impl RootView {
         }
     }
 
-    fn refresh_limit_probes(&mut self, cx: &mut Context<Self>) {
-        let page = &mut self.usage_page;
-        if !self.desktop_services
-            || !page.open
-            || page.tab != Tab::Limits
-            || !page.limit_cache_loaded
-            || page.limits_busy
-            || page.next_limit_probe.is_some_and(|at| Instant::now() < at)
-        {
-            return;
+    pub(super) fn start_limit_refresh(&mut self) {
+        if let Some(supervisor) = self.live.supervisor_handle() {
+            self.usage_page.limit_events = Some(supervisor.limit_events());
+            self.usage_page.limit_providers = supervisor.limit_probe_providers();
         }
-        let Some(supervisor) = self.live.supervisor_handle() else {
+    }
+
+    pub(super) fn refresh_limits(&mut self, cx: &mut Context<Self>) {
+        let Some(home) = self.term_base.clone().filter(|_| self.desktop_services) else {
             return;
         };
-        page.limits_busy = true;
-        page.limits.local.retain(|limit| matches!(limit.state, UsageState::Known { .. }));
-        let results = supervisor.probe_limits();
-        cx.spawn(async move |root, cx| {
-            let mut results = results;
-            loop {
-                let (result, receiver) = cx.background_executor().spawn(async move {
-                    (results.recv(), results)
-                }).await;
-                results = receiver;
-                let Ok(limit) = result else { break };
-                if root.update(cx, |root, cx| {
-                    let page = &mut root.usage_page;
+        self.refresh_limit_cache(home, cx);
+        let page = &mut self.usage_page;
+        if !page.limit_cache_loaded {
+            return;
+        }
+        for location in &self.live.locations {
+            for provider in &page.limit_providers {
+                if !page.limit_probes.iter().any(|probe| probe.matches(location, provider)) {
+                    page.limit_probes.push(LimitProbe::new(location.clone(), provider.clone()));
+                }
+            }
+        }
+        for event in page.limit_events.iter().flat_map(mpsc::Receiver::try_iter) {
+            match event {
+                LimitEvent::Observed(limit) => {
                     page.limit_cache_dirty |= page.limits.merge(
                         None, &limit.location, limit.provider.as_str(), &limit.state,
                     );
-                    cx.notify();
-                }).is_err() {
-                    return;
+                }
+                LimitEvent::TurnCompleted { location, provider } => {
+                    if !page.limit_providers.contains(&provider) {
+                        continue;
+                    }
+                    if let Some(probe) = page.limit_probes.iter_mut().find(|probe| probe.matches(&location, &provider)) {
+                        probe.turn_pending = true;
+                    } else {
+                        page.limit_probes.push(LimitProbe::new(location, provider));
+                    }
                 }
             }
-            let _ = root.update(cx, |root, cx| {
-                let page = &mut root.usage_page;
-                page.limits_busy = false;
-                page.next_limit_probe = Some(Instant::now() + Duration::from_secs(60));
-                cx.notify();
+        }
+        let now = cx.background_executor().now();
+        let visible = page.open && !self.settings.open && page.tab == Tab::Limits;
+        let interval = if visible { LIMIT_VISIBLE_INTERVAL } else { LIMIT_BACKGROUND_INTERVAL };
+        for probe in &mut page.limit_probes {
+            if let Some(state) = probe.finish(now) {
+                page.limit_cache_dirty |= page.limits.merge(
+                    None, &probe.location, probe.provider.as_str(), &state,
+                );
+            }
+            probe.start(now, interval, |location, provider| {
+                let (tx, rx) = mpsc::channel();
+                let (location, provider) = (location.clone(), provider.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(probe_limit_at(&location, &provider));
+                });
+                rx
             });
-        })
-        .detach();
+        }
     }
 
     pub(super) fn usage_footer(
@@ -558,7 +647,7 @@ impl RootView {
                 .collect::<Vec<_>>(),
         );
         let body = match (page.tab, report) {
-            (Tab::Limits, _) => self.render_limits(theme).into_any_element(),
+            (Tab::Limits, _) => self.render_limits(theme, cx.background_executor().now()).into_any_element(),
             (_, None) => {
                 let status = if page.data.is_some() {
                     Some("日付を変換できない")
@@ -692,7 +781,9 @@ fn choice(
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             root.usage_page.hovered = None;
             change(&mut root.usage_page);
-            root.refresh_limit_probes(cx);
+            if root.usage_page.tab == Tab::Limits {
+                root.refresh_limits(cx);
+            }
             cx.notify();
         }))
 }
@@ -1426,7 +1517,7 @@ fn cell(text: impl Into<gpui::SharedString>, width: f32) -> Div {
 }
 
 impl RootView {
-    fn render_limits(&self, theme: Theme) -> Div {
+    fn render_limits(&self, theme: Theme, now: Instant) -> impl IntoElement {
         let page = &self.usage_page;
         let hosts = std::iter::once((None, page.limits.local.as_slice())).chain(
             self.remotes.iter().filter_map(|remote| {
@@ -1435,7 +1526,6 @@ impl RootView {
             }),
         );
         let mut cards = Vec::new();
-        let mut missing = Vec::new();
         for (host, limits) in hosts {
             let mut limits: Vec<_> = limits.iter().collect();
             limits.sort_by_key(|limit| {
@@ -1446,47 +1536,19 @@ impl RootView {
                 (distro, limit.provider.as_str())
             });
 
-            let mut unavailable = BTreeMap::<_, Vec<_>>::new();
             for limit in limits {
                 let place = limit_place(host, &limit.location);
-                let provider = limit.provider.as_str();
-                match &limit.state {
-                    UsageState::Known { snapshot, at_ms } => cards.push(
-                        limit_card(place, provider, snapshot, *at_ms, self.sidebar.now_ms, theme)
-                            .id(("usage-limit-card", cards.len()))
-                            .debug_selector(|| "usage-limit-card".into()),
-                    ),
-                    UsageState::Unknown => unavailable.entry(place).or_default().push(provider_label(provider)),
+                let probe = host.is_none().then(|| {
+                    page.limit_probes.iter().find(|probe| probe.matches(&limit.location, &limit.provider))
+                }).flatten();
+                if let Some(card) = limit_card(place, limit, self.sidebar.now_ms, probe, now, theme) {
+                    cards.push(card.id(("usage-limit-card", cards.len()))
+                        .debug_selector(|| format!("usage-limit-card:{}", limit.provider.as_str())));
                 }
             }
-            missing.extend(unavailable.into_iter().map(|(place, providers)| {
-                div()
-                    .text_size(theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1]))
-                    .child(format!("{place} · {}", providers.join("、")))
-            }));
         }
-
-        let has_cards = !cards.is_empty();
-        let has_missing = !missing.is_empty();
-        let updating = page.limit_cache_loading || page.limits_busy || page.busy;
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .when(has_cards, |list| {
-                list.child(div().flex().flex_wrap().gap_2().items_start().children(cards))
-            })
-            .when(has_missing, |list| {
-                list.child(
-                    div().flex().flex_col().gap_1()
-                        .child(crate::ui::section_heading("不明", theme))
-                        .children(missing),
-                )
-            })
-            .when(updating, |list| {
-                list.child(div().text_size(theme::TEXT_XS).text_color(rgb(theme.fg[1])).child("読み込み中…"))
-            })
+        div().id("usage-limits").debug_selector(|| "usage-limits".into())
+            .flex().flex_wrap().gap_2().items_start().children(cards)
     }
 }
 
@@ -1524,17 +1586,19 @@ fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
 
 fn limit_card(
     place: String,
-    provider: &str,
-    snapshot: &RateLimitSnapshot,
-    at_ms: u64,
-    now: u64,
+    limit: &LocatedLimit,
+    now_ms: u64,
+    probe: Option<&LimitProbe>,
+    now: Instant,
     theme: Theme,
-) -> Div {
+) -> Option<Div> {
+    let UsageState::Known { snapshot, at_ms } = &limit.state else { return None };
+    let provider = limit.provider.as_str();
     let caption = match snapshot.plan.as_deref() {
         Some(plan) if !plan.is_empty() => format!("{place} · {plan}"),
         _ => place,
     };
-    card(theme)
+    Some(card(theme)
         .w(px(264.))
         .max_w_full()
         .flex()
@@ -1559,26 +1623,39 @@ fn limit_card(
                             ),
                     )
                     .child(
-                        div().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_MICRO)
-                            .child(limit_age(at_ms, now)),
+                        div().flex().items_center().gap_1()
+                            .text_color(rgb(theme.fg[1])).text_size(theme::TEXT_MICRO)
+                            .child(limit_age(*at_ms, now_ms))
+                            .when(probe.is_some_and(|probe| probe.result.is_some()), |header| {
+                                let step = now_ms / super::REFRESH_TICK_MS % 6;
+                                let angle = gpui::radians(step as f32 * std::f32::consts::TAU / 6.);
+                                header.child(div().id("limit-spinner").debug_selector(|| "limit-spinner".into())
+                                    .child(crate::ui::icon(crate::ui::Icon::LoaderCircle, px(12.), theme.fg[1])
+                                        .with_transformation(gpui::Transformation::rotate(angle))))
+                            }),
                     ),
             )
             .child(div().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_XS).child(caption)),
         )
-        .children(snapshot.windows.iter().map(|window| limit_window(window, now, theme)))
+        .children(snapshot.windows.iter().enumerate()
+            .map(|(index, window)| limit_window(index, window, now_ms, theme)))
+        .when(probe.is_some_and(|probe| probe.failed(now)), |card| {
+            card.child(div().id("limit-error").debug_selector(|| "limit-error".into())
+                .text_color(rgb(theme.danger)).text_size(theme::TEXT_XS).child("取得失敗"))
+        }))
 }
 
 fn limit_age(at_ms: u64, now: u64) -> String {
     let minutes = now.saturating_sub(at_ms) / 60_000;
     match minutes {
-        0 => "取得したばかり".into(),
-        1..=59 => format!("{minutes}分前に取得"),
-        60..=1_439 => format!("{}時間前に取得", minutes / 60),
-        _ => format!("{}日前に取得", minutes / 1_440),
+        0 => "1分未満".into(),
+        1..=59 => format!("{minutes}分前"),
+        60..=1_439 => format!("{}時間前", minutes / 60),
+        _ => format!("{}日前", minutes / 1_440),
     }
 }
 
-fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
+fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Div {
     let display = usage_history::limit_display(window, now);
     let label = match (window.window_minutes, window.label.as_str()) {
         (Some(300), "Session" | "5h") => "5時間",
@@ -1628,18 +1705,18 @@ fn limit_window(window: &RateWindow, now: u64, theme: Theme) -> Div {
                         .bg(rgb(fill)),
                 ),
         )
-        .child(
-            div()
+        .when_some(display.reset, |row, reset| row.child(
+            div().id(("limit-reset", index)).debug_selector(|| "limit-reset".into())
                 .text_color(rgb(theme.fg[1]))
                 .text_size(theme::TEXT_XS)
-                .child(display.reset),
-        )
+                .child(reset),
+        ))
 }
 
 #[cfg(test)]
 mod limit_tests {
     use super::*;
-    use hisyocode_core::agent::ThreadEvent;
+    use hisyocode_core::agent::{RateLimitSnapshot, ThreadEvent};
     use hisyocode_core::event_replay::ThreadMeta;
 
     #[gpui::test]
@@ -1761,35 +1838,109 @@ mod limit_tests {
         }
     }
 
+    #[test]
+    fn limit_probes_use_visible_and_background_cadence_per_key() {
+        let start = Instant::now();
+        let mut native = LimitProbe::new(Location::Native, ProviderId("agy".into()));
+        let mut wsl = LimitProbe::new(Location::Wsl { distro: "Ubuntu".into() }, ProviderId("agy".into()));
+        let (native_tx, native_rx) = mpsc::channel();
+        let (wsl_tx, wsl_rx) = mpsc::channel();
+        native.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| native_rx);
+        wsl.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| wsl_rx);
+        assert!(wsl.matches(&Location::Wsl { distro: "ubuntu".into() }, &ProviderId("agy".into())));
+        let value = known_limit(9, 35.);
+        native_tx.send(Ok(Some(value.clone()))).unwrap();
+        assert_eq!(native.finish(start + Duration::from_secs(1)), Some(value));
+        assert_eq!(wsl.finish(start + Duration::from_secs(1)), None);
+        native.start(start + LIMIT_BACKGROUND_INTERVAL - Duration::from_secs(1), LIMIT_BACKGROUND_INTERVAL,
+            |_, _| panic!("too early in background"));
+        native.start(start + LIMIT_VISIBLE_INTERVAL - Duration::from_secs(1), LIMIT_VISIBLE_INTERVAL,
+            |_, _| panic!("too early while visible"));
+        let (_next_tx, next_rx) = mpsc::channel();
+        native.start(start + LIMIT_VISIBLE_INTERVAL, LIMIT_VISIBLE_INTERVAL, |_, _| next_rx);
+        assert_eq!(native.last_started, Some(start + LIMIT_VISIBLE_INTERVAL));
+        wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _| panic!("probe still running"));
+        wsl_tx.send(Ok(None)).unwrap();
+        assert_eq!(wsl.finish(start + LIMIT_BACKGROUND_INTERVAL), None);
+        let (_next_tx, next_rx) = mpsc::channel();
+        wsl.start(start + LIMIT_BACKGROUND_INTERVAL, LIMIT_BACKGROUND_INTERVAL, |_, _| next_rx);
+        assert_eq!(wsl.last_started, Some(start + LIMIT_BACKGROUND_INTERVAL));
+    }
+
+    #[test]
+    fn turn_refresh_shares_in_flight_dedupe_and_has_a_cooldown() {
+        let start = Instant::now();
+        let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()));
+        let (tx, rx) = mpsc::channel();
+        probe.start(start, LIMIT_BACKGROUND_INTERVAL, |_, _| rx);
+        probe.turn_pending = true;
+        let due = start + LIMIT_TURN_INTERVAL;
+        probe.start(due, LIMIT_BACKGROUND_INTERVAL, |_, _| panic!("probe still running"));
+        tx.send(Ok(None)).unwrap();
+        probe.finish(due - Duration::from_secs(1));
+        probe.start(due - Duration::from_secs(1), LIMIT_BACKGROUND_INTERVAL, |_, _| panic!("turn cooldown"));
+        let (tx, rx) = mpsc::channel();
+        probe.start(due, LIMIT_BACKGROUND_INTERVAL, |_, _| rx);
+        assert!(!probe.turn_pending);
+        assert_eq!(probe.last_started, Some(due));
+        tx.send(Err("rate_probe_failed")).unwrap();
+        assert_eq!(probe.finish(due), None);
+        assert!(probe.failed(due));
+        assert!(!probe.failed(due + LIMIT_ERROR_DURATION));
+    }
+
     #[gpui::test]
-    fn limits_tab_renders_saved_data_while_probes_are_pending(cx: &mut gpui::TestAppContext) {
+    fn limits_tab_renders_saved_data_without_filler(cx: &mut gpui::TestAppContext) {
         let home = super::super::tests::temp_home("usage-limit");
         let mut limits = LimitCache::default();
         let cached = known_limit(1_795_948_419_000, 32.);
         limits.merge(None, &Location::Native, "codex", &cached);
         limits.save(&home).unwrap();
 
+        let clock = cx.executor().now();
+        let (tx, rx) = mpsc::channel();
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut root = RootView::new();
             root.usage_page.open = true;
             root.usage_page.tab = Tab::Limits;
-            root.usage_page.limits_busy = true;
             root.usage_page.busy = true;
+            let mut probe = LimitProbe::new(Location::Native, ProviderId("codex".into()));
+            probe.start(clock, LIMIT_VISIBLE_INTERVAL, |_, _| rx);
+            root.usage_page.limit_probes.push(probe);
             root.refresh_limit_cache(home.clone(), cx);
             root
         });
         cx.simulate_resize(size(px(520.), px(540.)));
         cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            let page = &mut root.usage_page;
+            assert!(page.data.is_none());
+            assert_eq!(page.limits.local[0].state, cached);
+            page.limits.merge(None, &Location::Native, "claude", &UsageState::Unknown);
+            cx.notify();
+        });
         cx.update(|window, cx| window.draw(cx).clear());
 
-        let card = cx.debug_bounds("usage-limit-card").unwrap();
+        let card = cx.debug_bounds("usage-limit-card:codex").unwrap();
         let page = cx.debug_bounds("usage-page").unwrap();
         assert!(card.left() >= page.left() && card.right() <= page.right());
-        view.update(cx, |root, _| {
-            let page = &root.usage_page;
-            assert!(page.limits_busy && page.data.is_none());
+        assert_eq!(cx.debug_bounds("usage-limits").unwrap().bottom(), card.bottom());
+        assert!(cx.debug_bounds("limit-spinner").is_some());
+        assert!(cx.debug_bounds("limit-reset").is_none());
+        assert!(cx.debug_bounds("usage-limit-card:claude").is_none());
+        assert!(cx.debug_bounds("limit-error").is_none());
+        assert_eq!(limit_age(0, 4 * 60 * 60_000), "4時間前");
+
+        tx.send(Err("rate_probe_failed")).unwrap();
+        view.update(cx, |root, cx| {
+            let page = &mut root.usage_page;
+            assert_eq!(page.limit_probes[0].finish(clock), None);
+            assert!(page.limit_probes[0].result.is_none());
             assert_eq!(page.limits.local[0].state, cached);
+            cx.notify();
         });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("limit-error").is_some());
         std::fs::remove_dir_all(home).unwrap();
     }
 

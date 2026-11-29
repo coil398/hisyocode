@@ -7500,6 +7500,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
+                root.refresh_limits(cx);
                 if ticks % 2 == 0 && (root.usage_page.open
                     || root.settings.open && root.settings.page() == crate::settings::Page::Data
                     || !root.settings.open && root.show_thread_info_cost())

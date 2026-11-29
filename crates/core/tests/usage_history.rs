@@ -249,20 +249,22 @@ fn uses_latest_limits_and_calculates_reset_with_an_injected_clock() {
     let display = limit_display(session, NOW);
     assert_eq!(display.used_percent, 34.5);
     assert_eq!(display.percent, "34.5%");
-    assert_eq!(display.reset, "あと 2時間 27分");
+    assert_eq!(display.reset.as_deref(), Some("あと 2時間 27分"));
     let weekly = &snapshot.windows[1];
-    assert_eq!(limit_display(weekly, NOW).reset, "あと 2日 14時間");
+    assert_eq!(limit_display(weekly, NOW).reset.as_deref(), Some("あと 2日 14時間"));
     assert_eq!(
-        limit_display(session, session.resets_at_ms.unwrap() - 1).reset,
-        "あと 1分未満"
+        limit_display(session, session.resets_at_ms.unwrap() - 1).reset.as_deref(),
+        Some("あと 1分未満")
     );
     assert_eq!(
         limit_display(session, session.resets_at_ms.unwrap()).reset,
-        "更新待ち"
+        None
     );
     let mut unavailable = session.clone();
     unavailable.resets_at_ms = None;
-    assert_eq!(limit_display(&unavailable, NOW).reset, "リセット不明");
+    assert_eq!(limit_display(&unavailable, NOW).reset, None);
+    unavailable.resets_at_ms = Some(0);
+    assert_eq!(limit_display(&unavailable, NOW).reset, None);
 
     let older = UsageState::Known {
         snapshot: snapshot.clone(),
