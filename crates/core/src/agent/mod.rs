@@ -445,7 +445,7 @@ impl std::fmt::Display for AgentError {
             Self::Unsupported { op } if op == "image" => f.write_str(IMAGE_UNSUPPORTED),
             Self::Unsupported { .. } => f.write_str("この操作に未対応"),
             Self::NotFound { what } => write!(f, "見つからない（{what}）"),
-            Self::NotRunning => write!(f, "not running"),
+            Self::NotRunning => f.write_str("エージェントが停止中"),
             Self::Io { message } => f.write_str(message),
             Self::Launch { message, detail } => write!(f, "{message}\n{detail}"),
             Self::Protocol { message } => write!(f, "通信エラー（{message}）"),
