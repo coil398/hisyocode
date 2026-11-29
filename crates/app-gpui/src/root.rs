@@ -6364,6 +6364,7 @@ impl Render for RootView {
         self.sync_project_files(cx);
         self.sync_project_git(cx);
         self.sync_browser_ports(cx);
+        self.sync_agy_subagents(cx);
         self.sync_github(cx);
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
@@ -6736,7 +6737,6 @@ pub fn open(cx: &mut App) {
                 root.sidebar.collapsed = root.fill.sidebar.collapsed;
                 let home = hisyocode_core::sys::home_dir();
                 root.project_terminals = ProjectTerminals::load(&home);
-                root.project_files = ProjectFiles::load(&home);
                 root.term_base = Some(home.clone());
                 root.load_workspaces(&home);
                 root.start_hermes(&home, cx);
@@ -6818,6 +6818,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_git_background(cx);
                 root.sync_project_git(cx);
                 root.sync_browser_ports(cx);
+                root.sync_agy_subagents(cx);
                 root.sync_github(cx);
                 root.refresh_schedule_background(cx);
                 root.refresh_pr_watches(ticks, cx);

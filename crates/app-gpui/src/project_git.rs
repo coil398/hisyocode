@@ -402,7 +402,7 @@ mod tests {
     use hisyocode_core::session::TurnStatus;
 
     #[test]
-    fn diff_visibility_follows_the_project_only_within_the_current_process() {
+    fn diff_visibility_is_shared_between_projects() {
         let session = |id: &str, cwd: &str| {
             let mut session = super::super::tests::session(id, id, TurnStatus::Completed);
             session.cwd = Some(cwd.into());
@@ -415,7 +415,7 @@ mod tests {
         root.list.select(1);
         assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
         root.list.select(2);
-        assert_eq!(root.panel_tab(), None);
+        assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
         root.list.select(0);
         assert_eq!(root.panel_tab(), Some(PanelTab::Diff));
         root.toggle_right_panel();
