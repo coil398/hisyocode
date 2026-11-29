@@ -177,12 +177,12 @@ pub(crate) fn session_detail(
     find_hit: Option<(u32, usize)>,
     find_query: Option<&str>,
     expanded: &BTreeSet<(u32, usize)>,
-    work_log_expansion: &BTreeMap<(u32, usize), WorkLogExpansion>,
+    work_logs: Option<&WorkLogs>,
     expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
     markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
-    let rows = transcript_rows(session, expand_all, find_hit, work_log_expansion);
+    let rows = transcript_rows(session, expand_all, find_hit, work_logs);
     session_detail_header(session, sessions, cx).child(render_rows(
         session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
         markdown_cache, cx,
@@ -193,8 +193,8 @@ pub(crate) fn session_detail(
 pub(crate) enum TranscriptRow {
     Item(usize, usize),
     Attachments { turn: usize, range: Range<usize> },
-    WorkLog { turn: usize, range: Range<usize>, open: bool },
-    WorkMore { turn: usize, start: usize, hidden: usize },
+    WorkLog { key: WorkLogKey, turn: usize, range: Range<usize>, open: bool },
+    WorkMore { key: WorkLogKey, hidden: usize },
     WorkItem(usize, usize),
 }
 
@@ -203,10 +203,8 @@ impl TranscriptRow {
         match (self, other) {
             (Self::Attachments { turn, range }, Self::Attachments { turn: other_turn, range: other_range }) =>
                 turn == other_turn && range.start == other_range.start,
-            (Self::WorkLog { turn, range, .. }, Self::WorkLog { turn: other_turn, range: other_range, .. }) =>
-                turn == other_turn && range.start == other_range.start,
-            (Self::WorkMore { turn, start, .. }, Self::WorkMore { turn: other_turn, start: other_start, .. }) =>
-                turn == other_turn && start == other_start,
+            (Self::WorkLog { key, .. }, Self::WorkLog { key: other_key, .. })
+            | (Self::WorkMore { key, .. }, Self::WorkMore { key: other_key, .. }) => key == other_key,
             _ => self == other,
         }
     }
@@ -231,10 +229,13 @@ pub(crate) fn transcript_rows(
     session: &Session,
     expand_all: bool,
     find_hit: Option<(u32, usize)>,
-    work_log_expansion: &BTreeMap<(u32, usize), WorkLogExpansion>,
+    work_logs: Option<&WorkLogs>,
 ) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
     for (turn_index, turn) in session.turns.iter().enumerate() {
+        let mut block = 0;
+        let auto_open = turn.status.is_active()
+            || work_logs.is_some_and(|logs| logs.auto_open == Some(turn.into()));
         for segment in timeline_segments(&turn.items) {
             match segment {
                 TimelineSegment::Item(index) => rows.push(TranscriptRow::Item(turn_index, index)),
@@ -242,21 +243,21 @@ pub(crate) fn transcript_rows(
                     rows.push(TranscriptRow::Attachments { turn: turn_index, range });
                 }
                 TimelineSegment::Work(range) => {
-                    let start = range.start;
-                    let state = work_log_expansion.get(&(turn.index, start)).copied().unwrap_or_default();
-                    let active = turn.status.is_active();
+                    let key = WorkLogKey::new(turn, block);
+                    block += 1;
+                    let state = work_logs.and_then(|logs| logs.choices.get(&key)).copied().unwrap_or_default();
                     let hit = find_hit.is_some_and(|(t, i)| {
                         t == turn.index && range.contains(&i) && shows_in_detail(&turn.items[i])
                     });
-                    let open = hit || state.open.unwrap_or(active || expand_all);
+                    let open = hit || state.open.unwrap_or(auto_open || expand_all);
                     let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
-                    rows.push(TranscriptRow::WorkLog { turn: turn_index, range, open });
+                    rows.push(TranscriptRow::WorkLog { key, turn: turn_index, range, open });
                     if open {
-                        if active && !hit && !expand_all && !state.show_all {
+                        if auto_open && !hit && !expand_all && !state.show_all {
                             let entries: Vec<_> = entries.collect();
                             let hidden = entries.len().saturating_sub(RECENT_WORK_ENTRIES);
                             if hidden > 0 {
-                                rows.push(TranscriptRow::WorkMore { turn: turn_index, start, hidden });
+                                rows.push(TranscriptRow::WorkMore { key, hidden });
                             }
                             rows.extend(entries[hidden..].iter().map(|&index| TranscriptRow::WorkItem(turn_index, index)));
                         } else {
@@ -325,13 +326,13 @@ pub(crate) fn render_rows(
                     theme,
                 ))
             }
-            TranscriptRow::WorkLog { turn, range, open } => {
-                div().child(work_log_header(&session.turns[*turn], range.clone(), *open, expand_all, theme, cx))
+            TranscriptRow::WorkLog { key, turn, range, open } => {
+                div().child(work_log_header(*key, &session.turns[*turn], range.clone(), *open, theme, cx))
             }
-            TranscriptRow::WorkMore { turn, start, hidden } => {
-                let key = (session.turns[*turn].index, *start);
+            TranscriptRow::WorkMore { key, hidden } => {
+                let key = *key;
                 div().pl_3().child(disclosure(
-                    format!("work-log-more-{}-{}", key.0, key.1), false, "",
+                    format!("work-log-more-{}", key.element_id()), false, "",
                     format!("さらに {hidden} 件"), String::new(), theme.fg[1], theme, cx,
                     move |root| root.show_all_work_log_entries(key),
                 ))
@@ -736,6 +737,47 @@ pub(crate) struct WorkLogExpansion {
     pub(crate) show_all: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WorkLogTurn {
+    index: u32,
+    started_at: Option<hisyocode_core::session::Timestamp>,
+}
+
+impl From<&Turn> for WorkLogTurn {
+    fn from(turn: &Turn) -> Self {
+        Self { index: turn.index, started_at: turn.started_at }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WorkLogKey {
+    turn: WorkLogTurn,
+    // 先頭にユーザー発言や添付が補われても、作業ブロックの順番は同じ。
+    block: usize,
+}
+
+impl WorkLogKey {
+    pub(crate) fn new(turn: &Turn, block: usize) -> Self {
+        Self { turn: turn.into(), block }
+    }
+
+    fn element_id(self) -> String {
+        format!("{}-{}", self.turn.index, self.block)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkLogs {
+    auto_open: Option<WorkLogTurn>,
+    pub(crate) choices: BTreeMap<WorkLogKey, WorkLogExpansion>,
+}
+
+impl WorkLogs {
+    pub(crate) fn observe_latest(&mut self, turn: WorkLogTurn, active: bool) {
+        self.auto_open = (active || self.auto_open == Some(turn)).then_some(turn);
+    }
+}
+
 const RECENT_WORK_ENTRIES: usize = 4;
 
 fn work_log_header_label(tools: usize, thoughts: usize) -> String {
@@ -750,16 +792,14 @@ fn work_log_header_label(tools: usize, thoughts: usize) -> String {
 }
 
 fn work_log_header(
+    key: WorkLogKey,
     turn: &Turn,
     range: Range<usize>,
     open: bool,
-    expand_all: bool,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let key = (turn.index, range.start);
     let active = turn.status.is_active();
-    let default_open = active || expand_all;
     let entries: Vec<_> = range.clone().filter(|&i| shows_in_detail(&turn.items[i])).collect();
     let mut tools = 0;
     let mut failed = 0;
@@ -790,9 +830,9 @@ fn work_log_header(
         summary.push(tool_view::elapsed_text(start, end));
     }
     disclosure(
-        format!("work-log-{}-{}", key.0, key.1), open, "", title, summary.join(" · "),
+        format!("work-log-{}", key.element_id()), open, "", title, summary.join(" · "),
         if failed > 0 { theme.danger } else { theme.fg[1] }, theme, cx,
-        move |root| root.toggle_work_log(key, default_open),
+        move |root| root.toggle_work_log(key, open),
     )
 }
 

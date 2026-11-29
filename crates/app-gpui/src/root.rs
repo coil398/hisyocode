@@ -387,7 +387,7 @@ pub struct RootView {
     pub last_service: Option<hisyocode_core::resident::Status>,
     pub suggestions: Vec<String>,
     pub expanded_tools: BTreeSet<(u32, usize)>,
-    work_log_expansion: BTreeMap<(u32, usize), session_list::WorkLogExpansion>,
+    work_logs: BTreeMap<ThreadKey, session_list::WorkLogs>,
     expanded_reasoning: BTreeSet<(u32, usize, bool)>,
     tool_expansion_thread: Option<ThreadKey>,
     pub pending_confirm: Option<PendingConfirm>,
@@ -647,7 +647,7 @@ impl RootView {
             last_service: None,
             suggestions: Vec::new(),
             expanded_tools: BTreeSet::new(),
-            work_log_expansion: BTreeMap::new(),
+            work_logs: BTreeMap::new(),
             expanded_reasoning: BTreeSet::new(),
             tool_expansion_thread: None,
             pending_confirm: None,
@@ -1085,7 +1085,6 @@ impl RootView {
                 self.reset_tool_expansion_for_thread();
                 self.expand_all_tools = !self.expand_all_tools;
                 self.expanded_tools.clear();
-                self.work_log_expansion.clear();
                 self.expanded_reasoning.clear();
                 self.detail_follow.keep_offset();
                 Ok(())
@@ -4188,7 +4187,6 @@ impl RootView {
             self.thread_info_chip_open = false;
             self.context_gauge_hovered = false;
             self.expanded_tools.clear();
-            self.work_log_expansion.clear();
             self.expanded_reasoning.clear();
         }
     }
@@ -4202,42 +4200,45 @@ impl RootView {
         self.detail_follow.keep_offset();
     }
 
-    pub(crate) fn toggle_work_log(&mut self, key: (u32, usize), default_open: bool) {
+    fn selected_work_logs(&self) -> Option<&session_list::WorkLogs> {
+        self.work_logs.get(&self.displayed_key()?)
+    }
+
+    pub(crate) fn toggle_work_log(&mut self, key: session_list::WorkLogKey, open: bool) {
         self.reset_tool_expansion_for_thread();
-        let tail_visible = |rows: &[session_list::TranscriptRow], session: &Session| {
-            matches!(rows.last(), Some(session_list::TranscriptRow::WorkLog { turn, range, .. })
-                if (session.turns[*turn].index, range.start) == key)
+        let Some(thread) = self.displayed_key() else { return };
+        let last_block = |rows: &[session_list::TranscriptRow]| {
+            matches!(rows.last(), Some(session_list::TranscriptRow::WorkLog { key: last, .. }) if *last == key)
         };
-        let virtualized = self.detail_list_key.is_some() && self.detail_list_key == self.displayed_key();
+        let virtualized = self.detail_list_key.as_ref() == Some(&thread);
         self.follow_work_log = if virtualized {
             let count = self.detail_list.item_count();
             let at_bottom = self.detail_list.logical_scroll_top().item_ix == count;
-            at_bottom || self.transcript_session().is_some_and(|session| {
-                tail_visible(&self.detail_rows, session) && self.detail_list.bounds_for_item(count - 1)
+            at_bottom || (last_block(&self.detail_rows) && self.detail_list.bounds_for_item(count - 1)
                     .is_some_and(|row| {
                         let viewport = self.detail_list.viewport_bounds();
                         row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
-                    })
-            })
+                    }))
         } else {
             let remaining = self.detail_scroll.offset().y + self.detail_scroll.max_offset().height;
             remaining <= px(1.) || (remaining <= crate::theme::SP_4
                 && self.transcript_session().is_some_and(|session| {
                     let rows = session_list::transcript_rows(session, self.expand_all_tools,
-                        self.transcript_hit(), &self.work_log_expansion);
-                    tail_visible(&rows, session)
+                        self.transcript_hit(), self.selected_work_logs());
+                    last_block(&rows)
                 }))
         };
-        let state = self.work_log_expansion.entry(key).or_default();
-        state.open = Some(!state.open.unwrap_or(default_open));
+        self.work_logs.entry(thread).or_default().choices.entry(key).or_default().open = Some(!open);
         if !self.follow_work_log {
             self.detail_follow.keep_offset();
         }
     }
 
-    pub(crate) fn show_all_work_log_entries(&mut self, key: (u32, usize)) {
+    pub(crate) fn show_all_work_log_entries(&mut self, key: session_list::WorkLogKey) {
         self.reset_tool_expansion_for_thread();
-        self.work_log_expansion.entry(key).or_default().show_all = true;
+        if let Some(thread) = self.displayed_key() {
+            self.work_logs.entry(thread).or_default().choices.entry(key).or_default().show_all = true;
+        }
         self.detail_follow.keep_offset();
     }
 
@@ -5198,8 +5199,18 @@ impl RootView {
         let _span = ui_diagnostics::span("render.transcript");
         let key = self.displayed_key();
         let hit = self.transcript_hit();
+        if let Some(key) = &key {
+            let latest = self.transcript_session().or_else(|| self.hermes.transcript())
+                .and_then(|session| session.turns.last())
+                .map(|turn| (session_list::WorkLogTurn::from(turn), turn.status.is_active()));
+            if let Some((turn, active)) = latest {
+                if active || self.work_logs.contains_key(key) {
+                    self.work_logs.entry(key.clone()).or_default().observe_latest(turn, active);
+                }
+            }
+        }
         let rows = self.transcript_session().map_or_else(Vec::new, |session| {
-            session_list::transcript_rows(session, self.expand_all_tools, hit, &self.work_log_expansion)
+            session_list::transcript_rows(session, self.expand_all_tools, hit, self.selected_work_logs())
         });
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .track_focus(&self.transcript_focus(cx)).tab_group()
@@ -8140,10 +8151,10 @@ mod tests {
         let row = hisyocode_core::event_replay::session_from_events(id, None, &records);
         // The saved turns are completed and collapsed. Open the largest work log
         // so the replay exercises the virtual list with actual tool and message rows.
-        let rows = session_list::transcript_rows(&row, false, None, &BTreeMap::new());
+        let rows = session_list::transcript_rows(&row, false, None, None);
         let (_, work_log) = rows.iter().filter_map(|item| match item {
-            session_list::TranscriptRow::WorkLog { turn, range, open: false } => {
-                Some((range.len(), (row.turns[*turn].index, range.start)))
+            session_list::TranscriptRow::WorkLog { key, range, open: false, .. } => {
+                Some((range.len(), *key))
             }
             _ => None,
         }).max_by_key(|(len, _)| *len).unwrap();
@@ -8535,11 +8546,120 @@ mod tests {
         wheel(cx, 3000.);
         assert!(cx.debug_bounds("transcript-latest").is_some());
         view.update(cx, |root, cx| {
-            root.toggle_work_log((0, 1), false);
+            let key = session_list::WorkLogKey::new(&root.transcript_session().unwrap().turns[0], 0);
+            root.toggle_work_log(key, false);
             cx.notify();
         });
         draw(cx);
         assert!(cx.debug_bounds("transcript-latest").is_some());
+    }
+
+    #[gpui::test]
+    fn manually_opened_work_log_survives_the_next_turn_and_replayed_prompt(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| work_log_test_root(TurnStatus::Completed));
+        draw_work_log_test(cx);
+        let header = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::default());
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
+
+        view.update(cx, |root, cx| {
+            let session = root.list.selected_session_mut().unwrap();
+            let mut replayed = session.clone();
+            replayed.turns[0].items.insert(0, TurnItem::UserMessage { text: "再読込した指示".into() });
+            replayed.turns.push(work_log_test_turn(1, TurnStatus::Running));
+            *session = replayed;
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, true]);
+        complete_work_log_test_turn(&view, cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, true]);
+    }
+
+    #[gpui::test]
+    fn manually_closed_running_work_log_stays_closed_at_completion(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| work_log_test_root(TurnStatus::Running));
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
+        let header = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::default());
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false]);
+        complete_work_log_test_turn(&view, cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false]);
+        assert_eq!(transcript_rows_height(cx), cx.debug_bounds("work-log").unwrap().size.height);
+    }
+
+    #[gpui::test]
+    fn automatically_opened_work_log_keeps_its_height_until_the_next_turn(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = work_log_test_root(TurnStatus::Running);
+            root.list.selected_session_mut().unwrap().turns[0].items.splice(0..0,
+                (0..8).map(|index| TurnItem::AssistantMessage { text: format!("発言 {index}") }));
+            root
+        });
+        cx.simulate_resize(size(px(900.), px(340.)));
+        draw_work_log_test(cx);
+        let assert_at_bottom = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |root, _| {
+                let max = root.detail_scroll.max_offset().height;
+                assert!(max > px(0.));
+                assert_eq!(root.detail_scroll.offset().y, -max);
+            });
+        };
+        let before = transcript_rows_height(cx);
+        assert!(cx.debug_bounds("work-log-more").is_some());
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
+        assert_at_bottom(cx);
+        complete_work_log_test_turn(&view, cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
+        assert_eq!(transcript_rows_height(cx), before);
+        assert_at_bottom(cx);
+        view.update(cx, |root, cx| {
+            root.list.selected_session_mut().unwrap().turns.push(work_log_test_turn(1, TurnStatus::Running));
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false, true]);
+    }
+
+    fn work_log_test_turn(index: u32, status: TurnStatus) -> Turn {
+        let mut turn = session("unused", "作業", status).turns.remove(0);
+        turn.index = index;
+        turn.started_at = Some(10 + u64::from(index));
+        turn.items = (0..7).map(|i| TurnItem::OtherTool { name: format!("ツール {i}") }).collect();
+        turn
+    }
+
+    fn work_log_test_root(status: TurnStatus) -> RootView {
+        let mut thread = session("work-log-states", "作業", status.clone());
+        thread.turns[0] = work_log_test_turn(0, status);
+        let mut root = RootView::with_sessions(vec![thread]);
+        root.list.select(0);
+        root
+    }
+
+    fn draw_work_log_test(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+    }
+
+    fn complete_work_log_test_turn(view: &gpui::Entity<RootView>, cx: &mut gpui::VisualTestContext) {
+        view.update(cx, |root, cx| {
+            let turn = root.list.selected_session_mut().unwrap().turns.last_mut().unwrap();
+            turn.status = TurnStatus::Completed;
+            turn.completed_at = Some(20);
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+    }
+
+    fn work_log_open_states(root: &RootView) -> Vec<bool> {
+        session_list::transcript_rows(root.transcript_session().unwrap(), false, None, root.selected_work_logs())
+            .iter().filter_map(|row| match row {
+                session_list::TranscriptRow::WorkLog { open, .. } => Some(*open),
+                _ => None,
+            }).collect()
     }
 
     #[gpui::test]
@@ -8564,7 +8684,7 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(transcript_rows_height(cx), cx.debug_bounds("work-log").unwrap().size.height);
+        assert!(transcript_rows_height(cx) > cx.debug_bounds("work-log").unwrap().size.height);
         view.read_with(cx, |root, _| {
             assert!(root.progress_turn().is_none());
             assert_eq!(root.expanded_reasoning.iter().map(|key| key.2).collect::<Vec<_>>(), [true]);
@@ -8594,7 +8714,7 @@ mod tests {
         assert!(cx.debug_bounds("tool-row").is_none());
         cx.simulate_keystrokes("tab enter");
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(view.read_with(cx, |root, _| root.work_log_expansion.len()), 1);
+        assert_eq!(view.read_with(cx, |root, _| root.selected_work_logs().unwrap().choices.len()), 1);
         let row = cx.debug_bounds("tool-row").unwrap();
         assert!(cx.debug_bounds("transcript-code").is_none());
 
@@ -8629,7 +8749,8 @@ mod tests {
         view.update(cx, |root, cx| {
             let turn = &mut root.list.selected_session_mut().unwrap().turns[0];
             turn.items.push(TurnItem::OtherTool { name: "latest tool".into() });
-            assert_eq!(root.work_log_expansion.get(&(turn.index, 1)).unwrap().open, Some(false));
+            let key = session_list::WorkLogKey::new(turn, 0);
+            assert_eq!(root.selected_work_logs().unwrap().choices[&key].open, Some(false));
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
@@ -8745,7 +8866,7 @@ mod tests {
             row.turns[0].items.extend((0..40).map(|index| TurnItem::OtherTool {
                 name: format!("tool {index}"),
             }));
-            let key = (row.turns[0].index, 0);
+            let key = session_list::WorkLogKey::new(&row.turns[0], 0);
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
             root.show_all_work_log_entries(key);

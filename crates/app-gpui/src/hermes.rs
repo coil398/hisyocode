@@ -857,7 +857,7 @@ impl RootView {
                 None,
                 None,
                 &self.expanded_tools,
-                &self.work_log_expansion,
+                self.selected_work_logs(),
                 &self.expanded_reasoning,
                 &self.markdown_cache,
                 cx,
