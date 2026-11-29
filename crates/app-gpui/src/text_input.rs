@@ -506,7 +506,10 @@ impl TextRows {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct TranscriptMessage(pub hisyocode_core::threads::ThreadKey, pub u32, pub usize);
+pub(crate) enum TranscriptMessage {
+    TurnItem(hisyocode_core::threads::ThreadKey, u32, usize),
+    QueueItem(hisyocode_core::threads::ThreadKey, Arc<str>),
+}
 
 struct TranscriptLayout {
     text: std::sync::Arc<str>,
@@ -634,8 +637,32 @@ impl TranscriptSpan {
         self.paint(bounds, Some(TextRows { rows, height }), window, cx);
     }
 
-    pub(crate) fn id_key(&self) -> (u32, usize) {
-        (self.message.1, self.message.2)
+    pub(crate) fn paint_single_line(
+        &self,
+        bounds: Bounds<Pixels>,
+        line: &ShapedLine,
+        visible_len: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rows = TextRows {
+            rows: vec![TextRow {
+                range: 0..visible_len,
+                origin: bounds.origin,
+                layout: RowLayout::Prose(line.clone()),
+                line_start: 0,
+                soft_end: false,
+            }],
+            height: window.line_height(),
+        };
+        self.paint(bounds, Some(rows), window, cx);
+    }
+
+    pub(crate) fn id_key(&self) -> Option<(u32, usize)> {
+        match &self.message {
+            TranscriptMessage::TurnItem(_, turn, item) => Some((*turn, *item)),
+            TranscriptMessage::QueueItem(..) => None,
+        }
     }
 
     pub(crate) fn clear_selection(&self, cx: &mut App) {

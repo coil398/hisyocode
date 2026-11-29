@@ -483,10 +483,26 @@ pub const CHAT_W: Pixels = px(760.);
 
 /// 幅を測り直して一行に収める。
 pub fn single_line(text: impl Into<SharedString>) -> Div {
-    div().min_w_0().overflow_hidden().child(SingleLine(text.into()))
+    single_line_element(text.into(), None)
 }
 
-struct SingleLine(SharedString);
+type SingleLinePaint = Box<dyn Fn(Bounds<Pixels>, &ShapedLine, usize, &mut Window, &mut App)>;
+
+pub(crate) fn single_line_with_paint(
+    text: SharedString,
+    after_paint: impl Fn(Bounds<Pixels>, &ShapedLine, usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    single_line_element(text, Some(Box::new(after_paint)))
+}
+
+fn single_line_element(text: SharedString, after_paint: Option<SingleLinePaint>) -> Div {
+    div().min_w_0().overflow_hidden().child(SingleLine { text, after_paint })
+}
+
+struct SingleLine {
+    text: SharedString,
+    after_paint: Option<SingleLinePaint>,
+}
 
 impl IntoElement for SingleLine {
     type Element = Self;
@@ -496,7 +512,7 @@ impl IntoElement for SingleLine {
 
 impl Element for SingleLine {
     type RequestLayoutState = (ShapedLine, gpui::Hsla);
-    type PrepaintState = Option<(ShapedLine, gpui::Hsla)>;
+    type PrepaintState = Option<(ShapedLine, gpui::Hsla, usize)>;
 
     fn id(&self) -> Option<ElementId> { None }
 
@@ -509,10 +525,10 @@ impl Element for SingleLine {
         window: &mut Window,
         _: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let text = if self.0.contains('\n') {
-            self.0.split_whitespace().collect::<Vec<_>>().join(" ").into()
+        let text = if self.text.contains('\n') {
+            self.text.split_whitespace().collect::<Vec<_>>().join(" ").into()
         } else {
-            self.0.clone()
+            self.text.clone()
         };
         let style = window.text_style();
         let color = style.color;
@@ -542,7 +558,7 @@ impl Element for SingleLine {
         let (line, shaped_color) = state;
         let width = bounds.size.width;
         if line.width <= width {
-            return Some((line.clone(), *shaped_color));
+            return Some((line.clone(), *shaped_color, line.len()));
         }
         // レイアウト後の実幅とフォールバック書体の字幅で省略位置を決める。
         let style = window.text_style();
@@ -559,13 +575,14 @@ impl Element for SingleLine {
             line.x_for_index(*index) <= width - suffix.width
         }).last().map_or(0, |(index, _)| index);
         while end > 0 {
-            let shortened = shape(format!("{}…", line.text[..end].trim_end()).into());
+            let prefix = line.text[..end].trim_end();
+            let shortened = shape(format!("{prefix}…").into());
             if shortened.width <= width {
-                return Some((shortened, color));
+                return Some((shortened, color, prefix.len()));
             }
             end = line.text[..end].char_indices().next_back().map_or(0, |(index, _)| index);
         }
-        Some((suffix, color))
+        Some((suffix, color, 0))
     }
 
     fn paint(
@@ -578,19 +595,25 @@ impl Element for SingleLine {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some((line, shaped_color)) = line {
+        if let Some((line, shaped_color, visible_len)) = line {
             let current = window.text_style();
-            if current.color != *shaped_color {
+            let height = window.line_height();
+            let recolored;
+            let painted = if current.color != *shaped_color {
                 let font_size = current.font_size.to_pixels(window.rem_size());
-                let recolored = window.text_system().shape_line(
+                recolored = window.text_system().shape_line(
                     line.text.clone(),
                     font_size,
                     &[current.to_run(line.text.len())],
                     None,
                 );
-                let _ = recolored.paint(bounds.origin, window.line_height(), window, cx);
+                &recolored
             } else {
-                let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+                line
+            };
+            let _ = painted.paint(bounds.origin, height, window, cx);
+            if let Some(after_paint) = &self.after_paint {
+                after_paint(bounds, painted, *visible_len, window, cx);
             }
         }
     }

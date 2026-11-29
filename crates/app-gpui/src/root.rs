@@ -5193,7 +5193,7 @@ impl RootView {
             session_list::transcript_rows(session, self.expand_all_tools, hit, &self.work_log_expansion)
         });
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
-            .track_focus(&self.transcript_focus(cx)).tab_group()
+            .tab_group()
             .flex().flex_col().flex_1().items_center().relative()
             .w_full().min_w_0().min_h_0();
 
@@ -6866,6 +6866,7 @@ impl Render for RootView {
                                 .child({
                                     let web_full = self.displaying_web_plugin() && self.file_view.is_none();
                                     div().id("conversation-content").flex().flex_col()
+                                        .track_focus(&self.transcript_focus(cx))
                                         .flex_1().min_h_0()
                                         .when(!web_full, |chat| chat.overflow_y_scroll())
                                         .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))

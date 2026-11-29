@@ -124,7 +124,7 @@ impl<'a> MarkdownView<'a> {
 
     pub(crate) fn render(&self, doc: &Document, key: (u32, usize), short: bool, cx: &mut Context<RootView>) -> Div {
         let selection = TranscriptText::new(
-            TranscriptMessage(self.thread.clone(), key.0, key.1), doc.plain.clone(), cx,
+            TranscriptMessage::TurnItem(self.thread.clone(), key.0, key.1), doc.plain.clone(), cx,
         );
         let mut blocks = self.blocks(&doc.blocks, &selection, &mut 0);
         if short {

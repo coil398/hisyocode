@@ -50,6 +50,7 @@ lucide_icons! {
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",
     CircleStop => "circle-stop",
+    Copy => "copy",
     Ellipsis => "ellipsis",
     ExternalLink => "external-link",
     Eye => "eye",
