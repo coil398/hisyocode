@@ -1268,6 +1268,17 @@ fn collect_root(root: &ScanRoot, now: u128, budget: &mut usize) -> ScannedRoot {
     result
 }
 
+pub(crate) fn transcript_path(
+    runtime: &str,
+    id: &str,
+    in_location: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let cache = cache().lock().ok()?;
+    cache.files.values().map(|file| &file.agent)
+        .find(|agent| agent.runtime == runtime && scan_session_id(agent) == id && in_location(Path::new(&agent.path)))
+        .map(|agent| PathBuf::from(&agent.path))
+}
+
 pub fn detail(id: &str) -> Option<Agent> {
     let chained = {
         let c = cache().lock().ok()?;

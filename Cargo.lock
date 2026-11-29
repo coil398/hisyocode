@@ -2656,6 +2656,8 @@ dependencies = [
  "futures-lite 2.6.1",
  "libc",
  "notify",
+ "pulldown-cmark",
+ "regex",
  "rusqlite",
  "semver",
  "serde",

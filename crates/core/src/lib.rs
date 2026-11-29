@@ -80,6 +80,7 @@ pub mod limit_actions;
 pub mod thread_ref;
 pub mod thread_details;
 pub mod session_hooks;
+pub mod session_prompts;
 pub mod project_ports;
 pub mod presets;
 pub mod file_seen;

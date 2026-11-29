@@ -1,0 +1,13 @@
+{"type":"attachment","timestamp":"2026-11-28T00:00:00Z","attachment":{"type":"hook_additional_context","hookEvent":"SessionStart","content":["startup context"]},"rendered":[{"content":"startup context"}],"renderedRole":"system"}
+{"type":"user","timestamp":"2026-11-28T00:00:02Z","message":{"role":"user","content":[{"type":"text","text":"typed question"},{"type":"text","text":"<system-reminder>Read A &amp; B</system-reminder>"}]}}
+{"type":"attachment","timestamp":"2026-11-28T00:00:02Z","attachment":{"type":"queued_command","prompt":"queued typed question"},"renderedInHumanTurn":true,"rendered":[{"content":"queued typed question"}]}
+{"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":0,"stdout":"{\"hookSpecificOutput\":{\"additionalContext\":\"before answering\",\"hookEventName\":\"UserPromptSubmit\"}}","stderr":"not injected stderr"}
+{"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":2,"outcome":"error","stdout":"blocked output"}
+{"type":"user","isMeta":true,"message":{"role":"user","content":"skill expansion"}}
+{"type":"attachment","attachment":{"type":"file","filename":"/project/notes.md"},"renderedRole":"user","rendered":[{"content":"attached notes"}]}
+{"type":"attachment","attachment":{"type":"file","filename":"/project/.env.local"},"renderedRole":"user","rendered":[{"content":"content from a credential file"}]}
+{"type":"user","toolUseResult":{},"message":{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"tool output <system_reminder>nested reminder</system_reminder>"}]}]}}
+{"type":"user","timestamp":"2026-11-28T00:01:00Z","message":{"role":"user","content":"A turn without injections"}}
+{"type":"user","timestamp":"2026-11-28T00:02:00Z","message":{"role":"user","content":"<command-name>/guide</command-name>\n<command-args>typed arguments</command-args>"}}
+{"type":"attachment","attachment":{"type":"prompt_snapshot","systemPrompt":["CLI system prompt","Authorization: Bearer synthetic_token_123456"]}}
+{"type":"user","message":{"role":"user","content":"<system-reminder>before following up</system-reminder>"}}

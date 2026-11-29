@@ -402,7 +402,7 @@ pub(crate) fn native_turns(
     cwd: &std::path::Path,
     native_id: &str,
 ) -> Result<Vec<NativeTurn>, String> {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
 
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できない".into());
@@ -424,19 +424,32 @@ pub(crate) fn native_turns(
     };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
-    let project: String = normalized.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let filename = format!("{native_id}.jsonl");
-    let expected = projects.join(project).join(&filename);
-    let file = std::fs::File::open(expected).or_else(|error| {
-        let found = std::fs::read_dir(&projects)?.filter_map(Result::ok)
-            .map(|entry| entry.path().join(&filename))
-            .find(|path| path.is_file());
-        std::fs::File::open(found.ok_or(error)?)
-    }).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
+    let path = transcript_path(&projects, Some(&normalized), native_id)
+        .ok_or_else(|| "Claude の会話ファイルが見つからない".to_owned())?;
+    let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
+    read_native_turns(BufReader::new(file))
+}
+
+pub(crate) fn transcript_path(projects: &std::path::Path, cwd: Option<&str>, id: &str) -> Option<PathBuf> {
+    uuid::Uuid::parse_str(id).ok()?;
+    let filename = format!("{id}.jsonl");
+    if let Some(cwd) = cwd {
+        let project: String = cwd.chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let path = projects.join(project).join(&filename);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    std::fs::read_dir(projects).ok()?.filter_map(Result::ok)
+        .map(|entry| entry.path().join(&filename))
+        .find(|path| path.is_file())
+}
+
+fn read_native_turns(reader: impl std::io::BufRead) -> Result<Vec<NativeTurn>, String> {
     let mut turns = Vec::new();
     let mut assistant = None;
-    for line in BufReader::new(file).lines() {
+    for line in reader.lines() {
         let line = line.map_err(|err| err.to_string())?;
         let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
         if record["isSidechain"] == true || record["isMeta"] == true {
