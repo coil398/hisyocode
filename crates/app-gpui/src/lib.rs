@@ -2,6 +2,10 @@
 #[path = "../../test_home.rs"]
 mod test_home;
 
+#[cfg(test)]
+#[path = "../../../third_party/gpui/src/platform/windows/ime_composition.rs"]
+mod windows_ime_composition;
+
 pub mod composer;
 #[cfg(any(windows, test))]
 mod windows_clipboard;

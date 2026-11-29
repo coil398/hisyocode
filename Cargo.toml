@@ -24,4 +24,5 @@ debug = "line-tables-only"
 debug = false
 
 [patch.crates-io]
+gpui = { path = "third_party/gpui" }
 xattr = { path = "third_party/xattr" }
