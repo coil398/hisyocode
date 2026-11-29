@@ -7178,6 +7178,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.refresh_live(cx);
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
+                root.refresh_limits(cx);
                 if root.usage_page.open && !root.settings.open && ticks % 2 == 0 {
                     root.refresh_usage(cx);
                     cx.notify();

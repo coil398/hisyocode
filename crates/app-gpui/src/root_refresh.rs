@@ -841,6 +841,7 @@ impl RootView {
 
     pub(super) fn start_desktop_services(&mut self, cx: &mut Context<Self>) {
         self.live = LivePanel::desktop();
+        self.start_limit_refresh();
         let client = self.live.client();
         let home = self
             .term_base

@@ -341,29 +341,25 @@ pub fn day_label(index: i64) -> String {
 pub struct LimitDisplay {
     pub used_percent: f32,
     pub percent: String,
-    pub reset: String,
+    pub reset: Option<String>,
 }
 
 pub fn limit_display(window: &RateWindow, now_ms: Timestamp) -> LimitDisplay {
     let used_percent = window.used_percent.max(0.);
-    let reset = match window.resets_at_ms {
-        None => "リセット不明".to_string(),
-        Some(at) if at <= now_ms => "更新待ち".to_string(),
-        Some(at) => {
-            let minutes = (at - now_ms).div_ceil(60_000);
-            let hours = minutes / 60;
-            let remaining = if hours >= 24 {
-                format!("{}日 {}時間", hours / 24, hours % 24)
-            } else if hours > 0 {
-                format!("{hours}時間 {}分", minutes % 60)
-            } else if at - now_ms < 60_000 {
-                "1分未満".to_string()
-            } else {
-                format!("{minutes}分")
-            };
-            format!("あと {remaining}")
-        }
-    };
+    let reset = window.resets_at_ms.filter(|&at| at > now_ms).map(|at| {
+        let minutes = (at - now_ms).div_ceil(60_000);
+        let hours = minutes / 60;
+        let remaining = if hours >= 24 {
+            format!("{}日 {}時間", hours / 24, hours % 24)
+        } else if hours > 0 {
+            format!("{hours}時間 {}分", minutes % 60)
+        } else if at - now_ms < 60_000 {
+            "1分未満".to_string()
+        } else {
+            format!("{minutes}分")
+        };
+        format!("あと {remaining}")
+    });
     LimitDisplay {
         used_percent,
         percent: usage::format_percent(f64::from(used_percent) / 100.0, 1),
