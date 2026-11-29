@@ -546,7 +546,7 @@ pub(crate) fn permission_description(mode: &PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Supervised => "編集もコマンドも毎回確認",
         PermissionMode::AutoEdits => "ファイルの編集は自動、コマンドは確認",
-        PermissionMode::Auto => "編集と安全なコマンドは自動で進める",
+        PermissionMode::Auto => "危ない操作だけ確認し、ほかは自動で進める",
         PermissionMode::FullAccess => "すべての操作を確認なしで実行",
     }
 }
@@ -555,7 +555,7 @@ pub fn permission_label(mode: &PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Supervised => "毎回確認",
         PermissionMode::AutoEdits => "編集のみ自動",
-        PermissionMode::Auto => "フォルダ内自動",
+        PermissionMode::Auto => "自動判定",
         PermissionMode::FullAccess => "確認なし",
     }
 }

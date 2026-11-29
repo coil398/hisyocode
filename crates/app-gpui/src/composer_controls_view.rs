@@ -602,7 +602,8 @@ impl RootView {
                                 row.bg(gpui::rgba(0x0000_0000))
                                     .text_color(rgb(theme.fg[1]))
                             })
-                            .child(crate::theme::single_line(label.to_owned()))
+                            // 文字の大きさはラベルに付ける。hover の文字色指定で行の文字設定が外れても崩れない。
+                            .child(crate::theme::single_line(label.to_owned()).text_size(crate::theme::TEXT_XS))
                             .when(can_change, |row| {
                                 row.cursor_pointer()
                                     .hover(|style| {
