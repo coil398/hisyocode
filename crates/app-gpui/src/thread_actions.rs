@@ -161,7 +161,7 @@ impl RootView {
     pub(super) fn show_sidebar_context(&mut self, target: SidebarContext, position: Point<Pixels>) {
         self.thread_actions_open = false;
         self.thread_submenu = None;
-        self.link_menu = None;
+        self.context_menu = None;
         self.composer_menu = None;
         self.project_git.picker = false;
         self.close_thread_info();

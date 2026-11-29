@@ -183,16 +183,12 @@ fn shape(
 }
 
 pub(crate) type OpenLink = Rc<dyn Fn(&Target, &mut Window, &mut App)>;
-pub(crate) type ContextLink =
-    Rc<dyn Fn(&Target, &str, gpui::Point<Pixels>, &mut Window, &mut App)>;
-pub(crate) type BuildLinkDrag = Rc<dyn Fn(&Target, &str) -> crate::root::DragLink>;
 
 pub(crate) struct RichText {
     pub line: Arc<Line>,
-    pub span: crate::root::TranscriptSpan,
     pub open: OpenLink,
-    pub context: ContextLink,
-    pub drag: BuildLinkDrag,
+    pub links: Vec<crate::root::LinkItem>,
+    pub code: Option<Arc<str>>,
     pub mono: SharedString,
     pub theme: Theme,
 }
@@ -201,17 +197,23 @@ pub(crate) struct Prose {
     text: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     rich: Option<RichText>,
+    span: Option<crate::root::SelectableSpan>,
 }
 
 impl Prose {
     pub(crate) fn new(text: &str, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
-        Self { text: if text.is_empty() { " ".into() } else { text.to_owned().into() }, highlights, rich: None }
+        Self { text: if text.is_empty() { " ".into() } else { text.to_owned().into() }, highlights, rich: None, span: None }
     }
 
-    pub(crate) fn rich(rich: RichText, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
-        let mut prose = Self::new(&rich.line.text, highlights);
+    pub(crate) fn rich(rich: RichText, span: crate::root::SelectableSpan, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Self {
+        let mut prose = Self::new(&rich.line.text, highlights).selectable(span);
         prose.rich = Some(rich);
         prose
+    }
+
+    pub(crate) fn selectable(mut self, span: crate::root::SelectableSpan) -> Self {
+        self.span = Some(span);
+        self
     }
 
     fn runs(&self, base: &TextStyle) -> Vec<TextRun> {
@@ -364,7 +366,8 @@ impl Element for Prose {
         let mut links = Vec::new();
         let mut link_ranges = rich.line.links.iter().enumerate().peekable();
         let mut start = 0;
-        let (turn, item) = rich.span.id_key()?;
+        let span = self.span.as_ref()?;
+        let (turn, item) = span.id_key()?;
         let line_offset = rich.line.offset;
         for (index, line) in state.lines.borrow().iter().enumerate() {
             let end = start + line.len();
@@ -376,14 +379,13 @@ impl Element for Prose {
                 let link_bounds = Bounds::new(point(bounds.origin.x + x, y), size(right - x, height));
                 if clip.intersects(&link_bounds) {
                     let target = target.clone();
-                    let authored = rich.line.text.get(range.clone()).unwrap_or_default().to_owned();
                     let open = rich.open.clone();
-                    let context = rich.context.clone();
-                    let span = rich.span.clone();
-                    let ctx_target = target.clone();
-                    let ctx_label = authored.clone();
-                    let drag_item = (rich.drag)(&target, &authored);
+                    let link = rich.links[*link_index].clone();
+                    let drag_item = link.drag();
+                    let code = rich.code.clone();
+                    let span = span.clone();
                     let drag_span = span.clone();
+                    let menu_span = span.clone();
                     let mut overlay = div()
                         .id(SharedString::from(format!(
                             "inline-link-{turn}-{item}-{line_offset}-{link_index}-{index}"
@@ -395,8 +397,7 @@ impl Element for Prose {
                         .on_mouse_down(
                             gpui::MouseButton::Right,
                             move |event: &gpui::MouseDownEvent, window, cx| {
-                                context(&ctx_target, &ctx_label, event.position, window, cx);
-                                cx.stop_propagation();
+                                menu_span.open_link_menu(event.position, link.clone(), code.clone(), window, cx);
                             },
                         )
                         .on_drag(drag_item, move |drag, _, _, cx| {
@@ -463,8 +464,10 @@ impl Element for Prose {
             }
             start = end;
         }
+        if let Some(span) = &self.span {
+            span.paint_prose(bounds, &lines, height, window, cx);
+        }
         if let Some(interaction) = interaction {
-            self.rich.as_ref().unwrap().span.paint_prose(bounds, &lines, height, window, cx);
             for overlay in &mut interaction.links {
                 overlay.paint(window, cx);
             }

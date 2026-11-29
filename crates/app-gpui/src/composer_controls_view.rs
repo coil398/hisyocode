@@ -1354,6 +1354,7 @@ impl RootView {
     pub(crate) fn render_fresh_chat(
         &self,
         composer: impl IntoElement,
+        readonly_focus: &gpui::FocusHandle,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1380,7 +1381,7 @@ impl RootView {
                 .when(!file_open, |header| header.absolute().top(px(14.)).right(crate::theme::SP_4))
                 .child(self.render_terminal_toggle(cx))
                 .child(self.render_right_panel_toggle(cx)))
-            .when(file_open, |chat| chat.child(self.render_file_view(cx)))
+            .when(file_open, |chat| chat.track_focus(readonly_focus).child(self.render_file_view(cx)))
             .when(!file_open, |chat| chat.child(
                 div().id("fresh-hero").flex().flex_col().min_h_0().w_full().justify_center().items_center().flex_1()
                     .overflow_hidden().child(heading().text_center())

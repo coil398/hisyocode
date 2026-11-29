@@ -6,7 +6,7 @@ use gpui::{
 };
 use hisyocode_core::{queue::QueueItem, threads::ThreadKey};
 
-use super::{RootView, Theme, TranscriptMessage, TranscriptText};
+use super::{RootView, SelectableText, TextRegion, Theme};
 use crate::{theme, ui};
 
 impl RootView {
@@ -128,12 +128,9 @@ impl RootView {
         let sending = self.refresh.queue_sending_id() == Some(id.as_ref());
         let editing = editing == Some(&id);
         let preview: Arc<str> = RootView::one_line(&item.text, 160).into();
-        let selection = TranscriptText::new(
-            TranscriptMessage::QueueItem(key.clone(), id.clone()),
-            preview.clone(),
-            cx,
-        );
-        let span = selection.span(0..preview.len());
+        let region = TextRegion::Queue(key.clone(), id.clone());
+        let preview_selection = SelectableText::new(region.clone(), preview.clone(), None, cx);
+        let span = preview_selection.span(0..preview.len());
         let preview = theme::single_line_with_paint(
             preview.into(),
             move |bounds, line, visible_len, window, cx| {
@@ -169,7 +166,8 @@ impl RootView {
                 }
             }
         }));
-        div()
+        let selection = SelectableText::new(region, item.text.as_str().into(), None, cx);
+        let row = div()
             .id(row_group.clone())
             .group(row_group.clone())
             .debug_selector(|| "queue-row".into())
@@ -192,8 +190,8 @@ impl RootView {
                 )
             })
             .child(
-                selection
-                    .wrap(preview, cx)
+                selection.span(0..item.text.len()).atom(preview_selection
+                    .refresh_on_paint(preview_selection.wrap(preview, cx)))
                     .id("queue-preview")
                     .debug_selector(move || row_group_name.to_string().into())
                     .flex_1(),
@@ -205,7 +203,8 @@ impl RootView {
                         .text_color(rgb(theme.fg[2]))
                         .child(format!("画像 {image_count} 枚")),
                 )
-            })
+            });
+        selection.with_context_menu(row, None)
             .when(sending, |row| row.child("送信中…"))
             .child(
                 div()

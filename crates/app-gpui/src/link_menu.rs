@@ -1,6 +1,6 @@
-//! リンク共通の右クリックメニューと入力欄へのドラッグ＆ドロップ。
+//! テキストとリンクの右クリックメニュー。
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use gpui::prelude::*;
 use gpui::{
@@ -9,12 +9,15 @@ use gpui::{
 };
 use hisyocode_core::agent::location::Location;
 
-use super::{RootView, Theme};
+use super::text_input::EditMenuAction;
+use super::{InputField, RootView, Theme};
 use crate::theme::single_line;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LinkKind {
-    Web { url: String },
+    Web {
+        url: String,
+    },
     File {
         path: String,
         line: Option<usize>,
@@ -130,10 +133,18 @@ impl Render for DragLink {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct LinkContextMenu {
-    pub(super) item: LinkItem,
-    pub(super) position: Point<Pixels>,
+pub(super) enum MenuTarget {
+    Input(InputField),
+    ReadOnly {
+        link: Option<LinkItem>,
+        code: Option<Arc<str>>,
+    },
+    Link(LinkItem),
+}
+
+pub(super) struct ContextMenu {
+    pub(super) target: MenuTarget,
+    position: Point<Pixels>,
 }
 
 /// 任意の要素にリンク用右クリックメニューと入力欄へのドラッグ操作を付与する。
@@ -150,14 +161,14 @@ pub(super) fn with_link_actions(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |root, event: &MouseDownEvent, _, cx| {
-                root.open_link_menu(menu_item.clone(), event.position);
+                root.open_context_menu(MenuTarget::Link(menu_item.clone()), event.position);
                 cx.stop_propagation();
                 cx.notify();
             }),
         )
         .on_drag(drag, move |drag, _, _, cx| {
             entity.update(cx, |root, cx| {
-                root.link_menu = None;
+                root.context_menu = None;
                 if close_thread_info_on_drag {
                     root.close_thread_info();
                 }
@@ -168,10 +179,9 @@ pub(super) fn with_link_actions(
 }
 
 impl RootView {
-    pub(crate) fn open_link_menu(&mut self, item: LinkItem, position: Point<Pixels>) {
-        self.clear_text_edit_menu();
+    pub(super) fn open_context_menu(&mut self, target: MenuTarget, position: Point<Pixels>) {
         self.sidebar_context = None;
-        self.link_menu = Some(LinkContextMenu { item, position });
+        self.context_menu = Some(ContextMenu { target, position });
     }
 
     pub(crate) fn insert_link_to_composer(
@@ -184,10 +194,15 @@ impl RootView {
             self.leave_plugin();
         }
         self.close_thread_info();
-        self.link_menu = None;
+        self.context_menu = None;
         self.insert_chip(text);
         self.request_reveal_caret();
         self.ensure_focus(cx).focus(window);
+    }
+
+    pub(crate) fn copy_transcript_code(&mut self, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.fill.note("コードをコピー");
     }
 
     fn open_link_item(&mut self, item: &LinkItem) -> Result<(), String> {
@@ -206,117 +221,127 @@ impl RootView {
         }
     }
 
-    pub(super) fn render_link_context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let menu = self.link_menu.as_ref()?;
+    pub(super) fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use EditMenuAction::{Copy, Cut, Paste, SelectAll};
+
+        let menu = self.context_menu.as_ref()?;
         let theme = Theme::current();
-        let item = &menu.item;
-        let is_web = item.is_web();
-
-        let open_item = item.clone();
-        let can_open = item.can_open();
-        let open_row = menu_action_row(
-            "link-menu-open",
-            if is_web {
-                "ブラウザで開く".into()
-            } else {
-                "ファイルを開く".into()
-            },
-            can_open,
-            theme,
-        )
-        .when(can_open, |row| {
-            row.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                root.link_menu = None;
-                root.last_error = root.open_link_item(&open_item).err();
-                cx.stop_propagation();
-                cx.notify();
-            }))
-        });
-
-        let copy_text = item.text.clone();
-        let can_copy = !copy_text.is_empty();
-        let copy_note = if is_web {
-            "URL をコピーした"
-        } else {
-            "パスをコピーした"
+        let mut rows = Vec::new();
+        let mut add = |id, label, enabled, action| {
+            rows.push(menu_action_row(id, label, enabled, action, theme, cx));
         };
-        let copy_row = menu_action_row(
-            "link-menu-copy",
-            if is_web {
-                "URL をコピー".into()
+        let link = match &menu.target {
+            MenuTarget::Input(field) => {
+                let field = *field;
+                let selected = self.has_input_selection(field);
+                for (id, label, action, enabled) in [
+                    ("text-menu-cut", "切り取り", Cut, selected),
+                    ("text-menu-copy", "コピー", Copy, selected),
+                    ("text-menu-paste", "貼り付け", Paste, true),
+                    ("text-menu-select-all", "すべて選択", SelectAll, true),
+                ] {
+                    add(id, label.into(), enabled, MenuAction::Edit(field, action));
+                }
+                None
+            }
+            MenuTarget::ReadOnly { link, code } => {
+                let markdown = self.message_markdown();
+                let selected = self.has_readonly_selection();
+                if selected || markdown.is_none() {
+                    add(
+                        "text-menu-copy",
+                        "コピー".into(),
+                        selected,
+                        MenuAction::CopySelection,
+                    );
+                }
+                if selected && markdown.is_some() {
+                    add(
+                        "text-menu-cite",
+                        "入力欄に引用".into(),
+                        true,
+                        MenuAction::CiteSelection,
+                    );
+                }
+                add(
+                    "text-menu-select-all",
+                    "すべて選択".into(),
+                    true,
+                    MenuAction::SelectAll,
+                );
+                if let Some(markdown) = markdown {
+                    add(
+                        "text-menu-copy-message",
+                        "メッセージをコピー".into(),
+                        true,
+                        MenuAction::CopyText(markdown),
+                    );
+                }
+                if let Some(code) = code {
+                    add(
+                        "text-menu-copy-code",
+                        "コードをコピー".into(),
+                        true,
+                        MenuAction::CopyCode(code.clone()),
+                    );
+                }
+                link.as_ref()
+            }
+            MenuTarget::Link(link) => Some(link),
+        };
+        if let Some(link) = link {
+            let (open, copy, note) = if link.is_web() {
+                ("ブラウザで開く", "URL をコピー", "URL をコピーした")
             } else {
-                "パスをコピー".into()
-            },
-            can_copy,
-            theme,
-        )
-        .when(can_copy, |row| {
-            row.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                root.link_menu = None;
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                root.fill.note(copy_note);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-        });
+                ("ファイルを開く", "パスをコピー", "パスをコピーした")
+            };
+            add(
+                "link-menu-open",
+                open.into(),
+                link.can_open(),
+                MenuAction::OpenLink(link.clone()),
+            );
+            let has_text = !link.text.is_empty();
+            add(
+                "link-menu-copy",
+                copy.into(),
+                has_text,
+                MenuAction::CopyLink(link.text.clone(), note.into()),
+            );
+            if let Some(reference) = &link.reference {
+                add(
+                    "link-menu-copy-ref",
+                    format!("{reference} をコピー"),
+                    true,
+                    MenuAction::CopyLink(reference.clone(), format!("{reference} をコピーした")),
+                );
+            }
+            add(
+                "link-menu-insert",
+                "入力欄に追加".into(),
+                has_text,
+                MenuAction::InsertLink(link.text.clone()),
+            );
+        }
 
-        let ref_row = item.reference.as_ref().map(|ref_text| {
-            let copied = ref_text.clone();
-            let note = format!("{copied} をコピーした");
-            menu_action_row("link-menu-copy-ref", format!("{copied} をコピー"), true, theme)
-                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.link_menu = None;
-                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                    root.fill.note(&note);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-        });
-
-        let insert_text = item.text.clone();
-        let can_insert = !insert_text.is_empty();
-        let insert_row = menu_action_row(
-            "link-menu-insert",
-            "入力欄に追加".into(),
-            can_insert,
-            theme,
-        )
-        .when(can_insert, |row| {
-            row.on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                root.insert_link_to_composer(&insert_text, window, cx);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-        });
-
-        let mut surface = div()
-            .id("link-context-menu")
-            .debug_selector(|| "link-context-menu".into())
-            .occlude()
+        let surface = crate::ui::popover_surface(theme)
+            .id("text-context-menu")
+            .debug_selector(|| "text-context-menu".into())
             .min_w(px(172.))
             .p_1()
             .rounded(crate::theme::R_SM)
-            .border_1()
-            .border_color(rgb(theme.line_strong))
-            .bg(rgb(theme.card))
             .text_size(crate::theme::TEXT_SM)
             .on_mouse_down_out(cx.listener(|root, _, _, cx| {
-                root.link_menu = None;
+                root.context_menu = None;
                 cx.notify();
             }))
-            .child(open_row)
-            .child(copy_row);
-        if let Some(ref_row) = ref_row {
-            surface = surface.child(ref_row);
-        }
-        surface = surface.child(insert_row);
-
+            .children(rows);
         Some(
             deferred(
                 anchored()
                     .anchor(Corner::TopLeft)
                     .position(menu.position)
-                    .snap_to_window_with_margin(px(8.))
+                    .snap_to_window_with_margin(px(4.))
                     .child(surface),
             )
             .with_priority(10),
@@ -324,11 +349,58 @@ impl RootView {
     }
 }
 
+enum MenuAction {
+    Edit(InputField, EditMenuAction),
+    CopySelection,
+    CiteSelection,
+    SelectAll,
+    CopyText(Arc<str>),
+    CopyCode(Arc<str>),
+    OpenLink(LinkItem),
+    CopyLink(String, String),
+    InsertLink(String),
+}
+
+impl MenuAction {
+    fn run(&self, root: &mut RootView, window: &mut Window, cx: &mut Context<RootView>) {
+        match self {
+            Self::Edit(field, action) => root.text_edit_action(*field, *action, cx),
+            Self::CopySelection => {
+                if let Some(text) = root.selected_readonly_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            Self::CiteSelection => {
+                if let Some(text) = root.selected_readonly_text() {
+                    root.clear_readonly_selection();
+                    root.composer.cite(&text);
+                    root.focus_composer();
+                    root.request_reveal_caret();
+                    root.ensure_focus(cx).focus(window);
+                }
+            }
+            Self::SelectAll => root.select_all_readonly(),
+            Self::CopyText(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()))
+            }
+            Self::CopyCode(text) => root.copy_transcript_code(text, cx),
+            Self::OpenLink(link) => root.last_error = root.open_link_item(link).err(),
+            Self::CopyLink(text, note) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                root.fill.note(note);
+            }
+            Self::InsertLink(text) => root.insert_link_to_composer(text, window, cx),
+        }
+    }
+}
+
 fn menu_action_row(
     id: &'static str,
     label: String,
     enabled: bool,
+    action: MenuAction,
     theme: Theme,
+    cx: &mut Context<RootView>,
 ) -> Stateful<gpui::Div> {
     div()
         .id(id)
@@ -337,10 +409,17 @@ fn menu_action_row(
         .py_1()
         .rounded(crate::theme::R_SM)
         .text_color(rgb(if enabled { theme.fg[0] } else { theme.fg[2] }))
-        .when(enabled, |row| {
-            row.cursor_pointer().hover(|style| style.bg(rgb(theme.bg[2])))
-        })
         .child(label)
+        .when(enabled, |row| {
+            row.cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.bg[2])))
+                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                    root.context_menu = None;
+                    action.run(root, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+        })
 }
 
 #[cfg(test)]
@@ -350,15 +429,218 @@ mod tests {
     use crate::root::Focus;
     use hisyocode_core::session::{TurnItem, TurnStatus};
 
+    fn draw(cx: &mut gpui::VisualTestContext) {
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+    }
+
+    fn right_click(cx: &mut gpui::VisualTestContext, at: Point<Pixels>) {
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(at, MouseButton::Right, gpui::Modifiers::default());
+        draw(cx);
+    }
+
+    fn choose(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        draw(cx);
+    }
+
+    fn assert_clipboard(cx: &mut gpui::VisualTestContext, expected: &str) {
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(expected)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn transcript_context_menu_copies_and_quotes_the_selection(cx: &mut gpui::TestAppContext) {
+        const MESSAGE: &str = "**alpha** beta";
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session =
+                crate::root::tests::session("selection-menu", "Selection", TurnStatus::Completed);
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: MESSAGE.into(),
+            });
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        draw(cx);
+        let line = cx.debug_bounds("transcript-prose-line").unwrap();
+        let at = gpui::point(line.left() + px(10.), line.center().y);
+        cx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        cx.simulate_event(MouseDownEvent {
+            position: at,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::default());
+        draw(cx);
+
+        right_click(cx, at);
+        assert_eq!(cx.debug_bounds("text-context-menu").unwrap().origin, at);
+        assert!(cx.debug_bounds("text-menu-copy").is_some());
+        choose(cx, "text-menu-copy");
+        assert_clipboard(cx, "alpha");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes("ctrl-c");
+        assert_clipboard(cx, "alpha");
+
+        for key in ["shift-f10", "menu"] {
+            cx.simulate_keystrokes(key);
+            draw(cx);
+            assert!(
+                view.read_with(cx, |root, _| root.context_menu.is_some()),
+                "{key}"
+            );
+            let menu = cx.debug_bounds("text-context-menu").expect(key);
+            assert!(menu.top() >= line.bottom() && menu.left() >= at.x);
+            assert!(cx.debug_bounds("text-menu-cite").is_some());
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            assert!(
+                view.read_with(cx, |root, _| root.context_menu.is_none()),
+                "{key}"
+            );
+        }
+
+        right_click(cx, at);
+        choose(cx, "text-menu-cite");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "> alpha\n\n");
+            assert_eq!(root.focus, Focus::Composer);
+        });
+
+        right_click(cx, at);
+        assert!(view.read_with(cx, |root, _| !root.has_readonly_selection()));
+        choose(cx, "text-menu-copy-message");
+        assert_clipboard(cx, MESSAGE);
+        right_click(cx, at);
+        choose(cx, "text-menu-select-all");
+        cx.simulate_keystrokes("ctrl-c");
+        assert_clipboard(cx, "alpha beta\n");
+    }
+
+    #[gpui::test]
+    fn composer_context_menu_pastes_at_the_caret(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        draw(cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("貼り付ける文".into())));
+        let at = cx.debug_bounds("composer").unwrap().center();
+        right_click(cx, at);
+        let menu = cx.debug_bounds("text-context-menu").unwrap();
+        assert!(menu.top() >= px(0.) && menu.bottom() <= px(720.));
+        assert!(menu.left() >= px(0.) && menu.right() <= px(960.));
+        choose(cx, "text-menu-paste");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "貼り付ける文")
+        });
+    }
+
+    #[gpui::test]
+    fn palette_text_input_uses_the_shared_menu(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-k");
+        draw(cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("設定".into())));
+        cx.simulate_keystrokes("menu");
+        draw(cx);
+        choose(cx, "text-menu-paste");
+        view.read_with(cx, |root, _| assert_eq!(root.palette.query, "設定"));
+
+        cx.simulate_keystrokes("shift-f10");
+        draw(cx);
+        choose(cx, "text-menu-select-all");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes("menu");
+        draw(cx);
+        choose(cx, "text-menu-cut");
+        assert_clipboard(cx, "設定");
+        view.read_with(cx, |root, _| {
+            assert!(root.palette.query.is_empty());
+            assert!(root.composer.draft.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn readonly_context_menu_copies_queue_thread_info_and_file_text(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::threads::ThreadKey;
+
+        let path =
+            std::env::temp_dir().join(format!("hisyocode-context-menu-{}.rs", std::process::id()));
+        let source = "fn main() {\n\tprintln!(\"日本語\");\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let cwd = std::env::temp_dir().join("context-menu-project");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut session =
+                crate::root::tests::session("readonly-menu", "Readonly", TurnStatus::Running);
+            session.cwd = Some(cwd.clone());
+            let key = ThreadKey::of(&session);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root.queue
+                .enqueue(key.clone(), "first line\nsecond line", 1)
+                .unwrap();
+            root.queue.hold(&key);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(720.)));
+        draw(cx);
+
+        let row = cx.debug_bounds("queue-row").unwrap().center();
+        right_click(cx, row);
+        choose(cx, "text-menu-copy");
+        assert_clipboard(cx, "first line\nsecond line");
+
+        choose(cx, "thread-info");
+        let chip = cx
+            .debug_bounds("chip-cwd-context-menu-project")
+            .unwrap()
+            .center();
+        right_click(cx, chip);
+        choose(cx, "text-menu-copy");
+        assert_clipboard(cx, cwd.to_str().unwrap());
+        assert!(view.read_with(cx, |root, _| root.thread_info_open));
+        cx.simulate_keystrokes("escape");
+
+        view.update(cx, |root, cx| {
+            root.load_file_view(&path).unwrap();
+            cx.notify();
+        });
+        std::fs::remove_file(path).unwrap();
+        draw(cx);
+        let body = cx.debug_bounds("file-preview-text").unwrap().center();
+        right_click(cx, body);
+        choose(cx, "text-menu-select-all");
+        cx.simulate_keystrokes("ctrl-c");
+        assert_clipboard(cx, source);
+        right_click(cx, body);
+        choose(cx, "text-menu-copy");
+        assert_clipboard(cx, source);
+    }
+
     #[gpui::test]
     fn transcript_and_browser_links_support_right_click_and_drag_to_composer(
         cx: &mut gpui::TestAppContext,
     ) {
-        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut session = crate::root::tests::session("links-1", "リンク確認", TurnStatus::Completed);
+            let mut session =
+                crate::root::tests::session("links-1", "リンク確認", TurnStatus::Completed);
             session.turns[0].items.push(TurnItem::AssistantMessage {
                 text: "参考 [公式](https://example.com/docs)".into(),
+            });
+            session.turns[0].items.push(TurnItem::AssistantMessage {
+                text: "```sh\necho value\n```".into(),
             });
             let mut root = RootView::with_sessions(vec![session]);
             root.list.select(0);
@@ -366,23 +648,6 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(1200.), px(760.)));
         draw(cx);
-
-        let right_click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
-            let pos = cx.debug_bounds(selector).expect(selector).center();
-            cx.simulate_event(MouseDownEvent {
-                position: pos,
-                button: MouseButton::Right,
-                click_count: 1,
-                ..Default::default()
-            });
-            cx.simulate_event(gpui::MouseUpEvent {
-                position: pos,
-                button: MouseButton::Right,
-                click_count: 1,
-                ..Default::default()
-            });
-            draw(cx);
-        };
 
         let drag_to_composer = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
             let start = cx.debug_bounds(selector).expect(selector).center();
@@ -415,19 +680,37 @@ mod tests {
             draw(cx);
         };
 
-        right_click(cx, "transcript-link");
-        assert!(cx.debug_bounds("link-context-menu").is_some());
+        let link = cx.debug_bounds("transcript-link").unwrap().center();
+        right_click(cx, link);
+        cx.simulate_keystrokes("escape shift-f10");
+        draw(cx);
+        assert!(cx.debug_bounds("link-menu-open").is_some());
+        assert!(cx.debug_bounds("link-menu-copy").is_some());
+        choose(cx, "text-menu-select-all");
+        right_click(cx, link);
+        assert!(cx.debug_bounds("text-context-menu").is_some());
+        assert!(cx.debug_bounds("text-menu-copy").is_some());
+        assert!(cx.debug_bounds("text-menu-cite").is_some());
         assert!(cx.debug_bounds("link-menu-open").is_some());
         assert!(cx.debug_bounds("link-menu-copy").is_some());
         assert!(cx.debug_bounds("link-menu-copy-ref").is_none());
+        assert!(cx.debug_bounds("text-menu-select-all").is_some());
+        assert!(cx.debug_bounds("text-menu-copy-message").is_some());
         let insert_btn = cx.debug_bounds("link-menu-insert").unwrap().center();
         cx.simulate_click(insert_btn, gpui::Modifiers::default());
         draw(cx);
         view.read_with(cx, |root, _| {
             assert_eq!(root.composer.draft, "https://example.com/docs");
-            assert!(root.link_menu.is_none());
+            assert!(root.context_menu.is_none());
             assert_eq!(root.focus, Focus::Composer);
         });
+
+        let code = cx.debug_bounds("transcript-code-text").unwrap().center();
+        right_click(cx, code);
+        cx.simulate_keystrokes("escape menu");
+        draw(cx);
+        choose(cx, "text-menu-copy-code");
+        assert_clipboard(cx, "echo value\n");
 
         view.update(cx, |root, cx| {
             root.composer.set_draft("");
@@ -447,14 +730,17 @@ mod tests {
         });
         draw(cx);
 
-        right_click(cx, "browser-thread-url-0");
-        assert!(cx.debug_bounds("link-context-menu").is_some());
+        let link = cx.debug_bounds("browser-thread-url-0").unwrap().center();
+        right_click(cx, link);
+        assert!(cx.debug_bounds("text-context-menu").is_some());
         let copy_btn = cx.debug_bounds("link-menu-copy").unwrap().center();
         cx.simulate_click(copy_btn, gpui::Modifiers::default());
         draw(cx);
         cx.update(|_, cx| {
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
                 Some("https://example.com/docs")
             );
         });

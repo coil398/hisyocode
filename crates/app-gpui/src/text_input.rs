@@ -5,14 +5,16 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    anchored, canvas, deferred, div, fill, point, px, rgb, rgba, size, Bounds, ClipboardItem,
-    App, Context, Corner, DispatchPhase, Div, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, HighlightStyle,
+    canvas, div, fill, point, px, rgb, rgba, size, Bounds, ClipboardItem,
+    App, Context, DispatchPhase, Div, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, HighlightStyle,
     LineLayout, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
     ShapedLine, SharedString, Stateful, StyledText, Task, TextLayout, TextStyle, UTF16Selection, UnderlineStyle, WhiteSpace,
     Window, WrappedLineLayout,
 };
 
-use super::{Focus, RootView, Theme};
+use super::{Focus, LinkItem, RootView, Theme};
+use super::link_menu::MenuTarget;
+use hisyocode_core::threads::ThreadKey;
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
 const TEXT_HISTORY_LIMIT: usize = 64;
@@ -506,23 +508,48 @@ impl TextRows {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum TranscriptMessage {
-    TurnItem(hisyocode_core::threads::ThreadKey, u32, usize),
-    QueueItem(hisyocode_core::threads::ThreadKey, Arc<str>),
+pub(crate) enum TextRegion {
+    Message(ThreadKey, u32, usize),
+    Queue(ThreadKey, Arc<str>),
+    ThreadInfo(&'static str),
+    File(Arc<std::path::Path>),
+    FileName(Arc<std::path::Path>),
 }
 
-struct TranscriptLayout {
-    text: std::sync::Arc<str>,
-    parts: Vec<TranscriptPart>,
+struct SelectableLayout {
+    text: Arc<str>,
+    markdown: Option<Arc<str>>,
+    parts: Vec<SelectablePart>,
+    links: Vec<(Range<usize>, LinkItem)>,
+    code: Vec<(Range<usize>, Arc<str>)>,
 }
 
-struct TranscriptPart {
+struct SelectablePart {
     range: Range<usize>,
     bounds: Bounds<Pixels>,
     rows: Option<TextRows>,
+    tabs: Vec<usize>,
 }
 
-impl TranscriptLayout {
+impl SelectablePart {
+    fn display_offset(&self, byte: usize) -> usize {
+        byte + 3 * self.tabs.partition_point(|&tab| tab < byte)
+    }
+
+    fn text_offset(&self, byte: usize) -> usize {
+        let mut offset = byte;
+        for &tab in &self.tabs {
+            if offset <= tab {
+                break;
+            }
+            // A tab takes four columns in the preview.
+            offset = offset.saturating_sub(3).max(tab);
+        }
+        offset
+    }
+}
+
+impl SelectableLayout {
     fn hit(&self, point: Point<Pixels>, closest: bool) -> Option<Caret> {
         let part = self.parts.iter().min_by_key(|part| {
             let bounds = part.bounds;
@@ -538,7 +565,7 @@ impl TranscriptLayout {
         }
         if let Some(rows) = &part.rows {
             let local = rows.hit(point, closest);
-            Some(Caret { byte: part.range.start + local.byte, ..local })
+            Some(Caret { byte: part.range.start + part.text_offset(local.byte), ..local })
         } else {
             let byte = if closest && point.x > part.bounds.left() + part.bounds.size.width / 2. {
                 part.range.end
@@ -548,47 +575,109 @@ impl TranscriptLayout {
             Some(byte.into())
         }
     }
+
+    fn menu_position(&self, selection: Selection) -> Option<Point<Pixels>> {
+        let head = selection.head;
+        let range = selection.range();
+        let part = self.parts.iter().find(|part| part.range.contains(&head.byte))
+            .or_else(|| self.parts.iter().find(|part| part.range.end == head.byte))
+            .or_else(|| self.parts.iter().find(|part| part.range.start < range.end && range.start < part.range.end))
+            .or_else(|| self.parts.first())?;
+        let local = head.byte.clamp(part.range.start, part.range.end) - part.range.start;
+        let position = part.rows.as_ref().and_then(|rows| {
+            rows.position(Caret { byte: part.display_offset(local), ..head })
+                .map(|origin| origin + point(px(0.), rows.height))
+        }).unwrap_or_else(|| part.bounds.bottom_left());
+        Some(point(
+            position.x.clamp(part.bounds.left(), part.bounds.right()),
+            position.y.clamp(part.bounds.top(), part.bounds.bottom()),
+        ))
+    }
+
+    fn menu_at(&self, selection: Selection) -> Option<(MenuTarget, Point<Pixels>)> {
+        fn at<T: Clone>(regions: &[(Range<usize>, T)], byte: usize) -> Option<T> {
+            regions.iter().find(|(range, _)| range.start <= byte && byte <= range.end)
+                .map(|(_, value)| value.clone())
+        }
+
+        let byte = selection.head.byte;
+        let target = MenuTarget::ReadOnly { link: at(&self.links, byte), code: at(&self.code, byte) };
+        Some((target, self.menu_position(selection)?))
+    }
 }
 
-pub(crate) struct TranscriptText {
-    message: TranscriptMessage,
+#[derive(Clone)]
+pub(crate) struct SelectableText {
+    region: TextRegion,
     entity: Entity<RootView>,
-    layout: Rc<RefCell<TranscriptLayout>>,
+    layout: Rc<RefCell<SelectableLayout>>,
 }
 
-impl TranscriptText {
-    pub(crate) fn new(message: TranscriptMessage, text: std::sync::Arc<str>, cx: &Context<RootView>) -> Self {
+impl SelectableText {
+    pub(crate) fn new(region: TextRegion, text: Arc<str>, markdown: Option<Arc<str>>, cx: &Context<RootView>) -> Self {
         Self {
-            message,
+            region,
             entity: cx.entity(),
-            layout: Rc::new(RefCell::new(TranscriptLayout { text, parts: Vec::new() })),
+            layout: Rc::new(RefCell::new(SelectableLayout {
+                text, markdown, parts: Vec::new(), links: Vec::new(), code: Vec::new(),
+            })),
         }
     }
 
-    pub(crate) fn span(&self, range: Range<usize>) -> TranscriptSpan {
-        TranscriptSpan {
-            message: self.message.clone(),
-            entity: self.entity.clone(),
+    pub(crate) fn span(&self, range: Range<usize>) -> SelectableSpan {
+        SelectableSpan { target: self.clone(), range }
+    }
+
+    pub(crate) fn with_context_menu<E: Styled + InteractiveElement + ParentElement>(
+        &self, body: E, code: Option<Arc<str>>,
+    ) -> E {
+        let target = self.clone();
+        body.relative().on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            target.entity.update(cx, |root, cx| {
+                target.open_menu(root, event.position, None, code.clone(), window, cx);
+            });
+        }).child(Self::refresh_layout(self.entity.clone(), self.region.clone(), self.layout.clone()))
+    }
+
+    pub(super) fn refresh_on_paint(&self, body: Div) -> Div {
+        body.relative().child(Self::refresh_layout(self.entity.clone(), self.region.clone(), self.layout.clone()))
+    }
+
+    fn open_menu(
+        &self, root: &mut RootView, position: Point<Pixels>, link: Option<LinkItem>,
+        code: Option<Arc<str>>, window: &mut Window, cx: &mut Context<RootView>,
+    ) {
+        let layout = self.layout.borrow();
+        let selection = root.readonly_selection(&self.region, &layout.text).unwrap_or_else(|| {
+            match self.region {
+                TextRegion::Queue(..) | TextRegion::ThreadInfo(_) | TextRegion::FileName(_) => Selection::all(&layout.text),
+                _ => Selection::at(layout.hit(position, true).unwrap_or_else(|| 0.into())),
+            }
+        });
+        root.focus_readonly(window, cx);
+        root.text_input.readonly = Some(ReadonlySelection {
+            region: self.region.clone(),
             layout: self.layout.clone(),
-            range,
-        }
+            selection,
+            drag: None,
+        });
+        root.open_context_menu(MenuTarget::ReadOnly { link, code }, position);
+        cx.stop_propagation();
+        cx.notify();
     }
 
-    pub(crate) fn wrap(self, body: Div, cx: &mut Context<RootView>) -> Div {
-        let Self { message, entity, layout } = self;
-        let painted_message = message.clone();
-        let painted_layout = layout.clone();
-        body.relative().cursor_text()
+    pub(crate) fn wrap<E: Styled + InteractiveElement>(&self, body: E, cx: &mut Context<RootView>) -> E {
+        let Self { region, layout, .. } = self.clone();
+        body.cursor_text()
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
                 let snapshot = layout.borrow();
                 let Some(hit) = snapshot.hit(event.position, event.click_count < 2 || event.modifiers.shift) else { return };
-                let previous = root.transcript_selection(&message, &snapshot.text)
+                let previous = root.readonly_selection(&region, &snapshot.text)
                     .unwrap_or_else(|| Selection::at(hit));
                 let (drag, selection) = SelectionDrag::start(&snapshot.text, previous, hit, event.click_count, event.modifiers.shift);
-                root.focus = Focus::List;
-                root.transcript_focus(cx).focus(window);
-                root.text_input.transcript = Some(TranscriptSelection {
-                    message: message.clone(),
+                root.focus_readonly(window, cx);
+                root.text_input.readonly = Some(ReadonlySelection {
+                    region: region.clone(),
                     layout: layout.clone(),
                     selection,
                     drag: Some(drag),
@@ -596,27 +685,30 @@ impl TranscriptText {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .child(canvas(|_, _, _| (), move |_, (), _, cx| {
-                entity.update(cx, |root, _| {
-                    if let Some(state) = &mut root.text_input.transcript {
-                        if state.message == painted_message && state.layout.borrow().text == painted_layout.borrow().text {
-                            state.layout = painted_layout;
-                        }
+    }
+
+    fn refresh_layout(
+        entity: Entity<RootView>, region: TextRegion, layout: Rc<RefCell<SelectableLayout>>,
+    ) -> impl IntoElement {
+        canvas(|_, _, _| (), move |_, (), _, cx| {
+            entity.update(cx, |root, _| {
+                if let Some(state) = &mut root.text_input.readonly {
+                    if state.region == region && state.layout.borrow().text == layout.borrow().text {
+                        state.layout = layout;
                     }
-                });
-            }).absolute().inset_0())
+                }
+            });
+        }).absolute().inset_0()
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct TranscriptSpan {
-    message: TranscriptMessage,
-    entity: Entity<RootView>,
-    layout: Rc<RefCell<TranscriptLayout>>,
+pub(crate) struct SelectableSpan {
+    target: SelectableText,
     range: Range<usize>,
 }
 
-impl TranscriptSpan {
+impl SelectableSpan {
     pub(crate) fn paint_prose(&self, bounds: Bounds<Pixels>, lines: &[ShapedLine], height: Pixels, window: &mut Window, cx: &mut App) {
         if !bounds.intersects(&window.content_mask().bounds) {
             return;
@@ -627,14 +719,13 @@ impl TranscriptSpan {
             offset += line.len().min(self.range.len() - offset);
             TextRow {
                 range: start..offset,
-                origin: bounds.origin + point(px(0.), height * index,
-                ),
+                origin: bounds.origin + point(px(0.), height * index),
                 layout: RowLayout::Prose(line.clone()),
                 line_start: start,
                 soft_end: index + 1 < lines.len(),
             }
         }).collect();
-        self.paint(bounds, Some(TextRows { rows, height }), window, cx);
+        self.paint(bounds, Some(TextRows { rows, height }), Vec::new(), window, cx);
     }
 
     pub(crate) fn paint_single_line(
@@ -655,63 +746,92 @@ impl TranscriptSpan {
             }],
             height: window.line_height(),
         };
-        self.paint(bounds, Some(rows), window, cx);
+        self.paint(bounds, Some(rows), Vec::new(), window, cx);
     }
 
     pub(crate) fn id_key(&self) -> Option<(u32, usize)> {
-        match &self.message {
-            TranscriptMessage::TurnItem(_, turn, item) => Some((*turn, *item)),
-            TranscriptMessage::QueueItem(..) => None,
+        match self.target.region {
+            TextRegion::Message(_, turn, item) => Some((turn, item)),
+            _ => None,
         }
     }
 
+    pub(crate) fn open_link_menu(
+        &self, position: Point<Pixels>, link: LinkItem, code: Option<Arc<str>>,
+        window: &mut Window, cx: &mut App,
+    ) {
+        self.target.entity.update(cx, |root, cx| self.target.open_menu(root, position, Some(link), code, window, cx));
+    }
+
+    pub(crate) fn record_link(&self, range: &Range<usize>, link: LinkItem) {
+        let start = self.range.start;
+        self.target.layout.borrow_mut().links.push((start + range.start..start + range.end, link));
+    }
+
+    pub(crate) fn record_code(&self, code: Arc<str>) {
+        self.target.layout.borrow_mut().code.push((self.range.clone(), code));
+    }
+
     pub(crate) fn clear_selection(&self, cx: &mut App) {
-        self.entity.update(cx, |root, cx| {
-            root.clear_transcript_selection();
-            root.link_menu = None;
+        self.target.entity.update(cx, |root, cx| {
+            root.clear_readonly_selection();
+            root.context_menu = None;
             cx.notify();
         });
     }
 
     pub(crate) fn has_selection(&self, cx: &App) -> bool {
-        self.entity.read(cx).transcript_selection(&self.message, &self.layout.borrow().text)
+        self.target.entity.read(cx).readonly_selection(&self.target.region, &self.target.layout.borrow().text)
             .is_some_and(|selection| !selection.range().is_empty())
     }
 
     pub(crate) fn atom(self, child: Div) -> Div {
         child.relative().child(canvas(|_, _, _| (), move |bounds, (), window, cx| {
-            self.paint(bounds, None, window, cx);
+            self.paint(bounds, None, Vec::new(), window, cx);
         }).absolute().inset_0())
     }
 
-    fn paint(&self, bounds: Bounds<Pixels>, rows: Option<TextRows>, window: &mut Window, cx: &mut App) {
-        let root = self.entity.read(cx);
-        let selection = root.transcript_selection(&self.message, &self.layout.borrow().text)
+    pub(super) fn file_line(self, original: &str, display: String, highlights: Vec<(Range<usize>, HighlightStyle)>) -> Div {
+        let tabs = original.match_indices('\t').map(|(index, _)| index).collect::<Vec<_>>();
+        let text = StyledText::new(display.clone()).with_highlights(highlights);
+        let layout = text.layout().clone();
+        div().relative().whitespace_nowrap().child(text)
+            .child(canvas(|_, _, _| (), move |_, (), window, cx| {
+                let rows = TextRows::from_layout(&display, &layout);
+                self.paint(layout.bounds(), Some(rows), tabs, window, cx);
+            }).absolute().inset_0())
+    }
+
+    fn paint(&self, bounds: Bounds<Pixels>, rows: Option<TextRows>, tabs: Vec<usize>, window: &mut Window, cx: &mut App) {
+        let target = &self.target;
+        let hit_bounds = bounds.intersect(&window.content_mask().bounds);
+        let part = SelectablePart { range: self.range.clone(), bounds: hit_bounds, rows, tabs };
+        let root = target.entity.read(cx);
+        let selection = root.readonly_selection(&target.region, &target.layout.borrow().text)
             .filter(|_| window.is_window_active()
-                && root.text_input.transcript_focus.as_ref().is_some_and(|focus| focus.is_focused(window)));
+                && root.text_input.readonly_focus.as_ref().is_some_and(|focus| focus.is_focused(window)));
         if let Some(selection) = selection {
             let range = selection.range();
             let start = range.start.max(self.range.start);
             let end = range.end.min(self.range.end);
             if start < end {
                 let tint = rgba((Theme::current().accent << 8) | 0x59);
-                if let Some(rows) = &rows {
-                    rows.paint_selection(start - self.range.start..end - self.range.start, tint, window);
+                if let Some(rows) = &part.rows {
+                    rows.paint_selection(part.display_offset(start - self.range.start)..part.display_offset(end - self.range.start), tint, window);
                 } else {
                     window.paint_quad(fill(bounds, tint));
                 }
             }
         }
         if bounds.intersects(&window.content_mask().bounds) {
-            let hit_bounds = bounds.intersect(&window.content_mask().bounds);
-            self.layout.borrow_mut().parts.push(TranscriptPart { range: self.range.clone(), bounds: hit_bounds, rows });
+            target.layout.borrow_mut().parts.push(part);
         }
     }
 }
 
-struct TranscriptSelection {
-    message: TranscriptMessage,
-    layout: Rc<RefCell<TranscriptLayout>>,
+struct ReadonlySelection {
+    region: TextRegion,
+    layout: Rc<RefCell<SelectableLayout>>,
     selection: Selection,
     drag: Option<SelectionDrag>,
 }
@@ -756,16 +876,11 @@ struct InputSelection {
 }
 
 #[derive(Clone, Copy)]
-enum EditMenuAction {
+pub(super) enum EditMenuAction {
     Cut,
     Copy,
     Paste,
     SelectAll,
-}
-
-struct EditMenu {
-    field: InputField,
-    position: Point<Pixels>,
 }
 
 #[derive(Default)]
@@ -878,12 +993,11 @@ pub(crate) struct TextInput {
     #[cfg(windows)]
     composer_ime: ComposerImeState,
     painted: Option<PaintedInput>,
-    transcript: Option<TranscriptSelection>,
-    transcript_focus: Option<FocusHandle>,
+    readonly: Option<ReadonlySelection>,
+    readonly_focus: Option<FocusHandle>,
     selection: Option<InputSelection>,
     history: HashMap<(InputField, Option<String>), FieldHistory>,
     drag: Option<(InputField, SelectionDrag)>,
-    menu: Option<EditMenu>,
     single_scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
     reveal_caret: bool,
@@ -1173,8 +1287,10 @@ impl RootView {
             if self.text_input.selection.as_ref().is_some_and(|state| Some(state.field) != target) {
                 self.text_input.selection = None;
             }
-            if self.text_input.menu.as_ref().is_some_and(|menu| Some(menu.field) != target) {
-                self.text_input.menu = None;
+            if self.context_menu.as_ref().is_some_and(|menu| {
+                matches!(menu.target, MenuTarget::Input(field) if Some(field) != target)
+            }) {
+                self.context_menu = None;
             }
         }
         if self
@@ -1636,28 +1752,29 @@ impl RootView {
             self.commit_input(field, text, select.head.byte);
         }
         self.set_input_selection(field, select, None);
+        self.clear_readonly_selection();
         if event.button == MouseButton::Right {
-            self.link_menu = None;
-            self.text_input.menu = Some(EditMenu { field, position: event.position });
+            self.open_context_menu(MenuTarget::Input(field), event.position);
             self.text_input.drag = None;
         } else {
-            self.text_input.menu = None;
+            self.context_menu = None;
             self.text_input.drag = Some((field, drag));
         }
         cx.stop_propagation();
         cx.notify();
     }
 
-    pub(super) fn transcript_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
-        self.text_input.transcript_focus.get_or_insert_with(|| cx.focus_handle()).clone()
+    fn focus_readonly(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus = Focus::List;
+        self.readonly_focus(cx).focus(window);
     }
 
-    pub(super) fn clear_transcript_selection(&mut self) -> bool {
-        self.text_input.transcript.take().is_some()
+    pub(super) fn readonly_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.text_input.readonly_focus.get_or_insert_with(|| cx.focus_handle()).clone()
     }
 
-    pub(super) fn clear_text_edit_menu(&mut self) {
-        self.text_input.menu = None;
+    pub(super) fn clear_readonly_selection(&mut self) -> bool {
+        self.text_input.readonly.take().is_some()
     }
 
     pub(super) fn request_reveal_caret(&mut self) {
@@ -1666,17 +1783,41 @@ impl RootView {
 
     #[cfg(test)]
     pub(super) fn has_transcript_selection(&self) -> bool {
-        self.text_input.transcript.is_some()
+        self.text_input.readonly.as_ref().is_some_and(|state| matches!(state.region, TextRegion::Message(..)))
     }
 
-    fn transcript_selection(&self, message: &TranscriptMessage, text: &str) -> Option<Selection> {
-        self.text_input.transcript.as_ref()
-            .filter(|state| &state.message == message && state.layout.borrow().text.as_ref() == text)
+    fn readonly_selection(&self, region: &TextRegion, text: &str) -> Option<Selection> {
+        self.text_input.readonly.as_ref()
+            .filter(|state| &state.region == region && state.layout.borrow().text.as_ref() == text)
             .map(|state| state.selection)
     }
 
-    fn drag_transcript(&mut self, point: Point<Pixels>) -> bool {
-        let Some(state) = &mut self.text_input.transcript else { return false };
+    pub(super) fn has_input_selection(&self, field: InputField) -> bool {
+        !self.current_input(field).1.range().is_empty()
+    }
+
+    pub(super) fn has_readonly_selection(&self) -> bool {
+        self.text_input.readonly.as_ref().is_some_and(|state| !state.selection.range().is_empty())
+    }
+
+    pub(super) fn selected_readonly_text(&self) -> Option<String> {
+        let state = self.text_input.readonly.as_ref()?;
+        let range = state.selection.range();
+        (!range.is_empty()).then(|| state.layout.borrow().text[range].to_owned())
+    }
+
+    pub(super) fn select_all_readonly(&mut self) {
+        if let Some(state) = &mut self.text_input.readonly {
+            state.selection = Selection::all(&state.layout.borrow().text);
+        }
+    }
+
+    pub(super) fn message_markdown(&self) -> Option<Arc<str>> {
+        self.text_input.readonly.as_ref()?.layout.borrow().markdown.clone()
+    }
+
+    fn drag_readonly(&mut self, point: Point<Pixels>) -> bool {
+        let Some(state) = &mut self.text_input.readonly else { return false };
         let Some(drag) = &state.drag else { return false };
         let layout = state.layout.borrow();
         let Some(hit) = layout.hit(point, matches!(drag.unit, SelectionUnit::Character)) else { return false };
@@ -1698,7 +1839,7 @@ impl RootView {
                     && !cx.has_active_drag()
                 {
                     moving.update(cx, |root, cx| {
-                        if root.drag_text_field(event.position) || root.drag_transcript(event.position) {
+                        if root.drag_text_field(event.position) || root.drag_readonly(event.position) {
                             cx.notify();
                         }
                     });
@@ -1708,7 +1849,7 @@ impl RootView {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                     entity.update(cx, |root, _| {
                         root.text_input.drag = None;
-                        if let Some(state) = &mut root.text_input.transcript {
+                        if let Some(state) = &mut root.text_input.readonly {
                             state.drag = None;
                         }
                     });
@@ -1730,41 +1871,6 @@ impl RootView {
         true
     }
 
-    pub(super) fn render_text_edit_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let menu = self.text_input.menu.as_ref()?;
-        let theme = Theme::current();
-        let field = menu.field;
-        let selected = !self.current_input(field).1.range().is_empty();
-        Some(deferred(anchored().anchor(Corner::TopLeft).position(menu.position)
-            .snap_to_window_with_margin(px(8.))
-            .child(div().id("text-edit-menu").occlude().min_w(px(136.)).p_1()
-                .rounded(crate::theme::R_SM).border_1().border_color(rgb(theme.line))
-                .bg(rgb(theme.card)).text_size(crate::theme::TEXT_SM)
-                .on_mouse_down_out(cx.listener(|root, _, _, cx| {
-                    root.text_input.menu = None;
-                    cx.notify();
-                }))
-                .children([
-                    ("切り取り", EditMenuAction::Cut, selected),
-                    ("コピー", EditMenuAction::Copy, selected),
-                    ("貼り付け", EditMenuAction::Paste, true),
-                    ("すべて選択", EditMenuAction::SelectAll, true),
-                ].into_iter().enumerate().map(|(index, (label, action, enabled))| {
-                    div().id(("text-edit-action", index)).px_2().py_1().rounded(crate::theme::R_SM)
-                        .text_color(rgb(if enabled { theme.fg[0] } else { theme.fg[2] }))
-                        .child(label).when(enabled, |item| {
-                            item.cursor_pointer().hover(|style| style.bg(rgb(theme.bg[2])))
-                                .on_click(cx.listener(move |root, _, _, cx| {
-                                    root.text_input.menu = None;
-                                    root.text_edit_action(field, action, cx);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }))
-                        })
-                })))
-            ).with_priority(10))
-    }
-
     pub(super) fn on_text_edit_key(&mut self, stroke: &str, window: &Window, cx: &mut Context<Self>) -> bool {
         if matches!(stroke, "up" | "down")
             && self.platform_input_target(window) == Some(InputField::Composer)
@@ -1773,27 +1879,46 @@ impl RootView {
             cx.notify();
             return true;
         }
-        if stroke == "escape"
-            && (self.text_input.menu.take().is_some() || self.link_menu.take().is_some())
-        {
-            return true;
-        }
-        if matches!(stroke, "ctrl-c" | "cmd-c")
-            && self.text_input.transcript_focus.as_ref().is_some_and(|focus| focus.is_focused(window))
-        {
-            if let Some(state) = &self.text_input.transcript {
-                let range = state.selection.range();
-                if !range.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(state.layout.borrow().text[range].to_owned()));
+        let context_key = matches!(stroke, "shift-f10" | "menu");
+        if self.text_input.readonly_focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+            match stroke {
+                "ctrl-c" | "cmd-c" => {
+                    if let Some(text) = self.selected_readonly_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        return true;
+                    }
                 }
+                "ctrl-a" | "cmd-a" if self.text_input.readonly.is_some() => {
+                    self.select_all_readonly();
+                    return true;
+                }
+                _ if context_key => {
+                    let menu = self.text_input.readonly.as_ref().and_then(|state| {
+                        state.layout.borrow().menu_at(state.selection)
+                    });
+                    if let Some((target, position)) = menu {
+                        self.open_context_menu(target, position);
+                        return true;
+                    }
+                }
+                _ => {}
             }
-            return true;
         }
         let Some(field) = self.platform_input_target(window).filter(|field| {
             self.pending_confirm.is_none() && *field != InputField::Terminal
                 && (*field != InputField::Composer || self.focus == Focus::Composer
                     || matches!(stroke, "ctrl-v" | "cmd-v"))
         }) else { return false };
+        if context_key {
+            let (text, selection, _) = self.current_input(field);
+            if let Some(input) = self.text_input.painted.as_ref().filter(|input| input.field == field && input.text.as_ref() == text) {
+                if let Some(position) = input.rows.position(selection.head) {
+                    self.open_context_menu(MenuTarget::Input(field), position + point(px(0.), input.rows.height));
+                    return true;
+                }
+            }
+            return false;
+        }
         let action = match stroke {
             "ctrl-c" | "cmd-c" => Some(EditMenuAction::Copy),
             "ctrl-x" | "cmd-x" => Some(EditMenuAction::Cut),
@@ -1802,20 +1927,20 @@ impl RootView {
             _ => None,
         };
         if let Some(action) = action {
-            self.text_input.menu = None;
+            self.context_menu = None;
             self.text_edit_action(field, action, cx);
             return true;
         }
         if matches!(stroke, "ctrl-z" | "cmd-z") {
             if self.apply_text_history(field, false) {
-                self.text_input.menu = None;
+                self.context_menu = None;
                 return true;
             }
             return false;
         }
         if matches!(stroke, "ctrl-shift-z" | "cmd-shift-z") {
             if self.apply_text_history(field, true) {
-                self.text_input.menu = None;
+                self.context_menu = None;
                 return true;
             }
             return false;
@@ -1915,7 +2040,7 @@ impl RootView {
         true
     }
 
-    fn text_edit_action(&mut self, field: InputField, action: EditMenuAction, cx: &mut Context<Self>) {
+    pub(super) fn text_edit_action(&mut self, field: InputField, action: EditMenuAction, cx: &mut Context<Self>) {
         match action {
             EditMenuAction::SelectAll => self.set_input_selection(field, Selection::all(self.committed_input(field)), None),
             EditMenuAction::Copy | EditMenuAction::Cut => {
