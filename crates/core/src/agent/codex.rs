@@ -385,6 +385,7 @@ fn app_server_launch(
     location: &Location,
     cwd: Option<String>,
     host: HostOs,
+    overrides: Vec<String>,
 ) -> Result<LaunchSpec, AgentError> {
     let env = match location {
         Location::Wsl { distro } => super::location::wsl_login_path(distro)
@@ -392,10 +393,12 @@ fn app_server_launch(
             .unwrap_or_default(),
         Location::Native => Vec::new(),
     };
+    let mut args = vec!["app-server".into()];
+    args.extend(overrides);
     let (program, args) = if matches!(location, Location::Native) {
-        native_codex_command(vec!["app-server".into()])
+        native_codex_command(args)
     } else {
-        ("codex".into(), vec!["app-server".into()])
+        ("codex".into(), args)
     };
     build_launch(
         location,
@@ -418,7 +421,7 @@ pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitS
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let launch = app_server_launch(location, cwd, HostOs::current())?;
+    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new())?;
     let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
     handshake(&rpc)?;
     request_rate_limits(&rpc)
@@ -437,7 +440,8 @@ fn start_live(
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current())?;
+    let overrides = crate::mcp_selection::codex_args(&crate::sys::home_dir(), &params.location, &params.cwd)?;
+    let launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current(), overrides)?;
     let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
@@ -1679,7 +1683,7 @@ mod tests {
     fn rate_limit_probe_uses_the_selected_wsl_launch() {
         for distro in ["Ubuntu", "Debian"] {
             let location = Location::Wsl { distro: distro.into() };
-            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows).unwrap();
+            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new()).unwrap();
             assert_eq!(launch.program, "wsl.exe");
             assert_eq!(&launch.args[..4], ["-d", distro, "--cd", "/"]);
             assert!(launch.args.ends_with(&["codex".into(), "app-server".into()]));

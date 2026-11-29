@@ -29,6 +29,7 @@ pub mod handoff;
 pub mod issues;
 pub mod keybindings;
 pub mod markdown;
+pub mod mcp_selection;
 pub mod math;
 pub mod model_prefs;
 pub mod multimodel;

@@ -168,6 +168,8 @@ pub struct UiPrefs {
     pub shift_enter_sends: bool,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
+    #[serde(default)]
+    pub mcp: crate::mcp_selection::Preferences,
     /// 最後に開いた設定のカテゴリ。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
@@ -190,6 +192,7 @@ impl Default for UiPrefs {
             prefer_steer: false,
             shift_enter_sends: false,
             cache_compact: CacheCompactPrefs::default(),
+            mcp: crate::mcp_selection::Preferences::default(),
             settings_page: String::new(),
             last_folder: None,
             new_thread: None,

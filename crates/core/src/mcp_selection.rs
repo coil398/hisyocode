@@ -1,0 +1,1005 @@
+//! MCP sources and per-launch overrides for agent CLIs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::agent::location::{self, HostOs, Location};
+use crate::agent::AgentError;
+
+pub(crate) const CLAUDE_CONNECTORS: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    User,
+    Project,
+    Plugin,
+    ClaudeAi,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Server {
+    pub source: Source,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub claude_ai: bool,
+    claude_off: BTreeSet<Server>,
+    codex_off: BTreeSet<Server>,
+}
+
+impl Preferences {
+    fn disabled(&self, provider: Provider) -> &BTreeSet<Server> {
+        match provider {
+            Provider::Claude => &self.claude_off,
+            Provider::Codex => &self.codex_off,
+        }
+    }
+
+    pub fn enabled(&self, provider: Provider, server: &Server) -> bool {
+        !self.disabled(provider).contains(server)
+    }
+
+    pub fn set_enabled(&mut self, provider: Provider, server: Server, enabled: bool) {
+        let disabled = match provider {
+            Provider::Claude => &mut self.claude_off,
+            Provider::Codex => &mut self.codex_off,
+        };
+        if enabled {
+            disabled.remove(&server);
+        } else {
+            disabled.insert(server);
+        }
+    }
+}
+
+struct Paths {
+    location: Location,
+    home: PathBuf,
+    cwd: Option<PathBuf>,
+    claude_config: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+}
+
+impl Paths {
+    fn resolve(home: &Path, location: &Location, cwd: Option<&Path>) -> Result<Self, AgentError> {
+        let env_path = |key| {
+            std::env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let (home, claude_config, codex_home) = match location {
+            Location::Native if home == crate::sys::home_dir() => (
+                home.to_owned(),
+                env_path("CLAUDE_CONFIG_DIR"),
+                env_path("CODEX_HOME"),
+            ),
+            Location::Native => (home.to_owned(), None, None),
+            Location::Wsl { distro } => {
+                let args = [
+                    "-d",
+                    distro,
+                    "--exec",
+                    "bash",
+                    "-lc",
+                    r#"printf '%s\n' "$HOME" "${CLAUDE_CONFIG_DIR:-}" "${CODEX_HOME:-}""#,
+                ]
+                .map(str::to_owned);
+                let bytes = location::capture_wsl(&args).map_err(launch_error)?;
+                let output = location::decode_wsl_text(&bytes);
+                let mut paths = output.lines().rev();
+                let as_unc = |path: &str| location::wsl_unc(path, distro).ok().map(PathBuf::from);
+                let codex = paths.next().and_then(as_unc);
+                let claude = paths.next().and_then(as_unc);
+                let home = paths
+                    .next()
+                    .and_then(as_unc)
+                    .ok_or_else(|| launch_error("WSL のホームが見つからない"))?;
+                (home, claude, codex)
+            }
+        };
+        let cwd = cwd
+            .map(|path| {
+                let raw = path.to_string_lossy();
+                match location {
+                    Location::Native => Ok::<_, AgentError>(path.to_owned()),
+                    Location::Wsl { distro } => {
+                        let linux = location::location_cwd(&raw, location, HostOs::current())
+                            .map_err(launch_error)?;
+                        Ok(location::wsl_unc(&linux, distro)
+                            .map_err(launch_error)?
+                            .into())
+                    }
+                }
+            })
+            .transpose()?;
+        Ok(Self {
+            location: location.clone(),
+            home,
+            cwd,
+            claude_config,
+            codex_home,
+        })
+    }
+
+    fn cli_path(&self, path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        if self.location != Location::Native {
+            if let Some((_, linux)) = location::unc_linux(&raw) {
+                return linux;
+            }
+        }
+        raw.into_owned()
+    }
+
+    fn host_path(&self, raw: &str) -> Option<PathBuf> {
+        match &self.location {
+            Location::Native => Some(raw.into()),
+            Location::Wsl { distro } => location::wsl_unc(raw, distro).ok().map(Into::into),
+        }
+    }
+
+    fn claude_system(&self) -> Option<PathBuf> {
+        match &self.location {
+            Location::Native => {
+                crate::session_hooks::system_directory(crate::session_hooks::Provider::Claude)
+            }
+            Location::Wsl { .. } => self.host_path("/etc/claude-code"),
+        }
+    }
+}
+
+fn read_json(path: &Path) -> Value {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            crate::dlog::err("mcp.discover", "invalid JSON");
+            Value::Null
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(error) => {
+            crate::dlog::err("mcp.discover", &format!("kind={:?}", error.kind()));
+            Value::Null
+        }
+    }
+}
+
+fn entries(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    value.as_object().into_iter().flatten()
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+#[derive(Default)]
+struct ClaudeSources {
+    definitions: BTreeMap<Server, Value>,
+    connectors: BTreeSet<Server>,
+    rejected: BTreeSet<String>,
+    native_filter: bool,
+}
+
+impl ClaudeSources {
+    fn read(paths: &Paths) -> Self {
+        let config = paths
+            .claude_config
+            .clone()
+            .unwrap_or_else(|| paths.home.join(".claude"));
+        let global_path = paths
+            .claude_config
+            .as_ref()
+            .unwrap_or(&paths.home)
+            .join(".claude.json");
+        let global = read_json(&global_path);
+        let canonical = paths.cwd.as_ref().and_then(|dir| dir.canonicalize().ok());
+        let local = paths
+            .cwd
+            .iter()
+            .chain(canonical.iter())
+            .rev()
+            .find_map(|dir| {
+                global["projects"]
+                    .get(paths.cli_path(dir).replace('\\', "/"))
+                    .or_else(|| global["projects"].get(paths.cli_path(dir)))
+            })
+            .unwrap_or(&Value::Null);
+        let mut out = Self::default();
+        out.add(Source::User, &global["mcpServers"]);
+        if let Some(cwd) = &paths.cwd {
+            let mut dirs: Vec<_> = cwd
+                .ancestors()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect();
+            dirs.reverse();
+            for dir in dirs {
+                let file = read_json(&dir.join(".mcp.json"));
+                out.add(Source::Project, &file["mcpServers"]);
+            }
+            out.add(Source::Project, &local["mcpServers"]);
+        }
+        out.rejected
+            .extend(strings(&local["disabledMcpServers"]).map(str::to_owned));
+        out.connectors.extend(
+            strings(&global["claudeAiMcpEverConnected"]).map(|name| Server {
+                source: Source::ClaudeAi,
+                name: name.to_owned(),
+            }),
+        );
+
+        let system = paths.claude_system();
+        let settings_files = [config.join("settings.json")]
+            .into_iter()
+            .chain(paths.cwd.iter().flat_map(|dir| {
+                [
+                    dir.join(".claude/settings.json"),
+                    dir.join(".claude/settings.local.json"),
+                ]
+            }))
+            .chain(system.iter().map(|dir| dir.join("managed-settings.json")));
+        let mut enabled = BTreeMap::new();
+        for path in settings_files {
+            let settings = read_json(&path);
+            enabled.extend(
+                entries(&settings["enabledPlugins"])
+                    .filter_map(|(id, value)| Some((id.clone(), value.as_bool()?))),
+            );
+            for name in strings(&settings["disabledMcpjsonServers"]) {
+                if local["mcpServers"].get(name).is_none() {
+                    out.rejected.insert(name.to_owned());
+                }
+            }
+            out.native_filter |= settings.get("managedMcpServers").is_some();
+        }
+        out.native_filter |= system.is_some_and(|dir| dir.join("managed-mcp.json").is_file());
+        for name in strings(&local["disabledMcpjsonServers"]) {
+            if local["mcpServers"].get(name).is_none() {
+                out.rejected.insert(name.to_owned());
+            }
+        }
+        out.plugins(paths, &config, &enabled);
+        out
+    }
+
+    fn add(&mut self, source: Source, definitions: &Value) {
+        for (name, definition) in entries(definitions).filter(|(_, value)| value.is_object()) {
+            self.definitions.insert(
+                Server {
+                    source,
+                    name: name.clone(),
+                },
+                definition.clone(),
+            );
+        }
+    }
+
+    fn plugins(&mut self, paths: &Paths, config: &Path, enabled: &BTreeMap<String, bool>) {
+        let registered = read_json(&config.join("plugins/installed_plugins.json"));
+        let cwd = paths
+            .cwd
+            .as_ref()
+            .map(|p| paths.cli_path(p).replace('\\', "/"));
+        for (id, installs) in entries(&registered["plugins"]) {
+            if enabled.get(id) != Some(&true) {
+                continue;
+            }
+            let install = installs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| match entry["scope"].as_str() {
+                    Some("user" | "managed") => true,
+                    Some("project" | "local") => {
+                        entry["projectPath"].as_str().is_some_and(|project| {
+                            let project = project.replace('\\', "/");
+                            cwd.as_ref()
+                                .is_some_and(|cwd| Path::new(cwd).starts_with(Path::new(&project)))
+                        })
+                    }
+                    _ => false,
+                })
+                .max_by_key(|entry| match entry["scope"].as_str() {
+                    Some("local") => 3,
+                    Some("project") => 2,
+                    Some("user") => 1,
+                    _ => 0,
+                });
+            let Some(root) = install.and_then(|entry| entry["installPath"].as_str()) else {
+                continue;
+            };
+            let Some(dir) = paths.host_path(root) else {
+                continue;
+            };
+            let manifest = read_json(&dir.join(".claude-plugin/plugin.json"));
+            let name = manifest["name"]
+                .as_str()
+                .or_else(|| id.split_once('@').map(|(name, _)| name))
+                .unwrap_or(id);
+            let mut servers = Map::new();
+            plugin_servers(&dir, &Value::String("./.mcp.json".into()), &mut servers);
+            plugin_servers(&dir, &manifest["mcpServers"], &mut servers);
+            let data = config.join("plugins/data").join(id.replace(
+                |ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+                "-",
+            ));
+            let data = paths.cli_path(&data);
+            for (server, mut def) in servers {
+                if let Some(definition) = def.as_object_mut() {
+                    for value in definition.values_mut() {
+                        expand_plugin(value, root, &data);
+                    }
+                    if definition.get("command").is_some() {
+                        if let Some(env) = definition
+                            .entry("env")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                        {
+                            env.entry("CLAUDE_PLUGIN_ROOT")
+                                .or_insert_with(|| json!(root));
+                            env.entry("CLAUDE_PLUGIN_DATA")
+                                .or_insert_with(|| json!(data));
+                        }
+                    }
+                    self.definitions.insert(
+                        Server {
+                            source: Source::Plugin,
+                            name: format!("plugin:{name}:{server}"),
+                        },
+                        def,
+                    );
+                }
+            }
+        }
+    }
+
+    fn selected(&self, prefs: &Preferences) -> Map<String, Value> {
+        let mut result = Map::new();
+        // Claude gives local/project definitions precedence over user definitions.
+        for source in [Source::Plugin, Source::User, Source::Project] {
+            for (server, definition) in &self.definitions {
+                if server.source == source
+                    && prefs.enabled(Provider::Claude, server)
+                    && !self.rejected.contains(&server.name)
+                {
+                    result.insert(server.name.clone(), definition.clone());
+                }
+            }
+        }
+        result
+    }
+}
+
+fn plugin_servers(dir: &Path, spec: &Value, servers: &mut Map<String, Value>) {
+    match spec {
+        Value::Object(config) => servers.extend(config.clone()),
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| plugin_servers(dir, item, servers)),
+        Value::String(path) if path.starts_with("./") && path.ends_with(".json") => {
+            let file = dir.join(path);
+            if file
+                .canonicalize()
+                .ok()
+                .zip(dir.canonicalize().ok())
+                .is_some_and(|(file, root)| file.starts_with(root))
+            {
+                let config = read_json(&file);
+                if let Some(definitions) = config.get("mcpServers").unwrap_or(&config).as_object() {
+                    servers.extend(definitions.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_plugin(value: &mut Value, root: &str, data: &str) {
+    match value {
+        Value::String(value) if value.contains("${CLAUDE_PLUGIN_") => {
+            *value = value
+                .replace("${CLAUDE_PLUGIN_ROOT}", root)
+                .replace("${CLAUDE_PLUGIN_DATA}", data);
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| expand_plugin(value, root, data)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| expand_plugin(value, root, data)),
+        _ => {}
+    }
+}
+
+fn codex_servers(paths: &Paths) -> Vec<Server> {
+    fn config(path: &Path) -> Option<toml::Table> {
+        fs::read_to_string(path).ok()?.parse().ok()
+    }
+
+    let directory = paths
+        .codex_home
+        .clone()
+        .unwrap_or_else(|| paths.home.join(".codex"));
+    let user = config(&directory.join("config.toml"));
+    let mut servers = BTreeSet::new();
+    let mut add = |source, config: &toml::Table| {
+        if let Some(definitions) = config.get("mcp_servers").and_then(toml::Value::as_table) {
+            servers.extend(definitions.keys().map(|name| Server {
+                source,
+                name: name.clone(),
+            }));
+        }
+    };
+    if let Some(user) = &user {
+        add(Source::User, user);
+    }
+    let trusted_cwd = paths.cwd.as_ref().filter(|cwd| {
+        let projects = user
+            .as_ref()
+            .and_then(|cfg| cfg.get("projects"))
+            .and_then(toml::Value::as_table);
+        cwd.ancestors().find_map(|dir| {
+            let raw = paths.cli_path(dir);
+            let projects = projects?;
+            projects
+                .get(&raw)
+                .or_else(|| projects.get(&raw.replace('\\', "/")))?
+                .get("trust_level")?
+                .as_str()
+        }) == Some("trusted")
+    });
+    if let Some(cwd) = trusted_cwd {
+        let markers = user
+            .as_ref()
+            .and_then(|cfg| cfg.get("project_root_markers"))
+            .and_then(toml::Value::as_array);
+        let root = cwd
+            .ancestors()
+            .find(|dir| {
+                markers.map_or_else(
+                    || dir.join(".git").exists(),
+                    |markers| {
+                        markers
+                            .iter()
+                            .filter_map(toml::Value::as_str)
+                            .any(|marker| dir.join(marker).exists())
+                    },
+                )
+            })
+            .unwrap_or(cwd);
+        for dir in cwd
+            .ancestors()
+            .take_while(|dir| *dir != root)
+            .chain(std::iter::once(root))
+        {
+            if let Some(layer) = config(&dir.join(".codex/config.toml")) {
+                add(Source::Project, &layer);
+            }
+        }
+    }
+    servers.into_iter().collect()
+}
+
+#[derive(Default)]
+pub struct Inventory {
+    pub claude: Vec<Server>,
+    pub codex: Vec<Server>,
+}
+
+/// The settings view receives only names and sources, never configuration values.
+pub fn discover(home: &Path, location: &Location, cwd: Option<&Path>) -> Result<Inventory, String> {
+    let _timer = crate::dlog::slow("mcp.discover");
+    let paths = Paths::resolve(home, location, cwd).map_err(|error| error.to_string())?;
+    let sources = ClaudeSources::read(&paths);
+    Ok(Inventory {
+        claude: sources
+            .definitions
+            .into_keys()
+            .chain(sources.connectors)
+            .collect(),
+        codex: codex_servers(&paths),
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct ClaudeLaunch {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub config: Option<tempfile::TempPath>,
+}
+
+pub(crate) fn claude_launch(
+    home: &Path,
+    location: &Location,
+    cwd: &Path,
+) -> Result<ClaudeLaunch, AgentError> {
+    let _timer = crate::dlog::slow("mcp.claude.launch");
+    let prefs = crate::ui_prefs::load(home).mcp;
+    let mut launch = ClaudeLaunch::default();
+    if !prefs.claude_ai {
+        launch.env.push((CLAUDE_CONNECTORS.into(), "false".into()));
+    }
+    if prefs.claude_off.is_empty()
+        || (!prefs.claude_ai
+            && prefs
+                .claude_off
+                .iter()
+                .all(|server| server.source == Source::ClaudeAi))
+    {
+        return Ok(launch);
+    }
+    let paths = Paths::resolve(home, location, Some(cwd))?;
+    let sources = ClaudeSources::read(&paths);
+    let disabled: BTreeSet<_> = sources
+        .definitions
+        .keys()
+        .filter(|server| !prefs.enabled(Provider::Claude, server))
+        .chain(
+            prefs
+                .claude_off
+                .iter()
+                .filter(|server| prefs.claude_ai && server.source == Source::ClaudeAi),
+        )
+        .map(|server| server.name.as_str())
+        .collect();
+    if disabled.is_empty() {
+        return Ok(launch);
+    }
+    let selected = sources.selected(&prefs);
+    // Strict mode also removes live account connectors. Let Claude resolve and
+    // authenticate those itself, and retain plugin-managed secrets and policy.
+    let native_filter = prefs.claude_ai
+        || sources.native_filter
+        || selected
+            .values()
+            .any(|def| def.to_string().contains("${user_config."));
+    if native_filter {
+        let denied: Vec<_> = disabled
+            .into_iter()
+            .map(|name| json!({ "serverName": name }))
+            .collect();
+        launch.args.extend([
+            "--settings".into(),
+            json!({ "deniedMcpServers": denied }).to_string(),
+        ]);
+    } else {
+        let bytes = serde_json::to_vec(&json!({ "mcpServers": selected })).map_err(launch_error)?;
+        let config = private_config(&paths, &bytes).map_err(launch_error)?;
+        launch.args.extend([
+            "--strict-mcp-config".into(),
+            "--mcp-config".into(),
+            paths.cli_path(&config),
+        ]);
+        launch.config = Some(config);
+    }
+    crate::dlog::kv(
+        "mcp.claude.launch",
+        &[
+            ("selected", &selected.len().to_string()),
+            ("claude_ai", if prefs.claude_ai { "on" } else { "off" }),
+            ("mode", if native_filter { "deny" } else { "strict" }),
+        ],
+    );
+    Ok(launch)
+}
+
+pub(crate) fn codex_args(
+    home: &Path,
+    location: &Location,
+    cwd: &Path,
+) -> Result<Vec<String>, AgentError> {
+    let prefs = crate::ui_prefs::load(home).mcp;
+    if prefs.codex_off.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = Paths::resolve(home, location, Some(cwd))?;
+    let names: BTreeSet<_> = codex_servers(&paths)
+        .into_iter()
+        .filter(|server| !prefs.enabled(Provider::Codex, server))
+        .map(|server| server.name)
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The inline table also addresses TOML keys containing dots or quotes.
+    let disabled = toml::Value::Table(
+        names
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    toml::Value::Table(
+                        [("enabled".to_owned(), toml::Value::Boolean(false))]
+                            .into_iter()
+                            .collect(),
+                    ),
+                )
+            })
+            .collect(),
+    );
+    Ok(vec!["-c".into(), format!("mcp_servers={disabled}")])
+}
+
+fn launch_error(error: impl std::fmt::Display) -> AgentError {
+    AgentError::Io {
+        message: format!("MCP の起動設定を読み込めない（{error}）"),
+    }
+}
+
+fn private_config(paths: &Paths, bytes: &[u8]) -> io::Result<tempfile::TempPath> {
+    let dir = paths.home.join(".hisyocode/mcp-config");
+    if let Location::Wsl { distro } = &paths.location {
+        // Create the file on Linux so that the mode is set before writing over UNC.
+        let args = [
+            "-d",
+            distro,
+            "--exec",
+            "bash",
+            "-c",
+            r#"umask 077; mkdir -p -- "$1" && mktemp --suffix=.json -- "$1/claude.XXXXXXXXXX""#,
+            "mcp-config",
+            &paths.cli_path(&dir),
+        ]
+        .map(str::to_owned);
+        let stdout = location::capture_wsl(&args).map_err(io::Error::other)?;
+        let name = location::decode_wsl_text(&stdout);
+        let path = paths
+            .host_path(name.trim())
+            .ok_or_else(|| io::Error::other("MCP config path"))?;
+        let temp = tempfile::TempPath::try_from_path(path)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temp)?
+            .write_all(bytes)?;
+        return Ok(temp);
+    }
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix("claude-")
+        .suffix(".json")
+        .tempfile_in(dir)?;
+    #[cfg(windows)]
+    restrict_windows_file(file.path())?;
+    file.write_all(bytes)?;
+    Ok(file.into_temp_path())
+}
+
+#[cfg(windows)]
+fn restrict_windows_file(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Protected DACL with a single Owner Rights ACE. No inherited read access.
+    let policy: Vec<_> = "D:P(A;;FA;;;OW)".encode_utf16().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // The inputs are NUL-terminated and LocalFree releases the allocated descriptor.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            policy.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let status = SetFileSecurityW(
+            path.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        );
+        let error = (status == 0).then(io::Error::last_os_error);
+        LocalFree(descriptor);
+        error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, value: Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    fn server(source: Source, name: &str) -> Server {
+        Server {
+            source,
+            name: name.into(),
+        }
+    }
+
+    fn fixture(home: &Path) -> PathBuf {
+        let project = home.join("repo");
+        let plugin = home.join("fixture-plugin");
+        let nested = project.join("src");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(project.join(".git")).unwrap();
+        write(
+            &home.join(".claude.json"),
+            json!({
+                "mcpServers": {
+                    "personal": {"type": "http", "url": "https://example.invalid", "headers": {"X-Test": "fixture"}},
+                    "same": {"command": "user"}
+                },
+                "projects": {
+                    nested.to_string_lossy(): {
+                        "mcpServers": {"local": {"command": "local"}}
+                    }
+                },
+                "claudeAiMcpEverConnected": ["claude.ai Fixture"]
+            }),
+        );
+        write(
+            &project.join(".mcp.json"),
+            json!({"mcpServers": {
+                "same": {"command": "project"},
+                "project": {"command": "project"},
+                "rejected": {"command": "rejected"}
+            }}),
+        );
+        write(
+            &nested.join(".claude/settings.local.json"),
+            json!({"disabledMcpjsonServers": ["rejected"]}),
+        );
+        write(
+            &home.join(".claude/settings.json"),
+            json!({"enabledPlugins": {"plugin@market": true, "off@market": false}}),
+        );
+        write(
+            &home.join(".claude/plugins/installed_plugins.json"),
+            json!({
+                "version": 2, "plugins": {
+                    "plugin@market": [{"scope": "user", "installPath": plugin}],
+                    "off@market": [{"scope": "user", "installPath": plugin}]
+                }
+            }),
+        );
+        write(
+            &plugin.join(".mcp.json"),
+            json!({"manifest": {"command": "${CLAUDE_PLUGIN_ROOT}/server"}}),
+        );
+        write(
+            &plugin.join(".claude-plugin/plugin.json"),
+            json!({
+                "name": "fixture-plugin",
+                "mcpServers": ["./additional.json", {"inline": {"type": "http", "url": "https://inline.invalid"}}]
+            }),
+        );
+        write(
+            &plugin.join("additional.json"),
+            json!({"additional": {"command": "additional"}}),
+        );
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            format!("[mcp_servers.personal]\nurl = 'https://example.invalid'\n[projects.{}]\ntrust_level = 'trusted'\n",
+                toml::Value::String(project.to_string_lossy().into_owned())),
+        )
+        .unwrap();
+        fs::create_dir_all(project.join(".codex")).unwrap();
+        fs::write(
+            project.join(".codex/config.toml"),
+            "[mcp_servers.project]\ncommand = 'fixture'\n",
+        )
+        .unwrap();
+        nested
+    }
+
+    #[test]
+    fn discovers_claude_and_codex_mcp_sources_from_config_files() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        let inventory = discover(home.path(), &Location::Native, Some(&cwd)).unwrap();
+        assert_eq!(
+            inventory.claude,
+            [
+                server(Source::User, "personal"),
+                server(Source::User, "same"),
+                server(Source::Project, "local"),
+                server(Source::Project, "project"),
+                server(Source::Project, "rejected"),
+                server(Source::Project, "same"),
+                server(Source::Plugin, "plugin:fixture-plugin:additional"),
+                server(Source::Plugin, "plugin:fixture-plugin:inline"),
+                server(Source::Plugin, "plugin:fixture-plugin:manifest"),
+                server(Source::ClaudeAi, "claude.ai Fixture"),
+            ]
+        );
+        assert_eq!(
+            inventory.codex,
+            [
+                server(Source::User, "personal"),
+                server(Source::Project, "project"),
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_claude_config_keeps_enabled_definitions_private() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        for selected in [
+            server(Source::User, "personal"),
+            server(Source::Project, "project"),
+            server(Source::Plugin, "plugin:fixture-plugin:inline"),
+        ] {
+            prefs.mcp.set_enabled(Provider::Claude, selected, false);
+        }
+        crate::ui_prefs::save(home.path(), &prefs).unwrap();
+
+        let launch = claude_launch(home.path(), &Location::Native, &cwd).unwrap();
+        let path = launch.config.as_deref().unwrap();
+        assert_eq!(&launch.args[..2], ["--strict-mcp-config", "--mcp-config"]);
+        assert_eq!(Path::new(&launch.args[2]), path);
+        assert!(path.starts_with(home.path().join(".hisyocode/mcp-config")));
+        let generated = read_json(path);
+        let definitions = generated["mcpServers"].as_object().unwrap();
+        assert_eq!(
+            definitions
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            [
+                "local",
+                "plugin:fixture-plugin:additional",
+                "plugin:fixture-plugin:manifest",
+                "same",
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(definitions["same"]["command"], "project");
+        let plugin_root = home.path().join("fixture-plugin");
+        let manifest = &definitions["plugin:fixture-plugin:manifest"];
+        assert_eq!(
+            manifest["command"],
+            format!("{}/server", plugin_root.display())
+        );
+        assert_eq!(
+            manifest["env"]["CLAUDE_PLUGIN_ROOT"],
+            plugin_root.to_string_lossy().as_ref()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let path = path.to_owned();
+        drop(launch);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn claude_launch_matrix_preserves_connector_and_local_choices() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        let local = server(Source::User, "personal");
+        let connector = server(Source::ClaudeAi, "claude.ai Fixture");
+        for connectors_on in [false, true] {
+            for local_on in [false, true] {
+                for connector_on in [false, true] {
+                    let mut prefs = crate::ui_prefs::UiPrefs::default();
+                    prefs.mcp.claude_ai = connectors_on;
+                    prefs
+                        .mcp
+                        .set_enabled(Provider::Claude, local.clone(), local_on);
+                    prefs
+                        .mcp
+                        .set_enabled(Provider::Claude, connector.clone(), connector_on);
+                    crate::ui_prefs::save(home.path(), &prefs).unwrap();
+                    let launch = claude_launch(home.path(), &Location::Native, &cwd).unwrap();
+                    assert_eq!(
+                        launch.env,
+                        if connectors_on {
+                            vec![]
+                        } else {
+                            vec![(CLAUDE_CONNECTORS.into(), "false".into())]
+                        }
+                    );
+                    if !connectors_on && !local_on {
+                        assert_eq!(launch.args[0], "--strict-mcp-config");
+                        assert!(launch.config.is_some());
+                    } else if connectors_on && !(local_on && connector_on) {
+                        assert_eq!(launch.args[0], "--settings");
+                        assert!(launch.config.is_none());
+                        let args: Value = serde_json::from_str(&launch.args[1]).unwrap();
+                        let denied: BTreeSet<_> = args["deniedMcpServers"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|rule| rule["serverName"].as_str().unwrap())
+                            .collect();
+                        assert_eq!(
+                            denied,
+                            [
+                                (!local_on).then_some(local.name.as_str()),
+                                (!connector_on).then_some(connector.name.as_str())
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect()
+                        );
+                    } else {
+                        assert!(launch.args.is_empty());
+                        assert!(launch.config.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_preferences_round_trip_and_codex_disables_only_selected_config() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = fixture(home.path());
+        let mut prefs: crate::ui_prefs::UiPrefs = serde_json::from_str("{}").unwrap();
+        let personal = server(Source::User, "personal");
+        assert!(!prefs.mcp.claude_ai);
+        assert!(prefs.mcp.enabled(Provider::Claude, &personal));
+        assert!(prefs.mcp.enabled(Provider::Codex, &personal));
+        assert!(codex_args(home.path(), &Location::Native, &cwd)
+            .unwrap()
+            .is_empty());
+        prefs
+            .mcp
+            .set_enabled(Provider::Codex, personal.clone(), false);
+        prefs
+            .mcp
+            .set_enabled(Provider::Codex, server(Source::Project, "missing"), false);
+        prefs.mcp.claude_ai = true;
+        crate::ui_prefs::save(home.path(), &prefs).unwrap();
+        let mut loaded = crate::ui_prefs::load(home.path());
+        assert_eq!(loaded, prefs);
+        assert!(loaded.mcp.enabled(Provider::Claude, &personal));
+        assert!(!loaded.mcp.enabled(Provider::Codex, &personal));
+        let args = codex_args(home.path(), &Location::Native, &cwd).unwrap();
+        assert_eq!(args[0], "-c");
+        let overrides: toml::Table = args[1].parse().unwrap();
+        assert_eq!(overrides["mcp_servers"].as_table().unwrap().len(), 1);
+        assert_eq!(
+            overrides["mcp_servers"]["personal"]["enabled"].as_bool(),
+            Some(false)
+        );
+        loaded.mcp.set_enabled(Provider::Codex, personal, true);
+        loaded
+            .mcp
+            .set_enabled(Provider::Codex, server(Source::Project, "project"), false);
+        crate::ui_prefs::save(home.path(), &loaded).unwrap();
+        assert!(!codex_args(home.path(), &Location::Native, &cwd)
+            .unwrap()
+            .is_empty());
+        fs::write(home.path().join(".codex/config.toml"), "").unwrap();
+        assert!(codex_args(home.path(), &Location::Native, &cwd)
+            .unwrap()
+            .is_empty());
+    }
+}

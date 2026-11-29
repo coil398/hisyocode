@@ -7400,6 +7400,7 @@ impl Render for RootView {
         self.restore_failed_send_draft();
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
+        crate::agent_mcp_settings::sync(self, cx);
         if self.settings.open && self.settings.page() == crate::settings::Page::Sharing {
             crate::mcp_settings::check_tailnet(self, cx);
         }

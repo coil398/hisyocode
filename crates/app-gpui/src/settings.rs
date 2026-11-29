@@ -47,6 +47,7 @@ impl Write for ListenWriter {
 pub struct Settings {
     pub open: bool,
     pub(crate) mcp: crate::mcp_settings::McpSettings,
+    pub(crate) agent_mcp: crate::agent_mcp_settings::State,
     page: Page,
     pub(crate) return_focus: Focus,
     pub(crate) focus_nav: bool,
@@ -123,6 +124,7 @@ impl Settings {
         Self {
             open: false,
             mcp: crate::mcp_settings::McpSettings::new(),
+            agent_mcp: Default::default(),
             page: Page::General,
             return_focus: Focus::Composer,
             focus_nav: false,
@@ -613,6 +615,7 @@ pub(crate) enum Page {
     General,
     Providers,
     Plugins,
+    Mcp,
     Permissions,
     Keys,
     Connection,
@@ -624,9 +627,9 @@ pub(crate) enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::General, Self::Providers, Self::Plugins, Self::Permissions, Self::Keys,
-        Self::Connection, Self::Sharing, Self::Data, Self::Resources, Self::Project, Self::About,
+        Self::Connection, Self::Sharing, Self::Mcp, Self::Data, Self::Resources, Self::Project, Self::About,
     ];
 
     pub(crate) fn id(self) -> &'static str {
@@ -635,6 +638,7 @@ impl Page {
             Self::Resources => "resources",
             Self::Providers => "providers",
             Self::Plugins => "plugins",
+            Self::Mcp => "agent-mcp",
             Self::Permissions => "permissions",
             Self::Keys => "keys",
             Self::Connection => "connection",
@@ -651,6 +655,7 @@ impl Page {
             Self::Resources => "リソース",
             Self::Providers => "プロバイダー",
             Self::Plugins => "プラグイン",
+            Self::Mcp => "MCP",
             Self::Permissions => "権限",
             Self::Keys => "キー",
             Self::Connection => "接続",
@@ -746,6 +751,7 @@ impl Page {
                     Row("linked-pcs", "つないだ PC", ""),
                 ]),
             ],
+            Self::Mcp => &[Group("", &[Row("agent-mcp", "MCP", "")])],
             Self::Sharing => &[Group("", &[Row("mcp", "外部アプリの接続", "")])],
             Self::Data => &[
                 Group("会話履歴", &[
@@ -1038,6 +1044,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     use hisyocode_core::{event_replay, settings_layers::Layer, sys};
     let Row(id, label, description) = row;
     if id == "resources" { return root.resource_page(theme).into_any_element(); }
+    if id == "agent-mcp" { return crate::agent_mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(theme, cx); }
     if id == "plugins-position" { return root.render_plugins_position_settings(theme, cx); }
@@ -1922,6 +1929,7 @@ mod tests {
                 "server", "listen-scope", "listen-address", "share-qr", "login-startup", "link-url", "linked-pcs",
             ]),
             (Page::Sharing, &["mcp"]),
+            (Page::Mcp, &["agent-mcp"]),
             (Page::Data, &["history", "thread.export", "usage"]),
             (Page::Resources, &["resources"]),
             (Page::Project, &["project.identity", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),

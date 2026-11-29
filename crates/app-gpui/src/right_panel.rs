@@ -1034,7 +1034,7 @@ fn prompt_heading(id: &'static str, title: &'static str, theme: Theme) -> gpui::
 fn prompt_row<'a>(
     key: (ThreadKey, String),
     title: String,
-    text: impl IntoIterator<Item = &'a str>,
+    text: impl Iterator<Item = &'a str> + Clone,
     selector: &'static str,
     root: &RootView,
     theme: Theme,
@@ -1042,11 +1042,17 @@ fn prompt_row<'a>(
 ) -> gpui::Div {
     let open = root.right_panel.expanded.contains(&key);
     let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+    let mut blocks = 0;
+    let tokens = text.clone().map(|block| {
+        blocks += 1;
+        approximate_prompt_tokens(block)
+    }).sum();
     let header = crate::ui::button_shell(gpui::SharedString::from(key.1.clone()), ButtonVariant::Ghost, false, true, theme)
         .debug_selector(move || selector.into())
         .w_full().min_w_0().justify_start().gap_1()
         .child(crate::ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
-        .child(single_line(title.clone()).min_w_0().text_size(crate::theme::TEXT_XS))
+        .child(single_line(title.clone()).min_w_0().flex_1().text_size(crate::theme::TEXT_XS))
+        .when(blocks > 0, |header| header.child(prompt_token_label(tokens, theme)))
         .tooltip(crate::theme::tooltip(title));
     div().flex().flex_col().flex_shrink_0().min_w_0()
         .child(expandable_panel_row(header, key, cx))
@@ -1054,8 +1060,21 @@ fn prompt_row<'a>(
             div().debug_selector(move || format!("{selector}-text"))
                 .flex().flex_col().gap_2().px_2().pb_2().min_w_0()
                 .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0]))
-                .children(text.into_iter().map(|part| div().min_w_0().child(part.to_owned()))),
+                .children(text.map(|part| {
+                    div().flex().flex_col().min_w_0()
+                        .when(blocks > 1, |block| block.child(prompt_token_label(approximate_prompt_tokens(part), theme)))
+                        .child(part.to_owned())
+                })),
         ))
+}
+
+fn approximate_prompt_tokens(text: &str) -> u64 {
+    text.len().div_ceil(4) as u64
+}
+
+fn prompt_token_label(tokens: u64, theme: Theme) -> gpui::Div {
+    div().flex_shrink_0().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+        .child(format!("約 {} トークン", hisyocode_core::usage::format_tokens(tokens)))
 }
 
 fn provider_status(status: subagents::Status) -> session_list::RowStatus {

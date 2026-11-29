@@ -607,7 +607,7 @@ fn linux_system_directory(provider: Provider) -> Option<&'static str> {
     }
 }
 
-fn system_directory(provider: Provider) -> Option<PathBuf> {
+pub(crate) fn system_directory(provider: Provider) -> Option<PathBuf> {
     if cfg!(windows) {
         match provider {
             Provider::Claude => Some(PathBuf::from(r"C:\Program Files\ClaudeCode")),
