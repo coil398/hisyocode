@@ -229,6 +229,7 @@ pub struct RootView {
     /// 会話の詳細の追従スクロール。下端にいる間は、新しい発言が来たら下端へ送る。
     detail_scroll: gpui::ScrollHandle,
     detail_list: gpui::ListState,
+    detail_list_widths: Option<(gpui::Pixels, gpui::Pixels)>,
     detail_rows: std::rc::Rc<Vec<session_list::TranscriptRow>>,
     detail_row_stamps: Vec<u64>,
     detail_list_key: Option<ThreadKey>,
@@ -537,7 +538,8 @@ impl RootView {
             desktop_services: false,
             provisional_owned: BTreeMap::new(),
             detail_scroll: gpui::ScrollHandle::new(),
-            detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(160.)),
+            detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(160.)).measure_all(),
+            detail_list_widths: None,
             detail_rows: Default::default(),
             detail_row_stamps: Vec::new(),
             detail_list_key: None,
@@ -4974,6 +4976,8 @@ impl RootView {
         };
         let away;
         if virtualized {
+            let rows_changed = rows != *self.detail_rows;
+            let stamps_changed = stamps != self.detail_row_stamps;
             if self.detail_list_key != key {
                 self.detail_list_key = key.clone();
                 self.detail_list.reset(rows.len() + 1);
@@ -4986,7 +4990,7 @@ impl RootView {
                     let item_ix = (previous_count * (-offset / max)).floor() as usize;
                     self.detail_list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.) });
                 }
-            } else if rows != *self.detail_rows {
+            } else if rows_changed {
                 let old = &self.detail_rows;
                 let prefix = old.iter().zip(&rows).take_while(|(a, b)| a.same_slot(b)).count();
                 let suffix = if prefix < old.len() || prefix < rows.len() {
@@ -5009,17 +5013,22 @@ impl RootView {
                         Self::invalidate_detail_list_row(&self.detail_list, new_index + 1);
                     }
                 }
-            } else if stamps != self.detail_row_stamps {
+            } else if stamps_changed {
                 for (index, stamp) in stamps.iter().enumerate() {
                     if self.detail_row_stamps.get(index) != Some(stamp) {
                         Self::invalidate_detail_list_row(&self.detail_list, index + 1);
                     }
                 }
             }
-            if rows != *self.detail_rows {
+            if rows_changed || stamps_changed {
+                // Splices leave zero-height entries until measured, including offscreen rows.
+                // measure_all reuses the cached sizes of the unchanged entries.
+                self.detail_list.clone().measure_all();
+            }
+            if rows_changed {
                 self.detail_rows = std::rc::Rc::new(rows);
             }
-            if stamps != self.detail_row_stamps {
+            if stamps_changed {
                 self.detail_row_stamps = stamps;
             }
             if hit != self.detail_list_hit {
@@ -5036,14 +5045,37 @@ impl RootView {
             away = self.detail_list.logical_scroll_top().item_ix < self.detail_list.item_count();
             let rows = self.detail_rows.clone();
             let root = cx.entity();
+            let measure_root = root.clone();
             detail = detail.child(
+                // Run before the list's prepaint, using the laid-out width even when
+                // the transcript column is already capped at its maximum width.
+                gpui::canvas(move |bounds, _, cx| {
+                    measure_root.update(cx, |root, _| {
+                        let width = bounds.size.width;
+                        let previous = root.detail_list_widths.replace((width, content_width));
+                        if let Some((old_width, old_content_width)) = previous {
+                            let list = &root.detail_list;
+                            if old_width != width {
+                                // GPUI will discard the old heights in the list's prepaint.
+                                list.clone().measure_all();
+                            } else if old_content_width != content_width {
+                                let top = list.logical_scroll_top();
+                                let count = list.item_count();
+                                list.reset(count);
+                                if top.item_ix < count {
+                                    list.scroll_to(top);
+                                }
+                            }
+                        }
+                    });
+                }, |_, (), _, _| {}).absolute().inset_0(),
+            ).child(
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
                         // 各行も通常表示と同じ確定幅で測り、Flexbox の幅揺れによる見切れを防ぐ。
                         div().w_full().flex().justify_center().px(crate::theme::SP_4)
                             .child(div().w(content_width).min_w_0()
                                 .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before() })
-                                .when(index == rows.len(), |row| row.pb(crate::theme::SP_4))
                                 .child(if index == 0 {
                                     root.render_transcript_header(cx).into_any_element()
                                 } else {
@@ -5051,7 +5083,7 @@ impl RootView {
                                 }))
                             .into_any_element()
                     })
-                }).flex_1().w_full().min_h_0()
+                }).flex_1().w_full().min_h_0().pb(crate::theme::SP_4)
             );
         } else {
             self.detail_list_key = None;
@@ -6673,7 +6705,7 @@ mod tests {
             let cache = root.markdown_cache.borrow();
             assert_eq!(cache.display_text(&key, (row.turns[0].index, 79), markdown),
                 Some("Heading\nBody\necho value\n"));
-            assert!(cache.display_text(&key, (row.turns[0].index, 0), "発言 0").is_none());
+            assert_eq!(cache.display_text(&key, (row.turns[0].index, 0), "発言 0"), Some("発言 0\n"));
         });
         let code = cx.debug_bounds("transcript-code-text").unwrap();
         let start = gpui::point(code.left() + px(14.), code.top() + px(12.));
@@ -6893,6 +6925,135 @@ mod tests {
         cx.simulate_click(work.center(), gpui::Modifiers::default());
         draw(cx);
         assert!(view.read_with(cx, |root, _| root.detail_list.item_count() > before_expand));
+    }
+
+    #[gpui::test]
+    fn virtual_transcript_reaches_the_header_after_resize(cx: &mut gpui::TestAppContext) {
+        let mut row = session("resize-virtual", "会話", TurnStatus::Running);
+        row.turns[0].items.extend((0..160).map(|index| TurnItem::AssistantMessage {
+            text: format!("発言 {index} {}", "折り返す長さの文章です。".repeat(1 + index % 32)),
+        }));
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        check_virtual_transcript_resize_and_append(cx, root, 640.);
+    }
+
+    #[gpui::test]
+    #[ignore = "requires the event snapshot file in HISYOCODE_RESIZE_REPLAY"]
+    fn virtual_transcript_reaches_the_header_after_resize_in_real_replay(cx: &mut gpui::TestAppContext) {
+        let path = std::env::var_os("HISYOCODE_RESIZE_REPLAY").unwrap();
+        let snapshot = std::fs::read_to_string(path).unwrap();
+        let records: Vec<hisyocode_core::agent::ThreadEvent> = snapshot.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let id = &records.first().unwrap().thread_id.0;
+        let row = hisyocode_core::event_replay::session_from_events(id, None, &records);
+        // The saved turns are completed and collapsed. Open the largest work log
+        // so the replay exercises the virtual list with actual tool and message rows.
+        let rows = session_list::transcript_rows(&row, false, None, &BTreeMap::new());
+        let (_, work_log) = rows.iter().filter_map(|item| match item {
+            session_list::TranscriptRow::WorkLog { turn, range, open: false } => {
+                Some((range.len(), (row.turns[*turn].index, range.start)))
+            }
+            _ => None,
+        }).max_by_key(|(len, _)| *len).unwrap();
+        let mut root = RootView::with_sessions(vec![row]);
+        root.list.select(0);
+        root.toggle_work_log(work_log, false);
+        check_virtual_transcript_resize_and_append(cx, root, 8192.);
+    }
+
+    fn check_virtual_transcript_resize_and_append(cx: &mut gpui::TestAppContext, root: RootView, wheel_step: f32) {
+        let (view, cx) = cx.add_window_view(|_, _| root);
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1600.), px(720.)));
+        let started = std::time::Instant::now();
+        draw(cx);
+        let initial_layout = started.elapsed();
+        let top = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
+            let top = root.detail_list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        });
+        let count = view.read_with(cx, |root, _| root.detail_list.item_count());
+        assert!(count > 33, "expected a virtual transcript, got {count} list slots");
+        assert_eq!(top(cx), (count, px(0.)));
+        // The list width changes here while the transcript column stays capped.
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        draw(cx);
+        assert_eq!(top(cx), (count, px(0.)));
+        assert!(cx.debug_bounds("transcript-latest").is_none());
+
+        let wheel = |cx: &mut gpui::VisualTestContext, delta| {
+            let detail = cx.debug_bounds("detail").unwrap();
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(detail.left() + px(20.), detail.center().y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            draw(cx);
+        };
+        wheel(cx, 240.);
+        let before_resize = top(cx);
+        assert!(before_resize.0 < count);
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let started = std::time::Instant::now();
+        draw(cx);
+        let resize_layout = started.elapsed();
+        assert_eq!(top(cx), before_resize);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+
+        for _ in 0..32 {
+            wheel(cx, wheel_step);
+            if top(cx) == (0, px(0.)) {
+                break;
+            }
+        }
+        assert_eq!(top(cx), (0, px(0.)), "the wheel must reach the header after resizing");
+        view.read_with(cx, |root, _| {
+            assert!(root.detail_list.bounds_for_item(0).unwrap().size.height > px(0.));
+        });
+
+        view.update(cx, |root, cx| {
+            let turn = root.list.selected_session_mut().unwrap().turns.last_mut().unwrap();
+            turn.items.extend((0..40).map(|index| TurnItem::AssistantMessage {
+                text: format!("追記 {index} {}", "新しく届いた文章です。".repeat(1 + index % 24)),
+            }));
+            turn.items.push(TurnItem::AssistantMessage { text: "```sh\necho new-end\n```".into() });
+            cx.notify();
+        });
+        let started = std::time::Instant::now();
+        draw(cx);
+        let append_layout = started.elapsed();
+        assert_eq!(top(cx), (0, px(0.)));
+        let new_count = count + 41;
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.detail_list.item_count(), new_count);
+            for index in count..new_count {
+                assert!(root.detail_list.bounds_for_item(index).is_some_and(|bounds| bounds.size.height > px(0.)),
+                    "appended row {index} has no height while offscreen");
+            }
+        });
+        for _ in 0..42 {
+            wheel(cx, -wheel_step);
+            if top(cx) == (new_count, px(0.)) {
+                break;
+            }
+        }
+        assert_eq!(top(cx), (new_count, px(0.)));
+        let code = cx.debug_bounds("transcript-code").unwrap();
+        let detail = cx.debug_bounds("detail").unwrap();
+        assert!(code.top() >= detail.top() && code.bottom() <= detail.bottom());
+
+        let mut redraws = [std::time::Duration::ZERO; 7];
+        for duration in &mut redraws {
+            view.update(cx, |_, cx| cx.notify());
+            let started = std::time::Instant::now();
+            draw(cx);
+            *duration = started.elapsed();
+        }
+        redraws.sort();
+        let redraw = redraws[redraws.len() / 2];
+        eprintln!("{count} rows: initial={initial_layout:?} resize={resize_layout:?} append 41={append_layout:?} redraw median={redraw:?}");
     }
 
     #[gpui::test]
