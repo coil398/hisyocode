@@ -2979,28 +2979,27 @@ impl RootView {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
         if self.hermes.enabled() { list = list.child(self.render_hermes_group(cx)); }
-        let mut workspace_summaries = BTreeMap::<String, (usize, bool)>::new();
+        let mut group_summaries = BTreeMap::<&str, (usize, bool)>::new();
         for (name, _, keys) in &section_list {
-            if name.starts_with("workspace:") {
-                let group = name.split('/').next().unwrap_or(name);
-                let (count, attention) = workspace_summaries.entry(group.to_owned()).or_default();
+            if let Some(group) = workspaces::sidebar_group(name) {
+                let (count, attention) = group_summaries.entry(group).or_default();
                 *count += keys.len();
-                *attention |= !self.workspace_section_open(name)
+                *attention |= !self.sidebar_group_open(group)
                     && self.section_has_pending(keys, parents, children);
             }
         }
-        let workspace_summary = (!workspace_summaries.is_empty()).then(|| {
-            let count = workspace_summaries.values().map(|(count, _)| count).sum();
-            let attention = self.workspaces.all_collapsed
-                && workspace_summaries.values().any(|(_, attention)| *attention);
-            (count, attention)
-        });
+        let workspace_summary = self.workspace_grouped().then(|| {
+            group_summaries.iter().filter(|(name, _)| name.starts_with("workspace:"))
+                .fold((0, false), |(count, attention), (_, (next_count, next_attention))| {
+                    (count + next_count, attention || (self.workspaces.all_collapsed && *next_attention))
+                })
+        }).filter(|_| !self.workspaces.workspaces.is_empty());
         list = list.child(self.workspace_sidebar_heading(workspace_summary, theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
         let mut item_index = 1 + usize::from(self.hermes.enabled());
         let mut list_loading = self.initial_list_pending();
         if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.hermes.enabled()
-            && (!self.workspace_grouped() || section_list.is_empty()) && !list_loading
+            && section_list.is_empty() && !list_loading
         {
             list = list.child(
                 div()
@@ -3025,19 +3024,20 @@ impl RootView {
         } else {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
-            for (name, label, keys) in section_list {
+            for (name, label, keys) in &section_list {
                 let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
-                if workspace_section {
-                    if self.workspaces.all_collapsed {
+                let group = workspaces::sidebar_group(name);
+                if let Some(group) = group {
+                    if workspace_section && self.workspaces.all_collapsed {
                         continue;
                     }
-                    if !name.contains('/') {
-                        let summary = workspace_summaries.get(&name).copied().unwrap_or_default();
-                        let show_empty = summary.0 == 0 && self.section_open(&name);
+                    if group == name {
+                        let summary = group_summaries[group];
+                        let show_empty = summary.0 == 0 && self.section_open(name);
                         let empty_selector = format!("section-{name}/empty");
                         item_index += 1;
-                        list = list.child(self.workspace_group_header(name, label, summary, selected_workspace, theme, cx));
+                        list = list.child(self.sidebar_group_header(name.clone(), label.clone(), summary, selected_workspace, theme, cx));
                         if show_empty {
                             item_index += 1;
                             list = list.child(div().debug_selector(|| empty_selector)
@@ -3046,13 +3046,14 @@ impl RootView {
                         }
                         continue;
                     }
-                    if !self.workspace_section_open(&name) {
+                    if !self.sidebar_group_open(group) {
                         continue;
                     }
                 }
-                let remote = self.remotes.iter().find(|remote| remote.section() == name);
+                let remote = self.remotes.iter().find(|remote| &remote.section() == name);
                 let is_remote = remote.is_some();
-                let open_section = self.section_open(&name);
+                let accepts_drop = !is_remote && keys.iter().any(|key| !key.0.starts_with('@'));
+                let open_section = self.section_open(name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
                 if count == 0 && !is_remote {
                     continue;
@@ -3069,32 +3070,32 @@ impl RootView {
                             .debug_selector(|| format!("section-{name}"))
                             .flex().justify_between().gap_1()
                             .px(crate::theme::SP_2)
-                            .when(workspace_section, |header| header.pl_4())
-                            .when(!workspace_section, |header| header.mt_2())
+                            .when(group.is_some(), |header| header.ml(crate::theme::SP_4))
+                            .when(group.is_none(), |header| header.mt_2())
                             .pt(crate::theme::SP_1)
                             .pb(crate::theme::SP_1)
                             .text_size(crate::theme::TEXT_MICRO)
                             .text_color(rgb(theme.fg[1]))
                             .items_center()
                             .child(disclosure_icon(open_section, theme))
-                            .child(crate::theme::single_line(remote.map_or(label, |remote| remote.remote.name.clone())).flex_1())
+                            .child(crate::theme::single_line(remote.map_or_else(|| label.clone(), |remote| remote.remote.name.clone())).flex_1())
                             .when(std::mem::take(&mut list_loading), |header| {
                                 header.child(list_loading_indicator(theme))
                             })
                             .when_some(remote, |header, remote| header.child(div().flex_shrink_0().whitespace_nowrap()
                                 .child(remote.connection_label())))
-                            .when(!open_section && self.section_has_pending(&keys, parents, children), |header| {
-                                header.child(workspaces::attention_dot(&name, theme))
+                            .when(!open_section && self.section_has_pending(keys, parents, children), |header| {
+                                header.child(workspaces::attention_dot(name, theme))
                             })
                             .child(
                                 div().flex_shrink_0().px_2().rounded_full()
                                     .font_family(crate::theme::font_mono())
-                                    .when(name == "active" && count > 0, |badge| {
+                                    .when(section_status == "active" && !workspace_section && count > 0, |badge| {
                                         badge.bg(Theme::tint(theme.warn)).text_color(rgb(theme.warn))
                                     })
                                     .child(count.to_string()),
                             )
-                            .when(!is_remote, |header| {
+                            .when(accepts_drop, |header| {
                                 header.on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
                                     let _ = this.drop_keys(&drag.keys, DropTarget::Section(header_section.clone()));
                                 }))
@@ -3106,7 +3107,7 @@ impl RootView {
                     list = list.child(div().px_4().py_1().text_size(crate::theme::TEXT_MICRO)
                         .text_color(rgb(theme.fg[2])).child("スレッドなし"));
                 }
-                let rows = self.section_rows(&name, &keys, parents, children);
+                let rows = self.section_rows(name, keys, parents, children);
                 for (_, key, depth, kid_count, open) in &rows {
                     let session = self.sidebar_session(key);
                     let selected = selected_key.as_ref() == Some(key);
@@ -3131,15 +3132,16 @@ impl RootView {
                     let row_key = key.clone();
                     let menu_key = key.clone();
                     let drop_key = key.clone();
-                    let mut row = div()
+                    let row = div()
                         .id(SharedString::from(format!("thread-{}", key.0)))
                         .debug_selector(|| format!("thread-{}", key.0))
                         .flex()
                         .items_center()
                         .gap_2()
                         .min_h(crate::theme::ROW_MIN_H)
+                        .relative()
+                        .ml(crate::theme::SP_4 * (1 + (*depth).min(3)) as f32)
                         .px(crate::theme::SP_3)
-                        .pl(crate::theme::SP_3 + px(16. * (*depth).min(3) as f32))
                         .py(crate::theme::SP_2)
                         .rounded(crate::theme::R_SM)
                         .cursor_pointer()
@@ -3150,6 +3152,11 @@ impl RootView {
                         .when(!selected, |row| {
                             row.hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 60)))
                         })
+                        .when(*depth > 0, |row| row.child(
+                            div().absolute().top_0().bottom_0().left(-crate::theme::SP_2)
+                                .w(px(1.)).bg(rgb(theme.line))
+                                .debug_selector(|| format!("thread-guide-{}", key.0)),
+                        ))
                         .text_color(rgb(theme.fg[0]))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.select_key(&row_key);
@@ -3172,14 +3179,7 @@ impl RootView {
                             return activity.label(true);
                         }
                         let agent = session_list::agent_label(&session.agent);
-                        if *depth > 0 {
-                            return agent;
-                        }
-                        let repo = session_list::repo_label(session);
-                        if repo == "—" { agent } else { format!("{repo} · {agent}") }
-                    }).unwrap_or_default();
-                    if let Some(session) = session {
-                        if let Some(id) = session.model.model.as_deref() {
+                        let meta = if let Some(id) = session.model.model.as_deref() {
                             let provider = session_list::runtime_name(&session.agent);
                             let model = if let Some(remote) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
                                 .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote))
@@ -3188,9 +3188,17 @@ impl RootView {
                             } else {
                                 self.models.display_name(provider, &self.live.session_location(session), id)
                             };
-                            row = row.tooltip(crate::theme::tooltip(session_list::model_text(session, model)));
+                            let model = session_list::model_text(session, model);
+                            if model.is_empty() || model == agent { agent } else { format!("{agent} · {model}") }
+                        } else {
+                            agent
+                        };
+                        if workspace_section && *depth == 0 {
+                            let repo = session_list::repo_label(session);
+                            if repo != "—" { return format!("{meta} · {repo}"); }
                         }
-                    }
+                        meta
+                    }).unwrap_or_default();
                     let mut toggle = None;
                     if *kid_count > 0 {
                         let toggle_key = key.clone();
@@ -3214,7 +3222,7 @@ impl RootView {
                                 .into_any_element(),
                         );
                     }
-                    row = row.child(
+                    let mut row = row.child(
                         div()
                             .flex()
                             .flex_col()
@@ -4481,23 +4489,6 @@ impl RootView {
             ])
         };
         let (mut parents, mut children) = self.sidebar_tree(&sections);
-        if self.list_mode == ListMode::Status {
-            let mut by_state: [Vec<ThreadKey>; 3] = Default::default();
-            for (_, _, keys) in &mut sections[1..4] {
-                for key in keys.drain(..) {
-                    let priority = self.tree_row_status(&key, &children).priority();
-                    by_state[usize::from(priority)].push(key);
-                }
-            }
-            for ((_, _, keys), state_keys) in sections[1..4].iter_mut().zip(by_state) {
-                *keys = state_keys;
-            }
-        }
-        for (name, _, keys) in &mut sections {
-            if self.list_mode == ListMode::Project || name == "pinned" || name == "snoozed" {
-                keys.sort_by_key(|key| self.tree_row_status(key, &children).priority());
-            }
-        }
         let remote_at = sections.iter().position(|(name, _, _)| name == "settled").unwrap_or(sections.len());
         sections.splice(remote_at..remote_at, self.remotes.iter().map(|remote| {
             let state = remote.connection_label();
@@ -4506,9 +4497,7 @@ impl RootView {
             let keys = threads.into_iter().map(|thread| remote.key(&thread.thread_id)).collect();
             (remote.section(), format!("{} · {state}", remote.remote.name), keys)
         }));
-        if self.workspace_grouped() {
-            sections = self.workspace_sections(sections, &mut parents, &mut children);
-        }
+        let sections = self.grouped_sidebar_sections(sections, &mut parents, &mut children);
         (sections, parents, children)
     }
 
@@ -4520,7 +4509,8 @@ impl RootView {
     }
 
     fn section_open(&self, name: &str) -> bool {
-        self.workspace_section_open(name) && !self.workspaces.collapsed_sections.contains(name)
+        workspaces::sidebar_group(name).is_none_or(|group| self.sidebar_group_open(group))
+            && !self.workspaces.collapsed_sections.contains(name)
     }
 
     fn reveal_thread_in_sidebar(&mut self, key: &ThreadKey, has_parent: bool) {
@@ -8417,9 +8407,9 @@ mod tests {
         assert!(cx.debug_bounds("section-attention-workspaces").is_some());
         assert_eq!(visible(cx), ["codex/outside"]);
 
-        click(cx, "section-settled");
+        click(cx, "section-folder:local:native:/settled");
         assert!(visible(cx).is_empty());
-        click(cx, "section-settled");
+        click(cx, "section-folder:local:native:/settled");
         assert_eq!(visible(cx), ["codex/outside"]);
     }
 
@@ -8431,7 +8421,8 @@ mod tests {
         let mut child = session("child", "Find this child", TurnStatus::Completed);
         child.cwd = parent.cwd.clone();
         child.parent = Some(parent.id.clone());
-        let outside = session("outside", "Find this outside", TurnStatus::Completed);
+        let mut outside = session("outside", "Find this outside", TurnStatus::Completed);
+        outside.cwd = Some("/tmp/hs-flow".into());
         let parent_key = ThreadKey::of(&parent);
         let child_key = ThreadKey::of(&child);
         let outside_key = ThreadKey::of(&outside);
@@ -8445,7 +8436,9 @@ mod tests {
         });
         root.workspaces.all_collapsed = true;
         root.workspaces.collapsed.insert(1);
-        for section in ["workspace:1/working", "workspace:1/settled", "settled"] {
+        let folder = sidebar_folder_group(&root, "hs-flow");
+        let done = format!("{folder}/settled");
+        for section in ["workspace:1/working", "workspace:1/settled", &folder, &done] {
             root.toggle_sidebar_section(section).unwrap();
         }
 
@@ -8460,7 +8453,8 @@ mod tests {
         assert_eq!(restarted.selected_key(), Some(child_key.clone()));
         assert_eq!(restarted.visible_sidebar_keys(), [parent_key, child_key]);
         assert!(!restarted.section_open("workspace:1/settled"));
-        assert!(!restarted.section_open("settled"));
+        assert!(!restarted.section_open(&folder));
+        assert!(!restarted.section_open(&done));
 
         restarted.select_key(&outside_key);
         assert!(restarted.visible_sidebar_keys().contains(&outside_key));
@@ -8502,14 +8496,23 @@ mod tests {
         assert_eq!(view.read_with(cx, |root, _| root.list.selected_session().unwrap().id.0.clone()), "child");
     }
 
+    fn sidebar_folder_group(root: &RootView, label: &str) -> String {
+        root.sidebar_sections().into_iter().find(|(id, name, _)| {
+            id.starts_with("folder:") && !id.contains('/') && name == label
+        }).unwrap().0
+    }
+
     #[test]
-    fn sidebar_groups_threads_by_workspace_and_status_only_when_enabled() {
+    fn sidebar_nests_statuses_in_workspaces_and_folders() {
         use hisyocode_core::workspaces::Workspace;
         let input = [
             ("running", "/projects/main", TurnStatus::Running),
             ("waiting", "/projects/main/sub", TurnStatus::WaitingApproval),
             ("done", "/projects/docs", TurnStatus::Completed),
-            ("other", "/projects/mainland", TurnStatus::Completed),
+            ("other", "/tmp/hs-flow", TurnStatus::Completed),
+            ("other-running", "/tmp/hs-flow", TurnStatus::Running),
+            ("outside-prefix", "/projects/mainland", TurnStatus::Completed),
+            ("same-name", "/work/hs-flow", TurnStatus::Completed),
         ];
         let mut root = RootView::with_sessions(input.into_iter().map(|(id, cwd, status)| {
             let mut row = session(id, id, status);
@@ -8526,20 +8529,70 @@ mod tests {
         check(&root, "workspace:1/working", &["running"]);
         check(&root, "workspace:1/active", &["waiting"]);
         check(&root, "workspace:2/settled", &["done"]);
-        check(&root, "settled", &["other"]);
+        let sections = root.sidebar_sections();
+        let folders: Vec<_> = sections.iter().filter(|(id, name, keys)| {
+            workspaces::sidebar_group(id) == Some(id.as_str()) && name == "hs-flow" && keys.is_empty()
+        }).collect();
+        assert_eq!(folders.len(), 2);
+        check(&root, &format!("{}/working", folders[0].0), &["other-running"]);
+        check(&root, &format!("{}/settled", folders[0].0), &["other"]);
+        check(&root, &format!("{}/settled", folders[1].0), &["same-name"]);
+        check(&root, &format!("{}/settled", sidebar_folder_group(&root, "mainland")), &["outside-prefix"]);
+        assert!(sections.iter().all(|(id, _, _)| workspaces::sidebar_group(id).is_some()));
         root.workspaces.collapsed.insert(1);
-        let visible = root.visible_sidebar_keys();
-        assert_eq!(visible.len(), 2);
+        assert_eq!(root.visible_sidebar_keys().len(), 5);
         root.workspaces.grouped = Some(false);
-        check(&root, "working", &["running"]);
-        check(&root, "active", &["waiting"]);
-        let (_, _, done) = root.sidebar_sections().into_iter().find(|(id, _, _)| id == "settled").unwrap();
-        assert_eq!(done.len(), 2);
+        check(&root, &format!("{}/working", sidebar_folder_group(&root, "main")), &["running"]);
+        check(&root, &format!("{}/active", sidebar_folder_group(&root, "sub")), &["waiting"]);
+        assert_eq!(root.visible_sidebar_keys().len(), 7);
+    }
+
+    #[gpui::test]
+    fn sidebar_child_uses_the_thread_row_at_one_more_indent(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("parent", "Parent", TurnStatus::Completed);
+            parent.cwd = Some("/tmp/hs-flow".into());
+            let mut child = session("child", "Child", TurnStatus::WaitingApproval);
+            child.cwd = parent.cwd.clone();
+            child.parent = Some(parent.id.clone());
+            let mut root = RootView::with_sessions(vec![parent, child]);
+            root.focus = Focus::List;
+            root.select_key(&ThreadKey("codex/parent".into()));
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(720.)));
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        draw(cx);
+        let group = cx.debug_bounds("section-folder:local:native:%2Ftmp%2Fhs-flow").unwrap();
+        let status = "section-folder:local:native:%2Ftmp%2Fhs-flow/active";
+        let subheading = cx.debug_bounds(status).unwrap();
+        let parent = cx.debug_bounds("thread-codex/parent").unwrap();
+        let child = cx.debug_bounds("thread-codex/child").unwrap();
+        let guide = cx.debug_bounds("thread-guide-codex/child").unwrap();
+        assert!(group.left() < subheading.left());
+        assert_eq!(subheading.left(), parent.left());
+        assert_eq!(child.left() - parent.left(), crate::theme::SP_4);
+        assert_eq!(child.right(), parent.right());
+        assert_eq!(child.size.height, parent.size.height);
+        assert!(parent.left() < guide.left() && guide.right() < child.left());
+        assert!(cx.debug_bounds("thread-guide-codex/parent").is_none());
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        assert_eq!(view.read_with(cx, |root, _| root.selected_key()), Some(ThreadKey("codex/child".into())));
+        assert_eq!(cx.debug_bounds("thread-codex/child"), Some(child));
+        assert_eq!(cx.debug_bounds("thread-codex/parent"), Some(parent));
+
+        let group = cx.debug_bounds("section-folder:local:native:%2Ftmp%2Fhs-flow").unwrap();
+        cx.simulate_mouse_move(group.center(), None, gpui::Modifiers::default());
+        cx.simulate_click(group.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.visible_sidebar_keys().is_empty()));
+        assert!(cx.debug_bounds("section-attention-folder:local:native:%2Ftmp%2Fhs-flow").is_some());
     }
 
     #[gpui::test]
     fn workspace_sidebar_hides_empty_statuses_and_other_but_keeps_empty_workspaces(cx: &mut gpui::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
+        let (view, cx) = cx.add_window_view(|_, _| {
             let mut running = session("running", "Running", TurnStatus::Running);
             running.cwd = Some("/projects/main".into());
             let mut child = session("child", "Child", TurnStatus::Completed);
@@ -8565,10 +8618,12 @@ mod tests {
         }
         for section in [
             "section-workspace:1/settled", "section-workspace:1/empty", "section-workspace:2/working",
-            "section-workspace:2/active", "section-workspace:2/settled", "section-workspace:other",
+            "section-workspace:2/active", "section-workspace:2/settled",
         ] {
             assert!(cx.debug_bounds(section).is_none(), "{section}");
         }
+        assert!(view.read_with(cx, |root, _| root.sidebar_sections().iter()
+            .all(|(id, _, _)| id.starts_with("workspace:"))));
     }
 
     #[gpui::test]
@@ -9672,8 +9727,9 @@ mod tests {
         }]);
         let sections = root.sidebar_sections();
         let index = sections.iter().position(|(name, _, _)| name == "@demo").unwrap();
-        assert_eq!(sections[index - 1].0, "working");
-        assert_eq!(sections[index + 1].0, "settled");
+        let folder = sidebar_folder_group(&root, "その他");
+        assert_eq!(sections[index - 2].0, format!("{folder}/working"));
+        assert_eq!(sections[index - 1].0, format!("{folder}/settled"));
         assert_eq!(sections[index].1, "DESKTOP-DEMO · 切断 · 再接続中");
         assert!(sections[index].2.is_empty());
         assert!(root.section_open("@demo"));
