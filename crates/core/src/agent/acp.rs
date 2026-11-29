@@ -15,7 +15,8 @@
 //! `session/fork` に触れるが、リクエスト形が公式スキーマに無いので fork は未実装。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -564,9 +565,10 @@ impl AcpConnection {
         let pump_events = events.clone();
         let retired = Arc::new(AtomicBool::new(false));
         let pump_retired = Arc::clone(&retired);
+        let agy_location = (profile.id == "agy").then(|| params.location.clone());
         let pump = thread::Builder::new()
             .name(format!("{}-acp-pump", profile.id))
-            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired))
+            .spawn(move || pump(incoming, pump_rpc, pump_state, pump_events, pump_retired, agy_location))
             .map_err(|error| rpc.failed_start(AgentError::Io { message: error.to_string() }))?;
 
         let images = match handshake(&rpc, &state, params, cwd, profile, events) {
@@ -987,6 +989,7 @@ fn pump(
     state: Arc<Mutex<LiveState>>,
     events: Sender<AgentEvent>,
     retired: Arc<AtomicBool>,
+    agy_location: Option<location::Location>,
 ) {
     for item in incoming {
         if retired.load(Ordering::Acquire) {
@@ -1055,20 +1058,24 @@ fn pump(
                 let mut state = lock(&state);
                 state.loading.take();
                 let was_open = state.status == ConnectionStatus::Open;
+                let unexpected = was_open && !state.stopped;
                 state.status = ConnectionStatus::Closed;
-                if was_open && !state.stopped {
-                    let message = if stderr_tail.is_empty() {
-                        "acp agent exited".into()
+                state.turn.take();
+                state.pending.clear();
+                drop(state);
+                if unexpected {
+                    let reason = if stderr_tail.trim().is_empty() {
+                        agy_location.as_ref().and_then(|location| {
+                            agy_exit_reason(rpc.provider_pid()?, location)
+                        })
                     } else {
-                        bound(&stderr_tail, ITEM_TEXT_MAX_BYTES)
+                        Some(stderr_tail)
                     };
                     let _ = events.send(AgentEvent::Error {
-                        message,
+                        message: acp_exit_message(code, reason.as_deref()),
                         fatal: true,
                     });
                 }
-                state.turn.take();
-                state.pending.clear();
                 if was_open {
                     let _ = events.send(AgentEvent::Exited { code });
                 }
@@ -1076,6 +1083,75 @@ fn pump(
             }
         }
     }
+}
+
+fn agy_exit_reason(pid: u32, location: &location::Location) -> Option<String> {
+    let home = crate::sys::home_dir();
+    let log_dir = home.join(".gemini/antigravity-cli/log");
+    match location {
+        location::Location::Wsl { distro } if cfg!(windows) => {
+            let command = format!(
+                "cat ~/.gemini/antigravity-cli/log/acp-server-*-{pid}.log 2>/dev/null | tail -c 65536"
+            );
+            let output = crate::sys::cmd("wsl.exe")
+                .args(["-d", distro, "--exec", "sh", "-lc", &command])
+                .output()
+                .ok()?;
+            output.status.success()
+                .then(|| agy_reason_from_log(&String::from_utf8_lossy(&output.stdout)))
+                .flatten()
+        }
+        _ => agy_log_reason(&log_dir, pid),
+    }
+}
+
+fn latest_agy_log(dir: &Path, pid: u32) -> Option<PathBuf> {
+    let suffix = format!("-{pid}.log");
+    std::fs::read_dir(dir).ok()?.filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("acp-server-") && entry.file_name().to_string_lossy().ends_with(&suffix))
+        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+        .map(|entry| entry.path())
+}
+
+fn acp_exit_message(code: Option<i32>, reason: Option<&str>) -> String {
+    let mut message = match code {
+        Some(code) => format!("エージェントが終了（コード {code}）"),
+        None => "エージェントが終了".into(),
+    };
+    if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+        let reason = if reason.to_ascii_lowercase().contains("no space left on device") {
+            "ディスクの空きがありません".to_string()
+        } else {
+            bound(reason, ITEM_TEXT_MAX_BYTES)
+        };
+        message.push_str("：");
+        message.push_str(&reason);
+    }
+    message
+}
+
+fn agy_log_reason(dir: &Path, pid: u32) -> Option<String> {
+    let path = latest_agy_log(dir, pid)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(65_536);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.take(65_536).read_to_end(&mut tail).ok()?;
+    agy_reason_from_log(&String::from_utf8_lossy(&tail))
+}
+
+fn agy_reason_from_log(log: &str) -> Option<String> {
+    let mut errors: Vec<_> = log.lines().rev().filter_map(|line| {
+        let line = line.trim_start();
+        let (prefix, message) = line.split_once("] ")?;
+        let stamp = prefix.split_whitespace().next()?.as_bytes();
+        (stamp.len() == 5 && matches!(stamp[0], b'E' | b'F')
+            && stamp[1..].iter().all(u8::is_ascii_digit))
+            .then_some(message.trim())
+            .filter(|message| !message.is_empty())
+    }).take(5).collect();
+    errors.reverse();
+    (!errors.is_empty()).then(|| errors.join("\n"))
 }
 
 fn handle_update(params: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
@@ -1581,12 +1657,27 @@ mod tests {
     use super::*;
     use crate::session::PermissionMode;
     use serde_json::json;
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
     #[cfg(unix)]
-    use std::fs;
-    #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn agy_closed_exit_uses_pid_log_reason_and_localizes_disk_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acp-server-20261129_120000-4242.log");
+        fs::write(&path, "I1129 12:00:00.000000 4242 start.cc:1] starting\nE1129 12:00:01.000000 4242 disk.cc:2] no space left on device\n").unwrap();
+        let reason = agy_log_reason(dir.path(), 4242).unwrap();
+        assert_eq!(reason, "no space left on device");
+        assert_eq!(acp_exit_message(Some(2), Some(&reason)), "エージェントが終了（コード 2）：ディスクの空きがありません");
+    }
+
+    #[test]
+    fn non_agy_closed_exit_uses_stderr_reason() {
+        assert_eq!(acp_exit_message(Some(7), Some("connection reset")), "エージェントが終了（コード 7）：connection reset");
+        assert_eq!(acp_exit_message(Some(7), None), "エージェントが終了（コード 7）");
+    }
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
@@ -2229,6 +2320,35 @@ mod tests {
             assert_eq!(live.send("cannot send").unwrap_err(), AgentError::NotRunning);
             live.stop().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_agy_exit_reads_the_provider_process_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpc_log = dir.path().join("rpc.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(
+            launch_mock(true, Some(&rpc_log)),
+            sample_start("/tmp/example"),
+            "/tmp/example".into(),
+            AcpProfile { id: "agy", ..test_profile(false) },
+            tx,
+        ).unwrap();
+        let rpc_records = fs::read_to_string(rpc_log).unwrap();
+        let first: Value = serde_json::from_str(rpc_records.lines().next().unwrap()).unwrap();
+        let pid = first["mock_pid"].as_u64().unwrap();
+        let logs = crate::sys::home_dir().join(".gemini/antigravity-cli/log");
+        fs::create_dir_all(&logs).unwrap();
+        let log = logs.join(format!("acp-server-test-{pid}.log"));
+        fs::write(&log, format!("E1129 12:00:01.000000 {pid} disk.cc:2] no space left on device\n")).unwrap();
+        live.send("exit during prompt").unwrap();
+        let error = recv_until(&rx, Duration::from_secs(5), |event| matches!(event, AgentEvent::Error { .. }));
+        fs::remove_file(log).unwrap();
+        assert_eq!(error, AgentEvent::Error {
+            message: "エージェントが終了（コード 17）：ディスクの空きがありません".into(),
+            fatal: true,
+        });
     }
 
     #[cfg(unix)]

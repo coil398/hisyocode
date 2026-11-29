@@ -17,6 +17,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use super::windows_job::Child;
 #[cfg(windows)]
 use std::fs::{File as ChildStderr, File as ChildStdin, File as ChildStdout};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -31,6 +32,7 @@ use super::{AgentError, StartParams};
 #[cfg(any(unix, windows, test))]
 const WATCH_AGENT: &str = include_str!("watch_agent.bash");
 const READY_PREFIX: &str = "__hisyocode_agent__ ";
+const PROVIDER_PID_PREFIX: &str = "__hisyocode_provider_pid__ ";
 
 /// 1 行として受け取る stdout の上限。これを超えた行は捨てて、次の改行で同期する。
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -73,6 +75,7 @@ struct ChildSlot {
 
 struct ProcShared {
     pid: u32,
+    provider_pid: AtomicU32,
     wsl: bool,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<ChildSlot>,
@@ -169,8 +172,10 @@ impl ChildProc {
             .stderr
             .take()
             .ok_or_else(|| AgentError::Io { message: "標準エラー出力を開けない".into() })?;
+        let monitored = cfg!(unix) || wsl;
         let shared = Arc::new(ProcShared {
             pid,
+            provider_pid: AtomicU32::new(if monitored { 0 } else { pid }),
             wsl,
             stdin: Mutex::new(Some(stdin)),
             child: Mutex::new(ChildSlot {
@@ -195,7 +200,6 @@ impl ChildProc {
         let shared = Arc::clone(&proc.shared);
         *lock(&proc.stderr_thread) = Some(thread::Builder::new().name("agent-stderr".into())
             .spawn(move || stderr_loop(shared, stderr)).map_err(io_agent)?);
-        let monitored = cfg!(unix) || wsl;
         if monitored {
             proc.identity = monitor_ready(&rx, &proc)?;
         }
@@ -241,6 +245,11 @@ impl ChildProc {
 
     pub fn pid(&self) -> u32 {
         self.shared.pid
+    }
+
+    pub(super) fn provider_pid(&self) -> Option<u32> {
+        let pid = self.shared.provider_pid.load(Ordering::Relaxed);
+        (pid != 0).then_some(pid)
     }
 
     pub(super) fn process_ids(&self) -> (u32, Option<u32>) {
@@ -464,6 +473,14 @@ fn stdout_loop(shared: Arc<ProcShared>, stdout: ChildStdout, tx: std::sync::mpsc
     loop {
         match read_item(&mut reader, MAX_LINE_BYTES) {
             Ok(ReadItem::Line(text)) => {
+                if shared.provider_pid.load(Ordering::Relaxed) == 0 {
+                    if let Some(pid) = text.strip_prefix(PROVIDER_PID_PREFIX)
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                    {
+                        shared.provider_pid.store(pid, Ordering::Relaxed);
+                        continue;
+                    }
+                }
                 if tx.send(ProcLine::Line(text)).is_err() {
                     break;
                 }
