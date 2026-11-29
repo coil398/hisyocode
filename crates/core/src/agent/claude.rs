@@ -226,17 +226,12 @@ struct ClaudeLive {
 
 impl ClaudeLive {
     fn submit(&self, message: Value, text: &str) -> Result<(), AgentError> {
-        {
-            let state = lock(&self.state);
-            if state.stopped {
-                return Err(AgentError::NotRunning);
-            }
-        }
-        write_json(&self.proc, &message)?;
         let mut state = lock(&self.state);
         if state.stopped {
             return Err(AgentError::NotRunning);
         }
+        // UserPromptSubmit can arrive before the session init or the first model output.
+        write_json(&self.proc, &message)?;
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = (format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()), text.into());
         if state.turn.is_some() {
@@ -881,6 +876,7 @@ fn handle_line(
     let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
     match typ {
         "system" => handle_system(value, state, events),
+        "attachment" => emit_hook_contexts(value, &lock(state), events),
         "assistant" => handle_assistant(value, state, events),
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
@@ -1018,11 +1014,21 @@ fn hook_event(value: &Value, subtype: &str, state: &LiveState) -> Option<AgentEv
             event: bound(event, DETAIL_MAX_BYTES),
             label: bound(label, DETAIL_MAX_BYTES),
             status,
+            source: None,
+            duration_ms: None,
         },
         text: bound(&output, DETAIL_MAX_BYTES),
         exit_code,
         outcome: None,
     })
+}
+
+fn emit_hook_contexts(value: &Value, state: &LiveState, events: &Sender<AgentEvent>) {
+    let turn_id = state.turn.as_ref().map_or("", |(id, _)| id);
+    let id = value["uuid"].as_str().unwrap_or("");
+    for (index, context) in crate::session_prompts::claude_hook_contexts(value).into_iter().enumerate() {
+        let _ = events.send(context.into_event(turn_id, format!("claude-hook-context:{id}:{index}")));
+    }
 }
 
 fn claude_hook_blocked(event: &str, exit_code: Option<i32>, stdout: &str, stderr: &str) -> bool {
@@ -1133,8 +1139,12 @@ fn handle_system(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<A
             }
         }
         "hook_started" | "hook_progress" | "hook_response" => {
-            if let Some(event) = hook_event(value, subtype, &lock(state)) {
+            let state = lock(state);
+            if let Some(event) = hook_event(value, subtype, &state) {
                 let _ = events.send(event);
+            }
+            if subtype == "hook_response" {
+                emit_hook_contexts(value, &state, events);
             }
         }
         "task_started" | "task_progress" | "task_notification" => {
@@ -2020,6 +2030,7 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
     let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
     match typ {
         "system" => handle_system(value, state, events),
+        "attachment" => emit_hook_contexts(value, &lock(state), events),
         "assistant" => handle_assistant(value, state, events),
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
         "stream_event" => handle_stream(value, state, events),
@@ -2068,7 +2079,7 @@ mod tests {
     fn parses_hook_lifecycle_stream_json() {
         let (events, state) = replay(include_str!("../../tests/fixtures/claude/hooks.jsonl"));
         let hooks = events.iter().filter_map(|event| match event {
-            AgentEvent::Item { item_id, phase, kind: ItemKind::Hook { event, label, status },
+            AgentEvent::Item { item_id, phase, kind: ItemKind::Hook { event, label, status, .. },
                 text, exit_code, .. } => Some((item_id.as_str(), *phase, event.as_str(),
                     label.as_str(), *status, text.as_str(), *exit_code)),
             _ => None,
@@ -2116,6 +2127,34 @@ mod tests {
         assert_eq!(runs[1].status, HookStatus::Blocked);
         assert_eq!(runs[1].output, "hook-block");
         assert_eq!(runs[2].status, HookStatus::Failed);
+    }
+
+    #[test]
+    fn replays_pre_init_hook_context_in_the_new_turn() {
+        use crate::agent::{ThreadEvent, ThreadId};
+        use crate::session::{HookContext, TurnItem};
+        let (mut events, _) = replay(include_str!("../../tests/fixtures/claude/hook-context-stream.jsonl"));
+        events.splice(..0, [
+            AgentEvent::TurnStarted { turn_id: "prior".into() },
+            AgentEvent::TurnCompleted { turn_id: "prior".into(), outcome: TurnOutcome::Completed },
+        ]);
+        events.push(AgentEvent::TurnStarted { turn_id: "next".into() });
+        let thread = ThreadId("hook-context".into());
+        let records = events.into_iter().enumerate().map(|(index, event)| {
+            let seq = index as u64 + 1;
+            ThreadEvent { thread_id: thread.clone(), seq, at_ms: seq, event }
+        }).collect::<Vec<_>>();
+        let session = crate::event_replay::session_from_events(&thread.0, None, &records);
+        assert_eq!(session.turns.len(), 2);
+        assert!(session.turns[0].items.is_empty());
+        let [TurnItem::Hook(run), TurnItem::HookContext(context)] = session.turns[1].items.as_slice()
+            else { panic!("missing hook run or injected context") };
+        assert_eq!(run.at, Some(3));
+        assert_eq!(run.status, HookStatus::Succeeded);
+        assert_eq!(context, &HookContext {
+            event: "UserPromptSubmit".into(),
+            text: "日本語で答えてください".into(),
+        });
     }
 
     #[test]

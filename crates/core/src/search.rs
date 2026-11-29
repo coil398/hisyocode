@@ -643,9 +643,9 @@ fn searchable_text(item: &TurnItem) -> Option<String> {
         TurnItem::Notice { text } => Some(text.clone()),
         TurnItem::McpCall { server, tool } => Some(format!("{server} {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
-        TurnItem::Hook(run) => Some(run.text()),
         TurnItem::Subagent { child } => Some(child.0.clone()),
-        TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } => None,
+        TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } | TurnItem::Hook(_)
+        | TurnItem::HookContext(_) => None,
     }
 }
 

@@ -13,6 +13,7 @@ pub struct TurnStub {
     pub title: Option<String>,
     pub usage_limited: bool,
     pub reports: Vec<crate::subagents::Report>,
+    pub hook_items: Option<std::sync::Arc<[TurnItem]>>,
     user_message: bool,
     attachment: Option<std::path::PathBuf>,
     timed_out: bool,
@@ -189,7 +190,7 @@ impl History {
                 self.restore(pos, &mut file)?;
             }
             if matches!(event.event, AgentEvent::Exited { .. }) {
-                let hook_turns: Vec<_> = self.replay.hook_runs.values().flatten().map(|&(pos, _)| pos).collect();
+                let hook_turns: Vec<_> = self.replay.hook_runs.values().flatten().map(|run| run.turn).collect();
                 for pos in hook_turns {
                     self.restore(pos, &mut file)?;
                 }
@@ -434,6 +435,10 @@ impl History {
                 .parent
                 .as_ref()
                 .and_then(|_| child_preview(turn));
+            let hook_items: Vec<_> = turn.items.iter()
+                .filter(|item| matches!(item, TurnItem::Hook(_) | TurnItem::HookContext(_)))
+                .cloned()
+                .collect();
             self.stubs.insert(
                 pos,
                 TurnStub {
@@ -441,6 +446,7 @@ impl History {
                     title,
                     usage_limited,
                     reports,
+                    hook_items: (!hook_items.is_empty()).then(|| hook_items.into()),
                     user_message,
                     attachment,
                     timed_out,
@@ -584,6 +590,7 @@ fn child_preview(turn: &Turn) -> Option<TurnItem> {
         !matches!(
             item,
             TurnItem::Attachment { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Subagent { .. }
+                | TurnItem::Hook(_) | TurnItem::HookContext(_)
         )
     })?;
     let text = match item {
@@ -839,7 +846,7 @@ mod tests {
             turn_id: "startup".into(),
             item_id: "startup-hook".into(),
             phase,
-            kind: ItemKind::Hook { event: "SessionStart".into(), label: "hook".into(), status },
+            kind: ItemKind::Hook { event: "SessionStart".into(), label: "hook".into(), status, source: None, duration_ms: None },
             text: text.into(),
             exit_code: None,
             outcome: None,
@@ -847,6 +854,15 @@ mod tests {
         let mut input = vec![
             AgentEvent::Attachment { path: "input.png".into() },
             hook(ItemPhase::Started, crate::agent::HookStatus::Running, ""),
+            AgentEvent::Item {
+                turn_id: "startup".into(),
+                item_id: "startup-context".into(),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::HookContext { event: "SessionStart".into() },
+                text: "startup context".into(),
+                exit_code: None,
+                outcome: None,
+            },
             AgentEvent::TurnStarted { turn_id: "first".into() },
             AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
             AgentEvent::CacheCompactionStarted,
@@ -872,10 +888,12 @@ mod tests {
         assert!(visible.turns[0].items.is_empty());
         let restored = expanded(&history, &path);
         assert_eq!(restored, replay(home.path(), ID).unwrap());
-        let [TurnItem::Attachment { .. }, TurnItem::Hook(run), TurnItem::Notice { .. }] =
+        let [TurnItem::Attachment { .. }, TurnItem::Hook(run), TurnItem::HookContext(context), TurnItem::Notice { .. }] =
             restored.turns[0].items.as_slice() else { panic!("missing restored startup items") };
         assert_eq!(run.output, "late hook output");
         assert_eq!(run.status, crate::agent::HookStatus::Unknown);
+        assert_eq!(context.text, "startup context");
+        assert_eq!(stubs[&0].hook_items.as_deref().unwrap(), &restored.turns[0].items[1..3]);
     }
 
     #[test]

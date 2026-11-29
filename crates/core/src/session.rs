@@ -149,6 +149,7 @@ pub enum TurnItem {
     },
     McpCall { server: String, tool: String },
     Hook(HookRun),
+    HookContext(HookContext),
     OtherTool { name: String },
     Plan { steps: Vec<PlanStep> },
     Subagent { child: SessionId },
@@ -164,6 +165,18 @@ pub struct HookRun {
     pub status: crate::agent::HookStatus,
     pub exit_code: Option<i32>,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HookContext {
+    pub event: String,
+    pub text: String,
 }
 
 impl HookRun {
@@ -174,15 +187,6 @@ impl HookRun {
             format!("{} · {detail}", self.event)
         } else {
             format!("{} · {}", self.event, self.label)
-        }
-    }
-
-    pub fn text(&self) -> String {
-        let heading = self.heading();
-        if self.output.is_empty() {
-            heading
-        } else {
-            format!("{heading}\n{}", self.output)
         }
     }
 }
@@ -1170,6 +1174,27 @@ mod tests {
             reasoning: String::new(),
             images: vec![],
         }
+    }
+
+    #[test]
+    fn claude_import_keeps_hook_attachments_in_their_turn() {
+        let input = include_str!("../tests/fixtures/claude/injected-prompts.jsonl");
+        let session = from_agent(&parse("claude-hook-context", "claude", input, T0 as u128));
+        let contexts = session.turns[0].items.iter().filter_map(|item| match item {
+            TurnItem::HookContext(context) => Some((context.event.as_str(), context.text.as_str())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(contexts, [("SessionStart", "startup context"), ("UserPromptSubmit", "before answering")]);
+    }
+
+    #[test]
+    fn codex_import_keeps_recorded_hook_prompts_in_their_turn() {
+        let input = include_str!("../tests/fixtures/codex/hook-prompt.jsonl");
+        let session = from_agent(&parse("codex-hook-context", "codex", input, T0 as u128));
+        assert!(session.turns[0].items.iter().any(|item| matches!(
+            item, TurnItem::HookContext(context)
+                if context.event == "UserPromptSubmit" && context.text == "追加の指示"
+        )));
     }
 
     #[test]

@@ -376,6 +376,13 @@ pub(crate) fn replay_events(
     replay.into_session()
 }
 
+#[derive(Clone, Copy)]
+struct PendingHook {
+    turn: usize,
+    slot: usize,
+    started_at: Option<Timestamp>,
+}
+
 mod body;
 mod history;
 use body::{Change, Index as BodyIndex, Record};
@@ -393,7 +400,7 @@ struct ReplayState {
     approval_items: BTreeMap<String, String>,
     turn_index: BTreeMap<String, usize>,
     items: BTreeMap<String, (usize, usize)>,
-    hook_runs: BTreeMap<String, std::collections::VecDeque<(usize, usize)>>,
+    hook_runs: BTreeMap<String, std::collections::VecDeque<PendingHook>>,
     hook_preamble: Option<usize>,
     cache_compacting: bool,
     reasoning_prefixes: BTreeMap<(usize, usize), Vec<usize>>,
@@ -506,8 +513,14 @@ impl ReplayState {
 
     fn hook_target(&self, turn_id: &str, event: &str) -> Option<usize> {
         self.turn_index.get(turn_id).copied().or(self.hook_preamble)
-            .or_else(|| (!matches!(event, "SessionStart" | "Setup"))
-                .then(|| self.session.turns.len().checked_sub(1)).flatten())
+            .or_else(|| {
+                let pos = self.session.turns.len().checked_sub(1)?;
+                match event {
+                    "SessionStart" | "Setup" => None,
+                    "UserPromptSubmit" if !turn_id.is_empty() || !self.session.turns[pos].status.is_active() => None,
+                    _ => Some(pos),
+                }
+            })
     }
 
     fn content_target(&self, event: &AgentEvent) -> [Option<usize>; 2] {
@@ -515,10 +528,12 @@ impl ReplayState {
         let pos = match event {
             AgentEvent::Item { turn_id, item_id, phase, kind: ItemKind::Hook { event, .. }, .. } => {
                 let running = (*phase != ItemPhase::Started)
-                    .then(|| self.hook_runs.get(item_id)?.front().map(|(pos, _)| *pos))
+                    .then(|| self.hook_runs.get(item_id)?.front().map(|run| run.turn))
                     .flatten();
                 running.or_else(|| self.hook_target(turn_id, event))
             }
+            AgentEvent::Item { turn_id, kind: ItemKind::HookContext { event }, .. } =>
+                self.hook_target(turn_id, event),
             AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
@@ -557,7 +572,7 @@ impl ReplayState {
         let index = self.index;
         self.index += 1;
         let hook_target = match &ev.event {
-            AgentEvent::Item { turn_id, kind: ItemKind::Hook { event, .. }, .. } =>
+            AgentEvent::Item { turn_id, kind: ItemKind::Hook { event, .. } | ItemKind::HookContext { event }, .. } =>
                 self.hook_target(turn_id, event),
             _ => None,
         };
@@ -684,7 +699,7 @@ impl ReplayState {
                     turn_index.retain(|_, index| *index < pos);
                     items.retain(|_, (index, _)| *index < pos);
                     hook_runs.retain(|_, runs| {
-                        runs.retain(|(index, _)| *index < pos);
+                        runs.retain(|run| run.turn < pos);
                         !runs.is_empty()
                     });
                     reasoning_prefixes.retain(|(index, _), _| *index < pos);
@@ -705,9 +720,9 @@ impl ReplayState {
                     ItemPhase::Updated => runs.front().copied(),
                     ItemPhase::Completed => runs.pop_front(),
                 });
-                if let Some((pos, slot)) = previous {
-                    update_hook(&mut turns[pos].items[slot], ev);
-                    record(pos, Change::Hook(slot));
+                if let Some(PendingHook { turn, slot, started_at }) = previous {
+                    update_hook(&mut turns[turn].items[slot], ev, started_at);
+                    record(turn, Change::Hook { slot, started_at });
                 } else {
                     let pos = hook_target.unwrap_or_else(|| {
                         let pos = turns.len();
@@ -722,13 +737,31 @@ impl ReplayState {
                     turns[pos].items.push(pushed_item(ev).unwrap());
                     record(pos, Change::Push);
                     if *phase != ItemPhase::Completed {
-                        hook_runs.entry(item_id.clone()).or_default().push_back((pos, slot));
+                        hook_runs.entry(item_id.clone()).or_default().push_back(PendingHook {
+                            turn: pos,
+                            slot,
+                            started_at: (*phase == ItemPhase::Started).then_some(ev.at_ms),
+                        });
                     }
                 }
                 if hook_runs.get(item_id).is_some_and(|runs| runs.is_empty()) {
                     hook_runs.remove(item_id);
                 }
             }
+            AgentEvent::Item { kind: ItemKind::HookContext { .. }, .. } => {
+                let pos = hook_target.unwrap_or_else(|| {
+                    let pos = turns.len();
+                    turns.push(new_turn(pos, ev.at_ms, TurnStatus::Completed));
+                    *hook_preamble = Some(pos);
+                    pos
+                });
+                let item = pushed_item(ev).unwrap();
+                if !turns[pos].items.contains(&item) {
+                    turns[pos].items.push(item);
+                    record(pos, Change::Push);
+                }
+            }
+            AgentEvent::Item { kind: ItemKind::Other { name }, .. } if name == "hookPrompt" => {}
             AgentEvent::Item {
                 turn_id,
                 item_id,
@@ -952,9 +985,9 @@ impl ReplayState {
             AgentEvent::Exited { .. } => {
                 *cache_compacting = false;
                 *hook_preamble = None;
-                for (pos, slot) in std::mem::take(hook_runs).into_values().flatten() {
-                    update_hook(&mut turns[pos].items[slot], ev);
-                    record(pos, Change::Hook(slot));
+                for PendingHook { turn, slot, .. } in std::mem::take(hook_runs).into_values().flatten() {
+                    update_hook(&mut turns[turn].items[slot], ev, None);
+                    record(turn, Change::Hook { slot, started_at: None });
                 }
                 pending.clear();
                 close_open_turns(turns, Some(ev.at_ms));
@@ -1095,12 +1128,17 @@ fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
 fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
     use crate::subagents::{Report, Status};
     Some(match &ev.event {
-        AgentEvent::Item { kind: ItemKind::Hook { event, label, status }, text, exit_code, .. } => {
+        AgentEvent::Item { kind: ItemKind::Hook { event, label, status, source, duration_ms }, text, exit_code, .. } => {
             TurnItem::Hook(crate::session::HookRun {
                 event: event.clone(), label: label.clone(), status: *status,
                 exit_code: *exit_code, output: text.clone(),
+                at: Some(ev.at_ms),
+                source: source.clone(),
+                duration_ms: *duration_ms,
             })
         }
+        AgentEvent::Item { kind: ItemKind::HookContext { event }, text, .. } =>
+            TurnItem::HookContext(crate::session::HookContext { event: event.clone(), text: text.clone() }),
         AgentEvent::CacheCompactionStarted => TurnItem::Notice { text: "送信前に圧縮".into() },
         AgentEvent::Subagent { id, title, status, summary, .. } => TurnItem::ProviderSubagent(Report {
             id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),
@@ -1118,12 +1156,18 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
     })
 }
 
-fn update_hook(item: &mut TurnItem, ev: &ThreadEvent) {
+fn update_hook(item: &mut TurnItem, ev: &ThreadEvent, started_at: Option<Timestamp>) {
     let TurnItem::Hook(run) = item else { return };
     match &ev.event {
-        AgentEvent::Item { kind: ItemKind::Hook { status, .. }, text, exit_code, .. } => {
+        AgentEvent::Item { kind: ItemKind::Hook { status, source, duration_ms, .. }, phase, text, exit_code, .. } => {
             run.status = *status;
             run.exit_code = *exit_code;
+            if let Some(source) = source {
+                run.source = Some(source.clone());
+            }
+            if *phase == ItemPhase::Completed {
+                run.duration_ms = duration_ms.or_else(|| ev.at_ms.checked_sub(started_at?));
+            }
             if !text.is_empty() {
                 run.output.clone_from(text);
             }
@@ -1193,7 +1237,8 @@ fn new_item(
             deletions: None,
         },
         ItemKind::ToolCall | ItemKind::FileRead => TurnItem::OtherTool { name: text.to_string() },
-        ItemKind::Hook { .. } => unreachable!("hooks are replayed with their own lifecycle"),
+        ItemKind::Hook { .. } | ItemKind::HookContext { .. } =>
+            unreachable!("hooks are replayed with their own lifecycle"),
         ItemKind::Plan => TurnItem::Plan { steps: parse_plan_steps(text) },
         ItemKind::Other { name } => TurnItem::OtherTool { name: name.clone() },
     }

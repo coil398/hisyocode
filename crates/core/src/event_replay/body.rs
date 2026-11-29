@@ -22,7 +22,7 @@ pub(super) enum Change {
     Push,
     PrependAttachment(usize),
     Subagent(usize),
-    Hook(usize),
+    Hook { slot: usize, started_at: Option<Timestamp> },
     Reject(usize),
 }
 
@@ -156,7 +156,7 @@ fn apply_change(
         Change::Subagent(slot) => {
             update_subagent(&mut turn.items[*slot], event);
         }
-        Change::Hook(slot) => update_hook(&mut turn.items[*slot], event),
+        Change::Hook { slot, started_at } => update_hook(&mut turn.items[*slot], event, *started_at),
         Change::Reject(slot) => mark_command_rejected(&mut turn.items[*slot]),
     }
     Ok(())

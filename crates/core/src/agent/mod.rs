@@ -201,7 +201,16 @@ pub enum ItemKind {
     FileChange,
     FileRead,
     ToolCall,
-    Hook { event: String, label: String, status: HookStatus },
+    Hook {
+        event: String,
+        label: String,
+        status: HookStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    HookContext { event: String },
     Plan,
     Other { name: String },
 }
@@ -215,6 +224,20 @@ pub enum HookStatus {
     Failed,
     Stopped,
     Unknown,
+}
+
+impl crate::session::HookContext {
+    pub(super) fn into_event(self, turn_id: &str, item_id: String) -> AgentEvent {
+        AgentEvent::Item {
+            turn_id: turn_id.to_owned(),
+            item_id,
+            phase: ItemPhase::Completed,
+            kind: ItemKind::HookContext { event: self.event },
+            text: self.text,
+            exit_code: None,
+            outcome: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

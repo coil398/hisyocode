@@ -1,0 +1,4 @@
+{"timestamp":"2026-11-26T00:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}
+{"timestamp":"2026-11-26T00:00:02Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"UserMessage","id":"user","content":[{"type":"Text","text":"質問"}]}}}
+{"timestamp":"2026-11-26T00:00:03Z","type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"HookPrompt","id":"hook-prompt","fragments":[{"text":"追加の指示","hookRunId":"user_prompt_submit:0:/tmp/hooks.json"}]}}}
+{"timestamp":"2026-11-26T00:00:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}

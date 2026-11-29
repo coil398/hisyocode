@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::agent::location::{self, Location};
 use crate::scan::{self, decode_message_entities, injected_user_turn};
-use crate::session::AgentKind;
+use crate::session::{AgentKind, HookContext};
 use crate::session_hooks::{wsl_link_target, Filesystem, Provider};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +48,21 @@ pub struct Instruction {
 pub struct InjectedTurn {
     pub number: usize,
     pub timestamp: Option<String>,
-    pub context: Vec<String>,
+    pub context: Vec<InjectedPrompt>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum InjectedPrompt {
+    Text(String),
+    Hook(HookContext),
+}
+
+impl InjectedPrompt {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Hook(HookContext { text, .. }) => text,
+        }
+    }
 }
 
 type Stamp = (Option<SystemTime>, u64);
@@ -590,8 +604,8 @@ fn transcript_path(query: &Query, paths: &SessionPaths, id: &str) -> Option<Path
 struct Transcript {
     number: usize,
     timestamp: Option<String>,
-    context: Vec<String>,
-    seen: HashSet<String>,
+    context: Vec<InjectedPrompt>,
+    seen: HashSet<InjectedPrompt>,
     turns: Vec<InjectedTurn>,
     instructions: Option<Arc<Vec<Instruction>>>,
     assistant_seen: bool,
@@ -623,11 +637,15 @@ impl Transcript {
 
     fn add(&mut self, text: &str, at: Option<&str>) {
         let text = redact(&decode_message_entities(text.trim()));
-        if !text.is_empty() && self.seen.insert(text.clone()) {
+        self.add_prompt(InjectedPrompt::Text(text), at);
+    }
+
+    fn add_prompt(&mut self, prompt: InjectedPrompt, at: Option<&str>) {
+        if !prompt.text().is_empty() && self.seen.insert(prompt.clone()) {
             if self.timestamp.is_none() {
                 self.timestamp = at.map(str::to_owned);
             }
-            self.context.push(text);
+            self.context.push(prompt);
         }
     }
 
@@ -734,24 +752,14 @@ fn claude_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) 
             }
         }
         Some("assistant") => transcript.assistant_seen = true,
-        Some("attachment") => claude_attachment(record, at, transcript),
-        Some("system")
-            if record["subtype"] == "hook_response"
-                && (record["outcome"] == "success" || record["exit_code"] == 0) =>
-        {
-            let allows_stdout = matches!(
-                record["hook_event"].as_str(),
-                Some(
-                    "SessionStart" | "UserPromptSubmit" | "UserPromptExpansion" | "PostModelSwitch"
-                )
-            );
-            if let Some(stdout) = record["stdout"].as_str() {
-                if let Some(text) = hook_context(stdout, allows_stdout) {
-                    if record["hook_event"] == "SessionStart" {
-                        transcript.session_start();
-                    }
-                    transcript.add(&text, at);
+        Some("attachment") if record["attachment"]["type"] != "hook_additional_context" =>
+            claude_attachment(record, at, transcript),
+        Some("attachment" | "system") => {
+            for context in claude_hook_contexts(record) {
+                if context.event == "SessionStart" {
+                    transcript.session_start();
                 }
+                transcript.add_prompt(InjectedPrompt::Hook(context), at);
             }
         }
         _ => {}
@@ -797,9 +805,6 @@ fn claude_attachment(record: &Value, at: Option<&str>, transcript: &mut Transcri
     {
         return;
     }
-    if kind == Some("hook_additional_context") && attachment["hookEvent"] == "SessionStart" {
-        transcript.session_start();
-    }
     if let Some(parts) = record["rendered"]
         .as_array()
         .filter(|parts| !parts.is_empty())
@@ -811,7 +816,6 @@ fn claude_attachment(record: &Value, at: Option<&str>, transcript: &mut Transcri
     }
     let content = match kind {
         Some("prompt_snapshot") => &attachment["systemPrompt"],
-        Some("hook_additional_context") => &attachment["content"],
         Some("silent_turn_reminder") => &attachment["text"],
         Some("file") => {
             let content = &attachment["content"];
@@ -851,6 +855,67 @@ fn attachment_has_credentials(value: &Value) -> bool {
                 || (field.is_object() || field.is_array()) && attachment_has_credentials(field)
         }),
         _ => false,
+    }
+}
+
+pub(crate) fn recorded_hook_context(event: &str, text: &str) -> Option<HookContext> {
+    let text = redact(&decode_message_entities(text.trim()));
+    (!event.is_empty() && !text.is_empty()).then(|| HookContext { event: event.to_owned(), text })
+}
+
+pub(crate) fn codex_hook_contexts(item: &Value) -> impl Iterator<Item = HookContext> + '_ {
+    item["fragments"].as_array().into_iter().flatten().filter_map(|fragment| {
+        // Codex stores the hook event as the prefix of the run ID.
+        let (kind, _) = fragment["hookRunId"].as_str()?.split_once(':')?;
+        let event = match kind {
+            "session_start" => "SessionStart",
+            "session_end" => "SessionEnd",
+            "user_prompt_submit" => "UserPromptSubmit",
+            "pre_model_request" => "PreModelRequest",
+            "post_model_request" => "PostModelRequest",
+            "pre_tool_use" => "PreToolUse",
+            "permission_request" => "PermissionRequest",
+            "post_tool_use" => "PostToolUse",
+            "pre_compact" => "PreCompact",
+            "post_compact" => "PostCompact",
+            "subagent_start" => "SubagentStart",
+            "subagent_stop" => "SubagentStop",
+            "stop" => "Stop",
+            "interrupt" => "Interrupt",
+            _ => return None,
+        };
+        recorded_hook_context(event, fragment["text"].as_str()?)
+    })
+}
+
+pub(crate) fn claude_hook_contexts(record: &Value) -> Vec<HookContext> {
+    match record["type"].as_str() {
+        Some("attachment")
+            if record["attachment"]["type"] == "hook_additional_context"
+                && record["isVisibleInTranscriptOnly"] != true
+                && record["renderedInHumanTurn"] != true
+                && !attachment_has_credentials(&record["attachment"]) =>
+        {
+            let attachment = &record["attachment"];
+            let Some(event) = attachment["hookEvent"].as_str() else { return Vec::new() };
+            text_blocks(&attachment["content"]).into_iter()
+                .filter_map(|text| recorded_hook_context(event, text))
+                .collect()
+        }
+        Some("system") if record["subtype"] == "hook_response"
+            && (record["outcome"] == "success"
+                || (record["outcome"].is_null() && record["exit_code"] == 0)) =>
+        {
+            let Some(event) = record["hook_event"].as_str() else { return Vec::new() };
+            let allows_stdout = matches!(
+                event, "SessionStart" | "UserPromptSubmit" | "UserPromptExpansion" | "PostModelSwitch"
+            );
+            record["stdout"].as_str()
+                .and_then(|stdout| hook_context(stdout, allows_stdout))
+                .and_then(|text| recorded_hook_context(event, &text))
+                .into_iter().collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -904,6 +969,13 @@ fn codex_record(record: &Value, at: Option<&str>, transcript: &mut Transcript) {
             }
         }
         (Some("event_msg"), Some("task_started" | "turn_started")) => transcript.start(at),
+        (Some("event_msg"), Some("item_completed"))
+            if payload["item"]["type"] == "HookPrompt" =>
+        {
+            for context in codex_hook_contexts(&payload["item"]) {
+                transcript.add_prompt(InjectedPrompt::Hook(context), at);
+            }
+        }
         (Some("response_item"), Some("message")) => match payload["role"].as_str() {
             Some("developer" | "system") => {
                 for text in text_blocks(&payload["content"]) {
@@ -1097,8 +1169,13 @@ mod tests {
             rows.turns[0].timestamp.as_deref(),
             Some("2026-11-28T00:00:02Z")
         );
+        let events = rows.turns[0].context.iter().filter_map(|prompt| match prompt {
+            InjectedPrompt::Hook(context) => Some(context.event.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(events, ["SessionStart", "UserPromptSubmit"]);
         assert_eq!(
-            rows.turns[0].context,
+            rows.turns[0].context.iter().map(InjectedPrompt::text).collect::<Vec<_>>(),
             [
                 "startup context",
                 "<system-reminder>Read A & B</system-reminder>",
@@ -1109,7 +1186,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows.turns[1].context,
+            rows.turns[1].context.iter().map(InjectedPrompt::text).collect::<Vec<_>>(),
             [
                 "<command-name>/guide</command-name>",
                 "CLI system prompt",
@@ -1144,7 +1221,7 @@ mod tests {
             Some("2026-11-28T00:02:00Z")
         );
         assert_eq!(
-            recorded.turns[0].context,
+            recorded.turns[0].context.iter().map(InjectedPrompt::text).collect::<Vec<_>>(),
             ["resumed", "/project/deeper/CLAUDE.md\n\nnew rules"]
         );
     }
@@ -1157,7 +1234,7 @@ mod tests {
             r#"{"type":"response_item","payload":{"type":"message","role":"user","internal_chat_message_metadata_passthrough":{"content_item_kinds":["user.text","agents_md.instructions"]},"content":[{"type":"input_text","text":"user text"},{"type":"input_text","text":"repository context"}]}}"#,
         )), Provider::Codex).unwrap();
         assert_eq!(
-            codex.turns[0].context,
+            codex.turns[0].context.iter().map(InjectedPrompt::text).collect::<Vec<_>>(),
             ["developer context", "repository context"]
         );
 
@@ -1173,7 +1250,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(agy.turns[0].number, 1);
-        assert_eq!(agy.turns[0].context, ["startup", "added context"]);
+        assert_eq!(agy.turns[0].context.iter().map(InjectedPrompt::text).collect::<Vec<_>>(), ["startup", "added context"]);
+    }
+
+    #[test]
+    fn codex_reads_recorded_hook_prompt_fragments() {
+        let recorded = read_transcript(Cursor::new(include_str!("../tests/fixtures/codex/hook-prompt.jsonl")), Provider::Codex).unwrap();
+        assert_eq!(recorded.turns[0].context, [InjectedPrompt::Hook(HookContext {
+            event: "UserPromptSubmit".into(),
+            text: "追加の指示".into(),
+        })]);
     }
 
     #[test]

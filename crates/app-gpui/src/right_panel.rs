@@ -13,9 +13,9 @@ use gpui::{
 use hisyocode_core::{
     agent::location::Location,
     file_view, project_files, project_ports,
-    session::{Session, Timestamp, TurnItem},
-    session_hooks::{self, Hook},
-    session_prompts::{self, Prompts},
+    session::{Session, Timestamp, Turn, TurnItem},
+    session_hooks,
+    session_prompts::{self, InjectedPrompt, Prompts},
     subagents::{self, agy},
     terminal::ProjectDirectory,
     thread_details::{self, ArtifactSource},
@@ -29,6 +29,10 @@ use super::{
 };
 use crate::{session_list, theme::single_line};
 use crate::ui::{icon_button, ButtonVariant, Icon};
+
+#[path = "hook_panel.rs"]
+mod hooks;
+use hooks::{Disclosure, HookRow};
 
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
@@ -116,7 +120,8 @@ struct HookPanel {
     source: Option<HookSource>,
     reader: Option<session_hooks::Reader>,
     reading: bool,
-    rows: Vec<Hook>,
+    rows: Vec<HookRow>,
+    toggled: BTreeSet<Disclosure>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -265,7 +270,7 @@ impl RootView {
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
-            PanelTab::Hooks => self.render_hooks_tab(theme),
+            PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
@@ -384,6 +389,7 @@ impl RootView {
             return;
         }
         state.rows.clear();
+        state.toggled.clear();
         if state.reading {
             // Retry for the current selection once the cache returns.
             state.source = None;
@@ -404,7 +410,8 @@ impl RootView {
                     |(_, provider)| std::slice::from_ref(provider),
                 );
                 let rows = filesystems.resolve(home, &query.location).map_or_else(Vec::new, |fs| {
-                    reader.read(providers, &fs, &query.location, query.cwd.as_deref())
+                    let rows = reader.read(providers, &fs, &query.location, query.cwd.as_deref());
+                    hooks::prepare_rows(rows, &fs, &query.location, query.cwd.as_deref())
                 });
                 (reader, rows)
             }).await;
@@ -424,28 +431,16 @@ impl RootView {
         }).detach();
     }
 
-    fn render_hooks_tab(&self, theme: Theme) -> AnyElement {
-        panel_scroll("session-hooks").children(self.right_panel.hooks.rows.iter()
-            .enumerate().map(|(index, hook)| {
-                let heading = match &hook.matcher {
-                    Some(matcher) => format!("{} · {}", hook.event, matcher),
-                    None => hook.event.clone(),
-                };
-                let action = hook.action.lines().next().unwrap_or_default();
-                let action = hisyocode_core::agent::bound(action, 160);
-                let source = hook.source.to_string_lossy().into_owned();
-                div()
-                    .id(("session-hook", index))
-                    .debug_selector(move || format!("session-hook-{index}"))
-                    .flex_shrink_0()
-                    .py_1()
-                    .text_size(crate::theme::TEXT_XS)
-                    .child(single_line(heading).text_color(rgb(theme.fg[0])))
-                    .child(single_line(action).text_color(rgb(theme.fg[1])))
-                    .child(single_line(source.clone()).text_color(rgb(theme.fg[1])))
-                    .tooltip(crate::theme::tooltip(format!("{}\n{}", hook.action, source)))
-            }))
-            .into_any_element()
+    fn panel_turns(&self) -> impl DoubleEndedIterator<Item = (&Turn, &[TurnItem])> {
+        let stubs = self.history_stubs();
+        self.panel_session().into_iter().flat_map(move |session| {
+            session.turns.iter().enumerate().map(move |(pos, turn)| {
+                let items = stubs.and_then(|stubs| stubs.get(&pos))
+                    .and_then(|stub| stub.hook_items.as_deref())
+                    .unwrap_or(&turn.items);
+                (turn, items)
+            })
+        })
     }
 
     fn prompt_source(&self) -> Option<session_prompts::Query> {
@@ -518,22 +513,43 @@ impl RootView {
             for file in data.instructions.iter() {
                 let key = (thread.clone(), format!("prompt-file:{}", file.source));
                 body = body.child(prompt_row(
-                    key, file.source.clone(), std::iter::once(file.text.as_ref()),
+                    key, file.source.clone(), std::iter::once((None, file.text.as_ref())),
                     "prompt-file", self, theme, cx,
                 ));
             }
         }
-        if !data.turns.is_empty() {
+        let mut turns: BTreeMap<_, _> = data.turns.iter().map(|turn| {
+            let prompts = turn.context.iter().map(|prompt| {
+                let event = match prompt {
+                    InjectedPrompt::Hook(context) => Some(context.event.as_str()),
+                    InjectedPrompt::Text(_) => None,
+                };
+                (event, prompt.text())
+            }).collect::<Vec<_>>();
+            (turn.number, (turn.timestamp.as_deref(), prompts))
+        }).collect();
+        for (turn, items) in self.panel_turns() {
+            for item in items {
+                if let TurnItem::HookContext(context) = item {
+                    let (_, prompts) = turns.entry(turn.index as usize + 1).or_default();
+                    let prompt = (Some(context.event.as_str()), context.text.as_str());
+                    if !prompts.contains(&prompt) {
+                        prompts.push(prompt);
+                    }
+                }
+            }
+        }
+        if !turns.is_empty() {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
-            for turn in data.turns.iter() {
-                let key = (thread.clone(), format!("prompt-turn:{}", turn.number));
-                let mut title = format!("ターン {}", turn.number);
-                if let Some(at) = &turn.timestamp {
+            for (number, (timestamp, prompts)) in turns {
+                let key = (thread.clone(), format!("prompt-turn:{number}"));
+                let mut title = format!("ターン {number}");
+                if let Some(at) = timestamp {
                     title.push_str(" · ");
                     title.push_str(&at.replace('T', " "));
                 }
                 body = body.child(prompt_row(
-                    key, title, turn.context.iter().map(String::as_str), "prompt-turn",
+                    key, title, prompts.into_iter(), "prompt-turn",
                     self, theme, cx,
                 ));
             }
@@ -1092,17 +1108,17 @@ impl RootView {
     }
 }
 
-fn prompt_heading(id: &'static str, title: &'static str, theme: Theme) -> gpui::Div {
+fn prompt_heading(id: &'static str, title: impl Into<gpui::SharedString>, theme: Theme) -> gpui::Div {
     div().debug_selector(move || id.into())
         .flex_shrink_0().mt_2().text_size(crate::theme::TEXT_XS)
         .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(theme.fg[1]))
-        .child(title)
+        .child(title.into())
 }
 
 fn prompt_row<'a>(
     key: (ThreadKey, String),
     title: String,
-    text: impl Iterator<Item = &'a str> + Clone,
+    text: impl Iterator<Item = (Option<&'a str>, &'a str)> + Clone,
     selector: &'static str,
     root: &RootView,
     theme: Theme,
@@ -1111,7 +1127,7 @@ fn prompt_row<'a>(
     let open = root.right_panel.expanded.contains(&key);
     let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
     let mut blocks = 0;
-    let tokens = text.clone().map(|block| {
+    let tokens = text.clone().map(|(_, block)| {
         blocks += 1;
         approximate_prompt_tokens(block)
     }).sum();
@@ -1125,13 +1141,16 @@ fn prompt_row<'a>(
     div().flex().flex_col().flex_shrink_0().min_w_0()
         .child(expandable_panel_row(header, key, cx))
         .when(open, |row| row.child(
-            div().debug_selector(move || format!("{selector}-text"))
-                .flex().flex_col().gap_2().px_2().pb_2().min_w_0()
-                .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0]))
-                .children(text.map(|part| {
+            panel_row_text(format!("{selector}-text"), theme)
+                .children(text.map(|(event, part)| {
                     div().flex().flex_col().min_w_0()
+                        .when_some(event, |row, event| row.child(
+                            div().debug_selector(|| "prompt-hook-event".into())
+                                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                                .child(event.to_owned()),
+                        ))
                         .when(blocks > 1, |block| block.child(prompt_token_label(approximate_prompt_tokens(part), theme)))
-                        .child(part.to_owned())
+                        .child(div().min_w_0().child(part.to_owned()))
                 })),
         ))
 }
@@ -1143,6 +1162,13 @@ fn approximate_prompt_tokens(text: &str) -> u64 {
 fn prompt_token_label(tokens: u64, theme: Theme) -> gpui::Div {
     div().flex_shrink_0().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
         .child(format!("約 {} トークン", hisyocode_core::usage::format_tokens(tokens)))
+}
+
+fn panel_row_text(selector: impl Into<String>, theme: Theme) -> gpui::Div {
+    let selector = selector.into();
+    div().debug_selector(move || selector)
+        .flex().flex_col().gap_2().px_2().pb_2().min_w_0()
+        .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0]))
 }
 
 fn provider_status(status: subagents::Status) -> session_list::RowStatus {
@@ -1431,13 +1457,13 @@ mod tests {
         view.read_with(cx, |root, _| {
             let rows = &root.right_panel.hooks.rows;
             assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].source, user_settings);
-            assert_eq!(rows[0].event, "PreToolUse");
-            assert_eq!(rows[0].matcher.as_deref(), Some("Bash"));
-            assert_eq!(rows[0].action, "fixture-user");
-            assert_eq!(rows[1].source, project_settings);
-            assert_eq!(rows[1].event, "PostToolUse");
-            assert_eq!(rows[1].action, "fixture-project");
+            assert_eq!(rows[0].hook.source, user_settings);
+            assert_eq!(rows[0].hook.event, "PreToolUse");
+            assert_eq!(rows[0].hook.matcher.as_deref(), Some("Bash"));
+            assert_eq!(rows[0].hook.action, "fixture-user");
+            assert_eq!(rows[1].hook.source, project_settings);
+            assert_eq!(rows[1].hook.event, "PostToolUse");
+            assert_eq!(rows[1].hook.action, "fixture-project");
         });
 
         view.update(cx, |root, cx| {
@@ -1450,8 +1476,8 @@ mod tests {
         view.read_with(cx, |root, _| {
             let rows = &root.right_panel.hooks.rows;
             assert_eq!(rows.len(), 4);
-            assert_eq!(rows[2].action, "fixture-cursor-user");
-            assert_eq!(rows[3].action, "fixture-cursor-project");
+            assert_eq!(rows[2].hook.action, "fixture-cursor-user");
+            assert_eq!(rows[3].hook.action, "fixture-cursor-project");
         });
         assert!(cx.debug_bounds("session-hook-3").is_some());
     }
@@ -1509,6 +1535,7 @@ mod tests {
         fs::write(logs.join(format!("{ID}.jsonl")), concat!(
             "{\"type\":\"user\",\"timestamp\":\"2026-11-28T12:01:00Z\",\"message\":{\"content\":\"typed question\"}}\n",
             "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"injected context\"}}\n",
+            "{\"type\":\"attachment\",\"attachment\":{\"type\":\"hook_additional_context\",\"hookEvent\":\"UserPromptSubmit\",\"content\":[\"日本語で答えてください\"]}}\n",
         )).unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let other = session("other", "Other", TurnStatus::Completed);
@@ -1537,8 +1564,14 @@ mod tests {
             draw(cx);
             assert!(cx.debug_bounds(body).is_some());
         }
+        assert!(cx.debug_bounds("prompt-hook-event").is_some());
         view.read_with(cx, |root, _| {
-            assert_eq!(root.right_panel.prompts.data.turns[0].context, ["injected context"]);
+            assert_eq!(root.right_panel.prompts.data.turns[0].context, [
+                InjectedPrompt::Text("injected context".into()),
+                InjectedPrompt::Hook(hisyocode_core::session::HookContext {
+                    event: "UserPromptSubmit".into(), text: "日本語で答えてください".into(),
+                }),
+            ]);
         });
         view.update(cx, |root, cx| {
             root.select_key(&ThreadKey("codex/other".into()));

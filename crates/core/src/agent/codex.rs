@@ -814,17 +814,34 @@ fn map_hook(method: &str, params: &Value) -> Mapped {
     };
     let label = run["statusMessage"].as_str().filter(|text| !text.is_empty())
         .or_else(|| run["sourcePath"].as_str()).unwrap_or("");
-    let output = run["entries"].as_array().into_iter().flatten()
+    let entries = run["entries"].as_array().into_iter().flatten();
+    let output = entries.clone()
         .filter_map(|entry| entry["text"].as_str()).collect::<Vec<_>>().join("\n");
-    Mapped::Event(AgentEvent::Item {
+    let contexts = entries.filter(|entry| entry["kind"] == "context")
+        .filter_map(|entry| crate::session_prompts::recorded_hook_context(&event, entry["text"].as_str()?))
+        .enumerate()
+        .map(|(index, context)| context.into_event(turn_id, format!("codex-hook-context:{turn_id}:{id}:{index}")));
+    let firing = AgentEvent::Item {
         item_id: format!("codex-hook:{turn_id}:{id}"),
         turn_id: turn_id.to_owned(),
         phase,
-        kind: ItemKind::Hook { event, label: bound(label, DETAIL_MAX_BYTES), status },
+        kind: ItemKind::Hook {
+            event: event.clone(),
+            label: bound(label, DETAIL_MAX_BYTES),
+            status,
+            source: run["sourcePath"].as_str().map(std::path::PathBuf::from),
+            duration_ms: run["durationMs"].as_u64(),
+        },
         text: bound(&output, DETAIL_MAX_BYTES),
         exit_code: None,
         outcome: None,
-    })
+    };
+    let mut contexts = contexts.peekable();
+    if phase == ItemPhase::Completed && contexts.peek().is_some() {
+        Mapped::Events(std::iter::once(firing).chain(contexts).collect())
+    } else {
+        Mapped::Event(firing)
+    }
 }
 
 fn map_notification(method: &str, params: &Value) -> Mapped {
@@ -965,6 +982,14 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if typ == "hookPrompt" {
+        let mut contexts = Vec::new();
+        if phase == ItemPhase::Completed {
+            contexts.extend(crate::session_prompts::codex_hook_contexts(item).enumerate()
+                .map(|(index, context)| context.into_event(&turn_id, format!("{item_id}:hook-context:{index}"))));
+        }
+        return Mapped::Events(contexts);
+    }
     let (kind, text) = item_kind_text(typ, item);
     let (exit_code, outcome) = item_result(typ, item);
     let event = AgentEvent::Item {
@@ -1648,35 +1673,60 @@ mod tests {
         use crate::agent::{ThreadEvent, ThreadId};
         use crate::session::TurnItem;
         let hook = |method, status, output| {
-            let Mapped::Event(event) = map_notification(method, &json!({
+            match map_notification(method, &json!({
                 "threadId": "native", "turnId": "turn",
                 "run": {
                     "id": "pre_tool_use:0:/tmp/hooks.json", "eventName": "preToolUse",
                     "handlerType": "command", "executionMode": "sync", "scope": "turn",
                     "sourcePath": "/tmp/hooks.json", "source": "user", "displayOrder": 0,
-                    "status": status, "startedAt": 10, "entries": output,
+                    "status": status, "startedAt": 10, "durationMs": if status == "running" { None } else { Some(25) }, "entries": output,
                 },
-            })) else { panic!("hook notification was ignored") };
-            event
+            })) {
+                Mapped::Event(event) => vec![event],
+                Mapped::Events(events) => events,
+                Mapped::Ignore => panic!("hook notification was ignored"),
+            }
         };
         let events = [
-            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            vec![AgentEvent::TurnStarted { turn_id: "turn".into() }],
             hook("hook/started", "running", json!([])),
             hook("hook/completed", "completed", json!([])),
             hook("hook/started", "running", json!([])),
             hook("hook/completed", "blocked", json!([{ "kind": "feedback", "text": "denied" }])),
-        ].into_iter().enumerate().map(|(i, event)| ThreadEvent {
+            hook("hook/completed", "completed", json!([
+                { "kind": "warning", "text": "warning output" },
+                { "kind": "context", "text": "injected context" },
+            ])),
+        ].into_iter().flatten().enumerate().map(|(i, event)| ThreadEvent {
             thread_id: ThreadId("app".into()), seq: i as u64, at_ms: i as u64, event,
         }).collect::<Vec<_>>();
         let session = crate::event_replay::session_from_events("app", None, &events);
-        let [TurnItem::Hook(first), TurnItem::Hook(second)] = session.turns[0].items.as_slice()
-            else { panic!("expected two completed hook runs") };
+        let [TurnItem::Hook(first), TurnItem::Hook(second), TurnItem::Hook(third), TurnItem::HookContext(context)] =
+            session.turns[0].items.as_slice() else { panic!("expected three hook runs and one context item") };
         assert_eq!(first.event, "PreToolUse");
         assert_eq!(first.label, "/tmp/hooks.json");
         assert_eq!(first.status, HookStatus::Succeeded);
         assert_eq!(first.exit_code, None);
+        assert_eq!(first.source.as_deref(), Some(std::path::Path::new("/tmp/hooks.json")));
+        assert_eq!(first.duration_ms, Some(25));
         assert_eq!(second.status, HookStatus::Blocked);
         assert_eq!(second.output, "denied");
+        assert_eq!(third.output, "warning output\ninjected context");
+        assert_eq!(context.event, "PreToolUse");
+        assert_eq!(context.text, "injected context");
+    }
+
+    #[test]
+    fn hook_prompt_item_maps_to_context_instead_of_an_unknown_tool() {
+        let item = json!({"turnId": "turn", "item": {
+            "type": "hookPrompt", "id": "prompt",
+            "fragments": [{"text": "追加の指示", "hookRunId": "user_prompt_submit:0:/tmp/hooks.json"}],
+        }});
+        let Mapped::Events(events) = map_notification("item/completed", &item) else { panic!("expected context") };
+        assert!(matches!(events.as_slice(), [
+            AgentEvent::Item { kind: ItemKind::HookContext { event }, text, turn_id, .. }
+        ] if event == "UserPromptSubmit" && text == "追加の指示" && turn_id == "turn"));
+        assert!(matches!(map_notification("item/started", &item), Mapped::Events(events) if events.is_empty()));
     }
 
     #[test]

@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -13,16 +15,16 @@ use crate::agent::location::{self, HostOs, Location, LocationError, WslPathCfg};
 use crate::provider_paths::ProviderPaths;
 use crate::session::AgentKind;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provider {
     Claude,
     Codex,
-    Antigravity,
     Cursor,
+    Antigravity,
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::Cursor];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Cursor, Self::Antigravity];
 
     pub fn for_agent(agent: &AgentKind) -> Option<Self> {
         match agent {
@@ -78,6 +80,88 @@ impl Filesystem {
         } else {
             cwd.is_absolute().then(|| cwd.to_owned())
         }
+    }
+
+    pub fn script_description(
+        &self,
+        hook: &Hook,
+        script: &str,
+        location: &Location,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
+        let has_prefix =
+            |prefixes: &[&str]| prefixes.iter().any(|prefix| script.starts_with(prefix));
+        let path = if has_prefix(&["~/", "$HOME/", "${HOME}/"]) {
+            self.home().join(script.split_once('/')?.1)
+        } else if has_prefix(&["$CLAUDE_PLUGIN_ROOT/", "${CLAUDE_PLUGIN_ROOT}/"]) {
+            let Scope::Plugin(_) = hook.scope else {
+                return None;
+            };
+            hook.source
+                .parent()?
+                .parent()?
+                .join(script.split_once('/')?.1)
+        } else if has_prefix(&["$CLAUDE_PROJECT_DIR/", "${CLAUDE_PROJECT_DIR}/"]) {
+            self.project(cwd?, location)?
+                .join(script.split_once('/')?.1)
+        } else if let Some(root) = self.wsl_root.as_deref().filter(|_| script.starts_with('/')) {
+            Self::wsl_path(root, script)
+        } else if Path::new(script).is_absolute() {
+            PathBuf::from(script)
+        } else if !script.contains(['$', '%', '\x60']) {
+            self.project(cwd?, location)?.join(script)
+        } else {
+            return None;
+        };
+        let target = wsl_link_target(&path);
+        let path = target.as_deref().unwrap_or(&path);
+        if !fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        const MAX_BYTES: u64 = 4096;
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let text = if bytes.len() as u64 == MAX_BYTES {
+            text.rsplit_once('\n')?.0
+        } else {
+            &text
+        };
+        if text.contains('\0') {
+            return None;
+        }
+        let mut comments = Vec::new();
+        let mut block = false;
+        for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+            if (line.is_empty() && comments.is_empty()) || line.starts_with("#!") {
+                continue;
+            }
+            let comment = if block {
+                Some(line)
+            } else if let Some(text) = line.strip_prefix("/*") {
+                block = true;
+                Some(text)
+            } else {
+                line.strip_prefix('#').or_else(|| line.strip_prefix("//"))
+            };
+            let Some(comment) = comment else { break };
+            let (comment, end) = comment
+                .split_once("*/")
+                .map_or((comment, false), |(text, _)| (text, true));
+            block &= !end;
+            let comment = comment.trim().trim_start_matches('*').trim_start();
+            if !comment.is_empty() {
+                comments.push(comment.chars().take(160).collect::<String>());
+                if comments.len() == 4 {
+                    break;
+                }
+            }
+        }
+        (!comments.is_empty()).then(|| comments.join("\n"))
     }
 
     pub(crate) fn system(&self, provider: Provider) -> Option<PathBuf> {
@@ -146,11 +230,119 @@ impl Filesystems {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Scope {
+    User,
+    Project,
+    Plugin(String),
+    Managed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Hook {
+    pub provider: Provider,
+    pub scope: Scope,
     pub event: String,
     pub matcher: Option<String>,
     pub action: String,
     pub source: PathBuf,
+    pub kind: String,
+    pub timeout: Option<serde_json::Number>,
+}
+
+impl Hook {
+    pub fn matches_tool(&self, tool: &str) -> bool {
+        match self.matcher.as_deref() {
+            None | Some("*") => true,
+            Some(matcher) => {
+                regex::Regex::new(matcher).map_or(matcher == tool, |regex| regex.is_match(tool))
+            }
+        }
+    }
+
+    pub fn inline_json(&self) -> Option<Value> {
+        if self.kind != "command" {
+            return None;
+        }
+        let words = shlex::split(&self.action)?;
+        let json = match words.as_slice() {
+            [echo, json] if echo == "echo" => json,
+            [echo, flag, json] if echo == "echo" && flag == "-n" => json,
+            _ => return None,
+        };
+        serde_json::from_str::<Value>(json)
+            .ok()
+            .filter(Value::is_object)
+    }
+
+    pub fn script_word(&self) -> Option<(Range<usize>, String)> {
+        if self.kind != "command" {
+            return None;
+        }
+        static SHELL_WORD: OnceLock<regex::Regex> = OnceLock::new();
+        let words = SHELL_WORD.get_or_init(|| {
+            regex::Regex::new(r#"(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|\\.|[^\s"'\\;&|<>])+"#)
+                .expect("shell word regex")
+        });
+        let leading = self.action.len() - self.action.trim_start().len();
+        let mut words = words.find_iter(&self.action[leading..]);
+        let first = words.next()?;
+        if first.start() != 0 {
+            return None;
+        }
+        let command = first.as_str().trim_matches(['\'', '"']);
+        let executable = command.rsplit(['/', '\\']).next().unwrap_or(command);
+        let executable = executable.strip_suffix(".exe").unwrap_or(executable);
+        let interpreters = [
+            "sh",
+            "bash",
+            "zsh",
+            "fish",
+            "python",
+            "python2",
+            "python3",
+            "node",
+            "ruby",
+            "perl",
+            "pwsh",
+        ];
+        let mut token = first;
+        if interpreters.contains(&executable) {
+            for word in words {
+                if word.as_str().starts_with('-') {
+                    if matches!(word.as_str(), "-c" | "-m" | "-e" | "--eval" | "-Command") {
+                        return None;
+                    }
+                    continue;
+                }
+                token = word;
+                break;
+            }
+            if token.start() == first.start()
+                || self.action[leading + first.end()..leading + token.start()]
+                    .contains([';', '&', '|', '<', '>', '\n'])
+            {
+                return None;
+            }
+        }
+        let raw = token.as_str();
+        let native_windows =
+            cfg!(windows) && location::unc_linux(&self.source.to_string_lossy()).is_none();
+        let path = if native_windows {
+            raw.trim_matches(['\'', '"']).to_owned()
+        } else {
+            shlex::split(raw)?.pop()?
+        };
+        let extension = Path::new(&path).extension().and_then(|ext| ext.to_str());
+        (path.contains(['/', '\\'])
+            || extension.is_some_and(|ext| {
+                matches!(
+                    ext,
+                    "sh" | "py" | "js" | "mjs" | "ts" | "rb" | "pl" | "ps1" | "cmd" | "bat"
+                )
+            }))
+        .then_some((leading + token.start()..leading + token.end(), path))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -302,8 +494,13 @@ impl Reader {
                     == Some(true);
                 let mut plugins = BTreeMap::new();
                 if !managed_only && !disabled {
-                    for (path, config) in &sources {
-                        collect(&config.hooks, path, &mut hooks);
+                    for (index, (path, config)) in sources.iter().enumerate() {
+                        let scope = if index == 0 {
+                            Scope::User
+                        } else {
+                            Scope::Project
+                        };
+                        collect(&config.hooks, path, provider, &scope, &mut hooks);
                         plugins.extend(
                             config
                                 .enabled_plugins
@@ -313,7 +510,7 @@ impl Reader {
                     }
                 }
                 for (path, config) in &managed {
-                    collect(&config.hooks, path, &mut hooks);
+                    collect(&config.hooks, path, provider, &Scope::Managed, &mut hooks);
                     plugins.extend(
                         config
                             .enabled_plugins
@@ -343,16 +540,23 @@ impl Reader {
                             .as_str()
                             .and_then(|path| installation_path(&user, path))
                         {
+                            let scope = Scope::Plugin(name.clone());
                             let path = root.join("hooks/hooks.json");
-                            collect(&self.config(&path).hooks, &path, &mut hooks);
+                            collect(
+                                &self.config(&path).hooks,
+                                &path,
+                                provider,
+                                &scope,
+                                &mut hooks,
+                            );
                             let path = root.join(".claude-plugin/plugin.json");
                             let manifest = self.config(&path);
                             if let Some(entries) = manifest.hooks.as_array() {
                                 for entry in entries {
-                                    collect(entry, &path, &mut hooks);
+                                    collect(entry, &path, provider, &scope, &mut hooks);
                                 }
                             } else {
-                                collect(&manifest.hooks, &path, &mut hooks);
+                                collect(&manifest.hooks, &path, provider, &scope, &mut hooks);
                             }
                         }
                     }
@@ -362,19 +566,23 @@ impl Reader {
                 let user = user_override.unwrap_or_else(|| home.join(".codex"));
                 let mut layers = Vec::new();
                 if let Some(system) = system {
-                    layers.push(system.to_owned());
+                    layers.push((system.to_owned(), Scope::Managed));
                 }
                 let user_path = user.join("config.toml");
                 let user_config = self.config(&user_path);
                 if !user_config.notify.is_empty() {
                     hooks.push(Hook {
+                        provider,
+                        scope: Scope::User,
+                        kind: "command".into(),
+                        timeout: None,
                         event: "notify".into(),
                         matcher: None,
                         action: user_config.notify.join(" "),
                         source: user_path,
                     });
                 }
-                layers.push(user);
+                layers.push((user, Scope::User));
                 if let Some(cwd) = cwd {
                     let markers = user_config.project_root_markers.as_deref();
                     let root = cwd
@@ -403,13 +611,13 @@ impl Reader {
                             project_layers
                                 .into_iter()
                                 .rev()
-                                .map(|path| path.join(".codex")),
+                                .map(|path| (path.join(".codex"), Scope::Project)),
                         );
                     }
                 }
                 let settings = layers
                     .iter()
-                    .map(|dir| {
+                    .map(|(dir, _)| {
                         let path = dir.join("config.toml");
                         let config = self.config(&path);
                         (path, config)
@@ -435,42 +643,56 @@ impl Reader {
                         .as_ref()
                         .and_then(|config| config.allow_managed_hooks_only)
                         == Some(true);
-                    for (dir, (path, config)) in layers.iter().zip(settings) {
-                        if managed_only && system != Some(dir.as_path()) {
+                    for ((dir, scope), (path, config)) in layers.iter().zip(settings) {
+                        if managed_only && *scope != Scope::Managed {
                             continue;
                         }
-                        collect(&config.hooks, &path, &mut hooks);
+                        collect(&config.hooks, &path, provider, scope, &mut hooks);
                         let path = dir.join("hooks.json");
-                        collect(&self.config(&path).hooks, &path, &mut hooks);
+                        collect(
+                            &self.config(&path).hooks,
+                            &path,
+                            provider,
+                            scope,
+                            &mut hooks,
+                        );
                     }
                     if let (Some(path), Some(config)) = (requirements, managed) {
-                        collect(&config.hooks, &path, &mut hooks);
+                        collect(&config.hooks, &path, provider, &Scope::Managed, &mut hooks);
                     }
                 }
             }
             Provider::Antigravity => {
                 let mut groups = BTreeMap::new();
-                for path in std::iter::once(home.join(".gemini/config/hooks.json"))
-                    .chain(cwd.map(|path| path.join(".agents/hooks.json")))
+                for (path, scope) in
+                    std::iter::once((home.join(".gemini/config/hooks.json"), Scope::User))
+                        .chain(cwd.map(|path| (path.join(".agents/hooks.json"), Scope::Project)))
                 {
                     let config = self.config(&path);
                     if let Some(entries) = config.hooks.as_object() {
                         for (name, entry) in entries {
-                            groups.insert(name.clone(), (path.clone(), entry.clone()));
+                            groups
+                                .insert(name.clone(), (path.clone(), scope.clone(), entry.clone()));
                         }
                     }
                 }
-                for (source, group) in groups.into_values() {
+                for (source, scope, group) in groups.into_values() {
                     if group["enabled"] != false {
-                        collect(&group, &source, &mut hooks);
+                        collect(&group, &source, provider, &scope, &mut hooks);
                     }
                 }
             }
             Provider::Cursor => {
-                for path in std::iter::once(home.join(".cursor/hooks.json"))
-                    .chain(cwd.map(|path| path.join(".cursor/hooks.json")))
+                for (path, scope) in std::iter::once((home.join(".cursor/hooks.json"), Scope::User))
+                    .chain(cwd.map(|path| (path.join(".cursor/hooks.json"), Scope::Project)))
                 {
-                    collect(&self.config(&path).hooks, &path, &mut hooks);
+                    collect(
+                        &self.config(&path).hooks,
+                        &path,
+                        provider,
+                        &scope,
+                        &mut hooks,
+                    );
                 }
             }
         }
@@ -653,7 +875,13 @@ pub(crate) fn installation_path(user: &Path, path: &str) -> Option<PathBuf> {
     Path::new(path).is_absolute().then(|| PathBuf::from(path))
 }
 
-fn collect(events: &Value, source: &Path, target: &mut Vec<Hook>) {
+fn collect(
+    events: &Value,
+    source: &Path,
+    provider: Provider,
+    scope: &Scope,
+    target: &mut Vec<Hook>,
+) {
     let native_windows = cfg!(windows) && location::unc_linux(&source.to_string_lossy()).is_none();
     let Some(events) = events.as_object() else {
         return;
@@ -666,7 +894,8 @@ fn collect(events: &Value, source: &Path, target: &mut Vec<Hook>) {
                 .map(Vec::as_slice)
                 .unwrap_or(std::slice::from_ref(entry));
             for handler in handlers {
-                let action = match handler["type"].as_str().unwrap_or("command") {
+                let kind = handler["type"].as_str().unwrap_or("command");
+                let action = match kind {
                     "command" => native_windows
                         .then(|| handler["command_windows"].as_str())
                         .flatten()
@@ -694,6 +923,10 @@ fn collect(events: &Value, source: &Path, target: &mut Vec<Hook>) {
                 };
                 if let Some(action) = action.filter(|action| !action.is_empty()) {
                     target.push(Hook {
+                        provider,
+                        scope: scope.clone(),
+                        kind: kind.to_owned(),
+                        timeout: handler["timeout"].as_number().cloned(),
                         event: event.clone(),
                         matcher: matcher.map(str::to_owned),
                         action,
@@ -767,6 +1000,16 @@ mod tests {
             Reader::default().read_sources(Provider::Claude, home, Some(&cwd), Some(&system), None);
         let actions: Vec<_> = rows.iter().map(|row| row.action.as_str()).collect();
         assert_eq!(actions, ["user", "project", "managed", "one"]);
+        assert_eq!(
+            rows.iter().map(|row| row.scope.clone()).collect::<Vec<_>>(),
+            [
+                Scope::User,
+                Scope::Project,
+                Scope::Managed,
+                Scope::Plugin("one@test".into())
+            ],
+        );
+        assert!(rows.iter().all(|row| row.provider == Provider::Claude));
         assert_eq!(rows[1].matcher.as_deref(), Some("Bash"));
         assert_eq!(rows[1].source, cwd.join(".claude/settings.json"));
     }

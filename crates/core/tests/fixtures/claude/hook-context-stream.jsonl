@@ -1,0 +1,3 @@
+{"type":"system","subtype":"hook_started","hook_id":"prompt","hook_name":"UserPromptSubmit","hook_event":"UserPromptSubmit","uuid":"started","session_id":"sess"}
+{"type":"system","subtype":"hook_response","hook_id":"prompt","hook_name":"UserPromptSubmit","hook_event":"UserPromptSubmit","stdout":"{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"日本語で答えてください\"}}\n","stderr":"","exit_code":0,"outcome":"success","uuid":"response","session_id":"sess"}
+{"type":"system","subtype":"init","session_id":"sess","model":"claude-test"}

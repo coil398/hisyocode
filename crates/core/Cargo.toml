@@ -15,6 +15,7 @@ toml = "0.8"
 yaml-rust2 = { version = "0.13", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+shlex = "2"
 subtle = "2"
 sha2 = "0.10"
 reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }

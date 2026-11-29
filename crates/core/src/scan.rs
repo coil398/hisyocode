@@ -4727,8 +4727,13 @@ impl CodexBuild {
             // 新しい書式では、コマンドの終わりは item_completed の CommandExecution に載る。
             "item_completed" => {
                 if let Some(item) = payload.get("item") {
-                    if item.get("type").and_then(|x| x.as_str()) == Some("CommandExecution") {
-                        self.note_exec_end(item, at);
+                    match item["type"].as_str() {
+                        Some("CommandExecution") => self.note_exec_end(item, at),
+                        Some("HookPrompt") => self.trace.extras.extend(
+                            crate::session_prompts::codex_hook_contexts(item)
+                                .map(|context| (at, TurnItem::HookContext(context)))
+                        ),
+                        _ => {}
                     }
                 }
             }
@@ -4969,6 +4974,7 @@ fn parse_effort(raw: &str) -> ReasoningEffort {
 #[derive(Default)]
 struct ClaudeBuild {
     trace: ClaudeTrace,
+    pending_hook_context: Vec<(u64, TurnItem)>,
     /// tool_use id → (marker index, items index)
     bash: HashMap<String, (usize, usize)>,
     /// 同じ呼び出しの分割行は、最初の場所に項目ごとの最大値を積む。
@@ -4995,7 +5001,7 @@ impl ClaudeBuild {
                 completed_at: at,
                 end,
                 errors: Vec::new(),
-                items: Vec::new(),
+                items: std::mem::take(&mut self.pending_hook_context),
                 usage: None,
                 reported_usage: Vec::new(),
             });
@@ -5009,6 +5015,17 @@ impl ClaudeBuild {
         if role == "assistant" && !text.is_empty() {
             if let Some(marker) = self.trace.markers.last_mut() {
                 marker.end = ClaudeEnd::Completed;
+            }
+        }
+    }
+
+    fn note_hook_context(&mut self, record: &Value, at: u64) {
+        for context in crate::session_prompts::claude_hook_contexts(record) {
+            let target = self.trace.markers.last_mut()
+                .filter(|marker| context.event != "SessionStart" || matches!(marker.end, ClaudeEnd::Open));
+            let items = target.map_or(&mut self.pending_hook_context, |marker| &mut marker.items);
+            if !items.iter().any(|(_, item)| matches!(item, TurnItem::HookContext(known) if *known == context)) {
+                items.push((at, TurnItem::HookContext(context)));
             }
         }
     }
@@ -6025,6 +6042,15 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         }
         if full && runtime == "claude" {
             claude_build.note_bash(&v, last_ts);
+        }
+        if runtime == "claude"
+            && (v["attachment"]["type"] == "hook_additional_context"
+                || matches!(v["subtype"].as_str(), Some("hook_started" | "hook_progress" | "hook_response")))
+        {
+            if full {
+                claude_build.note_hook_context(&v, last_ts);
+            }
+            return;
         }
         if full && runtime == "grok" {
             grok_build.note(&v, last_ts);

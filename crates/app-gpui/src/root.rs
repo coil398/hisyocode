@@ -10097,13 +10097,19 @@ mod tests {
     }
 
     #[gpui::test]
-    fn hook_output_expands_inside_the_work_log(cx: &mut gpui::TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
-            let mut row = session("hook-log", "フック", TurnStatus::Completed);
+    fn hooks_are_hidden_in_the_transcript_and_expand_in_the_right_panel(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("hook-log", "フック", TurnStatus::Running);
+            row.agent = AgentKind::Claude;
+            row.turns[0].items.push(TurnItem::UserMessage { text: "質問".into() });
             row.turns[0].items.push(TurnItem::Hook(hisyocode_core::session::HookRun {
                 event: "PreToolUse".into(), label: "PreToolUse:Bash".into(),
                 status: hisyocode_core::agent::HookStatus::Blocked, exit_code: Some(2),
-                output: "blocked by hook".into(),
+                output: "blocked by hook".into(), at: Some(1000), source: None, duration_ms: None,
+            }));
+            row.turns[0].items.push(TurnItem::HookContext(hisyocode_core::session::HookContext {
+                event: "UserPromptSubmit".into(),
+                text: "日本語で答えてください".into(),
             }));
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
@@ -10113,15 +10119,35 @@ mod tests {
         cx.simulate_resize(size(px(960.), px(720.)));
         draw(cx);
         assert!(cx.debug_bounds("tool-row").is_none());
-
-        let work = cx.debug_bounds("work-log").unwrap().center();
-        cx.simulate_click(work, gpui::Modifiers::default());
+        assert!(cx.debug_bounds("work-log").is_none());
+        view.read_with(cx, |root, _| {
+            let session = root.list.selected_session().unwrap();
+            assert!(session_list::transcript_rows(session, true, None, None).iter().all(|row| {
+                matches!(row, session_list::TranscriptRow::Item(0, 0))
+            }));
+        });
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(right_panel::PanelTab::Hooks);
+            cx.notify();
+        });
         draw(cx);
-        assert!(cx.debug_bounds("transcript-code").is_none());
-        let hook = cx.debug_bounds("tool-row").unwrap().center();
+        assert!(cx.debug_bounds("hook-run-output").is_none());
+        let hook = cx.debug_bounds("hook-run-toggle").unwrap().center();
         cx.simulate_click(hook, gpui::Modifiers::default());
         draw(cx);
-        assert!(cx.debug_bounds("transcript-code").is_some());
+        assert!(cx.debug_bounds("hook-run-output").is_some());
+        assert!(cx.debug_bounds("work-log").is_none());
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(right_panel::PanelTab::Prompts);
+            cx.notify();
+        });
+        draw(cx);
+        let prompt = cx.debug_bounds("prompt-turn").unwrap().center();
+        cx.simulate_click(prompt, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("prompt-hook-event").is_some());
+        assert!(cx.debug_bounds("prompt-turn-text").is_some());
+        assert!(cx.debug_bounds("work-log").is_none());
     }
 
     #[gpui::test]
