@@ -260,6 +260,7 @@ fn run_update(
 impl RootView {
     pub(crate) fn show_update_terminal(&mut self, key: &str) {
         if self.login_terminals.contains_key(key) {
+            self.pending_login = None;
             self.active_login_terminal = Some(key.to_owned());
             self.focus = Focus::LoginTerminal;
         }
@@ -393,14 +394,18 @@ impl RootView {
             error,
             terminal,
         } = outcome;
+        let (has_terminal, terminal_error) = match terminal {
+            Some(terminal) => match self.attach_update_terminal(job.key.clone(), terminal) {
+                Ok(()) => (true, None),
+                Err(error) => (false, Some(error)),
+            },
+            None => (false, None),
+        };
         let row = self.settings.provider_updates.get_mut(&job.key).unwrap();
         row.progress = UpdateProgress::Idle;
         row.latest = latest;
-        row.error = error;
-        row.has_terminal = terminal.is_some();
-        if let Some(terminal) = terminal {
-            self.login_terminals.insert(job.key.clone(), terminal);
-        }
+        row.error = error.or(terminal_error);
+        row.has_terminal = has_terminal;
         dlog::kv(
             "provider_update_done",
             &[
@@ -596,11 +601,9 @@ esac
             grok.error.as_deref(),
             Some("更新できない（バージョンが変わらない）")
         );
-        assert!(root.login_terminals[&key]
-            .snapshot()
-            .lines
-            .iter()
-            .any(|line| line.contains("fake grok update stderr")));
+        root.show_update_terminal(&key);
+        root.wait_for_terminal_test(|root| root.login_terminals[&key]
+            .lines.iter().any(|line| line.contains("fake grok update stderr")));
         assert_eq!(
             root.settings
                 .provider_update_batch

@@ -38,7 +38,6 @@ pub(super) struct RefreshState {
     schedule_busy: bool,
     git_busy: bool,
     pr_busy: BTreeSet<(PathBuf, u64)>,
-    terminals_saving: bool,
     pub(super) queue_sending: Option<PendingQueueSend>,
     queue_flush_skips: BTreeMap<ThreadKey, (String, &'static str)>,
 }
@@ -910,38 +909,6 @@ impl RootView {
                     root.git_status_at = root.sidebar.now_ms;
                     cx.notify();
                 }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn poll_terminals_background(&mut self, cx: &mut Context<Self>) {
-        for terminal in self.login_terminals.values_mut() {
-            let _ = terminal.poll(); // PTY の読み取りはノンブロッキング。
-        }
-        if self.refresh.terminals_saving || self.login_terminals.is_empty() {
-            return;
-        }
-        let Some(home) = self.term_base.clone() else {
-            return;
-        };
-        let saved: Vec<_> = self
-            .login_terminals
-            .values()
-            .map(|terminal| terminal.saved())
-            .collect();
-        self.refresh.terminals_saving = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    for entry in saved {
-                        let _ = hisyocode_core::terminal::save(&home, &entry);
-                    }
-                })
-                .await;
-            let _ = this.update(cx, |root, cx| {
-                root.refresh.terminals_saving = false;
-                cx.notify();
             });
         })
         .detach();

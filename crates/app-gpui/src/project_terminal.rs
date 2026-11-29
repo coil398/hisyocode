@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -11,11 +11,11 @@ use gpui::{
 };
 use hisyocode_core::agent::location::{HostOs, Location};
 use hisyocode_core::terminal::{
-    spawn_shell, ProjectDirectory, ProjectTerminal, Terminal, TerminalColor, TerminalCursorShape,
-    TerminalFlags, TerminalNamedColor,
+    spawn_shell, ProjectDirectory, ProjectTerminal, TerminalCursorShape, TerminalFlags,
 };
 use serde::{Deserialize, Serialize};
 
+use super::terminal_worker::{self, Backend, Command, Event, Frame, Grid, Handle, Message, Started, Target};
 use super::{terminal_input_field, Focus, InputField, RootView};
 use crate::theme::{CONTROL_H, TEXT_XS, Theme, text_units};
 
@@ -42,6 +42,7 @@ impl Default for PanelPrefs {
 pub(super) struct ProjectTerminals {
     projects: BTreeMap<String, Panel>,
     drag: Option<(String, Pixels, f32)>,
+    closing: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -50,56 +51,76 @@ struct Panel {
     prefs: PanelPrefs,
     tabs: Vec<Tab>,
     active: usize,
-    next_id: usize,
 }
 
 struct Tab {
     id: usize,
     title: String,
-    terminal: ProjectTerminal,
+    worker: Handle,
+    grid: Grid,
+    starting: Option<TabStart>,
+    colors: Option<(u32, u32)>,
     selecting: bool,
     wheel_pixels: f32,
     size: Option<(gpui::Size<Pixels>, Pixels)>,
 }
 
+struct TabStart {
+    active: Option<usize>,
+    open: bool,
+    focus: Focus,
+}
+
 impl Panel {
-    fn push(&mut self, terminal: ProjectTerminal, title: String) {
+    fn push(&mut self, id: usize, worker: Handle, title: String, starting: Option<TabStart>) {
         self.tabs.push(Tab {
-            id: self.next_id,
+            id,
             title,
-            terminal,
+            worker,
+            grid: Grid::default(),
+            starting,
+            colors: None,
             selecting: false,
             wheel_pixels: 0.,
             size: None,
         });
-        self.next_id += 1;
         self.active = self.tabs.len() - 1;
         self.open = true;
     }
 
-    fn close(&mut self, index: usize) -> Result<(), String> {
-        if index >= self.tabs.len() {
-            return Ok(());
-        }
-        let mut tab = self.tabs.remove(index);
+    fn remove(&mut self, index: usize) -> Tab {
+        let tab = self.tabs.remove(index);
         self.active =
             (self.active - usize::from(index < self.active)).min(self.tabs.len().saturating_sub(1));
-        self.open = !self.tabs.is_empty();
-        tab.terminal.close()
+        self.open = self.open && !self.tabs.is_empty();
+        tab
     }
+}
 
-    fn spawn(&mut self, project: &ProjectDirectory) -> Result<(), String> {
-        let choice = project.shell()?;
-        let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
-        let terminal = ProjectTerminal::new(io);
-        let title = if matches!(choice.location, Location::Wsl { .. }) {
-            choice.label
-        } else {
-            choice.id
-        };
-        self.push(terminal, title);
-        Ok(())
+pub(crate) struct LoginTerminal {
+    pub(super) id: usize,
+    pub(super) worker: Handle,
+    pub(crate) lines: Vec<gpui::SharedString>,
+}
+
+impl LoginTerminal {
+    pub(super) fn new(id: usize, worker: Handle) -> Self {
+        Self { id, worker, lines: Vec::new() }
     }
+}
+
+pub(super) struct PendingLogin {
+    pub terminal: LoginTerminal,
+    pub previous_focus: Focus,
+    pub palette_query: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct CitationDestination {
+    thread: Option<hisyocode_core::threads::ThreadKey>,
+    remote: Option<(String, super::ThreadId)>,
+    fresh: bool,
+    project: Option<String>,
 }
 
 impl ProjectTerminals {
@@ -122,7 +143,7 @@ impl ProjectTerminals {
                     )
                 })
                 .collect(),
-            drag: None,
+            ..Self::default()
         }
     }
 
@@ -204,50 +225,72 @@ impl RootView {
         panel.tabs.get_mut(panel.active)
     }
 
-    pub(crate) fn active_login_terminal_ref(&self) -> Option<&Terminal> {
-        self.active_login_terminal.as_ref()
-            .and_then(|key| self.login_terminals.get(key))
+    pub(crate) fn active_login_terminal_ref(&self) -> Option<&LoginTerminal> {
+        self.pending_login.as_ref().map(|pending| &pending.terminal)
+            .or_else(|| self.active_login_terminal.as_ref().and_then(|key| self.login_terminals.get(key)))
+    }
+
+    fn active_login_terminal_mut(&mut self) -> Option<&mut LoginTerminal> {
+        if let Some(pending) = &mut self.pending_login {
+            return Some(&mut pending.terminal);
+        }
+        self.active_login_terminal.as_ref().and_then(|key| self.login_terminals.get_mut(key))
     }
 
     pub(super) fn terminal_input_focused(&self) -> bool {
         self.pending_confirm.is_none() && self.input_target() == Some(InputField::Terminal)
     }
 
+    fn input_terminal(&self) -> Option<&Handle> {
+        if self.focus == Focus::LoginTerminal {
+            self.active_login_terminal_ref().map(|terminal| &terminal.worker)
+        } else {
+            self.visible_project_terminal().map(|(_, tab)| &tab.worker)
+        }
+    }
+
     pub(super) fn write_terminal_key(&mut self, key: &str) -> Result<(), String> {
-        let application = self.focus == Focus::Terminal
-            && self.visible_project_terminal().is_some_and(|(_, tab)| tab.terminal.application_cursor());
-        let bytes = terminal_key(key, application).ok_or("unbound")?;
-        self.write_terminal_input(&bytes);
+        let bytes = terminal_key(key, false).ok_or("unbound")?;
+        if let Some(worker) = self.input_terminal() {
+            worker.send(Command::Key(bytes));
+        }
         Ok(())
     }
 
     pub(super) fn write_terminal_input(&mut self, bytes: &[u8]) {
-        let result = if self.focus == Focus::LoginTerminal {
-            self.active_login_terminal.as_ref()
-                .and_then(|key| self.login_terminals.get_mut(key))
-                .map(|terminal| terminal.write(bytes))
-        } else {
-            self.visible_project_tab_mut().map(|tab| tab.terminal.write(bytes))
-        };
-        if let Some(Err(error)) = result {
-            self.last_error = Some(error);
+        if let Some(worker) = self.input_terminal() {
+            worker.send(Command::Write(bytes.to_vec()));
         }
     }
 
-    pub(super) fn paste_project_terminal(&mut self, text: &str) {
-        if let Some(tab) = self.visible_project_tab_mut() {
-            if let Err(error) = tab.terminal.paste(text) {
-                self.last_error = Some(error);
-            }
+    pub(super) fn paste_project_terminal(&mut self, text: String) {
+        if let Some((_, tab)) = self.visible_project_terminal() {
+            tab.worker.send(Command::Paste(text));
         }
     }
 
-    pub(super) fn project_terminal_selection(&self) -> Option<String> {
-        self.visible_project_terminal().and_then(|(_, tab)| tab.terminal.selection())
+    pub(super) fn copy_project_terminal(&self) {
+        if let Some((_, tab)) = self.visible_project_terminal() {
+            tab.worker.send(Command::Copy);
+        }
     }
 
-    pub(crate) fn project_terminal_text(&self) -> Option<String> {
-        self.visible_project_terminal().map(|(_, tab)| tab.terminal.text())
+    fn citation_destination(&self) -> CitationDestination {
+        CitationDestination {
+            thread: self.selected_key(),
+            remote: self.remote_selected.clone(),
+            fresh: self.new_thread.open,
+            project: self.terminal_project().ok().map(|project| project.key()),
+        }
+    }
+
+    pub(crate) fn cite_terminal_output(&mut self, fallback: String) -> Result<(), String> {
+        if let Some(worker) = self.input_terminal() {
+            worker.send(Command::Cite(self.citation_destination(), fallback));
+            return Ok(());
+        }
+        self.apply_terminal_excerpt(terminal_worker::excerpt("", &fallback)?);
+        Ok(())
     }
 
     fn save_project_terminals(&self) -> Result<(), String> {
@@ -259,19 +302,16 @@ impl RootView {
 
     pub(super) fn toggle_project_terminal(&mut self) -> Result<(), String> {
         let project = self.terminal_project()?;
-        let panel = self
-            .project_terminals
-            .projects
-            .entry(project.key())
-            .or_default();
+        let panel = self.project_terminals.projects.entry(project.key()).or_default();
         if panel.open {
             panel.open = false;
             self.focus_composer();
         } else {
             if panel.tabs.is_empty() {
-                panel.spawn(&project)?;
+                self.spawn_project_terminal(project)?;
+            } else {
+                panel.open = true;
             }
-            panel.open = true;
             self.focus = Focus::Terminal;
         }
         Ok(())
@@ -279,29 +319,240 @@ impl RootView {
 
     pub(super) fn add_project_terminal(&mut self) -> Result<(), String> {
         let project = self.terminal_project()?;
-        self.project_terminals
-            .projects
-            .entry(project.key())
-            .or_default()
-            .spawn(&project)?;
+        self.spawn_project_terminal(project)?;
         self.focus = Focus::Terminal;
         Ok(())
     }
 
-    pub(super) fn poll_project_terminals(&mut self) -> bool {
+    fn spawn_project_terminal(&mut self, project: ProjectDirectory) -> Result<(), String> {
+        let key = project.key();
+        let id = self.terminal_workers.id();
+        let worker = self.terminal_workers.start(Target::Project(key.clone(), id), move || {
+            let choice = project.shell()?;
+            let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
+            let title = if matches!(choice.location, Location::Wsl { .. }) {
+                choice.label
+            } else {
+                choice.id
+            };
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))))
+        })?;
+        let panel = self.project_terminals.projects.entry(key).or_default();
+        let starting = TabStart {
+            active: panel.tabs.get(panel.active).map(|tab| tab.id),
+            open: panel.open,
+            focus: self.focus,
+        };
+        panel.push(id, worker, String::new(), Some(starting));
+        Ok(())
+    }
+
+    pub(super) fn start_login_worker(
+        &mut self,
+        start: impl FnOnce() -> Result<(Backend, Option<Started>), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let id = self.terminal_workers.id();
+        let worker = self.terminal_workers.start(Target::Login(id), start)?;
+        let previous_focus = self.pending_login.as_ref().map_or(self.focus, |pending| pending.previous_focus);
+        self.pending_login = Some(PendingLogin {
+            terminal: LoginTerminal::new(id, worker),
+            previous_focus,
+            palette_query: None,
+        });
+        self.focus = Focus::LoginTerminal;
+        Ok(())
+    }
+
+    pub(crate) fn attach_update_terminal(&mut self, key: String, terminal: hisyocode_core::terminal::Terminal) -> Result<(), String> {
+        let id = self.terminal_workers.id();
+        let worker = self.terminal_workers.start(Target::Login(id), move || Ok((Backend::Login(terminal), None)))?;
+        self.install_login_terminal(key, LoginTerminal::new(id, worker));
+        Ok(())
+    }
+
+    fn install_login_terminal(&mut self, key: String, terminal: LoginTerminal) {
+        drop(self.login_terminals.remove(&key));
+        if let Some(home) = self.term_base.clone() {
+            terminal.worker.send(Command::Persist(home));
+        }
+        self.login_terminals.insert(key, terminal);
+    }
+
+    pub fn apply_terminal_updates(&mut self, cx: &mut Context<Self>) -> bool {
+        let _span = crate::ui_diagnostics::span("terminal.apply");
+        let changed = self.drain_terminal_updates(|text| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        });
+        self.request_terminal_frames();
+        changed
+    }
+
+    fn drain_terminal_updates(&mut self, mut copy: impl FnMut(String)) -> bool {
         let mut changed = false;
-        for panel in self.project_terminals.projects.values_mut() {
-            for tab in &mut panel.tabs {
-                match tab.terminal.poll_changed() {
-                    Ok(output_changed) => changed |= output_changed,
-                    Err(error) => {
-                        tab.terminal.finish_with_error(&error);
-                        changed = true;
-                    }
-                }
-            }
+        while let Ok(message) = self.terminal_workers.events.try_recv() {
+            changed |= self.apply_terminal_update(message, &mut copy);
         }
         changed
+    }
+
+    fn request_terminal_frames(&mut self) {
+        if let Some(tab) = self.visible_project_tab_mut() {
+            tab.worker.draw();
+        }
+        if let Some(terminal) = self.active_login_terminal_mut() {
+            terminal.worker.draw();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_terminal_test(&mut self, ready: impl Fn(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            self.drain_terminal_updates(drop);
+            self.request_terminal_frames();
+            if ready(self) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "terminal result timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn apply_terminal_update(&mut self, message: Message, copy: impl FnOnce(String)) -> bool {
+        match message.target {
+            Target::Project(key, id) => {
+                if let Event::Closed(result) = message.event {
+                    if self.project_terminals.closing.remove(&id) {
+                        if let Err(error) = result {
+                            self.last_error = Some(error);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                let visible = self.visible_project_terminal().is_some_and(|(_, tab)| tab.id == id);
+                let Some(panel) = self.project_terminals.projects.get_mut(&key) else {
+                    return false;
+                };
+                let Some(index) = panel.tabs.iter().position(|tab| tab.id == id) else {
+                    return false;
+                };
+                let tab = &mut panel.tabs[index];
+                match message.event {
+                    Event::Started(Started::Project(title)) => {
+                        tab.title = title;
+                        tab.starting = None;
+                    }
+                    Event::StartFailed(error) => {
+                        let was_active = panel.active == index;
+                        let tab = panel.remove(index);
+                        if let Some(starting) = tab.starting.filter(|_| was_active) {
+                            if let Some(previous) = panel.tabs.iter().position(|tab| Some(tab.id) == starting.active) {
+                                panel.active = previous;
+                                panel.open &= starting.open;
+                            }
+                            if visible && self.focus == Focus::Terminal {
+                                self.focus = starting.focus;
+                            }
+                        }
+                        self.fill.announce(hisyocode_core::announce::error(&error));
+                        self.last_error = Some(error);
+                    }
+                    Event::Frame(frame) => {
+                        tab.worker.drew();
+                        if let Frame::Grid(patch) = frame {
+                            tab.grid.apply(patch);
+                            return visible;
+                        }
+                        return false;
+                    }
+                    Event::Error(error) => self.last_error = Some(error),
+                    Event::Selection(Some(text)) if visible => {
+                        copy(text);
+                        return false;
+                    }
+                    Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result),
+                    _ => return false,
+                }
+                true
+            }
+            Target::Login(id) => {
+                let visible = self.active_login_terminal_ref().is_some_and(|terminal| terminal.id == id);
+                let pending = self.pending_login.as_ref().is_some_and(|pending| pending.terminal.id == id);
+                match message.event {
+                    Event::Started(Started::Login { key, note, git }) if pending => {
+                        let pending = self.pending_login.take().expect("matching login");
+                        self.install_login_terminal(key.clone(), pending.terminal);
+                        self.active_login_terminal = Some(key);
+                        if let Some(note) = note {
+                            if !git {
+                                self.settings.provider_status_loaded = false;
+                            }
+                            self.fill.note(note);
+                        }
+                        let palette_login = self.palette.open
+                            && self.palette.argument.is_some_and(|(id, _)| id == "provider.login")
+                            && pending.palette_query.as_deref() == Some(self.palette.query.trim());
+                        if palette_login && self.focus == Focus::LoginTerminal {
+                            self.palette.close();
+                            self.clear_diff_comment_target();
+                            self.close_settings();
+                            self.focus = Focus::LoginTerminal;
+                        }
+                        if git && self.focus == Focus::LoginTerminal {
+                            if self.settings.open && self.settings.page() != crate::settings::Page::Providers {
+                                self.close_settings();
+                                self.focus = Focus::LoginTerminal;
+                            }
+                            self.palette.close();
+                        }
+                    }
+                    Event::StartFailed(error) if pending => {
+                        let pending = self.pending_login.take().expect("matching login");
+                        if self.focus == Focus::LoginTerminal {
+                            self.focus = pending.previous_focus;
+                        }
+                        self.fill.announce(hisyocode_core::announce::error(&error));
+                        self.last_error = Some(error);
+                    }
+                    Event::Frame(frame) if visible => {
+                        let terminal = self.active_login_terminal_mut().expect("visible login");
+                        terminal.worker.drew();
+                        if let Frame::Login(patch) = frame {
+                            patch.apply(&mut terminal.lines);
+                            return true;
+                        }
+                        return false;
+                    }
+                    Event::Frame(frame) => {
+                        // Keep the diff base in sync when a request completes after switching away.
+                        let Some(terminal) = self.login_terminals.values_mut().find(|terminal| terminal.id == id) else {
+                            return false;
+                        };
+                        terminal.worker.drew();
+                        if let Frame::Login(patch) = frame {
+                            patch.apply(&mut terminal.lines);
+                        }
+                        return false;
+                    }
+                    Event::Error(error) if visible => self.last_error = Some(error),
+                    Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result),
+                    _ => return false,
+                }
+                true
+            }
+        }
+    }
+
+    fn finish_terminal_excerpt(&mut self, (destination, result): (CitationDestination, Result<String, String>)) -> bool {
+        if destination != self.citation_destination() {
+            return false;
+        }
+        match result {
+            Ok(chip) => self.apply_terminal_excerpt(chip),
+            Err(error) => self.last_error = Some(error),
+        }
+        true
     }
 
     pub(super) fn resize_project_terminal(&mut self, window: &Window, chat_width: f32) {
@@ -318,21 +569,22 @@ impl RootView {
             return;
         };
         let theme = Theme::current();
-        tab.terminal.set_default_colors(theme.fg[0], theme.log);
+        let colors = (theme.fg[0], theme.log);
         let rem = window.rem_size();
         let width = px(chat_width - 2. * OUTPUT_PADDING);
         let height = px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
             - CONTROL_H.to_pixels(rem);
         let layout = (size(width, height), rem);
-        if width <= px(0.) || tab.size == Some(layout) {
-            return;
-        }
-        let cell = cell_size(window);
-        let cols = (width / cell.width).floor().clamp(2., 32767.) as u16;
-        let rows = (height / cell.height).floor().clamp(1., 32767.) as u16;
-        tab.size = Some(layout);
-        if let Err(error) = tab.terminal.resize(cols, rows, f32::from(cell.width).round() as u16, f32::from(cell.height).round() as u16) {
-            self.last_error = Some(error);
+        let new_size = (width > px(0.) && tab.size != Some(layout)).then(|| {
+            let cell = cell_size(window);
+            let cols = (width / cell.width).floor().clamp(2., 32767.) as u16;
+            let rows = (height / cell.height).floor().clamp(1., 32767.) as u16;
+            tab.size = Some(layout);
+            (cols, rows, f32::from(cell.width).round() as u16, f32::from(cell.height).round() as u16)
+        });
+        if new_size.is_some() || tab.colors != Some(colors) {
+            tab.colors = Some(colors);
+            tab.worker.send(Command::Layout { colors, size: new_size });
         }
     }
 
@@ -510,11 +762,13 @@ impl RootView {
                                                         .iter()
                                                         .position(|item| item.id == tab_id)
                                                     {
-                                                        let result = panel.close(index);
+                                                        let tab = panel.remove(index);
+                                                        this.project_terminals.closing.insert(tab.id);
+                                                        tab.worker.close();
                                                         if !panel.open {
                                                             this.focus_composer();
                                                         }
-                                                        this.last_error = result.err();
+                                                        this.last_error = None;
                                                         cx.notify();
                                                     }
                                                 }
@@ -549,9 +803,9 @@ impl RootView {
     fn render_terminal_grid(&self, tab: &Tab, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let cell = cell_size(window);
-        let content = tab.terminal.content();
-        let cursor = content.cursor.point;
-        let cursor_row = (cursor.line.0 + content.display_offset as i32).max(0);
+        let cursor_col = tab.grid.style.map_or(0, |style| style.cursor.col);
+        let cursor_row = tab.grid.style.map_or(0, |style| style.cursor.row.max(0));
+        let tab_id = tab.id;
         let focused = self.focus == Focus::Terminal && window.is_window_active();
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let prepaint_bounds = bounds.clone();
@@ -568,33 +822,31 @@ impl RootView {
             .id(("terminal-grid", tab.id))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                this.focus = Focus::Terminal;
-                this.ensure_focus(cx).focus(window);
-                if let Some(tab) = this.visible_project_tab_mut() {
+                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
                     let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), cell);
                     tab.selecting = true;
-                    tab.terminal.select(row, col, right, false);
+                    tab.worker.send(Command::Select(row, col, right, false));
+                    this.focus = Focus::Terminal;
+                    this.ensure_focus(cx).focus(window);
+                    cx.notify();
                 }
-                cx.notify();
             }))
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if let Some(tab) = this.visible_project_tab_mut() {
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, _| {
+                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
                     if tab.selecting && event.pressed_button == Some(MouseButton::Left) {
                         let (row, col, right) = mouse_cell(event.position, bounds.get(), cell);
-                        tab.terminal.select(row, col, right, true);
-                        cx.notify();
+                        tab.worker.send(Command::Select(row, col, right, true));
                     }
                 }
             }))
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
-                if let Some(tab) = this.visible_project_tab_mut() {
+                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
                     let row_height = f32::from(cell.height);
                     tab.wheel_pixels += f32::from(event.delta.pixel_delta(cell.height).y);
                     let lines = (tab.wheel_pixels / row_height) as i32;
                     tab.wheel_pixels -= lines as f32 * row_height;
                     if lines != 0 {
-                        tab.terminal.scroll(lines);
-                        cx.notify();
+                        tab.worker.send(Command::Scroll(lines));
                     }
                     cx.stop_propagation();
                 }
@@ -606,15 +858,15 @@ impl RootView {
                 },
                 move |bounds, (), window, cx| {
                     entity.update(cx, |root, cx| {
-                        if let Some((_, tab)) = root.visible_project_terminal() {
-                            paint_grid(&tab.terminal, theme, focused, bounds, cell, window, cx);
+                        if let Some((_, tab)) = root.visible_project_terminal().filter(|(_, tab)| tab.id == tab_id) {
+                            paint_grid(&tab.grid, theme, focused, bounds, cell, window, cx);
                         }
                     });
                 },
             ).size_full())
             .when(self.focus == Focus::Terminal, |body| {
                 let composing = self.is_composing();
-                let cursor_x = cell.width * cursor.column.0 as f32;
+                let cursor_x = cell.width * cursor_col as f32;
                 let bounds_w = prepaint_bounds.get().size.width;
                 let left = if composing && bounds_w > px(140.) {
                     cursor_x.min(bounds_w - px(140.))
@@ -687,7 +939,7 @@ struct TextSpan {
 }
 
 fn paint_grid(
-    terminal: &ProjectTerminal,
+    grid: &Grid,
     theme: Theme,
     focused: bool,
     bounds: Bounds<Pixels>,
@@ -700,37 +952,30 @@ fn paint_grid(
     let width = cell_size.width;
     let row_height = cell_size.height;
     let font_size = TEXT_XS.to_pixels(window.rem_size());
-    let content = terminal.content();
-    let cursor = content.cursor;
-    let cursor_color = rgb(terminal.color(TerminalColor::Named(TerminalNamedColor::Cursor)));
-    let default_bg = terminal.color(TerminalColor::Named(TerminalNamedColor::Background));
+    let Some(grid_style) = grid.style else { return };
+    let cursor = grid_style.cursor;
+    let cursor_color = rgb(grid_style.cursor_color);
+    let default_bg = grid_style.background;
     if default_bg != theme.log {
         window.paint_quad(fill(bounds, rgb(default_bg)));
     }
     let mut spans: Vec<TextSpan> = Vec::new();
     let mut cursor_outline = None;
     let mut cursor_fill = None;
-    for cell in content.display_iter {
-        let col = cell.point.column.0;
-        let row = cell.point.line.0 + content.display_offset as i32;
+    let cells = grid.rows.iter().enumerate().flat_map(|(row, cells)| {
+        cells.iter().enumerate().map(move |(col, cell)| (row, col, cell))
+    });
+    for (row, col, cell) in cells {
         let origin = bounds.origin + point(width * col as f32, row_height * row as f32);
         let cell_bounds = Bounds::new(origin, cell_size);
         let flags = cell.flags;
-        let mut fg = terminal.color(cell.fg);
-        let mut bg = terminal.color(cell.bg);
-        if flags.contains(TerminalFlags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if content.selection.is_some_and(|selection| selection.contains_cell(&cell, cursor.point, cursor.shape)) {
-            fg = theme.on_accent;
-            bg = theme.accent;
-        }
+        let (mut fg, bg) = if cell.selected { (theme.on_accent, theme.accent) } else { (cell.fg, cell.bg) };
 
         if bg != default_bg {
             window.paint_quad(fill(cell_bounds, rgb(bg)));
         }
         let wide = flags.contains(TerminalFlags::WIDE_CHAR);
-        if cell.point == cursor.point && cursor.shape != Hidden {
+        if row as i32 == cursor.row && col == cursor.col && cursor.shape != Hidden {
             let cursor_width = if wide { width * 2. } else { width };
             let cursor_bounds = Bounds::new(origin, size(cursor_width, row_height));
             match cursor.shape {
@@ -750,7 +995,7 @@ fn paint_grid(
         }
         let decorations = TerminalFlags::ALL_UNDERLINES | TerminalFlags::STRIKEOUT;
         if flags.intersects(TerminalFlags::WIDE_CHAR_SPACER | TerminalFlags::LEADING_WIDE_CHAR_SPACER | TerminalFlags::HIDDEN)
-            || (cell.c == ' ' && cell.zerowidth().is_none() && !flags.intersects(decorations))
+            || (cell.text == ' ' && cell.marks.is_none() && !flags.intersects(decorations))
         {
             continue;
         }
@@ -758,16 +1003,16 @@ fn paint_grid(
             color: fg,
             flags: flags & (TerminalFlags::BOLD_ITALIC | TerminalFlags::DIM | decorations),
         };
-        let ascii = cell.c.is_ascii() && cell.zerowidth().is_none();
+        let ascii = cell.text.is_ascii() && cell.marks.is_none();
         if let Some(last) = spans.last_mut().filter(|last| {
             ascii && last.ascii && last.end_col == col && last.origin.y == origin.y && last.style == style
         }) {
-            last.text.push(cell.c);
+            last.text.push(cell.text);
             last.end_col += 1;
         } else {
-            let mut text = String::from(cell.c);
-            if let Some(marks) = cell.zerowidth() {
-                text.extend(marks);
+            let mut text = String::from(cell.text);
+            if let Some(marks) = &cell.marks {
+                text.extend(marks.iter());
             }
             spans.push(TextSpan { origin, end_col: col + 1, style, ascii, text });
         }
@@ -915,6 +1160,15 @@ mod tests {
     use hisyocode_core::terminal::{MemoryShell, ShellIo};
 
     use super::*;
+    use super::super::terminal_worker::Workers;
+
+    fn push_test_tab(workers: &mut Workers, panel: &mut Panel, key: &str, title: &str, shell: impl ShellIo + Send + 'static) {
+        let id = workers.id();
+        let worker = workers.start(Target::Project(key.into(), id), move || {
+            Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
+        }).unwrap();
+        panel.push(id, worker, title.into(), None);
+    }
 
     #[test]
     fn terminal_keys_encode_xterm_sequences() {
@@ -978,40 +1232,42 @@ mod tests {
             root.new_thread.open = true;
             root.new_thread.cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
             root.focus = Focus::Terminal;
-            let project = root.terminal_project().unwrap();
-            let terminal = ProjectTerminal::new(Box::new(InputSpy(written.clone())));
-            root.project_terminals.projects.entry(project.key()).or_default().push(terminal, "sh".into());
+            let key = root.terminal_project().unwrap().key();
+            let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+            push_test_tab(&mut root.terminal_workers, panel, &key, "sh", InputSpy(written.clone()));
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
         cx.simulate_keystrokes("a ctrl-k left");
-        assert_eq!(written.lock().unwrap().as_slice(), b"a\x0b\x1b[D");
-
-        let grid = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |root, _| {
-            root.visible_project_terminal().unwrap().1.terminal.content().display_iter.count()
+        let cell_count = |root: &RootView| {
+            root.visible_project_terminal().unwrap().1.grid.rows.iter().map(|row| row.len()).sum::<usize>()
+        };
+        let standard = view.update(cx, |root, _| {
+            root.wait_for_terminal_test(|root| cell_count(root) > 0 && written.lock().unwrap().as_slice() == b"a\x0b\x1b[D");
+            cell_count(root)
         });
-        let standard = grid(cx);
         for text_size in TextSize::ALL {
             view.update(cx, |root, cx| {
                 root.set_text_size(text_size).unwrap();
                 cx.notify();
             });
             cx.update(|window, cx| window.draw(cx).clear());
-            let cells = grid(cx);
-            match text_size {
-                TextSize::Small => assert!(cells > standard),
-                TextSize::Standard => assert_eq!(cells, standard),
-                TextSize::Large => assert!(cells < standard),
-            }
+            view.update(cx, |root, _| root.wait_for_terminal_test(|root| match text_size {
+                TextSize::Small => cell_count(root) > standard,
+                TextSize::Standard => cell_count(root) == standard,
+                TextSize::Large => cell_count(root) < standard,
+            }));
         }
 
-        let mut input = ElementInputHandler::new(Bounds::default(), view);
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
         cx.update(|window, cx| {
             input.replace_and_mark_text_in_range(None, "日本", None, window, cx);
             assert_eq!(written.lock().unwrap().as_slice(), b"a\x0b\x1b[D");
             input.replace_text_in_range(None, "日本語", window, cx);
         });
-        assert_eq!(written.lock().unwrap().as_slice(), "a\x0b\x1b[D日本語".as_bytes());
+        view.update(cx, |root, _| {
+            root.wait_for_terminal_test(|_| written.lock().unwrap().as_slice() == "a\x0b\x1b[D日本語".as_bytes());
+        });
     }
 
     #[test]
@@ -1026,7 +1282,7 @@ mod tests {
         assert!(!panel.open);
         assert!(panel.tabs.is_empty());
         assert_eq!(panel.prefs.height, 312.);
-        panel.push(ProjectTerminal::new(Box::new(MemoryShell::default())), "shell".into());
+        push_test_tab(&mut Workers::default(), panel, "project", "shell", MemoryShell::default());
         assert!(panel.open);
         terminals.save(&home).unwrap();
 
@@ -1048,13 +1304,9 @@ mod tests {
 
         let mut root = RootView::with_sessions(vec![first, second, other]);
         root.list.select(0);
-        let project = root.terminal_project().unwrap();
-        let terminal = ProjectTerminal::new(Box::new(MemoryShell::default()));
-        root.project_terminals
-            .projects
-            .entry(project.key())
-            .or_default()
-            .push(terminal, "shared".into());
+        let key = root.terminal_project().unwrap().key();
+        let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+        push_test_tab(&mut root.terminal_workers, panel, &key, "shared", MemoryShell::default());
 
         root.list.select(1);
         assert_eq!(root.visible_project_terminal().unwrap().1.title, "shared");
@@ -1087,18 +1339,117 @@ mod tests {
             }
         }
 
+        let mut workers = Workers::default();
         let mut panel = Panel::default();
         let closed = Arc::new(AtomicBool::new(false));
-        let first = ProjectTerminal::new(Box::new(CloseSpy(closed.clone())));
-        panel.push(first, "sh".into());
-        panel.push(ProjectTerminal::new(Box::new(MemoryShell::default())), "zsh".into());
+        push_test_tab(&mut workers, &mut panel, "test", "sh", CloseSpy(closed.clone()));
+        push_test_tab(&mut workers, &mut panel, "test", "zsh", MemoryShell::default());
+        // Ensure the first shell exists before asking to close it.
+        panel.tabs[0].worker.draw();
+        assert!(matches!(workers.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap().event, Event::Frame(_)));
         assert_eq!(panel.tabs[panel.active].title, "zsh");
-        panel.close(0).unwrap();
+        let first = panel.remove(0);
+        first.worker.close();
+        assert!(matches!(workers.events.recv_timeout(std::time::Duration::from_secs(5)).unwrap().event, Event::Closed(Ok(()))));
         assert!(closed.load(Ordering::Relaxed));
         assert_eq!(panel.tabs[panel.active].title, "zsh");
-        panel.close(0).unwrap();
+        panel.remove(0).worker.close();
         assert!(!panel.open);
         assert!(panel.tabs.is_empty());
+    }
+
+    #[test]
+    fn replaced_login_drops_delayed_start_failure() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut root = RootView::new();
+        let (entered, started) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        root.start_login_worker(move || {
+            entered.send(()).unwrap();
+            unblock.recv_timeout(Duration::from_secs(5)).unwrap();
+            Err("old startup failed".into())
+        }).unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let old = root.active_login_terminal_ref().unwrap().id;
+
+        root.start_login_worker(|| {
+            let mut terminal = hisyocode_core::terminal::Terminal::new("login:replacement", None);
+            terminal.feed(b"new output");
+            Ok((Backend::Login(terminal), Some(Started::Login {
+                key: "login:replacement".into(),
+                note: None,
+                git: false,
+            })))
+        }).unwrap();
+        root.wait_for_terminal_test(|root| {
+            root.login_terminals.get("login:replacement").is_some_and(|terminal| {
+                terminal.lines.iter().any(|line| line == "new output")
+            })
+        });
+        release.send(()).unwrap();
+        loop {
+            let message = root.terminal_workers.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            let old_failure = message.target == Target::Login(old) && matches!(message.event, Event::StartFailed(_));
+            assert!(!root.apply_terminal_update(message, |_| panic!("stale clipboard")));
+            if old_failure {
+                break;
+            }
+        }
+        assert!(root.last_error.is_none());
+        assert_eq!(root.active_login_terminal.as_deref(), Some("login:replacement"));
+    }
+
+    #[test]
+    fn closed_project_tab_drops_queued_view_and_clipboard_results() {
+        use std::time::Duration;
+
+        let mut root = RootView::new();
+        root.new_thread.open = true;
+        root.new_thread.cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let key = root.terminal_project().unwrap().key();
+        let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+        push_test_tab(&mut root.terminal_workers, panel, &key, "old", MemoryShell::default());
+        panel.tabs[0].worker.draw();
+        let frame = root.terminal_workers.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(frame.event, Event::Frame(_)));
+
+        panel.remove(0).worker.close();
+        push_test_tab(&mut root.terminal_workers, panel, &key, "new", MemoryShell::default());
+        assert!(!root.apply_terminal_update(Message {
+            target: frame.target.clone(),
+            event: Event::Selection(Some("stale".into())),
+        }, |_| panic!("stale clipboard")));
+        assert!(!root.apply_terminal_update(frame, drop));
+        let (_, tab) = root.visible_project_terminal().unwrap();
+        assert_eq!(tab.title, "new");
+        assert!(tab.grid.rows.is_empty());
+    }
+
+    #[test]
+    fn failed_project_start_restores_the_previously_selected_tab() {
+        use std::time::Duration;
+
+        let mut root = RootView::new();
+        root.new_thread.open = true;
+        root.new_thread.cwd = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let key = root.terminal_project().unwrap().key();
+        let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+        push_test_tab(&mut root.terminal_workers, panel, &key, "first", MemoryShell::default());
+        push_test_tab(&mut root.terminal_workers, panel, &key, "second", MemoryShell::default());
+        panel.active = 0;
+
+        let failed = root.terminal_workers.id();
+        let worker = root.terminal_workers.start(Target::Project(key, failed), || Err("cannot start shell".into())).unwrap();
+        let starting = TabStart { active: Some(panel.tabs[0].id), open: true, focus: root.focus };
+        panel.push(failed, worker, String::new(), Some(starting));
+        root.focus = Focus::Terminal;
+        let message = root.terminal_workers.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(root.apply_terminal_update(message, drop));
+        assert_eq!(root.last_error.as_deref(), Some("cannot start shell"));
+        assert_eq!(root.visible_project_terminal().unwrap().1.title, "first");
+        assert_ne!(root.focus, Focus::Terminal);
     }
 
     #[test]

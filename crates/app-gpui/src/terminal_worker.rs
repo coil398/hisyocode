@@ -1,0 +1,840 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::SharedString;
+use hisyocode_core::dlog;
+use hisyocode_core::terminal::{
+    display_lines, ProjectTerminal, Terminal, TerminalColor, TerminalCursorShape, TerminalFlags,
+    TerminalNamedColor,
+};
+
+use super::project_terminal::CitationDestination;
+
+const PROJECT_TICK: Duration = Duration::from_millis(40);
+const LOGIN_TICK: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Project(String, usize),
+    Login(usize),
+}
+
+pub(super) struct Message {
+    pub target: Target,
+    pub event: Event,
+}
+
+pub(super) enum Event {
+    Started(Started),
+    StartFailed(String),
+    Frame(Frame),
+    Error(String),
+    Closed(Result<(), String>),
+    Selection(Option<String>),
+    Excerpt((CitationDestination, Result<String, String>)),
+}
+
+pub(super) enum Started {
+    Project(String),
+    Login {
+        key: String,
+        note: Option<String>,
+        git: bool,
+    },
+}
+
+pub(super) enum Command {
+    Draw,
+    Key(Vec<u8>),
+    Write(Vec<u8>),
+    Paste(String),
+    Layout {
+        colors: (u32, u32),
+        size: Option<(u16, u16, u16, u16)>,
+    },
+    Scroll(i32),
+    Select(usize, usize, bool, bool),
+    Copy,
+    Cite(CitationDestination, String),
+    Persist(PathBuf),
+    Poll,
+    Close,
+}
+
+pub(super) struct Workers {
+    sender: Sender<Message>,
+    pub events: Receiver<Message>,
+    next_id: usize,
+    saves: Arc<Mutex<()>>,
+}
+
+impl Default for Workers {
+    fn default() -> Self {
+        let (sender, events) = mpsc::channel();
+        Self {
+            sender,
+            events,
+            next_id: 0,
+            saves: Arc::default(),
+        }
+    }
+}
+
+impl Workers {
+    pub fn id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn start(
+        &self,
+        target: Target,
+        start: impl FnOnce() -> Result<(Backend, Option<Started>), String> + Send + 'static,
+    ) -> Result<Handle, String> {
+        let (commands, receiver) = mpsc::channel();
+        let canceled = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            input: commands.clone(),
+            output: self.sender.clone(),
+            target,
+            canceled: canceled.clone(),
+            saves: self.saves.clone(),
+        };
+        std::thread::Builder::new()
+            .name("hisyocode-terminal".into())
+            .spawn(move || worker.run(receiver, start))
+            .map_err(|error| error.to_string())?;
+        Ok(Handle {
+            commands,
+            canceled,
+            drawing: false,
+        })
+    }
+}
+
+pub(super) struct Handle {
+    commands: Sender<Command>,
+    canceled: Arc<AtomicBool>,
+    drawing: bool,
+}
+
+impl Handle {
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn draw(&mut self) {
+        if !self.drawing {
+            self.drawing = self.commands.send(Command::Draw).is_ok();
+        }
+    }
+
+    pub fn drew(&mut self) {
+        self.drawing = false;
+    }
+
+    pub fn close(&self) {
+        if !self.canceled.swap(true, Ordering::AcqRel) {
+            self.send(Command::Close);
+        }
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct Worker {
+    input: Sender<Command>,
+    output: Sender<Message>,
+    target: Target,
+    canceled: Arc<AtomicBool>,
+    saves: Arc<Mutex<()>>,
+}
+
+impl Worker {
+    fn post(&self, event: Event) {
+        let _ = self.output.send(Message {
+            target: self.target.clone(),
+            event,
+        });
+    }
+
+    fn run(
+        self,
+        commands: Receiver<Command>,
+        start: impl FnOnce() -> Result<(Backend, Option<Started>), String>,
+    ) {
+        if self.canceled.load(Ordering::Acquire) {
+            self.post(Event::Closed(Ok(())));
+            return;
+        }
+        let launched = {
+            let _span = dlog::slow("terminal.worker.start");
+            start()
+        };
+        let (mut backend, started) = match launched {
+            Ok(launched) => launched,
+            Err(error) => {
+                self.post(Event::StartFailed(error));
+                self.post(Event::Closed(Ok(())));
+                return;
+            }
+        };
+        if let Some(started) = started {
+            self.post(Event::Started(started));
+        }
+
+        let interval = match backend {
+            Backend::Project(_) => PROJECT_TICK,
+            Backend::Login(_) => LOGIN_TICK,
+        };
+        let mut next_poll = Some(Instant::now() + interval);
+        let mut view = View::default();
+        let mut drawing = false;
+        let mut home: Option<PathBuf> = None;
+        let mut save_dirty = true;
+        let mut login_read_error = None;
+        while !self.canceled.load(Ordering::Acquire) {
+            if next_poll.is_some_and(|deadline| Instant::now() >= deadline) {
+                // A poll can generate PTY writes. Queue it behind input and resizes
+                // already submitted, even when the previous operation ran long.
+                let _ = self.input.send(Command::Poll);
+                next_poll = None;
+            }
+            if drawing {
+                if let Some(frame) = view.draw(&backend) {
+                    drawing = false;
+                    self.post(Event::Frame(frame));
+                }
+            }
+            let received = match next_poll {
+                Some(deadline) => {
+                    commands.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                }
+                None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let command = match received {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if self.canceled.load(Ordering::Acquire) || matches!(command, Command::Close) {
+                break;
+            }
+            match command {
+                Command::Poll => {
+                    let result = backend.poll();
+                    match result {
+                        Ok(changed) => {
+                            view.dirty |= changed;
+                            save_dirty |= changed;
+                            login_read_error = None;
+                        }
+                        Err(error) => match &mut backend {
+                            Backend::Project(terminal) => {
+                                let _span = dlog::slow("terminal.worker.close");
+                                terminal.finish_with_error(&error);
+                                view.dirty = true;
+                            }
+                            Backend::Login(_) if login_read_error.as_ref() != Some(&error) => {
+                                login_read_error = Some(error.clone());
+                                self.post(Event::Error(error));
+                            }
+                            Backend::Login(_) => {}
+                        },
+                    }
+                    if let (Some(home), Backend::Login(terminal)) = (&home, &backend) {
+                        if save_dirty {
+                            let _span = dlog::slow("terminal.worker.save");
+                            // Replacements can write to the same path. Once canceled,
+                            // a worker cannot start another save under this lock.
+                            let _save =
+                                self.saves.lock().unwrap_or_else(|error| error.into_inner());
+                            if !self.canceled.load(Ordering::Acquire) {
+                                match terminal.save_to(home) {
+                                    Ok(()) => save_dirty = false,
+                                    Err(error) => dlog::err("terminal.worker.save", &error),
+                                }
+                            }
+                        }
+                    }
+                    next_poll = Some(Instant::now() + interval);
+                }
+                Command::Draw => drawing = true,
+                Command::Copy => {
+                    let _span = dlog::slow("terminal.worker.selection");
+                    self.post(Event::Selection(match &backend {
+                        Backend::Project(terminal) => terminal.selection(),
+                        Backend::Login(_) => None,
+                    }));
+                }
+                Command::Cite(destination, fallback) => {
+                    let _span = dlog::slow("terminal.worker.excerpt");
+                    let text = match &backend {
+                        Backend::Project(terminal) => terminal.text(),
+                        Backend::Login(terminal) => display_lines(&terminal.snapshot().lines)
+                            .map(|(line, _)| line)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    };
+                    self.post(Event::Excerpt((destination, excerpt(&text, &fallback))));
+                }
+                Command::Persist(path) => home = Some(path),
+                command => {
+                    let _span = dlog::slow("terminal.worker.input");
+                    view.dirty |= matches!(backend, Backend::Project(_));
+                    if let Err(error) = backend.input(command) {
+                        self.post(Event::Error(error));
+                    }
+                }
+            }
+        }
+
+        let _span = dlog::slow("terminal.worker.close");
+        self.post(Event::Closed(backend.close()));
+    }
+}
+
+pub(super) fn excerpt(text: &str, fallback: &str) -> Result<String, String> {
+    let text = if text.trim().is_empty() {
+        fallback
+    } else {
+        text
+    };
+    if text.trim().is_empty() {
+        return Err("端末の出力がない".into());
+    }
+    Ok(hisyocode_core::context_chips::terminal_excerpt(text, 240))
+}
+
+pub(super) enum Backend {
+    Project(Box<ProjectTerminal>),
+    Login(Terminal),
+}
+
+impl Backend {
+    fn poll(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Project(terminal) => {
+                let _span = dlog::slow("terminal.worker.pty_ansi");
+                terminal.poll_changed()
+            }
+            Self::Login(terminal) => {
+                let _span = dlog::slow("terminal.worker.pty_buffer");
+                terminal.poll_changed()
+            }
+        }
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        match self {
+            Self::Project(terminal) => terminal.close(),
+            Self::Login(terminal) => terminal.close(),
+        }
+    }
+
+    fn input(&mut self, command: Command) -> Result<(), String> {
+        match (self, command) {
+            (Self::Project(terminal), Command::Key(mut bytes)) => {
+                if terminal.application_cursor()
+                    && matches!(bytes.as_slice(), [27, b'[', b'A'..=b'D' | b'F' | b'H'])
+                {
+                    bytes[1] = b'O';
+                }
+                terminal.write(&bytes)
+            }
+            (Self::Project(terminal), Command::Write(bytes)) => terminal.write(&bytes),
+            (Self::Login(terminal), Command::Key(bytes) | Command::Write(bytes)) => {
+                terminal.write(&bytes)
+            }
+            (Self::Project(terminal), Command::Paste(text)) => terminal.paste(&text),
+            (Self::Project(terminal), Command::Layout { colors, size }) => {
+                terminal.set_default_colors(colors.0, colors.1);
+                if let Some((cols, rows, width, height)) = size {
+                    terminal.resize(cols, rows, width, height)?;
+                }
+                Ok(())
+            }
+            (Self::Project(terminal), Command::Scroll(lines)) => {
+                terminal.scroll(lines);
+                Ok(())
+            }
+            (Self::Project(terminal), Command::Select(row, col, right, extend)) => {
+                terminal.select(row, col, right, extend);
+                Ok(())
+            }
+            _ => unreachable!("command does not apply to this terminal"),
+        }
+    }
+}
+
+pub(super) enum Frame {
+    Grid(GridPatch),
+    Login(LoginPatch),
+}
+
+struct View {
+    dirty: bool,
+    grid: Grid,
+    login: Vec<SharedString>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            dirty: true,
+            grid: Grid::default(),
+            login: Vec::new(),
+        }
+    }
+}
+
+impl View {
+    fn draw(&mut self, terminal: &Backend) -> Option<Frame> {
+        if !std::mem::take(&mut self.dirty) {
+            return None;
+        }
+        let _span = dlog::slow("terminal.worker.frame");
+        match terminal {
+            Backend::Project(terminal) => self.grid.diff(terminal).map(Frame::Grid),
+            Backend::Login(terminal) => self.login_diff(terminal).map(Frame::Login),
+        }
+    }
+
+    fn login_diff(&mut self, terminal: &Terminal) -> Option<LoginPatch> {
+        let snapshot = terminal.snapshot();
+        let mut lines = display_lines(&snapshot.lines)
+            .map(|(line, _)| line)
+            .enumerate();
+        // Keep the existing prefix, including a partial last line until it changes.
+        let changed = lines.find(|(index, line)| {
+            self.login
+                .get(*index)
+                .is_none_or(|old| old.as_ref() != line)
+        });
+        let from = changed
+            .as_ref()
+            .map_or(snapshot.lines.len(), |(index, _)| *index);
+        let replacement: Vec<SharedString> = changed
+            .into_iter()
+            .chain(lines)
+            .map(|(_, line)| line.into())
+            .collect();
+        if replacement.is_empty() && from == self.login.len() {
+            return None;
+        }
+        self.login.truncate(from);
+        self.login.extend(replacement.iter().cloned());
+        Some(LoginPatch { from, replacement })
+    }
+}
+
+pub(super) struct LoginPatch {
+    from: usize,
+    replacement: Vec<SharedString>,
+}
+
+impl LoginPatch {
+    pub fn apply(self, lines: &mut Vec<SharedString>) {
+        lines.truncate(self.from);
+        lines.extend(self.replacement);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Cell {
+    pub text: char,
+    pub marks: Option<Box<[char]>>,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: TerminalFlags,
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cursor {
+    pub row: i32,
+    pub col: usize,
+    pub shape: TerminalCursorShape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GridStyle {
+    pub cursor: Cursor,
+    pub cursor_color: u32,
+    pub background: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Grid {
+    pub rows: Vec<Arc<[Cell]>>,
+    pub style: Option<GridStyle>,
+}
+
+pub(super) struct GridPatch {
+    row_count: usize,
+    rows: Vec<(usize, Arc<[Cell]>)>,
+    style: GridStyle,
+}
+
+impl Grid {
+    pub fn apply(&mut self, patch: GridPatch) {
+        self.rows.resize_with(patch.row_count, Arc::default);
+        for (index, row) in patch.rows {
+            self.rows[index] = row;
+        }
+        self.style = Some(patch.style);
+    }
+
+    fn diff(&mut self, terminal: &ProjectTerminal) -> Option<GridPatch> {
+        let content = terminal.content();
+        let cursor = content.cursor;
+        let style = GridStyle {
+            cursor: Cursor {
+                row: cursor.point.line.0 + content.display_offset as i32,
+                col: cursor.point.column.0,
+                shape: cursor.shape,
+            },
+            cursor_color: terminal.color(TerminalColor::Named(TerminalNamedColor::Cursor)),
+            background: terminal.color(TerminalColor::Named(TerminalNamedColor::Background)),
+        };
+        let mut rows = Vec::new();
+        let (mut row_count, mut row) = (0, Vec::new());
+        for cell in content.display_iter {
+            if cell.point.column.0 == 0 && !row.is_empty() {
+                self.diff_row(row_count, &mut row, &mut rows);
+                row_count += 1;
+            }
+            let (mut fg, mut bg) = (terminal.color(cell.fg), terminal.color(cell.bg));
+            if cell.flags.contains(TerminalFlags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            row.push(Cell {
+                text: cell.c,
+                marks: cell.zerowidth().map(Box::from),
+                fg,
+                bg,
+                flags: cell.flags,
+                selected: content.selection.is_some_and(|selection| {
+                    selection.contains_cell(&cell, cursor.point, cursor.shape)
+                }),
+            });
+        }
+        if !row.is_empty() {
+            self.diff_row(row_count, &mut row, &mut rows);
+            row_count += 1;
+        }
+        if rows.is_empty() && row_count == self.rows.len() && self.style == Some(style) {
+            return None;
+        }
+        let patch = GridPatch {
+            row_count,
+            rows,
+            style,
+        };
+        self.rows.truncate(row_count);
+        self.style = Some(style);
+        Some(patch)
+    }
+
+    fn diff_row(
+        &mut self,
+        index: usize,
+        cells: &mut Vec<Cell>,
+        changed: &mut Vec<(usize, Arc<[Cell]>)>,
+    ) {
+        if self
+            .rows
+            .get(index)
+            .is_some_and(|old| old.as_ref() == cells.as_slice())
+        {
+            cells.clear();
+            return;
+        }
+        let cells: Arc<[Cell]> = std::mem::take(cells).into();
+        if index == self.rows.len() {
+            self.rows.push(cells.clone());
+        } else {
+            self.rows[index] = cells.clone();
+        }
+        changed.push((index, cells));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::terminal::{MemoryShell, ShellIo, MAX_LINES};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn resize_pty_replies_keys_and_bracketed_paste_are_ordered() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Io {
+            Resize(u16, u16),
+            Write(Vec<u8>),
+        }
+
+        struct Spy {
+            ops: Sender<Io>,
+            incoming: Vec<u8>,
+            unblock: Receiver<()>,
+        }
+
+        impl ShellIo for Spy {
+            fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+                self.ops.send(Io::Resize(cols, rows)).unwrap();
+                Ok(())
+            }
+
+            fn read(&mut self) -> Result<Vec<u8>, String> {
+                Ok(std::mem::take(&mut self.incoming))
+            }
+
+            fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+                self.ops.send(Io::Write(bytes.to_vec())).unwrap();
+                if bytes == b"first" {
+                    self.unblock.recv_timeout(WAIT).unwrap();
+                }
+                Ok(())
+            }
+
+            fn close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let (ops, observed) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        let (start, starting) = mpsc::channel();
+        let workers = Workers::default();
+        let worker = workers
+            .start(Target::Project("pty".into(), 0), move || {
+                starting.recv_timeout(WAIT).unwrap();
+                let shell = Spy {
+                    ops,
+                    incoming: b"\x1b[?1h\x1b[?2004h\x1b[14t\x1b[18t".to_vec(),
+                    unblock,
+                };
+                Ok((
+                    Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))),
+                    None,
+                ))
+            })
+            .unwrap();
+
+        worker.send(Command::Write(b"first".to_vec()));
+        worker.send(Command::Layout {
+            colors: (0xffffff, 0),
+            size: Some((70, 12, 7, 18)),
+        });
+        start.send(()).unwrap();
+        assert_eq!(
+            observed.recv_timeout(WAIT).unwrap(),
+            Io::Write(b"first".to_vec())
+        );
+        assert_eq!(
+            observed.recv_timeout(PROJECT_TICK * 2),
+            Err(RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        for expected in [
+            Io::Resize(70, 12),
+            Io::Write(b"\x1b[4;216;490t".to_vec()),
+            Io::Write(b"\x1b[8;12;70t".to_vec()),
+        ] {
+            assert_eq!(observed.recv_timeout(WAIT).unwrap(), expected);
+        }
+
+        worker.send(Command::Key(b"\x1b[D".to_vec()));
+        worker.send(Command::Paste("一\n\x1b二\x03".into()));
+        worker.send(Command::Write(b"\r".to_vec()));
+        for expected in [
+            Io::Write(b"\x1bOD".to_vec()),
+            Io::Write("\x1b[200~一\n二\x1b[201~".as_bytes().to_vec()),
+            Io::Write(b"\r".to_vec()),
+        ] {
+            assert_eq!(observed.recv_timeout(WAIT).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn closing_during_an_input_drops_queued_input_and_waits_off_the_caller() {
+        struct BlockedShell {
+            entered: Sender<()>,
+            release: Receiver<()>,
+            closed: Sender<std::thread::ThreadId>,
+        }
+
+        impl ShellIo for BlockedShell {
+            fn read(&mut self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+
+            fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+                assert_eq!(bytes, b"first");
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(WAIT).unwrap();
+                Ok(())
+            }
+
+            fn close(&mut self) -> Result<(), String> {
+                self.closed.send(std::thread::current().id()).unwrap();
+                Ok(())
+            }
+        }
+
+        let (entered, writing) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        let (closed, done) = mpsc::channel();
+        let workers = Workers::default();
+        let worker = workers
+            .start(Target::Project("pty".into(), 1), move || {
+                let shell = BlockedShell {
+                    entered,
+                    release: unblock,
+                    closed,
+                };
+                Ok((
+                    Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))),
+                    None,
+                ))
+            })
+            .unwrap();
+        worker.send(Command::Write(b"first".to_vec()));
+        writing.recv_timeout(WAIT).unwrap();
+        worker.send(Command::Write(b"discarded".to_vec()));
+        worker.close();
+        release.send(()).unwrap();
+        assert_ne!(
+            done.recv_timeout(WAIT).unwrap(),
+            std::thread::current().id()
+        );
+        assert!(matches!(
+            workers.events.recv_timeout(WAIT).unwrap().event,
+            Event::Closed(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn grid_only_replaces_changed_rows_and_keeps_scrollback_selection() {
+        let mut terminal = ProjectTerminal::new(Box::new(MemoryShell {
+            incoming: b"one\r\ntwo\r\nthree".to_vec(),
+            ..MemoryShell::default()
+        }));
+        let mut base = Grid::default();
+        let mut visible = Grid::default();
+        visible.apply(base.diff(&terminal).unwrap());
+        let before = visible.rows.clone();
+
+        assert!(terminal.poll_changed().unwrap());
+        let patch = base.diff(&terminal).unwrap();
+        assert_eq!(
+            patch.rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        visible.apply(patch);
+        assert!(Arc::ptr_eq(&before[3], &visible.rows[3]));
+        assert_eq!(visible.rows[1][0].text, 't');
+        assert!(base.diff(&terminal).is_none());
+
+        terminal.resize(80, 2, 7, 18).unwrap();
+        terminal.scroll(1);
+        terminal.select(0, 0, false, false);
+        terminal.select(0, 2, true, true);
+        visible.apply(base.diff(&terminal).unwrap());
+        assert_eq!(terminal.selection().as_deref(), Some("one"));
+        assert_eq!(visible.rows.len(), 2);
+        assert!(visible.rows[0][0].selected);
+    }
+
+    #[test]
+    fn login_polls_and_saves_raw_output_without_a_view_request() {
+        let home = tempfile::tempdir().unwrap();
+        let mut terminal = Terminal::new("login:test", None);
+        terminal.attach(Box::new(MemoryShell {
+            incoming: b"\x1b[32mfirst\x1b[0m\r\nsecond".to_vec(),
+            ..MemoryShell::default()
+        }));
+        let workers = Workers::default();
+        let mut worker = workers
+            .start(Target::Login(0), move || {
+                Ok((Backend::Login(terminal), None))
+            })
+            .unwrap();
+        worker.send(Command::Persist(home.path().into()));
+        let deadline = Instant::now() + WAIT;
+        let saved = loop {
+            if let Some(saved) = hisyocode_core::terminal::load(home.path(), "login:test").unwrap()
+            {
+                break saved;
+            }
+            assert!(Instant::now() < deadline, "login snapshot timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(saved.lines, ["\x1b[32mfirst\x1b[0m\r", "second"]);
+
+        worker.draw();
+        let Message { target, event } = workers.events.recv_timeout(WAIT).unwrap();
+        assert_eq!(target, Target::Login(0));
+        let Event::Frame(Frame::Login(patch)) = event else {
+            panic!("missing login frame")
+        };
+        let mut lines = Vec::new();
+        patch.apply(&mut lines);
+        assert_eq!(
+            lines,
+            [SharedString::from("first"), SharedString::from("second")]
+        );
+    }
+
+    #[gpui::test]
+    fn login_terminal_ui_timing(cx: &mut gpui::TestAppContext) {
+        let body =
+            "\x1b[32m\x1b[1m0123456789 abcdefghijklmnopqrstuvwxyz\x1b[0m\r\n".repeat(MAX_LINES - 1);
+        let mut terminal = Terminal::new("login:timing", None);
+        terminal.feed(body.as_bytes());
+        terminal.feed(b"line before\r");
+        let mut view = View::default();
+        let mut visible = Vec::new();
+        view.login_diff(&terminal).unwrap().apply(&mut visible);
+
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for n in 0..15 {
+            terminal.feed(format!("line {n:02}\r").as_bytes());
+            let patch = view.login_diff(&terminal).unwrap();
+            assert_eq!(patch.from, MAX_LINES - 1);
+            cx.update(|_| {
+                let start = Instant::now();
+                let saved = std::hint::black_box(terminal.saved());
+                let snapshot = terminal.snapshot();
+                let lines: Vec<SharedString> = display_lines(&snapshot.lines)
+                    .map(|(line, _)| line.into())
+                    .collect();
+                before.push(start.elapsed());
+
+                let start = Instant::now();
+                patch.apply(&mut visible);
+                after.push(start.elapsed());
+
+                assert_eq!(saved.lines.len(), MAX_LINES);
+                assert_eq!(visible, lines);
+            });
+        }
+        before.sort_unstable();
+        after.sort_unstable();
+        eprintln!(
+            "login terminal UI work, {MAX_LINES} lines (15 samples), before p50={:?} p95={:?}, after p50={:?} p95={:?}",
+            before[7], before[14], after[7], after[14]
+        );
+    }
+}
