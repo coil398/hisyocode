@@ -2,6 +2,7 @@
 {"type":"user","timestamp":"2026-11-28T00:00:02Z","message":{"role":"user","content":[{"type":"text","text":"typed question"},{"type":"text","text":"<system-reminder>Read A &amp; B</system-reminder>"}]}}
 {"type":"attachment","timestamp":"2026-11-28T00:00:02Z","attachment":{"type":"queued_command","prompt":"queued typed question"},"renderedInHumanTurn":true,"rendered":[{"content":"queued typed question"}]}
 {"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":0,"stdout":"{\"hookSpecificOutput\":{\"additionalContext\":\"before answering\",\"hookEventName\":\"UserPromptSubmit\"}}","stderr":"not injected stderr"}
+{"type":"attachment","uuid":"hook-attachment","parentUuid":"previous","attachment":{"type":"hook_additional_context","content":["before answering"],"hookName":"UserPromptSubmit","hookEvent":"UserPromptSubmit","toolUseID":"hook-prompt"}}
 {"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":2,"outcome":"error","stdout":"blocked output"}
 {"type":"user","isMeta":true,"message":{"role":"user","content":"skill expansion"}}
 {"type":"attachment","attachment":{"type":"file","filename":"/project/notes.md"},"renderedRole":"user","rendered":[{"content":"attached notes"}]}

@@ -12,9 +12,9 @@ use gpui::{
 use hisyocode_core::{
     agent::location::Location,
     file_view, project_files, project_ports,
-    session::{Session, Timestamp, TurnItem},
+    session::{HookRun, Session, Timestamp, Turn, TurnItem},
     session_hooks::{self, Hook},
-    session_prompts::{self, Prompts},
+    session_prompts::{self, InjectedPrompt, Prompts},
     subagents::{self, agy},
     terminal::ProjectDirectory,
     thread_details::{self, ArtifactSource},
@@ -174,7 +174,7 @@ impl RootView {
             PanelTab::Browser => self.render_browser_tab(theme, cx),
             PanelTab::Artifacts => self.render_artifacts_tab(theme, cx),
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
-            PanelTab::Hooks => self.render_hooks_tab(theme),
+            PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
@@ -333,8 +333,20 @@ impl RootView {
         }).detach();
     }
 
-    fn render_hooks_tab(&self, theme: Theme) -> AnyElement {
-        panel_scroll("session-hooks").children(self.right_panel.hooks.rows.iter()
+    fn panel_turns(&self) -> impl DoubleEndedIterator<Item = (&Turn, &[TurnItem])> {
+        let stubs = self.history_stubs();
+        self.panel_session().into_iter().flat_map(move |session| {
+            session.turns.iter().enumerate().map(move |(pos, turn)| {
+                let items = stubs.and_then(|stubs| stubs.get(&pos))
+                    .and_then(|stub| stub.hook_items.as_deref())
+                    .unwrap_or(&turn.items);
+                (turn, items)
+            })
+        })
+    }
+
+    fn render_hooks_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = panel_scroll("session-hooks").children(self.right_panel.hooks.rows.iter()
             .enumerate().map(|(index, hook)| {
                 let heading = match &hook.matcher {
                     Some(matcher) => format!("{} · {}", hook.event, matcher),
@@ -353,8 +365,25 @@ impl RootView {
                     .child(single_line(action).text_color(rgb(theme.fg[1])))
                     .child(single_line(source.clone()).text_color(rgb(theme.fg[1])))
                     .tooltip(crate::theme::tooltip(format!("{}\n{}", hook.action, source)))
-            }))
-            .into_any_element()
+            }));
+        if let Some(thread) = self.displayed_key() {
+            for (turn, items) in self.panel_turns().rev() {
+                let mut hooks: Vec<_> = items.iter().filter_map(|item| match item {
+                    TurnItem::Hook(run) => Some(run),
+                    _ => None,
+                }).enumerate().collect();
+                if hooks.is_empty() {
+                    continue;
+                }
+                hooks.sort_by_key(|(index, run)| std::cmp::Reverse((run.at, *index)));
+                body = body.child(prompt_heading("hook-turn", format!("ターン {}", turn.index + 1), theme));
+                for (index, run) in hooks {
+                    let key = (thread.clone(), format!("hook-run:{}:{index}", turn.index));
+                    body = body.child(hook_run_row(run, key, self, theme, cx));
+                }
+            }
+        }
+        body.into_any_element()
     }
 
     fn prompt_source(&self) -> Option<session_prompts::Query> {
@@ -427,22 +456,43 @@ impl RootView {
             for file in data.instructions.iter() {
                 let key = (thread.clone(), format!("prompt-file:{}", file.source));
                 body = body.child(prompt_row(
-                    key, file.source.clone(), std::iter::once(file.text.as_ref()),
+                    key, file.source.clone(), std::iter::once((None, file.text.as_ref())),
                     "prompt-file", self, theme, cx,
                 ));
             }
         }
-        if !data.turns.is_empty() {
+        let mut turns: BTreeMap<_, _> = data.turns.iter().map(|turn| {
+            let prompts = turn.context.iter().map(|prompt| {
+                let event = match prompt {
+                    InjectedPrompt::Hook(context) => Some(context.event.as_str()),
+                    InjectedPrompt::Text(_) => None,
+                };
+                (event, prompt.text())
+            }).collect::<Vec<_>>();
+            (turn.number, (turn.timestamp.as_deref(), prompts))
+        }).collect();
+        for (turn, items) in self.panel_turns() {
+            for item in items {
+                if let TurnItem::HookContext(context) = item {
+                    let (_, prompts) = turns.entry(turn.index as usize + 1).or_default();
+                    let prompt = (Some(context.event.as_str()), context.text.as_str());
+                    if !prompts.contains(&prompt) {
+                        prompts.push(prompt);
+                    }
+                }
+            }
+        }
+        if !turns.is_empty() {
             body = body.child(prompt_heading("prompt-turns", "ターンごとの追加プロンプト", theme));
-            for turn in data.turns.iter() {
-                let key = (thread.clone(), format!("prompt-turn:{}", turn.number));
-                let mut title = format!("ターン {}", turn.number);
-                if let Some(at) = &turn.timestamp {
+            for (number, (timestamp, prompts)) in turns {
+                let key = (thread.clone(), format!("prompt-turn:{number}"));
+                let mut title = format!("ターン {number}");
+                if let Some(at) = timestamp {
                     title.push_str(" · ");
                     title.push_str(&at.replace('T', " "));
                 }
                 body = body.child(prompt_row(
-                    key, title, turn.context.iter().map(String::as_str), "prompt-turn",
+                    key, title, prompts, "prompt-turn",
                     self, theme, cx,
                 ));
             }
@@ -1024,17 +1074,61 @@ impl RootView {
     }
 }
 
-fn prompt_heading(id: &'static str, title: &'static str, theme: Theme) -> gpui::Div {
+fn hook_run_row(
+    run: &HookRun,
+    key: (ThreadKey, String),
+    root: &RootView,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> gpui::Div {
+    use hisyocode_core::agent::HookStatus;
+    let (label, color) = match run.status {
+        HookStatus::Running => ("実行中", theme.info),
+        HookStatus::Succeeded => ("成功", theme.fg[1]),
+        HookStatus::Blocked => ("ブロック", theme.danger),
+        HookStatus::Failed => ("失敗", theme.danger),
+        HookStatus::Stopped => ("中断", theme.fg[1]),
+        HookStatus::Unknown => ("不明", theme.fg[1]),
+    };
+    let mut summary = run.exit_code.map_or_else(|| label.to_owned(), |code| format!("{label}（{code}）"));
+    if let Some(at) = run.at {
+        let seconds = at / 1000 % 86400;
+        let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        summary.push_str(&format!(" · {hour:02}:{minute:02}:{second:02} UTC"));
+    }
+    let heading = run.heading();
+    let detail = div().flex().flex_col().min_w_0().text_size(crate::theme::TEXT_XS)
+        .child(single_line(heading.clone()))
+        .child(single_line(summary.clone()).text_color(rgb(color)));
+    let mut row = div().debug_selector(|| "hook-run".into())
+        .flex().flex_col().flex_shrink_0().min_w_0();
+    if run.output.is_empty() {
+        return row.child(div().px_2().py_1().child(detail));
+    }
+    let open = root.right_panel.expanded.contains(&key);
+    let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+    let button = crate::ui::button_shell(gpui::SharedString::from(key.1.clone()), ButtonVariant::Ghost, false, true, theme)
+        .debug_selector(|| "hook-run-toggle".into())
+        .w_full().h_auto().min_w_0().justify_start().gap_1().py_1()
+        .child(crate::ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
+        .child(detail)
+        .tooltip(crate::theme::tooltip(format!("{heading}\n{summary}")));
+    row = row.child(expandable_panel_row(button, key, cx));
+    row.when(open, |row| row.child(panel_row_text("hook-run-output", theme)
+        .child(div().min_w_0().child(run.output.clone()))))
+}
+
+fn prompt_heading(id: &'static str, title: impl Into<gpui::SharedString>, theme: Theme) -> gpui::Div {
     div().debug_selector(move || id.into())
         .flex_shrink_0().mt_2().text_size(crate::theme::TEXT_XS)
         .font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(theme.fg[1]))
-        .child(title)
+        .child(title.into())
 }
 
 fn prompt_row<'a>(
     key: (ThreadKey, String),
     title: String,
-    text: impl IntoIterator<Item = &'a str>,
+    text: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
     selector: &'static str,
     root: &RootView,
     theme: Theme,
@@ -1051,11 +1145,22 @@ fn prompt_row<'a>(
     div().flex().flex_col().flex_shrink_0().min_w_0()
         .child(expandable_panel_row(header, key, cx))
         .when(open, |row| row.child(
-            div().debug_selector(move || format!("{selector}-text"))
-                .flex().flex_col().gap_2().px_2().pb_2().min_w_0()
-                .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0]))
-                .children(text.into_iter().map(|part| div().min_w_0().child(part.to_owned()))),
+            panel_row_text(format!("{selector}-text"), theme)
+                .children(text.into_iter().map(|(event, part)| {
+                    div().min_w_0().when_some(event, |row, event| row.child(
+                        div().debug_selector(|| "prompt-hook-event".into())
+                            .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                            .child(event.to_owned()),
+                    )).child(div().min_w_0().child(part.to_owned()))
+                })),
         ))
+}
+
+fn panel_row_text(selector: impl Into<String>, theme: Theme) -> gpui::Div {
+    let selector = selector.into();
+    div().debug_selector(move || selector)
+        .flex().flex_col().gap_2().px_2().pb_2().min_w_0()
+        .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[0]))
 }
 
 fn provider_status(status: subagents::Status) -> session_list::RowStatus {
@@ -1383,6 +1488,7 @@ mod tests {
         fs::write(logs.join(format!("{ID}.jsonl")), concat!(
             "{\"type\":\"user\",\"timestamp\":\"2026-11-28T12:01:00Z\",\"message\":{\"content\":\"typed question\"}}\n",
             "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"injected context\"}}\n",
+            "{\"type\":\"attachment\",\"attachment\":{\"type\":\"hook_additional_context\",\"hookEvent\":\"UserPromptSubmit\",\"content\":[\"日本語で答えてください\"]}}\n",
         )).unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let other = session("other", "Other", TurnStatus::Completed);
@@ -1411,8 +1517,14 @@ mod tests {
             draw(cx);
             assert!(cx.debug_bounds(body).is_some());
         }
+        assert!(cx.debug_bounds("prompt-hook-event").is_some());
         view.read_with(cx, |root, _| {
-            assert_eq!(root.right_panel.prompts.data.turns[0].context, ["injected context"]);
+            assert_eq!(root.right_panel.prompts.data.turns[0].context, [
+                InjectedPrompt::Text("injected context".into()),
+                InjectedPrompt::Hook(hisyocode_core::session::HookContext {
+                    event: "UserPromptSubmit".into(), text: "日本語で答えてください".into(),
+                }),
+            ]);
         });
         view.update(cx, |root, cx| {
             root.select_key(&ThreadKey("codex/other".into()));

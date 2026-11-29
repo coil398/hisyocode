@@ -258,7 +258,7 @@ pub(super) fn windowed_rows(
     let mut rows = Vec::new();
     for (turn_index, turn) in session.turns.iter().enumerate() {
         if let Some(stub) = stubs.and_then(|stubs| stubs.get(&turn_index)) {
-            if stub.items != 0 {
+            if stub.items > stub.hook_items.as_deref().map_or(0, <[_]>::len) {
                 rows.push(TranscriptRow::History(turn_index));
             }
             continue;
@@ -572,7 +572,7 @@ enum TimelineSegment {
 }
 
 fn is_work(item: &TurnItem) -> bool {
-    tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. } | TurnItem::Hook(_))
+    tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. })
 }
 
 fn is_attachment(item: &TurnItem) -> bool {
@@ -826,16 +826,13 @@ impl WorkLogs {
 
 const RECENT_WORK_ENTRIES: usize = 4;
 
-fn work_log_header_label(tools: usize, thoughts: usize, hooks: usize) -> String {
+fn work_log_header_label(tools: usize, thoughts: usize) -> String {
     let mut parts = vec!["作業".to_owned()];
     if tools > 0 {
         parts.push(format!("ツール {tools} 件"));
     }
     if thoughts > 0 {
         parts.push(format!("思考 {thoughts} 件"));
-    }
-    if hooks > 0 {
-        parts.push(format!("フック {hooks} 件"));
     }
     parts.join(" · ")
 }
@@ -852,27 +849,19 @@ fn work_log_header(
     let active = turn.status.is_active();
     let entries: Vec<_> = range.clone().filter(|&i| shows_in_detail(&turn.items[i])).collect();
     let mut tools = 0;
-    let mut hooks = 0;
     let mut failed = 0;
     for &index in &entries {
         if tool_view::is_tool(&turn.items[index]) {
             tools += 1;
             failed += usize::from(matches!(tool_status_in_turn(turn, index),
                 Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
-        } else if let TurnItem::Hook(run) = &turn.items[index] {
-            use hisyocode_core::agent::HookStatus;
-            hooks += 1;
-            failed += usize::from(matches!(run.status, HookStatus::Failed | HookStatus::Blocked));
         }
     }
-    let thoughts = entries.len() - tools - hooks;
-    let mut title = work_log_header_label(tools, thoughts, hooks);
+    let thoughts = entries.len() - tools;
+    let mut title = work_log_header_label(tools, thoughts);
     if active {
         let activity = match &turn.items[*entries.last().expect("visible work entry")] {
             TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
-            TurnItem::Hook(run) if run.status == hisyocode_core::agent::HookStatus::Running => {
-                Some(format!("実行中 {}", run.event))
-            }
             _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
         };
         if let Some(activity) = activity {
@@ -957,7 +946,6 @@ fn tool_kind(item: &TurnItem) -> Option<(&'static str, &'static str)> {
         TurnItem::FileChange { .. } => Some(("±", "ファイル")),
         TurnItem::McpCall { .. } => Some(("◇", "MCP")),
         TurnItem::OtherTool { .. } => Some(("·", "ツール")),
-        TurnItem::Hook(_) => Some(("·", "フック")),
         _ => None,
     }
 }
@@ -994,7 +982,7 @@ fn tool_row(
     let status = tool_status_in_turn(turn, index);
     let turn = turn.index;
     let (icon, kind) = tool_kind(item).expect("tool row");
-    let (mut label, mut color) = match status.as_ref() {
+    let (label, color) = match status.as_ref() {
         Some(CommandStatus::Running) => ("実行中".into(), theme.info),
         Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), theme.fg[1]),
         Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), theme.danger),
@@ -1004,24 +992,6 @@ fn tool_row(
     };
     let (title, output) = match item {
         TurnItem::Command { command, output, .. } => (command.clone(), output.as_deref()),
-        TurnItem::Hook(run) => {
-            use hisyocode_core::agent::HookStatus;
-            let (result, result_color) = match run.status {
-                HookStatus::Running => ("実行中", theme.info),
-                HookStatus::Succeeded => ("成功", theme.fg[1]),
-                HookStatus::Blocked => ("ブロック", theme.danger),
-                HookStatus::Failed => ("失敗", theme.danger),
-                HookStatus::Stopped => ("中断", theme.fg[1]),
-                HookStatus::Unknown => ("", theme.fg[1]),
-            };
-            label = match run.exit_code {
-                Some(code) if result.is_empty() => format!("exit {code}"),
-                Some(code) => format!("{result}（{code}）"),
-                None => result.to_owned(),
-            };
-            color = result_color;
-            (format!("フック · {}", run.heading()), Some(run.output.as_str()).filter(|text| !text.is_empty()))
-        }
         _ => (item_text(item).unwrap_or_default(), None),
     };
     let summary = match output {
@@ -1239,7 +1209,7 @@ pub fn shows_in_detail(item: &TurnItem) -> bool {
     match item {
         TurnItem::Reasoning { text } => !text.trim().is_empty(),
         TurnItem::Plan { .. } | TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_)
-        | TurnItem::Attachment { .. } => false,
+        | TurnItem::Attachment { .. } | TurnItem::Hook(_) | TurnItem::HookContext(_) => false,
         _ => true,
     }
 }
@@ -1266,8 +1236,8 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         TurnItem::Error { class, message } => Some(error_text(class, message)),
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
-        TurnItem::Hook(run) => Some(run.text()),
-        TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. } => None,
+        TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. }
+        | TurnItem::Hook(_) | TurnItem::HookContext(_) => None,
     }
 }
 
@@ -2061,10 +2031,10 @@ mod tool_filter_tests {
 
     #[test]
     fn work_log_header_and_reasoning_heading_omit_zero_counts() {
-        assert_eq!(work_log_header_label(2, 0, 0), "作業 · ツール 2 件");
-        assert_eq!(work_log_header_label(0, 3, 0), "作業 · 思考 3 件");
-        assert_eq!(work_log_header_label(2, 3, 0), "作業 · ツール 2 件 · 思考 3 件");
-        assert_eq!(work_log_header_label(0, 0, 0), "作業");
+        assert_eq!(work_log_header_label(2, 0), "作業 · ツール 2 件");
+        assert_eq!(work_log_header_label(0, 3), "作業 · 思考 3 件");
+        assert_eq!(work_log_header_label(2, 3), "作業 · ツール 2 件 · 思考 3 件");
+        assert_eq!(work_log_header_label(0, 0), "作業");
         assert_eq!(reasoning_block_heading(true), "考え中");
         assert_eq!(reasoning_block_heading(false), "思考");
     }

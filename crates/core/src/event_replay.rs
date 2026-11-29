@@ -501,8 +501,14 @@ impl ReplayState {
 
     fn hook_target(&self, turn_id: &str, event: &str) -> Option<usize> {
         self.turn_index.get(turn_id).copied().or(self.hook_preamble)
-            .or_else(|| (!matches!(event, "SessionStart" | "Setup"))
-                .then(|| self.session.turns.len().checked_sub(1)).flatten())
+            .or_else(|| {
+                let pos = self.session.turns.len().checked_sub(1)?;
+                match event {
+                    "SessionStart" | "Setup" => None,
+                    "UserPromptSubmit" if !turn_id.is_empty() || !self.session.turns[pos].status.is_active() => None,
+                    _ => Some(pos),
+                }
+            })
     }
 
     fn content_target(&self, event: &AgentEvent) -> [Option<usize>; 2] {
@@ -514,6 +520,8 @@ impl ReplayState {
                     .flatten();
                 running.or_else(|| self.hook_target(turn_id, event))
             }
+            AgentEvent::Item { turn_id, kind: ItemKind::HookContext { event }, .. } =>
+                self.hook_target(turn_id, event),
             AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
@@ -552,7 +560,7 @@ impl ReplayState {
         let index = self.index;
         self.index += 1;
         let hook_target = match &ev.event {
-            AgentEvent::Item { turn_id, kind: ItemKind::Hook { event, .. }, .. } =>
+            AgentEvent::Item { turn_id, kind: ItemKind::Hook { event, .. } | ItemKind::HookContext { event }, .. } =>
                 self.hook_target(turn_id, event),
             _ => None,
         };
@@ -724,6 +732,20 @@ impl ReplayState {
                     hook_runs.remove(item_id);
                 }
             }
+            AgentEvent::Item { kind: ItemKind::HookContext { .. }, .. } => {
+                let pos = hook_target.unwrap_or_else(|| {
+                    let pos = turns.len();
+                    turns.push(new_turn(pos, ev.at_ms, TurnStatus::Completed));
+                    *hook_preamble = Some(pos);
+                    pos
+                });
+                let item = pushed_item(ev).unwrap();
+                if !turns[pos].items.contains(&item) {
+                    turns[pos].items.push(item);
+                    record(pos, Change::Push);
+                }
+            }
+            AgentEvent::Item { kind: ItemKind::Other { name }, .. } if name == "hookPrompt" => {}
             AgentEvent::Item {
                 turn_id,
                 item_id,
@@ -1094,8 +1116,11 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
             TurnItem::Hook(crate::session::HookRun {
                 event: event.clone(), label: label.clone(), status: *status,
                 exit_code: *exit_code, output: text.clone(),
+                at: Some(ev.at_ms),
             })
         }
+        AgentEvent::Item { kind: ItemKind::HookContext { event }, text, .. } =>
+            TurnItem::HookContext(crate::session::HookContext { event: event.clone(), text: text.clone() }),
         AgentEvent::CacheCompactionStarted => TurnItem::Notice { text: "送信前に圧縮".into() },
         AgentEvent::Subagent { id, title, status, summary, .. } => TurnItem::ProviderSubagent(Report {
             id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),
@@ -1188,7 +1213,8 @@ fn new_item(
             deletions: None,
         },
         ItemKind::ToolCall | ItemKind::FileRead => TurnItem::OtherTool { name: text.to_string() },
-        ItemKind::Hook { .. } => unreachable!("hooks are replayed with their own lifecycle"),
+        ItemKind::Hook { .. } | ItemKind::HookContext { .. } =>
+            unreachable!("hooks are replayed with their own lifecycle"),
         ItemKind::Plan => TurnItem::Plan { steps: parse_plan_steps(text) },
         ItemKind::Other { name } => TurnItem::OtherTool { name: name.clone() },
     }
