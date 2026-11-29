@@ -8204,9 +8204,12 @@ mod tests {
                 root
             });
             cx.simulate_resize(gpui::size(px(1200.), px(720.)));
-            cx.update(|window, cx| window.draw(cx).clear());
+            let control_height = cx.update(|window, cx| {
+                window.draw(cx).clear();
+                crate::theme::CONTROL_H.to_pixels(window.rem_size())
+            });
             let search = cx.debug_bounds("sidebar-search").unwrap();
-            assert!(search.size.height <= crate::theme::CONTROL_H + px(1.), "width {width}: {search:?}");
+            assert!(search.size.height <= control_height + px(1.), "width {width}: {search:?}");
             // 文字を出すときは 1 行で欄の中に収める（「検/索」と縦に折り返さない）。
             if let Some(label) = cx.debug_bounds("sidebar-search-label") {
                 assert!(label.size.height < px(22.), "width {width}: {label:?}");

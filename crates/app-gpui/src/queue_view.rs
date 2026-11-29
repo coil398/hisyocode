@@ -395,6 +395,10 @@ mod tests {
 
     #[gpui::test]
     fn queue_rows_support_drag_selection_and_keyboard_copy(cx: &mut gpui::TestAppContext) {
+        let home = super::super::tests::temp_home("queue-preview");
+        std::fs::create_dir_all(&home).unwrap();
+        let preview = home.join("preview.txt");
+        std::fs::write(&preview, "ファイルの本文").unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let session = crate::root::test_session("queue-select", "キュー", TurnStatus::Running);
             let key = ThreadKey::of(&session);
@@ -414,15 +418,11 @@ mod tests {
         ] {
             if with_preview {
                 view.update(cx, |root, cx| {
-                    root.file_view = Some(hisyocode_core::file_view::TextFile {
-                        path: "preview.txt".into(),
-                        text: "ファイルの本文".into(),
-                        kind: hisyocode_core::file_view::Kind::Text,
-                    });
+                    root.load_file_view(&preview).unwrap();
                     cx.notify();
                 });
                 cx.update(|window, cx| window.draw(cx).clear());
-                assert!(view.read_with(cx, |root, _| root.file_view.is_some()));
+                assert!(view.read_with(cx, |root, _| root.file_view().is_some()));
             }
             let bounds = cx.debug_bounds(selector).unwrap();
             let y = bounds.center().y;
@@ -443,5 +443,6 @@ mod tests {
                 );
             });
         }
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

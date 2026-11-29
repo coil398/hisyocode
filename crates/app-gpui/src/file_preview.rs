@@ -598,7 +598,7 @@ mod tests {
             root.show_panel_tab(PanelTab::Files);
             root
         });
-        cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
         cx.update(|window, cx| window.draw(cx).clear());
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
@@ -627,7 +627,7 @@ mod tests {
         assert!(cx.debug_bounds("file.openEditor").is_some());
         assert_eq!(open_tabs(cx), 1);
 
-        cx.simulate_resize(gpui::size(px(1500.), px(800.)));
+        cx.simulate_resize(gpui::size(px(1300.), px(800.)));
         cx.update(|window, cx| window.draw(cx).clear());
         click(cx, "conversation-tab");
         assert!(active(cx).is_none());

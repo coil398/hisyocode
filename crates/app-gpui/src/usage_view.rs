@@ -313,10 +313,18 @@ impl RootView {
         } else {
             self.usage_page.open || self.show_thread_info_cost()
         };
+        if !needed {
+            return;
+        }
+        let home = self.term_base.clone().filter(|_| self.desktop_services);
+        if !self.usage_page.limit_cache_loaded {
+            if let Some(home) = home {
+                self.refresh_limit_cache(home, cx);
+                return;
+            }
+        }
         let page = &mut self.usage_page;
-        if !needed || page.busy
-            || (self.desktop_services && self.term_base.is_some() && !page.limit_cache_loaded)
-        {
+        if page.busy {
             return;
         }
         let revision = self.refresh.revision;
@@ -330,7 +338,6 @@ impl RootView {
         }
         page.busy = true;
         let agy = page.agy.clone();
-        let home = self.term_base.clone().filter(|_| self.desktop_services);
         let now = self.sidebar.now_ms;
         let workspaces = self.workspaces.clone();
         let opencode_usage: BTreeMap<_, _> = self.list.sessions.iter()
@@ -1950,7 +1957,7 @@ mod limit_tests {
                 "合計 · 入力 13.2k · キャッシュ 3.3k · 出力 70",
             ));
             let key = root.selected_key().unwrap();
-            assert_eq!(root.refresh.agy_usage_for(&key), Some(&TokenUsage {
+            assert_eq!(root.refresh.usage_for(&key).map(|usage| &usage.total.tokens), Some(&TokenUsage {
                 input: 13_200, cached_input: 3320, output: 70, ..TokenUsage::default()
             }));
         });

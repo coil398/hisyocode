@@ -1491,14 +1491,12 @@ mod tests {
             assert_eq!(root.focus, Focus::Composer);
         });
 
-        view.update(cx, |root, cx| {
-            root.thread_info_open = true;
-            cx.notify();
-        });
+        let info_chip = cx.debug_bounds("thread-info-chip").unwrap().center();
+        cx.simulate_click(info_chip, gpui::Modifiers::default());
         draw(cx);
         drag_to_composer(cx, "github-thread-pr");
         view.read_with(cx, |root, _| {
-            assert!(!root.thread_info_open);
+            assert!(root.thread_info_chip_open);
             assert_eq!(
                 root.composer.draft,
                 "https://github.com/coil398/hisyocode/issues/42 https://github.com/coil398/hisyocode/pull/18 https://github.com/coil398/hisyocode/pull/18"

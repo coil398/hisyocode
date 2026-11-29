@@ -1107,7 +1107,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         let diff = model.fill.status.clone().unwrap();
         assert!(diff.contains("README.md +2 -2"), "{diff}");
         model.dispatch("composer.cyclePermission").unwrap();
-        assert!(model.fill.status.clone().unwrap().starts_with("承認方法: Default（選択可"));
+        assert_eq!(model.fill.status.as_deref(), Some("承認方法: Default"));
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
