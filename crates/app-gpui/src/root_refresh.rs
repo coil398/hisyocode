@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 use hisyocode_core::{diff_comments, extra, project_meta, settings_layers};
+use hisyocode_core::usage_history::ThreadBreakdown;
 
 #[derive(Default)]
 pub(super) struct RefreshState {
@@ -14,11 +15,12 @@ pub(super) struct RefreshState {
     home: Option<PathBuf>,
     detail_busy: bool,
     detail: Option<(ThreadKey, u64)>,
+    detail_has_rates: bool,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_price_busy: bool,
-    pub remote_price: Option<(ThreadKey, Option<f64>)>,
-    pub price: Option<f64>,
+    pub remote_usage: Option<(ThreadKey, Arc<ThreadBreakdown>)>,
+    pub usage: Option<Arc<ThreadBreakdown>>,
     pub compact_threshold: Option<u64>,
     thresholds: Arc<Mutex<Thresholds>>,
     frame_busy: bool,
@@ -303,11 +305,12 @@ impl RootView {
         };
         let key = ThreadKey::of(session);
         let revision = self.refresh.revision;
+        let has_rates = crate::usage_pricing::rates().is_some();
         if self
             .refresh
             .detail
             .as_ref()
-            .is_some_and(|(loaded, rev)| *loaded == key && *rev == revision)
+            .is_some_and(|(loaded, rev)| *loaded == key && *rev == revision && self.refresh.detail_has_rates == has_rates)
         {
             return;
         }
@@ -321,11 +324,14 @@ impl RootView {
         let prices = self.refresh.prices.clone();
         let thresholds = self.refresh.thresholds.clone();
         cx.spawn(async move |this, cx| {
-            let (price, threshold) = cx
+            let (usage, threshold) = cx
                 .background_executor()
                 .spawn(async move {
                     let prefs = hisyocode_core::model_prefs::load_from(&home);
-                    let price = prices.lock().unwrap().get(&session, prefs);
+                    let history = usage_view::load_thread_usage(&home, &session.id.0).ok()
+                        .filter(|(replayed, _)| session.usage == replayed.usage)
+                        .map(|(_, history)| Arc::new(history));
+                    let usage = prices.lock().unwrap().get(&session, history, prefs);
                     let threshold = (|| {
                         if session.agent != AgentKind::Claude {
                             return None;
@@ -347,7 +353,7 @@ impl RootView {
                             hisyocode_core::usage::claude_threshold(window, max)
                         })
                     })();
-                    (price, threshold)
+                    (usage, threshold)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -355,7 +361,8 @@ impl RootView {
                 root.refresh.detail_busy = false;
                 if root.selected_key().as_ref() == Some(&key) {
                     root.refresh.detail = Some((key, revision));
-                    root.refresh.price = price;
+                    root.refresh.detail_has_rates = has_rates;
+                    root.refresh.usage = Some(usage);
                     root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
                 }
@@ -365,7 +372,7 @@ impl RootView {
         .detach();
     }
 
-    pub(super) fn refresh_remote_price(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_remote_usage(&mut self, cx: &mut Context<Self>) {
         if self.refresh.remote_price_busy {
             return;
         }
@@ -376,25 +383,27 @@ impl RootView {
             return;
         };
         let key = remote.key(thread);
+        let history = remote.usage_history(thread);
         let prices = self.refresh.remote_prices.clone();
         self.refresh.remote_price_busy = true;
         cx.spawn(async move |this, cx| {
-            let price = cx
+            let usage = cx
                 .background_executor()
                 .spawn(async move {
                     prices
                         .lock()
                         .unwrap()
-                        .get(&session, hisyocode_core::model_prefs::load())
+                        .get(&session, history, hisyocode_core::model_prefs::load())
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.remote_price_busy = false;
-                if root.displayed_key().as_ref() == Some(&key) {
-                    if root.refresh.remote_price.as_ref() != Some(&(key.clone(), price)) {
-                        root.refresh.remote_price = Some((key, price));
-                        cx.notify();
-                    }
+                if root.displayed_key().as_ref() == Some(&key)
+                    && root.refresh.remote_usage.as_ref().is_none_or(|(previous_key, previous_usage)|
+                        previous_key != &key || previous_usage != &usage)
+                {
+                    root.refresh.remote_usage = Some((key, usage));
+                    cx.notify();
                 }
             });
         })
@@ -709,11 +718,11 @@ impl RefreshState {
         self.project_revision += 1;
     }
 
-    pub fn price_for(&self, key: &ThreadKey) -> Option<f64> {
+    pub fn usage_for(&self, key: &ThreadKey) -> Option<&Arc<ThreadBreakdown>> {
         self.detail
             .as_ref()
             .filter(|(loaded, _)| loaded == key)
-            .and(self.price)
+            .and(self.usage.as_ref())
     }
 
     pub fn compact_threshold_for(&self, key: &ThreadKey) -> Option<u64> {

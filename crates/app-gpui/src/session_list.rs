@@ -1536,7 +1536,10 @@ pub fn model_text(session: &Session, name: &str) -> String {
 }
 
 pub fn usage_text(session: &Session) -> String {
-    let usage = &session.usage;
+    token_usage_text(&session.usage)
+}
+
+pub(crate) fn token_usage_text(usage: &hisyocode_core::session::TokenUsage) -> String {
     let any_nonzero = usage.input != 0
         || usage.cached_input != 0
         || usage.cache_write != 0

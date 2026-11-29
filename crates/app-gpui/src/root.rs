@@ -1,5 +1,6 @@
 use crate::ui_diagnostics;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{ExternalPaths, 
@@ -15,6 +16,7 @@ use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
 use hisyocode_core::terminal::{ShellChoice, Terminal};
 use hisyocode_core::threads::{self, ThreadKey};
+use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 
 use crate::composer::{Attachment, Composer, PromptStash};
 use crate::find::FindBar;
@@ -227,7 +229,8 @@ struct HeaderContextUsage {
 
 struct ThreadHeaderUsage {
     context: Option<HeaderContextUsage>,
-    price: Option<f64>,
+    breakdown: Option<Arc<ThreadBreakdown>>,
+    turns: usize,
     lines: Vec<String>,
 }
 
@@ -5412,16 +5415,7 @@ impl RootView {
                                     .child(bar)
                                     .when(self.context_gauge_hovered && !self.thread_info_open
                                         && crate::theme::hover_tooltips_visible(cx), |gauge| {
-                                        gauge.child(gpui::deferred(div().absolute().top(px(20.)).left_0()
-                                            .child(gpui::anchored().snap_to_window_with_margin(crate::theme::SP_2)
-                                                .child(crate::theme::tooltip_panel()
-                                                    .debug_selector(|| "context-gauge-hover".into())
-                                                    .flex().flex_col().gap_1()
-                                                    .children(usage.lines.iter().map(|line| {
-                                                        let label = line.clone();
-                                                        div().child(label.clone()).debug_selector(move || label.clone())
-                                                    })))))
-                                            .with_priority(1))
+                                        gauge.child(context_gauge_hover(usage.lines.clone()))
                                     })
                             })
                         }))
@@ -5574,6 +5568,7 @@ impl RootView {
                     }))
             })
             .children(header_usage.and_then(|usage| self.render_header_usage(usage, theme)))
+            .children(header_usage.and_then(|usage| self.render_thread_cost(usage, theme)))
             .children(limits.into_iter().flat_map(|snapshot| &snapshot.windows)
                 .filter(|limit| thread_rate_limit_warning(limit))
                 .map(|limit| div().text_color(rgb(theme.warn)).child(format!(
@@ -5587,12 +5582,14 @@ impl RootView {
         remote: Option<(&RemotePanel, &ThreadId)>,
         limits: Option<&hisyocode_core::agent::RateLimitSnapshot>,
     ) -> ThreadHeaderUsage {
-        use hisyocode_core::usage::{format_usd, used_percentage};
+        use hisyocode_core::usage::used_percentage;
         let key = remote.map_or_else(|| ThreadKey::of(session), |(remote, thread)| remote.key(thread));
-        let price = match remote {
-            Some(_) => self.refresh.remote_price.as_ref().filter(|(priced, _)| *priced == key).and_then(|(_, price)| *price),
-            None => self.refresh.price_for(&key),
-        };
+        let breakdown = match remote {
+            Some(_) => self.refresh.remote_usage.as_ref().filter(|(loaded, _)| *loaded == key).map(|(_, usage)| usage),
+            None => self.refresh.usage_for(&key),
+        }.cloned().or_else(|| (!self.desktop_services).then(|| Arc::new(
+            ThreadBreakdown::from_session(session, &ModelPrefs::default(), None)
+        )));
         let context = session.context.as_ref().map(|context| {
             let max = crate::live::context_window_max(Some(context), session.model.model.as_deref())
                 .filter(|max| *max > 0);
@@ -5613,10 +5610,11 @@ impl RootView {
                 lines.push(format!("自動圧縮 {threshold} トークン"));
             }
         }
-        if let Some(price) = price {
-            lines.push(format!("スレッドの費用 {}", format_usd(price)));
+        if let Some(cost) = breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total)) {
+            lines.push(format!("スレッドの費用 {cost}"));
         }
-        let tokens = session_list::usage_text(session);
+        let tokens = session_list::token_usage_text(breakdown.as_ref().filter(|usage| !usage.models.is_empty())
+            .map_or(&session.usage, |usage| &usage.total.tokens));
         if !tokens.is_empty() {
             lines.push(tokens);
         }
@@ -5626,11 +5624,11 @@ impl RootView {
                 lines.push(format!("{} 残り {}%{reset}", limit.label, hisyocode_core::usage::remaining_percent(limit)));
             }
         }
-        ThreadHeaderUsage { context, price, lines }
+        ThreadHeaderUsage { context, breakdown, turns: session.turns.len(), lines }
     }
 
     fn render_header_usage(&self, data: &ThreadHeaderUsage, theme: Theme) -> Option<impl IntoElement> {
-        use hisyocode_core::usage::{format_context_tokens, format_usd};
+        use hisyocode_core::usage::format_context_tokens;
         let mut row = div().flex().items_center().gap_1().min_w_0();
         if let Some(context) = data.context {
             let used = format_context_tokens(Some(context.used));
@@ -5638,12 +5636,13 @@ impl RootView {
             row = row.child(div().flex_shrink_0().child(context_label))
                 .children(Self::render_context_usage_bar(context, theme));
         }
-        if let Some(price) = data.price {
+        let price = data.breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total));
+        let has_usage = data.context.is_some() || price.is_some();
+        if let Some(price) = price {
             row = row.when(data.context.is_some(), |row| row.child("·"))
-                .child(div().flex_shrink_0().child(format_usd(price)));
+                .child(div().flex_shrink_0().child(price));
         }
         let model = self.current_model_label();
-        let has_usage = data.context.is_some() || data.price.is_some();
         if !has_usage && model.is_none() {
             return None;
         }
@@ -5655,6 +5654,37 @@ impl RootView {
             })
             .when(has_usage, |usage| usage.child(row))
             .when(!data.lines.is_empty(), |usage| usage.tooltip(crate::theme::tooltip(data.lines.join("\n")))))
+    }
+
+    fn thread_cost_label(totals: &Totals) -> Option<String> {
+        totals.cost.map(|_| {
+            let value = usage_view::amount(totals, false);
+            if totals.unpriced { format!("{value}（価格判明分）") } else { value }
+        })
+    }
+
+    fn render_thread_cost(&self, data: &ThreadHeaderUsage, theme: Theme) -> Option<gpui::Div> {
+        let table = data.breakdown.as_ref().filter(|usage| !usage.models.is_empty());
+        let today = self.today_usage().and_then(Self::thread_cost_label);
+        if table.is_none() && today.is_none() {
+            return None;
+        }
+        Some(div().debug_selector(|| "thread-cost".into()).flex().flex_col().gap_1()
+            .border_t_1().border_color(rgb(theme.line)).pt_2()
+            .when_some(table, |panel, usage| {
+                panel.child(thread_cost_row("モデル", ["入力", "出力", "読込", "書込", "費用"].map(str::to_owned), false))
+                    .children(usage.models.iter().map(|(model, total)| {
+                        thread_cost_row(model.as_deref().unwrap_or_default(), thread_cost_values(total), true)
+                    }))
+                    .child(thread_cost_row("合計", thread_cost_values(&usage.total), true)
+                        .border_t_1().border_color(rgb(theme.line)).pt_1())
+                    .child(div().flex().justify_between().text_color(rgb(theme.fg[1]))
+                        .child(format!("{} ターン", data.turns))
+                        .when(usage.total.unpriced && usage.total.cost.is_some(), |row| row.child("価格判明分")))
+            })
+            .when_some(today, |panel, today| panel.child(
+                div().debug_selector(|| "thread-cost-today".into()).child(format!("今日の合計（全スレッド） {today}"))
+            )))
     }
 
     fn render_context_usage_bar(
@@ -6379,6 +6409,54 @@ fn toolbar_button_shell(
         .bg(gpui::transparent_black()).text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
+}
+
+fn context_gauge_hover(lines: Vec<String>) -> impl IntoElement {
+    gpui::canvas(move |anchor, window, cx| {
+        let viewport = window.content_mask().bounds;
+        if !anchor.intersect(&viewport).contains(&window.mouse_position()) {
+            return;
+        }
+        let margin = crate::theme::SP_2;
+        let max_width = (viewport.size.width - margin * 2.).min(px(360.));
+        let mut panel = crate::theme::tooltip_panel().max_w(max_width)
+            .debug_selector(|| "context-gauge-hover".into())
+            .flex().flex_col().gap_1()
+            .children(lines.into_iter().map(|label| {
+                div().child(label.clone()).debug_selector(move || label.clone())
+            })).into_any_element();
+        let panel_size = panel.layout_as_root(
+            size(gpui::AvailableSpace::Definite(max_width), gpui::AvailableSpace::MaxContent),
+            window, cx,
+        );
+        let x = anchor.left().min(viewport.right() - panel_size.width - margin).max(viewport.left() + margin);
+        let y = anchor.bottom().min(viewport.bottom() - panel_size.height - margin).max(viewport.top() + margin);
+        window.defer_draw(panel, gpui::point(x, y), 1);
+    }, |_, (), _, _| {}).absolute().inset_0()
+}
+
+fn thread_cost_values(totals: &Totals) -> [String; 5] {
+    let tokens = &totals.tokens;
+    let [input, output, read, write] = [tokens.input, tokens.output, tokens.cached_input, tokens.cache_write]
+        .map(|count| if count == 0 { String::new() } else {
+            hisyocode_core::usage::format_tokens(count).replace('K', "k")
+        });
+    let cost = totals.cost.map(|_| usage_view::amount(totals, false)).unwrap_or_default();
+    [input, output, read, write, cost]
+}
+
+fn thread_cost_row(model: &str, values: [String; 5], numeric: bool) -> gpui::Div {
+    let selector = format!("thread-cost-row-{model}");
+    div().debug_selector(move || selector.clone()).flex().items_center().min_w_0().gap_1()
+        .child(crate::theme::single_line(model.to_owned()).flex_1().min_w_0())
+        .children(values.into_iter().zip([34., 34., 34., 34., 60.]).map(|(value, width)| {
+            div().w(px(width)).flex_shrink_0().text_right().whitespace_nowrap()
+                .when(numeric, |cell| cell.font_family(crate::theme::font_mono()))
+                .when(!value.is_empty(), |cell| {
+                    let selector = format!("thread-cost-value-{value}");
+                    cell.child(value).debug_selector(move || selector.clone())
+                })
+        }))
 }
 
 fn thread_header_context(
@@ -7161,7 +7239,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
                 }
-                root.refresh_remote_price(cx);
+                root.refresh_remote_usage(cx);
                 root.poll_terminals_background(cx);
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
                 root.refresh_git_background(cx);
@@ -7319,7 +7397,7 @@ mod tests {
     #[gpui::test]
     fn hovering_the_context_gauge_shows_exact_usage_immediately(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::agent::{RateLimitSnapshot, RateWindow, UsageState};
-        use hisyocode_core::session::ContextWindow;
+        use hisyocode_core::session::{ContextWindow, ReportedUsage};
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("context-hover", "会話", TurnStatus::Completed);
             row.agent = AgentKind::Claude;
@@ -7328,14 +7406,24 @@ mod tests {
             });
             row.usage.input = 12_000;
             row.usage.output = 320;
+            row.turns[0].reported_usage.push(ReportedUsage {
+                request: None, model: "Opus".into(), usage: row.usage.clone(),
+                cost_usd: "0.44".parse().unwrap(),
+            });
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
             root.live.usage = vec![(ProviderId("claude".into()), UsageState::Known {
                 snapshot: RateLimitSnapshot {
-                    windows: vec![RateWindow {
-                        label: "5 時間".into(), used_percent: 32., window_minutes: Some(300),
-                        resets_at_ms: None,
-                    }],
+                    windows: vec![
+                        RateWindow {
+                            label: "5 時間".into(), used_percent: 32., window_minutes: Some(300),
+                            resets_at_ms: None,
+                        },
+                        RateWindow {
+                            label: "週間".into(), used_percent: 10., window_minutes: Some(10_080),
+                            resets_at_ms: Some(root.sidebar.now_ms + 7 * 24 * 60 * 60_000),
+                        },
+                    ],
                     plan: None,
                 },
                 at_ms: 1,
@@ -7351,13 +7439,53 @@ mod tests {
         draw(cx);
         let card = cx.debug_bounds("context-gauge-hover").unwrap();
         for label in ["コンテキスト 23450 / 100000 トークン (23.4%)", "自動圧縮 80000 トークン",
-            "入力 12000・出力 320", "5 時間 残り 68%"] {
-            assert!(card.contains(&cx.debug_bounds(label).unwrap().center()), "{label}");
+            "入力 12000・出力 320", "5 時間 残り 68%", "週間 残り 90%（リセット あと 7 日）",
+            "スレッドの費用 $0.44"] {
+            let bounds = cx.debug_bounds(label).unwrap_or_else(|| panic!("missing row: {label}"));
+            assert!(card.contains(&bounds.center()), "{label}");
         }
         assert!(card.right() <= px(970.));
         cx.simulate_mouse_move(gpui::point(px(5.), px(300.)), None, gpui::Modifiers::default());
         draw(cx);
         assert!(!view.read_with(cx, |root, _| root.context_gauge_hovered));
+    }
+
+    #[gpui::test]
+    fn thread_info_shows_per_model_cost_and_total(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::{ReportedUsage, TokenUsage};
+        let (_view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("thread-cost", "使用量", TurnStatus::Completed);
+            row.turns[0].reported_usage = vec![
+                ReportedUsage {
+                    request: None, model: "Opus".into(), cost_usd: "0.44".parse().unwrap(),
+                    usage: TokenUsage { input: 3_000, output: 220, cached_input: 70_000,
+                        cache_write: 500, ..Default::default() },
+                },
+                ReportedUsage {
+                    request: None, model: "Sonnet".into(), cost_usd: "0.13".parse().unwrap(),
+                    usage: TokenUsage { input: 280, output: 300, ..Default::default() },
+                },
+            ];
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(1050.), px(640.)));
+        draw(cx);
+        let info = cx.debug_bounds("thread-info").unwrap().center();
+        cx.simulate_click(info, gpui::Modifiers::default());
+        draw(cx);
+        let table = cx.debug_bounds("thread-cost").unwrap();
+        for (model, cost) in [
+            ("thread-cost-row-Opus", "thread-cost-value-$0.44"),
+            ("thread-cost-row-Sonnet", "thread-cost-value-$0.13"),
+            ("thread-cost-row-合計", "thread-cost-value-$0.57"),
+        ] {
+            let row = cx.debug_bounds(model).unwrap();
+            assert!(table.contains(&row.center()));
+            assert!(row.contains(&cx.debug_bounds(cost).unwrap().center()));
+        }
     }
 
     #[gpui::test]

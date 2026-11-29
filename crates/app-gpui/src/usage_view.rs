@@ -160,28 +160,29 @@ impl Source {
     }
 }
 
+pub(super) fn load_thread_usage(home: &Path, id: &str) -> Result<(Session, ThreadUsage), String> {
+    let records = events::load(home, id).map_err(|error| error.to_string())?;
+    let meta = event_replay::load_meta(home, id);
+    let inherited = meta
+        .as_ref()
+        .and_then(|meta| meta.parent.as_deref())
+        .filter(|parent| *parent != id)
+        .and_then(|parent| events::load(home, parent).ok())
+        .map_or(0, |parent| usage_history::inherited_prefix(&records, &parent));
+    Ok(usage_history::from_events(id, meta.as_ref(), &records, inherited))
+}
+
 fn load_local(home: &Path) -> LocalUsage {
     let mut local = LocalUsage::default();
     for id in event_replay::list_thread_ids(home) {
-        let records = match events::load(home, &id) {
-            Ok(records) => records,
+        let (mut session, usage) = match load_thread_usage(home, &id) {
+            Ok(thread) => thread,
             Err(error) => {
                 dlog::err("app.usage.history", &format!("thread={id} {error}"));
                 local.skipped += 1;
                 continue;
             }
         };
-        let meta = event_replay::load_meta(home, &id);
-        let inherited = meta
-            .as_ref()
-            .and_then(|meta| meta.parent.as_deref())
-            .filter(|parent| *parent != id)
-            .and_then(|parent| events::load(home, parent).ok())
-            .map_or(0, |parent| {
-                usage_history::inherited_prefix(&records, &parent)
-            });
-        let (mut session, usage) =
-            usage_history::from_events(&id, meta.as_ref(), &records, inherited);
         session.id.0 = id;
         if session.title.is_none() {
             session.title = hisyocode_core::titles::suggest(&session);
@@ -230,7 +231,7 @@ impl RootView {
         }
         self.refresh_limit_probes(cx);
         let page = &mut self.usage_page;
-        if !page.open || self.settings.open || page.busy || page.limit_cache_loading {
+        if !(page.open || self.thread_info_open) || self.settings.open || page.busy || page.limit_cache_loading {
             return;
         }
         let revision = self.refresh.revision;
@@ -331,6 +332,10 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    pub(super) fn today_usage(&self) -> Option<&Totals> {
+        self.usage_page.data.as_ref()?.reports[0].as_ref()?.days.last().map(|day| &day.total)
     }
 
     fn refresh_limit_cache(&mut self, home: std::path::PathBuf, cx: &mut Context<Self>) {
@@ -642,7 +647,7 @@ fn card(theme: Theme) -> Div {
         .bg(rgb(theme.card))
 }
 
-fn amount(totals: &Totals, exact: bool) -> String {
+pub(super) fn amount(totals: &Totals, exact: bool) -> String {
     let Some(cost) = totals.cost else {
         return if totals.unpriced { "不明" } else { "—" }.into();
     };

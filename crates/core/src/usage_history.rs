@@ -10,7 +10,7 @@ use crate::agent::location::Location;
 use crate::agent::{AgentEvent, LocatedLimit, ProviderId, RateWindow, ThreadEvent, UsageState};
 use crate::event_replay::{self, ThreadMeta};
 use crate::model_prefs::ModelPrefs;
-use crate::session::{Session, Timestamp, TokenUsage};
+use crate::session::{Session, Timestamp, TokenUsage, Turn};
 use crate::threads::ThreadKey;
 use crate::usage::{self, PriceSource, UsageQuote};
 
@@ -24,10 +24,76 @@ pub struct UsageRecord {
     reported: Option<f64>,
 }
 
+impl UsageRecord {
+    fn for_turn<'a>(turn: &'a Turn, model: Option<&'a str>, at_ms: Timestamp) -> impl Iterator<Item = Self> + 'a {
+        let mut remaining = turn.usage.clone();
+        usage::turn_usage_parts(turn, model).map(move |(model, usage, reported)| {
+            // ターン合計と個別リクエストの値が食い違う場合も、ヘッダーの合計に合わせる。
+            let counted = if let Some(remaining) = &mut remaining {
+                let next = remaining.saturating_sub(&usage);
+                let counted = remaining.saturating_sub(&next);
+                *remaining = next;
+                counted
+            } else {
+                usage.clone()
+            };
+            Self {
+                at_ms,
+                model: model.map(str::to_owned),
+                cost_basis: (counted != usage).then_some(usage),
+                usage: counted,
+                reported,
+            }
+        })
+    }
+
+    fn quote(&self, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) -> Option<UsageQuote> {
+        usage::quote_usage(
+            rates, self.model.as_deref().unwrap_or("不明"), self.cost_basis.as_ref().unwrap_or(&self.usage),
+            tier, prefs, self.reported,
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct ThreadUsage {
     pub records: Vec<UsageRecord>,
     pub limits: Option<UsageState>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct ThreadBreakdown {
+    pub models: BTreeMap<Option<String>, Totals>,
+    pub total: Totals,
+}
+
+impl ThreadBreakdown {
+    pub fn from_session(session: &Session, prefs: &ModelPrefs, rates: Option<&Value>) -> Self {
+        let mut breakdown = Self::default();
+        for turn in &session.turns {
+            for record in UsageRecord::for_turn(turn, session.model.model.as_deref(), 0) {
+                breakdown.add(&record, session.model.service_tier.as_deref(), prefs, rates);
+            }
+        }
+        breakdown
+    }
+
+    fn add(&mut self, record: &UsageRecord, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) {
+        let quote = record.quote(tier, prefs, rates);
+        self.total.add(&record.usage, quote);
+        self.models.entry(record.model.clone().filter(|model| !model.is_empty()))
+            .or_default().add(&record.usage, quote);
+    }
+}
+
+impl ThreadUsage {
+    pub fn breakdown(&self, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>) -> ThreadBreakdown {
+        let mut breakdown = ThreadBreakdown::default();
+        for record in &self.records {
+            breakdown.add(record, tier, prefs, rates);
+        }
+        breakdown
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -112,25 +178,7 @@ pub fn from_events(
         let Some(stamp) = stamp.filter(|stamp| stamp.event_index >= inherited) else {
             continue;
         };
-        let mut remaining = turn.usage.clone();
-        for (model, usage, reported) in usage::turn_usage_parts(turn, stamp.model.as_deref()) {
-            // ターン合計と個別リクエストの値が食い違う場合も、ヘッダーの合計に合わせる。
-            let counted = if let Some(remaining) = &mut remaining {
-                let next = remaining.saturating_sub(&usage);
-                let counted = remaining.saturating_sub(&next);
-                *remaining = next;
-                counted
-            } else {
-                usage.clone()
-            };
-            records.push(UsageRecord {
-                at_ms: stamp.at_ms,
-                model: model.map(str::to_owned),
-                cost_basis: (counted != usage).then_some(usage),
-                usage: counted,
-                reported,
-            });
-        }
+        records.extend(UsageRecord::for_turn(turn, stamp.model.as_deref(), stamp.at_ms));
     }
     let limits = events
         .iter()
@@ -160,7 +208,7 @@ pub fn inherited_prefix(events: &[ThreadEvent], parent: &[ThreadEvent]) -> usize
         .count()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Totals {
     pub tokens: TokenUsage,
     pub cost: Option<f64>,
@@ -260,14 +308,7 @@ impl UsageReport {
                     continue;
                 }
                 let model = record.model.as_deref().unwrap_or("不明");
-                let quote = usage::quote_usage(
-                    rates,
-                    model,
-                    record.cost_basis.as_ref().unwrap_or(&record.usage),
-                    thread.tier,
-                    prefs,
-                    record.reported,
-                );
+                let quote = record.quote(thread.tier, prefs, rates);
                 let day = &mut report.days[(day - start) as usize];
                 day.total.add(&record.usage, quote);
                 day.providers
