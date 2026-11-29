@@ -4805,7 +4805,7 @@ impl RootView {
         ).into_any_element()
     }
 
-    fn render_detail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_detail(&mut self, content_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
         let _span = ui_diagnostics::span("render.transcript");
         let key = self.displayed_key();
         let hit = self.transcript_hit();
@@ -4890,8 +4890,9 @@ impl RootView {
                 .track_scroll(&self.detail_scroll).px(crate::theme::SP_4)
                 .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()));
             viewport.style().restrict_scroll_to_axis = Some(true);
+            // A definite width keeps the flex basis and final markdown layout at the same width.
             detail = detail.child(viewport.child(
-                div().flex().flex_col().flex_shrink_0().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                div().flex().flex_col().flex_shrink_0().w(content_width).min_w_0()
                     .min_h_full().pt_3().pb_4()
                     .child(self.render_transcript_header(cx))
                     .when(!rows.is_empty(), |content| content.child(self.render_transcript_rows(&rows, cx))),
@@ -5902,10 +5903,10 @@ impl Render for RootView {
         let chat_width = available - sidebar_width;
         let panel_width = self.right_panel_width(chat_width);
         let conversation_width = chat_width - panel_width;
-        let composer_width = (conversation_width - 32.).min(f32::from(crate::theme::CHAT_W));
+        let content_width = (conversation_width - 32.).min(f32::from(crate::theme::CHAT_W));
         self.resize_project_terminal(window, conversation_width);
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && self.file_view.is_none())
-            .then(|| self.render_detail(cx));
+            .then(|| self.render_detail(px(content_width), cx));
         let (sections, parents, children) = {
             let _span = ui_diagnostics::span("render.sidebar.layout");
             self.sidebar_layout()
@@ -6036,7 +6037,7 @@ impl Render for RootView {
                         .h_full()
                         .bg(rgb(theme.bg[1]))
                         .when(self.new_thread.open, |chat| chat.child(
-                            self.render_fresh_chat(composer_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
+                            self.render_fresh_chat(content_width, self.focus == Focus::Composer && window.is_window_active(), window, cx)))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&children, cx))
                         .when(self.file_view.is_some(), |chat| chat.child(self.render_file_view(cx)))
@@ -6064,7 +6065,7 @@ impl Render for RootView {
                                     .when(!self.displaying_hermes() || self.hermes.can_compose(), |chat| chat.child(self.composer.element(
                                         &self.text_input,
                                         if self.displaying_hermes() { self.render_hermes_composer_bar(cx) }
-                                        else { self.render_composer_bar(composer_width, window, cx).into_any_element() },
+                                        else { self.render_composer_bar(content_width, window, cx).into_any_element() },
                                         self.focus == Focus::Composer && window.is_window_active() && self.composer_menu.is_none(),
                                         self.composer_supports_images(),
                                         cx,
@@ -6449,6 +6450,95 @@ mod tests {
             assert_eq!(root.local_jobs.len(), 1);
             assert_eq!(root.live.pending.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    fn transcript_scroll_reaches_the_end_after_long_markdown(cx: &mut gpui::TestAppContext) {
+        let mut row = session("long-markdown", "会話", TurnStatus::Completed);
+        row.turns[0].items.push(TurnItem::AssistantMessage {
+            text: format!("{}\n\n", "集計結果をもう一度確認します。".repeat(28)).repeat(24),
+        });
+        row.turns.push(Turn {
+            index: 1,
+            items: vec![
+                TurnItem::UserMessage { text: "続きも見せてください".into() },
+                TurnItem::Reasoning { text: "確認中".into() },
+            ],
+            ..row.turns[0].clone()
+        });
+        check_transcript_scroll_end(cx, row, size(px(1600.), px(900.)));
+    }
+
+    #[gpui::test]
+    #[ignore = "requires the owner's event snapshot in HISYOCODE_REPLAY_HOME"]
+    fn transcript_scroll_reaches_the_end_in_real_replay(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{event_replay, events};
+
+        let home = std::path::PathBuf::from(std::env::var_os("HISYOCODE_REPLAY_HOME").unwrap());
+        let id = "h-22f4cab700000001";
+        let mut row = session_list::load_thread(&home, id, None).unwrap();
+        let meta = event_replay::load_meta(&home, id);
+        let records = events::load(&home, id).unwrap();
+        // Keep the running turn from the snapshot, as the app does with a live supervisor.
+        row.turns = event_replay::session_from_events(id, meta.as_ref(), &records).turns;
+        let latest = row.turns.last().unwrap();
+        assert!(latest.status.is_active());
+        assert!(latest.items.iter().any(|item| {
+            matches!(item, TurnItem::UserMessage { text } if text == "やっぱりこの先が見えない")
+        }));
+        check_transcript_scroll_end(cx, row, size(px(3440.), px(1369.)));
+    }
+
+    fn check_transcript_scroll_end(
+        cx: &mut gpui::TestAppContext,
+        row: Session,
+        window_size: gpui::Size<gpui::Pixels>,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(window_size);
+        draw(cx);
+        assert!(view.read_with(cx, |root, _| root.detail_list_key.is_none()));
+
+        let detail = cx.debug_bounds("detail").unwrap();
+        let check_end = |cx: &mut gpui::VisualTestContext| {
+            let rows = cx.debug_bounds("transcript-rows").unwrap();
+            let work = cx.debug_bounds("work-log").unwrap();
+            assert!(rows.bottom() <= detail.bottom(),
+                "transcript ends at {:?}, viewport ends at {:?}", rows.bottom(), detail.bottom());
+            assert!(work.top() >= detail.top() && work.bottom() <= detail.bottom());
+            view.read_with(cx, |root, _| {
+                let max = root.detail_scroll.max_offset().height;
+                assert!(max > px(0.));
+                assert_eq!(root.detail_scroll.offset().y, -max);
+            });
+        };
+        check_end(cx);
+        assert!(cx.debug_bounds("transcript-latest").is_none());
+
+        let wheel = |cx: &mut gpui::VisualTestContext, delta| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: gpui::point(detail.left() + px(20.), detail.center().y),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            draw(cx);
+        };
+        wheel(cx, 240.);
+        assert!(cx.debug_bounds("transcript-rows").unwrap().bottom() > detail.bottom());
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        wheel(cx, -240.);
+        check_end(cx);
+
+        wheel(cx, 240.);
+        let latest = cx.debug_bounds("transcript-latest").unwrap().center();
+        cx.simulate_click(latest, gpui::Modifiers::default());
+        draw(cx);
+        check_end(cx);
     }
 
     #[gpui::test]
