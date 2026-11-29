@@ -247,6 +247,7 @@ pub struct RootView {
     sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
     detail_follow: DetailFollow,
+    follow_work_log: bool,
     pub title: SharedString,
     pub version: SharedString,
     pub list: SessionList,
@@ -562,6 +563,7 @@ impl RootView {
             sidebar_drag: None,
             reveal_sidebar_selection: std::cell::Cell::new(false),
             detail_follow: DetailFollow::default(),
+            follow_work_log: false,
             refresh: RefreshState::default(),
             focus_handle: None,
             text_input: TextInput::default(),
@@ -4157,9 +4159,35 @@ impl RootView {
 
     pub(crate) fn toggle_work_log(&mut self, key: (u32, usize), default_open: bool) {
         self.reset_tool_expansion_for_thread();
+        let tail_visible = |rows: &[session_list::TranscriptRow], session: &Session| {
+            matches!(rows.last(), Some(session_list::TranscriptRow::WorkLog { turn, range, .. })
+                if (session.turns[*turn].index, range.start) == key)
+        };
+        let virtualized = self.detail_list_key.is_some() && self.detail_list_key == self.displayed_key();
+        self.follow_work_log = if virtualized {
+            let count = self.detail_list.item_count();
+            let at_bottom = self.detail_list.logical_scroll_top().item_ix == count;
+            at_bottom || self.transcript_session().is_some_and(|session| {
+                tail_visible(&self.detail_rows, session) && self.detail_list.bounds_for_item(count - 1)
+                    .is_some_and(|row| {
+                        let viewport = self.detail_list.viewport_bounds();
+                        row.top() >= viewport.top() && row.bottom() <= viewport.bottom()
+                    })
+            })
+        } else {
+            let remaining = self.detail_scroll.offset().y + self.detail_scroll.max_offset().height;
+            remaining <= px(1.) || (remaining <= crate::theme::SP_4
+                && self.transcript_session().is_some_and(|session| {
+                    let rows = session_list::transcript_rows(session, self.expand_all_tools,
+                        self.transcript_hit(), &self.work_log_expansion);
+                    tail_visible(&rows, session)
+                }))
+        };
         let state = self.work_log_expansion.entry(key).or_default();
         state.open = Some(!state.open.unwrap_or(default_open));
-        self.detail_follow.keep_offset();
+        if !self.follow_work_log {
+            self.detail_follow.keep_offset();
+        }
     }
 
     pub(crate) fn show_all_work_log_entries(&mut self, key: (u32, usize)) {
@@ -5137,6 +5165,7 @@ impl RootView {
         let offset: f32 = self.detail_scroll.offset().y.into();
         let max: f32 = self.detail_scroll.max_offset().height.into();
         let virtualized = rows.len() > 32 || (key.is_some() && self.detail_list_key == key);
+        let follow_work_log = std::mem::take(&mut self.follow_work_log);
         let stamps = if virtualized {
             self.detail_row_stamps(&rows, hit)
         } else {
@@ -5199,6 +5228,11 @@ impl RootView {
             if stamps_changed {
                 self.detail_row_stamps = stamps;
             }
+            if follow_work_log {
+                self.detail_list.scroll_to(gpui::ListOffset {
+                    item_ix: self.detail_list.item_count(), offset_in_item: px(0.),
+                });
+            }
             if hit != self.detail_list_hit {
                 self.detail_list_hit = hit;
                 if let Some(hit) = hit {
@@ -5256,7 +5290,7 @@ impl RootView {
         } else {
             self.detail_list_key = None;
             self.detail_row_stamps.clear();
-            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max);
+            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max) || follow_work_log;
             away = !follow && offset + max > 1.;
             if follow {
                 self.detail_scroll.scroll_to_bottom();
@@ -8075,6 +8109,72 @@ mod tests {
         // 別の会話を選んだら、上にいても下端から始める。
         assert!(!follow.step(key.clone(), -100.0, 900.0));
         assert!(follow.step(Some("b".to_string()), -100.0, 900.0));
+    }
+
+    #[gpui::test]
+    fn plain_work_log_toggle_keeps_the_tail_visible(cx: &mut gpui::TestAppContext) {
+        check_work_log_toggle_follows_tail(cx, 12, false);
+    }
+
+    #[gpui::test]
+    fn virtual_work_log_toggle_keeps_the_tail_visible(cx: &mut gpui::TestAppContext) {
+        check_work_log_toggle_follows_tail(cx, 36, true);
+    }
+
+    fn check_work_log_toggle_follows_tail(cx: &mut gpui::TestAppContext, messages: usize, virtualized: bool) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("work-tail", "作業", TurnStatus::Completed);
+            row.turns[0].items.push(TurnItem::OtherTool { name: "先頭のツール".into() });
+            row.turns[0].items.extend((0..messages).map(|index| TurnItem::AssistantMessage {
+                text: format!("発言 {index}"),
+            }));
+            row.turns[0].items.extend((0..8).map(|index| TurnItem::OtherTool { name: format!("tool {index}") }));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(900.), px(470.)));
+        draw(cx);
+        let assert_end = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.detail_list_key.is_some(), virtualized);
+                if virtualized {
+                    assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+                } else {
+                    assert_eq!(root.detail_scroll.offset().y, -root.detail_scroll.max_offset().height);
+                }
+            });
+        };
+        let detail = cx.debug_bounds("detail").unwrap();
+        let wheel = |cx: &mut gpui::VisualTestContext, delta| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: detail.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            draw(cx);
+        };
+        assert_end(cx);
+        wheel(cx, 5.);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        let work = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(work, gpui::Modifiers::default());
+        draw(cx);
+        assert_end(cx);
+        assert!(cx.debug_bounds("tool-row").is_some());
+        let work = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(work, gpui::Modifiers::default());
+        draw(cx);
+        assert_end(cx);
+        wheel(cx, 3000.);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
+        view.update(cx, |root, cx| {
+            root.toggle_work_log((0, 1), false);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-latest").is_some());
     }
 
     #[gpui::test]
