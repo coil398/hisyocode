@@ -30,6 +30,9 @@ pub(crate) fn load_owned(home: &Path, supervisor: Option<&hisyocode_core::agent:
             if reconnectable {
                 list.reconnectable.insert(ThreadKey::of(&session));
             }
+            if let Some(input) = hisyocode_core::titles::Input::from_session(&session) {
+                list.title_inputs.insert(ThreadKey::of(&session), input);
+            }
             list.push(session);
         }
     }
@@ -43,7 +46,7 @@ pub(crate) fn load_thread(home: &Path, id: &str, supervisor: Option<&hisyocode_c
 pub(super) fn session_metadata(session: &Session) -> Session {
     Session {
         id: session.id.clone(), agent: session.agent.clone(), cwd: session.cwd.clone(),
-        location: session.location.clone(), model: session.model.clone(), title: None, git: None,
+        location: session.location.clone(), model: session.model.clone(), title: None, title_from_provider: false, git: None,
         parent: None, turns: Vec::new(), pending_approvals: Vec::new(), usage: Default::default(),
         context: None, context_updated_at: None, started_at: None, updated_at: None,
     }
@@ -77,6 +80,7 @@ pub struct SessionList {
     indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
     opened_external: BTreeSet<ThreadKey>,
+    pub(super) title_inputs: BTreeMap<ThreadKey, hisyocode_core::titles::Input>,
     detail: Option<(usize, Arc<Session>)>,
     pub(crate) detail_revision: u64,
     pub(super) sidebar_revision: u64,
@@ -86,10 +90,15 @@ pub struct SessionList {
 impl SessionList {
     pub fn new(sessions: Vec<Session>) -> Self {
         let mut indices = HashMap::with_capacity(sessions.len());
+        let mut title_inputs = BTreeMap::new();
         for (index, session) in sessions.iter().enumerate() {
-            indices.entry(ThreadKey::of(session)).or_insert(index);
+            let key = ThreadKey::of(session);
+            if let Some(input) = hisyocode_core::titles::Input::from_session(session) {
+                title_inputs.insert(key.clone(), input);
+            }
+            indices.entry(key).or_insert(index);
         }
-        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), opened_external: BTreeSet::new(), detail: None, detail_revision: 0, sidebar_revision: 0, unread_activity: Vec::new() }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), opened_external: BTreeSet::new(), title_inputs, detail: None, detail_revision: 0, sidebar_revision: 0, unread_activity: Vec::new() }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -154,6 +163,9 @@ impl SessionList {
     pub(super) fn open_external(&mut self, session: Session) -> ThreadKey {
         let key = ThreadKey::of(&session);
         if self.index_of(&key).is_none() || self.opened_external.contains(&key) {
+            if let Some(input) = hisyocode_core::titles::Input::from_session(&session) {
+                self.title_inputs.insert(key.clone(), input);
+            }
             self.upsert_provisional(&key, session);
             self.opened_external.insert(key.clone());
         }
@@ -169,6 +181,9 @@ impl SessionList {
             if self.index_of(&key).is_none() {
                 if let Some(index) = old.index_of(&key) {
                     self.push(old.sessions[index].clone());
+                    if let Some(input) = old.title_inputs.remove(&key) {
+                        self.title_inputs.insert(key.clone(), input);
+                    }
                     self.opened_external.insert(key);
                 }
             }

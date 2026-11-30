@@ -151,6 +151,7 @@ mod tests {
             id: SessionId("s".into()),
             agent: AgentKind::Codex,
             title: Some("fix typo".into()),
+            title_from_provider: false,
             cwd: Some(PathBuf::from("/tmp/example")),
             location: None,
             git: None,

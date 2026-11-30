@@ -55,6 +55,7 @@ mod tests {
             id: SessionId(id.into()),
             agent: AgentKind::Codex,
             title: None,
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

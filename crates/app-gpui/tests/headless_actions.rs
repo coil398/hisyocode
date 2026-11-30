@@ -207,6 +207,7 @@ fn session(id: &str, title: &str, cwd: PathBuf, limited: bool) -> Session {
         id: SessionId(id.to_string()),
         agent: AgentKind::Claude,
         title: Some(title.to_string()),
+        title_from_provider: false,
         cwd: Some(cwd),
         location: None,
         git: None,
@@ -256,12 +257,12 @@ fn opens_settings_from_keystroke_and_toggles_feature_chips(cx: &mut TestAppConte
     view.update(cx, |model, _cx| {
         model.handle_key("ctrl-,").unwrap();
         assert!(model.settings.open);
-        assert!(model.feature_chip_labels().iter().any(|label| label == "自動タイトル: オフ"));
+        assert!(model.feature_chip_labels().iter().any(|label| label == "自動タイトル: オン"));
         model.open_folder_path(&folder).unwrap();
         model.dispatch("features.toggleAutoTitle").unwrap();
         let labels = model.feature_chip_labels();
         assert!(
-            labels.iter().any(|label| label.contains("自動タイトル: オン") && label.contains("プロジェクト")),
+            labels.iter().any(|label| label.contains("自動タイトル: オフ") && label.contains("プロジェクト")),
             "{labels:?}"
         );
         let saved = std::fs::read_to_string(folder.join(".hisyocode/settings.json")).unwrap();
@@ -870,10 +871,7 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
     view.update(cx, |model, cx| {
         assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "未選択");
         model.list.select(0);
-        assert_eq!(
-            model.dispatch("thread.retitle").unwrap_err(),
-            "起動中のセッションだけで使える"
-        );
+        model.dispatch("thread.retitle").unwrap();
         model.palette.query = "日本語で短く".into();
         model.dispatch("titles.setInstructions").unwrap();
         assert_eq!(
@@ -881,20 +879,10 @@ fn retitle_stack_login_and_instructions(cx: &mut TestAppContext) {
             "日本語で短く"
         );
 
-        model.live = hisyocode::live::LivePanel::fake(hisyocode_core::agent::FakeScript::new("native-1"));
-        model.live.cwd = folder.display().to_string();
-        model.open_folder_path(&folder).unwrap();
-        model.composer.set_draft("最初の質問");
-        model.dispatch("composer.send").unwrap();
-        let thread_id = model.live.threads[0].thread_id.0.clone();
-        model.list.sessions[0].id = hisyocode_core::session::SessionId(thread_id);
-        model.list.select(0);
-        model.dispatch("thread.retitle").unwrap();
-        assert_eq!(model.last_copied.as_deref(), Some("タイトルの再生成を依頼した"));
-
         model.palette.query = "新しい題".into();
         model.dispatch("thread.rename").unwrap();
         assert_eq!(model.list.sessions[0].title.as_deref(), Some("新しい題"));
+        assert_eq!(model.dispatch("thread.retitle").unwrap_err(), "手動で付けたタイトルがある");
 
         model.open_folder_path(&folder).unwrap();
         assert_eq!(model.dispatch("pr.stack").unwrap_err(), "gh がない");

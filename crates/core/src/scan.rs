@@ -164,6 +164,8 @@ impl TokenUse {
 pub struct Agent {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_from_provider: bool,
     pub slug: String,
     pub status: String,
     pub runtime: String,
@@ -2078,6 +2080,7 @@ fn parse_sai_run(path: &Path, modified: u128, now: u128) -> Option<Agent> {
     Some(Agent {
         id: format!("sai:{rid}"),
         name,
+        title_from_provider: false,
         slug,
         status: status.into(),
         runtime: "sai".into(),
@@ -2843,6 +2846,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
             }
         }
     }
+    let title_from_provider = crate::provider_titles::usable(&title).is_some();
     if title.is_empty() {
         title = path
             .parent()
@@ -2869,6 +2873,7 @@ fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> O
     Some(Agent {
         id: format!("{runtime}:{}", hash(&path.to_string_lossy())),
         name,
+        title_from_provider,
         slug: project,
         status: "idle".into(),
         runtime: runtime.into(),
@@ -3113,7 +3118,9 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
         return None;
     }
     let cwd = sql_str(row, cols, &["directory", "cwd", "project", "path"]).unwrap_or_default();
-    let title = sql_str(row, cols, &["title", "name", "summary"]).unwrap_or_else(|| {
+    let stored_title = sql_str(row, cols, &["title", "name", "summary"]);
+    let title_from_provider = stored_title.as_deref().and_then(crate::provider_titles::opencode_title).is_some();
+    let title = stored_title.unwrap_or_else(|| {
         Path::new(&cwd)
             .file_name()
             .map(|s| s.to_string_lossy().into())
@@ -3139,6 +3146,7 @@ fn agent_from_sql_row(row: &rusqlite::Row<'_>, cols: &[String], now: u128) -> Op
     Some(Agent {
         id: format!("opencode:{id}"),
         name: title.clone(),
+        title_from_provider,
         slug: Path::new(&cwd)
             .file_name()
             .map(|s| s.to_string_lossy().into())
@@ -3555,6 +3563,7 @@ fn devin_build_agents(
         token_stats.fill();
         out.push(Agent {
             id: format!("devin:{}", r.id),
+            title_from_provider: agent_kind.is_empty() && crate::provider_titles::usable(&r.title).is_some(),
             name,
             slug,
             status: status.into(),
@@ -5838,6 +5847,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
     let mut child_failed = false;
     let mut cwd = String::new();
     let mut title: Option<String> = None;
+    let mut claude_title = crate::provider_titles::ClaudeTitle::default();
     let mut model = String::new();
     let mut last_text = String::new();
     let mut first_human = String::new();
@@ -5946,6 +5956,8 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
                     "/payload/title",
                     "/payload/name",
                     "/payload/thread_title",
+                    "/payload/thread_name",
+                    "/payload/threadName",
                     "/payload/custom_title",
                 ] {
                     if let Some(t) = v.pointer(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| usable_name(s) && !looks_like_nudge(s) && !looks_like_identity(s)) {
@@ -6009,19 +6021,12 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
                 session_id = id.to_string();
             }
         }
-        if v.get("type").and_then(|x| x.as_str()) == Some("summary") {
+        if runtime == "claude" {
+            claude_title.observe(&v);
+        }
+        if runtime != "claude" && v.get("type").and_then(|x| x.as_str()) == Some("summary") {
             if let Some(t) = v
                 .get("summary")
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| usable_name(s) && !looks_like_nudge(s) && !looks_like_identity(s))
-            {
-                title = Some(t.to_string());
-            }
-        }
-        if v.get("type").and_then(|x| x.as_str()) == Some("custom-title") {
-            if let Some(t) = v
-                .get("title")
                 .and_then(|x| x.as_str())
                 .map(str::trim)
                 .filter(|s| usable_name(s) && !looks_like_nudge(s) && !looks_like_identity(s))
@@ -6351,6 +6356,13 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         cwd = infer_cwd(path);
     }
     let mut finished = false;
+    if runtime == "claude" {
+        title = claude_title.title().map(str::to_owned).or(title);
+    } else if runtime == "codex" {
+        title = crate::provider_titles::codex_index_dir(path)
+            .and_then(|dir| crate::provider_titles::codex_title(dir, &session_id))
+            .or(title);
+    }
     let name = if let Some(parent) = claude_parent {
         parent_id = parent.to_owned();
         // Claude writes the parent's sessionId into every sidechain row.
@@ -6383,7 +6395,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
             parent_id.clear();
             agent_kind.clear();
         }
-        display_name(title, &goal, &first_human, &cwd, path)
+        display_name(title.clone(), &goal, &first_human, &cwd, path)
     };
     let slug = basename(&cwd)
         .filter(|b| usable_name(b) && !looks_like_year(b))
@@ -6443,6 +6455,7 @@ fn parse_jsonl(path: &Path, runtime: &str, modified: u128, now: u128, full: bool
         id: format!("{runtime}:{}", hash(&path.to_string_lossy())),
         slug,
         name,
+        title_from_provider: title.is_some(),
         status: status.into(),
         runtime: runtime.into(),
         model,
@@ -7194,6 +7207,7 @@ fn parse_hisyocode(raw: &str, path: &Path, now: u128) -> Option<Agent> {
             .map(|s| s.to_string())
             .or_else(|| v.get("cwd").and_then(|x| x.as_str()).and_then(basename))
             .unwrap_or_else(|| name.clone()),
+        title_from_provider: false,
         name,
         status: status.into(),
         runtime: runtime.into(),
@@ -7258,12 +7272,13 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
         .or(v.get("cwd"))
         .and_then(|x| x.as_str())
         .unwrap_or("");
-    let title = v
-        .get("title")
-        .or(v.get("name"))
-        .or(v.get("summary"))
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
+    let stored_title = v.get("title").or(v.get("name")).or(v.get("summary")).and_then(Value::as_str);
+    let title_from_provider = if runtime == "opencode" {
+        stored_title.and_then(crate::provider_titles::opencode_title).is_some()
+    } else {
+        stored_title.and_then(crate::provider_titles::usable).is_some()
+    };
+    let title = stored_title.map(str::to_owned)
         .or_else(|| basename(cwd))
         .or_else(|| basename(&path.to_string_lossy()))?;
     let last = v
@@ -7280,6 +7295,7 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
         ),
         slug: basename(cwd).unwrap_or_else(|| title.clone()),
         name: title,
+        title_from_provider,
         status: if now.saturating_sub(modified) < RUNNING_MS {
             "running".into()
         } else {
@@ -7640,16 +7656,9 @@ fn apply_grok_sidecars(path: &Path, agent: &mut Agent, full: bool) {
     };
     if let Ok(raw) = fs::read_to_string(dir.join("summary.json")) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(t) = v
-                .pointer("/session_summary")
-                .or(v.pointer("/info/title"))
-                .or(v.get("title"))
-                .or(v.get("summary"))
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| usable_name(s) && !looks_like_identity(s) && !looks_like_nudge(s))
-            {
-                agent.name = clip(t, 48);
+            if let Some(title) = crate::provider_titles::grok_summary_title(&v) {
+                agent.name = clip(title, 48);
+                agent.title_from_provider = true;
             }
             if let Some(id) = v.pointer("/info/id").or(v.get("id")).and_then(|x| x.as_str()) {
                 if !id.is_empty() && id != "updates" {
@@ -8160,6 +8169,7 @@ mod tests {
         parent: &str,
     ) -> Agent {
         Agent {
+            title_from_provider: false,
             id: id.into(),
             name: id.into(),
             slug: id.into(),

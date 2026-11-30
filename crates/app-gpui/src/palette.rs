@@ -294,7 +294,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("pr.threads", "レビュー指摘を見る"),
         ("pr.reply", "レビュー指摘に返信"),
         ("pr.resolve", "レビュー指摘を解決"),
-        ("thread.retitle", "タイトルを再生成"),
+        ("thread.retitle", "タイトルを生成し直す"),
         ("thread.rename", "タイトルを書き換える"),
         ("titles.setInstructions", "タイトルの指示文を編集"),
         ("git.login", "Git ホストへログイン"),
@@ -499,9 +499,14 @@ pub(crate) fn collect_with(
     let visible = sessions_by_key.keys().cloned().collect();
     let (_, children) = session_list::thread_tree(sessions, &visible);
     let own_status = |key: &ThreadKey| session_list::row_status(sessions_by_key[key]);
+    let title = |key: &ThreadKey| {
+        let session = sessions_by_key[key];
+        let meta = store.and_then(|store| store.threads.get(key));
+        hisyocode_core::titles::preferred(session, meta).unwrap_or_else(|| display_title(session))
+    };
     let thread_item = |status, key: ThreadKey, group| PaletteItem {
         id: format!("thread:{}", key.0),
-        label: display_title(sessions_by_key[&key]).into(),
+        label: title(&key).into(),
         command: Some("thread.select".into()),
         thread_key: Some(key),
         status: Some(status),
@@ -527,7 +532,7 @@ pub(crate) fn collect_with(
         let by_id = sessions_by_key.iter().filter(|(key, session)| {
             match_rank(&key.0, &needle).is_some()
                 || match_rank(&session.id.0, &needle).is_some()
-                || match_rank(display_title(session), &needle).is_some()
+                || match_rank(title(key), &needle).is_some()
         }).map(|(key, _)| key.clone());
         let by_text = results.metadata.iter().chain(&results.messages)
             .map(|hit| ThreadKey::of(&sessions[hit.session]));
@@ -561,6 +566,7 @@ mod tests {
             id: SessionId(id.to_string()),
             agent: AgentKind::Codex,
             title: Some(title.to_string()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

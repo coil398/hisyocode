@@ -496,6 +496,10 @@ impl Sidebar {
         self.persist_or_enqueue(Some(&undos), ops);
     }
 
+    pub(super) fn persist_title_change(&mut self, undo: Undo) {
+        self.persist_undos(vec![undo], Vec::new());
+    }
+
     pub(crate) fn persist_now(&mut self) {
         self.persist_or_enqueue(None, Vec::new());
     }
@@ -560,6 +564,7 @@ mod tests {
             id: SessionId(id.to_string()),
             agent: AgentKind::Codex,
             title: Some(title.to_string()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

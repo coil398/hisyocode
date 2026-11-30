@@ -30,6 +30,8 @@ pub struct Session {
     pub id: SessionId,
     pub agent: AgentKind,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_from_provider: bool,
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<crate::agent::location::Location>,
@@ -361,6 +363,7 @@ pub fn from_agent(agent: &Agent) -> Session {
         id: session_id(agent),
         agent: agent_kind(&agent.runtime),
         title: nonempty(&agent.name),
+        title_from_provider: agent.title_from_provider,
         cwd: nonempty(&agent.cwd).map(PathBuf::from),
         location: crate::agent::location::unc_linux(&agent.path)
             .map(|(distro, _)| crate::agent::location::Location::Wsl { distro }),

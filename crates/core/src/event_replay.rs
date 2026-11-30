@@ -180,7 +180,17 @@ pub fn replay_with_supervisor(
     let process_started_seq = events.iter().rfind(|event| matches!(event.event, AgentEvent::Started { .. }))
         .map(|event| event.seq);
     finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true);
+    apply_native_title(base, thread_id, &mut session);
     Ok(session)
+}
+
+fn apply_native_title(base: &Path, thread_id: &str, session: &mut Session) {
+    if session.id.0 != thread_id {
+        if let Some(title) = crate::provider_titles::owned_title(base, session) {
+            session.title = Some(title);
+            session.title_from_provider = true;
+        }
+    }
 }
 
 fn finish_replay(
@@ -450,6 +460,7 @@ impl ReplayState {
                 id: SessionId(thread_id.to_owned()),
                 agent: meta.map(|m| agent_kind(&m.agent)).unwrap_or(AgentKind::Other("unknown".into())),
                 title: meta.and_then(|m| m.title.clone()),
+                title_from_provider: false,
                 cwd: meta.and_then(|m| m.cwd.as_ref().map(PathBuf::from)),
                 location: meta.and_then(|m| m.location.clone()).or_else(|| {
                     let (distro, _) = location::unc_linux(meta?.cwd.as_deref()?)?;
@@ -497,6 +508,7 @@ impl ReplayState {
     }
 
     fn into_session(mut self) -> Session {
+        self.session.title_from_provider = self.provider_named();
         if let Some(native) = self.native {
             self.session.id.0 = native;
         }
@@ -520,12 +532,17 @@ impl ReplayState {
         }
     }
 
+    fn provider_named(&self) -> bool {
+        self.title_from_event && (self.session.title_from_provider || self.session.title != self.prompt_title)
+    }
+
     fn header(&self) -> Session {
         let session = &self.session;
         Session {
             id: self.native.as_ref().map_or_else(|| session.id.clone(), |id| SessionId(id.clone())),
             agent: session.agent.clone(),
             title: session.title.clone(),
+            title_from_provider: self.provider_named(),
             cwd: session.cwd.clone(),
             location: session.location.clone(),
             git: session.git.clone(),
@@ -619,7 +636,7 @@ impl ReplayState {
             title_from_event, prompt_title, model_from_event, hook_runs, hook_preamble, cache_compacting, ..
         } = self;
         let Session {
-            agent, title, model: ModelSelection { model, .. }, started_at, updated_at, context,
+            agent, title, title_from_provider, model: ModelSelection { model, .. }, started_at, updated_at, context,
             context_updated_at, turns, usage: total_usage, ..
         } = session;
         let is_claude = *agent == AgentKind::Claude;
@@ -657,9 +674,15 @@ impl ReplayState {
                 }
             }
             AgentEvent::Title { title: next } => {
-                if !next.trim().is_empty() {
-                    *title = Some(next.clone());
+                let suitable = if *agent == AgentKind::OpenCode {
+                    crate::provider_titles::opencode_title(next)
+                } else {
+                    crate::provider_titles::usable(next)
+                };
+                if let Some(next) = suitable {
+                    *title = Some(next.to_owned());
                     *title_from_event = true;
+                    *title_from_provider = prompt_title.is_some();
                 }
             }
             AgentEvent::TurnStarted { turn_id } => {
@@ -823,7 +846,9 @@ impl ReplayState {
                 if is_claude && last_started.is_none() {
                     *legacy_claude_turn = Some(pos);
                 }
-                if prompt_title.is_none() && matches!(kind, ItemKind::UserMessage) {
+                if prompt_title.is_none() && matches!(kind, ItemKind::UserMessage)
+                    && crate::scan::injected_user_turn(text).is_none()
+                {
                     *prompt_title = crate::titles::from_prompt(text);
                     if title.is_none() {
                         title.clone_from(prompt_title);
@@ -2662,6 +2687,7 @@ mod tests {
             id: SessionId("h-1".into()),
             agent: AgentKind::Codex,
             title: Some("作業".into()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

@@ -4817,17 +4817,8 @@ impl RootView {
     }
 
     fn retitle_thread(&mut self) -> Result<(), String> {
-        let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
-        let thread_id = self
-            .live
-            .find_thread(&session.id.0)
-            .ok_or_else(|| "起動中のセッションだけで使える".to_string())?;
-        let instructions = hisyocode_core::titles::load_instructions(&hisyocode_core::sys::home_dir());
-        let full = self.owned_history_for(session);
-        let prompt = hisyocode_core::titles::request_prompt(full.as_ref().unwrap_or(session), &instructions);
-        self.live.send_to(&thread_id, &prompt)?;
-        self.last_copied = Some("タイトルの再生成を依頼した".into());
-        self.fill.note("タイトルの再生成を依頼した");
+        let key = self.selected_key().ok_or_else(|| "未選択".to_owned())?;
+        self.request_thread_title(&key)?;
         self.palette.close();
         Ok(())
     }
@@ -4848,8 +4839,8 @@ impl RootView {
         let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?.clone();
         let key = hisyocode_core::threads::ThreadKey::of(&session);
         let now = self.sidebar.now_ms.max(1);
-        let _ = self.sidebar.store.set_title(key, &title, now);
-        self.sidebar.persist_now();
+        let undo = self.sidebar.store.set_title(key, &title, now);
+        self.sidebar.persist_title_change(undo);
         if let Some(thread_id) = self.live.find_thread(&session.id.0) {
             if let Err(err) = self.live.set_thread_name(&thread_id, &title) {
                 // Codex 以外は公式の改名が無いので、ローカルの題だけ残す
@@ -5577,7 +5568,11 @@ impl RootView {
     }
 
     fn presented_title<'a>(&'a self, session: &'a Session) -> &'a str {
-        if let Some(title) = session.title.as_deref().filter(|title| !title.trim().is_empty()) {
+        let key = ThreadKey::of(session);
+        let meta = self.sidebar.store.threads.get(&key);
+        let named_summary = self.list.index_of(&key).and_then(|index| self.list.sessions.get(index))
+            .filter(|session| session.title_from_provider);
+        if let Some(title) = hisyocode_core::titles::preferred(named_summary.unwrap_or(session), meta).filter(|title| !title.trim().is_empty()) {
             return title;
         }
         self.live.thread_info(&session.id.0).and_then(|info| info.prompt_title.as_deref())
@@ -8464,6 +8459,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     cx.notify();
                 }
                 root.poll_owned_list(cx);
+                root.drive_thread_titles(cx);
                 root.reconnect_selected_acp(cx);
                 root.refresh_detail(cx);
                 if root.finish_thread_controls() {
@@ -10860,6 +10856,7 @@ mod tests {
             id: SessionId(id.to_string()),
             agent: AgentKind::Codex,
             title: Some(title.to_string()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

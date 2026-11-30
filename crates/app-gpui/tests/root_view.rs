@@ -330,6 +330,7 @@ fn fixture_session_with_items(
         id: SessionId(id.to_string()),
         agent,
         title: Some(title.to_string()),
+        title_from_provider: false,
         cwd: Some(PathBuf::from("/tmp/proj")),
         location: None,
         git: None,

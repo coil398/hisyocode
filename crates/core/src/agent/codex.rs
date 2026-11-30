@@ -471,6 +471,10 @@ fn start_live(
         model: native_id.model.clone(),
     });
 
+    if let Some(title) = native_id.name {
+        let _ = events.send(AgentEvent::Title { title });
+    }
+
     let state = Arc::new(Mutex::new(LiveState {
         native_id: Some(native_id.id),
         current_turn: None,
@@ -513,6 +517,7 @@ fn start_live(
 struct OpenedThread {
     id: String,
     model: String,
+    name: Option<String>,
 }
 
 pub(crate) fn handshake(rpc: &RpcClient) -> Result<(), AgentError> {
@@ -549,6 +554,7 @@ fn parse_thread_open(result: &Value) -> Result<OpenedThread, AgentError> {
     Ok(OpenedThread {
         id: id.to_string(),
         model,
+        name: thread["name"].as_str().and_then(crate::provider_titles::usable).map(str::to_owned),
     })
 }
 
@@ -1579,7 +1585,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn native_codex_command(args: Vec<String>) -> (String, Vec<String>) {
+pub(crate) fn native_codex_command(args: Vec<String>) -> (String, Vec<String>) {
     #[cfg(windows)]
     if let Some((path, mut prefix)) = crate::provider_login::native_cli("codex") {
         prefix.extend(args);

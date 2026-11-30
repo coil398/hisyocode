@@ -395,18 +395,15 @@ impl Supervisor {
 
     fn record_prompt_title(&self, thread_id: &ThreadId, text: &str) {
         let Some(title) = crate::titles::from_prompt(text) else { return };
-        let provider = {
-            let mut guard = self.lock();
-            let Some(session) = guard.sessions.iter_mut().find(|session| {
-                &session.thread_id == thread_id
-                    && session.prompt_title.is_none()
-                    && session.params.resume_native_id.is_none()
-                    && session.params.fork_from_native_id.is_none()
-            }) else { return };
-            session.prompt_title = Some(title.clone());
-            session.provider.clone()
-        };
-        deliver(&self.inner, thread_id, &provider, AgentEvent::Title { title });
+        let mut guard = self.lock();
+        if let Some(session) = guard.sessions.iter_mut().find(|session| {
+            &session.thread_id == thread_id
+                && session.prompt_title.is_none()
+                && session.params.resume_native_id.is_none()
+                && session.params.fork_from_native_id.is_none()
+        }) {
+            session.prompt_title = Some(title);
+        }
     }
 
     pub fn set_goal(&self, thread_id: &ThreadId, objective: &str) -> Result<(), AgentError> {

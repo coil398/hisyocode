@@ -47,8 +47,8 @@ pub struct Features {
     /// 既定オフ。worktree を自動では作らない。
     #[serde(default)]
     pub auto_worktree: bool,
-    /// 既定オフ。タイトル自動生成。
-    #[serde(default)]
+    /// 既定オン。タイトル自動生成。
+    #[serde(default = "on")]
     pub auto_title: bool,
     /// 既定オフ。PR 自動リンク。
     #[serde(default)]
@@ -104,7 +104,7 @@ mod tests {
         assert!(f.whip);
         assert_eq!(f.whip_daily_cap, 12);
         assert!(!f.auto_worktree);
-        assert!(!f.auto_title);
+        assert!(f.auto_title);
         assert!(!f.auto_pr_link);
         assert!(!f.suggest_prompts);
         assert!(f.auto_settle);
@@ -143,7 +143,7 @@ impl Default for Features {
             token_cap: 0,
             whip_daily_cap: 12,
             auto_worktree: false,
-            auto_title: false,
+            auto_title: true,
             auto_pr_link: false,
             suggest_prompts: false,
             auto_settle: true,

@@ -717,6 +717,7 @@ mod tests {
             id: SessionId("s1".into()),
             agent: AgentKind::Other("test".into()),
             title: None,
+            title_from_provider: false,
             cwd,
             location: None,
             git: None,

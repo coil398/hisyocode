@@ -84,8 +84,14 @@ impl RootView {
             } else {
                 ("thread.neverSettle", "自動完了しない")
             });
+            if meta.is_none_or(|meta| meta.title.is_none())
+                && self.sidebar_session(key).is_some_and(|session| {
+                    !session.title_from_provider && hisyocode_core::titles::supported(&session.agent)
+                })
+            {
+                menu.primary.insert(2, ("thread.retitle", "タイトルを生成し直す"));
+            }
             menu.other.extend([
-                ("thread.retitle", "タイトルを再生成"),
                 ("thread.copyRef", "スレッド参照をコピー"),
                 ("thread.mention", "スレッドの参照を入力"),
             ]);
@@ -137,6 +143,7 @@ impl RootView {
         }
         self.last_error = None;
         match command {
+            "thread.retitle" => return self.request_thread_title(key),
             "thread.pin" => return self.sidebar.pin(&self.list.sessions, key),
             "thread.unpin" => return self.sidebar.unpin(&self.list.sessions, key),
             "thread.archive" => return self.sidebar.archive(&self.list.sessions, key),
@@ -591,7 +598,7 @@ mod tests {
         root.show_thread_context(target.clone(), gpui::point(px(20.), px(30.)));
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
-            "thread.markUnread", "thread.rename", "thread.pin", "thread.archive", "thread.fork", "thread.rollback", "thread.delete",
+            "thread.markUnread", "thread.rename", "thread.retitle", "thread.pin", "thread.archive", "thread.fork", "thread.rollback", "thread.delete",
         ]);
         root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
         assert!(root.unread.thread(&target));

@@ -72,11 +72,13 @@ fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqli
             "idle"
         };
         let task: String = row.get(2)?;
+        let title: String = row.get(1)?;
         agents.push(Agent {
             id: format!("agy:{id}"),
             session_id: id,
             runtime: "agy".into(),
-            name: row.get(1)?,
+            title_from_provider: super::super::provider_titles::usable(&title).is_some(),
+            name: title,
             slug: super::basename(&cwd).unwrap_or_default(),
             status: status.into(),
             started_at,
