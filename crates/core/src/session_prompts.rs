@@ -1027,10 +1027,12 @@ mod tests {
     }
 
     fn sources(rows: &[Instruction], root: &Path) -> Vec<String> {
+        let root = fs::canonicalize(root).unwrap();
         rows.iter()
             .map(|row| {
-                Path::new(&row.source)
-                    .strip_prefix(root)
+                fs::canonicalize(&row.source)
+                    .unwrap()
+                    .strip_prefix(&root)
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/")

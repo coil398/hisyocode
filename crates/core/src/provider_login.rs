@@ -187,7 +187,7 @@ mod tests {
             std::fs::write(path.join("node.exe"), []).unwrap();
             std::fs::write(path.join("index.js"), []).unwrap();
         }
-        let actual = dir.path().join("versions/2026.11.2-07-08-09-a2");
+        let actual = dir.path().join("versions").join("2026.11.2-07-08-09-a2");
         for launcher in [&shim, &ps1] {
             assert_eq!(cursor_native_target(launcher), Some((
                 actual.join("node.exe"), vec![actual.join("index.js").to_string_lossy().into_owned()],

@@ -601,6 +601,7 @@ mod tests {
         let dir = tempfile::Builder::new().prefix(name).tempdir().unwrap();
         let project = ProjectDirectory::new(dir.path(), Location::Native).unwrap();
         git(&project, &["init", "-q", "-b", "main"]).unwrap();
+        git(&project, &["config", "core.autocrlf", "false"]).unwrap();
         (dir, project)
     }
 
@@ -658,9 +659,10 @@ mod tests {
         std::fs::remove_file(repo.cwd.join("delete.txt")).unwrap();
         std::fs::write(repo.cwd.join("untracked.txt"), "new\n").unwrap();
 
+        let root = branches(&repo).unwrap().unwrap().root;
         let diff = refresh(&repo, true, &[]).unwrap().unwrap().diff.unwrap().unwrap();
         assert_eq!(diff.files.len(), 3, "{:?}", diff.files);
-        assert_eq!(diff.watch, HashSet::from([repo.cwd.clone(), repo.cwd.join(".git")]));
+        assert_eq!(diff.watch, HashSet::from([root.clone(), root.join(".git")]));
         assert!(diff.files[0].deleted);
         assert_eq!(diff.files[0].removed, 1);
         let change = &diff.files[1];
