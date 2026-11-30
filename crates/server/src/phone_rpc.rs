@@ -24,6 +24,7 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.interrupt",
     "phone.read",
     "phone.push",
+    "phone.webPush",
     "phone.queueRemove",
     "phone.queueNow",
     "phone.revoke",
@@ -35,7 +36,12 @@ pub(crate) struct Phone {
     scanned: Option<Instant>,
     titles: GeneratedTitles,
     queue: VecDeque<Queued>,
-    notices: Option<HashMap<String, String>>,
+    notices: Option<HashMap<String, NoticeState>>,
+}
+
+struct NoticeState {
+    stamp: Option<String>,
+    unread: bool,
 }
 
 struct Queued {
@@ -573,9 +579,12 @@ impl Phone {
         let Some(home) = backend.phone_home() else {
             return Vec::new();
         };
-        let push = crate::phone_push::configured(&home)
-            && crate::phone_auth::list(&home)
-                .is_ok_and(|devices| devices.iter().any(|device| device.push_token.is_some()));
+        let apns = crate::phone_push::configured(&home);
+        let push = crate::phone_auth::list(&home).is_ok_and(|devices| {
+            devices
+                .iter()
+                .any(|device| device.web_push.is_some() || (apns && device.push_token.is_some()))
+        });
         if !push {
             self.notices = None;
         }
@@ -620,7 +629,7 @@ impl Phone {
         if !push {
             return Vec::new();
         }
-        let reads = ThreadReads::default();
+        let reads = ThreadReads::load(&home);
         let mut current = HashMap::new();
         let mut notices = Vec::new();
         for session in &self.sessions {
@@ -628,26 +637,33 @@ impl Phone {
             if hidden(&meta, &ThreadKey(row.key.clone())) {
                 continue;
             }
-            if let Some(stamp) = row.notice {
-                if self
-                    .notices
-                    .as_ref()
-                    .is_some_and(|previous| previous.get(&row.key) != Some(&stamp))
-                    && (previously_seen(&self.notices, &row.key)
-                        || row
-                            .updated_at
-                            .is_some_and(|at| backend.now_ms().saturating_sub(at) <= 10_000))
+            let state = NoticeState {
+                stamp: row.notice,
+                unread: row.unread,
+            };
+            if let Some(previous) = &self.notices {
+                let prior = previous.get(&row.key);
+                let recent = row.updated_at
+                    .is_some_and(|at| backend.now_ms().saturating_sub(at) <= 10_000);
+                let status = if state.stamp.is_some()
+                    && state.stamp.as_ref() != prior.and_then(|prior| prior.stamp.as_ref())
                 {
+                    Some(row.status)
+                } else if state.unread && prior.is_none_or(|prior| !prior.unread) {
+                    Some("unread")
+                } else {
+                    None
+                };
+                if let Some(status) = status.filter(|_| prior.is_some() || recent) {
                     notices.push(crate::phone_push::Notice {
                         key: row.key.clone(),
+                        thread_id: row.thread_id,
                         title: row.title,
-                        status: row.status,
+                        status,
                     });
                 }
-                current.insert(row.key, stamp);
-            } else {
-                current.insert(row.key, String::new());
             }
+            current.insert(row.key, state);
         }
         self.notices = Some(current);
         notices
@@ -687,12 +703,6 @@ impl GeneratedTitles {
             .title
             .as_deref()
     }
-}
-
-fn previously_seen(previous: &Option<HashMap<String, String>>, key: &str) -> bool {
-    previous
-        .as_ref()
-        .is_some_and(|previous| previous.contains_key(key))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
@@ -1315,6 +1325,49 @@ mod tests {
                 body,
             },
         )
+    }
+
+    #[test]
+    fn web_push_uses_phone_notice_transitions_without_apns() {
+        let home = tempfile::tempdir().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into()).unwrap();
+        crate::web_push::register(
+            home.path(), &paired.device_id,
+            &json!({ "subscription": crate::web_push::test_subscription() }),
+        ).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let mut row = session();
+        row.pending_approvals.clear();
+        row.turns[0].status = TurnStatus::Running;
+        let key = ThreadKey::of(&row);
+        backend.insert_session(row);
+        let mut phone = Phone::default();
+        assert!(phone.tick(&mut backend).is_empty());
+
+        let mut reads = ThreadReads::default();
+        reads.0.entry(key.clone()).or_default().observed = Some((704, 9));
+        reads.save(home.path()).unwrap();
+        let unread = phone.tick(&mut backend);
+        assert_eq!(unread.len(), 1);
+        assert_eq!((unread[0].status, &unread[0].key), ("unread", &key.0));
+        assert!(phone.tick(&mut backend).is_empty());
+
+        let approval = session();
+        phone.sessions = vec![approval.clone()];
+        let waiting = phone.tick(&mut backend);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].status, "waitingApproval");
+        assert!(phone.tick(&mut backend).is_empty());
+
+        let mut completed = approval;
+        completed.pending_approvals.clear();
+        completed.turns[0].status = TurnStatus::Completed;
+        phone.sessions = vec![completed];
+        let notices = phone.tick(&mut backend);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].status, "completed");
+        assert!(phone.tick(&mut backend).is_empty());
     }
 
     #[test]

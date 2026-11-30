@@ -362,7 +362,11 @@ where
                 if request.uri().query().is_some() {
                     return Err(reject(StatusCode::BAD_REQUEST, BAD_REQUEST));
                 }
-                let token = bearer(request).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
+                let header = |name: &str| request.headers().get(name).and_then(|value| value.to_str().ok());
+                let token = bearer(request).or_else(|| {
+                    crate::phone_web::secure_origin(header("origin"), header("host"), header("sec-fetch-site"))?;
+                    crate::phone_web::token(header("cookie")?)
+                }).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
                 if phone_device(&lock(&shared_for_auth), token).is_none() {
                     return Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED));
                 }
@@ -389,7 +393,7 @@ where
             Ok(Message::Text(text)) => {
                 let scope = token_scope.borrow().unwrap_or(TokenScope::Read);
                 let response = match phone_token.as_deref() {
-                    Some(token) => phone_response(&mut lock(&shared), token, text.as_bytes()),
+                    Some(token) => phone_response(&mut lock(&shared), token, text.as_bytes(), false),
                     None => on_text(text.as_str(), &shared, scope),
                 };
                 if !send_response(&mut socket, &response) || response.error.as_deref() == Some(UNAUTHORIZED) {
@@ -458,7 +462,12 @@ fn phone_device<I, B: Backend>(shared: &Shared<I, B>, token: &str) -> Option<Str
     crate::phone_auth::authenticate(&shared.loopback.backend.phone_home()?, token)
 }
 
-fn phone_response<I, B: Backend>(shared: &mut Shared<I, B>, token: &str, bytes: &[u8]) -> RpcResponse {
+fn phone_response<I, B: Backend>(
+    shared: &mut Shared<I, B>,
+    token: &str,
+    bytes: &[u8],
+    secure_web: bool,
+) -> RpcResponse {
     let Ok(request) = serde_json::from_slice::<RpcRequest>(bytes) else {
         return crate::invalid_request();
     };
@@ -466,7 +475,22 @@ fn phone_response<I, B: Backend>(shared: &mut Shared<I, B>, token: &str, bytes: 
         return crate::fail(request.id, UNAUTHORIZED);
     };
     let home = shared.loopback.backend.phone_home().expect("phone device home");
-    shared.phone.call(&mut shared.loopback, &home, &device_id, request)
+    let result = match request.method.as_str() {
+        "phone.webPushStatus" if secure_web => crate::web_push::status(&home, &device_id),
+        "phone.webPush" if secure_web => crate::web_push::register(&home, &device_id, &request.body),
+        "phone.webPushStatus" | "phone.webPush" => return crate::fail(request.id, UNAUTHORIZED),
+        _ => return shared.phone.call(&mut shared.loopback, &home, &device_id, request),
+    };
+    match result {
+        Ok(value) => crate::json_ok(request.id, value),
+        Err(error) => crate::fail(request.id, error),
+    }
+}
+
+fn web_origin(request: &HttpRequest) -> Option<bool> {
+    crate::phone_web::secure_origin(
+        request.header("origin"), request.header("host"), request.header("sec-fetch-site"),
+    )
 }
 
 fn handle_plain_http<I, B>(
@@ -485,15 +509,31 @@ fn handle_plain_http<I, B>(
     }
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/phone") => {
-            let token = request.header("authorization").and_then(|value| value.strip_prefix("Bearer ")).unwrap_or("");
-            let response = phone_response(&mut lock(shared), token, &request.body);
+            let browser = web_origin(request).and_then(|secure| {
+                Some((crate::phone_web::token(request.header("cookie")?)?, secure))
+            });
+            let (token, secure_web) = request.header("authorization")
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .map(|token| (token, false))
+                .or(browser)
+                .unwrap_or_default();
+            let response = phone_response(&mut lock(shared), token, &request.body, secure_web);
             let status = if response.error.as_deref() == Some(UNAUTHORIZED) { 401 } else { 200 };
             if let Ok(body) = serde_json::to_vec(&response) {
-                let _ = http::write_response(stream, status, if status == 401 { UNAUTHORIZED } else { "ok" }, JSON, &body);
+                let _ = http::write_response_headers(stream, status, if status == 401 { UNAUTHORIZED } else { "ok" }, JSON,
+                    &[("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")], &body);
             }
         }
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
-        ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request),
+        ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request, None),
+        ("POST", PAIR_PATH) if request.header(SCOPE_HEADER) == Some("phone") => {
+            if let Some(secure) = web_origin(request) {
+                handle_http_pair(stream, peer, shared, request, Some(secure));
+            } else {
+                let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+            }
+        }
+        ("GET", path) if crate::phone_web::serve(stream, path) => {}
         _ => {
             let _ = http::write_response(stream, 404, "not found", JSON, br#"{"error":"not found"}"#);
         }
@@ -505,6 +545,7 @@ fn handle_http_pair<I, B>(
     peer: IpAddr,
     shared: &Mutex<Shared<I, B>>,
     request: &HttpRequest,
+    browser_secure: Option<bool>,
 ) where
     I: Issuer,
     B: Backend,
@@ -552,8 +593,16 @@ fn handle_http_pair<I, B>(
         }
         match crate::phone_auth::issue(&home, name, hisyocode_core::sys::host_name()) {
             Ok(paired) => {
-                if let Ok(body) = serde_json::to_vec(&paired) {
-                    let _ = http::write_response(stream, 200, "ok", JSON, &body);
+                if let Some(secure) = browser_secure {
+                    let cookie = crate::phone_web::cookie(&paired.token, secure);
+                    let body = serde_json::json!({
+                        "deviceId": paired.device_id, "computerName": paired.computer_name,
+                    });
+                    let _ = http::write_response_headers(stream, 200, "ok", JSON,
+                        &[("Cache-Control", "no-store"), ("Set-Cookie", &cookie)], body.to_string().as_bytes());
+                } else if let Ok(body) = serde_json::to_vec(&paired) {
+                    let _ = http::write_response_headers(stream, 200, "ok", JSON,
+                        &[("Cache-Control", "no-store")], &body);
                 }
             }
             Err(error) => {
@@ -1685,6 +1734,191 @@ mod tests {
         assert_eq!(http_list(port, token).0, 401);
         assert!(matches!(dial(port, "/phone", headers()),
             Err(tungstenite::Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn webapp_serves_anonymous_shell_and_requires_device_auth_for_rpc() {
+        let (server, _) = started();
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::new();
+        for (path, mime, prefix) in [
+            ("/", "text/html", &b"<!doctype html>"[..]),
+            ("/webapp/app.js", "text/javascript", &b"const "[..]),
+            ("/webapp/app.css", "text/css", &b":root"[..]),
+            ("/webapp/manifest.webmanifest", "application/manifest+json", &b"{"[..]),
+            ("/webapp/icon-192.png", "image/png", &b"\x89PNG"[..]),
+            ("/webapp/icon-512.png", "image/png", &b"\x89PNG"[..]),
+            ("/webapp/sw.js", "text/javascript", &b"const CACHE = \"hisyocode-shell-"[..]),
+        ] {
+            let reply = client.get(format!("{origin}{path}")).send().unwrap();
+            assert_eq!(reply.status(), 200, "{path}");
+            assert!(reply.headers()["content-type"].to_str().unwrap().starts_with(mime));
+            assert!(!reply.headers().contains_key("access-control-allow-origin"));
+            if path == "/webapp/sw.js" {
+                assert_eq!(reply.headers()["service-worker-allowed"], "/");
+            }
+            assert!(reply.bytes().unwrap().starts_with(prefix), "{path}");
+        }
+        let body = frame("list", "phone.list", serde_json::json!({}));
+        let reply = client.post(format!("{origin}/phone")).body(body).send().unwrap();
+        assert_eq!(reply.status(), 401);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert!(dial(server.local_addr().port(), "/phone", None).is_err());
+    }
+
+    #[test]
+    fn webapp_pairs_with_a_cookie_and_checks_origin_and_revocation() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let (server, _) = started_with(backend);
+        let addr = server.local_addr();
+        let base = format!("http://{addr}");
+        let https_origin = "https://pc.example.ts.net";
+        let client = reqwest::blocking::Client::new();
+        let ticket = server.relay_claimer().issue_share_ticket();
+        let pair = |origin, site| client.post(format!("{base}/pair"))
+            .header("origin", origin)
+            .header("sec-fetch-site", site)
+            .header(PAIR_HEADER, &ticket)
+            .header(SCOPE_HEADER, "phone")
+            .header("x-hisyocode-device-name", "Safari")
+            .send().unwrap();
+        assert_eq!(pair("https://other.test", "cross-site").status(), 401);
+        let paired = pair(https_origin, "same-origin");
+        assert_eq!(paired.status(), 200);
+        let cookie = paired.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly; SameSite=Strict"));
+        assert!(cookie.ends_with("; Secure"));
+        let token = cookie.split(';').next().unwrap().to_owned();
+        let data: serde_json::Value = serde_json::from_str(&paired.text().unwrap()).unwrap();
+        assert!(data.get("token").is_none());
+        assert_eq!(pair(https_origin, "same-origin").status(), 401);
+        let rpc = |origin: &str, site, method| client.post(format!("{base}/phone"))
+            .header("origin", origin)
+            .header("sec-fetch-site", site)
+            .header("cookie", &token)
+            .body(frame("web", method, serde_json::json!({})))
+            .send().unwrap();
+        assert_eq!(rpc("https://other.test", "cross-site", "phone.list").status(), 401);
+        assert_eq!(rpc("https://other.pc.example.ts.net", "same-site", "phone.list").status(), 401);
+        assert_eq!(rpc(&base, "same-origin", "phone.webPushStatus").status(), 401);
+        assert_eq!(rpc(https_origin, "same-origin", "phone.webPushStatus").status(), 200);
+        assert!(rpc(&base, "same-origin", "phone.list").text().unwrap().contains("Web thread"));
+        let open = |origin: &str, site: &str| {
+            let mut request = format!("ws://{addr}/phone").into_client_request().unwrap();
+            request.headers_mut().insert("origin", header_value(origin));
+            request.headers_mut().insert("cookie", header_value(&token));
+            request.headers_mut().insert("sec-fetch-site", header_value(site));
+            tungstenite::connect(request)
+        };
+        assert!(open("https://other.test", "cross-site").is_err());
+        let (mut socket, _) = open(&base, "same-origin").unwrap();
+        let list = frame("web", "phone.list", serde_json::json!({}));
+        socket.send(Message::text(list.clone())).unwrap();
+        assert!(socket.read().unwrap().to_text().unwrap().contains("Web thread"));
+        crate::phone_auth::revoke(home.path(), data["deviceId"].as_str().unwrap()).unwrap();
+        socket.send(Message::text(list)).unwrap();
+        assert!(socket.read().unwrap().to_text().unwrap().contains(UNAUTHORIZED));
+        assert_eq!(rpc(&base, "same-origin", "phone.list").status(), 401);
+    }
+
+    #[test]
+    fn webapp_push_registration_persists_and_can_be_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut backend = MemoryBackend::new();
+            backend.phone_home = Some(home.path().to_path_buf());
+            started_with(backend).0
+        };
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into()).unwrap();
+        let client = reqwest::blocking::Client::new();
+        let rpc = |server: &Server<OsIssuer, MemoryBackend>, method, value: serde_json::Value| {
+            let base = format!("http://{}", server.local_addr());
+            let response = client.post(format!("{base}/phone"))
+                .header("origin", "https://pc.example.ts.net")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", format!("hisyocode_web={}", paired.token))
+                .body(frame("web", method, value))
+                .send().unwrap();
+            let status = response.status().as_u16();
+            let json: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            (status, json)
+        };
+        let mut server = start();
+        let initial = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
+        assert_eq!(initial.0, 200);
+        assert_eq!(initial.1["body"]["registered"], false);
+        let subscription = crate::web_push::test_subscription();
+        let registered = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": subscription }));
+        assert_eq!(registered.1["body"]["ok"], true);
+        let mut unrelated = subscription.clone();
+        unrelated["endpoint"] = "https://web.push.apple.com.example.net/private".into();
+        let denied = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": unrelated }));
+        assert_eq!(denied.1["error"], "通知の登録に失敗");
+        server.shutdown();
+
+        let server = start();
+        let current = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
+        assert_eq!(current.1["body"]["publicKey"], initial.1["body"]["publicKey"]);
+        assert_eq!(current.1["body"]["registered"], true);
+        let removed = rpc(&server, "phone.webPush", serde_json::json!({ "subscription": null }));
+        assert_eq!(removed.1["body"]["ok"], true);
+        assert!(crate::phone_auth::list(home.path()).unwrap()[0].web_push.is_none());
+        let current = rpc(&server, "phone.webPushStatus", serde_json::json!({}));
+        assert_eq!(current.1["body"]["registered"], false);
+    }
+
+    #[test]
+    fn webapp_can_send_and_decide_approvals_over_lan_http() {
+        use hisyocode_core::session::{ApprovalKind, ApprovalRequest};
+        let home = tempfile::tempdir().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into()).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let mut composer = fixture_session("send", "送信する会話", AgentKind::Codex);
+        composer.cwd = Some("project".into());
+        backend.insert_session(composer);
+        let mut pending = fixture_session("review", "承認する会話", AgentKind::Codex);
+        pending.cwd = Some("project".into());
+        for id in ["safe-a", "safe-b"] {
+            pending.pending_approvals.push(ApprovalRequest {
+                kind: ApprovalKind::Command,
+                detail: "テストの承認".into(),
+                requested_at: None,
+                call_id: id.into(),
+            });
+        }
+        backend.insert_session(pending);
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::new();
+        let rpc = |method, payload| {
+            let response = client.post(format!("{origin}/phone"))
+                .header("origin", &origin)
+                .header("cookie", format!("hisyocode_web={}", paired.token))
+                .body(frame("web", method, payload))
+                .send().unwrap();
+            assert_eq!(response.status(), 200);
+            let reply: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            assert!(reply["error"].is_null(), "{reply}");
+            reply
+        };
+        let detail = rpc("phone.detail", serde_json::json!({ "key": "codex/review" }));
+        assert_eq!(detail["body"]["approvals"].as_array().unwrap().len(), 2);
+        for (id, allow) in [("safe-a", true), ("safe-b", false)] {
+            rpc("phone.approve", serde_json::json!({ "key": "codex/review", "id": id, "allow": allow }));
+        }
+        let sent = rpc("phone.send", serde_json::json!({
+            "key": "codex/send", "parts": [{ "type": "text", "text": "テスト送信" }], "options": {},
+        }));
+        assert_eq!(sent["body"]["queued"], false);
+        server.with_backend(|backend| {
+            assert_eq!(backend.recorded_sends()[0].text, "テスト送信");
+            let decisions = backend.recorded_decides().iter().map(|item| item.action.as_str()).collect::<Vec<_>>();
+            assert_eq!(decisions, ["allow", "deny"]);
+        });
     }
 
     #[test]

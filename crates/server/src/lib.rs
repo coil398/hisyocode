@@ -19,6 +19,8 @@ pub mod pairing;
 pub mod phone_auth;
 mod phone_rpc;
 pub mod phone_push;
+mod phone_web;
+mod web_push;
 pub mod pending_rpc;
 pub mod workspace_rpc;
 pub mod ws;

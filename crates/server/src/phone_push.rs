@@ -98,6 +98,7 @@ fn sign(config: &Config, now: u64) -> Result<String, &'static str> {
 
 pub(crate) struct Notice {
     pub key: String,
+    pub thread_id: Option<String>,
     pub title: String,
     pub status: &'static str,
 }
@@ -105,6 +106,7 @@ pub(crate) struct Notice {
 #[derive(Default)]
 pub(crate) struct Sender {
     session: Option<PushSession>,
+    web: crate::web_push::Sender,
 }
 
 struct PushSession {
@@ -119,11 +121,12 @@ impl Sender {
         if notices.is_empty() {
             return;
         }
-        let Some(config) = load(home) else {
-            self.session = None;
+        let Ok(devices) = crate::phone_auth::list(home) else {
             return;
         };
-        let Ok(devices) = crate::phone_auth::list(home) else {
+        self.web.send(home, &devices, &notices, stop);
+        let Some(config) = load(home) else {
+            self.session = None;
             return;
         };
         let now = SystemTime::now()
@@ -172,7 +175,7 @@ impl Sender {
             let Some(token) = &device.push_token else {
                 continue;
             };
-            for notice in &notices {
+            for notice in notices.iter().filter(|notice| notice.status != "unread") {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }

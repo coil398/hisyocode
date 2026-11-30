@@ -1,5 +1,7 @@
 # iPhone 版 hisyocode
 
+iPhone のカメラで PC の「接続」の QR を読むと、Safari から使える[ウェブアプリ](../crates/core/secretary-agent/skills/guide/docs/usage.md#ウェブアプリ)が開く。
+
 ## Mac でビルド
 
 1. Xcode 16 以降 で `phone/HisyocodePhone.xcodeproj` を開く。

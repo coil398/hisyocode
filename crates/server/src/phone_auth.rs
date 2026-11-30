@@ -20,6 +20,8 @@ pub struct Device {
     digest: String,
     #[serde(default)]
     pub(crate) push_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) web_push: Option<crate::web_push::Subscription>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +77,7 @@ pub(crate) fn issue(home: &Path, name: String, computer_name: String) -> Result<
             name,
             digest: digest(&token),
             push_token: None,
+            web_push: None,
         });
     })?;
     Ok(Paired {
@@ -108,6 +111,33 @@ pub(crate) fn register_push(home: &Path, id: &str, token: Option<String>) -> Res
 
 pub fn revoke(home: &Path, id: &str) -> Result<(), String> {
     update(home, |devices| devices.retain(|device| device.id != id))
+}
+
+pub(crate) fn register_web_push(
+    home: &Path,
+    id: &str,
+    subscription: Option<crate::web_push::Subscription>,
+) -> Result<(), String> {
+    update(home, |devices| {
+        let device = devices.iter_mut().find(|device| device.id == id).ok_or("unauthorized")?;
+        device.web_push = subscription;
+        Ok(())
+    })?
+}
+
+pub(crate) fn clear_web_push_if_current(
+    home: &Path,
+    id: &str,
+    subscription: &crate::web_push::Subscription,
+) -> Result<(), String> {
+    update(home, |devices| {
+        if let Some(device) = devices
+            .iter_mut()
+            .find(|device| device.id == id && device.web_push.as_ref() == Some(subscription))
+        {
+            device.web_push = None;
+        }
+    })
 }
 
 pub(crate) fn clear_push_if_current(home: &Path, id: &str, token: &str) -> Result<(), String> {

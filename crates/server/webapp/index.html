@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6f8">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#17181c">
+  <title>hisyocode</title>
+  <link rel="manifest" href="/webapp/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/webapp/icon-192.png">
+  <link rel="icon" href="/webapp/icon-192.png">
+  <link rel="stylesheet" href="/webapp/app.css">
+  <script type="module" src="/webapp/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a id="back" class="back" href="/" aria-label="スレッド一覧に戻る" hidden>‹</a>
+    <img id="logo" class="logo" src="/webapp/icon-192.png" width="34" height="34" alt="">
+    <div class="heading">
+      <p id="context" class="muted" hidden></p>
+      <h1 id="title" tabindex="-1">hisyocode</h1>
+    </div>
+    <button id="alerts" type="button" hidden>通知</button>
+    <button id="show-diff" type="button" hidden>差分</button>
+  </header>
+  <p id="error" class="error" role="status" hidden></p>
+  <main>
+    <section id="pair" hidden>
+      <form id="pair-form" class="panel form">
+        <h2>PC をつなぐ</h2>
+        <label for="pair-link">共有 URL</label>
+        <input id="pair-link" type="url" placeholder="https://…" required autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="submit" class="primary">つなぐ</button>
+      </form>
+    </section>
+    <section id="list" aria-label="スレッド一覧" hidden></section>
+    <section id="conversation" aria-label="会話" hidden>
+      <div id="transcript" class="transcript">
+        <button id="older" type="button" hidden>前の会話を表示</button>
+        <div id="turns"></div>
+        <div id="approvals"></div>
+        <div id="queue"></div>
+      </div>
+      <form id="compose" class="composer" hidden>
+        <textarea id="prompt" rows="2" placeholder="メッセージ" aria-label="メッセージ"></textarea>
+        <div class="composer-actions">
+          <button type="button" id="photo-button" hidden>写真</button>
+          <input type="file" id="photos" accept="image/*" multiple hidden>
+          <button type="button" id="choose-model" hidden>モデル</button>
+          <span class="spacer"></span>
+          <button type="button" id="interrupt" hidden>停止</button>
+          <button type="button" id="send-now" hidden>今すぐ送る</button>
+          <button type="submit" id="send" class="primary">送信</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <dialog id="diff">
+    <div class="dialog-heading"><h2>差分</h2><button type="button" data-close>閉じる</button></div>
+    <div id="diff-files" class="dialog-body"></div>
+  </dialog>
+  <dialog id="model">
+    <div class="dialog-heading"><h2 id="model-title">モデル</h2><button type="button" data-close>閉じる</button></div>
+    <form id="model-form" class="dialog-body form">
+      <label id="provider-label" hidden>エージェント<select id="provider"></select></label>
+      <label>モデル<select id="model-name"></select></label>
+      <label id="effort-label" hidden>思考量<select id="effort"></select></label>
+      <label id="initial-label" hidden>メッセージ<textarea id="initial-prompt" rows="4"></textarea></label>
+      <p id="model-error" class="error" role="status" hidden></p>
+      <button type="submit" id="model-submit" class="primary"></button>
+    </form>
+  </dialog>
+  <dialog id="notifications">
+    <div class="dialog-heading"><h2>通知</h2><button type="button" data-close>閉じる</button></div>
+    <div class="dialog-body form">
+      <p id="push-error" class="error" role="status" hidden></p>
+      <button id="push-toggle" type="button" class="primary"></button>
+    </div>
+  </dialog>
+</body>
+</html>
