@@ -5,11 +5,13 @@ use std::time::{Duration, Instant};
 use hisyocode_core::agent::{
     location::Location, ApprovalKind, SessionStatus, Supervisor, ThreadId, ThreadInfo,
 };
-use hisyocode_core::session::{Session, TurnItem};
+use hisyocode_core::session::{Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::threads::{MetaStore, Placement, ThreadKey};
 use hisyocode_core::ui_prefs::ThreadReads;
-use hisyocode_core::{project_git, project_meta};
+use hisyocode_core::{
+    account_profiles, checkpoint, mode_filter, project_files, project_git, project_meta,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -22,6 +24,8 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.send",
     "phone.approve",
     "phone.interrupt",
+    "phone.rename",
+    "phone.archive",
     "phone.read",
     "phone.push",
     "phone.webPush",
@@ -37,6 +41,13 @@ pub(crate) struct Phone {
     titles: GeneratedTitles,
     queue: VecDeque<Queued>,
     notices: Option<HashMap<String, NoticeState>>,
+    snapshots: HashMap<SessionId, TurnSnapshot>,
+}
+
+struct TurnSnapshot {
+    repo: PathBuf,
+    index: u32,
+    baseline: hisyocode_core::session::CheckpointRef,
 }
 
 struct NoticeState {
@@ -109,6 +120,8 @@ struct Detail {
 struct PhoneTurn {
     index: u32,
     items: Vec<Item>,
+    #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -144,13 +157,141 @@ struct DiffFile {
     patch: String,
 }
 
+#[derive(Serialize)]
+struct TurnDiffFile {
+    path: PathBuf,
+    added: Option<usize>,
+    removed: Option<usize>,
+    patch: Option<String>,
+}
+
 impl Phone {
+    fn begin_snapshot(
+        &self,
+        cwd: &Path,
+        location: &Location,
+        id: &SessionId,
+        index: u32,
+    ) -> Option<TurnSnapshot> {
+        let repo = snapshot_repo(cwd, location)?;
+        if self
+            .snapshots
+            .values()
+            .any(|snapshot| snapshot.repo == repo)
+        {
+            return None;
+        }
+        let started = Instant::now();
+        let baseline = checkpoint::save_safety(&repo, id);
+        log_snapshot(id, index, "start", baseline.is_ok(), started);
+        Some(TurnSnapshot {
+            repo,
+            index,
+            baseline: baseline.ok()?,
+        })
+    }
+
+    fn snapshot_for_delivery(
+        &self,
+        backend: &impl Backend,
+        session: &Session,
+        live: Option<&ThreadInfo>,
+        steer: bool,
+    ) -> Option<TurnSnapshot> {
+        if steer
+            || !(live.is_some_and(|row| !row.status.is_exited())
+                || resume_capabilities(backend, session).is_some())
+        {
+            return None;
+        }
+        self.begin_snapshot(
+            session.cwd.as_deref()?,
+            &session.location.clone().unwrap_or_default(),
+            &session.id,
+            session
+                .turns
+                .last()
+                .map_or(0, |turn| turn.index.saturating_add(1)),
+        )
+    }
+
+    fn record_snapshot(&mut self, id: SessionId, snapshot: Option<TurnSnapshot>, sent: bool) {
+        if let Some(snapshot) = snapshot.filter(|_| sent) {
+            self.snapshots.insert(id, snapshot);
+        }
+    }
+
+    fn finish_snapshots(&mut self) {
+        self.snapshots.retain(|id, snapshot| {
+            let Some(session) = self.sessions.iter().find(|session| session.id == *id) else {
+                return true;
+            };
+            let Some(turn) = session
+                .turns
+                .iter()
+                .find(|turn| turn.index == snapshot.index)
+            else {
+                return true;
+            };
+            if !matches!(
+                turn.status,
+                TurnStatus::Completed | TurnStatus::Interrupted | TurnStatus::Failed(_)
+            ) {
+                return true;
+            }
+            if let Some(started_at) = turn.started_at.filter(|_| {
+                session
+                    .turns
+                    .last()
+                    .is_some_and(|last| last.index == turn.index)
+            }) {
+                let overlapping = self
+                    .sessions
+                    .iter()
+                    .filter(|other| &other.id != id)
+                    .filter(|other| {
+                        other
+                            .cwd
+                            .as_ref()
+                            .is_some_and(|cwd| cwd.starts_with(&snapshot.repo))
+                    })
+                    .flat_map(|other| &other.turns)
+                    .any(|other| {
+                        other
+                            .started_at
+                            .is_some_and(|at| at <= turn.completed_at.unwrap_or(u64::MAX))
+                            && other
+                                .completed_at
+                                .map_or_else(|| other.status.is_active(), |at| at >= started_at)
+                    });
+                if overlapping {
+                    hisyocode_core::dlog::kv(
+                        "phone.turnDiff.capture",
+                        &[("thread", &id.0), ("result", "overlap")],
+                    );
+                    return false;
+                }
+                let started = Instant::now();
+                let result = checkpoint::save_turn_end(
+                    &snapshot.repo,
+                    id,
+                    turn.index,
+                    started_at,
+                    &snapshot.baseline,
+                );
+                log_snapshot(id, turn.index, "end", result.is_ok(), started);
+            }
+            false
+        });
+    }
+
     fn refresh(&mut self, backend: &impl Backend) {
         if self
             .scanned
             .is_none_or(|time| time.elapsed() >= Duration::from_millis(850))
         {
             self.sessions = backend.phone_sessions();
+            self.finish_snapshots();
             if let Some(home) = backend.phone_home() {
                 self.titles = GeneratedTitles::load(&home);
             }
@@ -185,9 +326,10 @@ impl Phone {
                 })
             }
             "phone.start" => self.start(backend, home, body),
+            "phone.options" => phone_options(backend, home),
             "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
-            | "phone.interrupt" => {
+            | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" => {
                 if method == "phone.approve" {
                     self.scanned = None;
                 }
@@ -286,6 +428,12 @@ impl Phone {
     }
 
     fn start(&mut self, backend: &impl Backend, home: &Path, body: Value) -> Result<Value, String> {
+        let parts: Vec<AgentPromptPart> = body
+            .get("parts")
+            .cloned()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
         let incoming: AgentStartBody = decode(body)?;
         let supervisor = backend.supervisor().ok_or("起動できない")?;
         self.refresh(backend);
@@ -298,19 +446,55 @@ impl Phone {
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
             return Err("プロジェクトが見つからない".into());
         }
+        if !mode_filter::allowed(mode_filter::declared_for(&incoming.provider).as_deref())
+            .contains(&incoming.permission_mode)
+        {
+            return Err("このエージェントでは選べない許可方法".into());
+        }
+        let caps = supervisor.provider_capabilities(&hisyocode_core::agent::ProviderId(
+            incoming.provider.clone(),
+        ));
+        if parts
+            .iter()
+            .any(|part| matches!(part, AgentPromptPart::Image { .. }))
+            && !caps.is_some_and(|caps| caps.images)
+        {
+            return Err("このエージェントに写真を送れない".into());
+        }
         let response = crate::agent_rpc::dispatch(
             Some(supervisor),
             String::new(),
             "agent.start",
             json!({
                 "provider": incoming.provider, "cwd": incoming.cwd, "location": incoming.location,
-                "model": incoming.model, "effort": incoming.effort, "initialPrompt": incoming.initial_prompt,
+                "model": incoming.model, "effort": incoming.effort,
+                "initialPrompt": if parts.is_empty() { incoming.initial_prompt } else { None },
+                "accountProfile": incoming.account_profile, "permissionMode": incoming.permission_mode,
             }),
         );
         self.scanned = None;
-        response
+        let mut started = response
             .body
-            .ok_or_else(|| response.error.unwrap_or_else(|| "起動できない".into()))
+            .ok_or_else(|| response.error.unwrap_or_else(|| "起動できない".into()))?;
+        if !parts.is_empty() {
+            let id: String = decode(started["threadId"].clone())?;
+            let session_id = SessionId(id.clone());
+            let snapshot = self.begin_snapshot(&incoming.cwd, &incoming.location, &session_id, 0);
+            let result = deliver_prompt(
+                supervisor,
+                AgentPromptBody {
+                    thread_id: id,
+                    parts,
+                    options: Default::default(),
+                },
+                false,
+            );
+            self.record_snapshot(session_id, snapshot, result.is_ok());
+            if let Err(error) = result {
+                started["sendError"] = json!(error);
+            }
+        }
+        Ok(started)
     }
 
     fn thread_call(
@@ -380,7 +564,7 @@ impl Phone {
                     .rev()
                     .filter(|turn| before.is_none_or(|before| u64::from(turn.index) < before))
                     .take(25)
-                    .map(turn)
+                    .map(|row| turn(row, body.get("web").and_then(Value::as_bool) == Some(true)))
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -399,8 +583,7 @@ impl Phone {
                         .filter(|item| matches_target(item, &key.0, thread_id.as_ref()))
                         .map(queue_row)
                         .collect(),
-                    supports_images: live
-                        .is_some_and(|row| row.supports_images && !row.status.is_exited()),
+                    supports_images: supports_images(backend, &session, live),
                     can_steer: caps.as_ref().is_some_and(|caps| caps.steer)
                         && live.is_some_and(|row| row.status == SessionStatus::Running),
                     can_send_now: caps
@@ -427,6 +610,26 @@ impl Phone {
                 Ok(json!(detail))
             }
             "phone.diff" => diff(&session, body.get("path").and_then(Value::as_str)),
+            "phone.turnDiff" => turn_diff(&session, &body),
+            "phone.rename" | "phone.archive" => {
+                let mut meta = meta;
+                let mutation = if method == "phone.rename" {
+                    let title = body
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .ok_or("名前が空")?
+                        .trim();
+                    if title.is_empty() {
+                        return Err("名前が空".into());
+                    }
+                    crate::MutationKind::Rename(title.into())
+                } else {
+                    crate::MutationKind::Archive
+                };
+                crate::apply(&mut meta, key, backend.now_ms(), mutation);
+                backend.save_threads(&meta).map_err(str::to_owned)?;
+                Ok(ok())
+            }
             "phone.read" => {
                 let observed = decode(body.get("observed").cloned().unwrap_or(Value::Null))?;
                 ThreadReads::mark_from_phone(home, key, observed)?;
@@ -473,7 +676,7 @@ impl Phone {
         if parts
             .iter()
             .any(|part| matches!(part, AgentPromptPart::Image { .. }))
-            && !live.is_some_and(|info| !info.status.is_exited() && info.supports_images)
+            && !supports_images(backend, session, live)
         {
             return Err("このスレッドに写真を送れない".into());
         }
@@ -505,7 +708,10 @@ impl Phone {
             self.queue.push_back(item);
             return Ok(json!({ "queued": true, "id": id }));
         }
-        deliver(backend, session, live, item, steer).map_err(|error| error.message)?;
+        let snapshot = self.snapshot_for_delivery(backend, session, live, steer);
+        let result = deliver(backend, session, live, item, steer);
+        self.record_snapshot(session.id.clone(), snapshot, result.is_ok());
+        result.map_err(|error| error.message)?;
         self.scanned = None;
         Ok(json!({ "queued": false }))
     }
@@ -553,7 +759,10 @@ impl Phone {
             return Ok(ok());
         }
         let item = self.queue.remove(pos).expect("queue position");
+        let snapshot = self.snapshot_for_delivery(backend, session, info, status == "running");
+        let id = session.id.clone();
         let result = deliver(backend, session, info, item, status == "running");
+        self.record_snapshot(id, snapshot, result.is_ok());
         self.finish_delivery(pos, result)
     }
 
@@ -588,7 +797,7 @@ impl Phone {
         if !push {
             self.notices = None;
         }
-        if !push && self.queue.is_empty() {
+        if !push && self.queue.is_empty() && self.snapshots.is_empty() {
             return Vec::new();
         }
         self.refresh(backend);
@@ -621,7 +830,11 @@ impl Phone {
                 thread_id: item.thread_id.clone(),
             };
             let session = find(&self.sessions, &target, &live).expect("queue target");
-            let result = deliver(backend, session, owned(session, &live), item, false);
+            let info = owned(session, &live);
+            let snapshot = self.snapshot_for_delivery(backend, session, info, false);
+            let id = session.id.clone();
+            let result = deliver(backend, session, info, item, false);
+            self.record_snapshot(id, snapshot, result.is_ok());
             if self.finish_delivery(pos, result).is_err() {
                 hisyocode_core::dlog::err("phone.queue", "delivery failed");
             }
@@ -668,6 +881,74 @@ impl Phone {
         self.notices = Some(current);
         notices
     }
+}
+
+impl Drop for TurnSnapshot {
+    fn drop(&mut self) {
+        if checkpoint::delete(&self.repo, &self.baseline.git_ref).is_err() {
+            hisyocode_core::dlog::err("phone.turnDiff", "could not remove temporary checkpoint");
+        }
+    }
+}
+
+fn log_snapshot(id: &SessionId, index: u32, phase: &str, success: bool, started: Instant) {
+    hisyocode_core::dlog::kv(
+        "phone.turnDiff.capture",
+        &[
+            ("thread", &id.0),
+            ("turn", &index.to_string()),
+            ("phase", phase),
+            ("result", if success { "ok" } else { "git_failed" }),
+            ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+        ],
+    );
+}
+
+fn resume_capabilities(
+    backend: &impl Backend,
+    session: &Session,
+) -> Option<hisyocode_core::agent::Capabilities> {
+    let caps = backend
+        .supervisor()?
+        .provider_capabilities(&hisyocode_core::agent::ProviderId(provider(session)))?;
+    if !caps.resume {
+        return None;
+    }
+    let home = backend.phone_home()?;
+    hisyocode_core::event_replay::load_meta(&home, &session.id.0)?;
+    hisyocode_core::event_replay::native_session_id(&home, &session.id.0)?;
+    Some(caps)
+}
+
+fn supports_images(backend: &impl Backend, session: &Session, live: Option<&ThreadInfo>) -> bool {
+    match live.filter(|row| !row.status.is_exited()) {
+        Some(row) => row.supports_images,
+        None => resume_capabilities(backend, session).is_some_and(|caps| caps.images),
+    }
+}
+
+fn snapshot_repo(cwd: &Path, location: &Location) -> Option<PathBuf> {
+    let project = ProjectDirectory::new(cwd, location.clone()).ok()?;
+    let local = project_files::filesystem_root(&project).ok()?;
+    checkpoint::git_context(&local)?.worktree
+}
+
+fn phone_options(backend: &impl Backend, home: &Path) -> Result<Value, String> {
+    let supervisor = backend.supervisor().ok_or("起動できない")?;
+    Ok(json!(supervisor
+        .providers()
+        .into_iter()
+        .filter(|row| matches!(
+            row.availability,
+            hisyocode_core::agent::Availability::Ready { .. }
+        ))
+        .map(|row| json!({
+            "id": row.id,
+            "images": row.capabilities.images,
+            "accounts": account_profiles::names(home, &row.id.0),
+            "permissions": mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref()),
+        }))
+        .collect::<Vec<_>>()))
 }
 
 // Auto-generated titles are optional metadata in threads.json.
@@ -735,10 +1016,9 @@ fn owned<'a>(session: &Session, live: &'a [ThreadInfo]) -> Option<&'a ThreadInfo
 
 fn find<'a>(sessions: &'a [Session], target: &Target, live: &[ThreadInfo]) -> Option<&'a Session> {
     if let Some(id) = &target.thread_id {
-        if let Some(session) = sessions
-            .iter()
-            .find(|session| owned(session, live).is_some_and(|row| row.thread_id.0 == *id))
-        {
+        if let Some(session) = sessions.iter().find(|session| {
+            session.id.0 == *id || owned(session, live).is_some_and(|row| row.thread_id.0 == *id)
+        }) {
             return Some(session);
         }
     }
@@ -835,9 +1115,10 @@ fn summary(
     }
 }
 
-fn turn(turn: &hisyocode_core::session::Turn) -> PhoneTurn {
+fn turn(turn: &hisyocode_core::session::Turn, web: bool) -> PhoneTurn {
     PhoneTurn {
         index: turn.index,
+        started_at: turn.started_at.filter(|_| web),
         items: turn
             .items
             .iter()
@@ -1091,13 +1372,6 @@ fn deliver_parts(
     if steer {
         return Err("今すぐ送れない".into());
     }
-    if item
-        .parts
-        .iter()
-        .any(|part| matches!(part, AgentPromptPart::Image { .. }))
-    {
-        return Err("再接続して写真を送り直す".into());
-    }
     let text = queue_row(item).text;
     let cwd = session.cwd.as_ref().ok_or("作業フォルダが見つからない")?;
     let provider = provider(session);
@@ -1119,7 +1393,7 @@ fn deliver_parts(
                 .and_then(|meta| meta.permission_mode.clone())
                 .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
             let params = hisyocode_core::agent::StartParams {
-                account_profile: None,
+                account_profile: meta.account_profile,
                 cwd: cwd.clone(),
                 additional_folders: Vec::new(),
                 model: item
@@ -1147,6 +1421,13 @@ fn deliver_parts(
                 false,
             );
         }
+    }
+    if item
+        .parts
+        .iter()
+        .any(|part| matches!(part, AgentPromptPart::Image { .. }))
+    {
+        return Err("このスレッドに写真を送れない".into());
     }
     backend
         .send(hisyocode_core::send::SendReq {
@@ -1187,6 +1468,56 @@ fn diff(session: &Session, selected: Option<&str>) -> Result<Value, String> {
         }
     }
     Ok(json!(rows))
+}
+
+fn turn_diff(session: &Session, body: &Value) -> Result<Value, String> {
+    let index: u32 = decode(body["turn"].clone())?;
+    let turn = session
+        .turns
+        .iter()
+        .find(|turn| turn.index == index)
+        .ok_or("ターンが見つからない")?;
+    let selected = body.get("path").and_then(Value::as_str).map(Path::new);
+    if let Some((started_at, repo)) = turn.started_at.zip(
+        session
+            .cwd
+            .as_deref()
+            .and_then(|cwd| snapshot_repo(cwd, &session.location.clone().unwrap_or_default())),
+    ) {
+        if let Some(files) =
+            checkpoint::turn_patch(&repo, &session.id, index, started_at, selected)?
+        {
+            return Ok(
+                json!({ "captured": true, "files": files.into_iter().map(|file| {
+                let row = diff_file(file, selected.is_some());
+                TurnDiffFile { path: row.path, added: Some(row.added), removed: Some(row.removed),
+                    patch: selected.map(|_| row.patch) }
+            }).collect::<Vec<_>>() }),
+            );
+        }
+    }
+    let mut files = BTreeMap::new();
+    for item in &turn.items {
+        if let TurnItem::FileChange {
+            path,
+            additions,
+            deletions,
+        } = item
+        {
+            if selected.is_none_or(|selected| selected == path) {
+                files.insert(
+                    path,
+                    TurnDiffFile {
+                        path: path.clone(),
+                        added: additions.map(|n| n as usize),
+                        removed: deletions.map(|n| n as usize),
+                        patch: None,
+                    },
+                );
+            }
+        }
+    }
+    Ok(json!({ "captured": false, "files": files.into_values().collect::<Vec<_>>() }))
 }
 
 fn diff_file(file: project_git::FileDiff, contents: bool) -> DiffFile {
@@ -1325,6 +1656,143 @@ mod tests {
                 body,
             },
         )
+    }
+
+    #[test]
+    fn web_turn_diff_uses_the_saved_turn_instead_of_the_current_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = hisyocode_core::sys::cmd("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        git(&["init", "-q"]);
+        let write = |path, contents| std::fs::write(repo.path().join(path), contents).unwrap();
+        write("edit[1].txt", "before\n");
+        write("existing.txt", "already dirty\n");
+        let mut row = session();
+        row.cwd = Some(repo.path().to_owned());
+        row.turns[0].status = TurnStatus::Completed;
+        let mut phone = Phone::default();
+        let snapshot = phone
+            .begin_snapshot(repo.path(), &Location::Native, &row.id, 1)
+            .unwrap();
+        let temporary_ref = snapshot.baseline.git_ref.clone();
+        phone.record_snapshot(row.id.clone(), Some(snapshot), true);
+        write("edit[1].txt", "after\n");
+        phone.sessions.push(row.clone());
+        phone.finish_snapshots();
+        assert!(phone.snapshots.is_empty());
+        assert!(git(&["for-each-ref", &temporary_ref]).is_empty());
+        write("edit[1].txt", "later edit\n");
+        write("unrelated.txt", "later untracked\n");
+
+        let mut backend = MemoryBackend::new();
+        backend.insert_session(row.clone());
+        let mut backend = Loopback::new(backend);
+        let mut get = |fields| {
+            call(
+                &mut phone,
+                &mut backend,
+                home.path(),
+                "phone.turnDiff",
+                fields,
+            )
+        };
+        let key = ThreadKey::of(&row);
+        let listing = get(json!({ "key": key, "turn": 1 })).body.unwrap();
+        assert_eq!(
+            listing,
+            json!({ "captured": true, "files": [
+            { "path": "edit[1].txt", "added": 1, "removed": 1, "patch": null }
+        ] })
+        );
+        let selected = get(json!({ "key": key, "turn": 1, "path": "edit[1].txt" }))
+            .body
+            .unwrap();
+        let patch = selected["files"][0]["patch"].as_str().unwrap();
+        assert!(patch.contains("@@ -1 +1 @@\n-before\n+after\n"));
+        assert!(!patch.contains("later"));
+        assert_eq!(
+            get(json!({ "key": key, "turn": 1, "path": ":(glob)*" }))
+                .body
+                .unwrap()["files"],
+            json!([])
+        );
+        assert!(get(json!({ "key": key, "turn": 99 })).error.is_some());
+    }
+
+    #[test]
+    fn web_turn_diff_without_checkpoints_keeps_reported_files_and_unknown_counts() {
+        let mut row = session();
+        row.cwd = None;
+        row.turns[0].items.push(TurnItem::FileChange {
+            path: "edited.rs".into(),
+            additions: None,
+            deletions: Some(1),
+        });
+        assert_eq!(
+            turn_diff(&row, &json!({ "turn": 1 })).unwrap(),
+            json!({
+                "captured": false, "files": [{ "path": "edited.rs", "added": null, "removed": 1, "patch": null }]
+            })
+        );
+    }
+
+    #[test]
+    fn web_launch_options_and_first_prompt_use_the_supervisor() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript};
+        use std::sync::Arc;
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new(
+            "phone-test",
+        )))]);
+        let mut backend = MemoryBackend::with_supervisor(supervisor.handle());
+        let mut row = session();
+        row.cwd = Some(folder.path().to_owned());
+        backend.insert_session(row);
+        let mut backend = Loopback::new(backend);
+        let mut phone = Phone::default();
+        let options = call(
+            &mut phone,
+            &mut backend,
+            home.path(),
+            "phone.options",
+            json!({}),
+        );
+        assert_eq!(
+            options.body.unwrap(),
+            json!([
+                { "id": "fake", "images": false, "accounts": [], "permissions": ["Supervised"] }
+            ])
+        );
+        let body = json!({
+            "provider": "fake", "cwd": folder.path(), "model": "selected-model", "effort": "high",
+            "parts": [{ "type": "text", "text": "最初のメッセージ" }],
+        });
+        let started = call(&mut phone, &mut backend, home.path(), "phone.start", body);
+        assert!(started.error.is_none(), "{:?}", started.error);
+        let started = started.body.unwrap();
+        assert!(started.get("sendError").is_none());
+        let id = ThreadId(started["threadId"].as_str().unwrap().into());
+        let (_, params, _) = supervisor.start_meta(&id).unwrap();
+        assert_eq!(params.model.as_deref(), Some("selected-model"));
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        assert_eq!(
+            supervisor.list()[0].prompt_title.as_deref(),
+            Some("最初のメッセージ")
+        );
     }
 
     #[test]

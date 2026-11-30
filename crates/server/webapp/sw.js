@@ -1,18 +1,18 @@
-const CACHE = "hisyocode-shell-__HISYOCODE_VERSION__";
+const CACHE = "hisyocode-shell-__HISYOCODE_VERSION__-2";
 const ASSETS = [
-  "/", "/webapp/app.js", "/webapp/app.css", "/webapp/manifest.webmanifest",
+  "/", "/webapp/app.js", "/webapp/markdown.js", "/webapp/app.css", "/webapp/manifest.webmanifest",
   "/webapp/icon-192.png", "/webapp/icon-512.png",
 ];
 
 self.addEventListener("install", event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)));
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", event => {
   event.waitUntil(caches.keys().then(keys => Promise.all(
     keys.filter(key => key.startsWith("hisyocode-shell-") && key !== CACHE)
       .map(key => caches.delete(key))
-  )));
+  )).then(() => self.clients.claim()));
 });
 
 self.addEventListener("fetch", event => {

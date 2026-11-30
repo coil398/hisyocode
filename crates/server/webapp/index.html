@@ -22,8 +22,11 @@
       <h1 id="title" tabindex="-1">hisyocode</h1>
     </div>
     <button id="alerts" type="button" hidden>通知</button>
+    <button id="new-thread" type="button" class="icon-button" aria-label="新しいスレッド" hidden>＋</button>
     <button id="show-diff" type="button" hidden>差分</button>
+    <button id="thread-menu" type="button" class="icon-button" aria-label="スレッドの操作" hidden>⋯</button>
   </header>
+  <p id="connection" class="connection" role="status" hidden>PC と切断中</p>
   <p id="error" class="error" role="status" hidden></p>
   <main>
     <section id="pair" hidden>
@@ -34,41 +37,62 @@
         <button type="submit" class="primary">つなぐ</button>
       </form>
     </section>
-    <section id="list" aria-label="スレッド一覧" hidden></section>
+    <section id="thread-list" aria-label="スレッド一覧" hidden>
+      <div class="search-bar"><input id="search" type="search" placeholder="スレッドを検索" aria-label="スレッドを検索"></div>
+      <div id="list"></div>
+    </section>
     <section id="conversation" aria-label="会話" hidden>
       <div id="transcript" class="transcript">
         <button id="older" type="button" hidden>前の会話を表示</button>
         <div id="turns"></div>
         <div id="approvals"></div>
         <div id="queue"></div>
+        <div id="activity" class="activity" hidden><span class="spinner" aria-hidden="true"></span><span id="activity-label">実行中</span> <time id="elapsed"></time></div>
       </div>
+      <div class="jump"><button id="latest" type="button" hidden>↓ 最新へ</button></div>
+      <div id="pending" aria-label="返信待ち"></div>
       <form id="compose" class="composer" hidden>
-        <textarea id="prompt" rows="2" placeholder="メッセージ" aria-label="メッセージ"></textarea>
+        <textarea id="prompt" rows="1" placeholder="メッセージ" aria-label="メッセージ"></textarea>
         <div class="composer-actions">
           <button type="button" id="photo-button" hidden>写真</button>
           <input type="file" id="photos" accept="image/*" multiple hidden>
           <button type="button" id="choose-model" hidden>モデル</button>
           <span class="spacer"></span>
-          <button type="button" id="interrupt" hidden>停止</button>
+          <button type="button" id="interrupt" class="stop" hidden>■ 停止</button>
           <button type="button" id="send-now" hidden>今すぐ送る</button>
+          <button type="button" id="queue-send" hidden>順番待ち</button>
           <button type="submit" id="send" class="primary">送信</button>
         </div>
       </form>
     </section>
   </main>
-  <dialog id="diff">
-    <div class="dialog-heading"><h2>差分</h2><button type="button" data-close>閉じる</button></div>
+  <dialog id="diff" aria-labelledby="diff-title">
+    <div class="dialog-heading"><h2 id="diff-title">差分</h2><button type="button" data-close>閉じる</button></div>
     <div id="diff-files" class="dialog-body"></div>
   </dialog>
-  <dialog id="model">
+  <dialog id="model" aria-labelledby="model-title">
     <div class="dialog-heading"><h2 id="model-title">モデル</h2><button type="button" data-close>閉じる</button></div>
     <form id="model-form" class="dialog-body form">
+      <label id="project-label" hidden>プロジェクト<select id="project"></select></label>
       <label id="provider-label" hidden>エージェント<select id="provider"></select></label>
-      <label>モデル<select id="model-name"></select></label>
+      <label id="model-label">モデル<select id="model-name"></select></label>
       <label id="effort-label" hidden>思考量<select id="effort"></select></label>
-      <label id="initial-label" hidden>メッセージ<textarea id="initial-prompt" rows="4"></textarea></label>
+      <label id="account-label" hidden>アカウント<select id="account"></select></label>
+      <label id="permission-label" hidden>許可方法<select id="permission"></select></label>
+      <label id="initial-label" hidden>メッセージ<textarea id="initial-prompt" rows="3"></textarea></label>
+      <button id="initial-photo-button" type="button" hidden>写真</button>
+      <input id="initial-photos" type="file" accept="image/*" multiple hidden>
       <p id="model-error" class="error" role="status" hidden></p>
       <button type="submit" id="model-submit" class="primary"></button>
+    </form>
+  </dialog>
+  <dialog id="thread-settings" aria-labelledby="thread-settings-title">
+    <div class="dialog-heading"><h2 id="thread-settings-title">スレッドの操作</h2><button type="button" data-close>閉じる</button></div>
+    <form id="rename-form" class="dialog-body form">
+      <label>スレッド名<input id="thread-name" required></label>
+      <button type="submit" class="primary">名前を変更</button>
+      <button id="archive" type="button">アーカイブ</button>
+      <p id="thread-error" class="error" role="status" hidden></p>
     </form>
   </dialog>
   <dialog id="notifications">

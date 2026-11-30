@@ -13,4 +13,4 @@ description: GPUI 版 hisyocode の画面、日常の操作、PC・iPhone・外�
 - 新規のモデル選択で Claude・Codex のアカウント。
 - CLI は「プロバイダー」、起動時 MCP は「MCP」、外部は「共有とアクセス」。
 - Notion は「プラグイン」で接続。Web プラグインのリンクは右パネルから。
-- 「接続」で起動。カメラで QR を読むとウェブアプリ。PC は共有 URL。
+- QR でウェブアプリ。新規・写真・承認・停止・差分。PC は共有 URL。

@@ -29,6 +29,50 @@ pub fn save(repo: &Path, session: &SessionId, turn: u32) -> Result<CheckpointRef
     )
 }
 
+pub fn save_turn_end(
+    repo: &Path,
+    session: &SessionId,
+    turn: u32,
+    started_at: u64,
+    baseline: &CheckpointRef,
+) -> Result<(), String> {
+    let reference = format!("{}-phone-{started_at}", ref_name(session, turn));
+    save_at(
+        repo,
+        format!("{reference}-end"),
+        format!("hisyocode turn {turn} end"),
+    )?;
+    git(
+        repo,
+        &[
+            "update-ref",
+            &format!("{reference}-start"),
+            &baseline.commit,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn turn_patch(
+    repo: &Path,
+    session: &SessionId,
+    turn: u32,
+    started_at: u64,
+    path: Option<&Path>,
+) -> Result<Option<Vec<crate::project_git::FileDiff>>, String> {
+    let reference = format!("{}-phone-{started_at}", ref_name(session, turn));
+    let start = format!("{reference}-start");
+    let end = format!("{reference}-end");
+    let (Ok(from), Ok(to)) = (
+        git(repo, &["rev-parse", "--verify", "--quiet", &start]),
+        git(repo, &["rev-parse", "--verify", "--quiet", &end]),
+    ) else {
+        return Ok(None);
+    };
+    let project = crate::terminal::ProjectDirectory::new(repo, Default::default())?;
+    crate::project_git::commit_diff(&project, &from, &to, path).map(Some)
+}
+
 fn save_at(repo: &Path, git_ref: String, message: String) -> Result<CheckpointRef, String> {
     // 一時 index にだけ worktree を載せる。GIT_INDEX_FILE はこの3呼び出しだけ。
     let index = TempIndex::create(repo);

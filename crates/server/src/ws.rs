@@ -1744,6 +1744,11 @@ mod tests {
         for (path, mime, prefix) in [
             ("/", "text/html", &b"<!doctype html>"[..]),
             ("/webapp/app.js", "text/javascript", &b"const "[..]),
+            (
+                "/webapp/markdown.js",
+                "text/javascript",
+                &b"function node("[..],
+            ),
             ("/webapp/app.css", "text/css", &b":root"[..]),
             ("/webapp/manifest.webmanifest", "application/manifest+json", &b"{"[..]),
             ("/webapp/icon-192.png", "image/png", &b"\x89PNG"[..]),
@@ -1759,10 +1764,22 @@ mod tests {
             }
             assert!(reply.bytes().unwrap().starts_with(prefix), "{path}");
         }
-        let body = frame("list", "phone.list", serde_json::json!({}));
-        let reply = client.post(format!("{origin}/phone")).body(body).send().unwrap();
-        assert_eq!(reply.status(), 401);
-        assert_eq!(reply.headers()["cache-control"], "no-store");
+        for method in [
+            "phone.list",
+            "phone.options",
+            "phone.rename",
+            "phone.archive",
+            "phone.turnDiff",
+        ] {
+            let body = frame("web", method, serde_json::json!({}));
+            let reply = client
+                .post(format!("{origin}/phone"))
+                .body(body)
+                .send()
+                .unwrap();
+            assert_eq!(reply.status(), 401, "{method}");
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+        }
         assert!(dial(server.local_addr().port(), "/phone", None).is_err());
     }
 
@@ -1914,10 +1931,24 @@ mod tests {
             "key": "codex/send", "parts": [{ "type": "text", "text": "テスト送信" }], "options": {},
         }));
         assert_eq!(sent["body"]["queued"], false);
+        rpc(
+            "phone.rename",
+            serde_json::json!({ "key": "codex/send", "title": "確認メモ" }),
+        );
+        let named = rpc("phone.detail", serde_json::json!({ "key": "codex/send" }));
+        assert_eq!(named["body"]["thread"]["title"], "確認メモ");
+        rpc("phone.archive", serde_json::json!({ "key": "codex/send" }));
+        let listed = rpc("phone.list", serde_json::json!({}));
+        assert_eq!(listed["body"][0]["threads"].as_array().unwrap().len(), 1);
         server.with_backend(|backend| {
             assert_eq!(backend.recorded_sends()[0].text, "テスト送信");
             let decisions = backend.recorded_decides().iter().map(|item| item.action.as_str()).collect::<Vec<_>>();
             assert_eq!(decisions, ["allow", "deny"]);
+            let key = hisyocode_core::threads::ThreadKey("codex/send".into());
+            assert!(matches!(
+                backend.threads().threads[&key].placement,
+                hisyocode_core::threads::Placement::Archived { .. }
+            ));
         });
     }
 

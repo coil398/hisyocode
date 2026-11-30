@@ -1,4 +1,6 @@
 const $ = id => document.getElementById(id);
+import { markdownMessage } from "./markdown.js";
+
 const show = (id, visible) => { $(id).hidden = !visible; };
 const labels = {
   starting: "起動中", running: "実行中", waitingApproval: "承認待ち",
@@ -16,7 +18,10 @@ const target = thread => ({ key: thread.key, threadId: thread.threadId });
 const state = {
   connected: false, projects: [], detail: null, earlier: [], route: "", target: null,
   marked: null, timer: null, revision: 0, drafts: new Map(), collapsed: new Set(),
+  online: false, following: true, activitySince: null, renderedQuery: null,
 };
+const cacheKey = "hisyocode-phone-conversations";
+const cache = { projects: null, details: [] };
 let nextId = 0;
 let socket;
 let socketRetryAt = 0;
@@ -38,6 +43,32 @@ function button(text, action, className) {
 function errorMessage(error, id = "error") {
   $(id).textContent = error?.message || "";
   show(id, Boolean(error));
+}
+
+function setOnline(online) {
+  state.online = online;
+  show("connection", state.connected && !online);
+  for (const id of ["new-thread", "thread-menu", "show-diff", "alerts"]) $(id).disabled = !online;
+  $("compose").inert = !online;
+  $("pending").inert = !online;
+  for (const id of ["approvals", "queue"]) $(id).inert = !online;
+}
+
+function saveCache() {
+  try { localStorage.setItem(cacheKey, JSON.stringify(cache)); }
+  catch { /* The page still works with storage disabled or full. */ }
+}
+
+function cacheDetail(detail) {
+  // Keep recent transcripts available locally. Pending forms and writes need a live connection.
+  const snapshot = { ...detail, approvals: [], queue: [] };
+  cache.details = [snapshot, ...cache.details.filter(row => row.thread.key !== detail.thread.key)].slice(0, 5);
+  if (JSON.stringify(cache.details).length > 1_000_000) {
+    while (cache.details.length > 1 && JSON.stringify(cache.details).length > 1_000_000) cache.details.pop();
+    while (snapshot.turns.length > 1 && JSON.stringify(snapshot).length > 1_000_000) snapshot.turns = snapshot.turns.slice(1);
+    if (JSON.stringify(snapshot).length > 1_000_000) cache.details.shift();
+  }
+  saveCache();
 }
 
 function rpcFrame(method, body) {
@@ -97,7 +128,10 @@ function socketRead(method, body) {
     function closed() { finish(unreachable); }
     function send() { connection.send(JSON.stringify(frame)); }
     function received(event) {
-      try { finish(null, readReply(frame, JSON.parse(event.data))); }
+      try {
+        const reply = JSON.parse(event.data);
+        if (reply.id === frame.id) finish(null, readReply(frame, reply));
+      }
       catch (error) { finish(error); }
     }
     const timeout = setTimeout(closed, 3500);
@@ -148,15 +182,19 @@ function showPair() {
   state.collapsed.clear();
   turnOptions.clear();
   state.revision += 1;
+  cache.projects = null;
+  cache.details = [];
+  try { localStorage.removeItem(cacheKey); } catch { /* Storage may be disabled. */ }
+  setOnline(false);
   clearTimeout(state.timer);
   socket?.close();
   socket = null;
-  for (const id of ["turns", "approvals", "queue", "list", "diff-files"]) $(id).replaceChildren();
+  for (const id of ["turns", "approvals", "pending", "queue", "list", "diff-files"]) $(id).replaceChildren();
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   $("prompt").value = "";
   $("photos").value = "";
   heading("hisyocode");
-  for (const id of ["back", "list", "conversation", "alerts", "show-diff"]) show(id, false);
+  for (const id of ["back", "thread-list", "conversation", "alerts", "show-diff", "thread-menu", "new-thread"]) show(id, false);
   show("logo", true);
   show("pair", true);
   badge(0);
@@ -182,9 +220,22 @@ async function pair(code) {
 async function connect() {
   const projects = await rpc("phone.list");
   state.connected = true;
+  setOnline(true);
   show("pair", false);
   updateProjects(projects);
   routeToLocation();
+}
+
+function restoreCache() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(cacheKey)); } catch { return false; }
+  if (!Array.isArray(saved?.projects) || !Array.isArray(saved?.details)) return false;
+  Object.assign(cache, saved);
+  state.connected = true;
+  setOnline(false);
+  updateProjects(saved.projects, false);
+  routeToLocation();
+  return true;
 }
 
 function badge(count) {
@@ -192,18 +243,29 @@ function badge(count) {
   result?.catch(() => {});
 }
 
-function updateProjects(projects) {
+function updateProjects(projects, persist = true) {
   const before = JSON.stringify(state.projects);
   state.projects = projects;
+  const query = $("search").value.trim().toLocaleLowerCase();
   badge(projects.reduce((total, project) => total + project.unreadCount, 0));
-  if (before === JSON.stringify(projects) && $("list").childElementCount) return;
-  const sections = projects.map(project => {
+  if (persist && JSON.stringify(cache.projects) !== JSON.stringify(projects)) {
+    cache.projects = projects;
+    saveCache();
+  }
+  show("new-thread", !state.target && projects.some(project => project.cwd));
+  if (before === JSON.stringify(projects) && query === state.renderedQuery && $("list").childElementCount) return;
+  state.renderedQuery = query;
+  const sections = projects.flatMap(project => {
+    const matches = text => text?.toLocaleLowerCase().includes(query);
+    const threads = !query || matches(project.name) || matches(project.cwd) ? project.threads :
+      project.threads.filter(thread => matches(thread.title) || matches(providerName(thread.provider)));
+    if (query && !threads.length && !matches(project.name) && !matches(project.cwd)) return [];
     const section = element("section", null, "project");
     const title = element("div", null, "project-heading");
     const heading = element("h2");
-    const expanded = !state.collapsed.has(project.id);
+    const expanded = Boolean(query) || !state.collapsed.has(project.id);
     const group = element("div", null, "thread-group");
-    if (project.threads.length) {
+    if (threads.length) {
       const toggle = button(null, () => {
         group.hidden = !group.hidden;
         toggle.setAttribute("aria-expanded", String(!group.hidden));
@@ -218,31 +280,47 @@ function updateProjects(projects) {
       heading.append(toggle);
     } else heading.textContent = project.name;
     title.append(heading);
-    if (project.cwd) {
-      const add = button("＋", () => openModel(project));
-      add.setAttribute("aria-label", project.name + "にスレッドを作る");
-      title.append(add);
-    }
     section.append(title);
-    if (project.threads.length) {
+    if (threads.length) {
       group.hidden = !expanded;
-      for (const thread of project.threads) {
+      for (const thread of threads) {
         const link = element("a", null, thread.unread ? "thread unread" : "thread");
         link.href = threadHash(thread);
-        if (thread.unread) link.setAttribute("aria-label", thread.title + "、未読");
+        link.addEventListener("click", event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          openThread(link.hash);
+        });
         const info = element("div");
         info.append(element("span", thread.title, "thread-title"),
           element("span", providerName(thread.provider), "muted"));
         const status = element("span", labels[thread.status] || "", "state");
         status.dataset.status = thread.status;
-        link.append(element("i", null, "dot"), info, status);
+        const meta = element("div", null, "thread-meta");
+        if (thread.updatedAt) {
+          const date = new Date(thread.updatedAt);
+          const today = date.toDateString() === new Date().toDateString();
+          const time = element("time", date.toLocaleString("ja-JP", today ? { hour: "2-digit", minute: "2-digit" } :
+            { month: "numeric", day: "numeric" }));
+          time.dateTime = date.toISOString();
+          time.title = date.toLocaleString("ja-JP");
+          meta.append(time);
+        }
+        if (["running", "starting", "waitingApproval", "failed"].includes(thread.status)) meta.append(status);
+        if (thread.unread) meta.append(element("span", "未読", "unread-badge"));
+        link.append(info, meta);
         group.append(link);
       }
       section.append(group);
     }
     return section;
   });
-  $("list").replaceChildren(...(sections.length ? sections : [element("p", "スレッドがありません", "muted")]));
+  $("list").replaceChildren(...(sections.length ? sections : [element("p", query ? "見つかりません" : "スレッドがありません", "muted")]));
+}
+
+function openThread(hash) {
+  history.pushState({ fromList: true }, "", hash);
+  routeToLocation();
 }
 
 function routeToLocation() {
@@ -258,25 +336,35 @@ function routeToLocation() {
   state.detail = null;
   state.earlier = [];
   state.marked = null;
+  state.following = true;
+  state.activitySince = null;
   $("prompt").value = state.drafts.get(state.route) || "";
   $("photos").value = "";
   $("photo-button").textContent = "写真";
-  for (const id of ["turns", "approvals", "queue"]) {
+  resizePrompt();
+  for (const id of ["turns", "approvals", "pending", "queue"]) {
     $(id).replaceChildren();
     delete $(id).dataset.content;
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  show("list", !state.target);
+  show("thread-list", !state.target);
   show("conversation", Boolean(state.target));
   show("back", Boolean(state.target));
   show("logo", !state.target);
   show("show-diff", false);
+  show("thread-menu", false);
+  show("activity", false);
+  show("latest", false);
   show("compose", false);
   show("older", false);
   show("alerts", !state.target && canPush);
+  show("new-thread", !state.target && state.projects.some(project => project.cwd));
   heading(state.target ? thread?.title || "会話" : "スレッド", thread ? providerName(thread.provider) : "");
   $("title").focus({ preventScroll: true });
   errorMessage(null);
+  const saved = state.target && cache.details.find(row =>
+    (threadId && row.thread.threadId === threadId) || (key && row.thread.key === key));
+  if (saved) applyDetail(saved, false);
   restartRefresh();
 }
 
@@ -294,18 +382,23 @@ async function refresh() {
   let delay = 2000;
   try {
     if (selected) {
-      const detail = await liveRead("phone.detail", selected);
+      const detail = await liveRead("phone.detail", { ...selected, web: true });
       if (revision !== state.revision) return;
+      setOnline(true);
       applyDetail(detail);
-      if (["running", "starting", "waitingApproval"].includes(detail.thread.status)) delay = 650;
+      if (isActive(detail.thread.status)) delay = 650;
     } else {
       const projects = await liveRead("phone.list", {});
       if (revision !== state.revision) return;
+      setOnline(true);
       updateProjects(projects);
     }
     if ($("error").textContent === unreachable.message) errorMessage(null);
   } catch (error) {
-    if (revision === state.revision) handleError(error);
+    if (revision === state.revision) {
+      if (error === unreachable) setOnline(false);
+      else handleError(error);
+    }
   } finally {
     refreshing = false;
     if (state.connected && document.visibilityState === "visible") {
@@ -322,7 +415,7 @@ function renderValue(id, value, render) {
   render(content);
 }
 
-function applyDetail(detail) {
+function applyDetail(detail, fresh = true) {
   const previous = state.detail;
   const first = detail.turns[0]?.index;
   if (previous && detail.totalTurns < previous.totalTurns) state.earlier = [];
@@ -333,21 +426,28 @@ function applyDetail(detail) {
   state.detail = detail;
   state.target = target(detail.thread);
   heading(detail.thread.title,
-    [providerName(detail.thread.provider), labels[detail.thread.status]].filter(Boolean).join(" · "));
+    [providerName(detail.thread.provider), detail.model].filter(Boolean).join(" · "));
   show("show-diff", true);
+  show("thread-menu", true);
   show("compose", detail.canSend || detail.canInterrupt);
-  show("send", detail.canSend);
   show("prompt", detail.canSend);
   show("photo-button", detail.supportsImages);
   show("choose-model", detail.canSend);
-  show("send-now", detail.canSend && detail.canSendNow);
-  show("interrupt", detail.canInterrupt);
-  const scroll = $("transcript");
-  const follow = !previous || scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+  updateComposer();
+  resizePrompt();
+  const active = isActive(detail.thread.status);
+  if (active) state.activitySince = detail.turns.at(-1)?.startedAt ?? state.activitySince ?? Date.now();
+  else state.activitySince = null;
+  show("activity", active);
+  $("activity-label").textContent = labels[detail.thread.status] || "実行中";
+  updateElapsed();
   drawTurns();
   renderValue("approvals", detail.approvals, drawApprovals);
+  renderValue("pending", detail.approvals, container => drawApprovals(container, true));
   renderValue("queue", [detail.queue, detail.canSendNow], drawQueue);
-  if (follow) scroll.scrollTop = scroll.scrollHeight;
+  followTranscript();
+  if (!fresh) return;
+  if (JSON.stringify(previous) !== JSON.stringify(detail)) cacheDetail(detail);
   if (!detail.thread.unread) {
     state.marked = null;
   } else {
@@ -364,6 +464,37 @@ function applyDetail(detail) {
   }
 }
 
+const isActive = status => ["starting", "running", "waitingApproval"].includes(status);
+
+function updateElapsed() {
+  if (state.activitySince == null) return;
+  const seconds = Math.max(0, Math.floor((Date.now() - state.activitySince) / 1000));
+  $("elapsed").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+
+function followTranscript() {
+  const scroll = $("transcript");
+  if (state.following) scroll.scrollTop = scroll.scrollHeight;
+  show("latest", !state.following);
+}
+
+function updateComposer() {
+  const detail = state.detail;
+  if (!detail) return;
+  const hasDraft = Boolean($("prompt").value.trim() || $("photos").files.length);
+  show("send", detail.canSend && !detail.canInterrupt);
+  show("interrupt", detail.canInterrupt);
+  show("queue-send", detail.canSend && detail.canInterrupt && hasDraft);
+  show("send-now", detail.canSend && detail.canSendNow && hasDraft);
+}
+
+function resizePrompt() {
+  const prompt = $("prompt");
+  prompt.style.height = "0px";
+  prompt.style.height = `${prompt.scrollHeight + 2}px`;
+  followTranscript();
+}
+
 function drawTurns() {
   const turns = [...state.earlier, ...state.detail.turns];
   show("older", turns.length < state.detail.totalTurns && turns.length > 0);
@@ -372,7 +503,8 @@ function drawTurns() {
   const result = [];
   for (const turn of turns) {
     const index = String(turn.index);
-    const serialized = JSON.stringify(turn.items);
+    const canDiff = turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file");
+    const serialized = JSON.stringify([turn.items, canDiff]);
     const prior = old.get(index);
     if (prior?.dataset.content === serialized) {
       result.push(prior);
@@ -381,8 +513,13 @@ function drawTurns() {
     const block = element("div", null, "turn");
     block.dataset.index = index;
     block.dataset.content = serialized;
+    const opened = Array.from(prior?.querySelectorAll(".work") || [], work => work.open);
+    let group;
+    let count = 0;
+    let number = 0;
     for (const item of turn.items) {
       if (!item.text && !item.detail) continue;
+      if (["user", "assistant", "notice", "error"].includes(item.kind)) group = null;
       if (item.kind === "user") {
         block.append(element("p", item.text, "message user"));
       } else if (item.kind === "assistant") {
@@ -390,94 +527,52 @@ function drawTurns() {
       } else if (item.kind === "notice" || item.kind === "error") {
         block.append(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
       } else {
-        const work = element("details", null, "work");
-        const title = { command: "コマンド", file: "ファイル", attachment: "添付" }[item.kind] || "作業";
-        work.append(element("summary", title), element("pre", [item.text, item.detail].filter(Boolean).join("\n")));
-        block.append(work);
+        if (!group) {
+          group = element("details", null, "work");
+          group.append(element("summary"));
+          group.open = opened[number++] || false;
+          count = 0;
+          block.append(group);
+        }
+        group.firstChild.textContent = "作業ログ " + ++count + " 件";
+        const entry = element("div", null, "work-entry");
+        const title = { command: "コマンド", file: "変更ファイル", attachment: "添付" }[item.kind];
+        if (title) entry.append(element("strong", title));
+        if (item.text) entry.append(element("pre", item.text));
+        if (item.detail) entry.append(element("pre", item.detail, "work-output"));
+        group.append(entry);
       }
     }
+    if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {
+      block.append(button("このターンの差分", () => showDiff(turn.index), "quiet"));
+    }
+    if (prior) prior.replaceWith(block);
     result.push(block);
   }
   if (result.length !== body.children.length || result.some((node, i) => node !== body.children[i])) {
-    // Move only the changed turns so focus and open work stay in place.
+    for (const node of old.values()) if (!result.includes(node) && node.parentNode === body) node.remove();
     let index = 0;
     for (const node of result) {
       const current = body.children[index++];
       if (node !== current) body.insertBefore(node, current || null);
     }
-    while (body.children.length > result.length) body.lastElementChild.remove();
   }
 }
 
-function inlineMarkdown(node, text) {
-  const markup = /(\*\*([^*\n]+)\*\*|\x60([^\x60\n]+)\x60|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\))/g;
-  let offset = 0;
-  for (const match of text.matchAll(markup)) {
-    node.append(text.slice(offset, match.index));
-    if (match[2]) node.append(element("strong", match[2]));
-    else if (match[3]) node.append(element("code", match[3]));
-    else {
-      const link = element("a", match[4]);
-      link.href = match[5];
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      node.append(link);
-    }
-    offset = match.index + match[0].length;
-  }
-  node.append(text.slice(offset));
-}
-
-function markdownMessage(text) {
-  const body = element("div", null, "message assistant");
-  let fence = null;
-  let lines = [];
-  const flush = () => {
-    if (!lines.length) return;
-    const content = lines.join("\n");
-    if (fence) body.append(element("pre", content, "code-block"));
-    else {
-      const paragraph = element("p");
-      inlineMarkdown(paragraph, content);
-      body.append(paragraph);
-    }
-    lines = [];
-  };
-  for (const line of text.split("\n")) {
-    const marker = line.trim().match(/^(\x60{3,}|~{3,})/)?.[1];
-    if (fence) {
-      if (marker?.startsWith(fence) && line.trim() === marker) {
-        flush();
-        fence = null;
-      } else lines.push(line);
-    } else if (marker) {
-      flush();
-      fence = marker;
-    } else {
-      const heading = line.match(/^#{1,6}\s+(.+)/)?.[1];
-      if (heading) {
-        flush();
-        const title = element("h2");
-        inlineMarkdown(title, heading);
-        body.append(title);
-      } else lines.push(line);
-    }
-  }
-  flush();
-  return body;
-}
-
-function drawApprovals(container) {
+function drawApprovals(container, docked = false) {
   const fields = state.target;
-  container.replaceChildren(...state.detail.approvals.map(approval => {
+  const rows = state.detail.approvals;
+  container.replaceChildren(...(docked ? rows.slice(0, 1) : rows).map(approval => {
     const card = element("div", null, "approval");
-    card.append(element("strong", approval.kind === "input" ? "質問" : "承認待ち"));
-    if (approval.detail) card.append(element("p", approval.detail));
+    card.dataset.approval = approval.id;
+    const label = approval.kind === "input" ? "質問" : "承認待ち";
+    card.append(element("strong", docked && rows.length > 1 ? label + " · " + rows.length + " 件" : label));
+    if (approval.detail) card.append(element("pre", approval.detail, "approval-detail"));
     const approvalFields = { ...fields, id: approval.id };
     if (approval.buttons) {
       const actions = element("fieldset", null, "actions");
       for (const [label, allow] of [["許可", true], ["拒否", false]]) {
-        actions.append(button(label, () => act(actions, "phone.approve", { ...approvalFields, allow }),
+        actions.append(button(label, () => answerApproval({ ...approvalFields, allow }),
           allow ? "primary" : ""));
       }
       card.append(actions);
@@ -486,29 +581,61 @@ function drawApprovals(container) {
       const form = element("form", null, "form");
       const inputs = approval.questions.map(question => {
         const label = element("label", question.question || question.header);
-        const select = question.options.length && !question.is_other && !question.is_secret;
+        const select = question.options.length && !question.is_secret;
         const input = element(select ? "select" : "input");
+        let other;
         if (select) {
-          input.append(new Option("選ぶ", ""), ...question.options.map(option => new Option(option.label)));
+          input.append(new Option("選ぶ", ""), ...question.options.map(option => new Option(option.label, option.label)));
+          if (question.is_other) {
+            input.append(new Option("自由に入力", "\u0000other"));
+            other = element("input");
+            other.setAttribute("aria-label", question.question || question.header);
+            other.hidden = true;
+            input.addEventListener("change", () => {
+              other.hidden = input.value !== "\u0000other";
+              other.required = !other.hidden;
+            });
+          }
         } else {
           input.type = question.is_secret ? "password" : "text";
         }
         input.required = true;
         label.append(input);
         form.append(label);
-        return [question.id, input];
+        if (other) form.append(other);
+        return [question.id, input, other];
       });
       const submit = element("button", "回答", "primary");
       form.append(submit);
       form.addEventListener("submit", event => {
         event.preventDefault();
-        const answers = Object.fromEntries(inputs.map(([id, input]) => [id, [input.value]]));
-        act(submit, "phone.approve", { ...approvalFields, answers });
+        const answers = Object.fromEntries(inputs.map(([id, input, other]) =>
+          [id, [other && !other.hidden ? other.value : input.value]]));
+        answerApproval({ ...approvalFields, answers });
       });
       card.append(form);
     }
     return card;
   }));
+}
+
+const answering = new Set();
+async function answerApproval(fields) {
+  if (answering.has(fields.id)) return;
+  answering.add(fields.id);
+  const cards = [...document.querySelectorAll(".approval")].filter(card => card.dataset.approval === fields.id);
+  cards.forEach(card => { card.inert = true; });
+  try {
+    await rpc("phone.approve", fields);
+    cards.forEach(card => card.remove());
+    errorMessage(null);
+    restartRefresh();
+  } catch (error) {
+    handleError(error);
+  } finally {
+    answering.delete(fields.id);
+    cards.forEach(card => { card.inert = false; });
+  }
 }
 
 function drawQueue(container) {
@@ -526,6 +653,7 @@ function drawQueue(container) {
 
 function handleError(error, id) {
   if (error === revoked) showPair();
+  if (error === unreachable && state.connected) { setOnline(false); return; }
   errorMessage(error, error === revoked ? "error" : id);
 }
 
@@ -550,7 +678,7 @@ async function olderTurns() {
   const route = state.route;
   control.disabled = true;
   try {
-    const page = await rpc("phone.detail", { ...state.target, before });
+    const page = await rpc("phone.detail", { ...state.target, before, web: true });
     if (route !== state.route) return;
     const scroll = $("transcript");
     const priorHeight = scroll.scrollHeight;
@@ -566,48 +694,56 @@ async function olderTurns() {
 }
 
 async function imagePart(file) {
-  const image = await createImageBitmap(file);
+  let image;
+  let url;
   try {
+    try { image = await createImageBitmap(file); } catch {
+      url = URL.createObjectURL(file);
+      image = new Image();
+      image.src = url;
+      await image.decode();
+    }
     const scale = Math.min(1, 1800 / Math.max(image.width, image.height));
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(image.width * scale));
     canvas.height = Math.max(1, Math.round(image.height * scale));
     canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
-    return { type: "image", name: file.name, dataBase64: canvas.toDataURL("image/jpeg", .8).split(",")[1] };
+    const dataBase64 = canvas.toDataURL("image/jpeg", .8).split(",")[1];
+    if (!dataBase64) throw new Error("写真を読めません");
+    return { type: "image", name: file.name.replace(/\.[^.]+$/, "") + ".jpg", dataBase64 };
   } finally {
-    image.close();
+    image?.close?.();
+    if (url) URL.revokeObjectURL(url);
   }
 }
 
-function photosChanged() {
-  const count = $("photos").files.length;
-  $("photo-button").textContent = count ? "写真 " + count + " 枚" : "写真";
+function photosChanged(input = "photos", control = "photo-button") {
+  const count = $(input).files.length;
+  $(control).textContent = count ? "写真 " + count + " 枚" : "写真";
+  updateComposer();
+}
+
+async function promptParts(text, files) {
+  if (files.length > 4) throw new Error("写真は 4 枚まで");
+  let images;
+  try { images = await Promise.all(files.map(imagePart)); } catch { throw new Error("写真を読めません"); }
+  return text.trim() ? [{ type: "text", text }, ...images] : images;
 }
 
 const turnOptions = new Map();
 let picker = null;
 
 async function send(now) {
-  if (!state.detail?.canSend || $("send").disabled) return;
+  if (!state.online || !state.detail?.canSend || $("send").disabled) return;
   const text = $("prompt").value;
   const files = Array.from($("photos").files);
   if (!text.trim() && files.length === 0) return;
-  if (files.length > 4) {
-    errorMessage(new Error("写真は 4 枚まで"));
-    return;
-  }
   const fields = state.target;
   const route = state.route;
   const options = turnOptions.get(route) || {};
-  $("send").disabled = $("send-now").disabled = true;
+  $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
   try {
-    let images;
-    try {
-      images = await Promise.all(files.map(imagePart));
-    } catch {
-      throw new Error("写真を読めません");
-    }
-    const parts = text.trim() ? [{ type: "text", text }, ...images] : images;
+    const parts = await promptParts(text, files);
     await rpc("phone.send", { ...fields, parts, options, now });
     if (state.route === route) {
       if ($("prompt").value === text) $("prompt").value = "";
@@ -616,6 +752,10 @@ async function send(now) {
         $("photos").value = "";
         photosChanged();
       }
+      resizePrompt();
+      updateComposer();
+      state.following = true;
+      followTranscript();
     } else if (state.drafts.get(route) === text) {
       state.drafts.delete(route);
     }
@@ -624,66 +764,112 @@ async function send(now) {
   } catch (error) {
     handleError(error);
   } finally {
-    $("send").disabled = $("send-now").disabled = false;
+    $("send").disabled = $("send-now").disabled = $("queue-send").disabled = false;
   }
 }
 
-async function showDiff() {
-  const fields = state.target;
-  const files = $("diff-files");
-  files.replaceChildren(element("p", "読み込み中", "muted"));
-  $("diff").showModal();
+function drawPatch(patch, text) {
+  let old = 0;
+  let next = 0;
+  let hunk = false;
+  const fragment = document.createDocumentFragment();
+  for (const line of text.replace(/\n$/, "").split("\n")) {
+    if (!hunk && /^(---|\+\+\+) /.test(line)) continue;
+    const range = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (range) {
+      old = Number(range[1]);
+      next = Number(range[2]);
+      hunk = true;
+    }
+    const mark = hunk && !range ? line[0] : "";
+    const row = element("span", null, "diff-line");
+    if (mark === "+") row.classList.add("added");
+    if (mark === "-") row.classList.add("removed");
+    row.append(element("span", [" ", "-"].includes(mark) ? old++ : "", "line-no"),
+      element("span", [" ", "+"].includes(mark) ? next++ : "", "line-no"),
+      element("span", line, "line-code"));
+    fragment.append(row);
+  }
+  patch.replaceChildren(fragment);
+}
+
+async function showDiff(turn) {
+  if (!state.online || !state.target || $("diff").open) return;
+  const fields = turn == null ? state.target : { ...state.target, turn };
+  const method = turn == null ? "phone.diff" : "phone.turnDiff";
+  const dialog = $("diff");
+  const files = element("div");
+  const current = () => dialog.open && files.isConnected;
+  $("diff-title").textContent = turn == null ? "作業ツリーの差分" : "このターンの差分";
+  $("diff-files").replaceChildren(files);
+  files.append(element("p", "読み込み中", "muted"));
+  dialog.showModal();
   try {
-    const changes = await rpc("phone.diff", fields);
-    if (!$("diff").open || fields.key !== state.target?.key) return;
+    const result = await rpc(method, fields);
+    if (!current()) return;
+    const changes = turn == null ? result : result.files;
     files.replaceChildren(...changes.map(change => {
       const file = element("details", null, "diff-file");
       const counts = element("span", null, "muted");
-      counts.append(element("span", "+" + change.added, "added"), " ",
-        element("span", "−" + change.removed, "removed"));
+      if (change.added != null) counts.append(element("span", "+" + change.added, "added"), " ");
+      if (change.removed != null) counts.append(element("span", "−" + change.removed, "removed"));
       const name = element("summary", change.path + " ");
       name.append(counts);
-      const patch = element("pre");
+      const patch = element("pre", null, "patch");
       file.append(name, patch);
+      let loading = false;
       file.addEventListener("toggle", async () => {
-        if (!file.open || patch.dataset.loaded) return;
+        if (!file.open || patch.dataset.loaded || loading) return;
+        loading = true;
         patch.textContent = "読み込み中";
         try {
-          const [row] = await rpc("phone.diff", { ...fields, path: change.path });
-          patch.replaceChildren();
-          if (!row?.patch) patch.textContent = "差分なし";
-          else {
-            const lines = row.patch.split("\n");
-            const block = document.createDocumentFragment();
-            for (const line of lines) {
-              const type = line.startsWith("+") && !line.startsWith("+++") ? " added" :
-                line.startsWith("-") && !line.startsWith("---") ? " removed" : "";
-              block.append(element("span", line, "diff-line" + type));
-            }
-            patch.append(block);
-          }
+          const response = await rpc(method, { ...fields, path: change.path });
+          const [row] = turn == null ? response : response.files;
+          if (row?.patch) drawPatch(patch, row.patch);
+          else patch.textContent = row?.patch === "" ? "差分なし" : "差分の記録がありません";
           patch.dataset.loaded = "true";
         } catch (error) {
           if (error === revoked) handleError(error);
           else patch.textContent = error.message;
+        } finally {
+          loading = false;
         }
       });
       return file;
     }));
-    if (!changes.length) files.append(element("p", "差分なし", "muted"));
+    if (!changes.length) files.append(element("p",
+      turn == null || result.captured ? "差分なし" : "このターンの差分は記録されていません", "muted"));
   } catch (error) {
     if (error === revoked) handleError(error);
-    else files.replaceChildren(element("p", error.message, "status-error"));
+    else if (current()) files.replaceChildren(element("p", error.message, "status-error"));
   }
 }
 
 function fillEfforts(effort = "") {
-  const model = picker.models.find(row => row.id === ($("model-name").value || picker.current));
+  const model = picker.models.find(row => row.id === ($("model-name").value || picker.current)) ||
+    picker.models.find(row => row.isDefault);
   const values = model?.efforts || [];
   $("effort").replaceChildren(new Option("既定", ""), ...values.map(value =>
     new Option(model.effortLabels?.[value] || value, value)));
   if (values.includes(effort)) $("effort").value = effort;
   show("effort-label", values.length > 0);
+}
+
+const permissionLabels = { Supervised: "監督", AutoEdits: "編集を許可", Auto: "自動", FullAccess: "フルアクセス" };
+
+function fillLaunchOptions() {
+  const agent = picker.agents.find(row => row.id === $("provider").value);
+  const accounts = agent?.accounts || [];
+  $("account").replaceChildren(new Option("既定", ""), ...accounts.map(name => new Option(name, name)));
+  show("account-label", accounts.length > 0);
+  const modes = agent?.permissions || [];
+  $("permission").replaceChildren(...modes.map(mode => new Option(permissionLabels[mode], mode)));
+  show("permission-label", modes.length > 1);
+  show("initial-photo-button", Boolean(agent?.images));
+  if (!agent?.images) {
+    $("initial-photos").value = "";
+    photosChanged("initial-photos", "initial-photo-button");
+  }
 }
 
 function fillModels(model = "", effort = "") {
@@ -698,42 +884,55 @@ function fillModels(model = "", effort = "") {
   fillEfforts(effort);
 }
 
-async function openModel(project) {
+async function openModel(fresh) {
+  if (!state.online || $("model").open) return;
+  const projects = fresh ? state.projects.filter(project => project.cwd) : [];
+  const project = projects[0];
+  if (fresh && !project) return;
   const next = {
     project, thread: state.detail?.thread, current: project ? "" : state.detail?.model,
-    catalog: null, models: [], route: state.route,
+    catalog: null, models: [], route: state.route, projects, agents: [], starting: false,
   };
   picker = next;
-  $("model-title").textContent = project?.name || "モデル";
+  $("model-title").textContent = project ? "新しいスレッド" : "モデル";
   $("model-submit").textContent = project ? "始める" : "選ぶ";
   $("model-submit").disabled = true;
   $("initial-prompt").value = "";
+  $("initial-photos").value = "";
+  photosChanged("initial-photos", "initial-photo-button");
+  show("initial-photo-button", false);
   $("provider").replaceChildren();
+  $("project").replaceChildren(...projects.map(row => new Option(row.name, row.id)));
+  show("project-label", Boolean(project));
   show("provider-label", Boolean(project));
   show("initial-label", Boolean(project));
+  show("account-label", false);
+  show("permission-label", false);
   errorMessage(null, "model-error");
   fillModels();
   $("model").showModal();
   const isOpen = () => picker === next && $("model").open;
   try {
     if (project) {
-      const installed = (await rpc("agent.providers")).filter(row => row.availability.type === "ready");
+      const installed = await rpc("phone.options");
       if (!isOpen()) return;
+      next.agents = installed;
       $("provider").replaceChildren(...installed.map(row => new Option(providerName(row.id), row.id)));
       if (!installed.length) throw new Error("使えるエージェントがありません");
+      fillLaunchOptions();
     }
     // Discovery may answer while provider model lists are still loading.
     for (let attempt = 0; attempt < 12 && isOpen(); attempt++) {
       const catalog = await rpc("agent.models", next.catalog ? { after: next.catalog.revision } : {});
       if (!isOpen()) return;
-      if (catalog || !next.catalog) {
+      if (!next.starting && (catalog || !next.catalog)) {
         const options = attempt === 0 && !project ? turnOptions.get(next.route) : {
           model: $("model-name").value, effort: $("effort").value,
         };
         next.catalog = catalog;
         fillModels(options?.model, options?.effort);
       }
-      $("model-submit").disabled = false;
+      $("model-submit").disabled = next.starting;
       if (next.catalog?.refreshing === false) return;
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
@@ -744,25 +943,40 @@ async function openModel(project) {
 
 $("model-form").addEventListener("submit", async event => {
   event.preventDefault();
+  if (!state.online || picker.starting) return;
   const options = {};
   if ($("model-name").value) options.model = $("model-name").value;
   if ($("effort").value) options.effort = $("effort").value;
-  const { project, route } = picker;
+  const current = picker;
+  const { project, route } = current;
   if (!project) {
     turnOptions.set(route, options);
     $("model").close();
     return;
   }
-  const initialPrompt = $("initial-prompt").value.trim() || undefined;
-  const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location, initialPrompt };
+  const text = $("initial-prompt").value;
+  const photos = $("initial-photos").files;
+  if (!text.trim() && !photos.length) return;
+  const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
+    permissionMode: $("permission").value || "Supervised", accountProfile: $("account").value || null };
+  current.starting = true;
   $("model-submit").disabled = true;
   try {
-    const started = await rpc("phone.start", fields);
-    location.hash = threadHash({ key: "", threadId: started.threadId });
+    const parts = await promptParts(text, Array.from(photos));
+    const started = await rpc("phone.start", { ...fields, parts });
+    if (state.route !== route) return;
+    openThread(threadHash({ key: "", threadId: started.threadId }));
+    if (started.sendError) {
+      $("prompt").value = text;
+      $("photos").files = photos;
+      photosChanged();
+      errorMessage(new Error(started.sendError));
+    }
   } catch (error) {
     handleError(error, "model-error");
   } finally {
-    $("model-submit").disabled = false;
+    current.starting = false;
+    if (picker === current) $("model-submit").disabled = false;
   }
 });
 
@@ -855,35 +1069,133 @@ $("pair-form").addEventListener("submit", async event => {
 });
 $("compose").addEventListener("submit", event => { event.preventDefault(); send(false); });
 $("send-now").addEventListener("click", () => send(true));
+$("queue-send").addEventListener("click", () => send(false));
 $("photo-button").addEventListener("click", () => $("photos").click());
-$("photos").addEventListener("change", photosChanged);
-$("choose-model").addEventListener("click", () => openModel(null));
-$("provider").addEventListener("change", () => fillModels());
+$("photos").addEventListener("change", () => photosChanged());
+$("initial-photo-button").addEventListener("click", () => $("initial-photos").click());
+$("initial-photos").addEventListener("change", () => photosChanged("initial-photos", "initial-photo-button"));
+$("choose-model").addEventListener("click", () => openModel(false));
+$("new-thread").addEventListener("click", () => openModel(true));
+$("project").addEventListener("change", () => {
+  picker.project = picker.projects.find(project => project.id === $("project").value);
+  fillModels();
+});
+$("provider").addEventListener("change", () => { fillModels(); fillLaunchOptions(); });
 $("model-name").addEventListener("change", () => fillEfforts());
 $("older").addEventListener("click", olderTurns);
-$("show-diff").addEventListener("click", showDiff);
+$("show-diff").addEventListener("click", () => showDiff());
 $("alerts").addEventListener("click", openPush);
 $("push-toggle").addEventListener("click", togglePush);
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));
-$("back").addEventListener("click", event => {
+$("search").addEventListener("input", () => updateProjects(state.projects, false));
+$("prompt").addEventListener("input", () => { resizePrompt(); updateComposer(); });
+$("transcript").addEventListener("scroll", () => {
+  const scroll = $("transcript");
+  state.following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
+  show("latest", !state.following);
+});
+$("latest").addEventListener("click", () => { state.following = true; followTranscript(); });
+setInterval(updateElapsed, 1000);
+
+function backToList() {
+  if (history.state?.fromList) history.back();
+  else {
+    history.replaceState(null, "", "/");
+    routeToLocation();
+  }
+}
+
+$("back").addEventListener("click", event => { event.preventDefault(); backToList(); });
+
+if (navigator.standalone || matchMedia("(display-mode: standalone)").matches) {
+  const conversation = $("conversation");
+  let edgeStart;
+  conversation.addEventListener("touchstart", event => {
+    const touch = event.touches[0];
+    edgeStart = event.touches.length === 1 && touch.clientX <= 24 ? touch : null;
+  }, { passive: true });
+  conversation.addEventListener("touchcancel", () => { edgeStart = null; });
+  conversation.addEventListener("touchend", event => {
+    const touch = event.changedTouches[0];
+    if (edgeStart && event.touches.length === 0 && touch.identifier === edgeStart.identifier) {
+      const distance = touch.clientX - edgeStart.clientX;
+      if (distance > 64 && distance > 2 * Math.abs(touch.clientY - edgeStart.clientY)) backToList();
+    }
+    edgeStart = null;
+  }, { passive: true });
+}
+
+$("thread-menu").addEventListener("click", () => {
+  if (!state.detail) return;
+  $("thread-name").value = state.detail.thread.title;
+  $("archive").textContent = "アーカイブ";
+  errorMessage(null, "thread-error");
+  $("thread-settings").showModal();
+});
+
+async function editThread(method, fields) {
+  const current = state.detail.thread;
+  const route = state.route;
+  $("rename-form").inert = true;
+  try {
+    await rpc(method, { ...target(current), ...fields });
+    const archived = method === "phone.archive";
+    updateProjects(state.projects.map(project => ({ ...project, threads: project.threads.flatMap(thread =>
+      thread.key !== current.key ? [thread] : archived ? [] : [{ ...thread, title: fields.title }]) })));
+    if (archived) {
+      cache.details = cache.details.filter(detail => detail.thread.key !== current.key);
+      saveCache();
+    }
+    if (state.route !== route) return;
+    $("thread-settings").close();
+    if (archived) backToList();
+    else restartRefresh();
+  } catch (error) {
+    handleError(error, "thread-error");
+  } finally {
+    $("rename-form").inert = false;
+  }
+}
+
+$("rename-form").addEventListener("submit", event => {
   event.preventDefault();
-  history.pushState(null, "", "/");
-  routeToLocation();
+  const title = $("thread-name").value.trim();
+  if (title) editThread("phone.rename", { title });
+});
+$("archive").addEventListener("click", () => {
+  if ($("archive").textContent === "アーカイブ") $("archive").textContent = "アーカイブする";
+  else editThread("phone.archive", {});
 });
 for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());
 }
-window.addEventListener("hashchange", routeToLocation);
+const locationChanged = () => { if (state.route !== location.hash) routeToLocation(); };
+window.addEventListener("hashchange", locationChanged);
+window.addEventListener("popstate", locationChanged);
 document.addEventListener("visibilitychange", restartRefresh);
 window.addEventListener("online", () => {
   if (state.connected) restartRefresh();
   else connect().catch(handleError);
 });
+window.addEventListener("offline", () => setOnline(false));
+
+if (window.visualViewport) {
+  const viewport = window.visualViewport;
+  const fitViewport = () => {
+    if (viewport.scale !== 1) return;
+    document.documentElement.style.setProperty("--viewport-height", `${viewport.height}px`);
+    document.documentElement.style.setProperty("--viewport-top", `${viewport.offsetTop}px`);
+    followTranscript();
+  };
+  viewport.addEventListener("resize", fitViewport);
+  viewport.addEventListener("scroll", fitViewport);
+  fitViewport();
+}
 
 const code = new URLSearchParams(location.hash.slice(1)).get("k");
 try {
   if (code) await pair(code);
-  else await connect();
+  else if (!restoreCache()) await connect();
 } catch (error) {
   showPair();
   if (code || error !== revoked) errorMessage(error);

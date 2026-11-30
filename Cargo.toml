@@ -4,7 +4,7 @@ members = ["crates/core", "crates/app-gpui", "crates/server", "crates/relay"]
 
 [workspace.package]
 edition = "2021"
-version = "0.8.78"
+version = "0.8.79"
 license = "MIT"
 
 [workspace.dependencies]

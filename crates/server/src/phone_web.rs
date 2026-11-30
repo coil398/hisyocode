@@ -12,6 +12,10 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
             "text/javascript; charset=utf-8",
             include_bytes!("../webapp/app.js"),
         ),
+        "/webapp/markdown.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../webapp/markdown.js"),
+        ),
         "/webapp/app.css" => (
             "text/css; charset=utf-8",
             include_bytes!("../webapp/app.css"),
@@ -46,7 +50,7 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
             ("Cache-Control", "no-cache"),
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
-            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
+            ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"),
         ],
         body,
     );

@@ -267,6 +267,31 @@ fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
     out
 }
 
+pub(crate) fn commit_diff(
+    project: &ProjectDirectory,
+    from: &str,
+    to: &str,
+    path: Option<&Path>,
+) -> Result<Vec<FileDiff>, String> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--raw",
+        "-z",
+        "--patch",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        from,
+        to,
+        "--",
+    ];
+    let path = path.map(Path::to_string_lossy);
+    args.extend(path.as_deref());
+    Ok(parse_diff(&git(project, &args)?))
+}
+
 pub struct WorkingDiff {
     pub files: Vec<FileDiff>,
     pub watch: HashSet<PathBuf>,
