@@ -2273,8 +2273,7 @@ fn phone_pairing_row(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
     let url = settings.phone_url();
     let qr = data.request.as_ref().filter(|request| request.share_url == url).and(data.qr.as_deref());
     let ready = url.zip(qr);
-    let busy = settings.phone_requested || settings.server_transition.is_some();
-    let can_pair = settings.lan && !busy;
+    let can_pair = settings.lan && !settings.phone_requested;
     div().id("phone-pair").debug_selector(|| "settings-row-phone-pair".into())
         .flex()
         .flex_col()
@@ -2538,6 +2537,51 @@ mod tests {
         view.read_with(cx, |root, _| {
             assert!(root.settings.lan && root.settings.connection_enabled());
         });
+    }
+
+    #[gpui::test]
+    fn phone_click_during_listener_restart_shows_qr_after_start(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.settings = Settings::with_pairing_file(temp.path().join("pairing"));
+            root.settings.open = true;
+            root.settings.select_page(Page::Connection);
+            root.settings.start_on("127.0.0.1:0", Supervisor::new(vec![])).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(760.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let scope = cx.debug_bounds("settings-lan").unwrap().center();
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_click(scope, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_click(scope, modifiers);
+        cx.update(|window, cx| window.draw(cx).clear());
+        let phone = cx.debug_bounds("settings-phone-connect").unwrap().center();
+        cx.simulate_click(phone, modifiers);
+        view.read_with(cx, |root, _| {
+            assert!(root.settings.lan);
+            assert!(matches!(root.settings.server_transition, Some(ServerTransition::Stopping(_))));
+            assert!(root.settings.phone_requested, "phone click was dropped during restart");
+            assert!(root.settings.phone_url().is_none());
+        });
+
+        let deadline = Instant::now() + LISTEN_WAIT;
+        while !view.update(cx, |root, cx| {
+            root.settings.poll_server();
+            root.settings.poll_phone(Instant::now());
+            cx.notify();
+            root.settings.phone_url().is_some()
+        }) {
+            assert!(Instant::now() < deadline, "restart did not produce a phone invite");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("pairing-qr").is_some());
     }
 
     #[gpui::test]
