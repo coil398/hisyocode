@@ -3188,6 +3188,7 @@ mod tests {
                     updated_at: "2026-11-29T10:00:00Z".into(),
                     url: "https://github.com/acme/demo/issues/42".into(),
                 },
+                cx.background_executor().now(),
             );
             root.dispatch("plugin.toggle:muse").unwrap();
             cx.notify();
@@ -3207,7 +3208,8 @@ mod tests {
         });
 
         let drag_to_plugin = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
-            let start = cx.debug_bounds(selector).expect(selector).center();
+            let link_bounds = cx.debug_bounds(selector).expect(selector);
+            let start = link_bounds.center();
             let mid = gpui::point(start.x - px(6.), start.y);
             let end = cx.debug_bounds("plugin-page-body").unwrap().center();
             cx.simulate_event(MouseDownEvent {
@@ -3222,7 +3224,22 @@ mod tests {
                 ..Default::default()
             });
             draw(cx);
-            assert!(!view.read_with(cx, |root, _| root.plugins.webview.borrow().is_visible()));
+            let drag_active = cx.update(|_, app| app.has_active_drag());
+            let (webview_visible, webview_active, webview_bounds) = view.read_with(cx, |root, _| {
+                let webview = root.plugins.webview.borrow();
+                (
+                    webview.is_visible(),
+                    webview.active_id().map(str::to_owned),
+                    webview.last_bounds("muse"),
+                )
+            });
+            assert!(
+                !webview_visible,
+                "link drag did not hide webview: selector={selector}, bounds={link_bounds:?}, \
+                 start={start:?}, mid={mid:?}, active_drag={drag_active}, \
+                 webview_visible={webview_visible}, active_id={webview_active:?}, \
+                 webview_bounds={webview_bounds:?}"
+            );
             cx.simulate_event(MouseMoveEvent {
                 position: end,
                 pressed_button: Some(MouseButton::Left),
@@ -3251,7 +3268,9 @@ mod tests {
             assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
         });
 
-        let issue_pos = cx.debug_bounds("github-issue-42").unwrap().center();
+        let issue_bounds = cx.debug_bounds("github-issue-42").unwrap();
+        let issue_pos = issue_bounds.center();
+        let menu_open_before = view.read_with(cx, |root, _| root.context_menu.is_some());
         cx.simulate_event(MouseDownEvent {
             position: issue_pos,
             button: MouseButton::Right,
@@ -3266,7 +3285,16 @@ mod tests {
         });
         draw(cx);
 
-        assert!(cx.debug_bounds("text-context-menu").is_some());
+        let menu_bounds = cx.debug_bounds("text-context-menu");
+        let (menu_open_after, webview_visible) = view.read_with(cx, |root, _| {
+            (root.context_menu.is_some(), root.plugins.webview.borrow().is_visible())
+        });
+        assert!(
+            menu_bounds.is_some(),
+            "right-click context menu missing: issue_bounds={issue_bounds:?}, \
+             issue_pos={issue_pos:?}, menu_open_before={menu_open_before}, \
+             menu_open_after={menu_open_after}, webview_visible={webview_visible}"
+        );
         view.read_with(cx, |root, _| {
             assert!(!root.plugins.webview.borrow().is_visible());
         });

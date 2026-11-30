@@ -442,6 +442,30 @@ pub(crate) fn drain_secretary_queue(supervisor: Option<&Supervisor>) {
     }
 }
 
+struct SecretaryQueueLease(fs::File);
+
+impl Drop for SecretaryQueueLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_secretary_queue_lease(
+    queue_home: &Path,
+) -> Result<Option<SecretaryQueueLease>, std::io::Error> {
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(queue_home.join("inbox.lease"))?;
+    match lease.try_lock() {
+        Ok(()) => Ok(Some(SecretaryQueueLease(lease))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn drain_secretary_batch(
     supervisor: Option<&Supervisor>,
     base: &Path,
@@ -453,17 +477,9 @@ fn drain_secretary_batch(
     if !path.try_exists()? && !drain.try_exists()? && !state.try_exists()? {
         return Ok(());
     }
-    let lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(queue_home.join("inbox.lease"))?;
-    match lease.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-    }
+    let Some(_lease) = acquire_secretary_queue_lease(queue_home)? else {
+        return Ok(());
+    };
 
     let mut db = rusqlite::Connection::open(state)?;
     db.execute_batch(
@@ -1075,8 +1091,10 @@ mod secretary_queue_tests {
         drain_secretary_batch(Some(&Supervisor::new(vec![])), home, home).unwrap();
         assert_eq!(pending_op(home)["tries"], 1);
         drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        let calls = adapter.calls();
+        assert_eq!(calls.len(), 2);
         assert_eq!(
-            adapter.calls()[1],
+            calls[1],
             FakeOp::SendPrompt(vec![PromptPart::Text("再開".into())])
         );
     }
@@ -1104,8 +1122,7 @@ mod secretary_queue_tests {
         assert_eq!(busy.list()[0].status, SessionStatus::Running);
         write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "待機"}));
 
-        let lease = fs::File::create(home.join("inbox.lease")).unwrap();
-        lease.lock().unwrap();
+        let lease = acquire_secretary_queue_lease(home).unwrap().unwrap();
         drain_secretary_batch(None, home, home).unwrap();
         drain_secretary_batch(Some(&busy), home, home).unwrap();
         assert!(home.join("inbox.jsonl").exists());
@@ -1136,5 +1153,21 @@ mod secretary_queue_tests {
         drop(busy);
         drain_secretary_batch(Some(&supervisor), home, home).unwrap();
         assert_eq!(adapter.calls().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secretary_queue_releases_lease_while_a_cloned_descriptor_is_alive() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let (adapter, supervisor) = interrupted_thread(home);
+        write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "fork"}));
+        let lease = acquire_secretary_queue_lease(home).unwrap().unwrap();
+        let inherited = lease.0.try_clone().unwrap();
+        drop(lease);
+
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        assert_eq!(adapter.calls().len(), 2);
+        drop(inherited);
     }
 }

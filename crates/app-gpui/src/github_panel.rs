@@ -193,7 +193,8 @@ impl RootView {
             return;
         };
         let state = &mut self.github;
-        let now = Instant::now();
+        // Use the executor clock so refresh intervals can be controlled in tests.
+        let now = cx.background_executor().now();
         if state.discovery.begin(now, REPOSITORY_INTERVAL, force) {
             let generation = state.generation;
             cx.spawn(async move |view, cx| {
@@ -303,7 +304,7 @@ impl RootView {
         self.focus_composer();
         self.github.detail = Some(detail.clone());
         if let Some(repo) = self.github.repo().cloned() {
-            self.fetch_github(&repo, detail, Instant::now(), true, cx);
+            self.fetch_github(&repo, detail, cx.background_executor().now(), true, cx);
         }
         cx.notify();
     }
@@ -1275,16 +1276,21 @@ fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
 
 #[cfg(test)]
 impl RootView {
-    pub(crate) fn seed_test_issue(&mut self, slug: &str, issue: github::Issue) {
+    pub(crate) fn seed_test_issue(
+        &mut self,
+        slug: &str,
+        issue: github::Issue,
+        now: Instant,
+    ) {
         let project = self.github_project().unwrap();
         let repo = Repository {
             project: project.clone(),
             slug: slug.to_owned(),
             branch: Some("main".into()),
         };
-        let now = Instant::now();
         self.github.source = Some(project.clone());
         self.github.fallback = self.terminal_project().ok().filter(|w| w != &project);
+        // Seed cache ages from the same clock used by sync_github.
         self.github.discovery.started = Some(now);
         self.github.repository = Some(Ok(repo.clone()));
         self.github.tab = Some(PanelTab::Issue);
