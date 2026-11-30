@@ -191,6 +191,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         if self.displaying_web_plugin() {
+            if let Some(id) = self.plugins.selected.clone() {
+                self.insert_link_to_web_plugin(&id, text, None, cx);
+                return;
+            }
             self.leave_plugin();
         }
         self.close_thread_info();
@@ -318,7 +322,9 @@ impl RootView {
             }
             add(
                 "link-menu-insert",
-                "入力欄に追加".into(),
+                self.active_plugin_title()
+                    .map(|name| format!("{name} の入力欄に追加"))
+                    .unwrap_or_else(|| "入力欄に追加".into()),
                 has_text,
                 MenuAction::InsertLink(link.text.clone()),
             );

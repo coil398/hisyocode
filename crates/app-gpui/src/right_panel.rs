@@ -137,6 +137,8 @@ struct AgySubagents {
     source: Option<AgySource>,
     reader: Option<agy::Reader>,
     children: Vec<agy::Child>,
+    worker: Option<std::sync::Arc<agy::WorkerState>>,
+    last_tab: Option<PanelTab>,
     checked_at: Option<Instant>,
     reading: bool,
     error: Option<String>,
@@ -245,6 +247,32 @@ impl RootView {
                     }))
             })
             .collect::<Vec<_>>();
+        if self.is_agy_panel_session() {
+            tabs.push(
+                toolbar_button_shell(
+                    "right-panel-tab-worker",
+                    "ワーカー",
+                    "Antigravity ワーカーの様子",
+                    theme,
+                )
+                .debug_selector(|| "right-panel-tab-worker".into())
+                .min_w_0()
+                .px_1()
+                .when(tab == PanelTab::Worker, |button| {
+                    button.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))
+                })
+                .child(toolbar_button_label("ワーカー").when(
+                    tab == PanelTab::Worker,
+                    |label| label.font_weight(gpui::FontWeight::SEMIBOLD),
+                ))
+                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                    if root.panel_tab() != Some(PanelTab::Worker) {
+                        root.show_panel_tab(PanelTab::Worker);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
         if self.hermes.enabled() || self.displaying_hermes() || tab == PanelTab::Hermes {
             tabs.push(
                 toolbar_button_shell("right-panel-tab-hermes", "Hermes", "Hermes メニュー", theme)
@@ -273,6 +301,7 @@ impl RootView {
             PanelTab::Subagents => self.render_subagents_tab(theme, cx),
             PanelTab::Hooks => self.render_hooks_tab(theme, cx),
             PanelTab::Prompts => self.render_prompts_tab(theme, cx),
+            PanelTab::Worker => self.render_agy_worker_tab(theme, cx),
             PanelTab::Issue | PanelTab::Pull | PanelTab::Actions => self.render_github_tab(tab, theme, cx),
             PanelTab::Hermes => self.render_hermes_right_panel(theme, cx),
         };
@@ -349,6 +378,13 @@ impl RootView {
     fn panel_session(&self) -> Option<&Session> {
         if self.new_thread.open {
             return None;
+        }
+        if self.displaying_web_plugin() {
+            return self
+                .plugins
+                .context_key
+                .as_ref()
+                .and_then(|key| self.sidebar_session(key));
         }
         if let Some((remote, thread)) = self.selected_remote() {
             remote.session(thread)
@@ -555,8 +591,17 @@ impl RootView {
         body.into_any_element()
     }
 
+    pub(super) fn is_agy_panel_session(&self) -> bool {
+        self.panel_session().is_some_and(|session| {
+            matches!(session_list::runtime_name(&session.agent), "agy" | "antigravity")
+        })
+    }
+
     fn agy_source(&self) -> Option<AgySource> {
-        if self.panel_tab() != Some(PanelTab::Subagents) || self.selected_remote().is_some() {
+        if !matches!(self.panel_tab(), Some(PanelTab::Subagents | PanelTab::Worker))
+            || self.selected_remote().is_some()
+            || self.terminal_remote()
+        {
             return None;
         }
         let session = self.panel_session()?;
@@ -572,14 +617,24 @@ impl RootView {
     }
 
     pub(super) fn sync_agy_subagents(&mut self, cx: &mut Context<Self>) {
+        enum AgyRead {
+            Subagents(Vec<agy::Child>),
+            Worker(Option<std::sync::Arc<agy::WorkerState>>),
+        }
+
+        let tab = self.panel_tab();
         let source = self.agy_source();
         let state = &mut self.right_panel.agy;
         if state.source != source {
             *state = AgySubagents {
                 source: source.clone(),
+                last_tab: tab,
                 reading: state.reading,
                 ..Default::default()
             };
+        } else if state.last_tab != tab {
+            state.last_tab = tab;
+            state.checked_at = None;
         }
         if state.reading || state.checked_at.is_some_and(|at| {
             at.elapsed() < Duration::from_millis(super::REFRESH_TICK_MS)
@@ -587,35 +642,57 @@ impl RootView {
             return;
         }
         let (Some(source), Some(home)) = (source, self.term_base.clone()) else { return };
+        let want_worker = tab == Some(PanelTab::Worker);
         state.reading = true;
         let reader = state.reader.take();
         let previous_error = state.error.clone();
         cx.spawn(async move |view, cx| {
             let queried = source.clone();
-            let (reader, children) = cx.background_executor().spawn(async move {
+            let (reader, result) = cx.background_executor().spawn(async move {
                 let opened = match reader {
                     Some(reader) => Ok(Some(reader)),
                     None => {
-                        let native_id = queried.native_id.or_else(|| {
-                            hisyocode_core::event_replay::native_session_id(&home, &queried.thread_id)
-                        });
+                        let native_id = queried
+                            .native_id
+                            .or_else(|| {
+                                hisyocode_core::event_replay::native_session_id(&home, &queried.thread_id)
+                            })
+                            .or_else(|| {
+                                let id = queried
+                                    .thread_id
+                                    .strip_prefix("agy:")
+                                    .unwrap_or(&queried.thread_id);
+                                agy::is_conversation_id(id).then(|| id.to_owned())
+                            });
                         native_id.map(|id| agy::Reader::open(&home, &queried.location, &id)).transpose()
                     }
                 };
-                let (reader, children) = match opened {
+                let (reader, result) = match opened {
                     Ok(Some(mut reader)) => {
-                        let children = reader.read().map_err(|error| error.to_string());
-                        (Some(reader), children)
+                        let payload = if want_worker {
+                            reader.read_worker().map(AgyRead::Worker)
+                        } else {
+                            reader.read().map(AgyRead::Subagents)
+                        }
+                        .map_err(|error| error.to_string());
+                        (Some(reader), payload)
                     }
-                    Ok(None) => (None, Ok(Vec::new())),
+                    Ok(None) => (
+                        None,
+                        Ok(if want_worker {
+                            AgyRead::Worker(None)
+                        } else {
+                            AgyRead::Subagents(Vec::new())
+                        }),
+                    ),
                     Err(error) => (None, Err(error)),
                 };
-                if let Err(error) = &children {
+                if let Err(error) = &result {
                     if previous_error.as_ref() != Some(error) {
                         hisyocode_core::dlog::err("agy.subagents.read", &format!("thread={} {error}", queried.thread_id));
                     }
                 }
-                (reader, children)
+                (reader, result)
             }).await;
             let _ = view.update(cx, |root, cx| {
                 let state = &mut root.right_panel.agy;
@@ -626,11 +703,18 @@ impl RootView {
                 }
                 state.reader = reader;
                 let first_read = state.checked_at.replace(Instant::now()).is_none();
-                match children {
-                    Ok(children) => {
+                match result {
+                    Ok(AgyRead::Subagents(children)) => {
                         let recovered = state.error.take().is_some();
                         if state.children != children || first_read || recovered {
                             state.children = children;
+                            cx.notify();
+                        }
+                    }
+                    Ok(AgyRead::Worker(worker)) => {
+                        let recovered = state.error.take().is_some();
+                        if state.worker != worker || first_read || recovered {
+                            state.worker = worker;
                             cx.notify();
                         }
                     }
@@ -1103,6 +1187,451 @@ impl RootView {
             rows = rows.child(expandable_panel_row(row, key, cx));
         }
         rows.into_any_element()
+    }
+
+    fn render_agy_worker_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        use session_list::RowStatus;
+
+        let mut rows = panel_scroll("agy-worker-panel");
+        let Some(parent) = self.panel_session() else {
+            return rows.into_any_element();
+        };
+        if self.terminal_remote() {
+            return rows
+                .child(panel_message("この PC / WSL のスレッドのみ対応", theme))
+                .into_any_element();
+        }
+        let agy = &self.right_panel.agy;
+        let Some(worker) = agy.worker.as_ref() else {
+            let message = if agy.reading && agy.checked_at.is_none() {
+                "読み込み中…"
+            } else if agy.error.is_some() {
+                "ワーカーの記録を読めない"
+            } else {
+                "まだ記録がない"
+            };
+            return rows.child(panel_message(message, theme)).into_any_element();
+        };
+
+        let panel = self.selected_remote().map_or(&self.live, |(remote, _)| &remote.panel);
+        let local_status = self.local_row_status(parent);
+        let parent_running = panel.thread_info(&parent.id.0).is_some_and(|info| {
+            matches!(
+                info.status,
+                hisyocode_core::agent::SessionStatus::Running
+                    | hisyocode_core::agent::SessionStatus::WaitingApproval
+            )
+        }) || local_status == RowStatus::Running;
+        let badge_status = if parent_running {
+            RowStatus::Running
+        } else {
+            local_status
+        };
+        let parent_key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(parent));
+
+        rows = rows.child(worker_summary_card(
+            worker,
+            parent_running,
+            badge_status,
+            self.sidebar.now_ms,
+            theme,
+        ));
+        if !worker.checklist.is_empty() {
+            rows = rows.child(worker_steps_card(&worker.checklist, theme));
+        }
+        if !worker.models.is_empty() {
+            rows = rows.child(worker_models_card(&worker.models, theme));
+        }
+        if let Some(plan) = &worker.latest_plan {
+            let key = (parent_key.clone(), "worker:plan".into());
+            let expanded = self.right_panel.expanded.contains(&key);
+            rows = rows.child(expandable_panel_row(
+                worker_handoff_card(
+                    "agy-worker-plan",
+                    "最新の計画",
+                    plan,
+                    self.sidebar.now_ms,
+                    expanded,
+                    theme,
+                ),
+                key,
+                cx,
+            ));
+        }
+        if let Some(handback) = &worker.latest_handback {
+            let key = (parent_key.clone(), "worker:handback".into());
+            let expanded = self.right_panel.expanded.contains(&key);
+            rows = rows.child(expandable_panel_row(
+                worker_handoff_card(
+                    "agy-worker-handback",
+                    "差し戻し理由",
+                    handback,
+                    self.sidebar.now_ms,
+                    expanded,
+                    theme,
+                ),
+                key,
+                cx,
+            ));
+        }
+        if !worker.runs.is_empty() {
+            let mut list = div()
+                .id("agy-worker-runs")
+                .debug_selector(|| "agy-worker-runs".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .mt_2()
+                .child(panel_heading("動き", theme));
+            for run in &worker.runs {
+                let key = (parent_key.clone(), format!("worker-run:{}", run.id));
+                let expanded = self.right_panel.expanded.contains(&key);
+                let id = run.id.clone();
+                let row = div()
+                    .id(gpui::SharedString::from(format!("agy-worker-run-{id}")))
+                    .debug_selector(move || format!("agy-worker-run-{id}"))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_2()
+                    .rounded(crate::theme::R_SM)
+                    .hover(|row| row.bg(rgb(theme.bg[2])))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                single_line(worker_role_label(run.role).to_owned())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                single_line(format!(
+                                    "{} · {} ステップ · {}",
+                                    run.model,
+                                    run.steps,
+                                    elapsed_time(run.started_at, run.updated_at),
+                                ))
+                                .flex_1()
+                                .text_size(crate::theme::TEXT_XS)
+                                .text_color(rgb(theme.fg[1])),
+                            ),
+                    )
+                    .when_some(
+                        run.actions
+                            .last()
+                            .or(run.handoff.as_ref())
+                            .or(run.note.as_ref()),
+                        |row, preview| {
+                            row.child(
+                                single_line(preview.clone())
+                                    .text_size(crate::theme::TEXT_XS)
+                                    .text_color(rgb(theme.fg[1])),
+                            )
+                        },
+                    )
+                    .when(expanded, |row| row.child(worker_run_detail(run, theme)));
+                list = list.child(expandable_panel_row(row, key, cx));
+            }
+            rows = rows.child(list);
+        }
+        rows.into_any_element()
+    }
+}
+
+fn worker_summary_card(
+    worker: &agy::WorkerState,
+    parent_running: bool,
+    badge_status: session_list::RowStatus,
+    now: Timestamp,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let phase = match (worker.current_role, parent_running) {
+        (Some(agy::WorkerRole::Worker), true) => "ワーカー実行中",
+        (Some(agy::WorkerRole::Planner), true) => "プランナー検討中",
+        (Some(agy::WorkerRole::Single) | None, true) => "実行中",
+        (Some(agy::WorkerRole::Worker), false) => "ワーカー",
+        (Some(agy::WorkerRole::Planner), false) => "プランナー",
+        (Some(agy::WorkerRole::Single), false) => "単一モデル",
+        (None, false) => "待機中",
+    };
+    let mut step_summary = format!("合計 {} ステップ", worker.total_steps);
+    if let Some(model) = &worker.current_model {
+        step_summary = format!("{model} · {step_summary}");
+    }
+    let mut meta = format!("更新 {}前", elapsed_time(worker.updated_at, Some(now)));
+    if worker.orchestrator {
+        meta.push_str(&format!(
+            " · 委譲 {} · 戻し {}",
+            worker.handoffs, worker.handbacks
+        ));
+    }
+    div()
+        .id("agy-worker-summary")
+        .debug_selector(|| "agy-worker-summary".into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_1()
+        .p_2()
+        .rounded(crate::theme::R_SM)
+        .border_1()
+        .border_color(rgb(theme.line))
+        .bg(rgb(theme.card))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(crate::ui::provider_logo("agy", px(14.)))
+                .child(
+                    single_line(phase)
+                        .flex_1()
+                        .font_weight(gpui::FontWeight::SEMIBOLD),
+                )
+                .child(session_list::status_badge(badge_status, theme)),
+        )
+        .child(
+            single_line(step_summary)
+                .text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.fg[1])),
+        )
+        .child(
+            single_line(meta)
+                .text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.fg[2])),
+        )
+}
+
+fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gpui::Div> {
+    let done = steps
+        .iter()
+        .filter(|step| step.status == agy::StepStatus::Done)
+        .count();
+    let heading_label = format!("ステップ（{done}/{}）", steps.len());
+    div()
+        .id("agy-worker-steps")
+        .debug_selector(|| "agy-worker-steps".into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .p_2()
+        .rounded(crate::theme::R_SM)
+        .bg(rgb(theme.card))
+        .child(
+            div()
+                .text_size(crate::theme::TEXT_XS)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.fg[0]))
+                .child(heading_label),
+        )
+        .children(steps.iter().enumerate().map(|(index, step)| {
+            let (mark, mark_color, text_color) = match step.status {
+                agy::StepStatus::Done => ("✓", theme.success, theme.fg[1]),
+                agy::StepStatus::InProgress => ("●", theme.accent, theme.fg[0]),
+                agy::StepStatus::Failed => ("×", theme.danger, theme.danger),
+                agy::StepStatus::Skipped => ("−", theme.fg[2], theme.fg[2]),
+                agy::StepStatus::Pending => ("○", theme.fg[2], theme.fg[1]),
+            };
+            div()
+                .id(("agy-worker-step", index))
+                .flex()
+                .items_start()
+                .gap_2()
+                .text_size(crate::theme::TEXT_XS)
+                .child(div().flex_shrink_0().text_color(rgb(mark_color)).child(mark))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_color(rgb(text_color))
+                        .when(step.status == agy::StepStatus::InProgress, |label| {
+                            label.font_weight(gpui::FontWeight::SEMIBOLD)
+                        })
+                        .child(step.title.clone()),
+                )
+        }))
+}
+
+fn worker_models_card(models: &[agy::ModelStats], theme: Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("agy-worker-models")
+        .debug_selector(|| "agy-worker-models".into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .p_2()
+        .rounded(crate::theme::R_SM)
+        .bg(rgb(theme.card))
+        .child(
+            div()
+                .text_size(crate::theme::TEXT_XS)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.fg[0]))
+                .child("モデル内訳"),
+        )
+        .children(models.iter().enumerate().map(|(index, stat)| {
+            let role = worker_role_label(stat.role);
+            let tokens = format!(
+                "入力 {} · キャッシュ {} · 出力 {}",
+                format_compact_tokens(stat.input_tokens),
+                format_compact_tokens(stat.cache_read_tokens),
+                format_compact_tokens(stat.output_tokens),
+            );
+            div()
+                .id(("agy-worker-model", index))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .py_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(crate::theme::TEXT_XS)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(crate::theme::R_SM)
+                                .bg(rgb(theme.bg[2]))
+                                .text_color(rgb(theme.fg[0]))
+                                .child(role),
+                        )
+                        .child(
+                            single_line(stat.model.clone())
+                                .flex_1()
+                                .text_color(rgb(theme.fg[0])),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(theme.fg[1]))
+                                .child(format!("{} ステップ", stat.steps)),
+                        ),
+                )
+                .child(
+                    single_line(tokens)
+                        .text_size(crate::theme::TEXT_MICRO)
+                        .text_color(rgb(theme.fg[2])),
+                )
+        }))
+}
+
+fn worker_handoff_card(
+    id: &'static str,
+    title: &'static str,
+    handoff: &agy::Handoff,
+    now: Timestamp,
+    expanded: bool,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let age = elapsed_time(handoff.at, Some(now));
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .p_2()
+        .rounded(crate::theme::R_SM)
+        .bg(rgb(theme.card))
+        .hover(|card| card.bg(rgb(theme.bg[2])))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(crate::theme::TEXT_XS)
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.fg[0]))
+                        .child(title),
+                )
+                .child(
+                    single_line(format!("ステップ {} · {age}前", handoff.step_index))
+                        .flex_1()
+                        .text_color(rgb(theme.fg[2])),
+                ),
+        )
+        .when(!expanded, |card| {
+            card.child(
+                single_line(handoff.text.clone())
+                    .text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1])),
+            )
+        })
+        .when(expanded, |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1]))
+                    .child(handoff.text.clone()),
+            )
+        })
+}
+
+fn worker_run_detail(run: &agy::WorkerRun, theme: Theme) -> gpui::Div {
+    let id = run.id.clone();
+    div()
+        .debug_selector(move || format!("agy-worker-run-detail-{id}"))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_1()
+        .text_size(crate::theme::TEXT_XS)
+        .text_color(rgb(theme.fg[1]))
+        .when_some(run.handoff.as_ref(), |detail, handoff| {
+            detail.child(
+                div()
+                    .whitespace_normal()
+                    .text_color(rgb(theme.fg[0]))
+                    .child(format!("引き継ぎ: {handoff}")),
+            )
+        })
+        .when_some(run.note.as_ref(), |detail, note| {
+            detail.child(div().whitespace_normal().child(format!("メモ: {note}")))
+        })
+        .children(run.actions.iter().map(|action| single_line(action.clone())))
+}
+
+fn worker_role_label(role: agy::WorkerRole) -> &'static str {
+    match role {
+        agy::WorkerRole::Planner => "プランナー",
+        agy::WorkerRole::Worker => "ワーカー",
+        agy::WorkerRole::Single => "モデル",
+    }
+}
+
+fn format_compact_tokens(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
     }
 }
 
@@ -1699,6 +2228,122 @@ mod tests {
             assert!(root.right_panel.agy.children.is_empty());
             assert_eq!(root.panel_tab(), Some(PanelTab::Subagents));
         });
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn agy_worker_tab_is_visible_only_for_agy_and_shows_orchestrator_progress(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const PARENT: &str = "44444444-4444-4444-8444-444444444444";
+
+        let home = temp_home("agy-worker");
+        event_replay::save_meta(
+            &home,
+            &event_replay::ThreadMeta {
+                thread_id: "h-agy-worker".into(),
+                agent: "agy".into(),
+                cwd: None,
+                location: Some(Location::Native),
+                title: None,
+                native_session_id: Some(PARENT.into()),
+                model: None,
+                parent: None,
+            },
+        )
+        .unwrap();
+
+        let log = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(PARENT)
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-29T10:00:00Z\",\"content\":\"直して\"}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:02Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"input_tokens\":1200,\"cache_read_tokens\":400,\"output_tokens\":100,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"src/main.rs\"}}]}\n",
+                "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:05Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"input_tokens\":300,\"cache_read_tokens\":900,\"output_tokens\":80,\"tool_calls\":[{\"name\":\"exit_plan_mode\",\"args\":{\"plan\":\"右パネルにタブを出す\"}}]}\n",
+                "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:10Z\",\"model\":\"gemini-flash-worker-agy\",\"input_tokens\":2500,\"cache_read_tokens\":1000,\"output_tokens\":220,\"content\":\"編集した\",\"tool_calls\":[{\"name\":\"update_steps\",\"args\":{\"steps\":\"[{\\\"status\\\":\\\"done\\\",\\\"title\\\":\\\"調査\\\"},{\\\"status\\\":\\\"in_progress\\\",\\\"title\\\":\\\"テスト\\\"}]\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"crates/app-gpui/src/right_panel.rs\"}}]}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut parent = session("h-agy-worker", "Agy Thread", TurnStatus::Running);
+        parent.agent = AgentKind::Other("agy".into());
+        let agy_key = ThreadKey::of(&parent);
+        let other = session("other", "Codex Thread", TurnStatus::Completed);
+        let other_key = ThreadKey::of(&other);
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![parent, other]);
+            root.term_base = Some(home.clone());
+            root.select_key(&other_key);
+            root.show_panel_tab(PanelTab::Files);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        draw(cx);
+        assert!(cx.debug_bounds("right-panel-tab-worker").is_none());
+        view.read_with(cx, |root, _| assert!(!root.is_agy_panel_session()));
+
+        view.update(cx, |root, cx| {
+            root.select_key(&agy_key);
+            cx.notify();
+        });
+        draw(cx);
+
+        let worker_tab = cx
+            .debug_bounds("right-panel-tab-worker")
+            .expect("worker tab visible for agy")
+            .center();
+        cx.simulate_click(worker_tab, gpui::Modifiers::default());
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+
+        for selector in [
+            "agy-worker-summary",
+            "agy-worker-steps",
+            "agy-worker-models",
+            "agy-worker-plan",
+            "agy-worker-runs",
+            "agy-worker-run-3",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+        assert!(cx.debug_bounds("agy-worker-run-detail-3").is_none());
+        let run_row = cx.debug_bounds("agy-worker-run-3").unwrap().center();
+        cx.simulate_click(run_row, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("agy-worker-run-detail-3").is_some());
+
+        view.update(cx, |root, cx| {
+            root.select_key(&other_key);
+            cx.notify();
+        });
+        draw(cx);
+        cx.simulate_click(worker_tab, gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(!root.is_agy_panel_session());
+            assert_eq!(root.panel_tab(), Some(PanelTab::Files));
+        });
+
+        view.update(cx, |root, cx| {
+            root.select_key(&agy_key);
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("right-panel-tab-worker").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(root.is_agy_panel_session());
+            assert_eq!(root.panel_tab(), Some(PanelTab::Worker));
+        });
+
         fs::remove_dir_all(home).unwrap();
     }
 }

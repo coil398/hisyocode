@@ -156,7 +156,13 @@ fn max_width(chat_width: f32) -> f32 {
 impl RootView {
     pub(super) fn panel_tab(&self) -> Option<PanelTab> {
         let prefs = &self.fill.prefs.right_panel;
-        prefs.open.then_some(prefs.tab)
+        if !prefs.open {
+            return None;
+        }
+        if prefs.tab == PanelTab::Worker && !self.is_agy_panel_session() {
+            return Some(PanelTab::Files);
+        }
+        Some(prefs.tab)
     }
 
     pub(super) fn right_panel_width(&self, chat_width: f32) -> f32 {
@@ -924,7 +930,20 @@ impl RootView {
                                                             &path,
                                                         )),
                                                         _ => {
-                                                            this.insert_project_file(&path);
+                                                            if this.displaying_web_plugin() {
+                                                                if let Some(id) =
+                                                                    this.plugins.selected.clone()
+                                                                {
+                                                                    this.insert_link_to_web_plugin(
+                                                                        &id,
+                                                                        &project_files::relative_label(&path),
+                                                                        None,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            } else {
+                                                                this.insert_project_file(&path);
+                                                            }
                                                             None
                                                         }
                                                     };

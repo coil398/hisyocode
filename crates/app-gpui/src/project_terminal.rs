@@ -170,6 +170,11 @@ impl RootView {
     pub(super) fn terminal_remote(&self) -> bool {
         if self.new_thread.open {
             self.new_thread.remote.is_some()
+        } else if self.displaying_web_plugin() {
+            self.plugins
+                .context_key
+                .as_ref()
+                .is_some_and(|key| key.0.starts_with('@'))
         } else {
             self.remote_selected.is_some()
         }
@@ -178,6 +183,11 @@ impl RootView {
     pub(super) fn terminal_project(&self) -> Result<ProjectDirectory, String> {
         if self.terminal_remote() {
             return Err(REMOTE_MESSAGE.into());
+        }
+        if self.displaying_web_plugin() {
+            if let Some(project) = &self.plugins.context_project {
+                return Ok(project.clone());
+            }
         }
         let cwd = if let Some(workspace) = self.current_workspace() {
             Some(Path::new(&workspace.folder))
@@ -217,6 +227,9 @@ impl RootView {
     }
 
     pub(crate) fn project_terminal_open(&self) -> bool {
+        if self.displaying_web_plugin() {
+            return false;
+        }
         self.visible_project_terminal().is_some()
     }
 

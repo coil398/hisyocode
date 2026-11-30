@@ -28,6 +28,21 @@ impl WebBounds {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebInsertOutcome {
+    Inserted,
+    NoInput,
+    TimedOut,
+    Failed,
+}
+
+#[allow(dead_code)]
+pub(crate) enum WebInsertDispatch {
+    Immediate(WebInsertOutcome),
+    Pending(std::sync::mpsc::Receiver<WebInsertOutcome>),
+}
+
 #[derive(Clone, PartialEq)]
 struct Placement {
     id: String,
@@ -44,10 +59,17 @@ enum Command {
     Remove,
 }
 
+struct InsertText {
+    id: String,
+    text: String,
+    drop_pos: Option<(f64, f64)>,
+}
+
 #[derive(Default)]
 struct Pending {
     placement: Option<Placement>,
     commands: Vec<(String, Command)>,
+    inserts: Vec<InsertText>,
     dirty: bool,
     scheduled: bool,
 }
@@ -83,6 +105,12 @@ struct PluginWebView {
     history: Vec<String>,
     #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
     history_index: usize,
+    #[cfg(test)]
+    last_inserted: Option<String>,
+    #[cfg(test)]
+    last_drop_pos: Option<(f64, f64)>,
+    #[cfg(test)]
+    stub_no_input: bool,
 }
 
 #[derive(Default)]
@@ -137,9 +165,25 @@ impl WebViewHost {
         self.urls.get(id).map(String::as_str)
     }
 
-    #[cfg(test)]
     pub(crate) fn last_bounds(&self, id: &str) -> Option<WebBounds> {
         self.views.as_ref()?.views.get(id).map(|view| view.bounds)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_inserted(&self, id: &str) -> Option<&str> {
+        self.views.as_ref()?.views.get(id)?.last_inserted.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_drop_pos(&self, id: &str) -> Option<(f64, f64)> {
+        self.views.as_ref()?.views.get(id)?.last_drop_pos
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stub_no_input(&mut self, id: &str, value: bool) {
+        if let Some(view) = self.views.as_mut().and_then(|views| views.views.get_mut(id)) {
+            view.stub_no_input = value;
+        }
     }
 
     pub(crate) fn error(&self, id: &str) -> Option<&'static str> {
@@ -185,6 +229,15 @@ impl WebViewHost {
 
     pub(crate) fn go_forward(&mut self, id: &str) {
         self.pending.command(id, Command::Forward);
+    }
+
+    pub(crate) fn insert_text(&mut self, id: &str, text: &str, drop_pos: Option<(f64, f64)>) {
+        self.pending.inserts.push(InsertText {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            drop_pos,
+        });
+        self.pending.dirty = true;
     }
 
     pub(crate) fn take_nav_updates(&mut self) -> BTreeMap<String, String> {
@@ -249,7 +302,7 @@ impl WebViewHost {
                 let Some(host) = host.upgrade() else {
                     return;
                 };
-                let (mut views, placement, commands, data_dir, errors) = {
+                let (mut views, placement, commands, inserts, data_dir, errors) = {
                     let mut host = host.borrow_mut();
                     if host.stopped {
                         return;
@@ -259,6 +312,7 @@ impl WebViewHost {
                         host.views.take().unwrap_or_default(),
                         host.pending.placement.clone(),
                         std::mem::take(&mut host.pending.commands),
+                        std::mem::take(&mut host.pending.inserts),
                         host.data_dir.clone(),
                         host.errors.clone(),
                     )
@@ -283,6 +337,20 @@ impl WebViewHost {
                     parent
                 });
 
+                let insert_results: Vec<_> = inserts
+                    .into_iter()
+                    .map(|insert| {
+                        let result = views
+                            .views
+                            .get_mut(&insert.id)
+                            .map_or(
+                                WebInsertDispatch::Immediate(WebInsertOutcome::Failed),
+                                |view| view.insert_text(&insert),
+                            );
+                        (insert, result)
+                    })
+                    .collect();
+
                 {
                     let mut host = host.borrow_mut();
                     if host.stopped {
@@ -295,6 +363,10 @@ impl WebViewHost {
                     let _ = root.update(cx, |root, cx| {
                         let nav_changed = root.sync_webview_nav_updates();
                         if nav_changed || host.borrow().errors != errors {
+                            cx.notify();
+                        }
+                        for (insert, result) in insert_results {
+                            root.finish_web_insert(&insert.id, &insert.text, result, cx);
                             cx.notify();
                         }
                         Self::schedule(&host, cx.weak_entity(), window, cx);
@@ -473,12 +545,55 @@ impl WebViews {
                 bounds: placement.bounds,
                 history: vec![url],
                 history_index: 0,
+                #[cfg(test)]
+                last_inserted: None,
+                #[cfg(test)]
+                last_drop_pos: None,
+                #[cfg(test)]
+                stub_no_input: false,
             })
         }
     }
 }
 
 impl PluginWebView {
+    fn insert_text(&mut self, insert: &InsertText) -> WebInsertDispatch {
+        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+        {
+            let dispatch = || -> Result<_, String> {
+                let script = build_insert_text_script(&insert.text, insert.drop_pos)?;
+                if self.visible {
+                    let _ = self.native.focus();
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.native
+                    .evaluate_script_with_callback(&script, move |raw| {
+                        let _ = tx.send(parse_insert_outcome(&raw));
+                    })
+                    .map_err(|error| error.to_string())?;
+                Ok(WebInsertDispatch::Pending(rx))
+            };
+            dispatch().unwrap_or_else(|error| {
+                dlog::kv("webview.insert_text", &[("plugin", &insert.id), ("error", &error)]);
+                WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
+            })
+        }
+        #[cfg(test)]
+        {
+            if self.stub_no_input {
+                return WebInsertDispatch::Immediate(WebInsertOutcome::NoInput);
+            }
+            self.last_inserted = Some(insert.text.clone());
+            self.last_drop_pos = insert.drop_pos;
+            WebInsertDispatch::Immediate(WebInsertOutcome::Inserted)
+        }
+        #[cfg(all(not(any(target_os = "macos", target_os = "windows")), not(test)))]
+        {
+            let _ = insert.drop_pos;
+            WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
+        }
+    }
+
     fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if self.visible != visible {
             #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
@@ -638,4 +753,409 @@ fn ensure_clip_children(parent: &ParentHandle, clipped: &mut Option<isize>) -> R
     }
     *clipped = Some(raw);
     Ok(())
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(crate) fn build_insert_text_script(
+    text: &str,
+    drop_pos: Option<(f64, f64)>,
+) -> Result<String, String> {
+    let text_json = serde_json::to_string(text)
+        .map_err(|_| "挿入する文字列を作れない".to_string())?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let (drop_x, drop_y) = match drop_pos {
+        Some((x, y)) if x.is_finite() && y.is_finite() => {
+            (format!("{x:.2}"), format!("{y:.2}"))
+        }
+        _ => ("null".to_string(), "null".to_string()),
+    };
+    Ok(INSERT_SCRIPT_TEMPLATE
+        .replacen("__DROP_X__", &drop_x, 1)
+        .replacen("__DROP_Y__", &drop_y, 1)
+        .replacen("__TEXT__", &text_json, 1))
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn parse_insert_outcome(raw: &str) -> WebInsertOutcome {
+    let trimmed = raw.trim();
+    let unquoted = serde_json::from_str::<String>(trimmed)
+        .unwrap_or_else(|_| trimmed.to_string());
+    match unquoted.as_str() {
+        "ok" => WebInsertOutcome::Inserted,
+        "none" => WebInsertOutcome::NoInput,
+        _ => WebInsertOutcome::Failed,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+const INSERT_SCRIPT_TEMPLATE: &str = r#"(function(text, dropX, dropY) {
+  try {
+    var EDITABLE = 'textarea, input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]):not([type="range"]):not([type="color"]):not([type="image"]), [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]';
+    var INPUT_TYPES = { text: 1, search: 1, url: 1, email: 1, tel: 1, '': 1 };
+
+    function parentOf(el) {
+      if (!el) return null;
+      if (el.parentElement) return el.parentElement;
+      if (el.parentNode && el.parentNode.host) return el.parentNode.host;
+      if (el.getRootNode) {
+        var root = el.getRootNode();
+        if (root && root.host) return root.host;
+      }
+      return null;
+    }
+
+    function isEditable(el) {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = (el.tagName || '').toLowerCase();
+      if (el.disabled || el.readOnly) return false;
+      if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.closest && el.closest('[inert]')) return false;
+      if (tag === 'textarea') return true;
+      if (tag === 'input') {
+        var t = (el.type || 'text').toLowerCase();
+        return !!INPUT_TYPES[t];
+      }
+      var ce = el.getAttribute ? el.getAttribute('contenteditable') : null;
+      if (el.isContentEditable || ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+      if (el.getAttribute && el.getAttribute('role') === 'textbox') return true;
+      return false;
+    }
+
+    function isVisible(el) {
+      if (!el || !el.getBoundingClientRect) return false;
+      var r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12) return false;
+      var doc = el.ownerDocument || document;
+      var win = doc.defaultView || window;
+      var st = win.getComputedStyle ? win.getComputedStyle(el) : null;
+      if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+      return true;
+    }
+
+    function deepActiveElement(doc) {
+      var cur = doc.activeElement;
+      var depth = 0;
+      while (cur && depth++ < 12) {
+        if (cur.shadowRoot && cur.shadowRoot.activeElement) {
+          cur = cur.shadowRoot.activeElement;
+          continue;
+        }
+        if (cur.tagName === 'IFRAME') {
+          try {
+            if (cur.contentDocument && cur.contentDocument.activeElement) {
+              cur = cur.contentDocument.activeElement;
+              continue;
+            }
+          } catch (_) {}
+        }
+        break;
+      }
+      return cur;
+    }
+
+    function deepElementFromPoint(doc, x, y) {
+      var root = doc;
+      var cx = x;
+      var cy = y;
+      var cur = null;
+      for (var i = 0; i < 12; i++) {
+        if (!root || !root.elementFromPoint) break;
+        var hit = root.elementFromPoint(cx, cy);
+        if (!hit || hit === cur) break;
+        cur = hit;
+        if (hit.tagName === 'IFRAME') {
+          try {
+            var idoc = hit.contentDocument;
+            if (idoc) {
+              var ir = hit.getBoundingClientRect();
+              cx -= ir.left;
+              cy -= ir.top;
+              root = idoc;
+              continue;
+            }
+          } catch (_) {}
+        }
+        if (hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+          var inner = hit.shadowRoot.elementFromPoint(cx, cy);
+          if (inner && inner !== hit) {
+            root = hit.shadowRoot;
+            cur = inner;
+            continue;
+          }
+        }
+        break;
+      }
+      return cur;
+    }
+
+    function collectEditables(root, out, seen, state, depth) {
+      if (!root || depth > 8 || state.left <= 0) return;
+      try {
+        var found = root.querySelectorAll(EDITABLE);
+        for (var i = 0; i < found.length && state.left > 0; i++) {
+          state.left--;
+          var el = found[i];
+          if (seen.indexOf(el) === -1 && isEditable(el) && isVisible(el)) {
+            seen.push(el);
+            out.push(el);
+          }
+        }
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length && state.left > 0; j++) {
+          state.left--;
+          var node = all[j];
+          if (node.shadowRoot) {
+            collectEditables(node.shadowRoot, out, seen, state, depth + 1);
+          }
+          if (node.tagName === 'IFRAME') {
+            try {
+              if (node.contentDocument) {
+                collectEditables(node.contentDocument, out, seen, state, depth + 1);
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+
+    function scoreEditable(el) {
+      var tag = (el.tagName || '').toLowerCase();
+      var r = el.getBoundingClientRect();
+      var doc = el.ownerDocument || document;
+      var win = doc.defaultView || window;
+      var vh = win.innerHeight || 800;
+      var score = 0;
+      var ce = el.getAttribute ? el.getAttribute('contenteditable') : null;
+      if (tag === 'textarea') score += 45;
+      else if (el.isContentEditable || ce === '' || ce === 'true' || ce === 'plaintext-only') score += 42;
+      else if (el.getAttribute && el.getAttribute('role') === 'textbox') score += 38;
+      else score += 15;
+
+      if (el.hasAttribute && el.hasAttribute('data-lexical-editor')) score += 25;
+      if (el.className && String(el.className).indexOf('ProseMirror') !== -1) score += 25;
+      if (el.autofocus) score += 15;
+      score += Math.min(30, (r.width * r.height) / 1500);
+      score += ((r.top + r.height / 2) / Math.max(1, vh)) * 25;
+
+      var hint = (
+        (el.getAttribute && el.getAttribute('placeholder') || '') + ' ' +
+        (el.getAttribute && el.getAttribute('aria-label') || '') + ' ' +
+        (el.name || '')
+      ).toLowerCase();
+      var type = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
+      var role = el.getAttribute ? (el.getAttribute('role') || '').toLowerCase() : '';
+      if (type === 'search' || role === 'searchbox' || /search|検索|filter/.test(hint)) {
+        score -= 120;
+      }
+      if (r.width < 60) score -= 30;
+      return score;
+    }
+
+    function pickBest(list) {
+      var best = null;
+      var bestScore = -1e9;
+      for (var i = 0; i < list.length; i++) {
+        var s = scoreEditable(list[i]);
+        if (s > bestScore) {
+          bestScore = s;
+          best = list[i];
+        }
+      }
+      return best;
+    }
+
+    function findFromDropPoint(x, y) {
+      if (typeof x !== 'number' || typeof y !== 'number') return null;
+      var hit = deepElementFromPoint(document, x, y);
+      var cur = hit;
+      for (var step = 0; step < 5 && cur; step++) {
+        if (isEditable(cur) && isVisible(cur)) return cur;
+        var tag = (cur.tagName || '').toUpperCase();
+        if (tag !== 'BODY' && tag !== 'HTML' && cur.getBoundingClientRect) {
+          var rect = cur.getBoundingClientRect();
+          if (rect.height > 0 && rect.height <= 280) {
+            var nested = [];
+            collectEditables(cur, nested, [], { left: 1000 }, 0);
+            if (nested.length > 0) return pickBest(nested);
+          }
+        }
+        cur = parentOf(cur);
+      }
+      return null;
+    }
+
+    var active = deepActiveElement(document);
+    var target = findFromDropPoint(dropX, dropY);
+    if (!target && active && isEditable(active) && isVisible(active)) {
+      target = active;
+    }
+    if (!target) {
+      var all = [];
+      collectEditables(document, all, [], { left: 5000 }, 0);
+      target = pickBest(all);
+    }
+    if (!target) return 'none';
+
+    var hadFocus = (active === target);
+    var doc = target.ownerDocument || document;
+    var win = doc.defaultView || window;
+    try { target.focus({ preventScroll: false }); } catch (_) { try { target.focus(); } catch (_) {} }
+
+    var tag = (target.tagName || '').toLowerCase();
+    if (tag === 'textarea' || tag === 'input') {
+      var val = target.value || '';
+      var start = val.length;
+      var end = val.length;
+      if (hadFocus && typeof target.selectionStart === 'number') {
+        start = target.selectionStart;
+        end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
+      }
+      var before = val.slice(0, start);
+      var after = val.slice(end);
+      var prefix = (before.length > 0 && !/\s$/.test(before)) ? ' ' : '';
+      var suffix = (after.length > 0 && !/^\s/.test(after)) ? ' ' : '';
+      var chunk = prefix + text + suffix;
+      var next = before + chunk + after;
+
+      var proto = tag === 'textarea'
+        ? (win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype)
+        : (win.HTMLInputElement && win.HTMLInputElement.prototype);
+      var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+      if (desc && desc.set) desc.set.call(target, next);
+      else target.value = next;
+
+      var caret = start + chunk.length;
+      try { target.setSelectionRange(caret, caret); } catch (_) {}
+      try {
+        target.dispatchEvent(new (win.InputEvent || InputEvent)('input', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: chunk
+        }));
+      } catch (_) {
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'ok';
+    }
+
+    var sel = win.getSelection ? win.getSelection() : null;
+    if (!hadFocus || !sel || sel.rangeCount === 0 || !target.contains(sel.anchorNode)) {
+      var tail = doc.createRange();
+      tail.selectNodeContents(target);
+      tail.collapse(false);
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(tail);
+      }
+    }
+    var range = (sel && sel.rangeCount > 0) ? sel.getRangeAt(0) : null;
+    var pre = doc.createRange();
+    pre.selectNodeContents(target);
+    if (range) {
+      try { pre.setEnd(range.startContainer, range.startOffset); } catch (_) {}
+    }
+    var post = doc.createRange();
+    post.selectNodeContents(target);
+    if (range) {
+      try { post.setStart(range.endContainer, range.endOffset); } catch (_) {}
+    } else {
+      post.collapse(false);
+    }
+    var prevStr = pre.toString();
+    var nextStr = range ? post.toString() : '';
+    var prefixCe = (prevStr.length > 0 && !/\s$/.test(prevStr)) ? ' ' : '';
+    var suffixCe = (nextStr.length > 0 && !/^\s/.test(nextStr)) ? ' ' : '';
+    var chunkCe = prefixCe + text + suffixCe;
+    var beforeText = target.textContent || '';
+
+    var executed = false;
+    try { executed = !!doc.execCommand('insertText', false, chunkCe); } catch (_) {}
+    if (!executed || (target.textContent || '') === beforeText) {
+      try {
+        var dt = new DataTransfer();
+        dt.setData('text/plain', chunkCe);
+        target.dispatchEvent(new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt
+        }));
+      } catch (_) {}
+    }
+    if ((target.textContent || '') === beforeText) {
+      var canceled = false;
+      try {
+        var bi = new (win.InputEvent || InputEvent)('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: chunkCe
+        });
+        canceled = !target.dispatchEvent(bi);
+      } catch (_) {}
+      if (!canceled && (target.textContent || '') === beforeText) {
+        var rIns = range || doc.createRange();
+        if (!range) {
+          rIns.selectNodeContents(target);
+          rIns.collapse(false);
+        }
+        rIns.deleteContents();
+        var node = doc.createTextNode(chunkCe);
+        rIns.insertNode(node);
+        rIns.setStartAfter(node);
+        rIns.collapse(true);
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(rIns);
+        }
+        try {
+          target.dispatchEvent(new (win.InputEvent || InputEvent)('input', {
+            bubbles: true,
+            inputType: 'insertText',
+            data: chunkCe
+          }));
+        } catch (_) {
+          target.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+    }
+    return 'ok';
+  } catch (_) {
+    return 'error';
+  }
+})(__TEXT__, __DROP_X__, __DROP_Y__);"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_insert_outcome_accepts_json_or_plain_tokens() {
+        assert_eq!(parse_insert_outcome("\"ok\""), WebInsertOutcome::Inserted);
+        assert_eq!(parse_insert_outcome("ok"), WebInsertOutcome::Inserted);
+        assert_eq!(parse_insert_outcome("\"none\""), WebInsertOutcome::NoInput);
+        assert_eq!(parse_insert_outcome("\"error\""), WebInsertOutcome::Failed);
+        assert_eq!(parse_insert_outcome("null"), WebInsertOutcome::Failed);
+        assert_eq!(parse_insert_outcome(""), WebInsertOutcome::Failed);
+    }
+
+    #[test]
+    fn build_insert_text_script_escapes_quotes_newlines_and_coords() {
+        let script = build_insert_text_script(
+            "https://example.com/a\"b\nc\u{2028}日本語",
+            Some((120.5, 480.25)),
+        )
+        .expect("script");
+        assert!(script.ends_with("120.50, 480.25);"));
+        assert!(script.contains("\\\"b\\nc\\u2028日本語"));
+
+        let fallback = build_insert_text_script(
+            "https://example.com/__TEXT__",
+            Some((f64::NAN, 10.0)),
+        )
+        .expect("nan fallback");
+        assert!(fallback.ends_with("\"https://example.com/__TEXT__\", null, null);"));
+    }
 }

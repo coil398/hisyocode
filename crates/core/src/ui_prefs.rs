@@ -32,6 +32,7 @@ pub enum PanelTab {
     Subagents,
     Hooks,
     Prompts,
+    Worker,
     Issue,
     Pull,
     Actions,

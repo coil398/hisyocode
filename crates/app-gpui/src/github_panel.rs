@@ -131,7 +131,12 @@ impl GithubPanel {
 }
 
 impl RootView {
-    fn github_project(&self) -> Result<ProjectDirectory, String> {
+    pub(super) fn github_project(&self) -> Result<ProjectDirectory, String> {
+        if self.displaying_web_plugin() {
+            if let Some(project) = &self.plugins.context_github {
+                return Ok(project.clone());
+            }
+        }
         if !self.new_thread.open && !self.terminal_remote() {
             if let Some(cwd) = self
                 .list
@@ -1255,6 +1260,38 @@ fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
                 .child(heading(comment_heading(comment)))
                 .children(body(&comment.body, theme))
         }))
+}
+
+#[cfg(test)]
+impl RootView {
+    pub(crate) fn seed_test_issue(&mut self, slug: &str, issue: github::Issue) {
+        let project = self.github_project().unwrap();
+        let repo = Repository {
+            project: project.clone(),
+            slug: slug.to_owned(),
+            branch: Some("main".into()),
+        };
+        let now = Instant::now();
+        self.github.source = Some(project.clone());
+        self.github.fallback = self.terminal_project().ok().filter(|w| w != &project);
+        self.github.discovery.started = Some(now);
+        self.github.repository = Some(Ok(repo.clone()));
+        self.github.tab = Some(PanelTab::Issue);
+        self.github.shown = Some(Query::Issues(IssueFilter::Open, String::new()));
+        let key = RepoKey::from(&repo);
+        self.github.cache.entry(key).or_default().insert(
+            Query::Issues(IssueFilter::Open, String::new()),
+            Cached {
+                refresh: Refresh {
+                    started: Some(now),
+                    busy: false,
+                },
+                data: Some(Data::Issues(vec![issue])),
+                error: None,
+            },
+        );
+        self.show_panel_tab(PanelTab::Issue);
+    }
 }
 
 #[cfg(test)]

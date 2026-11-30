@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, SharedString};
+use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, Pixels, Point, SharedString};
 use hisyocode_core::sidebar_plugins::{
     self, PluginBookmark, PluginDescriptor, PluginKind, SidebarPluginsConfig, SidebarPosition,
 };
@@ -15,7 +15,9 @@ use super::{
 };
 use super::plugin_host::{self, native_plugin, NativeState, NATIVE_PLUGINS};
 use crate::settings::{control_button, hint, setting_row, toggle_switch, Page};
+use crate::theme::single_line;
 use crate::ui::{icon, icon_button, icon_close_button, provider_logo, ButtonVariant, Icon};
+use crate::webview::{WebInsertDispatch, WebInsertOutcome};
 
 #[derive(Default)]
 pub(crate) struct PluginsPanel {
@@ -32,6 +34,9 @@ pub(crate) struct PluginsPanel {
     pub(crate) settings_editing: Option<(InputField, Option<String>)>,
     pub(crate) page_editing: Option<InputField>,
     pub(crate) bookmarks_open: bool,
+    pub(crate) context_key: Option<hisyocode_core::threads::ThreadKey>,
+    pub(crate) context_project: Option<hisyocode_core::terminal::ProjectDirectory>,
+    pub(crate) context_github: Option<hisyocode_core::terminal::ProjectDirectory>,
     pub(crate) webview: Rc<RefCell<crate::webview::WebViewHost>>,
     pub(crate) bottom_scroll: gpui::ScrollHandle,
 }
@@ -232,6 +237,9 @@ impl RootView {
         self.plugins.selected = None;
         self.plugins.page_editing = None;
         self.plugins.bookmarks_open = false;
+        self.plugins.context_key = None;
+        self.plugins.context_project = None;
+        self.plugins.context_github = None;
         self.plugins.webview.borrow_mut().hide_all();
     }
 
@@ -259,6 +267,11 @@ impl RootView {
             self.selection_revision += 1;
             self.refresh.live_select = None;
         }
+        if !self.displaying_web_plugin() {
+            self.plugins.context_key = self.displayed_key();
+            self.plugins.context_project = self.terminal_project().ok();
+            self.plugins.context_github = self.github_project().ok();
+        }
         self.leave_hermes();
         self.usage_page.open = false;
         self.cancel_queue_edit();
@@ -276,6 +289,7 @@ impl RootView {
         self.plugins.bookmark_title.clear();
         self.plugins.bookmark_url.clear();
         self.plugins.page_editing = None;
+        self.fill.status = None;
         if let Some(raw_url) = target_url {
             let valid = sidebar_plugins::validate_web_url(raw_url)?;
             self.plugins.webview.borrow_mut().navigate(&desc.id, &valid);
@@ -471,6 +485,112 @@ impl RootView {
             .join("linux-web-app")
             .join(id);
         hisyocode_core::sys::open_web_app(&url, &profile)
+    }
+
+    pub(crate) fn insert_link_to_web_plugin(
+        &mut self,
+        id: &str,
+        text: &str,
+        drop_window_pos: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.close_thread_info();
+        self.plugins.bookmarks_open = false;
+        self.plugins.page_editing = None;
+        self.last_error = None;
+
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !crate::webview::WebViewHost::supports_embedded() && !cfg!(test) {
+            cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_owned()));
+            self.fill.note("コピーした（専用ウィンドウへ貼り付け）");
+            return;
+        }
+
+        let drop_pos = drop_window_pos.and_then(|pos| {
+            let bounds = self.plugins.webview.borrow().last_bounds(id)?;
+            let rel_x = f32::from(pos.x) as f64 - bounds.x;
+            let rel_y = f32::from(pos.y) as f64 - bounds.y;
+            if rel_x >= 0.0 && rel_y >= 0.0 && rel_x <= bounds.width && rel_y <= bounds.height {
+                Some((rel_x, rel_y))
+            } else {
+                None
+            }
+        });
+
+        self.plugins
+            .webview
+            .borrow_mut()
+            .insert_text(id, trimmed, drop_pos);
+    }
+
+    pub(crate) fn finish_web_insert(
+        &mut self,
+        id: &str,
+        text: &str,
+        dispatch: WebInsertDispatch,
+        cx: &mut Context<Self>,
+    ) {
+        match dispatch {
+            WebInsertDispatch::Immediate(outcome) => {
+                self.apply_web_insert_outcome(id, text, outcome, cx);
+            }
+            WebInsertDispatch::Pending(rx) => {
+                let plugin_id = id.to_owned();
+                let fallback_text = text.to_owned();
+                cx.spawn(async move |view, cx| {
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            use std::sync::mpsc::RecvTimeoutError;
+
+                            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                                Ok(outcome) => outcome,
+                                Err(RecvTimeoutError::Timeout) => WebInsertOutcome::TimedOut,
+                                Err(RecvTimeoutError::Disconnected) => WebInsertOutcome::Failed,
+                            }
+                        })
+                        .await;
+                    let _ = view.update(cx, |root, cx| {
+                        root.apply_web_insert_outcome(&plugin_id, &fallback_text, outcome, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_web_insert_outcome(
+        &mut self,
+        id: &str,
+        text: &str,
+        outcome: WebInsertOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        let (reason, note) = match outcome {
+            WebInsertOutcome::Inserted => {
+                let plugin_name = self
+                    .plugins
+                    .descriptor(id)
+                    .map(|desc| desc.name.as_str())
+                    .unwrap_or("Web");
+                self.fill.note(format!("{plugin_name} の入力欄に追加した"));
+                return;
+            }
+            WebInsertOutcome::NoInput => ("no_input", "入力欄が見つからないためコピーした"),
+            WebInsertOutcome::TimedOut => ("timeout", "リンクをコピーした"),
+            WebInsertOutcome::Failed => ("failed", "リンクをコピーした"),
+        };
+        hisyocode_core::dlog::kv(
+            "webview.insert_fallback",
+            &[("plugin", id), ("reason", reason)],
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.fill.note(note);
     }
 
     pub(super) fn navigate_plugin_url_draft(&mut self) -> Result<(), String> {
@@ -1116,6 +1236,11 @@ impl RootView {
         let save_id = id.clone();
         let home_tip = format!("{} のホームへ戻る", desc.name);
         let editing_url = self.plugins.page_editing == Some(InputField::PluginPageUrl);
+        let status_chip = self
+            .last_error
+            .as_deref()
+            .map(|err| (err.to_string(), true))
+            .or_else(|| self.fill.status.as_deref().map(|note| (note.to_string(), false)));
 
         div()
             .id("plugin-page-header")
@@ -1241,6 +1366,32 @@ impl RootView {
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             let draft = root.plugins.page_url_draft.clone();
                             root.last_error = root.save_plugin_url(&save_id, &draft).err();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(status_chip, |bar, (message, is_error)| {
+                bar.child(
+                    div()
+                        .id("plugin-page-status")
+                        .debug_selector(|| "plugin-page-status".into())
+                        .max_w(px(260.))
+                        .h(crate::theme::CONTROL_SM_H)
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded(crate::theme::R_SM)
+                        .border_1()
+                        .border_color(rgb(if is_error { theme.danger } else { theme.line }))
+                        .bg(rgb(theme.bg[2]))
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(if is_error { theme.danger } else { theme.fg[1] }))
+                        .cursor_pointer()
+                        .tooltip(crate::theme::tooltip(message.clone()))
+                        .child(single_line(message))
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = None;
+                            root.fill.status = None;
                             cx.notify();
                         })),
                 )
@@ -1408,17 +1559,13 @@ impl RootView {
             hint("読み込み中…", theme).into_any_element()
         };
 
-        let mut body = div()
-            .id("plugin-page-body")
-            .debug_selector(|| "plugin-page-body".into())
-            .flex()
-            .flex_col()
+        let drop_id = id.clone();
+        let mut inner = div()
             .flex_1()
             .w_full()
             .h_full()
             .min_h_0()
             .relative()
-            .bg(rgb(theme.bg[1]))
             .child(
                 div()
                     .absolute()
@@ -1436,7 +1583,7 @@ impl RootView {
             let canvas_id = id.clone();
             let canvas_url = target_url;
             let bg = theme.bg[1];
-            body = body.child(
+            inner = inner.child(
                 div()
                     .id("plugin-webview-canvas")
                     .debug_selector(|| "plugin-webview-canvas".into())
@@ -1456,6 +1603,29 @@ impl RootView {
                     ),
             );
         }
+
+        let mut body = div()
+            .id("plugin-page-body")
+            .debug_selector(|| "plugin-page-body".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .relative()
+            .border_2()
+            .border_color(rgb(theme.bg[1]))
+            .bg(rgb(theme.bg[1]))
+            .drag_over::<crate::root::DragLink>(move |style, _, _, _| {
+                style.border_color(rgb(theme.accent))
+            })
+            .can_drop(|value, _, _| value.downcast_ref::<crate::root::DragLink>().is_some())
+            .on_drop(cx.listener(move |root, link: &crate::root::DragLink, window, cx| {
+                root.insert_link_to_web_plugin(&drop_id, &link.text, Some(window.mouse_position()), cx);
+                cx.notify();
+            }))
+            .child(inner);
 
         if self.plugins.bookmarks_open {
             body = body.child(self.render_plugin_bookmarks_popover(&id, theme, cx));
@@ -2182,6 +2352,50 @@ mod tests {
 
     use crate::root::RootView;
     use crate::settings::Page;
+    use crate::webview::{WebInsertDispatch, WebInsertOutcome};
+
+    #[gpui::test]
+    fn web_plugin_reports_insert_only_after_confirmation(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        const LINK: &str = "https://example.com/docs";
+
+        for reply in [
+            Some(WebInsertOutcome::Inserted),
+            Some(WebInsertOutcome::NoInput),
+            Some(WebInsertOutcome::TimedOut),
+            Some(WebInsertOutcome::Failed),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(outcome) = reply {
+                tx.send(outcome).unwrap();
+            }
+            view.update(cx, |root, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("previous".into()));
+                root.fill.status = None;
+                root.finish_web_insert("muse", LINK, WebInsertDispatch::Pending(rx), cx);
+                assert!(root.fill.status.is_none());
+            });
+            cx.run_until_parked();
+            drop(tx);
+
+            let (status, clipboard) = match reply {
+                Some(WebInsertOutcome::Inserted) => ("Muse の入力欄に追加した", "previous"),
+                Some(WebInsertOutcome::NoInput) => ("入力欄が見つからないためコピーした", LINK),
+                Some(WebInsertOutcome::TimedOut | WebInsertOutcome::Failed) | None => {
+                    ("リンクをコピーした", LINK)
+                }
+            };
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.fill.status.as_deref(), Some(status));
+            });
+            cx.update(|_, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                    Some(clipboard)
+                );
+            });
+        }
+    }
 
     struct TmpHome(PathBuf);
 
@@ -2771,6 +2985,178 @@ mod tests {
             let wv = root.plugins.webview.borrow();
             assert!(wv.is_visible());
             assert_eq!(wv.current_url("muse"), Some("https://muse.ai/saved"));
+        });
+    }
+
+    #[gpui::test]
+    fn web_plugin_accepts_link_drag_drop_and_right_click_insert(cx: &mut gpui::TestAppContext) {
+        use crate::root::right_panel::PanelTab;
+        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+        use hisyocode_core::session::TurnItem;
+
+        let home = TmpHome::new("drop");
+        let work_dir = home.0.clone();
+        let mut session = crate::root::tests::session("s-drop", "drop test", TurnStatus::Completed);
+        session.cwd = Some(work_dir);
+        session.turns[0].items.push(TurnItem::AssistantMessage {
+            text: "参考 [公式](https://example.com/docs)".into(),
+        });
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session]);
+            root.term_base = Some(home.0.clone());
+            root.start_plugins(&home.0);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(880.)));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            draw_webview_frame(cx);
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+
+        view.update(cx, |root, cx| {
+            root.list.select(0);
+            root.seed_test_issue(
+                "github.com/acme/demo",
+                hisyocode_core::github::Issue {
+                    number: 42,
+                    title: "リンク挿入".into(),
+                    labels: Vec::new(),
+                    author: Some(hisyocode_core::github::User {
+                        login: "alice".into(),
+                    }),
+                    updated_at: "2026-11-29T10:00:00Z".into(),
+                    url: "https://github.com/acme/demo/issues/42".into(),
+                },
+            );
+            root.dispatch("plugin.toggle:muse").unwrap();
+            cx.notify();
+        });
+        draw(cx);
+
+        let row = cx.debug_bounds("plugin-row-muse").unwrap().center();
+        cx.simulate_click(row, gpui::Modifiers::default());
+        draw(cx);
+
+        assert!(cx.debug_bounds("github-issue-42").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(root.displaying_web_plugin());
+            let wv = root.plugins.webview.borrow();
+            assert!(wv.is_visible());
+            assert!(wv.last_bounds("muse").is_some());
+        });
+
+        let drag_to_plugin = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let start = cx.debug_bounds(selector).expect(selector).center();
+            let mid = gpui::point(start.x - px(6.), start.y);
+            let end = cx.debug_bounds("plugin-page-body").unwrap().center();
+            cx.simulate_event(MouseDownEvent {
+                position: start,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+            cx.simulate_event(MouseMoveEvent {
+                position: mid,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            });
+            draw(cx);
+            cx.simulate_event(MouseMoveEvent {
+                position: end,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            });
+            draw(cx);
+            cx.simulate_event(MouseUpEvent {
+                position: end,
+                button: MouseButton::Left,
+                click_count: 1,
+                ..Default::default()
+            });
+            draw(cx);
+        };
+
+        drag_to_plugin(cx, "github-issue-42");
+        assert!(cx.debug_bounds("plugin-page-status").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(root.displaying_web_plugin());
+            let wv = root.plugins.webview.borrow();
+            assert_eq!(
+                wv.last_inserted("muse"),
+                Some("https://github.com/acme/demo/issues/42")
+            );
+            assert!(wv.last_drop_pos("muse").is_some());
+            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
+        });
+
+        let issue_pos = cx.debug_bounds("github-issue-42").unwrap().center();
+        cx.simulate_event(MouseDownEvent {
+            position: issue_pos,
+            button: MouseButton::Right,
+            click_count: 1,
+            ..Default::default()
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: issue_pos,
+            button: MouseButton::Right,
+            click_count: 1,
+            ..Default::default()
+        });
+        draw(cx);
+
+        assert!(cx.debug_bounds("text-context-menu").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        let insert_btn = cx.debug_bounds("link-menu-insert").unwrap().center();
+        cx.simulate_click(insert_btn, gpui::Modifiers::default());
+        draw(cx);
+
+        view.read_with(cx, |root, _| {
+            assert!(root.displaying_web_plugin());
+            assert!(root.context_menu.is_none());
+            let wv = root.plugins.webview.borrow();
+            assert!(wv.is_visible());
+            assert_eq!(
+                wv.last_inserted("muse"),
+                Some("https://github.com/acme/demo/issues/42")
+            );
+            assert!(wv.last_drop_pos("muse").is_none());
+            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
+        });
+
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Browser);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("browser-thread-url-0").is_some());
+
+        drag_to_plugin(cx, "browser-thread-url-0");
+        view.read_with(cx, |root, _| {
+            assert_eq!(
+                root.plugins.webview.borrow().last_inserted("muse"),
+                Some("https://example.com/docs")
+            );
+        });
+
+        view.update(cx, |root, _| {
+            root.plugins.webview.borrow_mut().set_stub_no_input("muse", true);
+        });
+        drag_to_plugin(cx, "browser-thread-url-0");
+        view.read_with(cx, |root, _| {
+            assert_eq!(
+                root.fill.status.as_deref(),
+                Some("入力欄が見つからないためコピーした")
+            );
+        });
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("https://example.com/docs")
+            );
         });
     }
 }

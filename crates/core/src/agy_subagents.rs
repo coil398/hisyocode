@@ -57,11 +57,86 @@ pub(crate) struct UsageStep {
     pub tokens: TokenUsage,
 }
 
+pub fn is_conversation_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WorkerRole {
+    Planner,
+    Worker,
+    Single,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkStep {
+    pub title: String,
+    pub status: StepStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelStats {
+    pub model: String,
+    pub role: WorkerRole,
+    pub steps: u64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub last_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub step_index: u64,
+    pub at: Option<Timestamp>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerRun {
+    pub id: String,
+    pub role: WorkerRole,
+    pub model: String,
+    pub started_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
+    pub steps: u64,
+    pub actions: Vec<String>,
+    pub note: Option<String>,
+    pub handoff: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerState {
+    pub orchestrator: bool,
+    pub current_role: Option<WorkerRole>,
+    pub current_model: Option<String>,
+    pub started_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
+    pub total_steps: u64,
+    pub handoffs: u64,
+    pub handbacks: u64,
+    pub checklist: Vec<WorkStep>,
+    pub models: Vec<ModelStats>,
+    pub latest_plan: Option<Handoff>,
+    pub latest_handback: Option<Handoff>,
+    pub runs: Vec<WorkerRun>,
+}
+
 pub struct Reader {
     brain: PathBuf,
     parent_id: Uuid,
     transcripts: BTreeMap<Uuid, CachedTranscript>,
     usage_only: bool,
+    worker: Option<CachedWorker>,
 }
 
 #[derive(Clone)]
@@ -69,6 +144,13 @@ struct CachedTranscript {
     modified: SystemTime,
     size: u64,
     transcript: Arc<Transcript>,
+}
+
+#[derive(Clone)]
+struct CachedWorker {
+    modified: SystemTime,
+    size: u64,
+    state: Option<Arc<WorkerState>>,
 }
 
 impl Reader {
@@ -87,7 +169,46 @@ impl Reader {
             parent_id,
             transcripts: BTreeMap::new(),
             usage_only: false,
+            worker: None,
         })
+    }
+
+    pub fn read_worker(&mut self) -> io::Result<Option<Arc<WorkerState>>> {
+        let _span = crate::dlog::slow("agy.worker.read");
+        let path = self
+            .brain
+            .join(self.parent_id.to_string())
+            .join(".system_generated/logs/transcript.jsonl");
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => {
+                self.worker = None;
+                return Ok(None);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.worker = None;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let size = meta.len();
+        let modified = meta.modified().ok();
+        if let Some(previous) = self
+            .worker
+            .as_ref()
+            .filter(|previous| Some(previous.modified) == modified && previous.size == size)
+        {
+            return Ok(previous.state.clone());
+        }
+        let state = read_worker_transcript(File::open(&path)?)?.map(Arc::new);
+        if let Some(modified) = modified {
+            self.worker = Some(CachedWorker {
+                modified,
+                size,
+                state: state.clone(),
+            });
+        }
+        Ok(state)
     }
 
     pub(crate) fn open_usage(home: &Path, location: &Location, parent_id: &str) -> Result<Self, String> {
@@ -373,6 +494,406 @@ fn parse_usage(line: &[u8]) -> Option<UsageStep> {
     })
 }
 
+#[derive(Deserialize)]
+struct ParentStep {
+    step_index: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    created_at: Option<String>,
+    content: Option<String>,
+    model: Option<String>,
+    input_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    tool_calls: Option<Vec<ParentToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct ParentToolCall {
+    name: String,
+    #[serde(default)]
+    args: Option<serde_json::Value>,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawWorkStep {
+    title: String,
+    status: String,
+}
+
+fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
+    let mut out = WorkerState::default();
+    let mut models: BTreeMap<(WorkerRole, String), ModelStats> = BTreeMap::new();
+    let mut runs: Vec<WorkerRun> = Vec::new();
+    let mut saw_plan_switch = false;
+    let mut in_execution = false;
+    let mut break_run = true;
+
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        let parsed = serde_json::from_slice::<ParentStep>(&line);
+        line.clear();
+        let Ok(step) = parsed else { continue };
+
+        let at = step
+            .created_at
+            .as_deref()
+            .and_then(crate::scan::datetime_ms);
+        out.started_at = out.started_at.or(at);
+        out.updated_at = out.updated_at.max(at);
+        out.total_steps = out.total_steps.max(step.step_index.saturating_add(1));
+
+        match step.kind.as_str() {
+            "USER_INPUT" => {
+                in_execution = false;
+                break_run = true;
+            }
+            "PLANNER_RESPONSE" => {
+                let response_model = step
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let model = response_model.unwrap_or("Antigravity").to_owned();
+                let lower = model.to_ascii_lowercase();
+                let role = if lower.contains("worker") || in_execution {
+                    WorkerRole::Worker
+                } else if lower.contains("orchestrator") || saw_plan_switch {
+                    WorkerRole::Planner
+                } else {
+                    WorkerRole::Single
+                };
+
+                let entry = models
+                    .entry((role, model.clone()))
+                    .or_insert_with(|| ModelStats {
+                        model: model.clone(),
+                        role,
+                        steps: 0,
+                        input_tokens: 0,
+                        cache_read_tokens: 0,
+                        output_tokens: 0,
+                        last_at: None,
+                    });
+                entry.steps += 1;
+                entry.input_tokens = entry
+                    .input_tokens
+                    .saturating_add(step.input_tokens.unwrap_or(0));
+                entry.cache_read_tokens = entry
+                    .cache_read_tokens
+                    .saturating_add(step.cache_read_tokens.unwrap_or(0));
+                entry.output_tokens = entry
+                    .output_tokens
+                    .saturating_add(step.output_tokens.unwrap_or(0));
+                entry.last_at = entry.last_at.max(at);
+
+                let same_run = !break_run
+                    && runs
+                        .last()
+                        .is_some_and(|run| run.role == role && run.model == model);
+                if !same_run {
+                    runs.push(WorkerRun {
+                        id: step.step_index.to_string(),
+                        role,
+                        model: model.clone(),
+                        started_at: at,
+                        updated_at: at,
+                        steps: 0,
+                        actions: Vec::new(),
+                        note: None,
+                        handoff: None,
+                    });
+                }
+                break_run = false;
+
+                if let Some(run) = runs.last_mut() {
+                    run.updated_at = run.updated_at.max(at);
+                    run.steps += 1;
+                    if let Some(content) = step
+                        .content
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        run.note = Some(clip_chars(content, 400));
+                    }
+                }
+
+                out.current_role = Some(role);
+                out.current_model = response_model.map(str::to_owned);
+
+                for call in step.tool_calls.into_iter().flatten() {
+                    let args = call.args.as_ref().or(call.arguments.as_ref());
+                    match call.name.as_str() {
+                        "update_steps" => {
+                            if let Some(steps) = args
+                                .and_then(|map| map.get("steps"))
+                                .and_then(parse_work_steps)
+                            {
+                                out.checklist = steps;
+                            }
+                            if let Some(run) = runs.last_mut() {
+                                push_action(&mut run.actions, "手順を更新".to_owned());
+                            }
+                        }
+                        "exit_plan_mode" => {
+                            saw_plan_switch = true;
+                            in_execution = true;
+                            break_run = true;
+                            out.handoffs += 1;
+                            out.current_role = Some(WorkerRole::Worker);
+                            out.current_model = None;
+                            let plan_text = args
+                                .and_then(|map| map.get("plan"))
+                                .and_then(decode_arg_str)
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty());
+                            if let Some(plan) = plan_text {
+                                if let Some(run) = runs.last_mut() {
+                                    run.handoff = Some(plan.clone());
+                                }
+                                out.latest_plan = Some(Handoff {
+                                    step_index: step.step_index,
+                                    at,
+                                    text: plan,
+                                });
+                            }
+                        }
+                        "enter_plan_mode" => {
+                            saw_plan_switch = true;
+                            in_execution = false;
+                            break_run = true;
+                            out.handbacks += 1;
+                            out.current_role = Some(WorkerRole::Planner);
+                            out.current_model = None;
+                            let reason_text = args
+                                .and_then(|map| map.get("reason"))
+                                .and_then(decode_arg_str)
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty());
+                            if let Some(reason) = reason_text {
+                                if let Some(run) = runs.last_mut() {
+                                    run.handoff = Some(reason.clone());
+                                }
+                                out.latest_handback = Some(Handoff {
+                                    step_index: step.step_index,
+                                    at,
+                                    text: reason,
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Some(run) = runs.last_mut() {
+                                push_action(&mut run.actions, format_tool_action(&call.name, args));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if out.total_steps == 0 {
+        return Ok(None);
+    }
+
+    let has_worker = models
+        .keys()
+        .any(|(role, _)| *role == WorkerRole::Worker);
+    if saw_plan_switch || has_worker {
+        for run in &mut runs {
+            if run.role == WorkerRole::Single {
+                run.role = WorkerRole::Planner;
+            }
+        }
+        let mut merged: BTreeMap<(WorkerRole, String), ModelStats> = BTreeMap::new();
+        for ((role, name), stats) in models {
+            let role = if role == WorkerRole::Single {
+                WorkerRole::Planner
+            } else {
+                role
+            };
+            let entry = merged.entry((role, name.clone())).or_insert_with(|| ModelStats {
+                model: name,
+                role,
+                steps: 0,
+                input_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 0,
+                last_at: None,
+            });
+            entry.steps = entry.steps.saturating_add(stats.steps);
+            entry.input_tokens = entry.input_tokens.saturating_add(stats.input_tokens);
+            entry.cache_read_tokens = entry
+                .cache_read_tokens
+                .saturating_add(stats.cache_read_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(stats.output_tokens);
+            entry.last_at = entry.last_at.max(stats.last_at);
+        }
+        models = merged;
+        if out.current_role == Some(WorkerRole::Single) {
+            out.current_role = Some(WorkerRole::Planner);
+        }
+    }
+
+    let mut model_list: Vec<ModelStats> = models.into_values().collect();
+    model_list.sort_by(|a, b| {
+        a.role
+            .cmp(&b.role)
+            .then_with(|| b.steps.cmp(&a.steps))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    out.orchestrator = saw_plan_switch
+        || model_list.iter().any(|m| m.role != WorkerRole::Single)
+        || out.handoffs > 0
+        || out.handbacks > 0;
+    out.models = model_list;
+
+    runs.reverse();
+    runs.truncate(24);
+    out.runs = runs;
+
+    Ok(Some(out))
+}
+
+fn push_action(actions: &mut Vec<String>, action: String) {
+    actions.push(action);
+    if actions.len() > 24 {
+        let excess = actions.len() - 24;
+        actions.drain(0..excess);
+    }
+}
+
+fn decode_arg_str(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(raw) => {
+            if raw.starts_with('"') && raw.ends_with('"') {
+                if let Ok(inner) = serde_json::from_str::<String>(raw) {
+                    return Some(inner);
+                }
+            }
+            Some(raw.clone())
+        }
+        _ => None,
+    }
+}
+
+fn parse_work_steps(val: &serde_json::Value) -> Option<Vec<WorkStep>> {
+    let raw_steps: Vec<RawWorkStep> = match val {
+        serde_json::Value::Array(_) => serde_json::from_value(val.clone()).ok()?,
+        serde_json::Value::String(raw) => {
+            if let Ok(steps) = serde_json::from_str::<Vec<RawWorkStep>>(raw) {
+                steps
+            } else {
+                let inner = serde_json::from_str::<String>(raw).ok()?;
+                serde_json::from_str::<Vec<RawWorkStep>>(&inner).ok()?
+            }
+        }
+        _ => return None,
+    };
+    Some(
+        raw_steps
+            .into_iter()
+            .filter_map(|raw| {
+                let title = raw.title.trim().to_owned();
+                if title.is_empty() {
+                    return None;
+                }
+                let status = match raw.status.trim() {
+                    "in_progress" => StepStatus::InProgress,
+                    "done" => StepStatus::Done,
+                    "skipped" => StepStatus::Skipped,
+                    "failed" => StepStatus::Failed,
+                    _ => StepStatus::Pending,
+                };
+                Some(WorkStep { title, status })
+            })
+            .collect(),
+    )
+}
+
+fn format_tool_action(name: &str, args: Option<&serde_json::Value>) -> String {
+    let str_arg = |key: &str| {
+        args.and_then(|map| map.get(key))
+            .and_then(decode_arg_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    match name {
+        "run_command" => {
+            if let Some(summary) = str_arg("toolSummary").or_else(|| str_arg("CommandLine")) {
+                format!("コマンド · {}", clip_one_line(&summary, 64))
+            } else {
+                "コマンド".to_owned()
+            }
+        }
+        "edit_file" => {
+            if let Some(path) = str_arg("Path") {
+                format!("編集 · {}", file_basename(&path))
+            } else {
+                "編集".to_owned()
+            }
+        }
+        "write_file" => {
+            if let Some(path) = str_arg("Path") {
+                format!("作成 · {}", file_basename(&path))
+            } else {
+                "作成".to_owned()
+            }
+        }
+        "read_file" => {
+            if let Some(path) = str_arg("Path") {
+                format!("閲覧 · {}", file_basename(&path))
+            } else {
+                "閲覧".to_owned()
+            }
+        }
+        "search_web" => {
+            if let Some(query) = str_arg("query") {
+                format!("検索 · {}", clip_one_line(&query, 64))
+            } else {
+                "検索".to_owned()
+            }
+        }
+        "invoke_subagent" => {
+            if let Some(role) = str_arg("Role").or_else(|| str_arg("TypeName")) {
+                format!("サブ起動 · {}", clip_one_line(&role, 64))
+            } else {
+                "サブ起動".to_owned()
+            }
+        }
+        _ => format!("ツール · {name}"),
+    }
+}
+
+fn file_basename(path: &str) -> String {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    clip_one_line(name, 48)
+}
+
+fn clip_one_line(text: &str, max_chars: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_chars(&single, max_chars)
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let end = text
+        .char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(idx, _)| idx);
+    format!("{}…", &text[..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +1054,172 @@ mod tests {
         )
         .unwrap();
         assert!(reader.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reads_parent_orchestrator_and_worker_state_with_cache() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(is_conversation_id(PARENT));
+        assert!(!is_conversation_id("not-a-uuid"));
+
+        let mut reader = Reader::open(home.path(), &Location::Native, PARENT).unwrap();
+        assert!(reader.read_worker().unwrap().is_none());
+
+        let log = reader
+            .brain
+            .join(PARENT)
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let initial = concat!(
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-11-29T10:00:00Z\",\"content\":\"修正して\"}\n",
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:02Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"input_tokens\":1000,\"cache_read_tokens\":200,\"output_tokens\":150,\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"\\\"src/main.rs\\\"\"}}]}\n",
+            "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:05Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"input_tokens\":500,\"cache_read_tokens\":800,\"output_tokens\":100,\"tool_calls\":[{\"name\":\"exit_plan_mode\",\"args\":{\"plan\":\"\\\"手順1を実行\\\"\"}}]}\n",
+            "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:10Z\",\"model\":\"gemini-flash-worker-agy\",\"input_tokens\":2000,\"cache_read_tokens\":3000,\"output_tokens\":300,\"content\":\"編集した\",\"tool_calls\":[{\"name\":\"update_steps\",\"args\":{\"steps\":\"[{\\\"status\\\":\\\"done\\\",\\\"title\\\":\\\"調査する\\\"},{\\\"status\\\":\\\"in_progress\\\",\\\"title\\\":\\\"テストする\\\"}]\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"crates/app/src/lib.rs\"}},{\"name\":\"run_command\",\"args\":{\"toolSummary\":\"\\\"Run unit tests\\\"\"}}]}\n",
+            "{\"step_index\":4,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:12Z\",\"model\":\"gemini-flash-worker-agy\",\"input_tokens\":400,\"cache_read_tokens\":600,\"output_tokens\":50,\"tool_calls\":[{\"name\":\"enter_plan_mode\",\"args\":{\"reason\":\"\\\"仕様確認が必要\\\"\"}}]}\n",
+            "{\"step_index\":5"
+        );
+        fs::write(&log, initial).unwrap();
+
+        let state = reader.read_worker().unwrap().expect("worker state");
+        assert!(state.orchestrator);
+        assert_eq!(state.current_role, Some(WorkerRole::Planner));
+        assert_eq!(state.current_model, None);
+        assert_eq!(state.total_steps, 5);
+        assert_eq!(state.handoffs, 1);
+        assert_eq!(state.handbacks, 1);
+        assert_eq!(
+            state.checklist,
+            vec![
+                WorkStep {
+                    title: "調査する".into(),
+                    status: StepStatus::Done
+                },
+                WorkStep {
+                    title: "テストする".into(),
+                    status: StepStatus::InProgress
+                },
+            ]
+        );
+        assert_eq!(
+            state.latest_plan.as_ref().map(|h| h.text.as_str()),
+            Some("手順1を実行")
+        );
+        assert_eq!(
+            state.latest_handback.as_ref().map(|h| h.text.as_str()),
+            Some("仕様確認が必要")
+        );
+        assert_eq!(state.models.len(), 2);
+        assert_eq!(state.models[0].role, WorkerRole::Planner);
+        assert_eq!(state.models[0].steps, 2);
+        assert_eq!(state.models[0].input_tokens, 1500);
+        assert_eq!(state.models[0].cache_read_tokens, 1000);
+        assert_eq!(state.models[0].output_tokens, 250);
+        assert_eq!(state.models[1].role, WorkerRole::Worker);
+        assert_eq!(state.models[1].steps, 2);
+        assert_eq!(state.models[1].input_tokens, 2400);
+
+        assert_eq!(state.runs.len(), 2);
+        assert_eq!(state.runs[0].role, WorkerRole::Worker);
+        assert_eq!(state.runs[0].steps, 2);
+        assert_eq!(state.runs[0].note.as_deref(), Some("編集した"));
+        assert_eq!(state.runs[0].handoff.as_deref(), Some("仕様確認が必要"));
+        assert_eq!(
+            state.runs[0].actions,
+            vec![
+                "手順を更新".to_owned(),
+                "編集 · lib.rs".to_owned(),
+                "コマンド · Run unit tests".to_owned(),
+            ]
+        );
+        assert_eq!(state.runs[1].role, WorkerRole::Planner);
+        assert_eq!(state.runs[1].handoff.as_deref(), Some("手順1を実行"));
+        assert_eq!(state.runs[1].actions, vec!["閲覧 · main.rs".to_owned()]);
+
+        let cached = reader.read_worker().unwrap().expect("cached");
+        assert!(Arc::ptr_eq(&state, &cached));
+
+        let appended = format!(
+            "{initial},\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:15Z\",\"model\":\"gemini-pro-orchestrator-neon\",\"tool_calls\":[{{\"name\":\"exit_plan_mode\",\"args\":{{\"plan\":\"完了\"}}}}]}}\n"
+        );
+        fs::write(&log, appended).unwrap();
+        let updated = reader.read_worker().unwrap().expect("updated");
+        assert!(!Arc::ptr_eq(&state, &updated));
+        assert_eq!(updated.current_role, Some(WorkerRole::Worker));
+        assert_eq!(updated.current_model, None);
+        assert_eq!(updated.handoffs, 2);
+    }
+
+    #[test]
+    fn worker_phase_model_follows_transcript_at_each_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("transcript.jsonl");
+        let records = [
+            (
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator"}"#,
+                WorkerRole::Planner,
+                Some("gemini-pro-orchestrator"),
+            ),
+            (
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator","tool_calls":[{"name":"exit_plan_mode"}]}"#,
+                WorkerRole::Worker,
+                None,
+            ),
+            (
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","model":"gemini-flash-worker"}"#,
+                WorkerRole::Worker,
+                Some("gemini-flash-worker"),
+            ),
+            (
+                r#"{"step_index":3,"type":"PLANNER_RESPONSE","model":"gemini-flash-worker","tool_calls":[{"name":"enter_plan_mode"}]}"#,
+                WorkerRole::Planner,
+                None,
+            ),
+            (
+                r#"{"step_index":4,"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator"}"#,
+                WorkerRole::Planner,
+                Some("gemini-pro-orchestrator"),
+            ),
+        ];
+        let mut transcript = String::new();
+        for (record, role, model) in records {
+            transcript.push_str(record);
+            transcript.push('\n');
+            fs::write(&log, &transcript).unwrap();
+            let state = read_worker_transcript(File::open(&log).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (state.current_role, state.current_model.as_deref()),
+                (Some(role), model)
+            );
+        }
+    }
+
+    #[test]
+    fn reads_single_model_agy_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let mut reader = Reader::open(home.path(), &Location::Native, CHILD).unwrap();
+        let log = reader
+            .brain
+            .join(CHILD)
+            .join(".system_generated/logs/transcript.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            concat!(
+                "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:02Z\",\"model\":\"gemini-2.5-pro\",\"input_tokens\":100,\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"rust gpui\"}}]}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-11-29T10:00:04Z\",\"model\":\"gemini-2.5-pro\",\"content\":\"調べた\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let state = reader.read_worker().unwrap().expect("single state");
+        assert!(!state.orchestrator);
+        assert_eq!(state.current_role, Some(WorkerRole::Single));
+        assert_eq!(state.models.len(), 1);
+        assert_eq!(state.models[0].role, WorkerRole::Single);
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(state.runs[0].actions, vec!["検索 · rust gpui".to_owned()]);
+        assert_eq!(state.runs[0].note.as_deref(), Some("調べた"));
     }
 }
