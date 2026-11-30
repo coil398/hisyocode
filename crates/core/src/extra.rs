@@ -116,6 +116,12 @@ mod tests {
     }
 
     #[test]
+    fn halt_reports_that_an_external_turn_cannot_be_interrupted() {
+        let result = halt("claude".into(), "external".into(), String::new(), "stop".into());
+        assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れない");
+    }
+
+    #[test]
     fn auto_compact_waits_for_threshold_and_known_max() {
         assert!(!should_auto_compact(false, 80, 90, Some(100), false));
         assert!(!should_auto_compact(true, 80, 90, None, false));
@@ -223,25 +229,19 @@ pub fn set_closed_many(ids: Vec<String>, on: bool) -> Result<Vec<String>, String
 }
 
 pub fn halt(runtime: String, session_id: String, cwd: String, action: String) -> Result<String, String> {
-    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがない")?;
-    match action.as_str() {
-        "kill" => {
-            let st = crate::sys::cmd("kill")
-                .args(["-TERM", &hit.pid])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !st.success() {
-                return Err("kill できない".into());
-            }
-            audit("kill", &format!("{} {}", runtime, session_id));
-            Ok("止めた".into())
-        }
-        _ => {
-            crate::permit::write_tty_pub(&hit.tty, "\u{3}")?;
-            audit("stop", &format!("{} {}", runtime, session_id));
-            Ok("割り込んだ".into())
-        }
+    if action != "kill" {
+        return Err("外の端末には割り込みを送れない".into());
     }
+    let hit = crate::permit::find_proc(&runtime, &session_id, &cwd).ok_or("プロセスがない")?;
+    let st = crate::sys::cmd("kill")
+        .args(["-TERM", &hit.pid])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !st.success() {
+        return Err("kill できない".into());
+    }
+    audit("kill", &format!("{} {}", runtime, session_id));
+    Ok("止めた".into())
 }
 
 #[derive(Serialize)]
