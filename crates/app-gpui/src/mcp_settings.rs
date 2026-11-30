@@ -50,6 +50,13 @@ impl McpSettings {
         };
         self.issued = None;
     }
+
+    fn select_scope(&mut self, scope: Scope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.issued = None;
+        }
+    }
 }
 
 pub(crate) struct Tailnet {
@@ -463,7 +470,7 @@ pub(crate) fn element(
                     )
                     .on_click(cx.listener(
                         move |root, _: &ClickEvent, _, cx| {
-                            root.settings.mcp.scope = scope;
+                            root.settings.mcp.select_scope(scope);
                             cx.notify();
                         },
                     ))
@@ -622,6 +629,18 @@ pub(crate) fn approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_scope_hides_the_previous_bearer_token() {
+        let mut mcp = McpSettings::new();
+        mcp.select_scope(Scope::Full);
+        mcp.issued = Some("issued-for-full-access".into());
+        mcp.select_scope(Scope::Full);
+        assert!(mcp.issued.is_some());
+        mcp.select_scope(Scope::Read);
+        assert_eq!(mcp.scope, Scope::Read);
+        assert!(mcp.issued.is_none());
+    }
 
     #[test]
     fn app_steps_fill_the_url_for_oauth_and_bearer() {
