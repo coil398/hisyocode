@@ -6573,8 +6573,13 @@ impl RootView {
                 lines.push(format!("自動圧縮 {threshold} トークン"));
             }
         }
-        if let Some(cost) = breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total)) {
-            lines.push(format!("スレッドの費用 {cost}"));
+        if let Some(totals) = breakdown.as_ref().map(|usage| &usage.total) {
+            if let Some(cost) = Self::thread_cost_label(totals) {
+                lines.push(totals.tier_note().map_or_else(
+                    || format!("スレッドの費用 {cost}"),
+                    |note| format!("スレッドの費用 {cost}（{note}）"),
+                ));
+            }
         }
         let tokens = session_list::token_usage_text(breakdown.as_ref().filter(|usage| !usage.models.is_empty())
             .map_or(&session.usage, |usage| &usage.total.tokens));
@@ -8729,7 +8734,7 @@ mod tests {
             row.usage.output = 320;
             row.turns[0].reported_usage.push(ReportedUsage {
                 request: None, model: "Opus".into(), usage: row.usage.clone(),
-                cost_usd: "0.44".parse().unwrap(),
+                cost_usd: Some("0.44".parse().unwrap()), service_tier: None,
             });
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
@@ -8778,12 +8783,12 @@ mod tests {
             let mut row = session("thread-cost", "使用量", TurnStatus::Completed);
             row.turns[0].reported_usage = vec![
                 ReportedUsage {
-                    request: None, model: "Opus".into(), cost_usd: "0.44".parse().unwrap(),
+                    request: None, model: "Opus".into(), cost_usd: Some("0.44".parse().unwrap()), service_tier: None,
                     usage: TokenUsage { input: 3_000, output: 220, cached_input: 70_000,
                         cache_write: 500, ..Default::default() },
                 },
                 ReportedUsage {
-                    request: None, model: "Sonnet".into(), cost_usd: "0.13".parse().unwrap(),
+                    request: None, model: "Sonnet".into(), cost_usd: Some("0.13".parse().unwrap()), service_tier: None,
                     usage: TokenUsage { input: 280, output: 300, ..Default::default() },
                 },
             ];

@@ -295,7 +295,10 @@ pub struct ReportedUsage {
     pub request: Option<(String, String)>,
     pub model: String,
     pub usage: TokenUsage,
-    pub cost_usd: serde_json::Number,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

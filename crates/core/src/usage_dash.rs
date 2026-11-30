@@ -41,6 +41,10 @@ fn counts(totals: &Totals) -> String {
     if let Some(cost) = totals.cost {
         let cost = if cost > 0. && cost < 0.01 { "<$0.01".into() } else { format_usd(cost) };
         value.push_str(&format!(" · {cost}"));
+        if let Some(note) = totals.tier_note() {
+            value.push_str(" · ");
+            value.push_str(note);
+        }
     }
     value
 }

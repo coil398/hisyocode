@@ -309,12 +309,20 @@ pub(crate) fn claude_reported_usage(value: &Value, usage: &TokenUsage) -> Option
     if model.is_empty() || model == "<synthetic>" {
         return None;
     }
-    let cost_usd = value.get("costUSD")?.as_number()?.clone();
+    let cost_usd = value.get("costUSD").and_then(Value::as_number).cloned();
+    let service_tier = match value.pointer("/message/usage/speed").and_then(Value::as_str) {
+        Some(speed @ ("standard" | "fast")) => Some(speed.to_owned()),
+        _ => None,
+    };
+    if cost_usd.is_none() && service_tier.is_none() {
+        return None;
+    }
     Some(ReportedUsage {
         request: claude_usage_key(value),
         model: model.into(),
         usage: usage.clone(),
         cost_usd,
+        service_tier,
     })
 }
 
@@ -330,8 +338,13 @@ pub(crate) fn merge_reported_usage(records: &mut Vec<ReportedUsage>, next: Repor
         records.iter_mut().find(|held| held.request.as_ref() == Some(key))
     }) {
         held.usage.keep_max(&next.usage);
-        if next.cost_usd.as_f64() > held.cost_usd.as_f64() {
+        if next.cost_usd.as_ref().and_then(serde_json::Number::as_f64)
+            > held.cost_usd.as_ref().and_then(serde_json::Number::as_f64)
+        {
             held.cost_usd = next.cost_usd;
+        }
+        if next.service_tier.is_some() {
+            held.service_tier = next.service_tier;
         }
     } else {
         records.push(next);
@@ -385,6 +398,8 @@ pub enum PriceSource {
     Custom,
     Reported,
     Table,
+    TableThreadTier,
+    TableUnknownTier,
 }
 
 pub fn quote_usage(
@@ -420,24 +435,33 @@ pub fn quote_usage(
         })
 }
 
-/// 料金を報告したリクエストと、ターン合計に残る使用量を一度ずつ渡す。
+/// 料金区分や費用が分かるリクエストと、ターン合計に残る使用量を一度ずつ渡す。
 pub fn turn_usage_parts<'a>(
     turn: &'a crate::session::Turn,
     model: Option<&'a str>,
-) -> impl Iterator<Item = (Option<&'a str>, TokenUsage, Option<f64>)> + 'a {
+) -> impl Iterator<Item = (Option<&'a str>, TokenUsage, Option<f64>, Option<&'a str>)> + 'a {
     let mut remaining = turn.usage.clone().unwrap_or_default();
     for request in &turn.reported_usage {
         remaining = remaining.saturating_sub(&request.usage);
     }
     let residual = (turn.usage.is_some()
         && (turn.reported_usage.is_empty() || remaining != TokenUsage::default()))
-        .then_some((model, remaining, None));
+        .then_some((model, remaining, None, None));
     turn.reported_usage.iter()
-        .map(|request| (Some(request.model.as_str()), request.usage.clone(), request.cost_usd.as_f64()))
+        .map(|request| (
+            Some(request.model.as_str()),
+            request.usage.clone(),
+            request.cost_usd.as_ref().and_then(serde_json::Number::as_f64),
+            request.service_tier.as_deref(),
+        ))
         .chain(residual)
 }
 
 pub fn price_litellm(document: &serde_json::Value, model: &str, usage: &crate::session::TokenUsage) -> Option<f64> {
+    price_litellm_rates(litellm_rates(document, model)?, usage)
+}
+
+fn litellm_rates<'a>(document: &'a Value, model: &str) -> Option<&'a serde_json::Map<String, Value>> {
     let key = model.trim().to_ascii_lowercase();
     let key = key.split('[').next().unwrap_or(&key);
     let models = document.as_object()?;
@@ -445,14 +469,17 @@ pub fn price_litellm(document: &serde_json::Value, model: &str, usage: &crate::s
         else if key.starts_with("gpt-") || key.contains("codex") { "openai" }
         else if key.starts_with("grok-") { "xai" }
         else { "" };
-    let entry = models.get(key)
+    models.get(key)
         .or_else(|| (!maker.is_empty()).then(|| models.get(&format!("{maker}/{key}"))).flatten())
         .or_else(|| {
             let aliases: Vec<_> = models.iter().filter(|(name, _)| {
                 name.rsplit('/').next().is_some_and(|bare| bare.eq_ignore_ascii_case(key))
             }).collect();
             (aliases.len() == 1).then(|| aliases[0].1)
-        })?.as_object()?;
+        })?.as_object()
+}
+
+fn price_litellm_rates(entry: &serde_json::Map<String, Value>, usage: &TokenUsage) -> Option<f64> {
     let base_input = entry.get("input_cost_per_token")?.as_f64()?;
     let base_output = entry.get("output_cost_per_token")?.as_f64()?;
     let prompt = usage.input.saturating_add(usage.cached_input).saturating_add(usage.cache_write);
@@ -490,27 +517,20 @@ pub fn price_litellm(document: &serde_json::Value, model: &str, usage: &crate::s
 pub fn price_litellm_tier(document: &serde_json::Value, model: &str, usage: &crate::session::TokenUsage, tier: Option<&str>) -> Option<f64> {
     let Some(tier) = tier.filter(|tier| matches!(*tier, "fast" | "priority" | "ultrafast")) else { return price_litellm(document, model, usage) };
     let suffix = if tier == "ultrafast" { "_ultrafast" } else { "_priority" };
-    let mut adjusted = document.clone();
-    let key = model.trim().to_ascii_lowercase();
-    let key = key.split('[').next().unwrap_or(&key);
-    let models = adjusted.as_object_mut()?;
-    let maker = if key.starts_with("claude-") { "anthropic" } else if key.starts_with("gpt-") || key.contains("codex") { "openai" } else if key.starts_with("grok-") { "xai" } else { "" };
-    let full_key = format!("{maker}/{key}");
-    let selected = if models.contains_key(key) { key.to_string() } else if models.contains_key(&full_key) { full_key } else {
-        let matches: Vec<_> = models.keys().filter(|name| name.rsplit('/').next().is_some_and(|bare| bare.eq_ignore_ascii_case(key))).cloned().collect();
-        if matches.len() != 1 { return price_litellm(document, model, usage); }
-        matches[0].clone()
-    };
-    let entry = models.get_mut(&selected)?;
-    let rates = entry.as_object_mut()?;
+    let mut rates = litellm_rates(document, model)?.clone();
     let fields = ["input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost"];
     let multiplier = if tier == "fast" || tier == "priority" { rates.get("provider_specific_entry").and_then(|v| v.get("fast")).and_then(serde_json::Value::as_f64) } else { None };
+    if multiplier.is_none() && !fields[..2].iter().all(|field| {
+        rates.get(&format!("{field}{suffix}")).and_then(Value::as_f64).is_some()
+    }) {
+        return None;
+    }
     for field in fields {
         let specific = format!("{field}{suffix}");
         if let Some(value) = rates.get(&specific).cloned() { rates.insert(field.into(), value); }
         else if let (Some(base), Some(multiple)) = (rates.get(field).and_then(serde_json::Value::as_f64), multiplier) { rates.insert(field.into(), serde_json::json!(base * multiple)); }
     }
-    price_litellm(&adjusted, model, usage)
+    price_litellm_rates(&rates, usage)
 }
 
 #[cfg(test)]
@@ -741,5 +761,10 @@ mod tests {
         let usage = crate::session::TokenUsage { input: 10, cached_input: 0, cache_write: 0, output: 10, reasoning: 0 };
         assert!((price_litellm_tier(&table, "claude-fast", &usage, Some("priority")).unwrap() - 0.00006).abs() < 1e-12);
         assert!((price_litellm_tier(&table, "claude-fast", &usage, Some("ultrafast")).unwrap() - 0.00012).abs() < 1e-12);
+        assert!((price_litellm_tier(&table, "claude-fast", &usage, Some("standard")).unwrap() - 0.00003).abs() < 1e-12);
+        let standard_only = serde_json::json!({"claude-fast": {
+            "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
+        }});
+        assert_eq!(price_litellm_tier(&standard_only, "claude-fast", &usage, Some("fast")), None);
     }
 }

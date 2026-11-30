@@ -21,6 +21,7 @@ const DAY_SECONDS: i64 = 86_400;
 pub struct UsageRecord {
     at_ms: Timestamp,
     model: Option<String>,
+    service_tier: Option<String>,
     usage: TokenUsage,
     cost_basis: Option<TokenUsage>,
     reported: Option<f64>,
@@ -29,7 +30,7 @@ pub struct UsageRecord {
 impl UsageRecord {
     fn for_turn<'a>(turn: &'a Turn, model: Option<&'a str>, at_ms: Timestamp) -> impl Iterator<Item = Self> + 'a {
         let mut remaining = turn.usage.clone();
-        usage::turn_usage_parts(turn, model).map(move |(model, usage, reported)| {
+        usage::turn_usage_parts(turn, model).map(move |(model, usage, reported, service_tier)| {
             // ターン合計と個別リクエストの値が食い違う場合も、ヘッダーの合計に合わせる。
             let counted = if let Some(remaining) = &mut remaining {
                 let next = remaining.saturating_sub(&usage);
@@ -42,6 +43,7 @@ impl UsageRecord {
             Self {
                 at_ms,
                 model: model.map(str::to_owned),
+                service_tier: service_tier.map(str::to_owned),
                 cost_basis: (counted != usage).then_some(usage),
                 usage: counted,
                 reported,
@@ -50,7 +52,7 @@ impl UsageRecord {
     }
 
     pub fn quote(
-        &self, provider: &str, tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
+        &self, provider: &str, thread_tier: Option<&str>, prefs: &ModelPrefs, rates: Option<&Value>,
     ) -> Option<UsageQuote> {
         let model = self.model.as_deref().unwrap_or("不明");
         let tokens = self.cost_basis.as_ref().unwrap_or(&self.usage);
@@ -58,7 +60,19 @@ impl UsageRecord {
             let usd = usage::price_litellm(rates?, model, tokens)?;
             return Some(UsageQuote { usd, source: PriceSource::Table });
         }
-        usage::quote_usage(rates, model, tokens, tier, prefs, self.reported)
+        let tier = self.service_tier.as_deref();
+        let thread_tier = thread_tier.filter(|tier| {
+            matches!(*tier, "standard" | "default" | "fast" | "priority" | "ultrafast")
+        });
+        let mut quote = usage::quote_usage(rates, model, tokens, tier.or(thread_tier), prefs, self.reported)?;
+        if quote.source == PriceSource::Table && tier.is_none() {
+            if thread_tier.is_some() {
+                quote.source = PriceSource::TableThreadTier;
+            } else if matches!(provider, "claude" | "codex") {
+                quote.source = PriceSource::TableUnknownTier;
+            }
+        }
+        Some(quote)
     }
 }
 
@@ -174,6 +188,7 @@ impl AgyCache {
         reader.read_usage(|step| records.push(UsageRecord {
             at_ms: step.at_ms,
             model: step.model.clone(),
+            service_tier: None,
             usage: step.tokens.clone(),
             cost_basis: None,
             reported: None,
@@ -295,6 +310,8 @@ pub struct Totals {
     pub cost: Option<f64>,
     pub estimated: bool,
     pub unpriced: bool,
+    pub thread_tier_estimated: bool,
+    pub unknown_tier: bool,
 }
 
 impl Totals {
@@ -303,8 +320,19 @@ impl Totals {
         if let Some(quote) = quote {
             self.cost = Some(self.cost.unwrap_or_default() + quote.usd);
             self.estimated |= quote.source != PriceSource::Reported;
+            self.thread_tier_estimated |= quote.source == PriceSource::TableThreadTier;
+            self.unknown_tier |= quote.source == PriceSource::TableUnknownTier;
         } else {
             self.unpriced = true;
+        }
+    }
+
+    pub fn tier_note(&self) -> Option<&'static str> {
+        match (self.thread_tier_estimated, self.unknown_tier) {
+            (true, true) => Some("スレッド区分で概算 · 料金区分不明"),
+            (true, false) => Some("スレッド区分で概算"),
+            (false, true) => Some("料金区分不明"),
+            (false, false) => None,
         }
     }
 
@@ -529,5 +557,82 @@ pub fn merge_limit(current: &mut UsageState, next: &UsageState) {
         if !matches!(current, UsageState::Known { at_ms: since, .. } if *since > *at_ms) {
             *current = next.clone();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::ThreadId;
+    use serde_json::json;
+
+    #[test]
+    fn usage_history_prices_mixed_claude_speeds_and_marks_missing_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        std::fs::write(&path, r#"
+{"type":"user","timestamp":1795780800000,"message":{"role":"user","content":"one"}}
+{"type":"assistant","timestamp":1795780800001,"requestId":"r1","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":8,"speed":"standard","service_tier":"standard"},"content":[{"type":"text","text":"one"}]}}
+{"type":"assistant","timestamp":1795780800002,"requestId":"r1","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":10},"content":[{"type":"text","text":"one"}]}}
+{"type":"user","timestamp":1795780800003,"message":{"role":"user","content":"two"}}
+{"type":"assistant","timestamp":1795780800004,"requestId":"r2","message":{"id":"m2","model":"claude-test","usage":{"input_tokens":10,"speed":"fast","service_tier":"standard"},"content":[{"type":"text","text":"two"}]}}
+{"type":"user","timestamp":1795780800005,"message":{"role":"user","content":"three"}}
+{"type":"assistant","timestamp":1795780800006,"requestId":"r3","message":{"id":"m3","model":"claude-test","usage":{"input_tokens":10,"speed":null,"service_tier":null},"content":[{"type":"text","text":"three"}]}}
+"#).unwrap();
+        let now = 1_795_780_800_010;
+        let agent = crate::scan::parsers::parse_jsonl(&path, "claude", now.into(), now.into()).unwrap();
+        let session = crate::session::from_agent(&agent);
+        let prefs = ModelPrefs::default();
+        let rates = json!({"claude-test": {
+            "input_cost_per_token": 0.125, "output_cost_per_token": 0.25,
+            "provider_specific_entry": {"fast": 2}
+        }});
+        let usage = ThreadUsage::from_session(&session);
+        assert_eq!(usage.records.len(), 3);
+        assert_eq!(usage.records[0].usage.input, 10);
+        assert_eq!(usage.records[1].usage.input, 10);
+        let quote = |index: usize, thread_tier| {
+            usage.records[index].quote("claude", thread_tier, &prefs, Some(&rates)).unwrap()
+        };
+        assert_eq!(quote(0, Some("fast")), UsageQuote { usd: 1.25, source: PriceSource::Table });
+        assert_eq!(quote(1, Some("standard")), UsageQuote { usd: 2.5, source: PriceSource::Table });
+        assert_eq!(quote(2, Some("fast")), UsageQuote { usd: 2.5, source: PriceSource::TableThreadTier });
+        assert_eq!(quote(2, None), UsageQuote { usd: 1.25, source: PriceSource::TableUnknownTier });
+
+        // 保存履歴でも日別、モデル別、スレッドの見積もりが一致する。
+        let mut events = Vec::new();
+        let mut push = |event| events.push(ThreadEvent {
+            thread_id: ThreadId("mixed".into()),
+            seq: events.len() as u64 + 1,
+            at_ms: now,
+            event,
+        });
+        push(AgentEvent::Started { native_session_id: "mixed".into(), model: "claude-test".into() });
+        for turn in &session.turns {
+            let turn_id = turn.index.to_string();
+            push(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
+            if !turn.reported_usage.is_empty() {
+                push(AgentEvent::ReportedUsage { records: turn.reported_usage.clone() });
+            }
+            push(AgentEvent::Usage { usage: turn.usage.clone().unwrap() });
+            push(AgentEvent::TurnCompleted { turn_id, outcome: crate::agent::TurnOutcome::Completed });
+        }
+        let events = serde_json::from_slice::<Vec<ThreadEvent>>(&serde_json::to_vec(&events).unwrap()).unwrap();
+        let (_, replayed) = from_events("mixed", None, &events, 0);
+        let key = ThreadKey("mixed".into());
+        let project = Project { key: "project".into(), name: "Project".into(), detail: None };
+        let thread = || UsageThread {
+            key: &key, provider: "claude", project: &project, title: "Mixed", tier: Some("fast"), usage: &replayed,
+        };
+        let report = UsageReport::collect([thread()], 1, now, |_| Some(0), &prefs, Some(&rates)).unwrap();
+        let summary = ModelSummary::collect([thread()], &prefs, Some(&rates));
+        let breakdown = replayed.breakdown("claude", Some("fast"), &prefs, Some(&rates));
+        assert_eq!(report.total.tokens.input, 30);
+        assert_eq!(report.days[0].total, report.total);
+        assert_eq!(report.total, summary.total);
+        assert_eq!(report.total, breakdown.total);
+        assert_eq!(report.total.cost, Some(6.25));
+        assert_eq!(report.total.tier_note(), Some("スレッド区分で概算"));
+        assert!(replayed.totals("claude", None, &prefs, Some(&rates)).unknown_tier);
     }
 }
