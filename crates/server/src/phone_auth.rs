@@ -1,0 +1,122 @@
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+static DEVICES: Mutex<()> = Mutex::new(());
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    digest: String,
+    #[serde(default)]
+    pub(crate) push_token: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Paired {
+    pub device_id: String,
+    pub computer_name: String,
+    pub token: String,
+}
+
+fn path(home: &Path) -> PathBuf {
+    home.join(".hisyocode/phone-devices.json")
+}
+
+fn load(home: &Path) -> Result<Vec<Device>, String> {
+    match std::fs::read(path(home)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "端末一覧を読めない".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err("端末一覧を読めない".into()),
+    }
+}
+
+fn update<T>(home: &Path, edit: impl FnOnce(&mut Vec<Device>) -> T) -> Result<T, String> {
+    let _guard = DEVICES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut devices = load(home)?;
+    let out = edit(&mut devices);
+    let dir = home.join(".hisyocode");
+    let bytes = serde_json::to_vec(&devices).map_err(|_| "端末一覧を保存できない")?;
+    hisyocode_core::events::ensure_dir(&dir).map_err(|_| "端末一覧を保存できない")?;
+    hisyocode_core::events::save_atomic(&dir, &path(home), &bytes)
+        .map_err(|_| "端末一覧を保存できない")?;
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Ok(out)
+}
+
+pub fn list(home: &Path) -> Result<Vec<Device>, String> {
+    let _guard = DEVICES.lock().unwrap_or_else(|error| error.into_inner());
+    load(home)
+}
+
+fn digest(token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
+}
+
+pub(crate) fn issue(home: &Path, name: String, computer_name: String) -> Result<Paired, String> {
+    let mut bytes = [0; 32];
+    crate::pairing::read_entropy(&mut bytes);
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    let device_id = uuid::Uuid::new_v4().to_string();
+    update(home, |devices| {
+        devices.push(Device {
+            id: device_id.clone(),
+            name,
+            digest: digest(&token),
+            push_token: None,
+        });
+    })?;
+    Ok(Paired {
+        device_id,
+        computer_name,
+        token,
+    })
+}
+
+pub(crate) fn authenticate(home: &Path, token: &str) -> Option<String> {
+    if token.len() != 43 {
+        return None;
+    }
+    let digest = digest(token);
+    list(home)
+        .ok()?
+        .into_iter()
+        .find(|device| device.digest == digest)
+        .map(|device| device.id)
+}
+
+pub(crate) fn register_push(home: &Path, id: &str, token: Option<String>) -> Result<(), String> {
+    update(home, |devices| {
+        let Some(device) = devices.iter_mut().find(|device| device.id == id) else {
+            return Err("unauthorized".into());
+        };
+        device.push_token = token;
+        Ok(())
+    })?
+}
+
+pub fn revoke(home: &Path, id: &str) -> Result<(), String> {
+    update(home, |devices| devices.retain(|device| device.id != id))
+}
+
+pub(crate) fn clear_push_if_current(home: &Path, id: &str, token: &str) -> Result<(), String> {
+    update(home, |devices| {
+        if let Some(device) = devices
+            .iter_mut()
+            .find(|device| device.id == id && device.push_token.as_deref() == Some(token))
+        {
+            device.push_token = None;
+        }
+    })
+}

@@ -298,7 +298,7 @@ fn list_logs(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
     Ok(out)
 }
 
-pub(crate) fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
+pub fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
     if dir.exists() && !dir.is_dir() {
         return Err(IO);
     }
@@ -355,7 +355,7 @@ fn publish(tmp: &Path, dest: &Path) -> Result<(), &'static str> {
     fs::rename(tmp, dest).map_err(|_| IO)
 }
 
-pub(crate) fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+pub fn save_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let tmp = dir.join(tmp_name());
     let result = (|| {
         let mut file = open_private(&tmp)?;

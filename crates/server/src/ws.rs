@@ -98,6 +98,7 @@ struct Shared<I, B> {
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     pair_fails: PairFails,
     mcp_auth: crate::mcp_auth::Authorization,
+    phone: crate::phone_rpc::Phone,
 }
 
 /// Loopback or LAN WebSocket transport. The upgrade ticket is the
@@ -173,6 +174,7 @@ where
             clock,
             pair_fails: PairFails::default(),
             mcp_auth,
+            phone: Default::default(),
         }));
         let conns = Arc::new(Mutex::new(Vec::new()));
         let accept = thread::spawn({
@@ -209,6 +211,12 @@ where
         shared.pairing.claim_for_relay(code, now)
     }
 
+    pub(crate) fn phone_tick(&self) -> Vec<crate::phone_push::Notice> {
+        let mut shared = lock(&self.shared);
+        let Shared { phone, loopback, .. } = &mut *shared;
+        phone.tick(&mut loopback.backend)
+    }
+
     pub fn relay_claimer(&self) -> RelayClaimer<I, B> {
         RelayClaimer {
             shared: Arc::clone(&self.shared),
@@ -229,6 +237,14 @@ impl<I, B> Clone for RelayClaimer<I, B> {
 }
 
 impl<I: Issuer, B> RelayClaimer<I, B> {
+    pub fn issue_share_ticket(&self) -> String {
+        let mut shared = lock(&self.shared);
+        let now = (shared.clock)();
+        let code = shared.pairing.issue(now, TICKET_TTL);
+        shared.pairing.redeem_access(&code, now, TokenScope::Write, ACCESS_TTL)
+            .expect("new code").as_wire().to_owned()
+    }
+
     pub fn check_open(&self, code: &PairingCode) -> Result<(), RedeemError> {
         let shared = lock(&self.shared);
         let now = (shared.clock)();
@@ -337,11 +353,24 @@ where
     let shared_for_auth = Arc::clone(&shared);
     let handed = RefCell::new(None);
     let token_scope = RefCell::new(None);
+    let phone_token = RefCell::new(None);
     let replay = ReplayStream::new(request.raw, stream);
     let mut socket = match accept_hdr(
         replay,
         |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
-            authorize(&shared_for_auth, peer, &handed, &token_scope, request, response)
+            if request.uri().path() == "/phone" {
+                if request.uri().query().is_some() {
+                    return Err(reject(StatusCode::BAD_REQUEST, BAD_REQUEST));
+                }
+                let token = bearer(request).ok_or_else(|| reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
+                if phone_device(&lock(&shared_for_auth), token).is_none() {
+                    return Err(reject(StatusCode::UNAUTHORIZED, UNAUTHORIZED));
+                }
+                *phone_token.borrow_mut() = Some(token.to_owned());
+                Ok(response)
+            } else {
+                authorize(&shared_for_auth, peer, &handed, &token_scope, request, response)
+            }
         },
     ) {
         Ok(socket) => socket,
@@ -351,6 +380,7 @@ where
         finish_pair(&mut socket, &ticket);
         return;
     }
+    let phone_token = phone_token.into_inner();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -358,7 +388,11 @@ where
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let scope = token_scope.borrow().unwrap_or(TokenScope::Read);
-                if !send_response(&mut socket, &on_text(text.as_str(), &shared, scope)) {
+                let response = match phone_token.as_deref() {
+                    Some(token) => phone_response(&mut lock(&shared), token, text.as_bytes()),
+                    None => on_text(text.as_str(), &shared, scope),
+                };
+                if !send_response(&mut socket, &response) || response.error.as_deref() == Some(UNAUTHORIZED) {
                     break;
                 }
             }
@@ -420,6 +454,21 @@ impl Write for ReplayStream {
     }
 }
 
+fn phone_device<I, B: Backend>(shared: &Shared<I, B>, token: &str) -> Option<String> {
+    crate::phone_auth::authenticate(&shared.loopback.backend.phone_home()?, token)
+}
+
+fn phone_response<I, B: Backend>(shared: &mut Shared<I, B>, token: &str, bytes: &[u8]) -> RpcResponse {
+    let Ok(request) = serde_json::from_slice::<RpcRequest>(bytes) else {
+        return crate::invalid_request();
+    };
+    let Some(device_id) = phone_device(shared, token) else {
+        return crate::fail(request.id, UNAUTHORIZED);
+    };
+    let home = shared.loopback.backend.phone_home().expect("phone device home");
+    shared.phone.call(&mut shared.loopback, &home, &device_id, request)
+}
+
 fn handle_plain_http<I, B>(
     stream: &mut TcpStream,
     peer: IpAddr,
@@ -435,6 +484,14 @@ fn handle_plain_http<I, B>(
         return;
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "/phone") => {
+            let token = request.header("authorization").and_then(|value| value.strip_prefix("Bearer ")).unwrap_or("");
+            let response = phone_response(&mut lock(shared), token, &request.body);
+            let status = if response.error.as_deref() == Some(UNAUTHORIZED) { 401 } else { 200 };
+            if let Ok(body) = serde_json::to_vec(&response) {
+                let _ = http::write_response(stream, status, if status == 401 { UNAUTHORIZED } else { "ok" }, JSON, &body);
+            }
+        }
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
         ("GET", PAIR_PATH) => handle_http_pair(stream, peer, shared, request),
         _ => {
@@ -454,7 +511,8 @@ fn handle_http_pair<I, B>(
 {
     let requested_scope = request.header(SCOPE_HEADER).unwrap_or("");
     let linking = requested_scope == "link";
-    let scope = if linking { Some(TokenScope::Write) } else { TokenScope::parse(requested_scope) };
+    let phone = requested_scope == "phone";
+    let scope = if linking || phone { Some(TokenScope::Write) } else { TokenScope::parse(requested_scope) };
     let Some(scope) = scope else {
         let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;
@@ -478,6 +536,33 @@ fn handle_http_pair<I, B>(
         let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     };
+    if phone {
+        let name = request.header("x-hisyocode-device-name")
+            .and_then(|name| url::form_urlencoded::parse(name.as_bytes()).next())
+            .map(|(name, _)| name.into_owned())
+            .filter(|name| !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control));
+        let (Some(home), Some(name)) = (shared.loopback.backend.phone_home(), name) else {
+            let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
+            return;
+        };
+        if shared.pairing.claim_for_phone(&code, now).is_err() {
+            shared.pair_fails.record(peer, now);
+            let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+            return;
+        }
+        match crate::phone_auth::issue(&home, name, hisyocode_core::sys::host_name()) {
+            Ok(paired) => {
+                if let Ok(body) = serde_json::to_vec(&paired) {
+                    let _ = http::write_response(stream, 200, "ok", JSON, &body);
+                }
+            }
+            Err(error) => {
+                hisyocode_core::dlog::err("phone.pair", &error);
+                let _ = http::write_response(stream, 500, "internal server error", JSON, br#"{"error":"pairing unavailable"}"#);
+            }
+        }
+        return;
+    }
     if let Some(name) = link_name.as_deref() {
         let presented = std::str::from_utf8(code.as_bytes()).unwrap_or("");
         let paired = shared.pairing.redeem(&code, now).is_ok()
@@ -671,6 +756,7 @@ fn write_method(method: &str) -> bool {
             | "agent.setPermissionMode"
             | "agent.answerInput"
             | "agent.setGoal"
+            | "agent.compactAfterCacheExpiry"
             | "agent.compact"
             | "agent.revert"
             | "agent.setName"
@@ -692,7 +778,7 @@ fn write_method(method: &str) -> bool {
             | "workspace.worktree"
             | "workspace.scratch"
             | "workspace.remove"
-    )
+    ) || crate::phone_rpc::PHONE_WRITES.contains(&method)
 }
 
 fn on_text<I, B: Backend>(
@@ -1544,6 +1630,73 @@ mod tests {
             Err(_) => panic!("mismatch status={status} body={}", String::from_utf8_lossy(&body)),
         };
         (status, value)
+    }
+
+    #[test]
+    fn phone_pairing_survives_server_restart_and_revoke_applies_to_open_socket() {
+        let home = tempfile::tempdir().unwrap();
+        let configured_backend = || {
+            let mut backend = MemoryBackend::new();
+            backend.phone_home = Some(home.path().to_path_buf());
+            backend.insert_session(fixture_session("s1", "Review", AgentKind::Codex));
+            backend
+        };
+        let (mut server, _) = started_with(configured_backend());
+        let port = server.local_addr().port();
+        let share = server.relay_claimer().issue_share_ticket();
+        let raw = format!(
+            "GET /pair HTTP/1.1\r\nHost: 127.0.0.1\r\n{PAIR_HEADER}: {share}\r\n{SCOPE_HEADER}: phone\r\nx-hisyocode-device-name: %E7%A7%98%E6%9B%B8\r\n\r\n"
+        );
+        let (status, bytes) = http_exchange(port, &raw);
+        assert_eq!(status, 200);
+        let paired: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = paired["token"].as_str().unwrap();
+        let id = paired["deviceId"].as_str().unwrap();
+        assert_eq!(crate::phone_auth::list(home.path()).unwrap()[0].name, "秘書");
+        let devices = std::fs::read_to_string(home.path().join(".hisyocode/phone-devices.json")).unwrap();
+        assert!(!devices.contains(token));
+        assert_eq!(http_exchange(port, &raw).0, 401);
+        let status_reply = frame("list", "phone.list", serde_json::json!({}));
+        let http_list = |port: u16, token: &str| http_exchange(port, &format!(
+            "POST /phone HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{status_reply}",
+            status_reply.len()
+        ));
+        assert_eq!(http_list(port, &share).0, 401);
+        let headers = || Some(header_value(&format!("Bearer {token}")));
+        assert!(dial(port, "/", headers()).is_err());
+        let legacy = ticket_for(&server);
+        let mut browser = dial(port, "/", Some(bearer_header(&legacy))).unwrap();
+        send_text(&mut browser, &frame("list", "sessions.list", serde_json::json!({})));
+        assert!(read_response(&mut browser).error.is_none());
+        drop(browser);
+        server.shutdown();
+
+        let (server, _) = started_with(configured_backend());
+        let port = server.local_addr().port();
+        assert_eq!(http_list(port, token).0, 200);
+        let mut socket = dial(port, "/phone", headers()).unwrap();
+        send_text(&mut socket, &status_reply);
+        assert_eq!(read_response(&mut socket).body.unwrap()[0]["threads"][0]["key"], "codex/s1");
+        send_text(&mut socket, &frame("write", "agent.start", serde_json::json!({})));
+        assert_eq!(read_response(&mut socket).error.as_deref(), Some("unknown method"));
+        crate::phone_auth::revoke(home.path(), id).unwrap();
+        send_text(&mut socket, &status_reply);
+        assert_eq!(read_response(&mut socket).error.as_deref(), Some("unauthorized"));
+        assert_eq!(http_list(port, token).0, 401);
+        assert!(matches!(dial(port, "/phone", headers()),
+            Err(tungstenite::Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn phone_writes_are_classified_and_read_ticket_cannot_call_them() {
+        let (server, _) = started();
+        let ticket = read_ticket_for(&server);
+        let mut socket = dial(server.local_addr().port(), "/", Some(bearer_header(&ticket))).unwrap();
+        for method in crate::phone_rpc::PHONE_WRITES {
+            assert!(write_method(method));
+            send_text(&mut socket, &frame("write", method, serde_json::json!({})));
+            assert_eq!(read_response(&mut socket).error.as_deref(), Some("read only"));
+        }
     }
 
     fn http_mcp(port: u16, ticket: &str, rpc: &str) -> (u16, serde_json::Value) {

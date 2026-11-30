@@ -81,18 +81,18 @@ pub struct AgentApproveBody {
     pub decision: ApprovalDecision,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AgentPromptBody {
-    thread_id: String,
-    parts: Vec<AgentPromptPart>,
+pub(crate) struct AgentPromptBody {
+    pub(crate) thread_id: String,
+    pub(crate) parts: Vec<AgentPromptPart>,
     #[serde(default)]
-    options: hisyocode_core::agent::TurnOptions,
+    pub(crate) options: hisyocode_core::agent::TurnOptions,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum AgentPromptPart {
+pub(crate) enum AgentPromptPart {
     Text {
         text: String,
     },
@@ -271,6 +271,13 @@ fn send_prompt(supervisor: &Supervisor, id: String, body: serde_json::Value) -> 
     let Ok(incoming) = serde_json::from_value::<AgentPromptBody>(body) else {
         return fail(id, "invalid request");
     };
+    match deliver_prompt(supervisor, incoming, false) {
+        Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
+        Err(error) => fail(id, error),
+    }
+}
+
+pub(crate) fn deliver_prompt(supervisor: &Supervisor, incoming: AgentPromptBody, steer: bool) -> Result<(), String> {
     let thread_id = ThreadId(incoming.thread_id);
     let dir = hisyocode_core::sys::home_dir()
         .join(".hisyocode")
@@ -282,25 +289,22 @@ fn send_prompt(supervisor: &Supervisor, id: String, body: serde_json::Value) -> 
         match part {
             AgentPromptPart::Text { text } => parts.push(PromptPart::Text(text)),
             AgentPromptPart::Image { name, data_base64 } => {
-                let (ext, bytes) = match decode_image(&name, &data_base64) {
-                    Ok(image) => image,
-                    Err(err) => return fail(id, err),
-                };
+                let (ext, bytes) = decode_image(&name, &data_base64)?;
                 let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), ext));
                 images.push((path.clone(), bytes));
                 parts.push(PromptPart::LocalImage { path });
             }
         }
     }
+    let mut created = Vec::new();
     if !images.is_empty() {
         // 保存先には Supervisor が発行したスレッド ID だけを使う。
         if supervisor.start_meta(&thread_id).is_none() {
-            return fail(id, agent_error(&AgentError::NotFound { what: thread_id.0 }));
+            return Err(agent_error(&AgentError::NotFound { what: thread_id.0 }));
         }
         if std::fs::create_dir_all(&dir).is_err() {
-            return fail(id, "画像を保存できない");
+            return Err("画像を保存できない".into());
         }
-        let mut created = Vec::new();
         let saved = images.iter().try_for_each(|(path, bytes)| {
             let mut file = std::fs::File::create_new(path)?;
             created.push(path);
@@ -310,13 +314,20 @@ fn send_prompt(supervisor: &Supervisor, id: String, body: serde_json::Value) -> 
             for path in created {
                 let _ = std::fs::remove_file(path);
             }
-            return fail(id, "画像を保存できない");
+            return Err("画像を保存できない".into());
         }
     }
-    match supervisor.send_prompt_with_options(&thread_id, &parts, &incoming.options) {
-        Ok(()) => json_ok(id, serde_json::json!({ "ok": true })),
-        Err(err) => fail(id, agent_error(&err)),
+    let result = if steer {
+        supervisor.steer_prompt(&thread_id, &parts)
+    } else {
+        supervisor.send_prompt_with_options(&thread_id, &parts, &incoming.options)
+    };
+    if result.is_err() {
+        for path in created {
+            let _ = std::fs::remove_file(path);
+        }
     }
+    result.map_err(|error| agent_error(&error))
 }
 
 fn answer_input(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {

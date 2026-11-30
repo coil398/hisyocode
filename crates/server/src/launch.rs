@@ -212,11 +212,31 @@ where
         let _ = writeln!(out, "listening {}", server.local_addr());
         let _ = out.flush();
         on_listen(&server);
+        let (notices_tx, notices_rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let mut push = crate::phone_push::Sender::default();
+            let home = hisyocode_core::sys::home_dir();
+            while let Ok(notices) = notices_rx.recv() {
+                if stop.load(Ordering::Relaxed) { break; }
+                push.send(&home, notices, stop);
+            }
+        });
+        let phone = scope.spawn({
+            let server = &server;
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let notices = server.phone_tick();
+                    if !notices.is_empty() && notices_tx.send(notices).is_err() { break; }
+                    thread::park_timeout(Duration::from_secs(2));
+                }
+            }
+        });
         while !stop.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(50));
         }
-        server.shutdown();
+        phone.thread().unpark();
     });
+    server.shutdown();
     Ok(())
 }
 

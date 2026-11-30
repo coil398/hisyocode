@@ -229,8 +229,12 @@ pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
 }
 
 type Marker = (u64, u64);
+static READS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PHONE_READ_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+type PhoneReadMarks = BTreeMap<PathBuf, BTreeMap<crate::threads::ThreadKey, u64>>;
+static PHONE_READ_MARKS: std::sync::Mutex<PhoneReadMarks> = std::sync::Mutex::new(BTreeMap::new());
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadRead {
     pub observed: Option<Marker>,
     seen: Option<Marker>,
@@ -269,7 +273,56 @@ impl ThreadReads {
         }
     }
 
+    pub fn phone_revision() -> u64 {
+        PHONE_READ_REVISION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn phone_marks_since(home: &Path, since: u64) -> (u64, Vec<crate::threads::ThreadKey>) {
+        let marks = PHONE_READ_MARKS.lock().unwrap_or_else(|error| error.into_inner());
+        let keys = marks.get(home).into_iter().flatten()
+            .filter(|(_, revision)| **revision > since).map(|(key, _)| key.clone()).collect();
+        (Self::phone_revision(), keys)
+    }
+
+    pub fn mark_from_phone(home: &Path, key: crate::threads::ThreadKey, observed: Option<Marker>) -> Result<(), String> {
+        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut reads = Self::load(home);
+        let Some(read) = reads.0.get_mut(&key) else { return Ok(()) };
+        if read.observed != observed || !read.unread() {
+            return Ok(());
+        }
+        read.mark(false);
+        reads.save_locked(home)?;
+        let mut marks = PHONE_READ_MARKS.lock().unwrap_or_else(|error| error.into_inner());
+        let revision = PHONE_READ_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+        marks.entry(home.to_owned()).or_default().insert(key, revision);
+        Ok(())
+    }
+
+    pub fn save_changes(&self, home: &Path, previous: &Self) -> Result<(), String> {
+        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut reads = Self::load(home);
+        for (key, local) in &self.0 {
+            let before = previous.0.get(key);
+            if before == Some(local) {
+                continue;
+            }
+            let saved = reads.0.entry(key.clone()).or_default();
+            saved.observed = saved.observed.max(local.observed);
+            if before.is_none_or(|before| before.seen != local.seen || before.manual != local.manual) {
+                saved.seen = saved.seen.max(local.seen);
+                saved.manual = local.manual;
+            }
+        }
+        reads.save_locked(home)
+    }
+
     pub fn save(&self, home: &Path) -> Result<(), String> {
+        let _lock = READS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        self.save_locked(home)
+    }
+
+    fn save_locked(&self, home: &Path) -> Result<(), String> {
         let dir = home.join(".hisyocode");
         let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
         crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;

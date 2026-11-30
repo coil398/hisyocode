@@ -78,6 +78,8 @@ impl WebRead {
 
 pub(super) struct Unread {
     threads: ThreadReads,
+    saved_threads: ThreadReads,
+    phone_revision: u64,
     unread_threads: BTreeSet<ThreadKey>,
     web: BTreeMap<String, WebRead>,
     pub(super) web_total: u64,
@@ -109,6 +111,8 @@ impl Unread {
         let unread_threads = threads.0.iter().filter(|(_, read)| read.unread())
             .map(|(key, _)| key.clone()).collect();
         Self {
+            saved_threads: threads.clone(),
+            phone_revision: ThreadReads::phone_revision(),
             threads,
             unread_threads,
             web: BTreeMap::new(),
@@ -128,6 +132,10 @@ impl Unread {
 
     pub(super) fn thread(&self, key: &ThreadKey) -> bool {
         self.unread_threads.contains(key)
+    }
+
+    pub(super) fn phone_changed(&self) -> bool {
+        self.phone_revision != ThreadReads::phone_revision()
     }
 
     pub(super) fn threads(&self) -> &BTreeSet<ThreadKey> {
@@ -241,6 +249,26 @@ impl RootView {
     }
 
     pub(super) fn sync_unread_visibility(&mut self, window: &Window) {
+        if self.unread.phone_changed() {
+            if let Some(home) = &self.term_base {
+                let (revision, marks) = ThreadReads::phone_marks_since(home, self.unread.phone_revision);
+                self.unread.phone_revision = revision;
+                if !marks.is_empty() {
+                    let mut reads = ThreadReads::load(home);
+                    for key in marks {
+                        let Some(saved) = reads.0.remove(&key) else { continue };
+                        if self.unread.threads.0.get(&key) == self.unread.saved_threads.0.get(&key)
+                            && self.unread.threads.0.get(&key).is_some_and(|local| local.observed == saved.observed)
+                        {
+                            let before = self.unread.thread(&key);
+                            self.unread.update_index(&key, before, saved.unread());
+                            self.unread.saved_threads.0.insert(key.clone(), saved.clone());
+                            self.unread.threads.0.insert(key, saved);
+                        }
+                    }
+                }
+            }
+        }
         self.unread.focused = window.is_window_active();
         let visible = self.visible_unread_item();
         if self.unread.visible == visible {
@@ -368,9 +396,13 @@ impl RootView {
         }
         if let Some(home) = self.term_base.clone() {
             let reads = self.unread.threads.clone();
-            if let Err(error) = self.save_unread_preferences(move || reads.save(&home)) {
+            let previous = self.unread.saved_threads.clone();
+            let saved = reads.clone();
+            if let Err(error) = self.save_unread_preferences(move || reads.save_changes(&home, &previous)) {
                 hisyocode_core::dlog::err("unread.save", &error);
                 self.unread.dirty = true;
+            } else {
+                self.unread.saved_threads = saved;
             }
         }
     }
