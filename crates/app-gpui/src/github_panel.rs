@@ -322,6 +322,7 @@ impl RootView {
             "backspace" => {
                 self.github.search.pop();
             }
+            "escape" if !self.github.search.is_empty() => self.github.search.clear(),
             "escape" => self.focus_composer(),
             _ => return None,
         }
@@ -590,6 +591,16 @@ impl RootView {
                                 &self.github.search,
                                 "Issue を検索",
                                 cx,
+                            ))
+                            .when(!self.github.search.is_empty(), |field| field.child(
+                                crate::ui::icon_close_button("github-issue-search-clear", theme)
+                                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                                        root.github.search.clear();
+                                        root.github.submitted_search.clear();
+                                        root.focus = Focus::IssueSearch;
+                                        root.ensure_focus(cx).focus(window);
+                                        cx.notify();
+                                    })),
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,

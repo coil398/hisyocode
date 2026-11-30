@@ -169,7 +169,15 @@ impl Palette {
                     self.argument.map_or(
                         if self.threads_only { "スレッドを検索" } else { "コマンドやスレッドを検索" },
                         |(_, hint)| hint,
-                    ), cx)))
+                    ), cx))
+                .when(!self.query.is_empty(), |query| query.child(
+                    crate::ui::icon_close_button("palette-query-clear", theme)
+                        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                            root.palette.edit_query(String::new());
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })),
+                )))
             .when_some(error.filter(|_| self.argument.is_some()), |panel, error| {
                 panel.child(div().px_3().py_1().text_color(rgb(theme.danger)).child(error.to_owned()))
             })

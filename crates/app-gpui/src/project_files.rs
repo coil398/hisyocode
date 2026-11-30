@@ -696,6 +696,15 @@ impl RootView {
                             )
                             .w_full(),
                         )
+                        .when(!tree.query.is_empty(), |field| field.child(
+                            crate::ui::icon_close_button("project-files-filter-clear", theme)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.set_project_file_query(String::new());
+                                    this.focus_file_filter();
+                                    this.ensure_focus(cx).focus(window);
+                                    cx.notify();
+                                })),
+                        ))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.focus_file_filter();
                             this.ensure_focus(cx).focus(window);

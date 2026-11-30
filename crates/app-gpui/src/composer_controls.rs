@@ -1252,6 +1252,10 @@ impl RootView {
                 self.picker.location_open = false;
                 return true;
             }
+            if self.picker.focus == PickerFocus::Search && !self.picker.query.is_empty() {
+                self.set_picker_query(String::new());
+                return true;
+            }
             self.focus_composer();
             return true;
         }
