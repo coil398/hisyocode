@@ -24,6 +24,7 @@ pub(crate) struct PluginsPanel {
     pub(crate) descriptors: Vec<PluginDescriptor>,
     pub(crate) native_state: NativeState,
     pub(crate) config: SidebarPluginsConfig,
+    saved_config: RefCell<SidebarPluginsConfig>,
     pub(crate) selected: Option<String>,
     pub(crate) url_drafts: BTreeMap<String, String>,
     pub(crate) page_url_draft: String,
@@ -114,6 +115,7 @@ impl RootView {
 
     pub(super) fn apply_plugins(&mut self, home: &Path, descriptors: Vec<PluginDescriptor>, config: SidebarPluginsConfig) {
         self.plugins.descriptors = descriptors;
+        self.plugins.saved_config.replace(config.clone());
         self.plugins.config = config;
         self.plugins
             .webview
@@ -326,10 +328,32 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn apply_shared_plugin_config(&mut self, config: SidebarPluginsConfig) {
+        if self.plugins.config == config {
+            return;
+        }
+        for desc in &self.plugins.descriptors {
+            if desc.kind == PluginKind::WebPage && self.is_plugin_enabled(&desc.id)
+                && !config.state(&desc.id).is_some_and(|state| state.enabled)
+            {
+                self.plugins.webview.borrow_mut().remove(&desc.id);
+                self.unread.forget_web(&desc.id);
+            }
+        }
+        self.plugins.saved_config.replace(config.clone());
+        self.plugins.config = config;
+        if self.plugins.selected.as_deref().is_some_and(|id| !self.is_plugin_enabled(id)) {
+            self.leave_plugin();
+        }
+    }
+
     pub(super) fn save_plugins_config(&self) -> Result<(), String> {
         let home = self.plugins_home();
         let config = self.plugins.config.clone();
-        self.save_state_file("preferences.plugins.save", move || sidebar_plugins::save_config(&home, &config))
+        let previous = self.plugins.saved_config.replace(config.clone());
+        self.save_state_file("preferences.plugins.save", move || {
+            hisyocode_core::settings_catalog::update(|| sidebar_plugins::save_changes(&home, &previous, config))
+        })
     }
 
     pub(super) fn mark_plugin_visible(&mut self, id: &str) {
@@ -343,7 +367,7 @@ impl RootView {
         self.save_plugins_config()?;
         if self.plugins.config.hidden {
             self.fill
-                .note("プラグインを隠した（設定 → プラグインで再表示）");
+                .note("プラグインを隠した（設定 → 一般 → 表示で再表示）");
         }
         Ok(())
     }
@@ -370,16 +394,8 @@ impl RootView {
             return Err("プラグインがない".into());
         }
         let next = !self.is_plugin_enabled(id);
-        {
-            let state = self.plugins.config.state_mut(id);
-            state.enabled = next;
-            if next {
-                state.hidden = false;
-            }
-        }
-        if next {
-            self.plugins.config.hidden = false;
-        } else {
+        hisyocode_core::settings_catalog::set_plugin_enabled(&mut self.plugins.config, id, next);
+        if !next {
             self.plugins.webview.borrow_mut().remove(id);
             self.unread.forget_web(id);
             if self.plugins.selected.as_deref() == Some(id) {
@@ -1911,12 +1927,13 @@ impl RootView {
 
     pub(crate) fn render_plugins_visibility_settings(
         &self,
+        hisyocode_core::settings_catalog::Row(id, label, description): hisyocode_core::settings_catalog::Row,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let visible = !self.plugins.config.hidden;
         div()
-            .id("plugins-visibility")
+            .id(id)
             .debug_selector(|| "settings-row-plugins-visibility".into())
             .flex()
             .flex_col()
@@ -1925,9 +1942,9 @@ impl RootView {
             .border_b_1()
             .border_color(rgb(theme.line))
             .child(setting_row(
-                "サイドバーにプラグインを出す",
-                "接続中のプラグインを一覧に出す",
-                toggle_switch("plugins-visibility-toggle", "サイドバーにプラグインを出す", visible, theme)
+                label,
+                description,
+                toggle_switch("plugins-visibility-toggle", label, visible, theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.dispatch("plugins.toggleVisible").err();
                         cx.notify();
@@ -1939,6 +1956,7 @@ impl RootView {
 
     pub(crate) fn render_plugins_position_settings(
         &self,
+        hisyocode_core::settings_catalog::Row(id, label, description): hisyocode_core::settings_catalog::Row,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1949,7 +1967,7 @@ impl RootView {
             .child(
                 control_button(
                     "plugins-pos-top",
-                    "上",
+                    SidebarPosition::Top.label(),
                     pos == SidebarPosition::Top,
                     theme,
                 )
@@ -1961,7 +1979,7 @@ impl RootView {
             .child(
                 control_button(
                     "plugins-pos-bottom",
-                    "下",
+                    SidebarPosition::Bottom.label(),
                     pos == SidebarPosition::Bottom,
                     theme,
                 )
@@ -1971,7 +1989,7 @@ impl RootView {
                 })),
             );
         div()
-            .id("plugins-position")
+            .id(id)
             .debug_selector(|| "settings-row-plugins-position".into())
             .flex()
             .flex_col()
@@ -1980,8 +1998,8 @@ impl RootView {
             .border_b_1()
             .border_color(rgb(theme.line))
             .child(setting_row(
-                "プラグインの位置",
-                "ワークスペースの上か下に出す",
+                label,
+                description,
                 control,
                 theme,
             ))
@@ -2069,14 +2087,14 @@ impl RootView {
                                     .gap_1()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(logo)
-                                    .child(format!("{} をつなぐ", desc.name)),
+                                    .child(hisyocode_core::settings_catalog::plugin_name(desc)),
                             )
                             .child(hint(status, theme)),
                     )
                     .child(
                         toggle_switch(
                             switch_id,
-                            &format!("{} をつなぐ", desc.name),
+                            &hisyocode_core::settings_catalog::plugin_name(desc),
                             enabled,
                             theme,
                         )

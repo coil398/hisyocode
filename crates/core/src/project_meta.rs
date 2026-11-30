@@ -37,14 +37,10 @@ pub fn load(home: &Path) -> Store {
 }
 
 pub fn save(home: &Path, store: &Store) -> Result<(), String> {
-    if let Some(dir) = path(home).parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(
-        path(home),
-        serde_json::to_string_pretty(store).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    let dir = home.join(".hisyocode");
+    crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(store).map_err(|error| error.to_string())?;
+    crate::events::save_atomic(&dir, &path(home), &bytes).map_err(|error| error.to_string())
 }
 
 fn normalize(path: &Path) -> String {

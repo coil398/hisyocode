@@ -325,16 +325,7 @@ pub fn thread_usage_rows(
 }
 
 pub(crate) fn provider_label(id: &str) -> &str {
-    match id {
-        "codex" => "Codex",
-        "claude" => "Claude",
-        "opencode" => "OpenCode",
-        "agy" | "antigravity" => "Antigravity",
-        "grok" => "Grok",
-        "cursor" => "Cursor",
-        "devin" => "Devin",
-        other => other,
-    }
+    hisyocode_core::settings_catalog::provider_label(id)
 }
 
 pub fn location_label(location: &Location) -> String {

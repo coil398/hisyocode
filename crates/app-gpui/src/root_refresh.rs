@@ -280,6 +280,17 @@ pub(crate) struct FrameData {
     pub settings: crate::settings::PanelData,
     pub model_prefs: Option<(u64, Arc<ModelPrefs>)>,
     pub default_permission: Option<hisyocode_core::session::PermissionMode>,
+    pub defaults: hisyocode_core::defaults::Defaults,
+    pub accounts: BTreeMap<String, Vec<String>>,
+    phone_settings_revision: u64,
+    shared_settings: Option<SharedSettings>,
+}
+
+struct SharedSettings {
+    show_working: bool,
+    plugins: hisyocode_core::sidebar_plugins::SidebarPluginsConfig,
+    hermes: hisyocode_core::hermes::Config,
+    providers: hisyocode_core::project_providers::ProjectProviders,
 }
 
 impl RootView {
@@ -923,6 +934,12 @@ impl RootView {
         }
     }
 
+    pub(super) fn sync_phone_settings(&mut self, cx: &mut Context<Self>) {
+        if self.desktop_services && self.refresh.frame.phone_settings_revision != hisyocode_core::settings_catalog::phone_revision() {
+            self.refresh_frame(cx);
+        }
+    }
+
     pub(crate) fn refresh_frame(&mut self, cx: &mut Context<Self>) {
         if self.refresh.frame_busy {
             return;
@@ -943,6 +960,8 @@ impl RootView {
         let request = self.settings_request();
         let wants_models = request.is_some() || self.composer_menu == Some(ComposerMenu::Model);
         let prefs_generation = self.settings.data_generation;
+        let show_accounts = request.as_ref().is_some_and(|request| request.page == crate::settings::Page::Providers);
+        let desktop_services = self.desktop_services;
         let usage = request.as_ref().filter(|request| request.page == crate::settings::Page::Data)
             .map(|_| (self.settings_usage_input(), self.models.clone()));
         let qr = request.as_ref().and_then(|request| self.refresh.frame.settings.cached_qr(request));
@@ -959,6 +978,13 @@ impl RootView {
                         let _ = saved.recv();
                     }
                     let _span = hisyocode_core::dlog::slow("settings.refresh");
+                    let phone_settings_revision = hisyocode_core::settings_catalog::phone_revision();
+                    let shared_settings = desktop_services.then(|| SharedSettings {
+                        show_working: hisyocode_core::ui_prefs::load(&home).show_working,
+                        plugins: hisyocode_core::sidebar_plugins::load_config(&home),
+                        hermes: hisyocode_core::hermes::Config::load(&home),
+                        providers: hisyocode_core::project_providers::ProjectProviders::load(&home),
+                    });
                     let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut features = extra::get_in(&home);
                     resolved.apply_to(&mut features);
@@ -975,7 +1001,13 @@ impl RootView {
                         .as_deref()
                         .map(|cwd| diff_comments::list(&home, cwd))
                         .unwrap_or_default();
-                    let default_permission = hisyocode_core::defaults::load(&home).permission_mode();
+                    let defaults = hisyocode_core::defaults::load(&home);
+                    let accounts = if show_accounts {
+                        hisyocode_core::settings_catalog::PROVIDERS.into_iter()
+                            .filter(|id| hisyocode_core::account_profiles::supported(id))
+                            .map(|id| (id.to_owned(), hisyocode_core::account_profiles::names(&home, id))).collect()
+                    } else { BTreeMap::new() };
+                    let default_permission = defaults.permission_mode();
                     let model_prefs = wants_models.then(|| {
                         let _span = hisyocode_core::dlog::slow("settings.model_prefs.load");
                         (prefs_generation, Arc::new(hisyocode_core::model_prefs::load_from(&home)))
@@ -998,6 +1030,10 @@ impl RootView {
                         settings,
                         model_prefs,
                         default_permission: Some(default_permission),
+                        defaults,
+                        accounts,
+                        phone_settings_revision,
+                        shared_settings,
                     }
                 })
                 .await;
@@ -1012,6 +1048,12 @@ impl RootView {
                 }
                 if frame.settings.request != root.settings_request() {
                     frame.settings = std::mem::take(&mut root.refresh.frame.settings);
+                }
+                if let Some(shared) = frame.shared_settings.take() {
+                    root.fill.prefs.show_working = shared.show_working;
+                    root.apply_shared_plugin_config(shared.plugins);
+                    root.reload_hermes(shared.hermes);
+                    root.providers = shared.providers;
                 }
                 let previous = &mut root.refresh.frame;
                 if prefs_generation != root.settings.data_generation {
@@ -1356,7 +1398,11 @@ impl RootView {
                         }
                     }
                     StateSave::Preferences { prefs, saved } => {
-                        let result = hisyocode_core::ui_prefs::save(&home, &prefs);
+                        let result = hisyocode_core::settings_catalog::update(|| {
+                            let mut prefs = *prefs;
+                            prefs.show_working = hisyocode_core::ui_prefs::load(&home).show_working;
+                            hisyocode_core::ui_prefs::save(&home, &prefs)
+                        });
                         if let Some(saved) = saved {
                             let _ = saved.send(result);
                         } else if let Err(error) = result {
@@ -2535,6 +2581,31 @@ mod owned_watch_tests {
     use hisyocode_core::event_replay::{self, MetaHint};
     use std::io::Write;
     use std::time::Duration;
+
+    #[gpui::test]
+    fn phone_settings_refresh_the_open_desktop(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::{model_catalog::ModelCatalog, settings_catalog::Snapshot};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root
+        });
+        let snapshot = Snapshot { home: home.path(), project: None, providers: &[], models: &ModelCatalog::default() };
+        snapshot.set("features.toggleWorking", json!(false)).unwrap();
+        snapshot.set("plugin.chatgpt", json!(true)).unwrap();
+        snapshot.set("default-permission", json!("AutoEdits")).unwrap();
+        view.update(cx, |root, cx| root.sync_phone_settings(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            assert!(!root.fill.prefs.show_working);
+            assert!(root.is_plugin_enabled("chatgpt"));
+            assert_eq!(root.frame_data().default_permission, Some(hisyocode_core::session::PermissionMode::AutoEdits));
+        });
+    }
 
     #[gpui::test]
     fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {

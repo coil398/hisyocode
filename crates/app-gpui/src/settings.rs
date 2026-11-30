@@ -1021,205 +1021,17 @@ impl PanelData {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Page {
-    #[default]
-    General,
-    Providers,
-    Plugins,
-    Mcp,
-    Permissions,
-    Keys,
-    Connection,
-    Sharing,
-    Data,
-    Resources,
-    Project,
-    About,
+pub(crate) use hisyocode_core::settings_catalog::Page;
+use hisyocode_core::settings_catalog::{Group, Row};
+
+fn group_rows(group: &Group) -> impl Iterator<Item = SettingsRow> {
+    let (settings, plugins) = match group {
+        Group::Settings(_, rows) => (*rows, &[][..]),
+        Group::BuiltinPlugins => (&[][..], plugin_host::builtins()),
+    };
+    settings.iter().copied().map(SettingsRow::Setting)
+        .chain(plugins.iter().map(SettingsRow::Plugin))
 }
-
-impl Page {
-    const ALL: [Self; 12] = [
-        Self::General, Self::Providers, Self::Plugins, Self::Permissions, Self::Keys,
-        Self::Connection, Self::Sharing, Self::Mcp, Self::Data, Self::Resources, Self::Project, Self::About,
-    ];
-
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Resources => "resources",
-            Self::Providers => "providers",
-            Self::Plugins => "plugins",
-            Self::Mcp => "agent-mcp",
-            Self::Permissions => "permissions",
-            Self::Keys => "keys",
-            Self::Connection => "connection",
-            Self::Sharing => "sharing",
-            Self::Data => "data",
-            Self::Project => "project",
-            Self::About => "about",
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::General => "一般",
-            Self::Resources => "リソース",
-            Self::Providers => "プロバイダー",
-            Self::Plugins => "プラグイン",
-            Self::Mcp => "MCP",
-            Self::Permissions => "権限",
-            Self::Keys => "キー",
-            Self::Connection => "接続",
-            Self::Sharing => "共有とアクセス",
-            Self::Data => "データ",
-            Self::Project => "プロジェクト",
-            Self::About => "情報",
-        }
-    }
-
-    fn groups(self) -> &'static [Group] {
-        match self {
-            Self::Resources => &[Group::Settings("", &[Row("resources", "リソース使用量", "")])],
-            Self::General => &[
-                Group::Settings("表示", &[
-                    Row("theme", "テーマ", ""),
-                    Row("color-theme", "カラーセット", ""),
-                    Row("text-size", "文字の大きさ", ""),
-                    Row("language", "言語", ""),
-                    Row("plugins-visibility", "サイドバーにプラグインを出す", "接続中のプラグインを一覧に出す"),
-                    Row("plugins-position", "プラグインの位置", "ワークスペースの上か下に出す"),
-                    Row("settings.toggleResources", "リソース使用量を表示", ""),
-                    Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
-                ]),
-                Group::Settings("動き", &[
-                    Row("features.toggleAutoWorktree", "worktree を自動で作る", "新規スレッドを別の worktree で開始"),
-                    Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
-                    Row("titles.setInstructions", "タイトルの指示文", ""),
-                    Row("features.toggleWorking", "実行中の見出し", ""),
-                    Row("features.toggleSendKey", "Shift+Enter で送信", "オフなら Enter で送信、Shift+Enter で改行"),
-                    Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
-                    Row("features.toggleSuggest", "次の入力を提案", ""),
-                    Row("features.toggleAutoSettle", "自動完了", "応答後に自動で完了"),
-                    Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
-                    Row("compact-threshold", "圧縮を始める使用率", ""),
-                ]),
-                Group::Settings("送信前の圧縮", &[
-                    Row("features.toggleCacheCompact", "キャッシュ切れ後は圧縮してから送る", ""),
-                    Row("cache-compact-tokens", "圧縮を始めるトークン数", ""),
-                    Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", ""),
-                    Row("features.toggleCodexCacheCompact", "Codex でも圧縮", ""),
-                    Row("cache-compact-codex-ttl", "Codex のキャッシュ期限", ""),
-                    Row("features.toggleOpenCodeCacheCompact", "OpenCode でも圧縮", ""),
-                    Row("cache-compact-opencode-ttl", "OpenCode のキャッシュ期限", ""),
-                ]),
-            ],
-            Self::Providers => &[
-                Group::Settings("この PC と WSL", &[
-                    Row("provider-status", "導入・ログイン状態", ""),
-                    Row("provider-versions", "プロバイダーのバージョン", ""),
-                ]),
-                Group::Settings("モデル", &[
-                    Row("model-visibility", "モデルの表示・非表示", ""),
-                    Row("model-prices", "モデルの価格", ""),
-                ]),
-            ],
-            Self::Plugins => &[
-                Group::BuiltinPlugins,
-                Group::Settings("Web プラグイン", &[
-                    Row("plugins-custom", "カスタムプラグイン", ""),
-                ]),
-            ],
-            Self::Permissions => &[
-                Group::Settings("新規スレッド", &[
-                    Row("default-permission", "既定の承認方法", ""),
-                ]),
-            ],
-            Self::Keys => &[
-                Group::Settings("ショートカット", &[
-                    Row("keys.reset", "キー割り当ての初期化", ""),
-                    Row("keys.list", "キー割り当て", ""),
-                ]),
-            ],
-            Self::Connection => &[
-                Group::Settings("この PC", &[
-                    Row("listen-scope", "他の端末からつなぐ", "スマホや他の PC からこの PC を使えるようにする"),
-                    Row("connection-autostart", "起動時につなぐ", "hisyocode を開いたら自動でつなげる状態にする"),
-                    Row("connection-details", "詳細", ""),
-                    Row("server", "接続サーバー", "今すぐ接続サーバーを起動・停止する"),
-                    Row("listen-address", "接続先アドレス", ""),
-                    Row("login-startup", "ログオン時に起動", "PC にログオンしたら接続サーバーを起動する"),
-                    Row("phone-apns", "プッシュ通知", ""),
-                ]),
-                Group::Settings("スマホ", &[
-                    Row("phone-pair", "スマホをつなぐ", ""),
-                    Row("phone-devices", "つないだ端末", ""),
-                ]),
-                Group::Settings("他の PC", &[
-                    Row("link-url", "他の PC とつなぐ", ""),
-                    Row("linked-pcs", "つないだ PC", ""),
-                ]),
-            ],
-            Self::Mcp => &[Group::Settings("", &[Row("agent-mcp", "MCP", "")])],
-            Self::Sharing => &[Group::Settings("", &[Row("mcp", "外部アプリの接続", "")])],
-            Self::Data => &[
-                Group::Settings("会話履歴", &[
-                    Row("history", "会話の記録", ""),
-                    Row("thread.export", "会話の書き出し", "選択中の会話を Markdown で保存"),
-                ]),
-                Group::Settings("", &[
-                    Row("usage", "使用量", ""),
-                ]),
-            ],
-            Self::About => &[
-                Group::Settings("hisyocode", &[
-                    Row("version", "バージョン", ""),
-                    Row("log-path", "ログの場所", ""),
-                    Row("diagnostics.export", "診断の書き出し", "調査用ログをまとめて保存"),
-                ]),
-            ],
-            Self::Project => &[
-                Group::Settings("", &[
-                    Row("project.identity", "プロジェクト", ""),
-                    Row("project-providers", "このプロジェクトで使うプロバイダー", "使う AI を切り替える"),
-                    Row("repository", "リポジトリ", ""),
-                    Row("diff-comments", "差分コメント", ""),
-                    Row("project-actions", "アクション", ""),
-                    Row("running-servers", "起動中のサーバー", ""),
-                    Row("schedule", "予定", "アクションの定期実行"),
-                    Row("issues", "Issue", ""),
-                    Row("settings.resetProject", "プロジェクト設定を戻す", ""),
-                ]),
-            ],
-        }
-    }
-}
-
-enum Group {
-    Settings(&'static str, &'static [Row]),
-    BuiltinPlugins,
-}
-
-impl Group {
-    fn title(&self) -> &'static str {
-        match self {
-            Self::Settings(title, _) => title,
-            Self::BuiltinPlugins => "組み込み",
-        }
-    }
-
-    fn rows(&self) -> impl Iterator<Item = SettingsRow> {
-        let (settings, plugins) = match self {
-            Self::Settings(_, rows) => (*rows, &[][..]),
-            Self::BuiltinPlugins => (&[][..], plugin_host::builtins()),
-        };
-        settings.iter().copied().map(SettingsRow::Setting)
-            .chain(plugins.iter().map(SettingsRow::Plugin))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Row(&'static str, &'static str, &'static str);
 
 #[derive(Clone, Copy)]
 enum SettingsRow {
@@ -1238,7 +1050,7 @@ impl SettingsRow {
     fn label(self) -> SharedString {
         match self {
             Self::Setting(row) => row.1.into(),
-            Self::Plugin(desc) => format!("{} をつなぐ", desc.name).into(),
+            Self::Plugin(desc) => hisyocode_core::settings_catalog::plugin_name(desc).into(),
         }
     }
 
@@ -1253,7 +1065,7 @@ impl SettingsRow {
 fn search_rows(query: &str) -> impl Iterator<Item = (Page, SettingsRow)> {
     let query = query.trim().to_lowercase();
     Page::ALL.into_iter().flat_map(|page| {
-        page.groups().iter().flat_map(move |group| group.rows().map(move |row| (page, row)))
+        page.groups().iter().flat_map(move |group| group_rows(group).map(move |row| (page, row)))
     }).filter(move |(_, row)| {
         row.label().to_lowercase().contains(&query)
             || matches!(row, SettingsRow::Setting(Row(_, _, description)) if description.to_lowercase().contains(&query))
@@ -1416,7 +1228,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     let mut shown_groups = 0usize;
     for group in page.groups() {
         let title = group.title();
-        let rows = group.rows().filter(|row| row_available(root, *row));
+        let rows = group_rows(group).filter(|row| row_available(root, *row));
         let mut group_has_row = false;
         for (index, row) in rows.enumerate() {
             group_has_row = true;
@@ -1525,13 +1337,13 @@ fn nav_item(id: String, label: impl Into<SharedString>, active: bool, theme: The
 }
 
 fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
-    use hisyocode_core::settings_layers::Layer;
+    use hisyocode_core::settings_catalog;
     let Row(id, label, description) = row;
     if id == "resources" { return root.resource_page(theme).into_any_element(); }
     if id == "agent-mcp" { return crate::agent_mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
-    if id == "plugins-visibility" { return root.render_plugins_visibility_settings(theme, cx); }
-    if id == "plugins-position" { return root.render_plugins_position_settings(theme, cx); }
+    if id == "plugins-visibility" { return root.render_plugins_visibility_settings(row, theme, cx); }
+    if id == "plugins-position" { return root.render_plugins_position_settings(row, theme, cx); }
     if id == "plugins-custom" { return root.render_custom_plugins_settings(theme, cx); }
     if id == "phone-pair" { return phone_pairing_row(root, theme, cx).into_any_element(); }
     if id == "phone-devices" { return phone_device_rows(root, theme, cx).into_any_element(); }
@@ -1750,6 +1562,35 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             }));
             setting_value(title, theme).into_any_element()
         }
+        "provider-defaults" => {
+            details = details.children(settings_catalog::PROVIDERS.into_iter().map(|provider| {
+                let group_id = format!("defaults-{provider}");
+                let group = collapsible_group(&group_id, settings_catalog::provider_label(provider).to_owned(), settings, theme, cx);
+                group.when(settings.expanded_groups.contains(&group_id), |group| {
+                    group.children(settings_catalog::provider_fields(row, provider, &frame.defaults, &root.models,
+                        frame.accounts.get(provider).map(Vec::as_slice).unwrap_or_default()).into_iter().map(|field| {
+                        let controls = div().flex().flex_wrap().justify_end().gap_1().children(field.choices.into_iter().map(|choice| {
+                            let id = field.id.trim_start_matches("provider-defaults.").to_owned();
+                            let selected = field.value.as_str() == Some(&choice.value);
+                            control_button(format!("{}-{}", field.id, choice.value), choice.label, selected, theme)
+                                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                    let home = hisyocode_core::sys::home_dir();
+                                    let models = root.models.clone();
+                                    let id = id.clone();
+                                    let value = choice.value.clone();
+                                    root.last_error = root.save_state_file("preferences.provider-default.save", move || {
+                                        settings_catalog::update(|| settings_catalog::set_provider_default(&home, &models, &id, &value))
+                                    }).err();
+                                    root.refresh_frame(cx);
+                                    cx.notify();
+                                }))
+                        }));
+                        setting_row(div().child(field.name), &field.description, controls, theme)
+                    }))
+                })
+            }));
+            div().into_any_element()
+        }
         "model-visibility" => {
             details = details.children(model_visibility_groups(root, &data.preferences, theme, cx));
             div().into_any_element()
@@ -1948,9 +1789,9 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "project.identity" => {
             let meta = root.settings_cwd().and_then(|cwd| hisyocode_core::project_meta::get(&frame.projects, cwd));
-            let pin = if meta.is_some_and(|meta| meta.pin) { ("project.unpin", "ピン解除") } else { ("project.pin", "ピン留め") };
-            let archive = if meta.is_some_and(|meta| meta.archived) { ("project.unarchive", "アーカイブ解除") } else { ("project.archive", "アーカイブ") };
-            commands(cx, &[("project.setName", "名前を編集"), ("project.setIcon", "アイコンを編集"), pin, archive], theme).into_any_element()
+            let pin = if meta.is_some_and(|meta| meta.pin) { ("project.unpin", settings_catalog::project_pin(true)) } else { ("project.pin", settings_catalog::project_pin(false)) };
+            let archive = if meta.is_some_and(|meta| meta.archived) { ("project.unarchive", settings_catalog::project_archive(true)) } else { ("project.archive", settings_catalog::project_archive(false)) };
+            commands(cx, &[("project.setName", settings_catalog::PROJECT_NAME), ("project.setIcon", settings_catalog::PROJECT_ICON), pin, archive], theme).into_any_element()
         }
         "repository" => {
             if root.settings_project_path() == data.project_cwd {
@@ -1996,29 +1837,13 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
         }
         "settings.resetProject" => commands(cx, &[("settings.resetProject", "戻す")], theme).into_any_element(),
         command => {
-            let resolved = frame.resolved.as_ref();
-            let (on, flag) = match command {
-                "features.toggleAutoWorktree" => (features.auto_worktree, resolved.map(|r| &r.auto_worktree)),
-                "features.toggleAutoTitle" => (features.auto_title, resolved.map(|r| &r.auto_title)),
-                "features.toggleAutoPrLink" => (features.auto_pr_link, resolved.map(|r| &r.auto_pr_link)),
-                "features.toggleSuggest" => (features.suggest_prompts, resolved.map(|r| &r.suggest_prompts)),
-                "features.toggleAutoSettle" => (features.auto_settle, resolved.map(|r| &r.auto_settle)),
-                "features.toggleAutoCompact" => (features.auto_compact, resolved.map(|r| &r.auto_compact)),
-                _ => unreachable!("unknown setting {command}"),
+            let key = row.layered().unwrap_or_else(|| unreachable!("unknown setting {command}"));
+            let on = if let Some(flag) = frame.resolved.as_ref().and_then(|resolved| resolved.get(key)) {
+                subtitle = settings_catalog::layer_description(description, flag);
+                flag.value
+            } else {
+                hisyocode_core::settings_layers::LayerPatch::from(features).get(key).unwrap()
             };
-            if let Some(flag) = flag {
-                if flag.mixed {
-                    if !subtitle.is_empty() {
-                        subtitle.push_str(" · ");
-                    }
-                    subtitle.push_str(&format!("設定が競合 · {}", flag.source.label()));
-                } else if flag.source != Layer::Default {
-                    if !subtitle.is_empty() {
-                        subtitle.push_str(" · ");
-                    }
-                    subtitle.push_str(flag.source.label());
-                }
-            }
             toggle(cx, command, label, on, theme, command).into_any_element()
         }
     };
@@ -2808,7 +2633,7 @@ mod tests {
                 "features.toggleOpenCodeCacheCompact", "cache-compact-opencode-ttl",
             ]),
             (Page::Providers, &[
-                "provider-status", "provider-versions", "model-visibility", "model-prices",
+                "provider-status", "provider-versions", "provider-defaults", "model-visibility", "model-prices",
             ]),
             (Page::Plugins, &["plugins-custom"]),
             (Page::Permissions, &["default-permission"]),
@@ -2830,7 +2655,7 @@ mod tests {
             if *page == Page::Plugins {
                 expected_ids.splice(0..0, plugin_host::builtins().iter().map(|desc| desc.id.as_str()));
             }
-            let ids: Vec<_> = page.groups().iter().flat_map(|group| group.rows().map(SettingsRow::id)).collect();
+            let ids: Vec<_> = page.groups().iter().flat_map(|group| group_rows(group).map(SettingsRow::id)).collect();
             assert_eq!(ids, expected_ids, "{}", page.title());
             assert!(ids.into_iter().all(|id| all_ids.insert(id)));
         }
@@ -2838,13 +2663,13 @@ mod tests {
         let builtin_order: Vec<_> = plugin_host::builtins().iter().map(|desc| desc.id.as_str()).collect();
         assert_eq!(builtin_order, ["chatgpt", "claude", "gemini", "grok-bot", "dot", "muse", "hermes", "notion"]);
         let general_groups: Vec<_> = Page::General.groups().iter()
-            .map(|group| (group.title(), group.rows().map(SettingsRow::id).collect::<Vec<_>>()))
+            .map(|group| (group.title(), group_rows(group).map(SettingsRow::id).collect::<Vec<_>>()))
             .collect();
         assert_eq!(general_groups[0].0, "表示");
         assert!(general_groups[0].1.contains(&"plugins-visibility"));
         assert!(general_groups[0].1.contains(&"plugins-position"));
         let groups: Vec<_> = Page::Connection.groups().iter()
-            .map(|group| (group.title(), group.rows().map(SettingsRow::id).collect::<Vec<_>>()))
+            .map(|group| (group.title(), group_rows(group).map(SettingsRow::id).collect::<Vec<_>>()))
             .collect();
         assert_eq!(groups[0].0, "この PC");
         assert_eq!(groups[0].1, ["listen-scope", "connection-autostart", "connection-details", "server", "listen-address", "login-startup", "phone-apns"]);

@@ -9,7 +9,6 @@ use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
-use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
 
 const ID: &str = "hermes";
 const LOGO: ProviderAsset = ProviderAsset {
@@ -24,19 +23,6 @@ pub(super) struct HermesPlugin;
 impl NativePlugin for HermesPlugin {
     fn id(&self) -> &'static str {
         ID
-    }
-
-    fn descriptor(&self) -> PluginDescriptor {
-        PluginDescriptor {
-            id: self.id().into(),
-            name: "Hermes".into(),
-            description: "SSH 経由で Hermes Gateway に接続し、会話・送信・承認を操作".into(),
-            kind: PluginKind::Native,
-            default_url: None,
-            icon: Some(LOGO.id.into()),
-            mcp_client: Some("hermes".into()),
-            builtin: true,
-        }
     }
 
     fn logo(&self) -> Option<&'static ProviderAsset> {
@@ -317,6 +303,12 @@ impl RootView {
         .detach();
     }
 
+    pub(super) fn reload_hermes(&mut self, config: Config) {
+        if self.hermes.config != config {
+            self.configure_hermes(config);
+        }
+    }
+
     fn configure_hermes(&mut self, config: Config) {
         self.hermes.configure(config);
         self.unread.set_hermes_keys(self.hermes.keys().collect());
@@ -374,7 +366,7 @@ impl RootView {
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let snapshot = next.clone();
-        self.save_state_file("hermes.settings.save", move || snapshot.save(&home))?;
+        self.save_state_file("hermes.settings.save", move || hisyocode_core::settings_catalog::update(|| snapshot.save(&home)))?;
         self.hermes.config.source_filter = next.source_filter;
         self.hermes.unread_badges.set(None);
         Ok(())
@@ -387,7 +379,7 @@ impl RootView {
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let enabled = next.enabled;
         let snapshot = next.clone();
-        self.save_state_file("hermes.settings.save", move || snapshot.save(&home))?;
+        self.save_state_file("hermes.settings.save", move || hisyocode_core::settings_catalog::update(|| snapshot.save(&home)))?;
         self.hermes.editing = None;
         if matches!(self.plugins.settings_editing, Some((InputField::NativePlugin(ID, _), _))) {
             self.plugins.settings_editing = None;

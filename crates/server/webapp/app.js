@@ -89,7 +89,7 @@ function setOnline(online) {
     };
     updateConnectionLabel();
   }
-  for (const id of ["new-thread", "thread-menu", "show-diff", "alerts"]) $(id).disabled = !online;
+  for (const id of ["new-thread", "thread-menu", "show-diff"]) $(id).disabled = !online;
   $("compose").inert = !online;
   $("pending").inert = !online;
   for (const id of ["approvals", "queue"]) $(id).inert = !online;
@@ -232,11 +232,12 @@ function showPair() {
   socket?.close();
   socket = null;
   for (const id of ["turns", "approvals", "pending", "queue", "list", "diff-files"]) $(id).replaceChildren();
+  if (history.state?.settings) history.replaceState(null, "", "/");
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   $("prompt").value = "";
   $("photos").value = "";
   heading("hisyocode");
-  for (const id of ["back", "thread-list", "thread-status", "conversation", "alerts", "show-diff", "thread-menu", "new-thread"]) show(id, false);
+  for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "thread-menu", "new-thread"]) show(id, false);
   show("startup-progress", false);
   show("logo", true);
   show("pair", true);
@@ -482,7 +483,8 @@ function routeToLocation() {
   show("latest", false);
   show("compose", false);
   show("older", false);
-  show("alerts", !state.target && canPush);
+  show("open-settings", true);
+  syncSettings();
   show("new-thread", !state.target && state.sidebar.projects.length > 0);
   heading(state.target ? thread?.title || "会話" : "スレッド", thread?.agent || "");
   $("title").focus({ preventScroll: true });
@@ -1018,9 +1020,11 @@ function fillLaunchOptions() {
   const agent = picker.agents.find(row => row.id === $("provider").value);
   const accounts = agent?.accounts || [];
   $("account").replaceChildren(new Option("既定", ""), ...accounts.map(name => new Option(name, name)));
+  if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
   show("account-label", accounts.length > 0);
   const modes = agent?.permissions || [];
   $("permission").replaceChildren(...modes.map(mode => new Option(permissionLabels[mode], mode)));
+  if (modes.includes(agent?.defaultPermission)) $("permission").value = agent.defaultPermission;
   show("permission-label", modes.length > 1);
   show("initial-photo-button", Boolean(agent?.images));
   if (!agent?.images) {
@@ -1029,12 +1033,15 @@ function fillLaunchOptions() {
   }
 }
 
-function fillModels(model = "", effort = "") {
+function fillModels(model, effort) {
   const provider = picker.project ? $("provider").value : picker.thread.provider;
   const location = (picker.project || picker.thread).location;
   picker.models = picker.catalog?.entries.find(row =>
     row.provider.toLowerCase() === provider.toLowerCase() && row.location.type === location.type &&
     row.location.distro === location.distro)?.models || [];
+  const defaults = picker.project && picker.agents.find(row => row.id === provider)?.defaults;
+  model ??= defaults?.model;
+  effort ??= defaults?.effort;
   $("model-name").replaceChildren(new Option("既定", ""), ...picker.models.map(row =>
     new Option(row.name || row.id, row.id)));
   if (picker.models.some(row => row.id === model)) $("model-name").value = model;
@@ -1075,7 +1082,13 @@ async function openModel(fresh) {
   const isOpen = () => picker === next && $("model").open;
   try {
     if (project) {
-      const installed = await rpc("phone.options");
+      $("project").disabled = true;
+      let installed;
+      try {
+        installed = await rpc("phone.options", { cwd: project.cwd });
+      } finally {
+        if (isOpen()) $("project").disabled = false;
+      }
       if (!isOpen()) return;
       next.agents = installed;
       $("provider").replaceChildren(...installed.map(row => new Option(providerName(row.id), row.id)));
@@ -1087,13 +1100,14 @@ async function openModel(fresh) {
       const catalog = await rpc("agent.models", next.catalog ? { after: next.catalog.revision } : {});
       if (!isOpen()) return;
       if (!next.starting && (catalog || !next.catalog)) {
-        const options = attempt === 0 && !project ? turnOptions.get(next.route) : {
-          model: $("model-name").value, effort: $("effort").value,
-        };
+        const options = next.project && !next.modelEdited ? undefined :
+          attempt === 0 && !next.project ? turnOptions.get(next.route) : {
+            model: $("model-name").value, effort: $("effort").value,
+          };
         next.catalog = catalog;
         fillModels(options?.model, options?.effort);
       }
-      $("model-submit").disabled = next.starting;
+      $("model-submit").disabled = next.starting || next.loadingOptions || Boolean(next.project && !next.agents.length);
       if (next.catalog?.refreshing === false) return;
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
@@ -1156,63 +1170,67 @@ if (hasWorker) {
   });
 }
 
-function showPushState(enabled) {
-  $("push-toggle").textContent = enabled ? "通知をオフ" : "通知をオン";
-}
-
-async function openPush() {
-  pushState = null;
-  $("push-toggle").disabled = true;
-  showPushState(false);
-  errorMessage(null, "push-error");
-  $("notifications").showModal();
-  try {
-    const [registration, config] = await Promise.all([
-      worker, rpc("phone.webPushStatus"),
-    ]);
-    if (!registration) throw new Error("通知を準備できません");
-    const subscription = await registration.pushManager.getSubscription();
-    pushState = { registration, config, subscription };
-    showPushState(Boolean(subscription && config.registered));
-    $("push-toggle").disabled = false;
-  } catch (error) {
-    handleError(error, "push-error");
-  }
+async function loadPush() {
+  const [registration, config] = await Promise.all([worker, rpc("phone.webPushStatus")]);
+  if (!registration) throw new Error("通知を準備できません");
+  const subscription = await registration.pushManager.getSubscription();
+  pushState = { registration, config, subscription };
+  return Boolean(subscription && config.registered);
 }
 
 async function togglePush() {
   const { registration, config } = pushState;
   let { subscription } = pushState;
-  $("push-toggle").disabled = true;
-  errorMessage(null, "push-error");
-  try {
-    if (subscription && config.registered) {
-      await rpc("phone.webPush", { subscription: null });
-      config.registered = false;
+  if (subscription && config.registered) {
+    await rpc("phone.webPush", { subscription: null });
+    config.registered = false;
+    await subscription.unsubscribe();
+    pushState.subscription = null;
+    return false;
+  } else {
+    if (await Notification.requestPermission() !== "granted") throw new Error("通知の許可が必要");
+    const publicKey = config.publicKey.replace(/-/g, "+").replace(/_/g, "/");
+    const applicationServerKey = Uint8Array.from(atob(publicKey), c => c.charCodeAt(0));
+    const oldKey = subscription?.options?.applicationServerKey;
+    if (oldKey && new Uint8Array(oldKey).some((byte, index) => byte !== applicationServerKey[index])) {
       await subscription.unsubscribe();
-      pushState.subscription = null;
-      showPushState(false);
-    } else {
-      if (await Notification.requestPermission() !== "granted") throw new Error("通知の許可が必要");
-      const publicKey = config.publicKey.replace(/-/g, "+").replace(/_/g, "/");
-      const applicationServerKey = Uint8Array.from(atob(publicKey), c => c.charCodeAt(0));
-      const oldKey = subscription?.options?.applicationServerKey;
-      if (oldKey && new Uint8Array(oldKey).some((byte, index) => byte !== applicationServerKey[index])) {
-        await subscription.unsubscribe();
-        subscription = null;
-      }
-      subscription ||= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
-      pushState.subscription = subscription;
-      await rpc("phone.webPush", { subscription: subscription.toJSON() });
-      config.registered = true;
-      showPushState(true);
+      subscription = null;
     }
-  } catch (error) {
-    handleError(error, "push-error");
-  } finally {
-    $("push-toggle").disabled = false;
+    subscription ||= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+    pushState.subscription = subscription;
+    await rpc("phone.webPush", { subscription: subscription.toJSON() });
+    config.registered = true;
+    return true;
   }
 }
+
+let settingsView;
+function syncSettings() {
+  if (!settingsView && (!history.state?.settings || $("open-settings").hidden)) return;
+  settingsView ??= import("./settings.js").then(({ installSettings }) => installSettings({
+    rpc, element, button, canPush, loadPush, togglePush, disconnect: showPair,
+    error(problem, id) {
+      if (problem === revoked) handleError(problem);
+      else errorMessage(problem, id);
+    },
+    activeProject() {
+      return state.sidebar?.projects.find(project => project.cwd === state.detail?.thread.cwd &&
+        JSON.stringify(project.location) === JSON.stringify(state.detail.thread.location))?.id;
+    },
+  })).catch(() => {
+    settingsView = null;
+    if (!history.state?.settings) return;
+    const { settings, ...previous } = history.state;
+    history.replaceState(previous, "");
+    errorMessage(new Error("設定を開けません"));
+  });
+  settingsView.then(sync => sync?.());
+}
+$("open-settings").addEventListener("click", () => {
+  if (history.state?.settings) return;
+  history.pushState({ ...history.state, settings: true }, "");
+  syncSettings();
+});
 
 $("pair-form").addEventListener("submit", async event => {
   event.preventDefault();
@@ -1231,6 +1249,14 @@ $("pair-form").addEventListener("submit", async event => {
     submit.disabled = false;
   }
 });
+for (const [input, submit] of [["prompt", "send"], ["initial-prompt", "model-submit"]]) {
+  $(input).addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
+        event.shiftKey !== appearance.get("shiftEnter") || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    $(submit).click();
+  });
+}
 $("compose").addEventListener("submit", event => { event.preventDefault(); send(false); });
 $("send-now").addEventListener("click", () => send(true));
 $("queue-send").addEventListener("click", () => send(false));
@@ -1240,16 +1266,41 @@ $("initial-photo-button").addEventListener("click", () => $("initial-photos").cl
 $("initial-photos").addEventListener("change", () => photosChanged("initial-photos", "initial-photo-button"));
 $("choose-model").addEventListener("click", () => openModel(false));
 $("new-thread").addEventListener("click", () => openModel(true));
-$("project").addEventListener("change", () => {
-  picker.project = picker.projects.find(project => project.id === $("project").value);
-  fillModels();
+$("project").addEventListener("change", async () => {
+  const current = picker;
+  const project = current.projects.find(row => row.id === $("project").value);
+  current.project = project;
+  current.modelEdited = false;
+  current.loadingOptions = true;
+  $("model-submit").disabled = true;
+  try {
+    const agents = await rpc("phone.options", { cwd: project.cwd });
+    if (picker !== current || picker.project !== project || !$("model").open) return;
+    const provider = $("provider").value;
+    current.agents = agents;
+    $("provider").replaceChildren(...agents.map(row => new Option(providerName(row.id), row.id)));
+    if (agents.some(row => row.id === provider)) $("provider").value = provider;
+    fillModels();
+    fillLaunchOptions();
+    current.loadingOptions = false;
+    $("model-submit").disabled = agents.length === 0;
+    errorMessage(agents.length ? null : new Error("使えるエージェントがありません"), "model-error");
+  } catch (error) {
+    if (picker === current && picker.project === project) handleError(error, "model-error");
+  }
 });
-$("provider").addEventListener("change", () => { fillModels(); fillLaunchOptions(); });
-$("model-name").addEventListener("change", () => fillEfforts());
+$("provider").addEventListener("change", () => {
+  picker.modelEdited = false;
+  fillModels();
+  fillLaunchOptions();
+});
+$("model-name").addEventListener("change", () => {
+  picker.modelEdited = true;
+  fillEfforts();
+});
+$("effort").addEventListener("change", () => { picker.modelEdited = true; });
 $("older").addEventListener("click", olderTurns);
 $("show-diff").addEventListener("click", () => showDiff());
-$("alerts").addEventListener("click", openPush);
-$("push-toggle").addEventListener("click", togglePush);
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));
 $("search").addEventListener("input", () => {
   if (state.sidebar) updateSidebar(state.sidebar, false);
@@ -1335,6 +1386,7 @@ for (const close of document.querySelectorAll("[data-close]")) {
 }
 const locationChanged = () => {
   if ($("startup-progress").hidden && state.route !== location.hash) routeToLocation();
+  else syncSettings();
 };
 window.addEventListener("hashchange", locationChanged);
 window.addEventListener("popstate", locationChanged);

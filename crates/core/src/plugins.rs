@@ -255,8 +255,8 @@ pub fn save_config(home: &Path, cfg: &Config) -> Result<(), String> {
     let dir = home.join(".hisyocode");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("config.json");
-    let raw = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, raw).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    crate::events::save_atomic(&dir, &path, &bytes).map_err(|e| e.to_string())
 }
 
 pub fn save_plugin_settings(

@@ -1190,7 +1190,11 @@ impl RootView {
                     .map(str::to_owned);
                 let model_id = row.model.id;
                 if self.new_composer() {
-                    if self.new_thread.provider.as_ref() != Some(&row.provider) { self.new_thread.account_profile = None; }
+                    if self.new_thread.provider.as_ref() != Some(&row.provider) {
+                        self.new_thread.account_profile = (self.new_thread.remote.is_none() && self.composer_location() == Location::Native)
+                            .then(|| self.frame_data().defaults.provider(row.provider.as_str(), &self.models).account)
+                            .flatten().filter(|account| !account.is_empty());
+                    }
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
                     if !same {
@@ -1496,6 +1500,7 @@ impl RootView {
         if self.empty_composer() {
             self.sync_empty_composer();
             self.new_thread.open = true;
+            self.apply_fresh_defaults();
         } else {
             self.prepare_fresh_context(true);
         }
@@ -1545,12 +1550,13 @@ impl RootView {
         } else {
             (old_model, old_effort, default_permission.unwrap_or(PermissionMode::Supervised))
         };
+        let account_profile = saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone());
         if open {
             self.composer.set_draft("");
             self.composer.attachments.clear();
         }
         self.new_thread = FreshThread {
-            account_profile: saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone()),
+            account_profile,
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
             waiting_default_permission,
@@ -1559,6 +1565,28 @@ impl RootView {
         self.composer.set_model(model);
         self.composer.effort = effort.map(parse_reasoning_effort);
         self.composer.permission = permission;
+        self.apply_fresh_defaults();
+    }
+
+    fn apply_fresh_defaults(&mut self) {
+        if self.new_thread.remote.is_some() { return; }
+        let defaults = &self.frame_data().defaults;
+        let permission = (!defaults.permission.is_empty()).then(|| defaults.permission_mode());
+        let choice = self.composer_provider().map(|provider| defaults.provider(provider.as_str(), &self.models));
+        if let Some(permission) = permission {
+            self.composer.permission = permission;
+        }
+        if let Some(choice) = choice {
+            if let Some(model) = choice.model {
+                self.composer.set_model((!model.is_empty()).then_some(model));
+            }
+            if let Some(effort) = choice.effort {
+                self.composer.effort = (!effort.is_empty()).then(|| parse_reasoning_effort(effort));
+            }
+            if let Some(account) = choice.account.filter(|_| self.composer_location() == Location::Native) {
+                self.new_thread.account_profile = (!account.is_empty()).then_some(account);
+            }
+        }
     }
 
     pub(super) fn open_workspace_thread(&mut self, id: u64) -> Result<(), String> {
@@ -1584,6 +1612,7 @@ impl RootView {
             }
         }
         self.new_thread.workspace = Some(id);
+        self.apply_fresh_defaults();
         self.remember_fresh_folder();
         Ok(())
     }

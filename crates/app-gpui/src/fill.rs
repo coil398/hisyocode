@@ -212,7 +212,15 @@ impl RootView {
 
     fn toggle_working(&mut self) -> Result<(), String> {
         self.fill.prefs.show_working = !self.fill.prefs.show_working;
-        self.save_ui_preferences()?;
+        let value = self.fill.prefs.show_working;
+        self.save_state_file("preferences.working.save", move || {
+            hisyocode_core::settings_catalog::update(|| {
+                let home = home();
+                let mut prefs = hisyocode_core::ui_prefs::load(&home);
+                prefs.show_working = value;
+                hisyocode_core::ui_prefs::save(&home, &prefs)
+            })
+        })?;
         self.fill.note(if self.fill.prefs.show_working {
             "実行中の見出しを表示"
         } else {
@@ -373,7 +381,7 @@ impl RootView {
 
     fn set_defaults(&mut self) -> Result<(), String> {
         let raw = query(self);
-        self.manual_command("preferences.defaults.edit", move || {
+        self.manual_command("preferences.defaults.edit", move || hisyocode_core::settings_catalog::update(|| {
             let mut defaults = hisyocode_core::defaults::load(&home());
             // `model=opus tier=flex effort=high permission=supervised`
             for part in raw.split_whitespace() {
@@ -389,7 +397,7 @@ impl RootView {
             }
             hisyocode_core::defaults::save(&home(), &defaults)?;
             Ok(defaults)
-        }, Self::report_defaults)
+        }), Self::report_defaults)
     }
 
     fn cite_terminal(&mut self) -> Result<(), String> {

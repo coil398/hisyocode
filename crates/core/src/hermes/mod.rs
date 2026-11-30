@@ -17,7 +17,7 @@ use transport::{Connection, Error, Frame, Rpc};
 
 pub use view::{filter_rows, sidebar_rows, sidebar_rows_slice, source_counts, Detail, DetailDisplay, Prompt, SessionRow};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub enabled: bool,

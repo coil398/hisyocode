@@ -1701,9 +1701,7 @@ impl RootView {
     pub(crate) fn set_default_permission(&mut self, mode: hisyocode_core::session::PermissionMode) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
         self.manual_command("preferences.defaults.save", move || {
-            let mut defaults = hisyocode_core::defaults::load(&home);
-            defaults.set_permission_mode(mode.clone());
-            hisyocode_core::defaults::save(&home, &defaults)?;
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::settings_catalog::set_permission(&home, mode.clone()))?;
             Ok(mode)
         }, |root, mode| {
             root.refresh.frame.default_permission = Some(mode);
@@ -4375,8 +4373,11 @@ impl RootView {
         let on = !self.providers.is_enabled(&project, id);
         self.providers.set(&project, id, on);
         if let Some(dir) = self.providers_dir.clone() {
-            let providers = self.providers.clone();
-            if let Err(error) = self.save_state_file("preferences.project-providers.save", move || providers.save(&dir)) {
+            let id = id.to_owned();
+            if let Err(error) = self.save_state_file("preferences.project-providers.save", move || {
+                use hisyocode_core::settings_catalog;
+                settings_catalog::update(|| settings_catalog::set_project_provider(&dir, &project, &id, on))
+            }) {
                 hisyocode_core::dlog::err("preferences.project-providers.save", &error);
             }
         }
@@ -4384,8 +4385,13 @@ impl RootView {
 
     fn toggle_feature(&mut self, which: &str) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        hisyocode_core::settings_layers::toggle(&home, self.active_cwd().as_deref(), which)?;
-        Ok(())
+        let cwd = self.active_cwd();
+        let which = which.to_owned();
+        self.save_state_file("preferences.feature.save", move || {
+            hisyocode_core::settings_catalog::update(|| {
+                hisyocode_core::settings_layers::toggle(&home, cwd.as_deref(), &which).map(|_| ())
+            })
+        })
     }
 
     pub(crate) fn settings_cwd(&self) -> Option<&std::path::Path> {
@@ -5245,11 +5251,11 @@ impl RootView {
     fn save_compact_threshold(&mut self, value: u8) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
         let threshold = hisyocode_core::extra::clamp_compact_threshold(value);
-        self.save_state_file("preferences.compact.save", move || {
+        self.save_state_file("preferences.compact.save", move || hisyocode_core::settings_catalog::update(|| {
             let mut features = hisyocode_core::extra::get_in(&home);
             features.auto_compact_threshold = threshold;
             hisyocode_core::extra::save_in(&home, features).map(|_| ())
-        })?;
+        }))?;
         self.refresh.frame.features.auto_compact_threshold = threshold;
         Ok(())
     }
@@ -5258,7 +5264,9 @@ impl RootView {
         let home = hisyocode_core::sys::home_dir();
         let cwd = self.active_cwd();
         self.save_state_file("preferences.project.reset", move || {
-            hisyocode_core::settings_layers::reset_layer(&home, cwd.as_deref(), hisyocode_core::settings_layers::Layer::Project)
+            hisyocode_core::settings_catalog::update(|| {
+                hisyocode_core::settings_layers::reset_layer(&home, cwd.as_deref(), hisyocode_core::settings_layers::Layer::Project)
+            })
         })
     }
 
@@ -5496,7 +5504,7 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let name = self.palette_query();
         self.manual_command("preferences.project.name", move || {
-            hisyocode_core::project_meta::set_name(&hisyocode_core::sys::home_dir(), &cwd, &name)
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_name(&hisyocode_core::sys::home_dir(), &cwd, &name))
         }, Self::apply_project_meta)
     }
 
@@ -5504,21 +5512,21 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let icon = self.palette_query();
         self.manual_command("preferences.project.icon", move || {
-            hisyocode_core::project_meta::set_icon(&hisyocode_core::sys::home_dir(), &cwd, &icon)
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_icon(&hisyocode_core::sys::home_dir(), &cwd, &icon))
         }, Self::apply_project_meta)
     }
 
     fn set_project_pin(&mut self, pin: bool) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("preferences.project.pin", move || {
-            hisyocode_core::project_meta::set_pin(&hisyocode_core::sys::home_dir(), &cwd, pin)
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_pin(&hisyocode_core::sys::home_dir(), &cwd, pin))
         }, Self::apply_project_meta)
     }
 
     fn set_project_archived(&mut self, archived: bool) -> Result<(), String> {
         let cwd = self.require_cwd()?;
         self.manual_command("preferences.project.archive", move || {
-            hisyocode_core::project_meta::set_archived(&hisyocode_core::sys::home_dir(), &cwd, archived)
+            hisyocode_core::settings_catalog::update(|| hisyocode_core::project_meta::set_archived(&hisyocode_core::sys::home_dir(), &cwd, archived))
         }, Self::apply_project_meta)
     }
 
@@ -8625,6 +8633,7 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                 ui_diagnostics::beat();
                 let _span = ui_diagnostics::span("terminal.tick");
                 root.drive_manual_jobs(cx);
+                root.sync_phone_settings(cx);
                 root.drive_local_jobs(cx);
                 if root.poll_agent_jobs() {
                     root.refresh_live(cx);

@@ -12,7 +12,11 @@ fn variables(css: &mut String, tokens: &Value) {
         let name = name.to_ascii_lowercase().replace('_', "-");
         // The typography scale annotates the default size after its CSS value.
         let value = value.as_str().unwrap().split(" (").next().unwrap();
-        writeln!(css, "  --{name}: {value};").unwrap();
+        if name.starts_with("text-") {
+            writeln!(css, "  --{name}: calc({value} * var(--text-scale));").unwrap();
+        } else {
+            writeln!(css, "  --{name}: {value};").unwrap();
+        }
     }
 }
 
@@ -29,7 +33,9 @@ fn main() {
     variables(&mut css, &tokens["typography"]["web"]);
     variables(&mut css, &system["typography"]["scale"]);
     variables(&mut css, &system["spacing_and_radii"]["control_heights"]);
-    css.push_str("}\n@media (prefers-color-scheme: dark) {\n:root {\n");
+    css.push_str("}\n:root[data-theme=dark] {\n");
+    variables(&mut css, &colors["dark"]);
+    css.push_str("}\n@media (prefers-color-scheme: dark) {\n:root:not([data-theme=light]) {\n");
     variables(&mut css, &colors["dark"]);
     css.push_str("}\n}\n");
     css.push_str(&source("webapp/app.css"));
@@ -49,6 +55,7 @@ fn main() {
         "file-diff",
         "plus",
         "search",
+        "settings",
         "square",
     ] {
         symbol(&mut sprite, name, &format!("icons/{name}"));

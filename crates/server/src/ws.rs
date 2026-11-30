@@ -716,8 +716,18 @@ fn handle_plain_http<I, B>(
             let response = phone_response(shared, token, &request.body, kind, secure_web);
             let status = if response.error.as_deref() == Some(UNAUTHORIZED) { 401 } else { 200 };
             if let Ok(body) = serde_json::to_vec(&response) {
+                let mut headers = vec![("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")];
+                if kind == DeviceKind::Web && response.body.is_some()
+                    && serde_json::from_slice::<RpcRequest>(&request.body).is_ok_and(|rpc| rpc.method == "phone.revoke")
+                {
+                    headers.push(("Set-Cookie", if secure_web {
+                        "hisyocode_web=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+                    } else {
+                        "hisyocode_web=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                    }));
+                }
                 let _ = http::write_response_headers(stream, status, if status == 401 { UNAUTHORIZED } else { "ok" }, JSON,
-                    &[("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")], &body);
+                    &headers, &body);
             }
         }
         ("POST", "/rpc") => handle_http_rpc(stream, shared, request, stop),
@@ -2009,6 +2019,151 @@ mod tests {
         let reply: RpcResponse = serde_json::from_str(&cached.unwrap().text().unwrap()).unwrap();
         assert_eq!(reply.id, "cached");
         assert!(reply.body.unwrap().to_string().contains("Scanned thread"));
+    }
+
+    #[test]
+    fn phone_settings_requires_pairing_and_only_exposes_shared_settings() {
+        use hisyocode_core::{defaults, extra, project_meta, settings_layers, sidebar_plugins, ui_prefs};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("shared-project");
+        std::fs::create_dir(&project).unwrap();
+        project_meta::set_name(home.path(), &project, "共有プロジェクト").unwrap();
+        let project_id = hisyocode_core::terminal::ProjectDirectory::new(&project, Default::default()).unwrap().key();
+        let mut config = hisyocode_core::plugins::Config::default();
+        config.cursor_api_key = Some("private-marker".into());
+        hisyocode_core::plugins::save_config(home.path(), &config).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), DeviceKind::Web).unwrap();
+        let cookie = format!("hisyocode_web={}", paired.token);
+        let request = |method, body, token: Option<&str>, site| {
+            let request = client.post(format!("{origin}/phone"))
+                .header("origin", &origin)
+                .header("sec-fetch-site", site)
+                .body(frame("web", method, body));
+            if let Some(token) = token { request.header("cookie", token) } else { request }.send().unwrap()
+        };
+        for method in ["phone.settings", "phone.setSetting"] {
+            assert_eq!(request(method, json!({}), None, "same-origin").status(), 401);
+            assert_eq!(request(method, json!({}), Some(&cookie), "cross-site").status(), 401);
+        }
+        let rpc = |method, body| {
+            let response = request(method, body, Some(&cookie), "same-origin");
+            assert_eq!(response.status(), 200);
+            serde_json::from_str::<RpcResponse>(&response.text().unwrap()).unwrap()
+        };
+        let read = || rpc("phone.settings", json!({ "project": project_id })).body.unwrap();
+        let write = |id, value| rpc("phone.setSetting", json!({ "id": id, "value": value, "project": project_id }));
+        let field = |snapshot: &serde_json::Value, id: &str| {
+            snapshot["categories"].as_array().unwrap().iter()
+                .flat_map(|c| c["groups"].as_array().unwrap())
+                .flat_map(|group| group["rows"].as_array().unwrap())
+                .find(|field| field["id"] == id).cloned()
+        };
+        let before = read();
+        assert_eq!(before["projects"][0]["name"], "共有プロジェクト");
+        assert!(!before.to_string().contains("private-marker"));
+        let group = |page, name| {
+            before["categories"].as_array().unwrap().iter()
+                .find(|category| category["id"] == page).unwrap()["groups"].as_array().unwrap().iter()
+                .find(|group| group["name"] == name).unwrap()["rows"].as_array().unwrap()
+                .iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(group("general", "表示"), ["plugins-visibility", "plugins-position"]);
+        assert_eq!(group("plugins", "組み込み"), [
+            "plugin.chatgpt", "plugin.claude", "plugin.gemini", "plugin.grok-bot",
+            "plugin.dot", "plugin.muse", "plugin.hermes",
+        ]);
+        assert!(group("project", "").contains(&"project-providers.codex"));
+        for id in ["theme", "text-size", "features.toggleSendKey", "server", "connection-autostart", "phone-apns",
+            "cursor_api_key", "plugin.notion", "provider-status", "provider-versions", "project-actions"] {
+            assert!(field(&before, id).is_none(), "{id}");
+            assert!(write(id, json!(true)).error.is_some(), "{id}");
+        }
+        let title = field(&before, "features.toggleAutoTitle").unwrap();
+        assert_eq!(title["name"], "タイトルを自動で付ける");
+        assert_eq!(title["kind"], "toggle");
+        assert_eq!(title["default"], true);
+        assert_eq!(title["storage"], ".hisyocode/settings.json");
+
+        let set = |id, value| {
+            let response = write(id, value);
+            assert!(response.error.is_none(), "{:?}", response.error);
+        };
+        assert!(write("features.toggleAutoTitle", json!("false")).error.is_some());
+        assert!(rpc("phone.setSetting", json!({
+            "project": home.path(), "id": "features.toggleAutoTitle", "value": false,
+        })).error.is_some());
+        set("features.toggleAutoTitle", json!(false));
+        assert_eq!(settings_layers::load_patch(&settings_layers::project_path(&project)).auto_title, Some(false));
+        assert!(extra::get_in(home.path()).auto_title);
+        let override_path = settings_layers::env_path(home.path());
+        settings_layers::save_patch(&override_path, &settings_layers::LayerPatch { auto_title: Some(true), ..Default::default() }).unwrap();
+        let title = field(&read(), "features.toggleAutoTitle").unwrap();
+        assert_eq!(title["value"], false);
+        assert_eq!(title["layer"], "プロジェクト");
+        assert_eq!(title["conflict"], true);
+        assert!(title["description"].as_str().unwrap().contains("設定が競合"));
+
+        set("features.toggleWorking", json!(false));
+        assert!(!ui_prefs::load(home.path()).show_working);
+        set("default-permission", json!("AutoEdits"));
+        assert_eq!(defaults::load(home.path()).permission_mode(), hisyocode_core::session::PermissionMode::AutoEdits);
+        set("plugin.chatgpt", json!(true));
+        assert!(sidebar_plugins::load_config(home.path()).state("chatgpt").unwrap().enabled);
+        set("plugins-visibility", json!(false));
+        set("plugins-position", json!("bottom"));
+        assert!(write("plugins-position", json!("left")).error.is_some());
+        let plugins = sidebar_plugins::load_config(home.path());
+        assert!(plugins.hidden);
+        assert_eq!(plugins.position, sidebar_plugins::SidebarPosition::Bottom);
+        assert!(plugins.state("chatgpt").unwrap().enabled);
+        set("project.identity.name", json!("変更した名前"));
+        assert_eq!(project_meta::get(&project_meta::load(home.path()), &project).unwrap().name.as_deref(), Some("変更した名前"));
+        set("project-providers.codex", json!(false));
+        assert!(!hisyocode_core::project_providers::ProjectProviders::load(home.path()).is_enabled("shared-project", "codex"));
+        std::fs::create_dir_all(home.path().join(".hisyocode/codex-profiles/work")).unwrap();
+        set("provider-defaults.codex.account", json!("work"));
+        assert_eq!(defaults::load(home.path()).providers["codex"].account.as_deref(), Some("work"));
+        assert!(write("provider-defaults.codex.account", json!("../../private")).error.is_some());
+        set("settings.resetProject", json!(null));
+        assert!(!settings_layers::project_path(&project).exists());
+        assert_eq!(field(&read(), "features.toggleAutoTitle").unwrap()["value"], true);
+        assert_eq!(hisyocode_core::plugins::load_config(home.path()).cursor_api_key.as_deref(), Some("private-marker"));
+
+        let goodbye = request("phone.revoke", json!({}), Some(&cookie), "same-origin");
+        assert!(goodbye.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+        assert_eq!(request("phone.settings", json!({}), Some(&cookie), "same-origin").status(), 401);
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_settings_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("shared-project");
+        std::fs::create_dir(&project).unwrap();
+        hisyocode_core::project_meta::set_name(home.path(), &project, "共有プロジェクト").unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let qr = server.relay_claimer().issue_phone_invite().url(&origin);
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-settings.cjs"))
+            .arg(qr)
+            .arg(home.path())
+            .arg(env!("CARGO_PKG_VERSION"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit settings failed");
+        assert_eq!(hisyocode_core::defaults::load(home.path()).permission_mode(), hisyocode_core::session::PermissionMode::AutoEdits);
+        assert!(crate::phone_auth::list(home.path()).unwrap().is_empty());
     }
 
     #[test]

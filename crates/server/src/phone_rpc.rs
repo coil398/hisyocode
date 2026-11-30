@@ -34,6 +34,7 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.queueRemove",
     "phone.queueNow",
     "phone.revoke",
+    "phone.setSetting",
 ];
 
 pub(crate) fn status(home: &Path) -> Value {
@@ -76,6 +77,17 @@ struct Queued {
 struct Target {
     key: String,
     thread_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SettingsQuery {
+    project: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SettingsChange {
+    id: String,
+    value: Value,
 }
 
 #[derive(Serialize)]
@@ -351,7 +363,11 @@ impl Phone {
                 })
             }
             "phone.start" => self.start(backend, home, body, sidebar.as_deref()),
-            "phone.options" => phone_options(backend, home),
+            "phone.options" => phone_options(backend, home, &body),
+            "phone.settings" | "phone.setSetting" => {
+                if sidebar.is_none() { self.refresh(backend); }
+                self.settings(home, sidebar.as_deref(), &method, body)
+            }
             "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
             | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" => {
@@ -369,6 +385,63 @@ impl Phone {
             Ok(value) => json_ok(id, value),
             Err(error) => fail(id, error),
         }
+    }
+
+    fn settings(&self, home: &Path, sidebar: Option<&SidebarSnapshot>, method: &str, body: Value) -> Result<Value, String> {
+        use hisyocode_core::{model_catalog, settings_catalog};
+        let _timer = hisyocode_core::dlog::slow("phone.settings");
+        let query: SettingsQuery = decode(body.clone())?;
+        let change: Option<SettingsChange> = (method == "phone.setSetting")
+            .then(|| decode(body)).transpose()?;
+        let meta = project_meta::load(home);
+        let mut projects = BTreeMap::new();
+        let sessions = sidebar.map_or(self.sessions.as_slice(), |snapshot| snapshot.sessions.as_slice());
+        let known = sidebar.into_iter().flat_map(|snapshot| &snapshot.projects)
+            .map(|project| (project.cwd.as_path(), project.location.clone()))
+            .chain(sessions.iter().filter_map(|session| {
+                Some((session.cwd.as_deref()?, session.location.clone().unwrap_or_default()))
+            }))
+            .chain(meta.projects.iter().map(|project| (Path::new(&project.path), Location::Native)));
+        for (cwd, location) in known {
+            let Ok(directory) = ProjectDirectory::new(cwd, location) else { continue };
+            let Ok(path) = project_files::filesystem_root(&directory) else { continue };
+            if !path.is_dir() { continue; }
+            let key = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
+            projects.entry(directory.key()).or_insert((path, key));
+        }
+        let selected = query.project.as_deref();
+        let project = selected.and_then(|id| projects.get(id));
+        if selected.is_some() && project.is_none() && change.is_some() {
+            return Err("プロジェクトが見つからない".into());
+        }
+        model_catalog::request_refresh(false);
+        let models = model_catalog::snapshot(None).unwrap_or_default();
+        let providers = settings_catalog::PROVIDERS.map(str::to_owned);
+        let snapshot = settings_catalog::Snapshot {
+            home,
+            project: project.map(|(path, key)| settings_catalog::Project { path, key }),
+            models: &models,
+            providers: &providers,
+        };
+        let meta = if let Some(change) = change {
+            let result = snapshot.set(&change.id, change.value);
+            hisyocode_core::dlog::kv("phone.settings.write", &[("result", if result.is_ok() { "ok" } else { "error" })]);
+            result?;
+            project_meta::load(home)
+        } else {
+            meta
+        };
+        static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        Ok(json!({
+            "categories": snapshot.categories(),
+            "project": selected.filter(|_| project.is_some()),
+            "computerName": HOST.get_or_init(hisyocode_core::sys::host_name),
+            "version": env!("CARGO_PKG_VERSION"),
+            "projects": projects.into_iter().map(|(id, (path, key))| {
+                let name = project_meta::label(project_meta::get(&meta, &path), &key);
+                json!({ "id": id, "name": name, "path": path })
+            }).collect::<Vec<_>>(),
+        }))
     }
 
     fn projects(
@@ -478,6 +551,11 @@ impl Phone {
         });
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
             return Err("プロジェクトが見つからない".into());
+        }
+        if sidebar.is_some() && incoming.cwd.file_name().and_then(|name| name.to_str()).is_some_and(|key| {
+            !hisyocode_core::project_providers::ProjectProviders::load(home).is_enabled(key, &incoming.provider)
+        }) {
+            return Err("このプロジェクトでは使えないプロバイダー".into());
         }
         if !mode_filter::allowed(mode_filter::declared_for(&incoming.provider).as_deref())
             .contains(&incoming.permission_mode)
@@ -1029,8 +1107,16 @@ fn snapshot_repo(cwd: &Path, location: &Location) -> Option<PathBuf> {
     checkpoint::git_context(&local)?.worktree
 }
 
-fn phone_options(backend: &impl Backend, home: &Path) -> Result<Value, String> {
+fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Value, String> {
     let supervisor = backend.supervisor().ok_or("起動できない")?;
+    let launch = body.get("cwd").and_then(Value::as_str).map(|cwd| {
+        (
+            Path::new(cwd).file_name().and_then(|name| name.to_str()),
+            hisyocode_core::defaults::load(home),
+            hisyocode_core::model_catalog::snapshot(None).unwrap_or_default(),
+            hisyocode_core::project_providers::ProjectProviders::load(home),
+        )
+    });
     Ok(json!(supervisor
         .providers()
         .into_iter()
@@ -1038,12 +1124,22 @@ fn phone_options(backend: &impl Backend, home: &Path) -> Result<Value, String> {
             row.availability,
             hisyocode_core::agent::Availability::Ready { .. }
         ))
-        .map(|row| json!({
-            "id": row.id,
-            "images": row.capabilities.images,
-            "accounts": account_profiles::names(home, &row.id.0),
-            "permissions": mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref()),
+        .filter(|row| launch.as_ref().is_none_or(|(project, _, _, providers)| {
+            project.is_none_or(|project| providers.is_enabled(project, &row.id.0))
         }))
+        .map(|row| {
+            let mut option = json!({
+                "id": row.id,
+                "images": row.capabilities.images,
+                "accounts": account_profiles::names(home, &row.id.0),
+                "permissions": mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref()),
+            });
+            if let Some((_, defaults, models, _)) = &launch {
+                option["defaults"] = json!(defaults.provider(&row.id.0, models));
+                option["defaultPermission"] = json!(defaults.permission_mode());
+            }
+            option
+        })
         .collect::<Vec<_>>()))
 }
 
@@ -1873,6 +1969,8 @@ mod tests {
                 { "id": "fake", "images": false, "accounts": [], "permissions": ["Supervised"] }
             ])
         );
+        let launch = call(&mut phone, &mut backend, home.path(), "phone.options", json!({ "cwd": folder.path() }));
+        assert_eq!(launch.body.unwrap()[0]["defaultPermission"], "Supervised");
         let body = json!({
             "provider": "fake", "cwd": folder.path(), "model": "selected-model", "effort": "high",
             "parts": [{ "type": "text", "text": "最初のメッセージ" }],

@@ -3,7 +3,6 @@ use std::path::Path;
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, FontWeight, SharedString};
 use hisyocode_core::notion::{self, RecentPage};
-use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
 use hisyocode_core::{dlog, oauth, sys};
 
 use super::super::{disclosure_icon, input_field, InputField, RootView, Theme};
@@ -69,19 +68,6 @@ impl NotionState {
 impl NativePlugin for NotionPlugin {
     fn id(&self) -> &'static str {
         ID
-    }
-
-    fn descriptor(&self) -> PluginDescriptor {
-        PluginDescriptor {
-            id: ID.into(),
-            name: "Notion".into(),
-            description: "Notion の最近のページを表示".into(),
-            kind: PluginKind::Native,
-            default_url: None,
-            icon: Some(LOGO.id.into()),
-            mcp_client: None,
-            builtin: true,
-        }
     }
 
     fn logo(&self) -> Option<&'static ProviderAsset> {

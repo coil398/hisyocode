@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="__THEME_LIGHT__">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="__THEME_DARK__">
+  <script src="/webapp/startup.js"></script>
   <title>hisyocode</title>
   <link rel="manifest" href="/webapp/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/webapp/icon-192.png">
   <link rel="icon" href="/webapp/icon-192.png">
   <link rel="stylesheet" href="/webapp/app.css">
-  <script defer src="/webapp/startup.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -24,7 +24,9 @@
       <p id="context" class="muted" hidden></p>
     </div>
     <span id="thread-status" class="state" hidden></span>
-    <button id="alerts" type="button" class="quiet" hidden>通知</button>
+    <button id="open-settings" type="button" class="icon-button" aria-label="設定" title="設定" hidden>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"></use></svg>
+    </button>
     <button id="new-thread" type="button" class="icon-button" aria-label="新規スレッド" title="新規スレッド" hidden>
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg>
     </button>
@@ -134,12 +136,31 @@
       <p id="thread-error" class="error" role="status" hidden></p>
     </form>
   </dialog>
-  <dialog id="notifications">
-    <div class="dialog-heading"><h2>通知</h2><button type="button" class="quiet" data-close>閉じる</button></div>
-    <div class="dialog-body form">
-      <p id="push-error" class="error" role="status" hidden></p>
-      <button id="push-toggle" type="button" class="primary"></button>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <div class="dialog-heading">
+      <button id="settings-back" type="button" class="icon-button" aria-label="戻る" title="戻る" autofocus>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-left"></use></svg>
+      </button>
+      <h2 id="settings-title">設定</h2>
     </div>
+    <div class="settings-navigation">
+      <search class="search-bar">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-search"></use></svg>
+        <input id="settings-search" type="search" placeholder="設定を検索" aria-label="設定を検索">
+      </search>
+      <nav id="settings-categories" aria-label="設定のカテゴリ"></nav>
+    </div>
+    <p id="settings-error" class="error" role="status" hidden></p>
+    <div id="settings-content" class="settings-content"></div>
+  </dialog>
+  <dialog id="settings-confirm" aria-labelledby="settings-confirm-title">
+    <form method="dialog" class="dialog-body form">
+      <h2 id="settings-confirm-title"></h2>
+      <div class="settings-confirm-actions">
+        <button type="submit" value="cancel" autofocus>キャンセル</button>
+        <button id="settings-confirm-action" type="submit" value="confirm" class="primary"></button>
+      </div>
+    </form>
   </dialog>
   <!-- desktop icons -->
 </body>

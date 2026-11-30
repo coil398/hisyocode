@@ -217,6 +217,27 @@ pub fn save_config(home: &Path, cfg: &SidebarPluginsConfig) -> Result<(), String
     save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
 }
 
+// Only apply this desktop edit to the latest copy, which may include a phone edit.
+pub fn save_changes(home: &Path, previous: &SidebarPluginsConfig, next: SidebarPluginsConfig) -> Result<(), String> {
+    let mut current = load_config(home);
+    if previous.position != next.position { current.position = next.position; }
+    if previous.collapsed != next.collapsed { current.collapsed = next.collapsed; }
+    if previous.hidden != next.hidden { current.hidden = next.hidden; }
+    current.plugins.retain(|id, _| !previous.plugins.contains_key(id) || next.plugins.contains_key(id));
+    let empty = PluginState::default();
+    for (id, state) in next.plugins {
+        let before = previous.state(&id).unwrap_or(&empty);
+        if before == &state { continue; }
+        let after = current.state_mut(&id);
+        if before.enabled != state.enabled { after.enabled = state.enabled; }
+        if before.url != state.url { after.url = state.url; }
+        if before.collapsed != state.collapsed { after.collapsed = state.collapsed; }
+        if before.hidden != state.hidden { after.hidden = state.hidden; }
+        if before.bookmarks != state.bookmarks { after.bookmarks = state.bookmarks; }
+    }
+    save_config(home, &current)
+}
+
 pub fn load_descriptors(home: &Path, builtins: &[PluginDescriptor]) -> Vec<PluginDescriptor> {
     let mut out = builtins.to_vec();
     let mut seen: BTreeSet<String> = out.iter().map(|d| d.id.clone()).collect();
@@ -612,4 +633,37 @@ mod tests {
             "grok.com"
         );
     }
+}
+
+pub fn hermes_descriptor() -> PluginDescriptor {
+        PluginDescriptor {
+            id: "hermes".into(),
+            name: "Hermes".into(),
+            description: "SSH 経由で Hermes Gateway に接続し、会話・送信・承認を操作".into(),
+            kind: PluginKind::Native,
+            default_url: None,
+            icon: Some("hermes".into()),
+            mcp_client: Some("hermes".into()),
+            builtin: true,
+        }
+}
+
+pub fn notion_descriptor() -> PluginDescriptor {
+        PluginDescriptor {
+            id: "notion".into(),
+            name: "Notion".into(),
+            description: "Notion の最近のページを表示".into(),
+            kind: PluginKind::Native,
+            default_url: None,
+            icon: Some("notion".into()),
+            mcp_client: None,
+            builtin: true,
+        }
+}
+
+pub fn all_builtins() -> Vec<PluginDescriptor> {
+    let mut descriptors = builtins();
+    descriptors.extend([hermes_descriptor(), notion_descriptor()]);
+    descriptors.sort_by_key(|desc| builtin_plugin_order(&desc.id));
+    descriptors
 }

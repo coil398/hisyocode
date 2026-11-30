@@ -44,6 +44,19 @@ pub struct LayerPatch {
     pub auto_compact: Option<bool>,
 }
 
+impl From<&Features> for LayerPatch {
+    fn from(features: &Features) -> Self {
+        Self {
+            auto_worktree: Some(features.auto_worktree),
+            auto_title: Some(features.auto_title),
+            auto_pr_link: Some(features.auto_pr_link),
+            suggest_prompts: Some(features.suggest_prompts),
+            auto_settle: Some(features.auto_settle),
+            auto_compact: Some(features.auto_compact),
+        }
+    }
+}
+
 impl LayerPatch {
     pub fn get(&self, key: &str) -> Option<bool> {
         match key {

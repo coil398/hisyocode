@@ -61,6 +61,7 @@ pub mod rollback;
 pub mod scan;
 pub mod search;
 pub mod settings_layers;
+pub mod settings_catalog;
 pub mod session;
 pub mod threads;
 pub mod titles;

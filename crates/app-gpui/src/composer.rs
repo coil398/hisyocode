@@ -514,10 +514,7 @@ fn permission_text(provider: Option<&str>, mode: &PermissionMode) -> (&'static s
         (Some("codex"), AutoEdits) => ("Default", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
         (Some("codex"), Auto) => ("Default", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
         (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
-        (_, Supervised) => ("毎回確認", "編集もコマンドも毎回確認"),
-        (_, AutoEdits) => ("編集のみ自動", "ファイルの編集は自動、コマンドは確認"),
-        (_, Auto) => ("自動判定", "危険な操作だけ確認"),
-        (_, FullAccess) => ("確認なし", "すべての操作を確認なしで実行"),
+        _ => hisyocode_core::settings_catalog::permission_text(mode),
     }
 }
 
