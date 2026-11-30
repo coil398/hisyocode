@@ -47,9 +47,10 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     if let Some(dir) = path.parent() {
         ensure_dir(dir)?;
     }
-    let line = serde_json::to_string(&capped).map_err(|_| IO)?;
+    let mut line = serde_json::to_vec(&capped).map_err(|_| IO)?;
+    line.push(b'\n');
     let mut file = open_append(&path)?;
-    writeln!(file, "{line}").map_err(|_| IO)?;
+    file.write_all(&line).map_err(|_| IO)?;
     file.sync_all().map_err(|_| IO)?;
     let _ = crate::event_replay::cap_file(base, &capped.thread_id.0);
     Ok(())
@@ -422,6 +423,27 @@ mod tests {
                     outcome: None,
                 },
         }
+    }
+
+    #[test]
+    fn concurrent_appends_preserve_every_json_line() {
+        let tmp = Tmp::new("concurrent");
+        let base = tmp.0.as_path();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for step in 0..16 {
+                        let seq = step * 8 + worker;
+                        append(base, &ev("shared", seq, seq, "message")).unwrap();
+                    }
+                });
+            }
+        });
+        let ids: Vec<_> = load(base, "shared").unwrap().into_iter().map(|e| e.seq).collect();
+        assert_eq!(ids, (0..128).collect::<Vec<_>>());
     }
 
     #[test]
