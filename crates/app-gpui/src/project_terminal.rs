@@ -171,10 +171,7 @@ impl RootView {
         if self.new_thread.open {
             self.new_thread.remote.is_some()
         } else if self.displaying_web_plugin() {
-            self.plugins
-                .context_key
-                .as_ref()
-                .is_some_and(|key| key.0.starts_with('@'))
+            self.plugins.context_remote.is_some()
         } else {
             self.remote_selected.is_some()
         }
@@ -218,6 +215,9 @@ impl RootView {
     }
 
     fn visible_project_terminal(&self) -> Option<(&Panel, &Tab)> {
+        if self.displaying_web_plugin() {
+            return None;
+        }
         let key = self.terminal_project().ok()?.key();
         let panel = self.project_terminals.projects.get(&key)?;
         if !panel.open {
@@ -227,9 +227,6 @@ impl RootView {
     }
 
     pub(crate) fn project_terminal_open(&self) -> bool {
-        if self.displaying_web_plugin() {
-            return false;
-        }
         self.visible_project_terminal().is_some()
     }
 

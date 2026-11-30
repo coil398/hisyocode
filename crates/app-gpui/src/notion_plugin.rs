@@ -30,6 +30,7 @@ pub(super) struct NotionPlugin;
 struct NotionState {
     connected: bool,
     connecting: bool,
+    saving: bool,
     client_id: String,
     client_secret: String,
     token: String,
@@ -39,6 +40,30 @@ struct NotionState {
     pending_fetch: Option<u64>,
     #[cfg(test)]
     opened_url: Option<String>,
+}
+
+impl NotionState {
+    fn finish_fetch(&mut self, revision: u64, result: Result<Vec<RecentPage>, String>) {
+        if self.pending_fetch == Some(revision) {
+            self.pending_fetch = None;
+            self.fetch_failed = result.is_err();
+            if let Ok(pages) = result {
+                self.pages = pages;
+            }
+        }
+    }
+
+    fn page_status(&self) -> Option<&'static str> {
+        if self.fetch_failed {
+            Some("ページを取得できない")
+        } else if self.pending_fetch.is_some() {
+            Some("読み込み中…")
+        } else if self.pages.is_empty() {
+            Some("ページがない")
+        } else {
+            None
+        }
+    }
 }
 
 impl NativePlugin for NotionPlugin {
@@ -64,8 +89,19 @@ impl NativePlugin for NotionPlugin {
     }
 
     fn start(&self, root: &mut RootView, _home: &Path, _cx: &mut Context<RootView>) {
-        root.plugins.native_state.get_mut::<NotionState>().connected = !notion::token().is_empty();
-        refresh(root);
+        let state = root.plugins.native_state.get_mut::<NotionState>();
+        state.saving = true;
+        let _ = root.serial_command(
+            "notion.load",
+            || Ok(!notion::token().is_empty()),
+            |root, result| {
+                let state = root.plugins.native_state.get_mut::<NotionState>();
+                state.saving = false;
+                state.connected = result?;
+                refresh(root);
+                Ok(())
+            },
+        );
     }
 
     fn enabled(&self, root: &RootView) -> bool {
@@ -76,13 +112,26 @@ impl NativePlugin for NotionPlugin {
     }
 
     fn toggle(&self, root: &mut RootView) -> Result<(), String> {
-        if self.enabled(root) {
-            notion::clear_token()?;
-            let state = root.plugins.native_state.get_mut::<NotionState>();
-            state.connected = false;
-            state.pages.clear();
-            state.fetch_failed = false;
-            state.pending_fetch = None;
+        let state = root.plugins.native_state.get_mut::<NotionState>();
+        if state.saving || state.connecting {
+            return Ok(());
+        }
+        if state.connected {
+            state.saving = true;
+            return root.serial_command(
+                "notion.disconnect",
+                notion::clear_token,
+                |root, result| {
+                    let state = root.plugins.native_state.get_mut::<NotionState>();
+                    state.saving = false;
+                    result?;
+                    state.connected = false;
+                    state.pages.clear();
+                    state.fetch_failed = false;
+                    state.pending_fetch = None;
+                    Ok(())
+                },
+            );
         } else {
             connect(root);
         }
@@ -168,12 +217,13 @@ impl NativePlugin for NotionPlugin {
             )
             .when(open, |group| {
                 group
-                    .when(state.fetch_failed, |group| {
+                    .when_some(state.page_status(), |group, status| {
                         group.child(
-                            hint("ページを取得できない", theme)
+                            hint(status, theme)
                                 .min_w_0()
                                 .truncate()
-                                .px_2(),
+                                .px_2()
+                                .debug_selector(|| "notion-page-status".into()),
                         )
                     })
                     .children(state.pages.iter().map(|page| render_page(page, theme, cx)))
@@ -190,6 +240,7 @@ impl NativePlugin for NotionPlugin {
         let state = root.plugins.native_state.get::<NotionState>();
         let connected = self.enabled(root);
         let connecting = state.is_some_and(|state| state.connecting);
+        let saving = state.is_some_and(|state| state.saving);
         let title = div()
             .flex()
             .items_center()
@@ -210,7 +261,9 @@ impl NativePlugin for NotionPlugin {
             .border_1()
             .border_color(rgb(theme.line));
 
-        if connected {
+        if saving {
+            card = card.child(title);
+        } else if connected {
             card = card.child(setting_row(
                 title,
                 "接続済み",
@@ -249,6 +302,10 @@ impl NativePlugin for NotionPlugin {
         card.into_any_element()
     }
 
+    fn secret_field(&self, key: &str) -> bool {
+        matches!(key, "client_secret" | "token")
+    }
+
     fn field_text<'a>(&self, root: &'a RootView, key: &str) -> &'a str {
         let Some(state) = root.plugins.native_state.get::<NotionState>() else {
             return "";
@@ -273,19 +330,44 @@ impl NativePlugin for NotionPlugin {
 
     fn submit_field(&self, root: &mut RootView, key: &str) -> Result<(), String> {
         let state = root.plugins.native_state.get_mut::<NotionState>();
+        if state.saving || state.connecting {
+            return Ok(());
+        }
         match key {
             "token" => {
-                notion::set_token(&state.token)?;
-                connected(root);
+                let token = state.token.clone();
+                state.saving = true;
+                root.serial_command(
+                    "notion.token.save",
+                    move || notion::set_token(&token),
+                    |root, result| {
+                        root.plugins.native_state.get_mut::<NotionState>().saving = false;
+                        result?;
+                        connected(root);
+                        end_editing(root);
+                        Ok(())
+                    },
+                )
             }
             "client_id" | "client_secret" => {
-                notion::save_client(&state.client_id, &state.client_secret)?;
-                state.client_secret.clear();
+                let id = state.client_id.clone();
+                let secret = state.client_secret.clone();
+                state.saving = true;
+                root.serial_command(
+                    "notion.client.save",
+                    move || notion::save_client(&id, &secret),
+                    |root, result| {
+                        let state = root.plugins.native_state.get_mut::<NotionState>();
+                        state.saving = false;
+                        result?;
+                        state.client_secret.clear();
+                        end_editing(root);
+                        Ok(())
+                    },
+                )
             }
-            _ => return Ok(()),
+            _ => Ok(()),
         }
-        end_editing(root);
-        Ok(())
     }
 }
 
@@ -349,7 +431,7 @@ fn connect(root: &mut RootView) {
 
 fn refresh(root: &mut RootView) {
     let state = root.plugins.native_state.get_mut::<NotionState>();
-    if !state.connected || state.pending_fetch.is_some() {
+    if !state.connected || state.saving || state.pending_fetch.is_some() {
         return;
     }
     state.fetch_revision += 1;
@@ -364,14 +446,10 @@ fn refresh(root: &mut RootView) {
                 dlog::err("notion.recent_pages", error);
             }
             Ok(Box::new(move |root| {
-                let state = root.plugins.native_state.get_mut::<NotionState>();
-                if state.pending_fetch == Some(revision) {
-                    state.pending_fetch = None;
-                    match result {
-                        Ok(pages) => state.pages = pages,
-                        Err(_) => state.fetch_failed = true,
-                    }
-                }
+                root.plugins
+                    .native_state
+                    .get_mut::<NotionState>()
+                    .finish_fetch(revision, result);
                 Ok(())
             }))
         }),
@@ -635,5 +713,50 @@ mod tests {
                 .opened_url
                 .is_none());
         });
+    }
+
+    #[gpui::test]
+    fn sidebar_handles_loading_failure_and_recovery(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = setup(cx);
+        view.update(cx, |root, cx| {
+            let state = root.plugins.native_state.get_mut::<NotionState>();
+            state.connected = true;
+            state.pending_fetch = Some(2);
+            state.finish_fetch(1, Err("old request".into()));
+            assert_eq!(state.page_status(), Some("読み込み中…"));
+            cx.notify();
+        });
+        cx.update(draw_for_bounds);
+        assert!(cx.debug_bounds("notion-page-status").is_some());
+
+        view.update(cx, |root, cx| {
+            let state = root.plugins.native_state.get_mut::<NotionState>();
+            state.finish_fetch(2, Err("fixture request failed".into()));
+            assert_eq!(state.page_status(), Some("ページを取得できない"));
+            cx.notify();
+        });
+        cx.update(draw_for_bounds);
+        assert!(cx.debug_bounds("notion-page-status").is_some());
+
+        view.update(cx, |root, cx| {
+            let state = root.plugins.native_state.get_mut::<NotionState>();
+            state.pending_fetch = Some(3);
+            state.finish_fetch(3, Ok(Vec::new()));
+            assert_eq!(state.page_status(), Some("ページがない"));
+            state.pending_fetch = Some(4);
+            state.finish_fetch(
+                4,
+                Ok(vec![RecentPage {
+                    id: "recovered".into(),
+                    title: "議事録".into(),
+                    url: "https://www.notion.so/recovered".into(),
+                    last_edited: "2026-11-30T00:00:00Z".into(),
+                }]),
+            );
+            assert_eq!(state.page_status(), None);
+            cx.notify();
+        });
+        cx.update(draw_for_bounds);
+        assert!(cx.debug_bounds("notion-page-recovered").is_some());
     }
 }

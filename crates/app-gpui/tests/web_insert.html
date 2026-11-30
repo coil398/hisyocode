@@ -1,0 +1,73 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web plugin link insertion</title>
+<script src="../src/web_insert.js"></script>
+<main></main>
+<output id="result">PENDING</output>
+<script>
+const main = document.querySelector('main');
+const link = 'https://example.test/docs';
+const insert = (x, y) => insertHisyocodeText(link, x, y);
+const equal = (actual, expected, label) => {
+  if (actual !== expected) throw new Error(label + ' expected ' + expected + ', got ' + actual);
+};
+const fixture = (html) => {
+  main.innerHTML = html;
+  return main.firstElementChild;
+};
+const point = (el) => {
+  const bounds = el.getBoundingClientRect();
+  return [bounds.x + bounds.width / 2, bounds.y + bounds.height / 2];
+};
+
+(async () => {
+  const input = fixture('<textarea>see old document</textarea>');
+  input.focus();
+  input.setSelectionRange(4, 7);
+  equal(insert(), 'ok', 'replace selection');
+  equal(input.value, 'see ' + link + ' document', 'selection content');
+
+  input.addEventListener('beforeinput', (event) => event.preventDefault());
+  equal(insert(), 'error', 'canceled text input');
+  equal(input.value, 'see ' + link + ' document', 'canceled input value');
+
+  const controlled = fixture('<input value="original">');
+  controlled.addEventListener('input', () => controlled.value = 'original');
+  equal(insert(), 'error', 'controlled input reset');
+
+  fixture('<div role="textbox" tabindex="0">read only</div><input type="password"><fieldset disabled><input></fieldset>');
+  equal(insert(), 'none', 'no editable field');
+
+  const editor = fixture('<div contenteditable="true" style="width:280px;height:50px;"><b>See</b></div>');
+  equal(insert(...point(editor.querySelector('b'))), 'ok', 'rich text insertion');
+  equal(editor.textContent, 'See ' + link, 'rich text content');
+
+  const veto = fixture('<div contenteditable="true" style="width:280px;height:50px;">original</div>');
+  const execCommand = document.execCommand;
+  document.execCommand = () => false;
+  veto.addEventListener('beforeinput', (event) => event.preventDefault());
+  equal(insert(...point(veto)), 'error', 'canceled rich input');
+  equal(veto.textContent, 'original', 'canceled rich content');
+  document.execCommand = execCommand;
+
+  const container = fixture('<div></div>');
+  const host = container.attachShadow({mode: 'open'});
+  host.innerHTML = '<div><textarea></textarea></div><div><textarea></textarea></div>';
+  const [first, second] = host.querySelectorAll('textarea');
+  equal(insert(...point(second)), 'ok', 'shadow drop');
+  equal(first.value, '', 'non-target shadow input');
+  equal(second.value, link, 'target shadow input');
+
+  const frame = fixture('<iframe style="margin-left:20px"></iframe>');
+  const loaded = new Promise((resolve) => frame.addEventListener('load', resolve, {once: true}));
+  frame.srcdoc = '<textarea></textarea>';
+  await loaded;
+  const embedded = frame.contentDocument.querySelector('textarea');
+  const [x, y] = point(embedded);
+  const bounds = frame.getBoundingClientRect();
+  equal(insert(x + bounds.x + frame.clientLeft, y + bounds.y + frame.clientTop), 'ok', 'iframe drop');
+  equal(embedded.value, link, 'iframe input value');
+
+  document.querySelector('#result').textContent = 'PASS';
+})().catch((error) => document.querySelector('#result').textContent = 'FAIL ' + error.message);
+</script>

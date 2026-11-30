@@ -1,6 +1,6 @@
 //! GPUI の入力メソッドと各入力欄の確定済みテキストをつなぐ。
 
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -942,8 +942,9 @@ struct PaintedInput {
 
 impl PaintedInput {
     fn shape_rows(&self, text: &str, window: &Window) -> Option<TextRows> {
+        let text = field_display_text(self.field, text);
         let lines = window.text_system().shape_text(
-            text.to_owned().into(),
+            text.to_string().into(),
             self.style.font_size.to_pixels(window.rem_size()),
             &[self.style.to_run(text.len())],
             (self.style.white_space == WhiteSpace::Normal).then_some(self.width),
@@ -1170,6 +1171,16 @@ pub(crate) fn plugin_url_field(
     )
 }
 
+fn field_display_text(field: InputField, text: &str) -> Cow<'_, str> {
+    if let InputField::NativePlugin(id, key) = field {
+        if super::plugin_host::native_plugin(id).is_some_and(|plugin| plugin.secret_field(key)) {
+            // Keep the layout's byte offsets aligned with the underlying selection.
+            return Cow::Owned("*".repeat(text.len()));
+        }
+    }
+    Cow::Borrowed(text)
+}
+
 fn input_field_with_id(
     input: &TextInput,
     field: InputField,
@@ -1188,7 +1199,7 @@ fn input_field_with_id(
     let empty = visible.is_empty();
     let theme = Theme::current();
     let base_color = rgb(if empty { theme.fg[2] } else { theme.fg[0] });
-    let visible = SharedString::from(visible.to_owned());
+    let visible = SharedString::from(field_display_text(field, visible).into_owned());
     let mut text = StyledText::new(if empty {
         hint.to_owned().into()
     } else {
@@ -1880,14 +1891,15 @@ impl RootView {
         let extend = same_field && event.modifiers.shift && event.button == MouseButton::Left;
         let count = if event.button == MouseButton::Right { 1 } else { event.click_count };
         let closest = count < 2 || extend;
-        let hit = if text == displayed {
-            TextRows::from_layout(text, layout).hit(event.position, closest)
+        let mut hit = if field_display_text(field, text) == displayed {
+            TextRows::from_layout(displayed, layout).hit(event.position, closest)
         } else {
             // A native IME edit can arrive between painting and dispatching this click.
             self.text_input.painted.as_ref().filter(|value| value.field == field)
                 .and_then(|painted| painted.shape_rows(text, window))
                 .map_or(previous.head, |rows| rows.hit(event.position, closest))
         };
+        hit.byte = text.floor_char_boundary(hit.byte);
         let (drag, selection) = SelectionDrag::start(text, previous, hit, count, extend);
         let select = if event.button == MouseButton::Right
             && !previous.range().is_empty() && (previous.range().contains(&hit.byte) || hit.byte == previous.range().end)
@@ -2011,9 +2023,12 @@ impl RootView {
     fn drag_text_field(&mut self, point: Point<Pixels>) -> bool {
         let Some((field, drag)) = &self.text_input.drag else { return false };
         let (text, previous, _) = self.current_input(*field);
+        let displayed = field_display_text(*field, text);
         let Some(painted) = self.text_input.painted.as_ref()
-            .filter(|painted| painted.field == *field && painted.text.as_ref() == text) else { return false };
-        let next = drag.selection(text, painted.rows.hit(point, matches!(drag.unit, SelectionUnit::Character)));
+            .filter(|painted| painted.field == *field && painted.text.as_ref() == displayed) else { return false };
+        let mut hit = painted.rows.hit(point, matches!(drag.unit, SelectionUnit::Character));
+        hit.byte = text.floor_char_boundary(hit.byte);
+        let next = drag.selection(text, hit);
         if next == previous {
             return false;
         }
@@ -2134,9 +2149,10 @@ impl RootView {
         };
         let at = selection.head.byte;
         let painted = self.text_input.painted.as_ref().filter(|value| value.field == field);
-        let updated_rows = painted.filter(|value| value.text.as_ref() != text)
+        let displayed = field_display_text(field, text);
+        let updated_rows = painted.filter(|value| value.text.as_ref() != displayed)
             .and_then(|value| value.shape_rows(text, window));
-        let rows = updated_rows.as_ref().or_else(|| painted.filter(|value| value.text.as_ref() == text)
+        let rows = updated_rows.as_ref().or_else(|| painted.filter(|value| value.text.as_ref() == displayed)
             .map(|value| &value.rows));
         let row_index = rows.and_then(|rows| rows.row_at(selection.head));
         let mut vertical_x = None;
@@ -2421,7 +2437,7 @@ impl EntityInputHandler for RootView {
         let bytes = byte_range(text, range);
         let line_height = painted.layout.line_height();
         let updated_rows;
-        let rows = if painted.text.as_ref() == text {
+        let rows = if painted.text.as_ref() == field_display_text(field, text) {
             &painted.rows
         } else {
             // XIM asks for candidate geometry immediately after delivering preedit.
@@ -2477,10 +2493,10 @@ impl EntityInputHandler for RootView {
             .as_ref()
             .filter(|value| value.field == field)?;
         let (text, _, _) = self.current_input(field);
-        if painted.text.as_ref() != text {
+        if painted.text.as_ref() != field_display_text(field, text) {
             return None;
         }
-        let byte = painted.rows.hit(position, true).byte;
+        let byte = text.floor_char_boundary(painted.rows.hit(position, true).byte);
         text.get(..byte).map(|prefix| prefix.encode_utf16().count())
     }
 }
@@ -2574,6 +2590,16 @@ mod tests {
     use gpui::{InputHandler, TestAppContext};
 
     use super::*;
+
+    #[test]
+    fn notion_secret_fields_mask_the_text_and_keep_byte_offsets() {
+        let text = "ntn_example文字";
+        for field in ["token", "client_secret"] {
+            let displayed = field_display_text(InputField::NativePlugin("notion", field), text);
+            assert_eq!(displayed, "*".repeat(text.len()));
+        }
+        assert_eq!(field_display_text(InputField::NativePlugin("notion", "client_id"), text), text);
+    }
 
     #[test]
     fn app_ime_end_blocks_reentrant_result_and_end_messages() {

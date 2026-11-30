@@ -1,5 +1,6 @@
 //! Notion authentication and API access shared by the desktop plugin and widgets.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use reqwest::{Method, Url};
@@ -66,7 +67,7 @@ pub fn login() -> Result<String, String> {
         oauth::urlenc(redirect),
         oauth::urlenc(&state)
     );
-    oauth::open_url(&url);
+    crate::sys::open_url(&url)?;
     let code =
         oauth::listen_code_with_state(oauth::NOTION_PORT, Duration::from_secs(180), Some(&state))?;
     let body = json!({
@@ -175,31 +176,19 @@ pub struct RecentPage {
 }
 
 pub fn recent_pages(limit: usize) -> Result<Vec<RecentPage>, String> {
-    let mut pages = Vec::new();
     if limit == 0 {
-        return Ok(pages);
+        return Ok(Vec::new());
     }
     let token = token();
-    let mut body = json!({
-        "sort": {"direction": "descending", "timestamp": "last_edited_time"},
-        "filter": {"property": "object", "value": "page"},
-    });
-    while pages.len() < limit {
-        body["page_size"] = json!((limit - pages.len()).min(100));
-        let response = request_with_token(
+    let pages = search_pages(limit, |body| {
+        request_with_token(
             &token,
             "POST",
             "/v1/search",
-            Some(&body),
+            Some(body),
             Duration::from_secs(12),
-        )?;
-        pages.extend(parse_pages(&response)?);
-        let Some(cursor) = response["next_cursor"].as_str() else {
-            break;
-        };
-        body["start_cursor"] = json!(cursor);
-    }
-    pages.truncate(limit);
+        )
+    })?;
     dlog::kv(
         "notion.recent_pages",
         &[
@@ -210,18 +199,59 @@ pub fn recent_pages(limit: usize) -> Result<Vec<RecentPage>, String> {
     Ok(pages)
 }
 
+fn search_pages(
+    limit: usize,
+    mut search: impl FnMut(&Value) -> Result<Value, String>,
+) -> Result<Vec<RecentPage>, String> {
+    let mut pages = Vec::new();
+    let mut ids = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut body = json!({
+        "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+        "filter": {"property": "object", "value": "page"},
+    });
+    while pages.len() < limit {
+        body["page_size"] = json!((limit - pages.len()).min(100));
+        let response = search(&body)?;
+        pages.extend(parse_pages(&response)?.filter(|page| ids.insert(page.id.clone())));
+        if pages.len() >= limit || response["has_more"] == false {
+            break;
+        }
+        let Some(cursor) = response["next_cursor"]
+            .as_str()
+            .filter(|cursor| !cursor.is_empty())
+        else {
+            if response["has_more"] == true {
+                return Err("Notion の検索結果を最後まで取得できない".into());
+            }
+            break;
+        };
+        if !cursors.insert(cursor.to_owned()) {
+            return Err("Notion の検索結果を最後まで取得できない".into());
+        }
+        body["start_cursor"] = json!(cursor);
+    }
+    pages.truncate(limit);
+    Ok(pages)
+}
+
 fn parse_pages(response: &Value) -> Result<impl Iterator<Item = RecentPage> + '_, String> {
     let pages = response["results"]
         .as_array()
         .ok_or("Notion の検索結果が不正")?;
     Ok(pages.iter().filter_map(|page| {
-        if page["object"] != "page" {
+        if page["object"] != "page" || page["archived"] == true || page["in_trash"] == true {
+            return None;
+        }
+        let id = page["id"].as_str().filter(|id| !id.trim().is_empty())?;
+        let url = Url::parse(page["url"].as_str()?).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return None;
         }
         Some(RecentPage {
-            id: page["id"].as_str()?.into(),
+            id: id.into(),
             title: title(page),
-            url: page["url"].as_str()?.into(),
+            url: url.into(),
             last_edited: page["last_edited_time"].as_str()?.into(),
         })
     }))
@@ -289,6 +319,8 @@ mod tests {
             {"object": "page", "id": "a", "url": "https://notion.so/a", "last_edited_time": "2026-11-30T02:00:00Z",
              "properties": {"Name": {"type": "title", "title": [{"plain_text": "A"}]}}},
             {"object": "page", "id": "incomplete"},
+            {"object": "page", "id": "archived", "url": "https://notion.so/archived", "last_edited_time": "2026-11-30T02:00:00Z", "archived": true},
+            {"object": "page", "id": "invalid-url", "url": "file:///tmp/page", "last_edited_time": "2026-11-30T02:00:00Z"},
             {"object": "page", "id": "b", "url": "https://notion.so/b", "last_edited_time": "2026-11-30T01:00:00Z"}
         ]});
         let parsed: Vec<_> = parse_pages(&response).unwrap().collect();
@@ -311,5 +343,52 @@ mod tests {
         );
         assert_eq!(parse_pages(&json!({"results": []})).unwrap().count(), 0);
         assert!(parse_pages(&json!({})).is_err());
+    }
+
+    #[test]
+    fn recent_pages_follow_the_cursor_and_keep_unique_pages() {
+        let page = |id: &str| {
+            json!({
+                "object": "page", "id": id, "url": format!("https://notion.so/{id}"),
+                "last_edited_time": "2026-11-30T02:00:00Z",
+            })
+        };
+        let mut calls = 0;
+        let pages = search_pages(2, |body| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(body["page_size"], 2);
+                    assert!(body.get("start_cursor").is_none());
+                    Ok(json!({"results": [page("one")], "has_more": true, "next_cursor": "next"}))
+                }
+                2 => {
+                    assert_eq!(body["page_size"], 1);
+                    assert_eq!(body["start_cursor"], "next");
+                    Ok(json!({"results": [page("one"), page("two")], "has_more": false}))
+                }
+                _ => panic!("unexpected search"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page.id.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+    }
+
+    #[test]
+    fn recent_pages_fail_when_search_repeats_its_cursor() {
+        let mut calls = 0;
+        let result = search_pages(2, |_| {
+            calls += 1;
+            assert!(calls <= 2);
+            Ok(json!({"results": [], "has_more": true, "next_cursor": "repeated"}))
+        });
+        assert_eq!(calls, 2);
+        assert!(result.is_err());
     }
 }

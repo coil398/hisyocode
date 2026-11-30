@@ -8260,7 +8260,6 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
-                root.start_native_plugins(&home, cx);
                 cx.on_app_quit(|root, cx| {
                     let webview = root.plugins.webview.borrow_mut().shutdown(cx);
                     let state = root.state_writer.take();
@@ -8293,7 +8292,8 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 if let Some(supervisor) = root.live.supervisor_handle() {
                     root.start_resource_sampler(supervisor, cx);
                 }
-                root.start_owned_list(home, started);
+                root.start_owned_list(home.clone(), started);
+                root.start_native_plugins(&home, cx);
                 model_catalog::request_refresh(false);
                 root.models = model_catalog::snapshot(None).unwrap_or_default();
                 start_refresh_tick(window, cx);

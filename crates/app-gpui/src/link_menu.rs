@@ -190,12 +190,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.displaying_web_plugin() {
-            if let Some(id) = self.plugins.selected.clone() {
-                self.insert_link_to_web_plugin(&id, text, None, cx);
-                return;
-            }
-            self.leave_plugin();
+        if let Some(id) = self.plugins.selected.clone().filter(|_| self.displaying_web_plugin()) {
+            self.insert_link_to_web_plugin(&id, text, None, cx);
+            return;
         }
         self.close_thread_info();
         self.context_menu = None;

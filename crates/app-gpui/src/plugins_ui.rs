@@ -35,6 +35,8 @@ pub(crate) struct PluginsPanel {
     pub(crate) page_editing: Option<InputField>,
     pub(crate) bookmarks_open: bool,
     pub(crate) context_key: Option<hisyocode_core::threads::ThreadKey>,
+    pub(crate) context_session: Option<std::sync::Arc<hisyocode_core::session::Session>>,
+    pub(crate) context_remote: Option<(String, hisyocode_core::agent::ThreadId)>,
     pub(crate) context_project: Option<hisyocode_core::terminal::ProjectDirectory>,
     pub(crate) context_github: Option<hisyocode_core::terminal::ProjectDirectory>,
     pub(crate) webview: Rc<RefCell<crate::webview::WebViewHost>>,
@@ -227,7 +229,7 @@ impl RootView {
 
     pub(crate) fn sync_webview_state(&mut self, window: &gpui::Window, cx: &Context<Self>) {
         self.sync_webview_nav_updates();
-        if !self.displaying_web_plugin() || self.web_plugin_obstructed() {
+        if !self.displaying_web_plugin() || self.web_plugin_obstructed() || cx.has_active_drag() {
             self.plugins.webview.borrow_mut().hide_all();
         }
         crate::webview::WebViewHost::schedule(&self.plugins.webview, cx.weak_entity(), window, cx);
@@ -238,6 +240,8 @@ impl RootView {
         self.plugins.page_editing = None;
         self.plugins.bookmarks_open = false;
         self.plugins.context_key = None;
+        self.plugins.context_session = None;
+        self.plugins.context_remote = None;
         self.plugins.context_project = None;
         self.plugins.context_github = None;
         self.plugins.webview.borrow_mut().hide_all();
@@ -263,12 +267,18 @@ impl RootView {
         if let Some(plugin) = native_plugin(id) {
             return plugin.select(self);
         }
+        let target_url = target_url.map(sidebar_plugins::validate_web_url).transpose()?;
         if self.plugins.selected.as_deref() != Some(id) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
         }
         if !self.displaying_web_plugin() {
             self.plugins.context_key = self.displayed_key();
+            self.plugins.context_remote = self.remote_selected.clone();
+            self.plugins.context_session = match self.selected_remote() {
+                Some((remote, thread)) => remote.session_ref(thread),
+                None => self.list.selected_snapshot(),
+            };
             self.plugins.context_project = self.terminal_project().ok();
             self.plugins.context_github = self.github_project().ok();
         }
@@ -290,10 +300,9 @@ impl RootView {
         self.plugins.bookmark_url.clear();
         self.plugins.page_editing = None;
         self.fill.status = None;
-        if let Some(raw_url) = target_url {
-            let valid = sidebar_plugins::validate_web_url(raw_url)?;
-            self.plugins.webview.borrow_mut().navigate(&desc.id, &valid);
-            self.plugins.page_url_draft = valid;
+        if let Some(url) = target_url {
+            self.plugins.webview.borrow_mut().navigate(&desc.id, &url);
+            self.plugins.page_url_draft = url;
         } else {
             let existing = self
                 .plugins
@@ -487,6 +496,10 @@ impl RootView {
         hisyocode_core::sys::open_web_app(&url, &profile)
     }
 
+    pub(crate) fn can_insert_webview(&self, id: &str, selection_revision: u64) -> bool {
+        self.selection_revision == selection_revision && self.can_show_webview(id)
+    }
+
     pub(crate) fn insert_link_to_web_plugin(
         &mut self,
         id: &str,
@@ -524,7 +537,7 @@ impl RootView {
         self.plugins
             .webview
             .borrow_mut()
-            .insert_text(id, trimmed, drop_pos);
+            .insert_text(id, trimmed, drop_pos, self.selection_revision);
     }
 
     pub(crate) fn finish_web_insert(
@@ -1462,7 +1475,6 @@ impl RootView {
             .unwrap_or_default();
         let webview_error = self.plugins.webview.borrow().error(&id);
         let obstructed = self.web_plugin_obstructed();
-        let host_label = sidebar_plugins::host_label(&target_url);
 
         let fallback = if let Some(err) = webview_error {
             let err_open_id = id.clone();
@@ -1522,7 +1534,6 @@ impl RootView {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(desc.name.clone()),
                 )
-                .child(hint(format!("{host_label} · Linux 版は専用ウィンドウで開く"), theme))
                 .child(
                     div()
                         .flex()
@@ -2989,6 +3000,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn pending_web_insert_is_copied_if_selection_changes(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        const LINK: &str = "https://example.com/docs";
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggle:muse").unwrap();
+            root.dispatch("plugin.select:muse").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.update(cx, |root, cx| {
+            root.insert_link_to_web_plugin("muse", LINK, None, cx);
+            root.leave_plugin();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.plugins.webview.borrow().last_inserted("muse").is_none());
+        });
+        cx.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(LINK));
+        });
+    }
+
+    #[gpui::test]
     fn web_plugin_accepts_link_drag_drop_and_right_click_insert(cx: &mut gpui::TestAppContext) {
         use crate::root::right_panel::PanelTab;
         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
@@ -2998,7 +3033,8 @@ mod tests {
         let work_dir = home.0.clone();
         let mut session = crate::root::tests::session("s-drop", "drop test", TurnStatus::Completed);
         session.cwd = Some(work_dir);
-        session.turns[0].items.push(TurnItem::AssistantMessage {
+        let mut detail = session.clone();
+        detail.turns[0].items.push(TurnItem::AssistantMessage {
             text: "参考 [公式](https://example.com/docs)".into(),
         });
 
@@ -3016,6 +3052,7 @@ mod tests {
 
         view.update(cx, |root, cx| {
             root.list.select(0);
+            root.list.set_detail(detail);
             root.seed_test_issue(
                 "github.com/acme/demo",
                 hisyocode_core::github::Issue {
@@ -3062,6 +3099,7 @@ mod tests {
                 ..Default::default()
             });
             draw(cx);
+            assert!(!view.read_with(cx, |root, _| root.plugins.webview.borrow().is_visible()));
             cx.simulate_event(MouseMoveEvent {
                 position: end,
                 pressed_button: Some(MouseButton::Left),

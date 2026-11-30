@@ -148,6 +148,7 @@ struct CachedTranscript {
 
 #[derive(Clone)]
 struct CachedWorker {
+    path: PathBuf,
     modified: SystemTime,
     size: u64,
     state: Option<Arc<WorkerState>>,
@@ -175,34 +176,45 @@ impl Reader {
 
     pub fn read_worker(&mut self) -> io::Result<Option<Arc<WorkerState>>> {
         let _span = crate::dlog::slow("agy.worker.read");
-        let path = self
-            .brain
-            .join(self.parent_id.to_string())
-            .join(".system_generated/logs/transcript.jsonl");
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => meta,
-            Ok(_) => {
-                self.worker = None;
-                return Ok(None);
+        let logs = self.brain.join(self.parent_id.to_string()).join(".system_generated/logs");
+        // The short transcript truncates plans and handback reasons inside tool arguments.
+        let mut transcript = None;
+        for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+            let path = logs.join(name);
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    transcript = Some((path, meta));
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.worker = None;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+        }
+        let Some((path, meta)) = transcript else {
+            self.worker = None;
+            return Ok(None);
         };
         let size = meta.len();
         let modified = meta.modified().ok();
         if let Some(previous) = self
             .worker
             .as_ref()
-            .filter(|previous| Some(previous.modified) == modified && previous.size == size)
+            .filter(|previous| {
+                previous.path == path && Some(previous.modified) == modified && previous.size == size
+            })
         {
             return Ok(previous.state.clone());
         }
         let state = read_worker_transcript(File::open(&path)?)?.map(Arc::new);
+        crate::dlog::kv("agy.worker.loaded", &[
+            ("conversation", &self.parent_id.to_string()),
+            ("bytes", &size.to_string()),
+            ("steps", &state.as_ref().map_or(0, |state| state.total_steps).to_string()),
+        ]);
         if let Some(modified) = modified {
             self.worker = Some(CachedWorker {
+                path,
                 modified,
                 size,
                 state: state.clone(),
@@ -550,6 +562,8 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
             "USER_INPUT" => {
                 in_execution = false;
                 break_run = true;
+                out.current_role = None;
+                out.current_model = None;
             }
             "PLANNER_RESPONSE" => {
                 let response_model = step
@@ -557,11 +571,13 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let model = response_model.unwrap_or("Antigravity").to_owned();
+                let model = response_model.unwrap_or("モデル不明").to_owned();
                 let lower = model.to_ascii_lowercase();
-                let role = if lower.contains("worker") || in_execution {
+                let role = if lower.contains("orchestrator") {
+                    WorkerRole::Planner
+                } else if lower.contains("worker") || in_execution {
                     WorkerRole::Worker
-                } else if lower.contains("orchestrator") || saw_plan_switch {
+                } else if saw_plan_switch {
                     WorkerRole::Planner
                 } else {
                     WorkerRole::Single
@@ -651,16 +667,12 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                                 .and_then(decode_arg_str)
                                 .map(|s| s.trim().to_owned())
                                 .filter(|s| !s.is_empty());
-                            if let Some(plan) = plan_text {
+                            out.latest_plan = plan_text.map(|text| {
                                 if let Some(run) = runs.last_mut() {
-                                    run.handoff = Some(plan.clone());
+                                    run.handoff = Some(text.clone());
                                 }
-                                out.latest_plan = Some(Handoff {
-                                    step_index: step.step_index,
-                                    at,
-                                    text: plan,
-                                });
-                            }
+                                Handoff { step_index: step.step_index, at, text }
+                            });
                         }
                         "enter_plan_mode" => {
                             saw_plan_switch = true;
@@ -674,16 +686,12 @@ fn read_worker_transcript(file: File) -> io::Result<Option<WorkerState>> {
                                 .and_then(decode_arg_str)
                                 .map(|s| s.trim().to_owned())
                                 .filter(|s| !s.is_empty());
-                            if let Some(reason) = reason_text {
+                            out.latest_handback = reason_text.map(|text| {
                                 if let Some(run) = runs.last_mut() {
-                                    run.handoff = Some(reason.clone());
+                                    run.handoff = Some(text.clone());
                                 }
-                                out.latest_handback = Some(Handoff {
-                                    step_index: step.step_index,
-                                    at,
-                                    text: reason,
-                                });
-                            }
+                                Handoff { step_index: step.step_index, at, text }
+                            });
                         }
                         _ => {
                             if let Some(run) = runs.last_mut() {
@@ -1193,6 +1201,43 @@ mod tests {
                 (Some(role), model)
             );
         }
+    }
+
+    #[test]
+    fn full_worker_log_preserves_plan_and_refreshes_when_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let mut reader = Reader::open(home.path(), &Location::Native, PARENT).unwrap();
+        let logs = reader.brain.join(PARENT).join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let write = |file: &str, plan: &str| {
+            let row = serde_json::json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-pro-orchestrator",
+                "tool_calls": [{"name": "exit_plan_mode", "args": {"plan": plan}}],
+            });
+            fs::write(logs.join(file), row.to_string()).unwrap();
+        };
+        write("transcript.jsonl", "短縮した計画");
+        assert_eq!(reader.read_worker().unwrap().unwrap().latest_plan.as_ref().unwrap().text, "短縮した計画");
+        write("transcript_full.jsonl", "詳細な計画\n2. 検証する");
+        assert_eq!(reader.read_worker().unwrap().unwrap().latest_plan.as_ref().unwrap().text, "詳細な計画\n2. 検証する");
+        fs::remove_file(logs.join("transcript_full.jsonl")).unwrap();
+        assert_eq!(reader.read_worker().unwrap().unwrap().latest_plan.as_ref().unwrap().text, "短縮した計画");
+    }
+
+    #[test]
+    fn a_new_turn_clears_the_previous_model_until_a_response() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("transcript.jsonl");
+        fs::write(&log, concat!(
+            "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-flash-worker\"}\n",
+            "{\"step_index\":1,\"type\":\"USER_INPUT\"}\n"
+        )).unwrap();
+        let state = read_worker_transcript(File::open(&log).unwrap()).unwrap().unwrap();
+        assert_eq!(state.current_model, None);
+        assert_eq!(state.current_role, None);
+        assert_eq!(state.models[0].role, WorkerRole::Worker);
     }
 
     #[test]

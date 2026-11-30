@@ -31,6 +31,9 @@ pub(crate) trait NativePlugin: Sync {
         theme: Theme,
         cx: &mut Context<RootView>,
     ) -> AnyElement;
+    fn secret_field(&self, _key: &str) -> bool {
+        false
+    }
     fn field_text<'a>(&self, root: &'a RootView, key: &str) -> &'a str;
     fn set_field_text(&self, root: &mut RootView, key: &str, text: String);
     fn submit_field(&self, root: &mut RootView, key: &str) -> Result<(), String>;

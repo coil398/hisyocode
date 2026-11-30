@@ -138,7 +138,7 @@ struct AgySubagents {
     reader: Option<agy::Reader>,
     children: Vec<agy::Child>,
     worker: Option<std::sync::Arc<agy::WorkerState>>,
-    last_tab: Option<PanelTab>,
+    tab: Option<PanelTab>,
     checked_at: Option<Instant>,
     reading: bool,
     error: Option<String>,
@@ -375,19 +375,31 @@ impl RootView {
             .into_any_element()
     }
 
+    fn panel_key(&self) -> Option<ThreadKey> {
+        if self.displaying_web_plugin() {
+            self.plugins.context_key.clone()
+        } else {
+            self.displayed_key()
+        }
+    }
+
+    fn panel_remote(&self) -> Option<(&super::RemotePanel, &super::ThreadId)> {
+        if self.displaying_web_plugin() {
+            let (remote_id, thread) = self.plugins.context_remote.as_ref()?;
+            let remote = self.remotes.iter().find(|remote| remote.remote.id == *remote_id)?;
+            Some((remote, thread))
+        } else {
+            self.selected_remote()
+        }
+    }
+
     fn panel_session(&self) -> Option<&Session> {
         if self.new_thread.open {
-            return None;
-        }
-        if self.displaying_web_plugin() {
-            return self
-                .plugins
-                .context_key
-                .as_ref()
-                .and_then(|key| self.sidebar_session(key));
-        }
-        if let Some((remote, thread)) = self.selected_remote() {
+            None
+        } else if let Some((remote, thread)) = self.panel_remote() {
             remote.session(thread)
+        } else if self.displaying_web_plugin() {
+            self.plugins.context_session.as_deref()
         } else {
             self.list.selected_session()
         }
@@ -396,7 +408,7 @@ impl RootView {
     fn hook_source(&self) -> Option<HookSource> {
         if self.panel_tab() != Some(PanelTab::Hooks) || self.terminal_remote()
             || self.composer_remote().is_some()
-            || self.displaying_hermes() || self.displaying_web_plugin()
+            || self.displaying_hermes()
         {
             return None;
         }
@@ -408,6 +420,9 @@ impl RootView {
                 location: self.live.session_location(session),
                 cwd: session.cwd.clone(),
             });
+        }
+        if self.displaying_web_plugin() {
+            return None;
         }
         let cwd = self.current_workspace().map(|workspace| workspace.folder.as_str())
             .unwrap_or_else(|| self.new_thread.cwd.trim());
@@ -478,7 +493,7 @@ impl RootView {
     }
 
     fn prompt_source(&self) -> Option<session_prompts::Query> {
-        if self.panel_tab() != Some(PanelTab::Prompts) || self.selected_remote().is_some()
+        if self.panel_tab() != Some(PanelTab::Prompts) || self.terminal_remote()
             || self.displaying_hermes()
         {
             return None;
@@ -540,7 +555,7 @@ impl RootView {
 
     fn render_prompts_tab(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut body = panel_scroll("session-prompts").gap_1();
-        let Some(thread) = self.displayed_key() else { return body.into_any_element() };
+        let Some(thread) = self.panel_key() else { return body.into_any_element() };
         let data = &self.right_panel.prompts.data;
         if !data.instructions.is_empty() {
             body = body.child(prompt_heading("prompt-instructions", "指示ファイル", theme));
@@ -599,7 +614,6 @@ impl RootView {
 
     fn agy_source(&self) -> Option<AgySource> {
         if !matches!(self.panel_tab(), Some(PanelTab::Subagents | PanelTab::Worker))
-            || self.selected_remote().is_some()
             || self.terminal_remote()
         {
             return None;
@@ -628,13 +642,14 @@ impl RootView {
         if state.source != source {
             *state = AgySubagents {
                 source: source.clone(),
-                last_tab: tab,
+                tab,
                 reading: state.reading,
                 ..Default::default()
             };
-        } else if state.last_tab != tab {
-            state.last_tab = tab;
+        } else if state.tab != tab {
+            state.tab = tab;
             state.checked_at = None;
+            state.error = None;
         }
         if state.reading || state.checked_at.is_some_and(|at| {
             at.elapsed() < Duration::from_millis(super::REFRESH_TICK_MS)
@@ -698,31 +713,36 @@ impl RootView {
                 let state = &mut root.right_panel.agy;
                 state.reading = false;
                 if state.source.as_ref() != Some(&source) {
-                    cx.notify();
+                    root.notify_right_panel(cx);
                     return;
                 }
                 state.reader = reader;
+                if state.tab != tab {
+                    root.sync_agy_subagents(cx);
+                    return;
+                }
                 let first_read = state.checked_at.replace(Instant::now()).is_none();
                 match result {
                     Ok(AgyRead::Subagents(children)) => {
                         let recovered = state.error.take().is_some();
                         if state.children != children || first_read || recovered {
                             state.children = children;
-                            cx.notify();
+                            root.notify_right_panel(cx);
                         }
                     }
                     Ok(AgyRead::Worker(worker)) => {
                         let recovered = state.error.take().is_some();
                         if state.worker != worker || first_read || recovered {
                             state.worker = worker;
-                            cx.notify();
+                            root.notify_right_panel(cx);
                         }
                     }
                     Err(error) => {
-                        if first_read || state.error.as_ref() != Some(&error) {
-                            cx.notify();
-                        }
+                        let changed = first_read || state.error.as_ref() != Some(&error);
                         state.error = Some(error);
+                        if changed {
+                            root.notify_right_panel(cx);
+                        }
                     }
                 }
             });
@@ -914,7 +934,7 @@ impl RootView {
     }
 
     fn artifact_query(&self) -> ArtifactQuery {
-        let remote = self.selected_remote().and_then(|(remote, thread)| remote.session_ref(thread));
+        let remote = self.panel_remote().and_then(|(remote, thread)| remote.session_ref(thread));
         ArtifactQuery {
             scope: self.file_tab_scope(),
             local_revision: (self.refresh.revision, self.list.detail_revision),
@@ -947,8 +967,10 @@ impl RootView {
         let remote = self.terminal_remote();
         let session = if self.new_thread.open {
             None
-        } else if let Some((remote, thread)) = self.selected_remote() {
+        } else if let Some((remote, thread)) = self.panel_remote() {
             remote.session_ref(thread)
+        } else if self.displaying_web_plugin() {
+            self.plugins.context_session.clone()
         } else {
             self.list.selected_snapshot()
         };
@@ -1030,7 +1052,7 @@ impl RootView {
             return rows.into_any_element();
         };
         let mut children = BTreeMap::new();
-        if let Some((remote, _)) = self.selected_remote() {
+        if let Some((remote, _)) = self.panel_remote() {
             for thread in &remote.panel.threads {
                 if let Some(child) = remote
                     .session(&thread.thread_id)
@@ -1059,7 +1081,7 @@ impl RootView {
                 );
             }
         }
-        let panel = self.selected_remote().map_or(&self.live, |(remote, _)| &remote.panel);
+        let panel = self.panel_remote().map_or(&self.live, |(remote, _)| &remote.panel);
         let mut known_ids: BTreeSet<_> = children.keys().copied().collect();
         known_ids.extend(children.values().filter_map(|(child, _, _)| {
             panel.thread_info(&child.id.0)?.native_session_id.as_deref()
@@ -1134,7 +1156,7 @@ impl RootView {
             );
         }
 
-        let parent_key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(parent));
+        let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
         for (index, report) in reports.into_iter().enumerate() {
             let status = provider_status(report.status);
             let key = (parent_key.clone(), report.id.clone());
@@ -1213,7 +1235,7 @@ impl RootView {
             return rows.child(panel_message(message, theme)).into_any_element();
         };
 
-        let panel = self.selected_remote().map_or(&self.live, |(remote, _)| &remote.panel);
+        let panel = self.panel_remote().map_or(&self.live, |(remote, _)| &remote.panel);
         let local_status = self.local_row_status(parent);
         let parent_running = panel.thread_info(&parent.id.0).is_some_and(|info| {
             matches!(
@@ -1227,8 +1249,11 @@ impl RootView {
         } else {
             local_status
         };
-        let parent_key = self.displayed_key().unwrap_or_else(|| ThreadKey::of(parent));
+        let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
 
+        if agy.error.is_some() {
+            rows = rows.child(panel_message("ワーカーの記録を更新できない", theme));
+        }
         rows = rows.child(worker_summary_card(
             worker,
             parent_running,
@@ -1362,13 +1387,9 @@ fn worker_summary_card(
     if let Some(model) = &worker.current_model {
         step_summary = format!("{model} · {step_summary}");
     }
-    let mut meta = format!("更新 {}前", elapsed_time(worker.updated_at, Some(now)));
-    if worker.orchestrator {
-        meta.push_str(&format!(
-            " · 委譲 {} · 戻し {}",
-            worker.handoffs, worker.handbacks
-        ));
-    }
+    let updated = worker.updated_at.map(|at| format!("更新 {}前", elapsed_time(Some(at), Some(now))));
+    let switches = worker.orchestrator.then(|| format!("引き継ぎ {} · 差し戻し {}", worker.handoffs, worker.handbacks));
+    let meta = updated.into_iter().chain(switches).collect::<Vec<_>>().join(" · ");
     div()
         .id("agy-worker-summary")
         .debug_selector(|| "agy-worker-summary".into())
@@ -1401,11 +1422,11 @@ fn worker_summary_card(
                 .text_size(crate::theme::TEXT_XS)
                 .text_color(rgb(theme.fg[1])),
         )
-        .child(
+        .when(!meta.is_empty(), |card| card.child(
             single_line(meta)
                 .text_size(crate::theme::TEXT_XS)
                 .text_color(rgb(theme.fg[2])),
-        )
+        ))
 }
 
 fn worker_steps_card(steps: &[agy::WorkStep], theme: Theme) -> gpui::Stateful<gpui::Div> {
@@ -1539,7 +1560,11 @@ fn worker_handoff_card(
     expanded: bool,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    let age = elapsed_time(handoff.at, Some(now));
+    let step = handoff.step_index.saturating_add(1);
+    let mut meta = format!("ステップ {step}");
+    if let Some(at) = handoff.at {
+        meta.push_str(&format!(" · {}前", elapsed_time(Some(at), Some(now))));
+    }
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -1566,7 +1591,7 @@ fn worker_handoff_card(
                         .child(title),
                 )
                 .child(
-                    single_line(format!("ステップ {} · {age}前", handoff.step_index))
+                    single_line(meta)
                         .flex_1()
                         .text_color(rgb(theme.fg[2])),
                 ),
@@ -2294,6 +2319,10 @@ mod tests {
         });
         draw(cx);
 
+        view.update(cx, |root, cx| {
+            root.show_panel_tab(PanelTab::Subagents);
+            root.sync_agy_subagents(cx);
+        });
         let worker_tab = cx
             .debug_bounds("right-panel-tab-worker")
             .expect("worker tab visible for agy")
