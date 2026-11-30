@@ -699,7 +699,10 @@ impl RootView {
         let selected = tabs.iter().find(|tab| {
             tab.disabled.is_none() && Some(&tab.id) == self.new_thread.provider.as_ref()
         });
-        if self.new_thread.provider.is_some() && self.composer.model.is_some() {
+        let named_codex = self.new_thread.codex_profile.is_some()
+            && self.new_thread.provider.as_ref().is_some_and(|id| id.as_str() == "codex")
+            && self.new_thread.remote.is_none() && self.composer_location() == Location::Native;
+        if named_codex || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
             return selected.map(|tab| tab.id.clone());
         }
         selected
