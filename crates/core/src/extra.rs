@@ -1,10 +1,13 @@
-use crate::agent::{ApprovalDecision, ApprovalKind, SessionStatus, Supervisor, ThreadInfo};
+use crate::agent::{
+    ApprovalDecision, ApprovalKind, PromptPart, SessionStatus, Supervisor, ThreadId, ThreadInfo,
+    TurnOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,20 +410,24 @@ pub fn whip_bump() -> u32 {
     n
 }
 
-pub(crate) fn enqueue_secretary_op(op: Value) -> Result<(), String> {
-    append_to_inbox(
-        &crate::secretary::home_dir().join("inbox.jsonl"),
-        &op.to_string(),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn append_to_inbox(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+pub(crate) fn enqueue_secretary_op(mut op: Value) -> Result<(), String> {
+    ensure_op_id(&mut op);
+    let path = crate::secretary::home_dir().join("inbox.jsonl");
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
-    file.write_all(format!("{body}\n").as_bytes())
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(format!("{op}\n").as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+fn ensure_op_id(op: &mut Value) -> bool {
+    if op["op_id"].as_str().is_some_and(|id| !id.is_empty()) {
+        return false;
+    }
+    op["op_id"] = json!(uuid::Uuid::new_v4().to_string());
+    true
 }
 
 pub fn drain_inbox() {
@@ -430,172 +437,306 @@ pub fn drain_inbox() {
 }
 
 pub(crate) fn drain_secretary_queue(supervisor: Option<&Supervisor>) {
-    let home = crate::secretary::home_dir();
-    let path = home.join("inbox.jsonl");
-    let drain = home.join("inbox.draining.jsonl");
-    let result = drain_secretary_batch(supervisor, &path, &drain);
-    if let Err(error) = result {
+    if let Err(error) = drain_secretary_batch(supervisor, &home(), &crate::secretary::home_dir()) {
         crate::dlog::err("secretary.queue", &error.to_string());
     }
 }
 
 fn drain_secretary_batch(
     supervisor: Option<&Supervisor>,
-    path: &std::path::Path,
-    drain: &std::path::Path,
-) -> std::io::Result<()> {
-    if !drain.try_exists()? {
-        match fs::rename(path, drain) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+    base: &Path,
+    queue_home: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = queue_home.join("inbox.jsonl");
+    let drain = queue_home.join("inbox.draining.jsonl");
+    let state = queue_home.join("inbox.sqlite");
+    if !path.try_exists()? && !drain.try_exists()? && !state.try_exists()? {
+        return Ok(());
+    }
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(queue_home.join("inbox.lease"))?;
+    match lease.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+
+    let mut db = rusqlite::Connection::open(state)?;
+    db.execute_batch(
+        "PRAGMA secure_delete = ON;
+         CREATE TABLE IF NOT EXISTS ops (
+             seq INTEGER PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, body TEXT
+         );
+         CREATE INDEX IF NOT EXISTS pending_ops ON ops (seq) WHERE body IS NOT NULL;",
+    )?;
+    // Recover a staged batch before taking new input. A committed import can be replayed
+    // with the same IDs if the process exited before removing the staging file.
+    if drain.try_exists()? {
+        import_secretary_batch(&mut db, &drain)?;
+    }
+    match fs::rename(&path, &drain) {
+        Ok(()) => import_secretary_batch(&mut db, &drain)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    drain_secretary_ops(supervisor, base, &db)
+}
+
+fn import_secretary_batch(
+    db: &mut rusqlite::Connection,
+    drain: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(drain)?;
+    let mut assigned_id = false;
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        match serde_json::from_str::<Value>(line) {
+            Ok(mut op) if op.is_object() => {
+                assigned_id |= ensure_op_id(&mut op);
+                rows.push(op);
+            }
+            _ => crate::dlog::kv("secretary.op", &[("status", "invalid_json")]),
         }
     }
-    let raw = fs::read_to_string(drain)?;
+    if assigned_id {
+        let mut normalized = tempfile::NamedTempFile::new_in(drain.parent().unwrap())?;
+        for op in &rows {
+            writeln!(normalized, "{op}")?;
+        }
+        normalized.as_file().sync_all()?;
+        normalized.persist(drain)?;
+    }
+    let tx = db.transaction()?;
+    {
+        let mut insert = tx.prepare("INSERT OR IGNORE INTO ops (op_id, body) VALUES (?1, ?2)")?;
+        for op in rows {
+            insert.execute(rusqlite::params![op["op_id"].as_str(), op.to_string()])?;
+        }
+    }
+    tx.commit()?;
+    fs::remove_file(drain)?;
+    Ok(())
+}
+
+fn drain_secretary_ops(
+    supervisor: Option<&Supervisor>,
+    base: &Path,
+    db: &rusqlite::Connection,
+) -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
+    let rows = db
+        .prepare("SELECT op_id, body FROM ops WHERE body IS NOT NULL ORDER BY seq")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut sent = BTreeSet::new();
     let threads = supervisor.map_or_else(Vec::new, Supervisor::list);
     let mut scanned = None;
-    let mut sent = BTreeSet::new();
-    let mut keep = Vec::new();
-    for line in raw.lines() {
-        let mut value: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) => {
-                crate::dlog::kv("secretary.op", &[("status", "invalid_json")]);
-                continue;
-            }
-        };
+    let mut pending = 0;
+    for (op_id, body) in &rows {
+        let mut value: Value = serde_json::from_str(body)?;
         let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
         let op = field("op");
         let id = field("id");
         let text = field("text");
-        let action = value
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("allow");
-        let mut retry = false;
-        let result = match op {
-            "assign" if supervisor.is_none() => crate::work::assign(id, text).map(|_| "ok".into()),
-            "send" | "permit" | "whip" | "assign" => {
-                let target = if op == "assign" { text } else { id };
-                if target.is_empty() {
-                    Err("エージェントがない".into())
-                } else if let Some((supervisor, thread)) =
-                    supervisor.zip(find_owned_thread(&threads, target))
-                {
-                    let ordinary_send = matches!(op, "send" | "assign");
-                    let busy = matches!(
-                        thread.status,
-                        SessionStatus::Running | SessionStatus::WaitingApproval
-                    );
-                    if ordinary_send && (busy || sent.contains(&thread.thread_id.0)) {
-                        keep.push(value.to_string());
-                        log_secretary_op(op, target, "waiting");
-                        continue;
-                    }
-                    let result = run_owned_op(supervisor, thread, op, id, text, action);
-                    if matches!(op, "send" | "assign" | "whip") && result.is_ok() {
-                        sent.insert(&thread.thread_id.0);
-                    }
-                    result
-                } else {
-                    let agents = scanned.get_or_insert_with(|| {
-                        if supervisor.is_some() {
-                            crate::scan::collect()
-                        } else {
-                            crate::scan::last_list()
-                        }
-                    });
-                    if let Some(agent) = agents.iter().find(|agent| {
-                        agent.id == target || agent.name == target || agent.session_id == target
-                    }) {
-                        run_terminal_op(agent, op, id, text, action)
-                    } else {
-                        retry = true;
-                        Err("エージェントがない".into())
-                    }
-                }
-            }
-            "note" => crate::secretary::note(id.into(), text.into()).map(|()| "ok".into()),
-            "job-add" => {
-                crate::work::add(if id.is_empty() { text } else { id }, text);
-                Ok("ok".into())
-            }
-            "job-done" => crate::work::done(id).map(|_| "ok".into()),
-            "issue" => {
-                let title = if id.is_empty() { text } else { id };
-                let result = crate::feedback::create(title.into(), text.into(), vec![]);
-                audit("issue", title);
-                result.map(|_| "ok".into())
-            }
-            "bug" => {
-                let title = if id.is_empty() { text } else { id };
-                let result = crate::feedback::report_bug(title.into(), text.into(), vec![]);
-                audit("bug", result.as_deref().unwrap_or(title));
-                result.map(|_| "ok".into())
-            }
-            _ => {
-                crate::dlog::kv("secretary.op", &[("status", "unknown_op")]);
-                continue;
-            }
+        let action = value["action"].as_str().unwrap_or("allow");
+        let request = SecretaryOp {
+            op,
+            id,
+            text,
+            action,
+            op_id,
         };
+        let tries = value["tries"].as_u64().unwrap_or(0);
         let target = match op {
             "send" | "permit" | "whip" => id,
             "assign" => text,
             _ => "",
         };
-        let tries = value.get("tries").and_then(Value::as_u64).unwrap_or(0);
-        if retry && tries < 30 {
-            log_secretary_op(op, target, "retry");
-            value["tries"] = json!(tries + 1);
-            keep.push(value.to_string());
+        let owned = if target.is_empty() {
+            None
         } else {
-            log_secretary_op(
-                op,
-                target,
-                result
-                    .as_deref()
-                    .unwrap_or(if retry { "target_missing" } else { "error" }),
+            find_owned_thread(base, &threads, target)
+        };
+        let status = owned
+            .as_ref()
+            .and_then(|thread| supervisor.and_then(|supervisor| supervisor.status(thread)));
+        if let Some(thread) = &owned {
+            let busy = matches!(
+                status,
+                Some(SessionStatus::Running | SessionStatus::WaitingApproval)
             );
+            if supervisor.is_none()
+                || (matches!(op, "send" | "assign") && (busy || sent.contains(&thread.0)))
+            {
+                pending += 1;
+                log_secretary_op(op, target, op_id, "waiting", tries);
+                continue;
+            }
         }
+
+        let assign_without_supervisor = op == "assign" && supervisor.is_none();
+        let needs_terminal = owned.is_none() && !target.is_empty() && !assign_without_supervisor;
+        let terminal = if needs_terminal {
+            let agents = scanned.get_or_insert_with(|| {
+                if supervisor.is_some() {
+                    crate::scan::collect()
+                } else {
+                    crate::scan::last_list()
+                }
+            });
+            agents.iter().find(|agent| {
+                agent.id == target || agent.name == target || agent.session_id == target
+            })
+        } else {
+            None
+        };
+        let missing = needs_terminal && terminal.is_none();
+        let owned = supervisor.zip(owned.as_ref());
+        let resume = match owned {
+            Some((supervisor, thread))
+                if status.is_none_or(SessionStatus::is_exited)
+                    && (matches!(op, "assign" | "whip")
+                        || (op == "send" && !text.trim().is_empty())) =>
+            {
+                resume_secretary_thread(supervisor, base, thread)
+            }
+            _ => Ok(()),
+        };
+        let retry = match (missing, resume.is_err()) {
+            (true, _) => Some(("retry", "target_missing")),
+            (_, true) => Some(("resume_retry", "resume_failed")),
+            _ => None,
+        };
+        if let Some((retry_status, final_status)) = retry {
+            if tries < 30 {
+                log_secretary_op(op, target, op_id, retry_status, tries + 1);
+                value["tries"] = json!(tries + 1);
+                db.execute(
+                    "UPDATE ops SET body = ?1 WHERE op_id = ?2",
+                    (value.to_string(), op_id),
+                )?;
+                pending += 1;
+            } else {
+                db.execute("UPDATE ops SET body = NULL WHERE op_id = ?1", [op_id])?;
+                log_secretary_op(op, target, op_id, final_status, tries);
+            }
+            continue;
+        }
+
+        // Dispatch cannot share a transaction with the provider. Record the claim
+        // first so a process exit during delivery cannot cause a second attempt.
+        db.execute("UPDATE ops SET body = NULL WHERE op_id = ?1", [op_id])?;
+        log_secretary_op(op, target, op_id, "dispatching", tries);
+        let result = match (op, owned, terminal) {
+            ("send" | "permit" | "whip" | "assign", Some((supervisor, thread)), _) => {
+                let result = run_owned_op(supervisor, thread, status, request);
+                if matches!(op, "send" | "assign" | "whip") && result.is_ok() {
+                    sent.insert(thread.0.clone());
+                }
+                result
+            }
+            ("assign", _, _) if assign_without_supervisor => {
+                crate::work::assign(id, text).map(|_| "ok".into())
+            }
+            ("send" | "permit" | "whip" | "assign", _, Some(agent)) => {
+                run_terminal_op(agent, op, id, text, action)
+            }
+            ("send" | "permit" | "whip" | "assign", _, _) => Err("エージェントがない".into()),
+            ("note", _, _) => crate::secretary::note(id.into(), text.into()).map(|()| "ok".into()),
+            ("job-add", _, _) => {
+                crate::work::add(if id.is_empty() { text } else { id }, text);
+                Ok("ok".into())
+            }
+            ("job-done", _, _) => crate::work::done(id).map(|_| "ok".into()),
+            ("issue", _, _) => {
+                let title = if id.is_empty() { text } else { id };
+                let result = crate::feedback::create(title.into(), text.into(), vec![]);
+                audit("issue", title);
+                result.map(|_| "ok".into())
+            }
+            ("bug", _, _) => {
+                let title = if id.is_empty() { text } else { id };
+                let result = crate::feedback::report_bug(title.into(), text.into(), vec![]);
+                audit("bug", result.as_deref().unwrap_or(title));
+                result.map(|_| "ok".into())
+            }
+            _ => Ok("unknown_op".into()),
+        };
+        log_secretary_op(
+            op,
+            target,
+            op_id,
+            result.as_deref().unwrap_or("error"),
+            tries,
+        );
     }
-    if !keep.is_empty() {
-        append_to_inbox(path, &keep.join("\n"))?;
+    if !rows.is_empty() {
+        crate::dlog::kv(
+            "secretary.queue",
+            &[
+                ("read", &rows.len().to_string()),
+                ("pending", &pending.to_string()),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ],
+        );
     }
-    fs::remove_file(drain)?;
-    crate::dlog::kv(
-        "secretary.queue",
-        &[
-            ("read", &raw.lines().count().to_string()),
-            ("pending", &keep.len().to_string()),
-            ("ms", &started.elapsed().as_millis().to_string()),
-        ],
-    );
     Ok(())
 }
 
 const WHIP_TEXT: &str = "やれ。止まらず続けて。";
 
-fn find_owned_thread<'a>(threads: &'a [ThreadInfo], id: &str) -> Option<&'a ThreadInfo> {
-    if let Some(thread) = threads.iter().find(|thread| thread.thread_id.0 == id) {
-        return Some(thread);
+fn find_owned_thread(base: &Path, threads: &[ThreadInfo], id: &str) -> Option<ThreadId> {
+    if threads.iter().any(|thread| thread.thread_id.0 == id)
+        || crate::events::log_path(base, id).is_ok_and(|path| path.is_file())
+        || crate::event_replay::load_meta(base, id).is_some()
+    {
+        return Some(ThreadId(id.to_owned()));
     }
-    let mut matching = threads
+    let mut matches: BTreeSet<String> = threads
         .iter()
-        .filter(|thread| thread.native_session_id.as_deref() == Some(id));
-    let thread = matching.next()?;
-    matching.next().is_none().then_some(thread)
+        .filter(|thread| thread.native_session_id.as_deref() == Some(id))
+        .map(|thread| thread.thread_id.0.clone())
+        .collect();
+    matches.extend(
+        crate::event_replay::list_thread_ids(base)
+            .into_iter()
+            .filter(|thread| {
+                crate::event_replay::native_session_id(base, thread).as_deref() == Some(id)
+            }),
+    );
+    if matches.len() == 1 {
+        matches.into_iter().next().map(ThreadId)
+    } else {
+        None
+    }
+}
+
+struct SecretaryOp<'a> {
+    op: &'a str,
+    id: &'a str,
+    text: &'a str,
+    action: &'a str,
+    op_id: &'a str,
 }
 
 fn run_owned_op(
     supervisor: &Supervisor,
-    thread: &ThreadInfo,
-    op: &str,
-    id: &str,
-    text: &str,
-    action: &str,
+    thread_id: &ThreadId,
+    status: Option<SessionStatus>,
+    SecretaryOp {
+        op,
+        id,
+        text,
+        action,
+        op_id,
+    }: SecretaryOp<'_>,
 ) -> Result<String, String> {
-    let thread_id = &thread.thread_id;
     let job_prompt;
     let body = match op {
         "permit" => {
@@ -622,7 +763,7 @@ fn run_owned_op(
             job_prompt = crate::work::prompt(&job);
             &job_prompt
         }
-        "whip" if thread.status == SessionStatus::Running => {
+        "whip" if status == Some(SessionStatus::Running) => {
             supervisor
                 .steer(thread_id, WHIP_TEXT)
                 .map_err(|error| error.to_string())?;
@@ -635,9 +776,51 @@ fn run_owned_op(
         return Err("空".into());
     }
     supervisor
-        .send(thread_id, body)
+        .send_prompt_with_options(
+            thread_id,
+            &[PromptPart::Text(body.to_owned())],
+            &TurnOptions {
+                send_id: Some(op_id.to_owned()),
+                ..Default::default()
+            },
+        )
         .map_err(|error| error.to_string())?;
     Ok("sent".into())
+}
+
+fn resume_secretary_thread(
+    supervisor: &Supervisor,
+    base: &Path,
+    thread: &ThreadId,
+) -> Result<(), String> {
+    use crate::session::PermissionMode;
+    use crate::threads::{MetaStore, ThreadKey};
+
+    let session = crate::event_replay::replay(base, &thread.0)?;
+    let store = MetaStore::load(base)?;
+    let meta = store.threads.get(&ThreadKey::of(&session));
+    if crate::threads::is_deleted(meta) {
+        return Err("このスレッドは削除されている".into());
+    }
+    let provider = session.agent.runtime_name();
+    let declared = crate::mode_filter::declared_for(provider);
+    let permission = meta
+        .and_then(|meta| meta.permission_mode.clone())
+        .or_else(|| {
+            supervisor
+                .start_meta(thread)
+                .map(|(_, params, _)| params.permission_mode)
+        })
+        .filter(|mode| crate::mode_filter::allowed(declared.as_deref()).contains(mode))
+        .unwrap_or(PermissionMode::Supervised);
+    supervisor.resume_saved(
+        base,
+        thread.clone(),
+        &session,
+        permission,
+        &Default::default(),
+    )?;
+    Ok(())
 }
 
 fn run_terminal_op(
@@ -676,10 +859,16 @@ fn run_terminal_op(
     }
 }
 
-fn log_secretary_op(op: &str, agent: &str, status: &str) {
+fn log_secretary_op(op: &str, agent: &str, op_id: &str, status: &str, tries: u64) {
     crate::dlog::kv(
         "secretary.op",
-        &[("op", op), ("agent", agent), ("status", status)],
+        &[
+            ("op", op),
+            ("agent", agent),
+            ("op_id", op_id),
+            ("status", status),
+            ("tries", &tries.to_string()),
+        ],
     );
 }
 
@@ -758,4 +947,194 @@ pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         i += 4;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod secretary_queue_tests {
+    use super::*;
+    use crate::agent::{AgentEvent, FakeAdapter, FakeOp, FakeScript, ThreadEvent};
+    use crate::event_replay::{self, MetaHint};
+    use std::sync::{Arc, Barrier};
+
+    const THREAD: &str = "h-2a970a3d00000001";
+    const NATIVE: &str = "secretary-native";
+
+    fn interrupted_thread(base: &Path) -> (Arc<FakeAdapter>, Supervisor) {
+        let thread_id = ThreadId(THREAD.into());
+        let hint = MetaHint {
+            agent: "fake".into(),
+            cwd: Some(base.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        for (seq, event) in [
+            AgentEvent::Started {
+                native_session_id: NATIVE.into(),
+                model: "fake-model".into(),
+            },
+            AgentEvent::TurnStarted {
+                turn_id: "interrupted".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            event_replay::persist(
+                base,
+                &ThreadEvent {
+                    thread_id: thread_id.clone(),
+                    seq: seq as u64 + 1,
+                    at_ms: 1,
+                    event,
+                },
+                Some(&hint),
+            )
+            .unwrap();
+        }
+        let adapter = Arc::new(FakeAdapter::new(FakeScript::new(NATIVE)));
+        let supervisor = Supervisor::new(vec![adapter.clone()]);
+        (adapter, supervisor)
+    }
+
+    fn write_inbox(home: &Path, op: &Value) {
+        fs::write(home.join("inbox.jsonl"), format!("{op}\n")).unwrap();
+    }
+
+    fn pending_op(home: &Path) -> Value {
+        let db = rusqlite::Connection::open(home.join("inbox.sqlite")).unwrap();
+        let body: String = db
+            .query_row("SELECT body FROM ops WHERE body IS NOT NULL", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    fn restart_and_send(target: &str) {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let (adapter, supervisor) = interrupted_thread(home);
+        assert!(supervisor.list().is_empty());
+        let op =
+            json!({"op": "send", "id": target, "text": "再開後の送信", "op_id": "restart-send"});
+        write_inbox(home, &op);
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        let thread = ThreadId(THREAD.into());
+        let (_, params, _) = supervisor.start_meta(&thread).unwrap();
+        assert_eq!(params.resume_native_id.as_deref(), Some(NATIVE));
+        assert_eq!(params.initial_prompt, None);
+        let calls = adapter.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            FakeOp::SendPrompt(vec![PromptPart::Text("再開後の送信".into())])
+        );
+
+        // Simulate a staged copy surviving a crash and a producer retrying the same ID.
+        fs::write(home.join("inbox.draining.jsonl"), format!("{op}\n")).unwrap();
+        write_inbox(home, &op);
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        assert_eq!(adapter.calls(), calls);
+    }
+
+    #[test]
+    fn secretary_send_resumes_a_persisted_interrupted_thread_once() {
+        restart_and_send(THREAD);
+    }
+
+    #[test]
+    fn secretary_send_resumes_by_native_session_id() {
+        restart_and_send(NATIVE);
+    }
+
+    #[test]
+    fn secretary_drain_without_supervisor_leaves_owned_op_pending() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let (adapter, supervisor) = interrupted_thread(home);
+        write_inbox(
+            home,
+            &json!({"op": "send", "id": NATIVE, "text": "待機", "tries": 5}),
+        );
+        drain_secretary_batch(None, home, home).unwrap();
+        let saved = pending_op(home);
+        assert_eq!(saved["tries"], 5);
+        assert!(uuid::Uuid::parse_str(saved["op_id"].as_str().unwrap()).is_ok());
+        drain_secretary_batch(None, home, home).unwrap();
+        assert_eq!(pending_op(home), saved);
+        assert!(adapter.calls().is_empty());
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        assert_eq!(adapter.calls().len(), 2);
+    }
+
+    #[test]
+    fn secretary_send_survives_a_failed_resume_attempt() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let (adapter, supervisor) = interrupted_thread(home);
+        write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "再開"}));
+        drain_secretary_batch(Some(&Supervisor::new(vec![])), home, home).unwrap();
+        assert_eq!(pending_op(home)["tries"], 1);
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        assert_eq!(
+            adapter.calls()[1],
+            FakeOp::SendPrompt(vec![PromptPart::Text("再開".into())])
+        );
+    }
+
+    #[test]
+    fn concurrent_secretary_drains_keep_a_single_waiting_op() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let (adapter, supervisor) = interrupted_thread(home);
+        let mut script = FakeScript::new(NATIVE);
+        script.after_start.push(AgentEvent::TurnStarted {
+            turn_id: "busy".into(),
+        });
+        let busy = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let thread = ThreadId(THREAD.into());
+        let session = event_replay::replay(home, THREAD).unwrap();
+        busy.resume_saved(
+            home,
+            thread,
+            &session,
+            crate::session::PermissionMode::Supervised,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(busy.list()[0].status, SessionStatus::Running);
+        write_inbox(home, &json!({"op": "send", "id": THREAD, "text": "待機"}));
+
+        let lease = fs::File::create(home.join("inbox.lease")).unwrap();
+        lease.lock().unwrap();
+        drain_secretary_batch(None, home, home).unwrap();
+        drain_secretary_batch(Some(&busy), home, home).unwrap();
+        assert!(home.join("inbox.jsonl").exists());
+        assert!(!home.join("inbox.sqlite").exists());
+        drop(lease);
+
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for supervisor in [None, Some(&busy)] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    drain_secretary_batch(supervisor, home, home).unwrap();
+                });
+            }
+            start.wait();
+        });
+        let db = rusqlite::Connection::open(home.join("inbox.sqlite")).unwrap();
+        let count: u32 = db
+            .query_row(
+                "SELECT count(*) FROM ops WHERE body IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(pending_op(home)["tries"].is_null());
+        drop(busy);
+        drain_secretary_batch(Some(&supervisor), home, home).unwrap();
+        assert_eq!(adapter.calls().len(), 2);
+    }
 }

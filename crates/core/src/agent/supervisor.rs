@@ -173,6 +173,21 @@ impl Supervisor {
         self.start_inner(provider, params, HostOs::current(), LaunchId::Reserved(thread), None, None)
     }
 
+    pub fn resume_saved(
+        &self,
+        base: &std::path::Path,
+        thread: ThreadId,
+        session: &crate::session::Session,
+        permission: PermissionMode,
+        options: &super::TurnOptions,
+    ) -> Result<ThreadId, String> {
+        let (params, seq) = crate::event_replay::owned_start_params(
+            base, &thread, session, permission, options, true,
+        )?;
+        let provider = ProviderId(session.agent.runtime_name().into());
+        self.resume_owned(&provider, params, thread, seq).map_err(|error| error.to_string())
+    }
+
     pub fn resume_owned(
         &self,
         provider: &ProviderId,

@@ -25,6 +25,20 @@ pub enum AgentKind {
     Other(String),
 }
 
+impl AgentKind {
+    pub fn runtime_name(&self) -> &str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Grok => "grok",
+            Self::OpenCode => "opencode",
+            Self::Devin => "devin",
+            Self::Other(name) => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
