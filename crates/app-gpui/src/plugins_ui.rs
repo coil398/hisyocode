@@ -235,6 +235,13 @@ impl RootView {
         crate::webview::WebViewHost::schedule(&self.plugins.webview, cx.weak_entity(), window, cx);
     }
 
+    pub(super) fn focus_webview_parent(
+        &self, reason: crate::webview::FocusReason, window: &gpui::Window, cx: &Context<Self>,
+    ) {
+        self.plugins.webview.borrow_mut().request_parent_focus(reason);
+        crate::webview::WebViewHost::schedule(&self.plugins.webview, cx.weak_entity(), window, cx);
+    }
+
     pub(super) fn leave_plugin(&mut self) {
         self.plugins.selected = None;
         self.plugins.page_editing = None;
@@ -1636,7 +1643,7 @@ impl RootView {
                             move |bounds, window, cx| {
                                 webview
                                     .borrow_mut()
-                                    .place(&canvas_id, &canvas_url, bounds, bg);
+                                    .place(&canvas_id, &canvas_url, bounds, window.viewport_size(), bg);
                                 crate::webview::WebViewHost::schedule(&webview, root, window, cx);
                             },
                             |_, (), _, _| {},
@@ -2479,6 +2486,53 @@ mod tests {
     fn draw_webview_frame(cx: &mut gpui::VisualTestContext) {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn webview_returns_focus_after_gpui_mouse_down_hide_and_composer_focus(cx: &mut gpui::TestAppContext) {
+        use crate::webview::FocusReason;
+
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        view.update(cx, |root, cx| {
+            root.dispatch("plugin.toggle:muse").unwrap();
+            root.dispatch("plugin.select:muse").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        assert!(view.read_with(cx, |root, _| root.plugins.webview.borrow().is_visible()));
+        cx.simulate_mouse_down(gpui::point(px(5.), px(120.)), gpui::MouseButton::Middle, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |root, _| {
+            let host = root.plugins.webview.borrow();
+            host.is_visible() && host.last_focus_reason() == Some(FocusReason::MouseDown)
+        }));
+
+        view.update(cx, |root, cx| {
+            root.handle_key("ctrl-n").unwrap();
+            assert_eq!(root.plugins.webview.borrow().pending_focus_reason(), Some(FocusReason::Hidden));
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        assert!(view.read_with(cx, |root, _| {
+            let host = root.plugins.webview.borrow();
+            root.new_thread.open && host.has_view("muse") && !host.is_visible()
+                && host.last_focus_reason() == Some(FocusReason::Hidden)
+        }));
+
+        cx.update(|window, cx| {
+            view.update(cx, |root, cx| {
+                window.blur();
+                root.sync_text_input(window, cx);
+                root.ensure_focus(cx).focus(window);
+                root.sync_text_input(window, cx);
+                let host = root.plugins.webview.borrow();
+                assert_eq!(host.pending_focus_reason(), Some(FocusReason::TextInput));
+                assert_eq!(host.last_focus_reason(), Some(FocusReason::Hidden));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |root, _| root.plugins.webview.borrow().last_focus_reason()),
+            Some(FocusReason::TextInput));
     }
 
     #[gpui::test]

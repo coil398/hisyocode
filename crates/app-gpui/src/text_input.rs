@@ -14,6 +14,7 @@ use gpui::{
 
 use super::{Focus, LinkItem, RootView, Theme};
 use super::link_menu::MenuTarget;
+use crate::webview::FocusReason;
 use hisyocode_core::threads::ThreadKey;
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
@@ -1379,6 +1380,9 @@ impl RootView {
             _ => None,
         };
         let filter_changed = self.text_input.filter.as_deref() != filter;
+        if target.is_some() && (self.text_input.target != target || filter_changed) {
+            self.focus_webview_parent(FocusReason::TextInput, window, cx);
+        }
         if self.text_input.composition_ended.is_some_and(|end| {
             !active || Some(end.field) != target || end.focus != self.focus || filter_changed
         }) {
@@ -1994,6 +1998,16 @@ impl RootView {
     pub(super) fn text_mouse_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         canvas(|_, _, _| (), move |_, (), window, _| {
+            if crate::webview::WebViewHost::supports_embedded() || cfg!(test) {
+                let root = entity.downgrade();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = root.update(cx, |root, cx| {
+                            root.focus_webview_parent(FocusReason::MouseDown, window, cx);
+                        });
+                    }
+                });
+            }
             let moving = entity.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture

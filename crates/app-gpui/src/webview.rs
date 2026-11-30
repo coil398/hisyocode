@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{px, App, Bounds, Pixels, Task, WeakEntity, Window};
+use gpui::{px, App, Bounds, Pixels, Point, Size, Task, WeakEntity, Window};
 use hisyocode_core::{dlog, sidebar_plugins};
 
 use crate::root::{unread::WebActivity, RootView};
@@ -67,11 +67,30 @@ struct InsertText {
     selection_revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusReason {
+    Hidden,
+    MouseDown,
+    TextInput,
+}
+
+impl FocusReason {
+    #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "webview_hidden",
+            Self::MouseDown => "gpui_mouse_down",
+            Self::TextInput => "gpui_text_input",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     placement: Option<Placement>,
     commands: Vec<(String, Command)>,
     inserts: Vec<InsertText>,
+    focus_parent: Option<FocusReason>,
     dirty: bool,
     scheduled: bool,
 }
@@ -79,6 +98,11 @@ struct Pending {
 impl Pending {
     fn place(&mut self, placement: Option<Placement>) {
         if self.placement != placement {
+            if self.placement.as_ref().is_some_and(|old| {
+                placement.as_ref().is_none_or(|new| old.id != new.id)
+            }) {
+                self.focus_parent = Some(FocusReason::Hidden);
+            }
             self.placement = placement;
             self.dirty = true;
         }
@@ -121,6 +145,8 @@ struct PluginWebView {
     last_drop_pos: Option<(f64, f64)>,
     #[cfg(test)]
     stub_no_input: bool,
+    #[cfg(all(windows, not(test)))]
+    container: windows_sys::Win32::Foundation::HWND,
 }
 
 #[derive(Default)]
@@ -131,6 +157,8 @@ struct WebViews {
     context: Option<wry::WebContext>,
     #[cfg(all(windows, not(test)))]
     clipped_hwnd: Option<isize>,
+    #[cfg(test)]
+    last_focus_reason: Option<FocusReason>,
 }
 
 #[derive(Default)]
@@ -207,9 +235,12 @@ impl WebViewHost {
             .is_some_and(|views| views.views.contains_key(id))
     }
 
-    pub(crate) fn place(&mut self, id: &str, url: &str, bounds: Bounds<Pixels>, bg_color: u32) {
+    pub(crate) fn place(
+        &mut self, id: &str, url: &str, bounds: Bounds<Pixels>, viewport: Size<Pixels>, bg_color: u32,
+    ) {
+        let viewport = Bounds::new(Point::default(), viewport);
         self.pending.place(
-            (bounds.size.width > px(1.) && bounds.size.height > px(1.)).then(|| Placement {
+            (bounds.size.width > px(1.) && bounds.size.height > px(1.) && bounds.intersects(&viewport)).then(|| Placement {
                 id: id.to_owned(),
                 url: url.to_owned(),
                 bounds: WebBounds::from_gpui(bounds),
@@ -220,6 +251,26 @@ impl WebViewHost {
 
     pub(crate) fn hide_all(&mut self) {
         self.pending.place(None);
+    }
+
+    pub(crate) fn request_parent_focus(&mut self, reason: FocusReason) {
+        if (Self::supports_embedded() || cfg!(test))
+            && (self.pending.placement.is_some() || self.pending.scheduled
+                || self.views.as_ref().is_some_and(|views| !views.views.is_empty()))
+        {
+            self.pending.focus_parent.get_or_insert(reason);
+            self.pending.dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_focus_reason(&self) -> Option<FocusReason> {
+        self.pending.focus_parent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_focus_reason(&self) -> Option<FocusReason> {
+        self.views.as_ref()?.last_focus_reason
     }
 
     pub(crate) fn navigate(&mut self, id: &str, url: &str) {
@@ -329,7 +380,7 @@ impl WebViewHost {
                 let Some(host) = host.upgrade() else {
                     return;
                 };
-                let (mut views, placement, commands, inserts, data_dir, errors) = {
+                let (mut views, placement, commands, inserts, focus_parent, data_dir, errors) = {
                     let mut host = host.borrow_mut();
                     if host.stopped {
                         return;
@@ -340,6 +391,7 @@ impl WebViewHost {
                         host.pending.placement.clone(),
                         std::mem::take(&mut host.pending.commands),
                         std::mem::take(&mut host.pending.inserts),
+                        host.pending.focus_parent.take(),
                         host.data_dir.clone(),
                         host.errors.clone(),
                     )
@@ -362,6 +414,24 @@ impl WebViewHost {
                     }
                     parent
                 });
+
+                if let Some(reason) = focus_parent {
+                    // SetFocus and makeFirstResponder can dispatch native callbacks synchronously.
+                    if let Ok(parent) = window.update(&mut app, |_, window, _| native_parent(window)) {
+                        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+                        match parent.as_ref().map_err(ToString::to_string).and_then(|p| p.focus()) {
+                            Ok(true) => dlog::kv("webview.focus_parent", &[("reason", reason.as_str())]),
+                            Ok(false) => {}
+                            Err(error) => dlog::kv("webview.focus_parent", &[
+                                ("reason", reason.as_str()), ("error", &error),
+                            ]),
+                        }
+                        #[cfg(test)]
+                        { views.last_focus_reason = Some(reason); }
+                        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
+                        let _ = (parent, reason);
+                    }
+                }
 
                 let insert_results: Vec<_> = inserts
                     .into_iter()
@@ -471,6 +541,12 @@ impl WebViews {
             let Some(parent) = current_parent(placement) else {
                 return;
             };
+            // wry activates the app when building a WKWebView. Wait for a key window.
+            #[cfg(all(target_os = "macos", not(test)))]
+            if parent.as_ref().is_ok_and(|parent| !parent.window.isKeyWindow()) {
+                host.borrow_mut().hide_all();
+                return;
+            }
             let (url, nav_updates) = {
                 let host = host.borrow();
                 (
@@ -564,11 +640,24 @@ impl WebViews {
                 })
                 .build_as_child(handle)
                 .map_err(|error| ("build", error.to_string(), "ブラウザを起動できない"))?;
+            #[cfg(windows)]
+            let container = {
+                let mut hwnd = Default::default();
+                // wry builds WebView2 inside its own child HWND. Keep it input-disabled while hidden.
+                unsafe {
+                    wry::WebViewExtWindows::controller(&native).ParentWindow(&mut hwnd)
+                        .map_err(|error| ("parent", error.to_string(), "ブラウザを起動できない"))?;
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd.0, 0);
+                }
+                hwnd.0
+            };
             Ok(PluginWebView {
                 visible: false,
                 bounds: placement.bounds,
                 unread,
                 native,
+                #[cfg(windows)]
+                container,
             })
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
@@ -635,6 +724,10 @@ impl PluginWebView {
             self.native
                 .set_visible(visible)
                 .map_err(|error| error.to_string())?;
+            #[cfg(all(windows, not(test)))]
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.container, visible.into());
+            }
             self.visible = visible;
         }
         Ok(())
@@ -701,9 +794,53 @@ type NativeParent = Result<ParentHandle, raw_window_handle::HandleError>;
 struct ParentHandle {
     raw: raw_window_handle::RawWindowHandle,
     #[cfg(target_os = "macos")]
-    _view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    view: objc2::rc::Retained<objc2_app_kit::NSView>,
     #[cfg(target_os = "macos")]
-    _window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+impl ParentHandle {
+    #[cfg(windows)]
+    fn focus(&self) -> Result<bool, String> {
+        use raw_window_handle::RawWindowHandle;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let RawWindowHandle::Win32(handle) = self.raw else {
+            return Err("expected a Win32 window".into());
+        };
+        let hwnd = handle.hwnd.get() as HWND;
+        unsafe {
+            if GetForegroundWindow() != hwnd || GetFocus() == hwnd {
+                return Ok(false);
+            }
+            // Verify the new focus directly. SetFocus returns the previous HWND.
+            SetFocus(hwnd);
+            if GetFocus() == hwnd {
+                Ok(true)
+            } else {
+                Err("SetFocus did not focus the GPUI window".into())
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn focus(&self) -> Result<bool, String> {
+        let view: &objc2_app_kit::NSResponder = &self.view;
+        let is_focused = || self.window.firstResponder().as_deref().is_some_and(|responder| {
+            std::ptr::eq(responder, view)
+        });
+        if is_focused() {
+            return Ok(false);
+        }
+        if self.window.makeFirstResponder(Some(view)) && is_focused() {
+            Ok(true)
+        } else {
+            Err("makeFirstResponder did not focus the GPUI view".into())
+        }
+    }
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
@@ -724,8 +861,8 @@ fn native_parent(window: &Window) -> NativeParent {
         let window = view.window().ok_or(HandleError::Unavailable)?;
         Ok(ParentHandle {
             raw,
-            _view: view,
-            _window: window,
+            view,
+            window,
         })
     }
 }
@@ -826,6 +963,31 @@ const INSERT_SCRIPT: &str = include_str!("web_insert.js");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webview_placement_queues_focus_return_only_when_leaving_a_page() {
+        let mut host = WebViewHost::default();
+        let bounds = Bounds::new(Point::default(), gpui::size(px(200.), px(100.)));
+        let viewport = gpui::size(px(400.), px(300.));
+        host.place("muse", "https://muse.ai", bounds, viewport, 0);
+        assert_eq!(host.pending_focus_reason(), None);
+
+        let moved = Bounds::new(gpui::point(px(30.), px(20.)), bounds.size);
+        host.place("muse", "https://muse.ai", moved, viewport, 0);
+        host.navigate("muse", "https://muse.ai/inbox");
+        assert_eq!(host.pending_focus_reason(), None);
+
+        host.place("grok", "https://grok.com", moved, viewport, 0);
+        assert_eq!(host.pending.focus_parent.take(), Some(FocusReason::Hidden));
+
+        let offscreen = Bounds::new(gpui::point(viewport.width, px(0.)), bounds.size);
+        host.place("grok", "https://grok.com", offscreen, viewport, 0);
+        assert!(host.pending.placement.is_none());
+        assert_eq!(host.pending.focus_parent.take(), Some(FocusReason::Hidden));
+
+        host.hide_all();
+        assert_eq!(host.pending_focus_reason(), None);
+    }
 
     #[test]
     fn parse_insert_outcome_accepts_json_or_plain_tokens() {
