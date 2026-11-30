@@ -328,6 +328,8 @@ fn consent_page(info: AuthPage) -> Reply {
             info.id
         ),
     )
+    // Preserve the form POST's Origin while keeping the authorize query out of Referer.
+    .header("Referrer-Policy", "strict-origin")
 }
 
 fn escape(text: &str) -> String {
@@ -450,9 +452,15 @@ impl Reply {
         let mut headers = vec![
             ("Cache-Control", "no-store"),
             ("Pragma", "no-cache"),
-            ("Referrer-Policy", "no-referrer"),
             ("X-Content-Type-Options", "nosniff"),
         ];
+        if !self
+            .headers
+            .iter()
+            .any(|(key, _)| *key == "Referrer-Policy")
+        {
+            headers.push(("Referrer-Policy", "no-referrer"));
+        }
         headers.extend(
             self.headers
                 .iter()
@@ -490,6 +498,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{
         io::{Read, Write},
+        net::{Ipv4Addr, TcpListener},
         sync::{
             atomic::{AtomicU64, Ordering},
             Arc,
@@ -497,31 +506,57 @@ mod tests {
         time::{Duration, UNIX_EPOCH},
     };
 
+    enum Listener {
+        Server {
+            _server: Server<OsIssuer, MemoryBackend>,
+        },
+        Wildcard(TcpListener),
+    }
+
     struct Client {
-        _server: Server<OsIssuer, MemoryBackend>,
+        listener: Listener,
         addr: SocketAddr,
+        origin: String,
         auth: Authorization,
         seconds: Arc<AtomicU64>,
     }
 
     impl Client {
         fn start(auth: Authorization, script: FakeScript) -> Self {
+            Self::bind(auth, script, Ipv4Addr::LOCALHOST)
+        }
+
+        fn bind(auth: Authorization, script: FakeScript, ip: Ipv4Addr) -> Self {
             let seconds = Arc::new(AtomicU64::new(1_000_000));
             let clock = Arc::clone(&seconds);
             auth.set_https_origin(Some("https://hisyocode.test.ts.net".into()));
-            let server = Server::bind_with_mcp(
-                "127.0.0.1:0".parse().unwrap(),
-                OsIssuer,
-                MemoryBackend::with_supervisor(Supervisor::new(vec![Arc::new(FakeAdapter::new(
-                    script,
-                ))])),
-                Arc::new(move || UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst))),
-                auth.clone(),
-            )
-            .unwrap();
+            let (listener, port) = if ip.is_unspecified() {
+                // Test the HTTP handler on a wildcard socket without changing the server bind policy.
+                let listener = TcpListener::bind((ip, 0)).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                (Listener::Wildcard(listener), port)
+            } else {
+                let mut server = Server::bind_with_mcp(
+                    SocketAddr::from((ip, 0)),
+                    OsIssuer,
+                    MemoryBackend::with_supervisor(Supervisor::new(vec![Arc::new(
+                        FakeAdapter::new(script),
+                    )])),
+                    Arc::new(move || {
+                        UNIX_EPOCH + Duration::from_secs(clock.load(Ordering::SeqCst))
+                    }),
+                    auth.clone(),
+                )
+                .unwrap();
+                server.listen_on_loopback().unwrap();
+                let port = server.local_addr().port();
+                (Listener::Server { _server: server }, port)
+            };
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             Self {
-                addr: server.local_addr(),
-                _server: server,
+                listener,
+                addr,
+                origin: format!("http://{addr}"),
                 auth,
                 seconds,
             }
@@ -531,8 +566,8 @@ mod tests {
             UNIX_EPOCH + Duration::from_secs(self.seconds.load(Ordering::SeqCst))
         }
 
-        fn origin(&self) -> String {
-            format!("http://{}", self.addr)
+        fn origin(&self) -> &str {
+            &self.origin
         }
 
         fn request(
@@ -547,16 +582,30 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let host = self.addr.to_string();
+            let (_, host) = self.origin.split_once("://").unwrap();
             let host = headers
                 .iter()
                 .find(|(name, _)| *name == "Host")
-                .map_or(host.as_str(), |(_, value)| *value);
+                .map_or(host, |(_, value)| *value);
             write!(stream, "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: {content}\r\nContent-Length: {}\r\n", body.len()).unwrap();
             for (name, value) in headers.iter().filter(|(name, _)| *name != "Host") {
                 write!(stream, "{name}: {value}\r\n").unwrap();
             }
             write!(stream, "\r\n{body}").unwrap();
+            if let Listener::Wildcard(listener) = &self.listener {
+                let (mut socket, peer) = listener.accept().unwrap();
+                let request = http::read_request(&mut socket).unwrap();
+                serve(
+                    &mut socket,
+                    &request,
+                    peer.ip(),
+                    &self.auth,
+                    None,
+                    None,
+                    || self.now(),
+                    || true,
+                );
+            }
             let mut bytes = String::new();
             stream.read_to_string(&mut bytes).unwrap();
             let (headers, body) = bytes.split_once("\r\n\r\n").unwrap();
@@ -677,6 +726,109 @@ mod tests {
             ("resource", &format!("{}/mcp", client.origin())),
         ]);
         client.request("GET", &format!("/oauth/authorize?{query}"), "", "", &[])
+    }
+
+    #[test]
+    fn oauth_browser_consent_preserves_origin_for_each_listener() {
+        let _home = crate::backend::IsolatedHome::new();
+        let mut bind_ips = vec![Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED];
+        bind_ips.extend(
+            hisyocode_core::sys::listen_ips()
+                .into_iter()
+                .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
+                .filter(|ip| {
+                    let [first, second, ..] = ip.octets();
+                    ip.is_private() || (first == 100 && (64..=127).contains(&second))
+                }),
+        );
+        for bind_ip in bind_ips {
+            let mut client =
+                Client::bind(Authorization::memory(), FakeScript::new("native"), bind_ip);
+            let port = client.addr.port();
+            for origin in [
+                format!("http://127.0.0.1:{port}"),
+                format!("http://localhost:{port}"),
+                "https://hisyocode.test.ts.net".into(),
+            ] {
+                client.origin = origin;
+                let redirect = "http://127.0.0.1:17001/callback";
+                let id = registration(&client, "Browser client", redirect);
+                let verifier = "a".repeat(43);
+                let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+                let page = start_consent(&client, &id, redirect, &challenge);
+                page.ok(200);
+                let request = request_id(&page);
+                let consent =
+                    encode(&[("request", request), ("scope", "read"), ("action", "allow")]);
+                let post = |origin| {
+                    client.request(
+                        "POST",
+                        "/oauth/consent",
+                        "application/x-www-form-urlencoded",
+                        &consent,
+                        &[("Origin", origin)],
+                    )
+                };
+                for origin in ["https://foreign.example", "null"] {
+                    assert_eq!(post(origin).ok(403).json()["error"], "invalid_origin");
+                }
+                // A form navigation under no-referrer sends an opaque Origin.
+                let policy = page.headers["referrer-policy"].as_str();
+                let browser_origin = if policy == "no-referrer" {
+                    "null"
+                } else {
+                    client.origin()
+                };
+                let consent = post(browser_origin);
+                assert_eq!(
+                    consent.status,
+                    303,
+                    "bind={bind_ip} origin={} policy={policy} body={}",
+                    client.origin(),
+                    consent.body
+                );
+                assert_eq!(policy, "strict-origin");
+
+                let continuation = &consent.headers["location"];
+                client.request("GET", continuation, "", "", &[]).ok(200);
+                client.auth.decide(request, true, client.now()).unwrap();
+                let callback = client.request("GET", continuation, "", "", &[]);
+                callback.ok(302);
+                assert_eq!(callback.headers["referrer-policy"], "no-referrer");
+                let callback: Fields = Url::parse(&callback.headers["location"])
+                    .unwrap()
+                    .query_pairs()
+                    .into_owned()
+                    .collect();
+                assert_eq!(callback["iss"], client.origin());
+                let tokens = client.form(
+                    "/oauth/token",
+                    &[
+                        ("grant_type", "authorization_code"),
+                        ("client_id", &id),
+                        ("code", &callback["code"]),
+                        ("redirect_uri", redirect),
+                        ("code_verifier", &verifier),
+                        ("resource", &format!("{}/mcp", client.origin())),
+                    ],
+                );
+                assert!(tokens.ok(200).json()["access_token"].is_string());
+            }
+            if !bind_ip.is_loopback() && !bind_ip.is_unspecified() {
+                client.addr = SocketAddr::from((bind_ip, port));
+                client.origin = format!("http://{}", client.addr);
+                let lan = client.request("GET", SERVER_META, "", "", &[]);
+                assert_eq!(lan.ok(404).json()["error"], "https_required");
+                let spoofed = client.request(
+                    "GET",
+                    SERVER_META,
+                    "",
+                    "",
+                    &[("Host", "hisyocode.test.ts.net")],
+                );
+                assert_eq!(spoofed.ok(403).json()["error"], "invalid_origin");
+            }
+        }
     }
 
     #[test]
