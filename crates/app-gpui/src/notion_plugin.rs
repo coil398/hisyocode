@@ -2,7 +2,9 @@ use std::path::Path;
 
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, Context, FontWeight, SharedString};
-use hisyocode_core::notion::{self, RecentPage};
+use hisyocode_core::notion::{
+    self, Error, PageBatch, RecentPage, Task, TaskDatabase, TaskProperty,
+};
 use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
 use hisyocode_core::{dlog, oauth, sys};
 
@@ -35,34 +37,72 @@ struct NotionState {
     client_secret: String,
     token: String,
     pages: Vec<RecentPage>,
-    fetch_failed: bool,
+    next_cursor: Option<String>,
+    section: Section,
+    fetch_error: Option<&'static str>,
+    reconnect: bool,
     fetch_revision: u64,
     pending_fetch: Option<u64>,
     #[cfg(test)]
     opened_url: Option<String>,
 }
 
+#[derive(Default)]
+enum Section {
+    #[default]
+    Pages,
+    Databases(Vec<TaskDatabase>),
+    Properties(TaskDatabase, Vec<TaskProperty>),
+    Tasks(TaskDatabase, TaskProperty, Vec<Task>),
+}
+
 impl NotionState {
-    fn finish_fetch(&mut self, revision: u64, result: Result<Vec<RecentPage>, String>) {
-        if self.pending_fetch == Some(revision) {
-            self.pending_fetch = None;
-            self.fetch_failed = result.is_err();
-            if let Ok(pages) = result {
-                self.pages = pages;
+    fn finish_job<T>(
+        &mut self,
+        revision: u64,
+        failure: &'static str,
+        result: Result<T, Error>,
+        apply: impl FnOnce(&mut Self, T),
+    ) {
+        if self.pending_fetch != Some(revision) {
+            return;
+        }
+        self.pending_fetch = None;
+        match result {
+            Ok(value) => apply(self, value),
+            Err(Error::Reconnect) => {
+                self.reconnect = true;
+                self.pages.clear();
+                self.next_cursor = None;
+                self.section = Section::Pages;
             }
+            Err(_) => self.fetch_error = Some(failure),
         }
     }
 
-    fn page_status(&self) -> Option<&'static str> {
-        if self.fetch_failed {
-            Some("ページを取得できない")
-        } else if self.pending_fetch.is_some() {
-            Some("読み込み中…")
-        } else if self.pages.is_empty() {
-            Some("ページがない")
-        } else {
-            None
+    fn apply_pages(&mut self, batch: PageBatch, append: bool) {
+        if !append {
+            self.pages.clear();
         }
+        for page in batch.pages {
+            if !self.pages.iter().any(|existing| existing.id == page.id) {
+                self.pages.push(page);
+            }
+        }
+        self.next_cursor = batch.next_cursor;
+    }
+
+    fn fetch_status(&self) -> Option<&'static str> {
+        if self.pending_fetch.is_some() {
+            return Some("読み込み中…");
+        }
+        self.fetch_error.or(match &self.section {
+            Section::Pages if self.pages.is_empty() => Some("ページがない"),
+            Section::Databases(databases) if databases.is_empty() => Some("データベースがない"),
+            Section::Properties(_, properties) if properties.is_empty() => Some("状態の項目がない"),
+            Section::Tasks(_, _, tasks) if tasks.is_empty() => Some("未完了タスクはない"),
+            _ => None,
+        })
     }
 }
 
@@ -75,7 +115,7 @@ impl NativePlugin for NotionPlugin {
         PluginDescriptor {
             id: ID.into(),
             name: "Notion".into(),
-            description: "Notion の最近のページを表示".into(),
+            description: "Notion のページとタスクを表示".into(),
             kind: PluginKind::Native,
             default_url: None,
             icon: Some(LOGO.id.into()),
@@ -113,7 +153,7 @@ impl NativePlugin for NotionPlugin {
 
     fn toggle(&self, root: &mut RootView) -> Result<(), String> {
         let state = root.plugins.native_state.get_mut::<NotionState>();
-        if state.saving || state.connecting {
+        if state.saving || state.connecting || state.pending_fetch.is_some() {
             return Ok(());
         }
         if state.connected {
@@ -125,10 +165,10 @@ impl NativePlugin for NotionPlugin {
                     let state = root.plugins.native_state.get_mut::<NotionState>();
                     state.saving = false;
                     result?;
-                    state.connected = false;
-                    state.pages.clear();
-                    state.fetch_failed = false;
-                    state.pending_fetch = None;
+                    *state = NotionState {
+                        fetch_revision: state.fetch_revision,
+                        ..NotionState::default()
+                    };
                     Ok(())
                 },
             );
@@ -196,37 +236,46 @@ impl NativePlugin for NotionPlugin {
                             },
                         )),
                     )
-                    .child(
-                        icon_button(
-                            "notion-sidebar-refresh",
-                            Icon::RefreshCw,
-                            "Notion を更新",
-                            ButtonVariant::Ghost,
-                            false,
-                            state.pending_fetch.is_none(),
-                            theme,
-                        )
-                        .size(px(22.))
-                        .on_click(cx.listener(
-                            |root, _: &ClickEvent, _, cx| {
-                                refresh(root);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            )
-            .when(open, |group| {
-                group
-                    .when_some(state.page_status(), |group, status| {
-                        group.child(
-                            hint(status, theme)
-                                .min_w_0()
-                                .truncate()
-                                .px_2()
-                                .debug_selector(|| "notion-page-status".into()),
+                    .when(state.reconnect, |header| {
+                        header.child(
+                            sidebar_button(
+                                "notion-reconnect",
+                                "再接続".into(),
+                                !state.connecting && !state.saving,
+                                theme,
+                            )
+                            .debug_selector(|| "notion-reconnect".into())
+                            .on_click(cx.listener(
+                                |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.dispatch("plugins.openSettings").err();
+                                    cx.notify();
+                                },
+                            )),
                         )
                     })
-                    .children(state.pages.iter().map(|page| render_page(page, theme, cx)))
+                    .when(!state.reconnect, |header| {
+                        header.child(
+                            icon_button(
+                                "notion-sidebar-refresh",
+                                Icon::RefreshCw,
+                                "Notion を更新",
+                                ButtonVariant::Ghost,
+                                false,
+                                state.pending_fetch.is_none(),
+                                theme,
+                            )
+                            .size(px(22.))
+                            .on_click(cx.listener(
+                                |root, _: &ClickEvent, _, cx| {
+                                    refresh(root);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .when(open && !state.reconnect, |group| {
+                group.child(render_content(state, theme, cx))
             })
             .into_any_element()
     }
@@ -263,7 +312,15 @@ impl NativePlugin for NotionPlugin {
 
         if saving {
             card = card.child(title);
-        } else if connected {
+        } else if connecting {
+            card = card.child(setting_row(
+                title,
+                "接続中",
+                control_button("notion-cancel", "中止", false, theme)
+                    .on_click(|_, _, _| oauth::cancel_listen()),
+                theme,
+            ));
+        } else if connected && !state.is_some_and(|state| state.reconnect) {
             card = card.child(setting_row(
                 title,
                 "接続済み",
@@ -288,16 +345,18 @@ impl NativePlugin for NotionPlugin {
                     ),
                 theme,
             ));
-        } else if connecting {
-            card = card.child(setting_row(
-                title,
-                "接続中",
-                control_button("notion-cancel", "中止", false, theme)
-                    .on_click(|_, _, _| oauth::cancel_listen()),
-                theme,
-            ));
         } else {
             card = card.child(title).child(render_setup(root, theme, cx));
+            if connected {
+                card = card.child(
+                    control_button("notion-disconnect", "切断", false, theme).on_click(
+                        cx.listener(|root, _: &ClickEvent, _, cx| {
+                            root.last_error = NotionPlugin.toggle(root).err();
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
         }
         card.into_any_element()
     }
@@ -383,6 +442,8 @@ fn end_editing(root: &mut RootView) {
 fn connected(root: &mut RootView) {
     let state = root.plugins.native_state.get_mut::<NotionState>();
     state.connected = true;
+    state.reconnect = false;
+    state.section = Section::Pages;
     state.token.clear();
     state.client_secret.clear();
     root.mark_plugin_visible(ID);
@@ -391,7 +452,7 @@ fn connected(root: &mut RootView) {
 
 fn connect(root: &mut RootView) {
     let state = root.plugins.native_state.get_mut::<NotionState>();
-    if state.connecting {
+    if state.connecting || state.saving || state.pending_fetch.is_some() {
         return;
     }
     state.connecting = true;
@@ -431,29 +492,279 @@ fn connect(root: &mut RootView) {
 
 fn refresh(root: &mut RootView) {
     let state = root.plugins.native_state.get_mut::<NotionState>();
-    if !state.connected || state.saving || state.pending_fetch.is_some() {
+    match &state.section {
+        Section::Pages => fetch_pages(root, None),
+        Section::Databases(_) => fetch_databases(root),
+        Section::Properties(database, _) => {
+            let database = database.clone();
+            select_database(root, database);
+        }
+        Section::Tasks(database, property, _) => {
+            let (database, property) = (database.clone(), property.clone());
+            fetch_tasks(root, database, property);
+        }
+    }
+}
+
+fn run_job<T: Send + 'static>(
+    root: &mut RootView,
+    name: &'static str,
+    failure: &'static str,
+    work: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    apply: impl FnOnce(&mut NotionState, T) + Send + 'static,
+) {
+    let state = root.plugins.native_state.get_mut::<NotionState>();
+    if !state.connected || state.reconnect || state.saving || state.pending_fetch.is_some() {
         return;
     }
     state.fetch_revision += 1;
     let revision = state.fetch_revision;
     state.pending_fetch = Some(revision);
-    state.fetch_failed = false;
+    state.fetch_error = None;
     root.local_jobs.push((
-        "notion.recent_pages",
+        name,
         Box::new(move || {
-            let result = notion::recent_pages(PAGE_LIMIT);
+            let result = work();
             if let Err(error) = &result {
-                dlog::err("notion.recent_pages", error);
+                dlog::err(name, &error.to_string());
             }
             Ok(Box::new(move |root| {
                 root.plugins
                     .native_state
                     .get_mut::<NotionState>()
-                    .finish_fetch(revision, result);
+                    .finish_job(revision, failure, result, apply);
                 Ok(())
             }))
         }),
     ));
+}
+
+fn fetch_pages(root: &mut RootView, cursor: Option<String>) {
+    let append = cursor.is_some();
+    run_job(
+        root,
+        "notion.recent_pages",
+        "ページを取得できない",
+        move || notion::recent_pages(PAGE_LIMIT, cursor.as_deref()),
+        move |state, batch| state.apply_pages(batch, append),
+    );
+}
+
+fn fetch_databases(root: &mut RootView) {
+    run_job(
+        root,
+        "notion.task_databases",
+        "データベースを取得できない",
+        notion::task_databases,
+        |state, databases| state.section = Section::Databases(databases),
+    );
+}
+
+fn select_database(root: &mut RootView, database: TaskDatabase) {
+    run_job(
+        root,
+        "notion.task_properties",
+        "状態の項目を取得できない",
+        move || {
+            let mut properties = notion::task_properties(&database)?;
+            if properties.len() == 1 {
+                let property = properties.remove(0);
+                let tasks = notion::open_tasks(&database, &property)?;
+                Ok(Section::Tasks(database, property, tasks))
+            } else {
+                Ok(Section::Properties(database, properties))
+            }
+        },
+        |state, section| state.section = section,
+    );
+}
+
+fn fetch_tasks(root: &mut RootView, database: TaskDatabase, property: TaskProperty) {
+    run_job(
+        root,
+        "notion.open_tasks",
+        "タスクを取得できない",
+        move || {
+            let tasks = notion::open_tasks(&database, &property)?;
+            Ok(Section::Tasks(database, property, tasks))
+        },
+        |state, section| state.section = section,
+    );
+}
+
+fn complete_task(root: &mut RootView, task_id: String, property: TaskProperty) {
+    run_job(
+        root,
+        "notion.complete_task",
+        "タスクを完了にできない",
+        move || {
+            notion::complete_task(&task_id, &property)?;
+            Ok(task_id)
+        },
+        |state, completed| {
+            if let Section::Tasks(_, _, tasks) = &mut state.section {
+                tasks.retain(|task| task.id != completed);
+            }
+        },
+    );
+}
+
+fn sidebar_button(
+    id: impl Into<gpui::ElementId>,
+    label: String,
+    enabled: bool,
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    button_shell(id, ButtonVariant::Ghost, false, enabled, theme)
+        .min_w_0()
+        .h(CONTROL_SM_H)
+        .justify_start()
+        .px_2()
+        .text_size(TEXT_XS)
+        .child(single_line(label))
+}
+
+fn render_content(state: &NotionState, theme: Theme, cx: &mut Context<RootView>) -> gpui::Div {
+    let idle = state.pending_fetch.is_none() && !state.saving;
+    let pages = matches!(state.section, Section::Pages);
+    let content = div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(
+                    sidebar_button(
+                        "notion-section",
+                        if pages { "タスク" } else { "ページ" }.into(),
+                        idle,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |root, _: &ClickEvent, _, cx| {
+                            if pages {
+                                fetch_databases(root);
+                            } else {
+                                let state = root.plugins.native_state.get_mut::<NotionState>();
+                                if state.pending_fetch.is_none() {
+                                    state.section = Section::Pages;
+                                    state.fetch_error = None;
+                                    if state.pages.is_empty() {
+                                        fetch_pages(root, None);
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+                .when(
+                    matches!(state.section, Section::Properties(..) | Section::Tasks(..)),
+                    |row| {
+                        row.child(
+                            sidebar_button("notion-databases", "データベース".into(), idle, theme)
+                                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                                    fetch_databases(root);
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                ),
+        )
+        .when_some(state.fetch_status(), |group, status| {
+            group.child(
+                hint(status, theme)
+                    .min_w_0()
+                    .truncate()
+                    .px_2()
+                    .debug_selector(|| "notion-page-status".into()),
+            )
+        });
+    match &state.section {
+        Section::Pages => content
+            .children(state.pages.iter().map(|page| render_page(page, theme, cx)))
+            .when_some(state.next_cursor.clone(), |group, cursor| {
+                group.child(
+                    sidebar_button("notion-more-pages", "もっと見る".into(), idle, theme)
+                        .debug_selector(|| "notion-more-pages".into())
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            fetch_pages(root, Some(cursor.clone()));
+                            cx.notify();
+                        })),
+                )
+            }),
+        Section::Databases(databases) => content.children(databases.iter().map(|database| {
+            let label = notion_title(&database.title);
+            let database = database.clone();
+            sidebar_button(
+                SharedString::from(format!("notion-db-{}", database.id)),
+                label,
+                idle,
+                theme,
+            )
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                select_database(root, database.clone());
+                cx.notify();
+            }))
+        })),
+        Section::Properties(database, properties) => content
+            .child(hint(notion_title(&database.title), theme).px_2().truncate())
+            .children(properties.iter().enumerate().map(|(index, property)| {
+                let (database, property) = (database.clone(), property.clone());
+                sidebar_button(
+                    SharedString::from(format!("notion-property-{index}")),
+                    property.name.clone(),
+                    idle,
+                    theme,
+                )
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    fetch_tasks(root, database.clone(), property.clone());
+                    cx.notify();
+                }))
+            })),
+        Section::Tasks(database, property, tasks) => content
+            .child(hint(notion_title(&database.title), theme).px_2().truncate())
+            .children(tasks.iter().map(|task| {
+                let (id, property) = (task.id.clone(), property.clone());
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(TEXT_XS)
+                            .child(single_line(notion_title(&task.title))),
+                    )
+                    .child(
+                        sidebar_button(
+                            SharedString::from(format!("notion-complete-{id}")),
+                            "完了".into(),
+                            idle,
+                            theme,
+                        )
+                        .flex_shrink_0()
+                        .on_click(cx.listener(
+                            move |root, _: &ClickEvent, _, cx| {
+                                complete_task(root, id.clone(), property.clone());
+                                cx.notify();
+                            },
+                        )),
+                    )
+            })),
+    }
+}
+
+fn notion_title(title: &str) -> String {
+    if title.is_empty() {
+        "無題".into()
+    } else {
+        title.into()
+    }
 }
 
 fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gpui::Div {
@@ -518,7 +829,7 @@ fn render_setup(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> gp
             "",
             control_button("notion-connect", "接続", true, theme).on_click(cx.listener(
                 |root, _: &ClickEvent, _, cx| {
-                    root.last_error = NotionPlugin.toggle(root).err();
+                    connect(root);
                     cx.notify();
                 },
             )),
@@ -583,28 +894,15 @@ fn render_page(
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<gpui::Div> {
     let id = format!("notion-page-{}", page.id);
-    let title = if page.title.is_empty() {
-        "無題"
-    } else {
-        &page.title
-    };
     let url = page.url.clone();
-    button_shell(
+    sidebar_button(
         SharedString::from(id.clone()),
-        ButtonVariant::Ghost,
-        false,
+        notion_title(&page.title),
         true,
         theme,
     )
     .debug_selector(move || id.clone())
     .w_full()
-    .min_w_0()
-    .h(CONTROL_SM_H)
-    .justify_start()
-    .px_2()
-    .py_1()
-    .text_size(TEXT_XS)
-    .child(single_line(title.to_owned()))
     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
         #[cfg(not(test))]
         {
@@ -722,8 +1020,13 @@ mod tests {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.connected = true;
             state.pending_fetch = Some(2);
-            state.finish_fetch(1, Err("old request".into()));
-            assert_eq!(state.page_status(), Some("読み込み中…"));
+            state.finish_job(
+                1,
+                "ページを取得できない",
+                Err("old request".into()),
+                |_, ()| (),
+            );
+            assert_eq!(state.fetch_status(), Some("読み込み中…"));
             cx.notify();
         });
         cx.update(draw_for_bounds);
@@ -731,8 +1034,13 @@ mod tests {
 
         view.update(cx, |root, cx| {
             let state = root.plugins.native_state.get_mut::<NotionState>();
-            state.finish_fetch(2, Err("fixture request failed".into()));
-            assert_eq!(state.page_status(), Some("ページを取得できない"));
+            state.finish_job(
+                2,
+                "ページを取得できない",
+                Err("fixture request failed".into()),
+                |_, ()| (),
+            );
+            assert_eq!(state.fetch_status(), Some("ページを取得できない"));
             cx.notify();
         });
         cx.update(draw_for_bounds);
@@ -741,22 +1049,55 @@ mod tests {
         view.update(cx, |root, cx| {
             let state = root.plugins.native_state.get_mut::<NotionState>();
             state.pending_fetch = Some(3);
-            state.finish_fetch(3, Ok(Vec::new()));
-            assert_eq!(state.page_status(), Some("ページがない"));
-            state.pending_fetch = Some(4);
-            state.finish_fetch(
-                4,
-                Ok(vec![RecentPage {
-                    id: "recovered".into(),
-                    title: "議事録".into(),
-                    url: "https://www.notion.so/recovered".into(),
-                    last_edited: "2026-11-30T00:00:00Z".into(),
-                }]),
+            state.fetch_error = None;
+            state.finish_job(
+                3,
+                "ページを取得できない",
+                Ok(PageBatch {
+                    pages: Vec::new(),
+                    next_cursor: None,
+                }),
+                |state, batch| state.apply_pages(batch, false),
             );
-            assert_eq!(state.page_status(), None);
+            assert_eq!(state.fetch_status(), Some("ページがない"));
+            state.pending_fetch = Some(4);
+            state.finish_job(
+                4,
+                "ページを取得できない",
+                Ok(PageBatch {
+                    pages: vec![RecentPage {
+                        id: "recovered".into(),
+                        title: "議事録".into(),
+                        url: "https://www.notion.so/recovered".into(),
+                        last_edited: "2026-11-30T00:00:00Z".into(),
+                    }],
+                    next_cursor: Some("next".into()),
+                }),
+                |state, batch| state.apply_pages(batch, false),
+            );
+            assert_eq!(state.fetch_status(), None);
             cx.notify();
         });
         cx.update(draw_for_bounds);
         assert!(cx.debug_bounds("notion-page-recovered").is_some());
+        assert!(cx.debug_bounds("notion-more-pages").is_some());
+    }
+
+    #[gpui::test]
+    fn revoked_connection_opens_notion_settings_from_sidebar(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = setup(cx);
+        view.update(cx, |root, cx| {
+            let state = root.plugins.native_state.get_mut::<NotionState>();
+            state.connected = true;
+            state.pending_fetch = Some(1);
+            state.finish_job(1, "ページを取得できない", Err(Error::Reconnect), |_, ()| ());
+            cx.notify();
+        });
+        cx.update(draw_for_bounds);
+        let reconnect = cx.debug_bounds("notion-reconnect").unwrap();
+        cx.simulate_click(reconnect.center(), gpui::Modifiers::default());
+        cx.update(draw_for_bounds);
+        assert!(cx.debug_bounds("notion-connect").is_some());
+        assert!(cx.debug_bounds("notion-save-token").is_some());
     }
 }
