@@ -361,4 +361,46 @@ mod tests {
         assert!(body.contains("hello"), "{body}");
         assert!(body.contains("18 96"), "{body}");
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_unix_pty_runs_in_utf8_path_and_reports_exit_code() {
+        use crate::agent::location::Location;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("日本語 space");
+        std::fs::create_dir(&cwd).unwrap();
+        let choice = ShellChoice {
+            id: "sh".into(),
+            label: "sh".into(),
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "test -t 0 && test -t 1 || exit 21; pwd; printf 'PTY日本語\\n'; read -r line; stty size; exit 7".into(),
+            ],
+            location: Location::Native,
+        };
+        let mut term = Terminal::new("macos-pty-test", Some(cwd.clone()));
+        term.start(&choice, HostOs::Unix).unwrap();
+        term.resize(111, 31).unwrap();
+        term.write(b"go\n").unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut body = String::new();
+        let mut exit_code = None;
+        while std::time::Instant::now() < deadline {
+            term.poll().unwrap();
+            body = term.snapshot().lines.join("\n");
+            exit_code = term.exit_code().unwrap();
+            if exit_code.is_some() && body.contains("PTY日本語") && body.contains("31 111") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(body.contains(cwd.to_str().unwrap()), "{body}");
+        assert!(body.contains("PTY日本語"), "{body}");
+        assert!(body.contains("31 111"), "{body}");
+        assert_eq!(exit_code, Some(7));
+    }
 }
