@@ -61,11 +61,13 @@ pub(crate) fn native_plugin(id: &str) -> Option<&'static dyn NativePlugin> {
 
 pub(crate) fn builtins() -> &'static [PluginDescriptor] {
     static BUILTINS: LazyLock<Vec<PluginDescriptor>> = LazyLock::new(|| {
-        NATIVE_PLUGINS
+        let mut descriptors: Vec<_> = NATIVE_PLUGINS
             .iter()
             .map(|plugin| plugin.descriptor())
             .chain(sidebar_plugins::builtins())
-            .collect()
+            .collect();
+        descriptors.sort_by_key(|desc| sidebar_plugins::builtin_plugin_order(&desc.id));
+        descriptors
     });
     &BUILTINS
 }

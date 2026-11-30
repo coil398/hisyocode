@@ -1925,9 +1925,9 @@ impl RootView {
             .border_b_1()
             .border_color(rgb(theme.line))
             .child(setting_row(
-                "左サイドバーに表示",
+                "サイドバーにプラグインを出す",
                 "接続中のプラグインを一覧に出す",
-                toggle_switch("plugins-visibility-toggle", "左サイドバーに表示", visible, theme)
+                toggle_switch("plugins-visibility-toggle", "サイドバーにプラグインを出す", visible, theme)
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.dispatch("plugins.toggleVisible").err();
                         cx.notify();
@@ -1980,7 +1980,7 @@ impl RootView {
             .border_b_1()
             .border_color(rgb(theme.line))
             .child(setting_row(
-                "左サイドバーの位置",
+                "プラグインの位置",
                 "ワークスペースの上か下に出す",
                 control,
                 theme,
@@ -2678,6 +2678,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sidebar_builtin_plugins_follow_default_order(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        view.update(cx, |root, _| {
+            for id in &sidebar_plugins::BUILTIN_PLUGIN_ORDER[..6] {
+                root.plugins.config.state_mut(id).enabled = true;
+            }
+        });
+        view.read_with(cx, |root, _| {
+            let ids: Vec<_> = root
+                .visible_sidebar_plugins()
+                .iter()
+                .map(|desc| desc.id.as_str())
+                .collect();
+            assert_eq!(ids, sidebar_plugins::BUILTIN_PLUGIN_ORDER[..6]);
+        });
+    }
+
+    #[gpui::test]
     fn sidebar_plugins_collapse_and_persist(cx: &mut gpui::TestAppContext) {
         let (home, view, cx) = setup_root(cx, Vec::new());
         view.update(cx, |root, cx| {
@@ -2920,14 +2938,29 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
 
         for selector in [
-            "settings-row-plugins-visibility",
-            "settings-row-plugins-position",
             "settings-row-hermes",
+            "settings-row-notion",
             "settings-row-plugin-muse",
             "settings-row-plugin-grok-bot",
+            "settings-row-plugin-chatgpt",
+            "settings-row-plugin-dot",
+            "settings-row-plugin-claude",
+            "settings-row-plugin-gemini",
             "settings-row-plugins-custom",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+
+        view.update(cx, |root, cx| {
+            root.settings.select_page(Page::General);
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        for selector in [
+            "settings-row-plugins-visibility",
+            "settings-row-plugins-position",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector} in General");
         }
 
         view.update(cx, |root, cx| {

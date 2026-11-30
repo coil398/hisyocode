@@ -68,6 +68,17 @@ pub struct PluginDescriptor {
     pub builtin: bool,
 }
 
+pub const BUILTIN_PLUGIN_ORDER: [&str; 8] = [
+    "chatgpt", "claude", "gemini", "grok-bot", "dot", "muse", "hermes", "notion",
+];
+
+pub fn builtin_plugin_order(id: &str) -> usize {
+    BUILTIN_PLUGIN_ORDER
+        .iter()
+        .position(|builtin| *builtin == id)
+        .unwrap_or(BUILTIN_PLUGIN_ORDER.len())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
@@ -100,7 +111,27 @@ impl SidebarPluginsConfig {
 }
 
 pub fn builtins() -> Vec<PluginDescriptor> {
-    vec![
+    let mut descriptors = vec![
+        PluginDescriptor {
+            id: "chatgpt".into(),
+            name: "ChatGPT".into(),
+            description: "ChatGPT のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://chatgpt.com".into()),
+            icon: Some("openai".into()),
+            mcp_client: None,
+            builtin: true,
+        },
+        PluginDescriptor {
+            id: "dot".into(),
+            name: "Dot".into(),
+            description: "OpenAI Dot のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://chatgpt.com/dots".into()),
+            icon: Some("openai".into()),
+            mcp_client: None,
+            builtin: true,
+        },
         PluginDescriptor {
             id: "muse".into(),
             name: "Muse".into(),
@@ -119,16 +150,6 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             default_url: Some("https://grok.com".into()),
             icon: Some("grok".into()),
             mcp_client: Some("grok".into()),
-            builtin: true,
-        },
-        PluginDescriptor {
-            id: "chatgpt".into(),
-            name: "ChatGPT".into(),
-            description: "ChatGPT のブラウザページへ接続".into(),
-            kind: PluginKind::WebPage,
-            default_url: Some("https://chatgpt.com".into()),
-            icon: Some("openai".into()),
-            mcp_client: None,
             builtin: true,
         },
         PluginDescriptor {
@@ -151,7 +172,9 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             mcp_client: None,
             builtin: true,
         },
-    ]
+    ];
+    descriptors.sort_by_key(|desc| builtin_plugin_order(&desc.id));
+    descriptors
 }
 
 pub fn validate_plugin_id(id: &str) -> Result<(), String> {
@@ -432,14 +455,18 @@ mod tests {
     fn builtins_include_web_pages() {
         let list = builtins();
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["muse", "grok-bot", "chatgpt", "claude", "gemini"]);
+        assert_eq!(ids, ["chatgpt", "claude", "gemini", "grok-bot", "dot", "muse"]);
         assert!(list.iter().all(|desc| desc.kind == PluginKind::WebPage));
-        assert_eq!(list[0].default_url.as_deref(), Some("https://muse.ai"));
-        assert_eq!(list[1].default_url.as_deref(), Some("https://grok.com"));
-        assert_eq!(list[2].default_url.as_deref(), Some("https://chatgpt.com"));
-        assert_eq!(list[3].default_url.as_deref(), Some("https://claude.ai"));
-        assert_eq!(list[4].default_url.as_deref(), Some("https://gemini.google.com"));
-        assert!(list[2..].iter().all(|desc| desc.mcp_client.is_none()));
+        assert_eq!(list[0].default_url.as_deref(), Some("https://chatgpt.com"));
+        assert_eq!(list[1].default_url.as_deref(), Some("https://claude.ai"));
+        assert_eq!(list[2].default_url.as_deref(), Some("https://gemini.google.com"));
+        assert_eq!(list[3].default_url.as_deref(), Some("https://grok.com"));
+        assert_eq!(list[4].default_url.as_deref(), Some("https://chatgpt.com/dots"));
+        assert_eq!(list[5].default_url.as_deref(), Some("https://muse.ai"));
+        assert!(list
+            .iter()
+            .filter(|desc| !["grok-bot", "muse"].contains(&desc.id.as_str()))
+            .all(|desc| desc.mcp_client.is_none()));
     }
 
     #[test]
@@ -534,11 +561,12 @@ mod tests {
             ids,
             [
                 "native-demo",
-                "muse",
-                "grok-bot",
                 "chatgpt",
                 "claude",
                 "gemini",
+                "grok-bot",
+                "dot",
+                "muse",
                 "my-tool",
                 "my-tool-2"
             ]
@@ -553,11 +581,12 @@ mod tests {
             after,
             [
                 "native-demo",
-                "muse",
-                "grok-bot",
                 "chatgpt",
                 "claude",
                 "gemini",
+                "grok-bot",
+                "dot",
+                "muse",
                 "my-tool-2"
             ]
         );

@@ -1087,6 +1087,8 @@ impl Page {
                     Row("color-theme", "カラーセット", ""),
                     Row("text-size", "文字の大きさ", ""),
                     Row("language", "言語", ""),
+                    Row("plugins-visibility", "サイドバーにプラグインを出す", "接続中のプラグインを一覧に出す"),
+                    Row("plugins-position", "プラグインの位置", "ワークスペースの上か下に出す"),
                     Row("settings.toggleResources", "リソース使用量を表示", ""),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
@@ -1123,10 +1125,6 @@ impl Page {
                 ]),
             ],
             Self::Plugins => &[
-                Group::Settings("左サイドバー", &[
-                    Row("plugins-visibility", "左サイドバーに表示", ""),
-                    Row("plugins-position", "表示位置", ""),
-                ]),
                 Group::BuiltinPlugins,
                 Group::Settings("Web プラグイン", &[
                     Row("plugins-custom", "カスタムプラグイン", ""),
@@ -2801,7 +2799,7 @@ mod tests {
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
             (Page::General, &[
-                "theme", "color-theme", "text-size", "language", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
+                "theme", "color-theme", "text-size", "language", "plugins-visibility", "plugins-position", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
                 "features.toggleAutoCompact", "compact-threshold",
@@ -2812,9 +2810,7 @@ mod tests {
             (Page::Providers, &[
                 "provider-status", "provider-versions", "model-visibility", "model-prices",
             ]),
-            (Page::Plugins, &[
-                "plugins-visibility", "plugins-position", "plugins-custom",
-            ]),
+            (Page::Plugins, &["plugins-custom"]),
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),
             (Page::Connection, &[
@@ -2832,13 +2828,21 @@ mod tests {
         for (page, expected_ids) in expected {
             let mut expected_ids = expected_ids.to_vec();
             if *page == Page::Plugins {
-                expected_ids.splice(2..2, plugin_host::builtins().iter().map(|desc| desc.id.as_str()));
+                expected_ids.splice(0..0, plugin_host::builtins().iter().map(|desc| desc.id.as_str()));
             }
             let ids: Vec<_> = page.groups().iter().flat_map(|group| group.rows().map(SettingsRow::id)).collect();
             assert_eq!(ids, expected_ids, "{}", page.title());
             assert!(ids.into_iter().all(|id| all_ids.insert(id)));
         }
         assert_eq!(expected.len(), Page::ALL.len());
+        let builtin_order: Vec<_> = plugin_host::builtins().iter().map(|desc| desc.id.as_str()).collect();
+        assert_eq!(builtin_order, ["chatgpt", "claude", "gemini", "grok-bot", "dot", "muse", "hermes", "notion"]);
+        let general_groups: Vec<_> = Page::General.groups().iter()
+            .map(|group| (group.title(), group.rows().map(SettingsRow::id).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(general_groups[0].0, "表示");
+        assert!(general_groups[0].1.contains(&"plugins-visibility"));
+        assert!(general_groups[0].1.contains(&"plugins-position"));
         let groups: Vec<_> = Page::Connection.groups().iter()
             .map(|group| (group.title(), group.rows().map(SettingsRow::id).collect::<Vec<_>>()))
             .collect();
