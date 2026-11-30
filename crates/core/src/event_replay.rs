@@ -391,6 +391,78 @@ pub(crate) struct UsageStamp {
     pub event_index: usize,
 }
 
+struct CachedTurnUsage {
+    event_index: usize,
+    records: Vec<crate::usage_history::UsageRecord>,
+}
+
+/// In-memory replay for callers that receive a continuous stream in batches.
+pub struct EventReplay {
+    state: ReplayState,
+    usage_stamps: Vec<Option<UsageStamp>>,
+    usage_records: Vec<Option<CachedTurnUsage>>,
+    limits: Option<crate::agent::UsageState>,
+    visible_turns: VisibleTurnIds,
+}
+
+impl EventReplay {
+    pub fn new(thread_id: &str, meta: &ThreadMeta) -> Self {
+        Self {
+            state: ReplayState::new(thread_id, Some(meta)),
+            usage_stamps: Vec::new(),
+            usage_records: Vec::new(),
+            limits: None,
+            visible_turns: VisibleTurnIds::default(),
+        }
+    }
+
+    pub fn append(&mut self, events: &[ThreadEvent]) {
+        for event in events {
+            self.state.apply(event, Some(&mut self.usage_stamps), None);
+            self.visible_turns.apply(&event.event, self.state.session.agent == AgentKind::Claude);
+            crate::usage_history::observe_limits(&mut self.limits, event);
+        }
+    }
+
+    pub fn snapshot(&self, title: Option<&str>) -> Session {
+        let mut session = self.state.header();
+        session.turns.clone_from(&self.state.session.turns);
+        if !self.state.title_from_event {
+            if let Some(title) = title {
+                session.title = Some(title.to_owned());
+            }
+        }
+        session
+    }
+
+    pub fn usage(&mut self) -> crate::usage_history::ThreadUsage {
+        let mut usage = crate::usage_history::ThreadUsage {
+            records: Vec::new(),
+            limits: self.limits.clone(),
+        };
+        self.usage_records.resize_with(self.usage_stamps.len(), || None);
+        // A turn's records change only when replay replaces its usage stamp.
+        for (pos, (stamp, cached)) in self.usage_stamps.iter().zip(&mut self.usage_records).enumerate() {
+            let Some(stamp) = stamp else {
+                *cached = None;
+                continue;
+            };
+            if cached.as_ref().is_none_or(|cached| cached.event_index != stamp.event_index) {
+                *cached = Some(CachedTurnUsage {
+                    event_index: stamp.event_index,
+                    records: stamp.records(&self.state.session.turns[pos]).collect(),
+                });
+            }
+            usage.records.extend(cached.as_ref().unwrap().records.iter().cloned());
+        }
+        usage
+    }
+
+    pub fn latest_turn_id(&self) -> Option<&str> {
+        self.visible_turns.ids.last().map(String::as_str)
+    }
+}
+
 pub(crate) fn replay_events(
     thread_id: &str,
     meta: Option<&ThreadMeta>,
@@ -1566,30 +1638,41 @@ pub fn turn_ids(base: &Path, thread_id: &str) -> Vec<String> {
 }
 
 pub fn visible_turn_ids(records: &[ThreadEvent], claude: bool) -> Vec<String> {
-    let mut ids = Vec::new();
-    let mut explicit = false;
+    let mut turns = VisibleTurnIds::default();
     for record in records {
-        match &record.event {
-            AgentEvent::Started { .. } => explicit = false,
+        turns.apply(&record.event, claude);
+    }
+    turns.ids
+}
+
+#[derive(Default)]
+struct VisibleTurnIds {
+    ids: Vec<String>,
+    explicit: bool,
+}
+
+impl VisibleTurnIds {
+    fn apply(&mut self, event: &AgentEvent, claude: bool) {
+        match event {
+            AgentEvent::Started { .. } => self.explicit = false,
             AgentEvent::TurnStarted { turn_id } => {
-                ids.push(turn_id.clone());
-                explicit = true;
+                self.ids.push(turn_id.clone());
+                self.explicit = true;
             }
             AgentEvent::TurnCompleted { turn_id, .. } => {
-                if claude && !explicit {
-                    ids.push(turn_id.clone());
+                if claude && !self.explicit {
+                    self.ids.push(turn_id.clone());
                 }
-                explicit = false;
+                self.explicit = false;
             }
             AgentEvent::TurnReverted { before_turn_id, .. } => {
-                if let Some(pos) = ids.iter().rposition(|id| id == before_turn_id) {
-                    ids.truncate(pos);
+                if let Some(pos) = self.ids.iter().rposition(|id| id == before_turn_id) {
+                    self.ids.truncate(pos);
                 }
             }
             _ => {}
         }
     }
-    ids
 }
 
 pub fn truncate_before(base: &Path, thread_id: &str, before_turn_id: &str) -> Result<u32, String> {

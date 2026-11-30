@@ -72,7 +72,7 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.interrupt",
     "agent.list",
     "agent.usage",
-    "agent.events",
+    "agent.eventsBatch",
     "threads.events",
     "threads.handoff",
     "search",
@@ -172,7 +172,7 @@ impl<B: Backend> Loopback<B> {
             | "agent.interrupt"
             | "agent.list"
             | "agent.usage"
-            | "agent.events" => {
+            | "agent.eventsBatch" => {
                 crate::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
             }
             "search" => {
@@ -1006,7 +1006,7 @@ mod tests {
                 "agent.interrupt",
                 "agent.list",
                 "agent.usage",
-                "agent.events",
+                "agent.eventsBatch",
                 "threads.events",
                 "threads.handoff",
                 "search",

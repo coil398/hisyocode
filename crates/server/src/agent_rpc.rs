@@ -3,7 +3,7 @@
 //! 既存の `send` / `permit.decide` / `threads.*` は観察型のセッション向け。
 //! こちらは `Supervisor` が起動した子プロセスを操作する。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{
-    AgentError, ApprovalDecision, PromptPart, ProviderId, StartParams, Supervisor, ThreadId,
+    AgentError, ApprovalDecision, EventWindow, PromptPart, ProviderId, StartParams, Supervisor, ThreadId,
     UsageState,
 };
 use hisyocode_core::session::PermissionMode;
@@ -132,12 +132,23 @@ struct AgentSetNameBody {
     name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentEventsBody {
-    pub thread_id: String,
-    #[serde(default)]
+pub struct AgentEventCursor {
+    pub thread_id: ThreadId,
     pub since_seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentEventsBatchBody {
+    threads: Vec<AgentEventCursor>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentEventsResult {
+    Window(EventWindow),
+    Error(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -243,7 +254,7 @@ pub fn dispatch(
         "agent.interrupt" => thread_op(supervisor, id, body, |sup, tid| sup.interrupt(tid)),
         "agent.list" => json_ok(id, supervisor.list()),
         "agent.usage" => usage(supervisor, id),
-        "agent.events" => events(supervisor, id, body),
+        "agent.eventsBatch" => events_batch(supervisor, id, body),
         _ => fail(id, "unknown method"),
     }
 }
@@ -537,16 +548,20 @@ fn thread_op(
     }
 }
 
-fn events(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
-    let incoming = match serde_json::from_value::<AgentEventsBody>(body) {
+fn events_batch(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcResponse {
+    let incoming = match serde_json::from_value::<AgentEventsBatchBody>(body) {
         Ok(incoming) => incoming,
         Err(_) => return fail(id, "invalid request"),
     };
-    let thread_id = ThreadId(incoming.thread_id);
-    match supervisor.events_since(&thread_id, incoming.since_seq) {
-        Ok(window) => json_ok(id, window),
-        Err(err) => fail(id, agent_error(&err)),
-    }
+    let _span = hisyocode_core::dlog::slow("agent.events_batch");
+    let results: HashMap<_, _> = incoming.threads.into_iter().map(|cursor| {
+        let result = match supervisor.events_since(&cursor.thread_id, cursor.since_seq) {
+            Ok(window) => AgentEventsResult::Window(window),
+            Err(err) => AgentEventsResult::Error(agent_error(&err)),
+        };
+        (cursor.thread_id, result)
+    }).collect();
+    json_ok(id, results)
 }
 
 fn usage(supervisor: &Supervisor, id: String) -> RpcResponse {
@@ -779,10 +794,11 @@ mod tests {
         let events = loop {
             let ev = loopback.call(request(
                 "ev",
-                "agent.events",
-                json!({ "threadId": thread_id, "sinceSeq": 0 }),
+                "agent.eventsBatch",
+                json!({ "threads": [{ "threadId": thread_id, "sinceSeq": 0 }] }),
             ));
-            let evs = ev.body.as_ref().unwrap()["events"].as_array().cloned().unwrap_or_default();
+            let evs = ev.body.as_ref().unwrap()[&thread_id]["window"]["events"]
+                .as_array().unwrap().clone();
             if evs.iter().any(|e| e["event"]["type"] == "approval") || Instant::now() >= deadline {
                 break evs;
             }

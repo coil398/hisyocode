@@ -826,17 +826,16 @@ impl Supervisor {
         let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
             what: thread_id.0.clone(),
         })?;
-        let start = seq.max(session.cleared_after);
-        let truncated = session
-            .ring
-            .front()
-            .is_some_and(|event| event.seq > start.saturating_add(1));
-        let events = session
-            .ring
-            .iter()
-            .filter(|event| event.seq > start)
-            .cloned()
-            .collect();
+        let reset = seq > session.seq || (seq != 0 && seq <= session.cleared_after);
+        let start = if reset {
+            session.cleared_after
+        } else {
+            seq.max(session.cleared_after)
+        };
+        let oldest = session.ring.front().map(|event| event.seq);
+        let truncated = reset || oldest.is_some_and(|seq| seq > start.saturating_add(1));
+        let skip = oldest.map_or(0, |seq| start.saturating_add(1).saturating_sub(seq) as usize);
+        let events = session.ring.range(skip..).cloned().collect();
         Ok(EventWindow { events, truncated })
     }
 
@@ -1659,6 +1658,10 @@ mod tests {
         let tail = sup.events_since(&id, oldest).unwrap();
         assert!(!tail.truncated);
         assert_eq!(tail.events.len(), EVENT_RING - 1);
+        let gap = sup.events_since(&id, oldest - 2).unwrap();
+        assert_eq!(gap, from_zero);
+        let future = sup.events_since(&id, from_zero.events.last().unwrap().seq + 1).unwrap();
+        assert_eq!(future, from_zero);
         let seqs: Vec<u64> = from_zero.events.iter().map(|event| event.seq).collect();
         assert_eq!(
             seqs,
@@ -2007,6 +2010,10 @@ mod tests {
         assert!(fake.calls().iter().any(|op| matches!(op, FakeOp::Stop)));
         let window = sup.events_since(&id, 0).unwrap();
         assert!(!window.truncated);
+        let cleared_after = find(&sup.lock().sessions, &id).unwrap().cleared_after;
+        let replacement = sup.events_since(&id, cleared_after).unwrap();
+        assert!(replacement.truncated);
+        assert_eq!(replacement.events, window.events);
         let restarted = after.last().unwrap().seq;
         assert_eq!(window.events.first().unwrap().seq, restarted);
         assert!(restarted > before.last().unwrap().seq);

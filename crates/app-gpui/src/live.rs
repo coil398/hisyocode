@@ -1064,18 +1064,25 @@ impl LivePanel {
 pub(crate) fn pending_approvals(events: &[hisyocode_core::agent::ThreadEvent]) -> Vec<ApprovalRequest> {
     let mut open = BTreeMap::new();
     for item in events {
-        match &item.event {
-            AgentEvent::Approval { request } => {
-                open.insert(&request.id, request);
-            }
-            AgentEvent::ApprovalResolved { approval_id, .. } => {
-                open.remove(approval_id);
-            }
-            AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. } | AgentEvent::Exited { .. } => open.clear(),
-            _ => {}
-        }
+        update_pending_approvals(&mut open, &item.event);
     }
-    open.into_values().cloned().collect()
+    open.into_values().collect()
+}
+
+pub(crate) fn update_pending_approvals(
+    open: &mut BTreeMap<String, ApprovalRequest>,
+    event: &AgentEvent,
+) {
+    match event {
+        AgentEvent::Approval { request } => {
+            open.insert(request.id.clone(), request.clone());
+        }
+        AgentEvent::ApprovalResolved { approval_id, .. } => {
+            open.remove(approval_id);
+        }
+        AgentEvent::Started { .. } | AgentEvent::TurnCompleted { .. } | AgentEvent::Exited { .. } => open.clear(),
+        _ => {}
+    }
 }
 
 fn approval_line(request: &ApprovalRequest) -> String {
