@@ -2225,6 +2225,29 @@ mod tests {
         assert_eq!(root.current_model_label().as_deref(), Some("unknown-model"));
     }
 
+    #[test]
+    fn claude_alias_shows_its_resolved_version_in_the_composer_and_picker_model() {
+        use hisyocode_core::session::{AgentKind, SessionId};
+        let mut session =
+            hisyocode_core::event_replay::session_from_events("h-claude-model", None, &[]);
+        session.id = SessionId("h-claude-model".into());
+        session.agent = AgentKind::Claude;
+        session.model.model = Some("opus".into());
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        let opus = Model {
+            id: "opus".into(),
+            name: "Opus 5.5".into(),
+            resolved_id: Some("claude-opus-5-5".into()),
+            ..Model::default()
+        };
+        catalog(&mut root, "claude", Location::Native, vec![opus.clone()]);
+
+        assert_eq!(root.current_model_label().as_deref(), Some("Opus 5.5"));
+        assert_eq!(opus.display_name(), "Opus 5.5");
+        assert_eq!(root.list.sessions[0].model.model.as_deref(), Some("opus"));
+    }
+
     fn catalog(root: &mut RootView, provider: &str, location: Location, models: Vec<Model>) {
         root.models.entries.push(ModelList {
             provider: provider.into(),

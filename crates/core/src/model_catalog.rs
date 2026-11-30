@@ -279,14 +279,21 @@ fn epoch_ms() -> u64 {
 fn load_cache(home: &Path) -> io::Result<Vec<ModelList>> {
     let dir = home.join(".hisyocode");
     match fs::read(dir.join(CACHE)) {
-        Ok(raw) => serde_json::from_slice(&raw).map_err(io::Error::other),
+        Ok(raw) => {
+            let mut entries: Vec<ModelList> =
+                serde_json::from_slice(&raw).map_err(io::Error::other)?;
+            normalize_claude_names(&mut entries);
+            Ok(entries)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let raw = fs::read(dir.join(CLI_CACHE))?;
-            let mut entries: Vec<ModelList> = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+            let mut entries: Vec<ModelList> =
+                serde_json::from_slice(&raw).map_err(io::Error::other)?;
             entries.retain(|entry| matches!(
                 provider_login::from_name(&entry.provider),
                 Some(ProviderLogin::Claude | ProviderLogin::Codex)
             ));
+            normalize_claude_names(&mut entries);
             Ok(entries)
         }
         Err(error) => Err(error),
@@ -428,6 +435,52 @@ fn finish_catalog(mut models: Vec<Model>) -> ProbeResult<Vec<Model>> {
     Ok(models)
 }
 
+fn claude_display_name(name: &str, id: &str, resolved_id: Option<&str>) -> String {
+    let versioned = resolved_id
+        .and_then(parse_claude_model_version)
+        .or_else(|| parse_claude_model_version(id));
+    let Some((family, major, minor)) = versioned else {
+        return name.to_owned();
+    };
+    let context = id.ends_with("[1m]") || resolved_id.is_some_and(|id| id.ends_with("[1m]"));
+    format!(
+        "{family} {major}.{minor}{}",
+        if context { " (1M)" } else { "" }
+    )
+}
+
+fn parse_claude_model_version(id: &str) -> Option<(&'static str, &str, &str)> {
+    let id = id.strip_suffix("[1m]").unwrap_or(id);
+    let rest = id.strip_prefix("claude-")?;
+    for (slug, family) in [
+        ("opus", "Opus"),
+        ("fable", "Fable"),
+        ("sonnet", "Sonnet"),
+        ("haiku", "Haiku"),
+    ] {
+        if let Some(version) = rest.strip_prefix(&format!("{slug}-")) {
+            let (major, minor) = version.split_once('-')?;
+            if major.bytes().all(|byte| byte.is_ascii_digit())
+                && minor.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Some((family, major, minor));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_claude_names(entries: &mut [ModelList]) {
+    for entry in entries.iter_mut().filter(|entry| {
+        provider_login::from_name(&entry.provider) == Some(ProviderLogin::Claude)
+    }) {
+        for model in &mut entry.models {
+            model.name =
+                claude_display_name(&model.name, &model.id, model.resolved_id.as_deref());
+        }
+    }
+}
+
 fn codex_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
     let rpc = RpcClient::spawn(launch, WireStyle::Lite).map_err(|_| "spawn")?;
     let deadline = Instant::now() + TIMEOUT;
@@ -549,9 +602,9 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
             Model {
                 is_default: default.as_deref() == Some(resolved),
                 name: if name.trim().is_empty() {
-                    row.value.clone()
+                    claude_display_name(&row.value, &row.value, row.resolved_model.as_deref())
                 } else {
-                    name.into()
+                    claude_display_name(name, &row.value, row.resolved_model.as_deref())
                 },
                 id: row.value,
                 resolved_id: row.resolved_model,
@@ -618,12 +671,88 @@ mod tests {
         let models = parse_claude_models(data).unwrap();
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "opus");
-        assert_eq!(models[0].name, "Opus");
+        assert_eq!(models[0].name, "Opus 5.5");
         assert!(models[0].is_default);
         assert!(models[0].efforts.contains(&"xhigh".into()));
         assert_eq!(models[0].effort_or_default(Some("ultra")), None);
         assert_eq!(models[1].id, "claude-fable-5-2[1m]");
+        assert_eq!(models[1].name, "Fable 5.2 (1M)");
         assert!(!models[1].is_default);
+        assert_eq!(models[2].name, "Sonnet 5.5");
+    }
+
+    #[test]
+    fn claude_display_names_include_known_versions_and_context_size() {
+        assert_eq!(
+            claude_display_name("Opus", "opus", Some("claude-opus-5-5")),
+            "Opus 5.5"
+        );
+        assert_eq!(
+            claude_display_name("Fable", "claude-fable-5-2[1m]", Some("claude-fable-5-2")),
+            "Fable 5.2 (1M)"
+        );
+        assert_eq!(
+            claude_display_name("Sonnet", "sonnet", Some("claude-sonnet-5-5")),
+            "Sonnet 5.5"
+        );
+        assert_eq!(
+            claude_display_name("Haiku", "haiku", Some("claude-haiku-5-5")),
+            "Haiku 5.5"
+        );
+        assert_eq!(
+            claude_display_name("Custom", "custom-model", Some("claude-custom")),
+            "Custom"
+        );
+    }
+
+    #[test]
+    fn cached_claude_names_are_normalized_without_changing_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".hisyocode");
+        fs::create_dir(&dir).unwrap();
+        let catalog = vec![ModelList {
+            provider: "Claude".into(),
+            location: Location::Native,
+            state: ModelState::Ready,
+            failure: None,
+            fetched_at_ms: Some(1),
+            models: vec![Model {
+                id: "opus".into(),
+                name: "Opus".into(),
+                resolved_id: Some("claude-opus-5-5".into()),
+                ..Model::default()
+            }],
+        }];
+        fs::write(dir.join(CACHE), serde_json::to_vec(&catalog).unwrap()).unwrap();
+
+        let loaded = load_cache(home.path()).unwrap();
+        assert_eq!(loaded[0].models[0].name, "Opus 5.5");
+        assert_eq!(loaded[0].models[0].id, "opus");
+    }
+
+    #[test]
+    fn claude_alias_keeps_its_id_and_resolves_to_the_versioned_label() {
+        let catalog = ModelCatalog {
+            entries: vec![ModelList {
+                provider: "Claude".into(),
+                location: Location::Native,
+                state: ModelState::Ready,
+                failure: None,
+                fetched_at_ms: Some(1),
+                models: vec![Model {
+                    id: "opus".into(),
+                    name: claude_display_name("Opus", "opus", Some("claude-opus-5-5")),
+                    resolved_id: Some("claude-opus-5-5".into()),
+                    ..Model::default()
+                }],
+            }],
+            ..ModelCatalog::default()
+        };
+        assert_eq!(
+            catalog.display_name("Claude", &Location::Native, "opus"),
+            "Opus 5.5"
+        );
+        assert_eq!(catalog.entries[0].models[0].id, "opus");
     }
 
     #[cfg(unix)]
@@ -682,7 +811,7 @@ mod tests {
         let home = std::env::temp_dir().join("model-catalog-cache");
         let model = Model {
             id: "opus".into(),
-            name: "Claude Opus".into(),
+            name: "Opus 5.5".into(),
             is_default: true,
             resolved_id: Some("claude-opus-5-5".into()),
             efforts: vec!["high".into()],
