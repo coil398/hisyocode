@@ -870,7 +870,8 @@ impl RootView {
             data_revision: if page == crate::settings::Page::Data {
                 (self.refresh.revision, self.usage_page.data_revision, self.models.revision)
             } else if page == crate::settings::Page::Connection {
-                (self.settings.phone_revision(), 0, 0)
+                let (phones, pcs) = self.settings.connection_revision();
+                (phones, pcs, 0)
             } else {
                 (0, 0, 0)
             },

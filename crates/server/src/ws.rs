@@ -2190,6 +2190,44 @@ mod tests {
     }
 
     #[test]
+    fn webapp_cookie_requests_restore_missing_device_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_path_buf());
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let invite = server.relay_claimer().issue_share_ticket();
+        let pair = client.post(format!("{origin}/pair"))
+            .header("origin", &origin)
+            .header(PAIR_HEADER, invite)
+            .header(SCOPE_HEADER, "phone")
+            .header("x-hisyocode-device-name", "iPhone%20%C2%B7%20%E3%82%A6%E3%82%A7%E3%83%96%E3%82%A2%E3%83%97%E3%83%AA")
+            .send().unwrap();
+        assert_eq!(pair.status(), 200);
+        let cookie = pair.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let devices = crate::phone_auth::list(home.path()).unwrap();
+        assert_eq!(devices[0].name, "iPhone · ウェブアプリ");
+        assert!(devices[0].kind == Some(DeviceKind::Web) && devices[0].last_seen.is_some());
+
+        let path = home.path().join(".hisyocode/phone-devices.json");
+        let mut persisted: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let legacy = persisted[0].as_object_mut().unwrap();
+        legacy.remove("kind");
+        legacy.remove("lastSeen");
+        std::fs::write(&path, persisted.to_string()).unwrap();
+
+        let response = client.post(format!("{origin}/phone"))
+            .header("origin", &origin)
+            .header("cookie", cookie)
+            .body(frame("web", "phone.status", serde_json::json!({})))
+            .send().unwrap();
+        assert_eq!(response.status(), 200);
+        let devices = crate::phone_auth::list(home.path()).unwrap();
+        assert!(devices[0].kind == Some(DeviceKind::Web) && devices[0].last_seen.unwrap() > 0);
+    }
+
+    #[test]
     fn webapp_push_registration_persists_and_can_be_removed() {
         let home = tempfile::tempdir().unwrap();
         let start = || {

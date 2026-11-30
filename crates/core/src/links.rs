@@ -6,7 +6,14 @@ use std::fs;
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
+
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Link {
@@ -82,7 +89,9 @@ fn now_ms() -> u64 {
 }
 
 pub fn issue(name: &str) -> Result<(String, String), String> {
-    issue_at(&home_path("links.json"), name)
+    let registration = issue_at(&home_path("links.json"), name)?;
+    REVISION.fetch_add(1, Ordering::Release);
+    Ok(registration)
 }
 pub fn issue_at(path: &Path, name: &str) -> Result<(String, String), String> {
     let name = name.trim();
@@ -116,7 +125,9 @@ pub fn list() -> Result<Vec<Link>, String> {
     read_rows(&home_path("links.json"))
 }
 pub fn revoke(id: &str) -> Result<(), String> {
-    revoke_at(&home_path("links.json"), id)
+    revoke_at(&home_path("links.json"), id)?;
+    REVISION.fetch_add(1, Ordering::Release);
+    Ok(())
 }
 pub fn revoke_at(path: &Path, id: &str) -> Result<(), String> {
     let mut rows: Vec<Link> = read_rows(path)?;

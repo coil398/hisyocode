@@ -1279,16 +1279,15 @@ impl RootView {
                     self.remember_settings_page();
                 }
                 let supervisor = self.live.supervisor_handle().ok_or_else(|| "接続サーバーを起動できない".to_string())?;
-                self.settings.start_connection(supervisor)
+                self.settings.start(supervisor)
             }
-            "settings.stop" => self.settings.stop_background(),
-            "settings.phone" | "settings.phoneTailscale" => {
+            "settings.stop" => {
+                self.settings.stop_background();
+                Ok(())
+            }
+            "settings.phone" => {
                 let supervisor = self.live.supervisor_handle().ok_or("接続サーバーを起動できない")?;
-                if command == "settings.phone" {
-                    self.settings.connect_phone(supervisor)
-                } else {
-                    self.settings.toggle_phone_tailscale(supervisor)
-                }
+                self.settings.connect_phone(supervisor)
             }
             "settings.toggleAutostart" => {
                 let enabled = !self.settings.connection_enabled();
@@ -5700,7 +5699,9 @@ impl RootView {
     fn install_service(&mut self) -> Result<(), String> {
         let spec = self.service_spec()?;
         let status = hisyocode_core::resident::install(&hisyocode_core::sys::home_dir(), &spec)?;
-        self.fill.note(status.message.clone());
+        if !self.settings.open || self.settings.page() != crate::settings::Page::Connection {
+            self.fill.note(status.message.clone());
+        }
         self.last_service = Some(status);
         self.palette.close();
         Ok(())
@@ -5708,7 +5709,9 @@ impl RootView {
 
     fn remove_service(&mut self) -> Result<(), String> {
         let status = hisyocode_core::resident::remove(&hisyocode_core::sys::home_dir())?;
-        self.fill.note(format!("常駐: {}", status.message));
+        if !self.settings.open || self.settings.page() != crate::settings::Page::Connection {
+            self.fill.note(format!("常駐: {}", status.message));
+        }
         self.last_service = Some(status);
         self.palette.close();
         Ok(())
@@ -8434,6 +8437,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
                 cx.on_app_quit(|root, cx| {
+                    root.settings.shutdown_serve();
                     let webview = root.plugins.webview.borrow_mut().shutdown(cx);
                     let state = root.state_writer.take();
                     let sidebar = root.sidebar.take_writer();
@@ -8584,7 +8588,7 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                     cx.notify();
                 }
                 root.poll_state_save(cx);
-                if root.settings.poll_server() | root.settings.poll_serve() {
+                if root.settings.poll_server() {
                     cx.notify();
                 }
                 if root.settings.poll_phone(Instant::now()) | root.unread.phone_changed() {

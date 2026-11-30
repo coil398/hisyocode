@@ -55,7 +55,7 @@ impl McpSettings {
 pub(crate) struct Tailnet {
     pub origin: String,
     pub https_enabled: bool,
-    ip: Option<String>,
+    pub(crate) ip: Option<String>,
 }
 
 pub(crate) fn detect_tailnet() -> Option<(std::path::PathBuf, Tailnet)> {

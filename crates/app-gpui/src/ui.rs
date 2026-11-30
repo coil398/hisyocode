@@ -317,13 +317,14 @@ pub fn compact_button(
         .child(label.into())
 }
 
+pub(crate) const PAIRING_QR_SIDE: f32 = 205.;
+
 pub(crate) fn pairing_qr(qr: &crate::qr::Qr) -> impl IntoElement {
     let size = qr.size;
-    let cell = 5.;
-    let quiet = 4. * cell;
-    let side = cell * size as f32 + 2. * quiet;
+    let cell = (PAIRING_QR_SIDE / (size + 8) as f32).floor();
+    let quiet = ((PAIRING_QR_SIDE - cell * size as f32) / 2.).floor();
     div().id("pairing-qr").debug_selector(|| "pairing-qr".into())
-        .size(px(side)).flex().flex_col().p(px(quiet)).bg(rgb(theme::QR_LIGHT))
+        .size(px(PAIRING_QR_SIDE)).flex().flex_col().p(px(quiet)).bg(rgb(theme::QR_LIGHT))
         .children((0..size).map(move |row| {
             div().flex().children((0..size).map(move |col| {
                 let color = if qr.module(row, col) { theme::QR_DARK } else { theme::QR_LIGHT };
