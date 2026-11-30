@@ -1268,16 +1268,17 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                 .child(div().flex_1().min_w_0().child(input_field(
                     &root.text_input, InputField::SettingsSearch, &settings.query, "設定を検索", cx,
                 )))
-                .when(!settings.query.is_empty(), |field| field.child(
+                .child(
                     crate::ui::icon_close_button("settings-search-clear", theme)
                         .debug_selector(|| "settings-search-clear".into())
                         .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
+                            let had_query = !root.settings.query.is_empty();
                             root.settings.set_query(String::new());
-                            root.settings.search_focused = true;
+                            root.settings.search_focused = had_query;
                             root.ensure_focus(cx).focus(window);
                             cx.notify();
                         })),
-                )))
+                ))
             .child(nav))
         .child(div().flex().flex_col().flex_1().min_w_0().min_h_0()
             .child(div().flex().items_start().justify_between().gap_3().px_6().pt_5().pb_3()
@@ -1901,17 +1902,18 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
         .flex().items_center().cursor_text().border_1().rounded(crate::theme::R_SM)
         .border_color(rgb(if active { theme.ring } else { theme.line }))
         .child(settings_filter_field(&root.text_input, &id, query, cx))
-        .when(!query.is_empty(), |field| field.child(
+        .child(
             crate::ui::icon_close_button(SharedString::from(format!("{id}-filter-clear")), theme)
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                    let had_query = root.settings.group_filters.get(&id).is_some_and(|query| !query.is_empty());
                     root.settings.group_filters.insert(id.clone(), String::new());
-                    root.settings.focused_filter = Some(id.clone());
+                    root.settings.focused_filter = had_query.then(|| id.clone());
                     root.settings.search_focused = false;
                     root.focus = Focus::Settings;
                     root.ensure_focus(cx).focus(window);
                     cx.notify();
                 })),
-        ))
+        )
 }
 
 fn model_visibility_groups(
@@ -2155,6 +2157,13 @@ mod tests {
         });
         cx.simulate_resize(gpui::size(px(980.), px(760.)));
         cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-search-clear").is_some());
+        let empty_bounds = cx.debug_bounds("settings-search-clear").unwrap();
+        cx.simulate_click(empty_bounds.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(view.read_with(cx, |root, _| root.settings.query.is_empty()));
+        assert!(!view.read_with(cx, |root, _| root.settings.search_focused));
+        assert!(cx.debug_bounds("settings-search-clear").is_some());
         view.update(cx, |root, cx| {
             root.settings.set_query("network".into());
             root.settings.search_focused = true;
