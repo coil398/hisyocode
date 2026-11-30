@@ -433,7 +433,7 @@ pub struct RootView {
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
     pending_prompts: BTreeMap<ThreadKey, Vec<PendingPrompt>>,
     next_pending_prompt: usize,
-    scroll_to_sent_prompt: Option<(ThreadKey, usize)>,
+    reveal_pending_prompt: Option<(ThreadKey, usize)>,
     failed_send_drafts: BTreeMap<ThreadKey, (PromptStash, String)>,
     approval_answers: BTreeMap<(ThreadKey, String), bool>,
     remote_busy: bool,
@@ -713,7 +713,7 @@ impl RootView {
             recent_sent_prompts: BTreeMap::new(),
             pending_prompts: BTreeMap::new(),
             next_pending_prompt: 0,
-            scroll_to_sent_prompt: None,
+            reveal_pending_prompt: None,
             failed_send_drafts: BTreeMap::new(),
             approval_answers: BTreeMap::new(),
             remote_busy: false,
@@ -2340,7 +2340,7 @@ impl RootView {
         } else if self.desktop_services {
             return self.schedule_local_send(text, images, open_new);
         } else {
-            self.send_local_prompt(&text, &images, "composer_send")?;
+            self.send_local_prompt(&text, &images, "composer_send", false)?;
             self.composer.take_sent()?;
         }
         if open_new {
@@ -2368,7 +2368,7 @@ impl RootView {
             attachments: self.composer.attachments.clone(),
         };
         self.composer.take_sent()?;
-        let pending = self.show_pending_prompt(&key, &text, &images);
+        let pending = self.show_pending_prompt(&key, &text, &images, false);
         options.send_id = self.track_pending_send(&key, pending);
         let send_key = key.clone();
         let job = refresh::ThreadJob::spawn("supervisor.send", move || {
@@ -2420,7 +2420,9 @@ impl RootView {
         self.fill.announce(hisyocode_core::announce::sent());
     }
 
-    fn send_local_prompt(&mut self, text: &str, images: &[std::path::PathBuf], reason: &str) -> Result<(), String> {
+    fn send_local_prompt(
+        &mut self, text: &str, images: &[std::path::PathBuf], reason: &str, reveal: bool,
+    ) -> Result<(), String> {
         let _span = ui_diagnostics::span("supervisor.send");
         if self.project_git.switching {
             return Err("ブランチを切り替え中".into());
@@ -2429,7 +2431,7 @@ impl RootView {
         let target = self.local_send_target(text)?;
         let cutoff = self.cache_compact_cutoff(self.list.selected_session(), text);
         let key = self.selected_key();
-        let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images));
+        let pending = key.as_ref().and_then(|key| self.show_pending_prompt(key, text, images, reveal));
         options.send_id = key.as_ref().and_then(|key| self.track_pending_send(key, pending));
         let (thread, compact_error) = target.send(self.live.client().as_ref(), text, images, options, cutoff, reason)
             .inspect_err(|_| {
@@ -2715,7 +2717,7 @@ impl RootView {
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
                 let delivered = force_queued_prompt(&supervisor, &thread, &item);
                 if matches!(delivered, Ok(QueueDelivery::Steered)) {
-                    self.show_pending_prompt(&key, &item.text, &item.images);
+                    self.show_pending_prompt(&key, &item.text, &item.images, true);
                 }
                 if matches!(delivered, Ok(QueueDelivery::Interrupted | QueueDelivery::Ready))
                     && self.queue_is_held()
@@ -2769,7 +2771,7 @@ impl RootView {
     }
 
     fn send_queued_prompt(&mut self, item: hisyocode_core::queue::QueueItem) -> Result<(), String> {
-        let result = self.send_local_prompt(&item.text, &item.images, "queue_send");
+        let result = self.send_local_prompt(&item.text, &item.images, "queue_send", item.front);
         log_queue_send(&item, if result.is_ok() { "sent" } else { "failed" });
         if result.is_err() {
             self.queue.requeue_front(item);
@@ -5894,7 +5896,7 @@ impl RootView {
                     session_list::TranscriptRow::WorkMore { hidden, .. } => {
                         (2u8, *hidden).hash(&mut hasher);
                     }
-                    session_list::TranscriptRow::WorkItem(turn_index, item_index) => {
+                    session_list::TranscriptRow::WorkItem(turn_index, item_index, _) => {
                         let turn = &session.turns[*turn_index];
                         let key = (turn.index, *item_index);
                         let active = turn.status.is_active();
@@ -5986,13 +5988,15 @@ impl RootView {
         let key = self.displayed_key();
         let hit = self.transcript_hit();
         if let Some(key) = &key {
-            let latest = self.transcript_session().or_else(|| self.hermes.transcript())
-                .and_then(|session| session.turns.last())
-                .map(|turn| (session_list::WorkLogTurn::from(turn), turn.status.is_active()));
-            if let Some((turn, active)) = latest {
-                if active || self.work_logs.contains_key(key) {
-                    self.work_logs.entry(key.clone()).or_default().observe_latest(turn, active);
-                }
+            let opened = if let Some(session) = self.transcript_session() {
+                session_list::unobserved_work_logs(session, self.transcript_plan(session), self.work_logs.get(key))
+            } else if let Some(session) = self.hermes.transcript() {
+                session_list::unobserved_work_logs(session, self.hermes.transcript_plan.as_ref(), self.work_logs.get(key))
+            } else {
+                Vec::new()
+            };
+            if !opened.is_empty() {
+                self.work_logs.entry(key.clone()).or_default().auto_open.extend(opened);
             }
         }
         let mut rows = self.transcript_session().map_or_else(Arc::default, |session| {
@@ -6011,7 +6015,7 @@ impl RootView {
                 self.pending_prompts.remove(key.as_ref().unwrap());
             }
         }
-        let scroll_to_sent = self.scroll_to_sent_prompt.take().is_some_and(|(sent_key, _)| key.as_ref() == Some(&sent_key));
+        let reveal_sent = self.reveal_pending_prompt.take().is_some_and(|(thread, _)| key.as_ref() == Some(&thread));
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .tab_group()
             .flex().flex_col().flex_1().items_center().relative()
@@ -6130,7 +6134,7 @@ impl RootView {
                 self.prefetch_detail_history(hit, cx);
             }
             self.detail_follow.keep_offset.set(false);
-            if scroll_to_sent {
+            if reveal_sent {
                 self.detail_list.scroll_to(gpui::ListOffset { item_ix: self.detail_list.item_count(), offset_in_item: px(0.) });
             }
             away = self.detail_list.logical_scroll_top().item_ix < self.detail_list.item_count();
@@ -6205,7 +6209,7 @@ impl RootView {
         } else {
             self.detail_list_key = None;
             self.detail_row_stamps.clear();
-            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max) || follow_work_log || scroll_to_sent;
+            let follow = self.detail_follow.step(key.map(|key| key.0), offset, max) || follow_work_log || reveal_sent;
             away = !follow && offset + max > 1.;
             if follow {
                 self.detail_scroll.scroll_to_bottom();
@@ -10064,12 +10068,159 @@ mod tests {
         wheel(cx, 3000.);
         assert!(cx.debug_bounds("transcript-latest").is_some());
         view.update(cx, |root, cx| {
-            let key = session_list::WorkLogKey::new(&root.transcript_session().unwrap().turns[0], 0);
+            let key = session_list::WorkLogKey::at_item(&root.transcript_session().unwrap().turns[0], 0);
             root.toggle_work_log(key, false);
             cx.notify();
         });
         draw(cx);
         assert!(cx.debug_bounds("transcript-latest").is_some());
+    }
+
+    #[gpui::test]
+    fn typing_sending_and_reconciling_preserve_open_work_logs_and_scroll(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{AgentEvent, FakeScript, ItemKind, ItemPhase, ThreadEvent, TurnOutcome};
+        use hisyocode_core::event_replay::session_from_events;
+        use session_list::TranscriptRow;
+
+        let text = "follow up";
+        let mut live = LivePanel::fake(FakeScript::new("work-log-follow-up"));
+        live.cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let thread = live.start().unwrap();
+        let event = |seq, event| ThreadEvent {
+            thread_id: thread.clone(), seq, at_ms: 1_000 + seq, event,
+        };
+        let start = |seq, id: &str| event(seq, AgentEvent::TurnStarted { turn_id: id.into() });
+        let item = |seq, id: &str, kind, text: &str| event(seq, AgentEvent::Item {
+            turn_id: id.into(), item_id: format!("item-{seq}"), phase: ItemPhase::Completed,
+            kind, text: text.into(), exit_code: None, outcome: None,
+        });
+        let tool = |seq, id| item(seq, id, ItemKind::Other { name: "test tool".into() }, "test tool");
+        let mut events = vec![start(1, "old")];
+        events.extend((2..42).map(|seq| item(seq, "old", ItemKind::AgentMessage, "Earlier reply")));
+        events.extend([
+            tool(42, "old"),
+            event(43, AgentEvent::TurnCompleted { turn_id: "old".into(), outcome: TurnOutcome::Completed }),
+            start(44, "active"),
+            tool(45, "active"),
+            item(46, "active", ItemKind::AgentMessage, "Working"),
+            tool(47, "active"),
+        ]);
+        let initial = session_from_events(&thread.0, None, &events);
+        let key = ThreadKey::of(&initial);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![initial]);
+            root.live = live;
+            root.list.select(0);
+            root.composer.send_mode = "now".into();
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.simulate_resize(size(px(960.), px(670.)));
+        draw_work_log_test(cx);
+        let groups = |root: &RootView| root.detail_rows.iter().filter_map(|row| match row {
+            TranscriptRow::WorkLog { key, open, .. } => Some((*key, *open)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let top = gpui::ListOffset { item_ix: 12, offset_in_item: px(4.) };
+        let assert_scroll = |root: &RootView| {
+            let actual = root.detail_list.logical_scroll_top();
+            assert_eq!((actual.item_ix, actual.offset_in_item), (top.item_ix, top.offset_in_item));
+        };
+        view.update(cx, |root, cx| {
+            root.detail_list.scroll_to(top);
+            let initial = groups(root);
+            assert_eq!(initial.iter().map(|(_, open)| *open).collect::<Vec<_>>(), [false, true, true]);
+            root.toggle_work_log(initial[0].0, false);
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        let expected = view.read_with(cx, |root, _| groups(root));
+        assert_eq!(expected.iter().map(|(_, open)| *open).collect::<Vec<_>>(), [true, true, true]);
+
+        view.update(cx, |root, cx| {
+            root.type_text(text);
+            root.notify_text_input(Some(InputField::Composer), cx);
+            assert_eq!(root.composer.draft, text);
+        });
+        draw_work_log_test(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(groups(root), expected);
+            assert_scroll(root);
+            assert!(root.pending_prompts.is_empty());
+        });
+        view.update(cx, |root, cx| {
+            root.dispatch("composer.send").unwrap();
+            assert!(root.composer.draft.is_empty());
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        view.read_with(cx, |root, _| {
+            assert_eq!(groups(root), expected);
+            assert_scroll(root);
+            assert!(matches!(root.detail_rows.last(), Some(TranscriptRow::Pending(_))));
+        });
+
+        // Read the entire transcript again after the provider echoes the prompt.
+        events.extend([
+            event(48, AgentEvent::TurnCompleted { turn_id: "active".into(), outcome: TurnOutcome::Completed }),
+            start(49, "next"),
+            item(50, "next", ItemKind::UserMessage, text),
+            tool(51, "next"),
+        ]);
+        view.update(cx, |root, cx| {
+            *root.list.selected_session_mut().unwrap() = session_from_events(&thread.0, None, &events);
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        view.read_with(cx, |root, _| {
+            let actual = groups(root);
+            assert_eq!(&actual[..3], &expected);
+            assert!(actual[3].1);
+            assert!(!expected.iter().any(|(key, _)| *key == actual[3].0));
+            assert_scroll(root);
+            assert!(!root.pending_prompts.contains_key(&key));
+        });
+    }
+
+    #[gpui::test]
+    fn a_reloaded_work_log_keeps_its_choice_when_earlier_groups_merge(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = work_log_test_root(TurnStatus::Completed);
+            let turn = &mut root.list.selected_session_mut().unwrap().turns[0];
+            turn.items = vec![
+                TurnItem::OtherTool { name: "first".into() },
+                TurnItem::AssistantMessage { text: "first boundary".into() },
+                TurnItem::OtherTool { name: "second".into() },
+                TurnItem::AssistantMessage { text: "second boundary".into() },
+                TurnItem::OtherTool { name: "third".into() },
+            ];
+            turn.event_ids.turn = Some(11);
+            turn.event_ids.work_items = [(0, (12, 0)), (2, (14, 0)), (4, (16, 0))].into();
+            root
+        });
+        draw_work_log_test(cx);
+        let key = view.read_with(cx, |root, _| {
+            session_list::WorkLogKey::at_item(&root.transcript_session().unwrap().turns[0], 4)
+        });
+        view.update(cx, |root, cx| {
+            root.toggle_work_log(key, false);
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false, false, true]);
+
+        view.update(cx, |root, cx| {
+            let session = root.list.selected_session_mut().unwrap();
+            let mut reloaded = session.clone();
+            let turn = &mut reloaded.turns[0];
+            turn.items.remove(1);
+            turn.event_ids.work_items = [(0, (12, 0)), (1, (14, 0)), (3, (16, 0))].into();
+            assert_eq!(session_list::WorkLogKey::at_item(turn, 3), key);
+            *session = reloaded;
+            cx.notify();
+        });
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false, true]);
     }
 
     #[gpui::test]
@@ -10110,7 +10261,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn automatically_opened_work_log_keeps_its_height_until_the_next_turn(cx: &mut gpui::TestAppContext) {
+    fn automatically_opened_work_log_keeps_its_height_after_completion_and_the_next_turn(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = work_log_test_root(TurnStatus::Running);
             root.list.selected_session_mut().unwrap().turns[0].items.splice(0..0,
@@ -10139,7 +10290,7 @@ mod tests {
             cx.notify();
         });
         draw_work_log_test(cx);
-        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false, true]);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, true]);
     }
 
     fn work_log_test_turn(index: u32, status: TurnStatus) -> Turn {
@@ -10269,7 +10420,7 @@ mod tests {
         view.update(cx, |root, cx| {
             let turn = &mut root.list.selected_session_mut().unwrap().turns[0];
             turn.items.push(TurnItem::OtherTool { name: "latest tool".into() });
-            let key = session_list::WorkLogKey::new(turn, 0);
+            let key = session_list::WorkLogKey::at_item(turn, 1);
             assert_eq!(root.selected_work_logs().unwrap().choices[&key].open, Some(false));
             cx.notify();
         });
@@ -10450,7 +10601,7 @@ mod tests {
             row.turns[0].items.extend((0..40).map(|index| TurnItem::OtherTool {
                 name: format!("tool {index}"),
             }));
-            let key = session_list::WorkLogKey::new(&row.turns[0], 0);
+            let key = session_list::WorkLogKey::at_item(&row.turns[0], 0);
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
             root.show_all_work_log_entries(key);
@@ -10741,6 +10892,7 @@ mod tests {
             usage: None,
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });

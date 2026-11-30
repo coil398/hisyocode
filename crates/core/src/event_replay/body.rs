@@ -139,19 +139,19 @@ fn apply_change(
                 (*phase, *exit_code, *outcome),
                 (order, event.at_ms),
             );
+            record_work_item_id(turn, *slot, event.seq, *part);
         }
         Change::Delta(slot) => {
             let AgentEvent::Delta { stream, text, .. } = &event.event else {
                 return Err(unexpected_record());
             };
             apply_delta_content(turn, *slot, *stream, text, order);
+            record_work_item_id(turn, *slot, event.seq, 0);
         }
-        Change::Push => turn
-            .items
-            .push(pushed_item(event).ok_or_else(unexpected_record)?),
+        Change::Push => push_event_item(turn, event, pushed_item(event).ok_or_else(unexpected_record)?),
         Change::PrependAttachment(slot) => {
-            turn.items
-                .insert(*slot, pushed_item(event).ok_or_else(unexpected_record)?);
+            turn.event_ids.shift_work_items(1);
+            turn.items.insert(*slot, pushed_item(event).ok_or_else(unexpected_record)?);
         }
         Change::Subagent(slot) => {
             update_subagent(&mut turn.items[*slot], event);

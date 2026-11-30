@@ -81,10 +81,31 @@ pub struct Turn {
     pub user_message_sends: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_updates: BTreeMap<usize, ToolUpdate>,
+    #[serde(default, skip_serializing_if = "TurnEventIds::is_empty")]
+    pub event_ids: TurnEventIds,
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reported_usage: Vec<ReportedUsage>,
     pub checkpoint: Option<CheckpointRef>,
+}
+
+/// Event sequence numbers identify the original turn and work items across projections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEventIds {
+    pub turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub work_items: BTreeMap<usize, (u64, usize)>,
+}
+
+impl TurnEventIds {
+    fn is_empty(&self) -> bool {
+        self.turn.is_none() && self.work_items.is_empty()
+    }
+
+    pub(crate) fn shift_work_items(&mut self, count: usize) {
+        self.work_items = std::mem::take(&mut self.work_items).into_iter()
+            .map(|(index, id)| (index + count, id)).collect();
+    }
 }
 
 /// The last lifecycle event per tool, indexed by its position in `Turn::items`.
@@ -109,6 +130,7 @@ pub(crate) enum ToolOperation {
 impl Turn {
     pub(crate) fn prepend_user_message(&mut self, text: String) {
         self.items.insert(0, TurnItem::UserMessage { text });
+        self.event_ids.shift_work_items(1);
         self.user_message_sends = std::mem::take(&mut self.user_message_sends).into_iter()
             .map(|(index, id)| (index + 1, id)).collect();
         self.tool_updates = std::mem::take(&mut self.tool_updates).into_iter()
@@ -866,6 +888,7 @@ fn native_codex_turns(agent: &Agent) -> Vec<Turn> {
                 usage,
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
+                event_ids: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             }
@@ -1033,6 +1056,7 @@ fn turn_from_group(
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
+        event_ids: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }
@@ -1105,6 +1129,7 @@ fn synthetic_turn(index: u32, at: u64, items: Vec<TurnItem>) -> Turn {
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
+        event_ids: Default::default(),
         reported_usage: Vec::new(),
         checkpoint: None,
     }

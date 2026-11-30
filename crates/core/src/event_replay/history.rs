@@ -468,6 +468,7 @@ impl History {
             );
             turn.items = Vec::new();
             turn.tool_updates.clear();
+            turn.event_ids.work_items.clear();
         }
     }
 
@@ -501,6 +502,7 @@ impl History {
                     usage: turn.usage.clone(),
                     user_message_sends: Default::default(),
                     tool_updates: Default::default(),
+                    event_ids: Default::default(),
                     reported_usage: Vec::new(),
                     checkpoint: None,
                 }));
@@ -509,6 +511,7 @@ impl History {
             let stub = self.stubs.get(&(self.replay.session.turns.len() - 1));
             let mut items = Vec::new();
             let mut tool_updates = BTreeMap::new();
+            let mut event_ids = TurnEventIds { turn: turn.event_ids.turn, ..Default::default() };
             if stub.is_some_and(|stub| stub.user_message)
                 || turn
                     .items
@@ -547,6 +550,9 @@ impl History {
                 if let Some(update) = turn.tool_updates.get(&index) {
                     tool_updates.insert(items.len(), *update);
                 }
+                if let Some(id) = turn.event_ids.work_items.get(&index) {
+                    event_ids.work_items.insert(items.len(), *id);
+                }
                 items.push(tool_preview(&turn.items[index]));
             }
             if let Some(preview) = stub
@@ -571,6 +577,7 @@ impl History {
                 usage: turn.usage.clone(),
                 user_message_sends: Default::default(),
                 tool_updates,
+                event_ids,
                 reported_usage: Vec::new(),
                 checkpoint: None,
             });

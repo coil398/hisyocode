@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -253,8 +254,8 @@ pub(crate) enum TranscriptRow {
     Pending(usize),
     Attachments { turn: usize, range: Range<usize> },
     WorkLog { key: WorkLogKey, turn: usize, range: Range<usize>, open: bool },
-    WorkMore { key: WorkLogKey, hidden: usize },
-    WorkItem(usize, usize),
+    WorkMore { key: WorkLogKey, turn: usize, hidden: usize },
+    WorkItem(usize, usize, WorkLogKey),
     History(usize),
 }
 
@@ -264,23 +265,24 @@ impl TranscriptRow {
             (Self::Attachments { turn, range }, Self::Attachments { turn: other_turn, range: other_range }) =>
                 turn == other_turn && range.start == other_range.start,
             (Self::WorkLog { key, .. }, Self::WorkLog { key: other_key, .. })
-            | (Self::WorkMore { key, .. }, Self::WorkMore { key: other_key, .. }) => key == other_key,
+            | (Self::WorkMore { key, .. }, Self::WorkMore { key: other_key, .. })
+            | (Self::WorkItem(_, _, key), Self::WorkItem(_, _, other_key)) => key == other_key,
             _ => self == other,
         }
     }
 
     pub(crate) fn turn_pos(&self) -> usize {
         match self {
-            Self::Item(turn, _) | Self::WorkItem(turn, _) | Self::History(turn)
-            | Self::Attachments { turn, .. } | Self::WorkLog { turn, .. } => *turn,
-            Self::WorkMore { key, .. } => key.turn.index as usize,
+            Self::Item(turn, _) | Self::WorkItem(turn, _, _) | Self::History(turn)
+            | Self::Attachments { turn, .. } | Self::WorkLog { turn, .. }
+            | Self::WorkMore { turn, .. } => *turn,
             Self::Pending(_) => usize::MAX,
         }
     }
 
     pub(crate) fn matches(&self, session: &Session, hit: (u32, usize)) -> bool {
         match self {
-            Self::Item(turn, item) | Self::WorkItem(turn, item) =>
+            Self::Item(turn, item) | Self::WorkItem(turn, item, _) =>
                 (session.turns[*turn].index, *item) == hit,
             _ => false,
         }
@@ -308,12 +310,12 @@ pub(crate) struct TranscriptPlan {
     work_logs: BTreeMap<WorkLogKey, WorkLogPresentation>,
     work_items: HashMap<(usize, usize), WorkPresentation>,
     default_rows: Arc<Vec<TranscriptRow>>,
-    latest_active: Option<WorkLogTurn>,
+    active_work_logs: BTreeSet<WorkLogKey>,
 }
 
 enum TranscriptPart {
     Row(TranscriptRow),
-    Work { turn: usize, key: WorkLogKey, range: Range<usize>, entries: Vec<usize> },
+    Work { turn: usize, key: WorkLogKey, range: Range<usize>, entries: Vec<(usize, WorkLogKey)> },
 }
 
 impl TranscriptPlan {
@@ -322,23 +324,26 @@ impl TranscriptPlan {
         let mut parts = Vec::new();
         let mut work_logs = BTreeMap::new();
         let mut work_items = HashMap::new();
+        let mut active_work_logs = BTreeSet::new();
         transcript_parts(session, stubs, |part| {
             if let TranscriptPart::Work { key, turn, range, entries } = &part {
                 let turn_data = &session.turns[*turn];
-                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries));
-                work_items.extend(entries.iter().map(|&item| ((*turn, item), WorkPresentation::new(turn_data, item))));
+                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries.iter().map(|&(item, _)| item)));
+                work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), WorkPresentation::new(turn_data, item))));
+                if turn_data.status.is_active() {
+                    active_work_logs.insert(*key);
+                }
             }
             parts.push(part);
         });
-        let latest_active = session.turns.last().filter(|turn| turn.status.is_active()).map(WorkLogTurn::from);
-        let mut plan = Self { parts, work_logs, work_items, default_rows: Arc::default(), latest_active };
+        let mut plan = Self { parts, work_logs, work_items, default_rows: Arc::default(), active_work_logs };
         plan.default_rows = Arc::new(windowed_rows(session, false, None, None, stubs, Some(&plan)));
         plan
     }
 
     pub(super) fn default_rows(&self, expand_all: bool, hit: Option<(u32, usize)>, logs: Option<&WorkLogs>) -> Option<Arc<Vec<TranscriptRow>>> {
         (!expand_all && hit.is_none() && logs.is_none_or(|logs| {
-            logs.choices.is_empty() && (logs.auto_open.is_none() || logs.auto_open == self.latest_active)
+            logs.choices.is_empty() && logs.auto_open.is_subset(&self.active_work_logs)
         })).then(|| self.default_rows.clone())
     }
 }
@@ -356,9 +361,11 @@ pub(super) fn windowed_rows(
         TranscriptPart::Row(row) => rows.push(row.clone()),
         TranscriptPart::Work { turn, key, range, entries } => {
             let auto_open = session.turns[*turn].status.is_active()
-                || work_logs.is_some_and(|logs| logs.auto_open == Some(key.turn));
+                || work_logs.is_some_and(|logs| logs.auto_open.contains(key));
             let state = work_logs.and_then(|logs| logs.choices.get(key)).copied().unwrap_or_default();
-            let hit = find_hit.is_some_and(|(t, i)| t == key.turn.index && entries.binary_search(&i).is_ok());
+            let hit = find_hit.is_some_and(|(t, i)| {
+                t == session.turns[*turn].index && entries.binary_search_by_key(&i, |&(item, _)| item).is_ok()
+            });
             let open = hit || state.open.unwrap_or(auto_open || expand_all);
             rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
             if open {
@@ -366,9 +373,9 @@ pub(super) fn windowed_rows(
                     entries.len().saturating_sub(RECENT_WORK_ENTRIES)
                 } else { 0 };
                 if hidden > 0 {
-                    rows.push(TranscriptRow::WorkMore { key: *key, hidden });
+                    rows.push(TranscriptRow::WorkMore { key: *key, turn: *turn, hidden });
                 }
-                rows.extend(entries[hidden..].iter().map(|&item| TranscriptRow::WorkItem(*turn, item)));
+                rows.extend(entries[hidden..].iter().map(|&(item, key)| TranscriptRow::WorkItem(*turn, item, key)));
             }
         }
     };
@@ -392,20 +399,25 @@ fn transcript_parts(
             }
             continue;
         }
-        let mut block = 0;
-        for segment in timeline_segments(&turn.items) {
-            append(match segment {
-                TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(turn_index, index)),
-                TimelineSegment::Attachments(range) => TranscriptPart::Row(TranscriptRow::Attachments { turn: turn_index, range }),
-                TimelineSegment::Work(range) => {
-                    let key = WorkLogKey::new(turn, block);
-                    block += 1;
-                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect();
-                    TranscriptPart::Work { key, turn: turn_index, range, entries }
-                }
-            });
-        }
+        turn_parts(turn_index, turn).for_each(&mut append);
     }
+}
+
+fn turn_parts(turn_index: usize, turn: &Turn) -> impl Iterator<Item = TranscriptPart> + '_ {
+    let mut work = work_item_keys(turn).peekable();
+    timeline_segments(&turn.items).map(move |segment| match segment {
+        TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(turn_index, index)),
+        TimelineSegment::Attachments(range) =>
+            TranscriptPart::Row(TranscriptRow::Attachments { turn: turn_index, range }),
+        TimelineSegment::Work(range) => {
+            let (first, key) = work.by_ref().find(|&(item, _)| item == range.start).unwrap();
+            let entries = std::iter::once((first, key))
+                .chain(std::iter::from_fn(|| work.next_if(|&(item, _)| item < range.end)))
+                .filter(|&(item, _)| shows_in_detail(&turn.items[item]))
+                .collect();
+            TranscriptPart::Work { key, turn: turn_index, range, entries }
+        }
+    })
 }
 
 pub(crate) fn render_rows(
@@ -497,13 +509,13 @@ pub(crate) fn render_rows(
                     header
                 } else {
                     let turn = &session.turns[*turn];
-                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect::<Vec<_>>();
-                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), &entries);
+                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
+                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), entries);
                     &on_demand
                 };
                 div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
             }
-            TranscriptRow::WorkMore { key, hidden } => {
+            TranscriptRow::WorkMore { key, hidden, .. } => {
                 let key = *key;
                 div().pl_3().child(disclosure(
                     format!("work-log-more-{}", key.element_id()), false, "",
@@ -512,7 +524,7 @@ pub(crate) fn render_rows(
                 ))
             }
             TranscriptRow::History(_) => unreachable!("history placeholders are rendered by the virtual list"),
-            TranscriptRow::WorkItem(turn_index, index) => {
+            TranscriptRow::WorkItem(turn_index, index, _) => {
                 let turn = &session.turns[*turn_index];
                 let on_demand;
                 let presentation = if let Some(presentation) = plan.and_then(|plan| plan.work_items.get(&(*turn_index, *index))) {
@@ -947,44 +959,85 @@ pub(crate) struct WorkLogExpansion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct WorkLogTurn {
-    index: u32,
-    started_at: Option<hisyocode_core::session::Timestamp>,
+enum WorkLogTurn {
+    Event(u64),
+    Imported(u32, Option<hisyocode_core::session::Timestamp>),
 }
 
-impl From<&Turn> for WorkLogTurn {
-    fn from(turn: &Turn) -> Self {
-        Self { index: turn.index, started_at: turn.started_at }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WorkItemId {
+    Event(u64, usize),
+    Imported(u64, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct WorkLogKey {
     turn: WorkLogTurn,
-    // 先頭にユーザー発言や添付が補われても、作業ブロックの順番は同じ。
-    block: usize,
+    start: WorkItemId,
 }
 
 impl WorkLogKey {
-    pub(crate) fn new(turn: &Turn, block: usize) -> Self {
-        Self { turn: turn.into(), block }
+    fn element_id(self) -> String {
+        format!("{:?}-{:?}", self.turn, self.start)
     }
 
-    fn element_id(self) -> String {
-        format!("{}-{}", self.turn.index, self.block)
+    #[cfg(test)]
+    pub(crate) fn at_item(turn: &Turn, index: usize) -> Self {
+        work_item_keys(turn).find(|&(item, _)| item == index).unwrap().1
     }
+}
+
+fn work_item_keys(turn: &Turn) -> impl Iterator<Item = (usize, WorkLogKey)> + '_ {
+    let turn_id = turn.event_ids.turn.map_or(
+        WorkLogTurn::Imported(turn.index, turn.started_at),
+        WorkLogTurn::Event,
+    );
+    let mut occurrences = HashMap::<u64, usize>::new();
+    turn.items.iter().enumerate().filter(|(_, item)| is_work(item)).map(move |(index, item)| {
+        let start = if let Some(&(seq, part)) = turn.event_ids.work_items.get(&index) {
+            WorkItemId::Event(seq, part)
+        } else {
+            // Imported transcripts lack event IDs. Keep output and streaming text out of the key.
+            let mut hash = DefaultHasher::new();
+            std::mem::discriminant(item).hash(&mut hash);
+            match item {
+                TurnItem::Command { command, .. } => command.hash(&mut hash),
+                TurnItem::FileChange { path, .. } => path.hash(&mut hash),
+                TurnItem::OtherTool { name } => name.hash(&mut hash),
+                TurnItem::McpCall { server, tool } => (server, tool).hash(&mut hash),
+                _ => {}
+            }
+            let hash = hash.finish();
+            let count = occurrences.entry(hash).or_default();
+            let id = WorkItemId::Imported(hash, *count);
+            *count += 1;
+            id
+        };
+        (index, WorkLogKey { turn: turn_id, start })
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct WorkLogs {
-    auto_open: Option<WorkLogTurn>,
+    pub(super) auto_open: BTreeSet<WorkLogKey>,
     pub(crate) choices: BTreeMap<WorkLogKey, WorkLogExpansion>,
 }
 
-impl WorkLogs {
-    pub(crate) fn observe_latest(&mut self, turn: WorkLogTurn, active: bool) {
-        self.auto_open = (active || self.auto_open == Some(turn)).then_some(turn);
+pub(super) fn unobserved_work_logs(
+    session: &Session, plan: Option<&TranscriptPlan>, logs: Option<&WorkLogs>,
+) -> Vec<WorkLogKey> {
+    let unobserved = |key: &WorkLogKey| logs.is_none_or(|logs| !logs.auto_open.contains(key));
+    if let Some(plan) = plan {
+        return plan.active_work_logs.iter().copied().filter(unobserved).collect();
     }
+    session.turns.iter().enumerate()
+        .filter(|(_, turn)| turn.status.is_active())
+        .flat_map(|(index, turn)| turn_parts(index, turn))
+        .filter_map(|part| match part {
+            TranscriptPart::Work { key, .. } if unobserved(&key) => Some(key),
+            _ => None,
+        })
+        .collect()
 }
 
 const RECENT_WORK_ENTRIES: usize = 4;
@@ -1008,21 +1061,25 @@ struct WorkLogPresentation {
 }
 
 impl WorkLogPresentation {
-    fn from_turn(turn: &Turn, range: Range<usize>, entries: &[usize]) -> Self {
+    fn from_turn(turn: &Turn, range: Range<usize>, entries: impl IntoIterator<Item = usize>) -> Self {
         let active = turn.status.is_active();
         let mut tools = 0;
         let mut failed = 0;
-        for &index in entries {
+        let mut thoughts = 0;
+        let mut last = None;
+        for index in entries {
+            last = Some(index);
             if tool_view::is_tool(&turn.items[index]) {
                 tools += 1;
                 failed += usize::from(matches!(tool_status_in_turn(turn, index),
                     Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
+            } else {
+                thoughts += 1;
             }
         }
-        let thoughts = entries.len() - tools;
         let mut title = work_log_header_label(tools, thoughts);
         if active {
-            let activity = match &turn.items[*entries.last().expect("visible work entry")] {
+            let activity = match &turn.items[last.expect("visible work entry")] {
                 TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
                 _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
             };
@@ -2189,6 +2246,7 @@ mod tool_filter_tests {
             usage: None,
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         };
