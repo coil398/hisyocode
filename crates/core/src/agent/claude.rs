@@ -402,14 +402,61 @@ impl Drop for ClaudeLive {
     }
 }
 
+// Named profiles authenticate through their own Claude CLI login. Inherited
+// credentials, alternate API endpoints and credential-store overrides belong
+// to the launching environment and must not select the account.
+pub(super) const PROFILE_ENV_REMOVE: &[&str] = &[
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID",
+    "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+];
+
+fn profile_dir(home: &std::path::Path, location: &Location, name: Option<&str>) -> Result<Option<PathBuf>, AgentError> {
+    let Some(name) = name else { return Ok(None); };
+    if *location != Location::Native {
+        return Err(AgentError::Rejected { message: "Claude アカウントはローカル PC で選んでください".into() });
+    }
+    crate::account_profiles::resolve(home, "claude", name).map(Some).ok_or_else(|| AgentError::Rejected {
+        message: format!("Claude プロファイル「{name}」が見つかりません"),
+    })
+}
+
 pub(super) fn start_claude(
     params: StartParams,
     events: Sender<AgentEvent>,
     branch_title: Option<&str>,
     resume_at: Option<&str>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    let mcp = crate::mcp_selection::claude_launch(&crate::sys::home_dir(), &params.location, &params.cwd)?;
-    let spec = launch_spec(&params, resume_at, &mcp)?;
+    let home = crate::sys::home_dir();
+    let profile = profile_dir(&home, &params.location, params.account_profile.as_deref())?;
+    let mcp = crate::mcp_selection::claude_launch(&home, &params.location, &params.cwd, profile.as_deref())?;
+    let mut spec = launch_spec(&params, resume_at, &mcp)?;
+    if let Some(dir) = profile {
+        let dir = dir.to_str().ok_or_else(|| AgentError::Rejected { message: "プロファイルのパスを確認してください".into() })?;
+        let settings = ["--setting-sources", "user"];
+        let mut args: Vec<_> = settings.into_iter().map(str::to_owned).collect();
+        args.extend(["auth", "status", "--json"].map(str::to_owned));
+        let (program, args) = native_claude_command(args);
+        spec.env.push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
+        spec.env.push(("ANTHROPIC_CONFIG_DIR".into(), format!("{dir}/anthropic")));
+        let mut status = crate::sys::cmd(program);
+        for key in PROFILE_ENV_REMOVE { status.env_remove(key); }
+        let output = status.args(args).current_dir(&params.cwd).envs(spec.env.iter().cloned())
+            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .output().map_err(|error| AgentError::Io { message: error.to_string() })?;
+        let account: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+        if !output.status.success() || !account.is_some_and(|a|
+            a["loggedIn"] == true && a["authMethod"] == "claude.ai" && a["apiProvider"] == "firstParty"
+        ) {
+            return Err(AgentError::Rejected { message: "選んだ Claude プロファイルでログインしてください".into() });
+        }
+        spec.args.extend(settings.map(str::to_owned));
+    }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
     let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
     start_live(proc, params, events, title, mcp.config)
@@ -426,14 +473,18 @@ pub(crate) fn native_turns(
     location: &Location,
     cwd: &std::path::Path,
     native_id: &str,
+    profile: Option<&str>,
 ) -> Result<Vec<NativeTurn>, String> {
     use std::io::BufReader;
 
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できない".into());
     }
-    let projects = crate::provider_paths::ProviderPaths::resolve(home, location)
-        .map_err(|err| err.to_string())?.claude().join("projects");
+    let projects = match profile_dir(home, location, profile).map_err(|err| err.to_string())? {
+        Some(dir) => dir.join("projects"),
+        None => crate::provider_paths::ProviderPaths::resolve(home, location)
+            .map_err(|err| err.to_string())?.claude().join("projects"),
+    };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
     let path = transcript_path(&projects, Some(&normalized), native_id)
@@ -500,7 +551,7 @@ pub(super) fn rewind_claude(
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
     let reject = |message: String| AgentError::Rejected { message };
-    let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id)
+    let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id, params.account_profile.as_deref())
         .map_err(reject)?;
     let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがない".into()))?;
     let resume_at = if turns.len() > 1 {
@@ -2078,6 +2129,7 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
             model: None,

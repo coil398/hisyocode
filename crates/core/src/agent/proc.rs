@@ -122,7 +122,7 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
 
 impl ChildProc {
     pub fn spawn(spec: &LaunchSpec) -> Result<Self, AgentError> {
-        Self::spawn_inner(spec, None, None)
+        Self::spawn_inner(spec, None, None, &[])
     }
 
     pub(super) fn spawn_for(spec: &LaunchSpec, provider: &str, params: &StartParams) -> Result<Self, AgentError> {
@@ -130,15 +130,16 @@ impl ChildProc {
             .filter(|_| params.fork_from_native_id.is_none())
             .map(|id| SessionLease::acquire(provider, &params.location, id, true)).transpose()?;
         let owner = (provider.to_owned(), params.location.clone());
-        Self::spawn_inner(spec, Some(owner), lease)
+        let remove = if provider == "claude" && params.account_profile.is_some() { super::claude::PROFILE_ENV_REMOVE } else { &[] };
+        Self::spawn_inner(spec, Some(owner), lease, remove)
     }
 
     fn spawn_inner(
-        spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>,
+        spec: &LaunchSpec, session_owner: Option<(String, location::Location)>, lease: Option<SessionLease>, remove: &[&str],
     ) -> Result<Self, AgentError> {
         let wsl = spec.program.eq_ignore_ascii_case("wsl.exe");
         #[cfg(unix)]
-        let mut child = spawn_from_keeper(managed_command(spec)).map_err(io_agent)?;
+        let mut child = spawn_from_keeper(managed_command(spec, remove)).map_err(io_agent)?;
         #[cfg(windows)]
         let mut child = {
             let wrapped;
@@ -149,7 +150,7 @@ impl ChildProc {
             } else {
                 spec
             };
-            let mut child = super::windows_job::spawn(spec).map_err(io_agent)?;
+            let mut child = super::windows_job::spawn(spec, remove).map_err(io_agent)?;
             if wsl {
                 child.start().map_err(io_agent)?;
             }
@@ -416,7 +417,7 @@ fn exit_code(status: ExitStatus) -> Option<i32> {
 }
 
 #[cfg(unix)]
-fn managed_command(spec: &LaunchSpec) -> Command {
+fn managed_command(spec: &LaunchSpec, remove: &[&str]) -> Command {
     use std::os::unix::process::CommandExt;
     let owner = std::process::id();
     // Linux has a kernel parent-death signal. macOS needs the monitor's parent check.
@@ -424,6 +425,7 @@ fn managed_command(spec: &LaunchSpec) -> Command {
     let mut command = crate::sys::cmd("/bin/bash");
     // Privileged mode skips BASH_ENV for the monitor without changing the agent's environment.
     command.args(["-p", "-c", WATCH_AGENT, "hisyocode-agent", &watch_parent.to_string(), platform, &spec.program]);
+    for key in remove { command.env_remove(key); }
     command.args(&spec.args).envs(spec.env.iter().cloned());
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
@@ -832,6 +834,7 @@ mod tests {
         let starts = dir.path().join("starts");
         let id = uuid::Uuid::new_v4().to_string();
         let params = StartParams {
+            account_profile: None,
             cwd: dir.path().into(),
             additional_folders: Vec::new(),
             model: None,

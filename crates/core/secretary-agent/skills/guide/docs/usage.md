@@ -361,3 +361,25 @@ OAuth は HTTPS または localhost で使う。別の端末の Hermes やチャ
 音声入力は `HISYOCODE_STT` に実行ファイルを指定して使う。入力欄の「…」→「音声入力を開始」でその実行ファイルを起動する。
 
 設定の「一般」でテーマ、カラーセット、文字の大きさを変えられる。
+
+### Codex アカウントを選ぶ
+
+ローカル PC の新規スレッドでモデル選択を開き、Codex タブでプロファイル名を選ぶ。「既定のアカウント」は普段の Codex CLI と同じ。選んだ名前は会話に保存される。
+
+名前ごとに専用フォルダーを作り、公式 CLI で ChatGPT にログインする。名前には英数字、ハイフン、アンダースコアが使える。macOS / Linux で work を登録する例。
+
+```sh
+mkdir -p "$HOME/.hisyocode/codex-profiles/work" && CODEX_HOME="$HOME/.hisyocode/codex-profiles/work" codex -c 'cli_auth_credentials_store="file"' login
+```
+
+会話を再開する間はフォルダーとログイン先を維持する。プロファイルを削除した場合やログアウトした場合は、その会話の起動時にエラーが出る。
+
+### Claude Code アカウントを選ぶ
+
+新規スレッドのモデル選択で Claude タブを開き、登録した名前を選ぶ。名前ごとに専用フォルダーを作り、claude.ai アカウントでログインする。
+
+```sh
+mkdir -p "$HOME/.hisyocode/claude-profiles/work" && CLAUDE_CONFIG_DIR="$HOME/.hisyocode/claude-profiles/work" claude auth login --claudeai
+```
+
+名前付きの Claude はユーザー設定を読み、claude.ai の直接ログインを使う。macOS では CLI がこのパスに対応する Keychain 項目を使う。登録時と同じパスを使う。選んだ会話は再開時も同じアカウントを使い、プロファイルの削除後やログアウト後は送信前に止まる。

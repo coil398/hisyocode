@@ -45,7 +45,7 @@ fn thread_delegate_starts_child_and_returns_its_first_result(cx: &mut TestAppCon
             std::thread::sleep(Duration::from_millis(10));
             model.live.refresh();
         }
-        let meta = ThreadMeta { thread_id: parent.0.clone(), agent: "codex".into(), cwd: Some(cwd.display().to_string()), location: None, title: None, native_session_id: Some("native".into()), model: None, parent: None };
+        let meta = ThreadMeta { account_profile: None, thread_id: parent.0.clone(), agent: "codex".into(), cwd: Some(cwd.display().to_string()), location: None, title: None, native_session_id: Some("native".into()), model: None, parent: None };
         let started = ThreadEvent { thread_id: parent.clone(), seq: 1, at_ms: 1, event: AgentEvent::Started { native_session_id: "native".into(), model: "fake".into() } };
         event_replay::save_meta(&home.dir, &meta).unwrap();
         event_replay::append(&home.dir, &started).unwrap();
@@ -594,6 +594,7 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
     event_replay::save_meta(
         &home.dir,
         &ThreadMeta {
+            account_profile: None,
             thread_id: "owned-1".into(),
             agent: "codex".into(),
             cwd: Some(folder.display().to_string()),
@@ -1559,6 +1560,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
     event_replay::save_meta(
         &home.dir,
         &ThreadMeta {
+            account_profile: None,
             thread_id: "h-owned-1".into(),
             agent: "codex".into(),
             cwd: Some(folder.display().to_string()),

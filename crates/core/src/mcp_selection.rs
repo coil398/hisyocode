@@ -528,6 +528,7 @@ pub(crate) fn claude_launch(
     home: &Path,
     location: &Location,
     cwd: &Path,
+    profile: Option<&Path>,
 ) -> Result<ClaudeLaunch, AgentError> {
     let _timer = crate::dlog::slow("mcp.claude.launch");
     let prefs = crate::ui_prefs::load(home).mcp;
@@ -544,7 +545,8 @@ pub(crate) fn claude_launch(
     {
         return Ok(launch);
     }
-    let paths = Paths::resolve(home, location, Some(cwd))?;
+    let mut paths = Paths::resolve(home, location, Some(cwd))?;
+    if let Some(dir) = profile { paths.claude_config = Some(dir.to_path_buf()); }
     let sources = ClaudeSources::read(&paths);
     let disabled: BTreeSet<_> = sources
         .definitions
@@ -603,12 +605,14 @@ pub(crate) fn codex_args(
     home: &Path,
     location: &Location,
     cwd: &Path,
+    profile_home: Option<&Path>,
 ) -> Result<Vec<String>, AgentError> {
     let prefs = crate::ui_prefs::load(home).mcp;
     if prefs.codex_off.is_empty() {
         return Ok(Vec::new());
     }
-    let paths = Paths::resolve(home, location, Some(cwd))?;
+    let mut paths = Paths::resolve(home, location, Some(cwd))?;
+    if let Some(profile_home) = profile_home { paths.codex_home = Some(profile_home.into()); }
     let names: BTreeSet<_> = codex_servers(&paths)
         .into_iter()
         .filter(|server| !prefs.enabled(Provider::Codex, server))
@@ -852,7 +856,7 @@ mod tests {
         }
         crate::ui_prefs::save(home.path(), &prefs).unwrap();
 
-        let launch = claude_launch(home.path(), &Location::Native, &cwd).unwrap();
+        let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
         let path = launch.config.as_deref().unwrap();
         assert_eq!(&launch.args[..2], ["--strict-mcp-config", "--mcp-config"]);
         assert_eq!(Path::new(&launch.args[2]), path);
@@ -916,7 +920,7 @@ mod tests {
                         .mcp
                         .set_enabled(Provider::Claude, connector.clone(), connector_on);
                     crate::ui_prefs::save(home.path(), &prefs).unwrap();
-                    let launch = claude_launch(home.path(), &Location::Native, &cwd).unwrap();
+                    let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
                     assert_eq!(
                         launch.env,
                         if connectors_on {
@@ -966,7 +970,7 @@ mod tests {
         assert!(!prefs.mcp.claude_ai);
         assert!(prefs.mcp.enabled(Provider::Claude, &personal));
         assert!(prefs.mcp.enabled(Provider::Codex, &personal));
-        assert!(codex_args(home.path(), &Location::Native, &cwd)
+        assert!(codex_args(home.path(), &Location::Native, &cwd, None)
             .unwrap()
             .is_empty());
         prefs
@@ -981,7 +985,7 @@ mod tests {
         assert_eq!(loaded, prefs);
         assert!(loaded.mcp.enabled(Provider::Claude, &personal));
         assert!(!loaded.mcp.enabled(Provider::Codex, &personal));
-        let args = codex_args(home.path(), &Location::Native, &cwd).unwrap();
+        let args = codex_args(home.path(), &Location::Native, &cwd, None).unwrap();
         assert_eq!(args[0], "-c");
         let overrides: toml::Table = args[1].parse().unwrap();
         assert_eq!(overrides["mcp_servers"].as_table().unwrap().len(), 1);
@@ -994,11 +998,11 @@ mod tests {
             .mcp
             .set_enabled(Provider::Codex, server(Source::Project, "project"), false);
         crate::ui_prefs::save(home.path(), &loaded).unwrap();
-        assert!(!codex_args(home.path(), &Location::Native, &cwd)
+        assert!(!codex_args(home.path(), &Location::Native, &cwd, None)
             .unwrap()
             .is_empty());
         fs::write(home.path().join(".codex/config.toml"), "").unwrap();
-        assert!(codex_args(home.path(), &Location::Native, &cwd)
+        assert!(codex_args(home.path(), &Location::Native, &cwd, None)
             .unwrap()
             .is_empty());
     }

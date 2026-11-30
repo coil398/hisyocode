@@ -760,6 +760,32 @@ impl RootView {
                                 })
                                 .child(div().id("picker-provider-scroll").flex().flex_col()
                                 .flex_1().min_h_0().gap_1().overflow_y_scroll()
+                                .when(self.new_composer() && self.new_thread.remote.is_none()
+                                    && location == Location::Native && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
+                                    let Some(provider) = tab.as_ref() else { return pane; };
+                                    let Some(names) = self.picker.account_profiles.get(provider.as_str()) else { return pane; };
+                                    if names.is_empty() && self.new_thread.account_profile.is_none() { return pane; }
+                                    let selected = self.new_thread.account_profile.as_deref().filter(|_| self.new_thread.provider.as_ref() == Some(provider));
+                                    pane.children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
+                                        let label = format!("{} {}", if name.as_deref() == selected { "✓" } else { "" }, name.as_deref().unwrap_or("既定のアカウント"));
+                                        let provider = provider.clone();
+                                        let selector = format!("{}-profile-{index}", provider.as_str());
+                                        menu_row(("account-profile", index), theme)
+                                            .debug_selector(move || selector)
+                                            .child(label)
+                                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                if root.composer_provider().as_ref() != Some(&provider) {
+                                                    root.new_thread.provider = Some(provider.clone());
+                                                    root.composer.set_model(None);
+                                                    root.composer.effort = None;
+                                                }
+                                                root.new_thread.provider = Some(provider.clone());
+                                                root.new_thread.account_profile = name.clone();
+                                                root.remember_fresh_choice();
+                                                cx.notify();
+                                            }))
+                                    }))
+                                })
                                 .child(
                                     menu_row("picker-favorites", theme)
                                         .text_size(crate::theme::TEXT_XS)

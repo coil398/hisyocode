@@ -607,6 +607,7 @@ fn call(
 fn live_meta(supervisor: &Supervisor, info: &ThreadInfo) -> Option<ThreadMeta> {
     let (provider, params, _) = supervisor.start_meta(&info.thread_id)?;
     Some(ThreadMeta {
+        account_profile: params.account_profile,
         thread_id: info.thread_id.0.clone(),
         agent: provider.0,
         cwd: Some(params.cwd.to_string_lossy().into_owned()),
@@ -816,6 +817,7 @@ fn launch(
         .start(
             &provider,
             StartParams {
+                account_profile: None,
                 cwd,
                 location,
                 additional_folders,

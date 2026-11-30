@@ -477,6 +477,7 @@ impl AgentClient for RemoteAgent {
             "provider": provider.0,
             "cwd": params.cwd,
             "additionalFolders": params.additional_folders,
+            "accountProfile": params.account_profile,
             "model": params.model,
             "permissionMode": params.permission_mode,
             "initialPrompt": params.initial_prompt,
@@ -757,6 +758,7 @@ impl RemoteHistory {
         let _span = hisyocode_core::dlog::slow("remote.history.replay");
         let id = &info.thread_id.0;
         let meta = ThreadMeta {
+            account_profile: None,
             thread_id: id.clone(),
             agent: info.provider.0.clone(),
             cwd: None,

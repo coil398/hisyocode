@@ -126,6 +126,7 @@ impl Fixture {
             .start(
                 &ProviderId("fake".into()),
                 StartParams {
+                    account_profile: None,
                     cwd: self.home.clone(),
                     additional_folders: Vec::new(),
                     model: None,

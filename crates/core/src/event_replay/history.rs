@@ -368,6 +368,7 @@ impl History {
                             &session.location.clone().unwrap_or_default(),
                             cwd,
                             native,
+                            self.meta.as_ref().and_then(|m| m.account_profile.as_deref()),
                         )
                         .ok()
                     });
