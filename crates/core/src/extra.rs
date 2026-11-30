@@ -116,6 +116,37 @@ mod tests {
     }
 
     #[test]
+    fn undelivered_assignments_leave_the_job_open() {
+        let job = crate::work::add("引き継ぎの確認", "依頼の本文");
+        let target = "missing-assignment-target";
+        assert_eq!(
+            crate::work::assign(&job.title, target).err().as_deref(),
+            Some("エージェントがない")
+        );
+        let saved = crate::work::find(&job.id).unwrap();
+        assert_eq!(saved.status, "open");
+        assert!(saved.agent_id.is_empty());
+
+        let supervisor = Supervisor::new(vec![]);
+        let result = run_owned_op(
+            &supervisor,
+            &ThreadId(target.into()),
+            None,
+            SecretaryOp {
+                op: "assign",
+                id: &job.id,
+                text: target,
+                action: "",
+                op_id: "assign-test",
+            },
+        );
+        assert!(result.is_err());
+        let saved = crate::work::find(&job.id).unwrap();
+        assert_eq!(saved.status, "open");
+        assert!(saved.agent_id.is_empty());
+    }
+
+    #[test]
     fn halt_reports_that_an_external_turn_cannot_be_interrupted() {
         let result = halt("claude".into(), "external".into(), String::new(), "stop".into());
         assert_eq!(result.unwrap_err(), "外の端末には割り込みを送れない");
@@ -753,8 +784,22 @@ fn run_owned_op(
         op_id,
     }: SecretaryOp<'_>,
 ) -> Result<String, String> {
-    let job_prompt;
-    let body = match op {
+    let send = |body: &str| {
+        if body.is_empty() {
+            return Err("空".into());
+        }
+        supervisor
+            .send_prompt_with_options(
+                thread_id,
+                &[PromptPart::Text(body.to_owned())],
+                &TurnOptions {
+                    send_id: Some(op_id.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())
+    };
+    match op {
         "permit" => {
             let pending = supervisor.pending_requests(thread_id);
             let [request] = pending.as_slice() else {
@@ -772,35 +817,20 @@ fn run_owned_op(
             supervisor
                 .approve(thread_id, &request.id, decision)
                 .map_err(|error| error.to_string())?;
-            return Ok("sent".into());
         }
         "assign" => {
-            let job = crate::work::mark_assigned(id, text)?;
-            job_prompt = crate::work::prompt(&job);
-            &job_prompt
+            let job = crate::work::find(id)?;
+            send(&crate::work::prompt(&job))?;
+            crate::work::mark_assigned(&job.id, text)?;
         }
         "whip" if status == Some(SessionStatus::Running) => {
             supervisor
                 .steer(thread_id, WHIP_TEXT)
                 .map_err(|error| error.to_string())?;
-            return Ok("sent".into());
         }
-        "whip" => WHIP_TEXT,
-        _ => text.trim(),
-    };
-    if body.is_empty() {
-        return Err("空".into());
+        "whip" => send(WHIP_TEXT)?,
+        _ => send(text.trim())?,
     }
-    supervisor
-        .send_prompt_with_options(
-            thread_id,
-            &[PromptPart::Text(body.to_owned())],
-            &TurnOptions {
-                send_id: Some(op_id.to_owned()),
-                ..Default::default()
-            },
-        )
-        .map_err(|error| error.to_string())?;
     Ok("sent".into())
 }
 
