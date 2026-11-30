@@ -76,6 +76,20 @@ cargo run -p hisyocode
 cargo test --workspace
 ```
 
+macOS のテストと起動確認は一時 HOME と作業フォルダを使う。Cargo と Rustup の保存先は現在の設定を引き継ぐ。
+
+```
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+test_home="$(mktemp -d)"
+test_repo="$test_home/作業 フォルダ"
+mkdir -p "$test_repo"
+HOME="$test_home" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" cargo test --workspace --locked
+HOME="$test_home" CARGO_HOME="$cargo_home" RUSTUP_HOME="$rustup_home" HISYOCODE_RESIDENT_APPLY=0 cargo run -p hisyocode -- --open "$test_repo"
+```
+
+画面で設定、パレット、新規作業フォルダ、戻る操作を確認する。通常シェルで `pwd` と日本語の出力も確認する。配布アプリをFinderから起動した環境では、設定した外部CLIの起動も確認する。Finder起動はターミナルのPATHを引き継がないため、ターミナルからの確認だけで代用しない。
+
 ## 4. ディスプレイが無い Linux
 
 `Xvfb` を `:99` で起動する。`XDG_RUNTIME_DIR` は空のディレクトリ。

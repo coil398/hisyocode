@@ -8466,7 +8466,7 @@ mod tests {
     static REAL_HOME: Mutex<()> = Mutex::new(());
 
     fn collect_real_logs(home: &Path) -> Vec<Agent> {
-        // 実ホームからはログだけを読む。SQLite の WAL や SHM には触れない。
+        // Claude/Codex の session logs だけを読む。SQLite の WAL や SHM には触れない。
         let roots = [
             ("claude", ".claude/projects"),
             ("codex", ".codex/sessions"),
@@ -9231,31 +9231,56 @@ mod tests {
     }
 
     #[test]
-    fn collect_real_home_warns_and_ages() {
-        // 実機: WAL が閾値超なら警告が出ること、keep=0 なら24h超のエージェントが残ること
+    fn old_fixture_sessions_remain_and_large_wal_warns() {
         let _g = REAL_HOME.lock().unwrap();
-        let Some(home) = crate::test_home::original_home() else { return };
-        let agents = collect_real_logs(home);
-        let db = home.join(".local/share/devin/cli/sessions.db");
+        let home = tempfile::tempdir().unwrap();
+        let projects = home.path().join(".claude/projects");
+        fs::create_dir_all(&projects).unwrap();
+        let now = now_ms();
+        let old = now.saturating_sub(2 * 24 * 60 * 60 * 1000);
+        let log = write_jsonl(
+            &projects,
+            "old-session.jsonl",
+            &serde_json::json!({
+                "type": "user",
+                "sessionId": "old-session",
+                "timestamp": old,
+                "message": {"role": "user", "content": "old fixture session"},
+            }).to_string(),
+        );
+        fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(old as u64))
+            .unwrap();
+
+        assert_eq!(keep_ms(), 0);
+        let agents = collect_real_logs(home.path());
+        assert!(
+            agents.iter().any(|agent| {
+                agent.session_id == "old-session"
+                    && agent.last_beat_at > 0
+                    && now.saturating_sub(u128::from(agent.last_beat_at)) > 86_400_000
+            }),
+            "keep=0 で24h超のfixture sessionが残らない"
+        );
+
+        let db = home.path().join(".local/share/devin/cli/sessions.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        fs::write(&db, b"fixture").unwrap();
+        let wal = wal_path(&db);
+        fs::File::create(&wal)
+            .unwrap()
+            .set_len(512 * 1024 * 1024 + 1)
+            .unwrap();
         wal_note(&db);
-        if let Ok(m) = fs::metadata(db.with_extension("db-wal")) {
-            if m.len() > 512 * 1024 * 1024 {
-                let w = warnings();
-                assert!(
-                    w.iter().any(|x| x.contains("WAL")),
-                    "WAL が {}B なのに警告なし",
-                    m.len()
-                );
-            }
-        }
-        if keep_ms() == 0 {
-            let now = now_ms() as u64;
-            let old = agents
-                .iter()
-                .filter(|a| a.last_beat_at > 0 && now - a.last_beat_at > 86_400_000)
-                .count();
-            assert!(old > 0, "keep=0 なのに24h超のエージェントが0件");
-        }
+        assert!(
+            warnings().iter().any(|warning| {
+                warning.contains(db.to_string_lossy().as_ref()) && warning.contains("WAL")
+            }),
+            "閾値を超えたWALの警告がない"
+        );
     }
 
     #[test]

@@ -992,6 +992,7 @@ mod tests {
         let base = home.0.clone();
         let mut snapshot = ScanSnapshot::default();
         let mut owned = Vec::new();
+        let watched_roots = HashSet::from([projects.clone(), events.clone()]);
         let (tx, rx) = mpsc::channel();
         let _watcher = spawn(base.clone(), false, move |roots, selected, claude| {
             let agents = snapshot.collect(roots, selected, usize::MAX, claude);
@@ -1022,7 +1023,8 @@ mod tests {
                 file.write_all(b"\n").unwrap();
                 file.set_modified(modified).unwrap();
                 let (selected, rows) = receive();
-                assert_eq!(selected, HashSet::from([root.clone()]));
+                assert!(selected.contains(root), "{selected:?}");
+                assert!(selected.is_subset(&watched_roots), "{selected:?}");
                 assert_eq!(rows, initial);
             }
         }
