@@ -6,6 +6,10 @@ use std::time::Instant;
 
 use crate::agent::{ProviderId, ThreadId};
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod gpu;
+#[cfg(target_os = "linux")]
+mod linux_gpu;
 #[cfg(any(target_os = "linux", windows))]
 mod procfs;
 #[cfg(any(target_os = "macos", test))]
@@ -83,6 +87,10 @@ pub struct Sample {
 pub struct Sampler {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     cpu: CpuDeltas,
+    #[cfg(target_os = "linux")]
+    gpu: linux_gpu::Sampler,
+    #[cfg(target_os = "macos")]
+    gpu: macos::GpuSampler,
     #[cfg(target_os = "macos")]
     started: Option<Instant>,
     #[cfg(windows)]
@@ -96,9 +104,15 @@ impl Sampler {
     pub fn sample(&mut self, agents: &[AgentProcess]) -> Sample {
         let at = Instant::now();
         #[cfg(target_os = "linux")]
-        let sample = procfs::sample(at, &mut self.cpu, agents);
+        let sample = procfs::sample(at, &mut self.cpu, &mut self.gpu, agents);
         #[cfg(target_os = "macos")]
-        let sample = macos::sample(at, *self.started.get_or_insert(at), &mut self.cpu, agents);
+        let sample = macos::sample(
+            at,
+            *self.started.get_or_insert(at),
+            &mut self.cpu,
+            &mut self.gpu,
+            agents,
+        );
         #[cfg(windows)]
         let sample = self.windows.sample(at, agents);
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

@@ -3,8 +3,10 @@ use super::{
     owned_processes, AgentProcess, CpuDeltas, Domain, Entry, Owner, Process, ProcessTable, Sample,
     Usage,
 };
+use super::gpu;
+use std::collections::HashMap;
 #[cfg(target_os = "macos")]
-use std::{collections::HashMap, mem::MaybeUninit, path::Path, sync::OnceLock, time::Instant};
+use std::{mem::MaybeUninit, path::Path, sync::OnceLock, time::Instant};
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -55,6 +57,7 @@ pub(super) fn sample(
     at: Instant,
     started: Instant,
     cpu: &mut CpuDeltas,
+    gpu: &mut GpuSampler,
     agents: &[AgentProcess],
 ) -> Sample {
     static TIMEBASE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
@@ -123,7 +126,7 @@ pub(super) fn sample(
             .filter(|agent| matches!(agent.location, crate::agent::location::Location::Native))
             .map(|agent| (agent.pid, Owner::Agent(agent.clone()))),
     );
-    let processes = owned_processes(&table, roots)
+    let mut processes: Vec<_> = owned_processes(&table, roots)
         .into_iter()
         .map(|(pid, owner)| {
             let (born, ticks, rss) = stats[&pid];
@@ -143,6 +146,7 @@ pub(super) fn sample(
         })
         .collect();
     cpu.finish(system);
+    gpu.sample(elapsed as u64, &mut processes, &stats);
     Sample {
         host: Domain {
             distro: None,
@@ -152,6 +156,83 @@ pub(super) fn sample(
         },
         guests: Vec::new(),
     }
+}
+
+#[derive(Default)]
+pub(super) struct GpuSampler {
+    clients: gpu::Deltas<(u32, u64, u64)>,
+}
+
+impl GpuSampler {
+    #[cfg(target_os = "macos")]
+    fn sample(
+        &mut self,
+        elapsed: u64,
+        rows: &mut [Process],
+        stats: &HashMap<u32, (u64, u64, u64)>,
+    ) {
+        let text = gpu::command_output(
+            "/usr/sbin/ioreg",
+            &["-r", "-l", "-w0", "-c", "IOAccelerator"],
+        );
+        let clients = text.as_deref().map_or_else(HashMap::new, ioreg_clients);
+        for row in rows {
+            if let Some(clients) = clients.get(&row.pid) {
+                row.usage.gpu = self.process(row.pid, stats[&row.pid].0, elapsed, clients);
+            }
+        }
+        self.clients.finish();
+    }
+
+    fn process(
+        &mut self,
+        pid: u32,
+        born: u64,
+        elapsed: u64,
+        clients: &HashMap<u64, u64>,
+    ) -> Option<f64> {
+        clients
+            .iter()
+            .filter_map(|(&id, &nanos)| self.clients.usage((pid, born, id), nanos, elapsed, 1))
+            .reduce(|total, value| total + value)
+    }
+}
+
+fn ioreg_clients(text: &str) -> HashMap<u32, HashMap<u64, u64>> {
+    let mut clients = HashMap::<u32, HashMap<u64, u64>>::new();
+    for node in text.split("+-o ").skip(1) {
+        let mut lines = node.lines();
+        let Some(id) = lines.next().and_then(|line| {
+            let (_, id) = line.split_once(", id 0x")?;
+            u64::from_str_radix(id.split_once(',')?.0, 16).ok()
+        }) else {
+            continue;
+        };
+        let mut pid = None;
+        let mut direct_time = None;
+        let mut app_time = None;
+        for line in lines {
+            let line = line.trim_start_matches([' ', '|']);
+            if let Some(creator) = line.strip_prefix("\"IOUserClientCreator\" = \"pid ") {
+                pid = creator
+                    .split_once(',')
+                    .and_then(|(pid, _)| pid.parse::<u32>().ok());
+            } else if let Some(nanos) = line.strip_prefix("\"accumulatedGPUTime\" = ") {
+                direct_time = nanos.parse::<u64>().ok();
+            } else if let Some(usage) = line.strip_prefix("\"AppUsage\" = ") {
+                app_time = usage
+                    .split("\"accumulatedGPUTime\"=")
+                    .skip(1)
+                    .filter_map(|field| field.split([',', '}']).next()?.parse::<u64>().ok())
+                    .reduce(u64::saturating_add);
+            }
+        }
+        // PerformanceStatistics describes the accelerator as a whole, not its user clients.
+        if let (Some(pid), Some(nanos)) = (pid, direct_time.or(app_time)) {
+            clients.entry(pid).or_default().insert(id, nanos);
+        }
+    }
+    clients
 }
 
 #[cfg(target_os = "macos")]
@@ -218,6 +299,36 @@ fn used_memory() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darwin_ioreg_attributes_gpu_time_to_live_clients_only() {
+        let registry = r#"
++-o AGXAccelerator <class AGXAccelerator, id 0x100, registered>
+  |   "PerformanceStatistics" = {"Device Utilization %"=100}
+  +-o AGXDeviceUserClient <class AGXDeviceUserClient, id 0x101, !registered>
+  |   "AppUsage" = ({"API"="Metal","accumulatedGPUTime"=200},{"API"="Metal","accumulatedGPUTime"=100})
+  |   "IOUserClientCreator" = "pid 42, WindowServer"
+  | +-o AGXSharedUserClient <class AGXSharedUserClient, id 0x102, !registered>
+  |     "IOUserClientCreator" = "pid 42, WindowServer"
+  +-o IOAccelDevice2 <class IOAccelDevice2, id 0x103, !registered>
+      "IOUserClientCreator" = "pid 42, WindowServer"
+      "accumulatedGPUTime" = 700
+  +-o AGXDeviceUserClient <class AGXDeviceUserClient, id 0x104, !registered>
+      "IOUserClientCreator" = "pid 43, idle"
+      "AppUsage" = ({"accumulatedGPUTime"=0})
+"#;
+        let clients = ioreg_clients(registry);
+        assert_eq!(clients[&42], HashMap::from([(0x101, 300), (0x103, 700)]));
+        assert_eq!(clients[&43], HashMap::from([(0x104, 0)]));
+
+        let mut gpu = GpuSampler::default();
+        assert_eq!(gpu.process(42, 1, 1000, &clients[&42]), None);
+        assert_eq!(gpu.process(43, 1, 1000, &clients[&43]), None);
+        gpu.clients.finish();
+        // The second client closed. Its old accumulated time must not cancel the first client's work.
+        assert_eq!(gpu.process(42, 1, 2000, &HashMap::from([(0x101, 550)])), Some(25.));
+        assert_eq!(gpu.process(43, 1, 2000, &clients[&43]), Some(0.));
+    }
 
     #[test]
     fn darwin_ticks_convert_to_nanoseconds() {

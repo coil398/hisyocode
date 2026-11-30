@@ -313,35 +313,46 @@ mod tests {
     #[test]
     fn unix_pty_resizes_echoes_and_closes() {
         use crate::agent::location::Location;
+        use std::time::{Duration, Instant};
+
         let sh = "/bin/sh";
-        if !std::path::Path::new(sh).is_file() {
+        if !Path::new(sh).try_exists().expect("check /bin/sh") {
             return;
         }
         let choice = ShellChoice {
             id: "sh".into(),
             label: "sh".into(),
             program: sh.into(),
-            args: vec!["-c".into(), "read -r line; stty size; printf 'hello\n'; exec sleep 30".into()],
+            args: vec![
+                "-c".into(),
+                "read -r line && stty size && printf 'received <%s>\\n' \"$line\" || exit 1; exit 7".into(),
+            ],
             location: Location::Native,
         };
         let mut term = Terminal::new("pty-test", None);
-        if term.start(&choice, HostOs::Unix).is_err() {
-            return;
-        }
+        term.start(&choice, HostOs::Unix)
+            .expect("start /bin/sh in Unix PTY");
         term.resize(96, 18).unwrap();
-        term.write(b"\n").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut body = String::new();
-        while std::time::Instant::now() < deadline {
-            let _ = term.poll();
-            body = term.snapshot().lines.join("\n");
-            if body.contains("hello") {
-                break;
+        term.write(b"pty input\n").unwrap();
+        let has_line = |snapshot: &TerminalSnapshot, expected: &str| {
+            snapshot.lines.iter().any(|line| line.trim_end_matches('\r') == expected)
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (snapshot, exit) = loop {
+            term.poll().unwrap();
+            let snapshot = term.snapshot();
+            let exit = term.exit_code().unwrap();
+            if (exit.is_some() && has_line(&snapshot, "received <pty input>"))
+                || Instant::now() >= deadline
+            {
+                break (snapshot, exit);
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let _ = term.close();
-        assert!(body.contains("hello"), "{body}");
-        assert!(body.contains("18 96"), "{body}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(exit, Some(7), "{:?}", snapshot.lines);
+        assert!(has_line(&snapshot, "18 96"), "{:?}", snapshot.lines);
+        assert!(has_line(&snapshot, "received <pty input>"), "{:?}", snapshot.lines);
+        term.close().unwrap();
+        assert!(!term.running());
     }
 }

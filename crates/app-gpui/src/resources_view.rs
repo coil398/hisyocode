@@ -274,7 +274,11 @@ impl RootView {
                 if !app.is_empty() {
                     section = section.child(
                         group(theme)
-                            .child(summary("hisyocode 合計", totals.app, theme))
+                            .child(summary(
+                                "hisyocode 合計",
+                                usage_text(totals.app, true),
+                                theme,
+                            ))
                             .children(charts(|row| row.app))
                             .children(app.into_iter().map(|proc| process_row(proc, None, theme))),
                     );
@@ -293,7 +297,11 @@ impl RootView {
                     section =
                         section.child(
                             group(theme)
-                                .child(summary("AI エージェント合計", totals.agents, theme))
+                                .child(summary(
+                                    "AI エージェント合計",
+                                    usage_text(totals.agents, true),
+                                    theme,
+                                ))
                                 .children(agent_charts)
                                 .children(providers.into_iter().map(|(provider, processes)| {
                                     let total = sum(processes.iter().map(|(proc, _)| *proc));
@@ -307,7 +315,7 @@ impl RootView {
                                     group(theme)
                                         .child(summary(
                                             crate::live::provider_label(provider),
-                                            total,
+                                            usage_text(total, true),
                                             theme,
                                         ))
                                         .children(threads.into_values().map(|processes| {
@@ -319,11 +327,10 @@ impl RootView {
                                                 .when_some(
                                                     title.filter(|_| processes.len() > 1),
                                                     |thread, title| {
+                                                        let total = sum(processes.iter().map(|(proc, _)| *proc));
                                                         thread.child(summary(
                                                             title,
-                                                            sum(processes
-                                                                .iter()
-                                                                .map(|(proc, _)| *proc)),
+                                                            usage_text(total, true),
                                                             theme,
                                                         ))
                                                     },
@@ -343,7 +350,7 @@ impl RootView {
                 if !vm.is_empty() {
                     section = section.child(
                         group(theme)
-                            .child(summary("WSL VM", totals.vm, theme))
+                            .child(summary("WSL VM", usage_text(totals.vm, true), theme))
                             .children(charts(|row| row.vm))
                             .children(vm.into_iter().map(|proc| process_row(proc, None, theme))),
                     );
@@ -353,10 +360,7 @@ impl RootView {
                         group(theme)
                             .child(summary(
                                 if domain.distro.is_some() { "WSL 全体のメモリ" } else { "システムメモリ" },
-                                Usage {
-                                    memory: Some(bytes),
-                                    ..Usage::default()
-                                },
+                                memory(bytes),
                                 theme,
                             ))
                             .children(charts(|row| row.distro)),
@@ -404,7 +408,7 @@ fn group(theme: Theme) -> Div {
         .border_color(rgb(theme.line))
 }
 
-fn summary(label: &str, usage: Usage, theme: Theme) -> Div {
+fn summary(label: &str, text: String, theme: Theme) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -423,7 +427,7 @@ fn summary(label: &str, usage: Usage, theme: Theme) -> Div {
         .child(
             div()
                 .text_color(rgb(theme.fg[1]))
-                .child(usage_text(usage, true)),
+                .child(text),
         )
 }
 
@@ -477,11 +481,16 @@ fn usage_text(usage: Usage, detail: bool) -> String {
     [
         usage.cpu.map(|value| format!("CPU {}", percentage(value))),
         usage.memory.map(memory),
-        usage.gpu.map(|value| format!("GPU {}", percentage(value))),
         usage
-            .gpu_memory
-            .filter(|_| detail)
-            .map(|value| format!("VRAM {}", memory(value))),
+            .gpu
+            .map(|value| format!("GPU {}", percentage(value)))
+            .or_else(|| detail.then(|| "GPU なし".into())),
+        detail.then(|| {
+            usage.gpu_memory.map_or_else(
+                || "VRAM なし".into(),
+                |value| format!("VRAM {}", memory(value)),
+            )
+        }),
         usage
             .private_memory
             .filter(|_| detail)
@@ -525,7 +534,7 @@ const METRICS: [Metric; 4] = [
         axis_min: (1024 * 1024) as f64,
     },
     Metric {
-        label: "GPU (3D)",
+        label: "GPU",
         value: |u| u.gpu,
         format: |v| format!("{v:.1}%"),
         axis_min: 100.,
@@ -690,6 +699,16 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use hisyocode_core::agent::{location::Location, ProviderId, ThreadId};
 
+    #[test]
+    fn resources_distinguish_unavailable_gpu_from_measured_zero() {
+        assert_eq!(usage_text(Usage::default(), true), "GPU なし · VRAM なし");
+        let zero = Usage {
+            gpu: Some(0.),
+            gpu_memory: Some(0),
+            ..Usage::default()
+        };
+        assert_eq!(usage_text(zero, true), "GPU 0.0% · VRAM 0 MiB");
+    }
     fn fake_sample(at: Instant) -> Sample {
         let agent = AgentProcess {
             pid: 415,
@@ -856,7 +875,7 @@ mod tests {
         assert!(cx.debug_bounds("resources-page").is_some());
         assert!(cx.debug_bounds("resources-chart-CPU").is_some());
         assert!(cx.debug_bounds("resources-chart-メモリ").is_some());
-        assert!(cx.debug_bounds("resources-chart-GPU (3D)").is_some());
+        assert!(cx.debug_bounds("resources-chart-GPU").is_some());
         assert!(cx.debug_bounds("resources-footer").is_none());
     }
 }
