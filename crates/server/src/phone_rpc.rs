@@ -34,6 +34,10 @@ pub(crate) const PHONE_WRITES: &[&str] = &[
     "phone.revoke",
 ];
 
+pub(crate) fn status(home: &Path) -> Value {
+    json!({ "ok": true, "push": crate::phone_push::configured(home) })
+}
+
 #[derive(Default)]
 pub(crate) struct Phone {
     sessions: Vec<Session>,
@@ -309,9 +313,7 @@ impl Phone {
         let RpcRequest { id, method, body } = request;
         let backend = &mut loopback.backend;
         let result = match method.as_str() {
-            "phone.status" => {
-                Ok(json!({ "ok": true, "push": crate::phone_push::configured(home) }))
-            }
+            "phone.status" => Ok(status(home)),
             "phone.revoke" => crate::phone_auth::revoke(home, device).map(|()| ok()),
             "phone.push" => push(home, device, &body),
             "agent.providers" | "agent.models" => {

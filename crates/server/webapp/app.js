@@ -14,6 +14,7 @@ const providerName = id => providers[id] || id;
 const revoked = new Error("接続が解除されました");
 const unreachable = new Error("PC に接続できません");
 const invalidReply = new Error("PC の応答を読めません");
+const listLoading = new Error("スレッド一覧を読み込み中");
 const target = thread => ({ key: thread.key, threadId: thread.threadId });
 const state = {
   connected: false, projects: [], detail: null, earlier: [], route: "", target: null,
@@ -78,6 +79,7 @@ function rpcFrame(method, body) {
 function readReply(frame, reply) {
   if (reply.id !== frame.id) throw invalidReply;
   if (reply.error === "unauthorized") throw revoked;
+  if (frame.method === "phone.list" && reply.error === listLoading.message) throw listLoading;
   if (reply.error) throw new Error(reply.error);
   return reply.body;
 }
@@ -195,6 +197,7 @@ function showPair() {
   $("photos").value = "";
   heading("hisyocode");
   for (const id of ["back", "thread-list", "conversation", "alerts", "show-diff", "thread-menu", "new-thread"]) show(id, false);
+  show("startup-progress", false);
   show("logo", true);
   show("pair", true);
   badge(0);
@@ -203,24 +206,45 @@ function showPair() {
 async function pair(code) {
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(code)) throw new Error("共有 URL を確認");
   const name = /iPhone|iPod/.test(navigator.userAgent) ? "iPhone" : "ブラウザー";
-  const { status, data } = await request("/pair", {
-    headers: {
-      "X-Hisyocode-Token-Scope": "phone",
-      "X-Hisyocode-Pairing-Code": code,
-      "X-Hisyocode-Device-Name": encodeURIComponent(name + " · ウェブアプリ"),
-    },
-  });
-  if (status === 429) throw new Error("少し待って再試行");
-  if (status !== 200 || !data.deviceId) throw new Error("PC で新しい QR を出す");
-  $("pair-link").value = "";
-  if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
-  await connect();
+  show("startup-progress", true);
+  try {
+    const { status, data } = await request("/pair", {
+      headers: {
+        "X-Hisyocode-Token-Scope": "phone",
+        "X-Hisyocode-Pairing-Code": code,
+        "X-Hisyocode-Device-Name": encodeURIComponent(name + " · ウェブアプリ"),
+      },
+    });
+    if (status === 429) throw new Error("少し待って再試行");
+    if (status !== 200 || !data.deviceId) throw new Error("PC で新しい QR を出す");
+    $("pair-link").value = "";
+    if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
+    await connect();
+  } catch (error) {
+    show("startup-progress", false);
+    throw error;
+  }
 }
 
 async function connect() {
-  const projects = await rpc("phone.list");
+  show("startup-progress", true);
+  try {
+    openProjects(await rpc("phone.list"));
+  } catch (error) {
+    if (error !== listLoading) {
+      show("startup-progress", false);
+      throw error;
+    }
+    state.connected = true;
+    show("pair", false);
+    restartRefresh();
+  }
+}
+
+function openProjects(projects) {
   state.connected = true;
   setOnline(true);
+  show("startup-progress", false);
   show("pair", false);
   updateProjects(projects);
   routeToLocation();
@@ -390,14 +414,18 @@ async function refresh() {
     } else {
       const projects = await liveRead("phone.list", {});
       if (revision !== state.revision) return;
-      setOnline(true);
-      updateProjects(projects);
+      if ($("startup-progress").hidden) {
+        setOnline(true);
+        updateProjects(projects);
+      } else {
+        openProjects(projects);
+      }
     }
     if ($("error").textContent === unreachable.message) errorMessage(null);
   } catch (error) {
     if (revision === state.revision) {
       if (error === unreachable) setOnline(false);
-      else handleError(error);
+      else if (error !== listLoading) handleError(error);
     }
   } finally {
     refreshing = false;
@@ -1169,13 +1197,15 @@ $("archive").addEventListener("click", () => {
 for (const close of document.querySelectorAll("[data-close]")) {
   close.addEventListener("click", () => close.closest("dialog").close());
 }
-const locationChanged = () => { if (state.route !== location.hash) routeToLocation(); };
+const locationChanged = () => {
+  if ($("startup-progress").hidden && state.route !== location.hash) routeToLocation();
+};
 window.addEventListener("hashchange", locationChanged);
 window.addEventListener("popstate", locationChanged);
 document.addEventListener("visibilitychange", restartRefresh);
 window.addEventListener("online", () => {
   if (state.connected) restartRefresh();
-  else connect().catch(handleError);
+  else if ($("startup-progress").hidden) connect().catch(handleError);
 });
 window.addEventListener("offline", () => setOnline(false));
 
@@ -1195,7 +1225,8 @@ if (window.visualViewport) {
 const code = new URLSearchParams(location.hash.slice(1)).get("k");
 try {
   if (code) await pair(code);
-  else if (!restoreCache()) await connect();
+  else if (restoreCache()) show("startup-progress", false);
+  else await connect();
 } catch (error) {
   showPair();
   if (code || error !== revoked) errorMessage(error);

@@ -179,6 +179,11 @@ fieldset.actions { border: 0; padding: 0; margin-inline: 0; min-inline-size: 0; 
 .activity time { font-variant-numeric: tabular-nums; }
 .spinner { width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; }
 @media (prefers-reduced-motion: no-preference) { .spinner { animation: spin .9s linear infinite; } }
+.startup-progress { display: grid; place-items: center; padding: 24px; }
+.startup-progress .spinner { width: 28px; height: 28px; border-width: 3px; }
+@media (forced-colors: active) {
+  .startup-progress .spinner { forced-color-adjust: none; border-color: Canvas; border-top-color: CanvasText; }
+}
 @keyframes spin { to { transform: rotate(360deg); } }
 .jump { position: relative; }
 #latest { position: absolute; z-index: 1; right: 16px; bottom: 8px; }
