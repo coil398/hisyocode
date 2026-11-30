@@ -55,6 +55,49 @@ pub fn local_utc_offset(at_ms: u64) -> Option<i32> {
     i32::try_from((i128::from(local_ticks) - i128::from(ticks)) / TICKS_PER_SECOND).ok()
 }
 
+fn local_seconds(at_ms: u64) -> i64 {
+    (at_ms / 1_000) as i64 + i64::from(local_utc_offset(at_ms).unwrap_or(0))
+}
+
+fn date_from_seconds(seconds: i64) -> String {
+    // 0000-03-01 起点の400年周期で計算し、1月と2月は前年の末尾に置く。
+    let days = seconds.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn clock_from_seconds(seconds: i64) -> String {
+    let time = seconds.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)
+}
+
+pub fn local_date(at_ms: u64) -> String {
+    date_from_seconds(local_seconds(at_ms))
+}
+
+pub fn local_clock(at_ms: u64) -> String {
+    clock_from_seconds(local_seconds(at_ms))
+}
+
+pub(crate) fn utc_timestamp(at_ms: u64) -> String {
+    let seconds = (at_ms / 1_000) as i64;
+    format!("{}T{}Z", date_from_seconds(seconds), clock_from_seconds(seconds))
+}
+
+#[test]
+fn utc_timestamp_crosses_leap_day_at_midnight() {
+    assert_eq!(utc_timestamp(951_868_799_999), "2000-02-29T23:59:59Z");
+    assert_eq!(utc_timestamp(951_868_800_000), "2000-03-01T00:00:00Z");
+}
+
 /// 子プロセス生成は必ずこれを通す。
 /// Windows の GUI サブシステム exe からコンソール系子プロセスをそのまま spawn すると
 /// 毎回コンソールウィンドウが開いてしまうため CREATE_NO_WINDOW を必ず付ける。

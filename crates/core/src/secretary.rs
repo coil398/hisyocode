@@ -392,7 +392,7 @@ fn compact(root: &Path, mode: CompactMode) -> Result<bool, String> {
             let old = &msgs[..split];
             let recent = msgs[split..].to_vec();
             extract_long_term(root, old);
-            archive_chat(root, old)?;
+            archive_chat(root, old, now_ms())?;
             rewrite_chat(
                 root,
                 &recent,
@@ -403,7 +403,7 @@ fn compact(root: &Path, mode: CompactMode) -> Result<bool, String> {
         CompactMode::ClearCache => {
             if !msgs.is_empty() {
                 extract_long_term(root, &msgs);
-                archive_chat(root, &msgs)?;
+                archive_chat(root, &msgs, now_ms())?;
             }
             rewrite_chat(
                 root,
@@ -465,13 +465,15 @@ fn extract_long_term(root: &Path, old: &[ChatLine]) {
     );
 }
 
-fn archive_chat(root: &Path, lines: &[ChatLine]) -> Result<(), String> {
+fn archive_chat(root: &Path, lines: &[ChatLine], at: u64) -> Result<(), String> {
     if lines.is_empty() {
         return Ok(());
     }
     let dir = root.join("sessions");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("chat-{}-{}.jsonl", chrono_today(), clock_now().replace(':', ""));
+    let date = crate::sys::local_date(at);
+    let clock = crate::sys::local_clock(at).replace(':', "");
+    let name = format!("chat-{date}-{clock}-{at}.jsonl");
     let mut body = String::new();
     for m in lines {
         if let Ok(v) = serde_json::to_string(m) {
@@ -479,7 +481,12 @@ fn archive_chat(root: &Path, lines: &[ChatLine]) -> Result<(), String> {
             body.push('\n');
         }
     }
-    fs::write(dir.join(name), body).map_err(|e| e.to_string())
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))
+        .map_err(|e| e.to_string())?;
+    file.write_all(body.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn rewrite_chat(root: &Path, recent: &[ChatLine], note: &str) -> Result<(), String> {
@@ -814,14 +821,15 @@ fn append_jsonl(path: &Path, value: &serde_json::Value) -> Result<(), String> {
 }
 
 fn append_journal(root: &Path, text: &str) -> Result<(), String> {
-    let day = chrono_today();
+    let at = now_ms();
+    let day = crate::sys::local_date(at);
     let path = root.join("memories/journal").join(format!("{day}.md"));
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| e.to_string())?;
-    let clock = clock_now();
+    let clock = crate::sys::local_clock(at);
     writeln!(f, "## {clock}\n{text}\n").map_err(|e| e.to_string())
 }
 
@@ -864,24 +872,7 @@ fn now_ms() -> u64 {
 }
 
 fn chrono_today() -> String {
-    crate::sys::cmd("date")
-        .args(["+%Y-%m-%d"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "today".into())
-}
-
-fn clock_now() -> String {
-    crate::sys::cmd("date")
-        .args(["+%H:%M"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    crate::sys::local_date(now_ms())
 }
 
 fn sh_quote(s: &str) -> String {
@@ -891,6 +882,33 @@ fn sh_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archiving_twice_keeps_the_first_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut line = ChatLine {
+            id: "1".into(),
+            at: 0,
+            role: "user".into(),
+            text: "first".into(),
+            images: vec![],
+        };
+        let at = 951_868_800_000;
+        archive_chat(root.path(), std::slice::from_ref(&line), at).unwrap();
+        line.text = "second".into();
+        assert!(archive_chat(root.path(), std::slice::from_ref(&line), at).is_err());
+        archive_chat(root.path(), &[line], at + 1).unwrap();
+
+        let mut texts: Vec<_> = fs::read_dir(root.path().join("sessions"))
+            .unwrap()
+            .map(|entry| {
+                let body = fs::read(entry.unwrap().path()).unwrap();
+                serde_json::from_slice::<ChatLine>(&body).unwrap().text
+            })
+            .collect();
+        texts.sort();
+        assert_eq!(texts, ["first", "second"]);
+    }
 
     #[test]
     fn strip_data_url() {

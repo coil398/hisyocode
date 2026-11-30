@@ -893,13 +893,7 @@ fn home() -> PathBuf {
 }
 
 fn today() -> String {
-    if let Ok(o) = crate::sys::cmd("date").arg("+%Y-%m-%d").output() {
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    "1970-01-01".into()
+    crate::sys::local_date(now() as u64)
 }
 
 fn now() -> u128 {

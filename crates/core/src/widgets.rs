@@ -1179,7 +1179,7 @@ fn google_calendar(cfg: &WidgetCfg) -> Vec<CalItem> {
     if token.is_empty() {
         return vec![];
     }
-    let min = chrono_like_now();
+    let min = crate::sys::utc_timestamp(epoch_ms());
     let url = format!(
         "https://www.googleapis.com/calendar/v3/calendars/primary/events?maxResults=8&singleEvents=true&orderBy=startTime&timeMin={}",
         crate::oauth::urlenc(&min)
@@ -1203,13 +1203,6 @@ fn google_calendar(cfg: &WidgetCfg) -> Vec<CalItem> {
         }
     }
     out
-}
-
-fn chrono_like_now() -> String {
-    if let Ok(o) = crate::sys::cmd("date").arg("+%Y-%m-%dT%H:%M:%SZ").output() {
-        return String::from_utf8_lossy(&o.stdout).trim().into();
-    }
-    "1970-01-01T00:00:00Z".into()
 }
 
 fn mail_app() -> MailBox {
