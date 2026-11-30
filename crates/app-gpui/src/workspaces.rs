@@ -310,6 +310,7 @@ impl RootView {
     pub(super) fn workspace_sidebar_heading(
         &self,
         summary: Option<(usize, bool)>,
+        unread: u64,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -324,7 +325,7 @@ impl RootView {
         } else {
             div().child("ワークスペース").into_any_element()
         };
-        div()
+        div().id("workspace-read-menu")
             .flex()
             .justify_between()
             .items_center()
@@ -335,6 +336,12 @@ impl RootView {
             .text_size(crate::theme::TEXT_MICRO)
             .text_color(rgb(theme.fg[1]))
             .child(heading)
+            .when(self.workspaces.all_collapsed, |row| row.children(crate::ui::unread_badge(unread, theme)))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                root.open_section_read_menu(None, event.position);
+                cx.notify();
+            }))
             .when(self.workspace_grouped() && !self.workspaces.workspaces.is_empty(), |row| {
                 let (icon, label) = if self.workspaces.all_collapsed {
                     (Icon::ChevronRight, "すべて開く")
@@ -363,7 +370,7 @@ impl RootView {
         &self,
         group: String,
         name: String,
-        (count, attention): (usize, bool),
+        (count, attention, unread): (usize, bool, u64),
         selected_workspace: Option<u64>,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -373,6 +380,7 @@ impl RootView {
         let hover_group = SharedString::from(group.clone());
         let selector = format!("section-{group}");
         let toggle_group = group.clone();
+        let menu_group = group.clone();
         div()
             .id(hover_group.clone())
             .group(hover_group.clone())
@@ -396,7 +404,17 @@ impl RootView {
                     .py_1()
                     .child(disclosure_icon(open, theme))
                     .child(crate::theme::single_line(name))
-                    .when(attention, |heading| heading.child(attention_dot(&group, theme))),
+                    .when(attention, |heading| heading.child(attention_dot(&group, theme)))
+                    .when(!open, |heading| heading.children(crate::ui::unread_badge(unread, theme)))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if id.is_some() {
+                            root.open_section_read_menu(Some(&menu_group), event.position);
+                        } else {
+                            root.show_sidebar_context(SidebarContext::Folder(menu_group.clone()), event.position);
+                        }
+                        cx.notify();
+                    })),
             )
             .when_some(id, |row, id| row.child(
                 div().id("workspace-actions").flex().flex_shrink_0().gap_1()
@@ -449,8 +467,10 @@ impl RootView {
     }
 
     pub(super) fn folder_menu(&self, group: String, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        popover_surface(theme).p_1().child(
-            compact_button("folder-remove", "一覧から消す", ButtonVariant::Ghost, false, true, theme)
+        let keys = self.section_read_keys(Some(&group));
+        popover_surface(theme).p_1().flex().flex_col()
+            .child(self.mark_all_read_row(keys, Vec::new(), theme, cx))
+            .child(compact_button("folder-remove", "一覧から消す", ButtonVariant::Ghost, false, true, theme)
                 .debug_selector(|| "folder-remove".into())
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                     root.sidebar_context = None;

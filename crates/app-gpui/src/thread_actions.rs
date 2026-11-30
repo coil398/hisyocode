@@ -32,8 +32,16 @@ struct ThreadMenu {
 
 impl RootView {
     fn thread_menu_items(&self, key: &ThreadKey) -> ThreadMenu {
+        let unread = if self.unread.thread(key) {
+            ("thread.markRead", "既読にする")
+        } else {
+            ("thread.markUnread", "未読にする")
+        };
+        if key.0.starts_with("hermes:") {
+            return ThreadMenu { primary: vec![unread], pr: Vec::new(), other: Vec::new() };
+        }
         let mut menu = ThreadMenu {
-            primary: vec![("thread.rename", "タイトルを書き換える")],
+            primary: vec![unread, ("thread.rename", "タイトルを書き換える")],
             pr: Vec::new(),
             other: Vec::new(),
         };
@@ -120,6 +128,10 @@ impl RootView {
         self.thread_actions_open = false;
         self.sidebar_context = None;
         self.thread_submenu = None;
+        if matches!(command, "thread.markRead" | "thread.markUnread") {
+            self.mark_thread_unread(key, command == "thread.markUnread");
+            return Ok(());
+        }
         if self.sidebar_session(key).is_none() && !key.0.starts_with('@') {
             return Err("スレッドが見つからない".into());
         }
@@ -192,7 +204,7 @@ impl RootView {
                     SidebarContext::Thread(key) => {
                         let viewport = window.viewport_size();
                         let items = self.thread_menu_items(key);
-                        let groups = if items.pr.is_empty() { 1 } else { 2 };
+                        let groups = usize::from(!items.pr.is_empty()) + usize::from(!items.other.is_empty());
                         let height = px((items.primary.len() + groups) as f32 * 28. + 20.);
                         let left = position.x.min(viewport.width - MENU_WIDTH - px(4.)).max(px(4.));
                         div().absolute()
@@ -200,6 +212,13 @@ impl RootView {
                             .top(position.y.min(viewport.height - height).max(px(4.)))
                             .child(self.thread_menu(key, items, theme, cx))
                     }
+                    SidebarContext::Unread { keys, web } => div().absolute().child(
+                        gpui::anchored().position(*position)
+                            .snap_to_window_with_margin(crate::theme::SP_2)
+                            .child(thread_menu_surface(theme).p_1().child(
+                                self.mark_all_read_row(keys.clone(), web.clone(), theme, cx),
+                            )),
+                    ),
                     SidebarContext::Folder(group) => div().absolute().child(
                         gpui::anchored()
                             .anchor(gpui::Corner::TopRight)
@@ -212,6 +231,22 @@ impl RootView {
         })
     }
 
+    pub(super) fn mark_all_read_row(
+        &self, keys: Vec<ThreadKey>, web: Vec<String>, theme: Theme, cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        crate::ui::compact_button("sidebar-mark-all-read", "すべて既読にする",
+            crate::ui::ButtonVariant::Ghost, false, true, theme)
+            .debug_selector(|| "sidebar-mark-all-read".into())
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.sidebar_context = None;
+                root.mark_all_read(&keys);
+                for id in &web {
+                    root.unread.clear_web(id);
+                }
+                cx.notify();
+            }))
+    }
+
     fn thread_menu(
         &self, key: &ThreadKey, items: ThreadMenu, theme: Theme, cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -219,6 +254,7 @@ impl RootView {
         let mut action = |(command, label): MenuAction| {
             let key = key.clone();
             thread_menu_row(command, label, theme)
+                .debug_selector(move || command.into())
                 .when_some(shortcuts.get(command), |row, shortcut| {
                     row.child(div().flex_shrink_0().text_color(rgb(theme.fg[1])).child(shortcut.clone()))
                 })
@@ -234,7 +270,8 @@ impl RootView {
             (ThreadSubmenu::Pr, "thread-menu-pr", "PR"),
             (ThreadSubmenu::Other, "thread-menu-other", "その他"),
         ];
-        let groups = if items.pr.is_empty() { &groups[1..] } else { &groups[..] };
+        let groups = if items.other.is_empty() { &groups[..0] }
+            else if items.pr.is_empty() { &groups[1..] } else { &groups[..] };
         let group_count = groups.len();
         let group_rows = Rc::new(Cell::new([Bounds::default(); 2]));
         let mut primary = thread_menu_surface(theme)
@@ -249,7 +286,7 @@ impl RootView {
             .id("thread-menu")
             .debug_selector(|| "thread-menu".into())
             .children(items.primary.into_iter().map(&mut action))
-            .child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line)));
+            .when(group_count > 0, |menu| menu.child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line))));
 
         for &(group, id, label) in groups {
             primary = primary.child(thread_menu_row(id, label, theme)
@@ -554,8 +591,13 @@ mod tests {
         root.show_thread_context(target.clone(), gpui::point(px(20.), px(30.)));
         let choices = root.thread_menu_items(&target);
         assert_eq!(choices.primary.iter().map(|item| item.0).collect::<Vec<_>>(), [
-            "thread.rename", "thread.pin", "thread.archive", "thread.fork", "thread.rollback", "thread.delete",
+            "thread.markUnread", "thread.rename", "thread.pin", "thread.archive", "thread.fork", "thread.rollback", "thread.delete",
         ]);
+        root.run_thread_menu_action(&target, "thread.markUnread").unwrap();
+        assert!(root.unread.thread(&target));
+        assert_eq!(root.thread_menu_items(&target).primary[0], ("thread.markRead", "既読にする"));
+        root.run_thread_menu_action(&target, "thread.markRead").unwrap();
+        assert!(!root.unread.thread(&target));
         assert!(choices.pr.iter().all(|item| item.0.starts_with("pr.")));
         assert!(choices.pr.iter().any(|item| item.0 == "pr.review"));
         assert!(choices.other.iter().any(|item| item.0 == "thread.export"));

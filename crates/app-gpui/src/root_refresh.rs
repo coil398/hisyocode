@@ -235,6 +235,11 @@ impl OwnedWatcher {
                 if entry.reconnectable {
                     list.reconnectable.insert(ThreadKey::of(&entry.summary));
                 }
+                list.unread_activity.push((
+                    ThreadKey::of(&entry.summary),
+                    entry.history.activity(),
+                    session_list::display_title(&entry.summary).to_owned(),
+                ));
                 list.push(entry.summary.clone());
             }
             hisyocode_core::dlog::kv("app.owned.load", &[
@@ -353,6 +358,8 @@ impl RootView {
             }
         }
         cx.background_executor().spawn(async move { drop(old); }).detach();
+        let activity = std::mem::take(&mut self.list.unread_activity);
+        self.observe_thread_activity(activity, first, cx);
         self.reconcile_background_prompts();
         self.refresh_find();
         if first {
@@ -948,8 +955,6 @@ impl RootView {
                 root.refresh.frame = frame;
                 let features = &root.refresh.frame.features;
                 root.sidebar.auto_settle_enabled = features.auto_settle;
-                root.live
-                    .enable_os_notify(features.notify && root.term_base.is_some());
                 root.refresh_suggestions();
                 root.auto_compact_background(cx);
                 cx.notify();
@@ -1319,6 +1324,17 @@ impl RootView {
             sender.send(StateSave::File(name, Box::new(save))).map_err(|_| "設定を保存できない")?;
             writer.file_revision.set(writer.file_revision() + 1);
             Ok(())
+        } else {
+            save()
+        }
+    }
+
+    pub(super) fn save_unread_preferences(
+        &self, save: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        if let Some(writer) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
+            writer.send(StateSave::File("unread.save", Box::new(save)))
+                .map_err(|_| "未読を保存できない".into())
         } else {
             save()
         }
@@ -2482,6 +2498,9 @@ mod owned_watch_tests {
         }
         let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
         let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let activity = list.unread_activity[0].1.unwrap();
+        assert_eq!(activity.marker(), (120, 120));
+        assert_eq!(activity.kind, hisyocode_core::notify::Kind::Completed);
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(list.sessions);
             root.list.select(0);

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{px, App, Bounds, Pixels, Task, WeakEntity, Window};
 use hisyocode_core::{dlog, sidebar_plugins};
 
-use crate::root::RootView;
+use crate::root::{unread::WebActivity, RootView};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WebBounds {
@@ -98,9 +98,17 @@ impl Pending {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn receive_unread(reports: &Mutex<Vec<WebActivity>>, payload: &str) {
+    if let Ok(event) = serde_json::from_str(payload) {
+        reports.lock().unwrap_or_else(|err| err.into_inner()).push(event);
+    }
+}
+
 struct PluginWebView {
     visible: bool,
     bounds: WebBounds,
+    unread: Arc<Mutex<Vec<WebActivity>>>,
     #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
     native: wry::WebView,
     #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
@@ -245,6 +253,20 @@ impl WebViewHost {
         self.pending.dirty = true;
     }
 
+    pub(crate) fn take_unread_updates(&self) -> Vec<(String, WebActivity)> {
+        let Some(views) = &self.views else { return Vec::new() };
+        views.views.iter().flat_map(|(id, view)| {
+            let updates = std::mem::take(&mut *view.unread.lock().unwrap_or_else(|err| err.into_inner()));
+            updates.into_iter().map(|event| (id.clone(), event))
+        }).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_unread(&self, id: &str, payload: &str) {
+        let view = &self.views.as_ref().unwrap().views[id];
+        receive_unread(&view.unread, payload);
+    }
+
     pub(crate) fn take_nav_updates(&mut self) -> BTreeMap<String, String> {
         let mut updates = std::mem::take(
             &mut *self
@@ -368,7 +390,7 @@ impl WebViewHost {
                 }
                 let _ = window.update(&mut app, |_, window, cx| {
                     let _ = root.update(cx, |root, cx| {
-                        let nav_changed = root.sync_webview_nav_updates();
+                        let nav_changed = root.sync_webview_nav_updates() | root.sync_web_unread(cx);
                         if nav_changed || host.borrow().errors != errors {
                             cx.notify();
                         }
@@ -495,6 +517,7 @@ impl WebViews {
     ) -> Result<PluginWebView, (&'static str, String, &'static str)> {
         let url = sidebar_plugins::validate_web_url(url)
             .map_err(|message| ("url", message, "URL が正しくない"))?;
+        let unread = Arc::new(Mutex::new(Vec::new()));
         #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
         {
             let handle = parent
@@ -514,6 +537,7 @@ impl WebViews {
                 wry::WebContext::new(data_dir)
             });
             let plugin_id = placement.id.clone();
+            let reports = Arc::clone(&unread);
             let bg = (
                 ((placement.bg_color >> 16) & 0xff) as u8,
                 ((placement.bg_color >> 8) & 0xff) as u8,
@@ -527,6 +551,8 @@ impl WebViews {
                 .with_visible(false)
                 .with_focused(false)
                 .with_clipboard(true)
+                .with_initialization_script_for_main_only(include_str!("web_unread.js"), true)
+                .with_ipc_handler(move |request| receive_unread(&reports, request.body()))
                 .with_background_color(bg)
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
                 .with_on_page_load_handler(move |_event, next_url| {
@@ -541,6 +567,7 @@ impl WebViews {
             Ok(PluginWebView {
                 visible: false,
                 bounds: placement.bounds,
+                unread,
                 native,
             })
         }
@@ -550,6 +577,7 @@ impl WebViews {
             Ok(PluginWebView {
                 visible: false,
                 bounds: placement.bounds,
+                unread,
                 history: vec![url],
                 history_index: 0,
                 #[cfg(test)]

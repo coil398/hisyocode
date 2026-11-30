@@ -186,6 +186,7 @@ pub enum Update<T = DetailDisplay> {
     Status(Status),
     Capabilities(Capabilities),
     Sessions(Vec<SessionRow>),
+    Activity { id: String, activity: crate::notify::Activity },
     Detail(Box<T>),
     Created { id: String, generation: u64 },
     Accepted { session: String, text: String },
@@ -374,6 +375,7 @@ struct Peer<'a, T> {
     refresh_list: bool,
     detail_dirty: bool,
     last_detail: Instant,
+    activity_seq: u64,
 }
 
 impl<'a, T> Peer<'a, T> {
@@ -398,6 +400,7 @@ impl<'a, T> Peer<'a, T> {
             refresh_list: false,
             detail_dirty: false,
             last_detail: Instant::now(),
+            activity_seq: 0,
         }
     }
 
@@ -847,6 +850,14 @@ impl<'a, T> Peer<'a, T> {
         Ok(())
     }
 
+    fn activity(&mut self, id: &str, kind: crate::notify::Kind) {
+        self.activity_seq += 1;
+        self.update(Update::Activity {
+            id: id.to_owned(),
+            activity: crate::notify::Activity { at: view::now_ms(), seq: self.activity_seq, kind },
+        });
+    }
+
     fn frame(&mut self, frame: Frame) -> Result<(), Error> {
         match frame {
             Frame::Event(event) => {
@@ -869,6 +880,22 @@ impl<'a, T> Peer<'a, T> {
                     .as_str()
                     .or_else(|| payload["session_id"].as_str());
                 if let Some(id) = id {
+                    use crate::notify::Kind;
+                    let activity = match kind {
+                        "message.delta" | "message.interim"
+                            if payload["already_streamed"] != true
+                                && payload["text"].as_str().is_some_and(|text| !text.is_empty()) => Some(Kind::Other),
+                        "message.complete" => match payload["status"].as_str() {
+                            Some("interrupted" | "cancelled") => None,
+                            Some("failed" | "error") => Some(Kind::Failed),
+                            _ => Some(Kind::Completed),
+                        },
+                        "approval.request" | "clarify.request" => Some(Kind::Approval),
+                        _ => None,
+                    };
+                    if let Some(kind) = activity {
+                        self.activity(id, kind);
+                    }
                     if let Some(row) = self.rows.get_mut(id) {
                         if row.event(kind, payload) {
                             self.publish_rows();
@@ -891,6 +918,8 @@ impl<'a, T> Peer<'a, T> {
                     {
                         self.detail_dirty = true;
                         self.refresh_list = true;
+                        let session = detail.id.clone();
+                        self.activity(&session, crate::notify::Kind::Approval);
                         return Ok(());
                     }
                 }

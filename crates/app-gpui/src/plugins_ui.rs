@@ -314,6 +314,7 @@ impl RootView {
                 existing.or_else(|| self.plugin_url(&desc.id)).unwrap_or_default();
         }
         self.plugins.selected = Some(desc.id.clone());
+        self.reopen_unread_item();
         self.show_conversation();
         Ok(())
     }
@@ -373,6 +374,7 @@ impl RootView {
             self.plugins.config.hidden = false;
         } else {
             self.plugins.webview.borrow_mut().remove(id);
+            self.unread.forget_web(id);
             if self.plugins.selected.as_deref() == Some(id) {
                 self.leave_plugin();
             }
@@ -731,6 +733,7 @@ impl RootView {
             root.plugins.config.plugins.remove(&id);
             root.plugins.url_drafts.remove(&id);
             root.plugins.webview.borrow_mut().remove(&id);
+            root.unread.forget_web(&id);
             if root.plugins.selected.as_deref() == Some(&id) {
                 root.leave_plugin();
             }
@@ -925,6 +928,23 @@ impl RootView {
                 .text_color(rgb(theme.fg[1]))
                 .child(disclosure_icon(open, theme))
                 .child(div().flex_1().min_w_0().child("プラグイン"))
+                .children(crate::ui::unread_badge(
+                    if open {
+                        self.unread.web_total - visible.iter()
+                            .map(|desc| u64::from(self.unread.web_count(&desc.id))).sum::<u64>()
+                            + if visible.iter().any(|desc| desc.id == "hermes") { 0 } else { self.unread.hermes_total }
+                    } else {
+                        self.unread.web_total + self.unread.hermes_total
+                    }, theme,
+                ))
+                .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let web = root.plugins.descriptors.iter()
+                        .filter(|desc| desc.kind == PluginKind::WebPage && root.is_plugin_enabled(&desc.id))
+                        .map(|desc| desc.id.clone()).collect();
+                    root.open_mark_all_menu(root.hermes.keys().collect(), web, event.position);
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1021,6 +1041,7 @@ impl RootView {
         let id = desc.id.clone();
         let selected =
             self.displaying_web_plugin() && self.plugins.selected.as_deref() == Some(id.as_str());
+        let unread = self.unread.web_count(&id);
         let state = self.plugins.config.state(&id);
         let bookmarks = state.map_or(&[][..], |s| s.bookmarks.as_slice());
         let open_bookmarks = !state.is_some_and(|s| s.collapsed);
@@ -1091,9 +1112,16 @@ impl RootView {
                             .gap_1()
                             .min_w_0()
                             .child(logo)
+                            .children(if self.unread.web_has_number(&id) {
+                                crate::ui::unread_badge(u64::from(unread), theme)
+                            } else {
+                                (unread > 0).then(|| crate::theme::dot(theme.accent))
+                            })
                             .child(
                                 crate::theme::single_line(desc.name.clone()).font_weight(
-                                    if selected {
+                                    if unread > 0 {
+                                        gpui::FontWeight::BOLD
+                                    } else if selected {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
                                         gpui::FontWeight::MEDIUM
@@ -1210,6 +1238,9 @@ impl RootView {
                     .tooltip(crate::theme::tooltip(tip))
                     .child(SharedString::from(initial))
                     .relative()
+                    .when(self.unread.web_count(&id) > 0, |row| row
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(crate::theme::dot(theme.accent).absolute().top(px(3.)).left(px(3.))))
                     .child(
                         crate::theme::dot(theme.success)
                             .absolute()
@@ -2505,6 +2536,44 @@ mod tests {
         assert_eq!(view.read_with(cx, |root, _| {
             root.plugins.webview.borrow().current_url("muse").map(str::to_owned)
         }).as_deref(), Some("https://muse.ai"));
+    }
+
+    #[gpui::test]
+    fn background_muse_title_shows_three_unread_and_opening_clears_it(cx: &mut gpui::TestAppContext) {
+        let session = super::super::tests::session(
+            "unread", "Unread", hisyocode_core::session::TurnStatus::Completed,
+        );
+        let key = ThreadKey::of(&session);
+        let (_home, view, cx) = setup_root(cx, vec![session]);
+        cx.update(|window, _| window.activate_window());
+        view.update(cx, |root, cx| {
+            root.refresh.frame.features.notify = false;
+            root.dispatch("plugin.toggle:muse").unwrap();
+            root.select_plugin("muse").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.update(cx, |root, cx| {
+            root.select_key(&key);
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.update(cx, |root, cx| {
+            root.plugins.webview.borrow().report_unread("muse",
+                r#"{"type":"hisyocode.metadata","title":"(3) Muse","initial":true,"title_changed":false,"icon_changed":false}"#,
+            );
+            assert!(root.sync_web_unread(cx));
+            assert_eq!(root.unread.web_count("muse"), 3);
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        assert!(cx.debug_bounds("unread-count-3").is_some());
+        view.update(cx, |root, cx| {
+            root.select_plugin("muse").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.read_with(cx, |root, _| assert_eq!(root.unread.web_count("muse"), 0));
     }
 
     #[gpui::test]

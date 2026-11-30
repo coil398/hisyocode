@@ -518,8 +518,107 @@ pub fn banner(_kind: &str, subtitle: &str, body: &str) {
     }
 }
 
-#[cfg(target_os = "windows")]
-pub fn banner(_kind: &str, _subtitle: &str, _body: &str) {}
+#[cfg(windows)]
+pub fn banner(_kind: &str, subtitle: &str, body: &str) {
+    banner_with_activation(subtitle, body, || {});
+}
+
+#[cfg(windows)]
+pub(crate) fn banner_with_activation(
+    subtitle: &str, body: &str, activate: impl FnOnce() + Send + 'static,
+) {
+    use windows_sys::Win32::UI::{
+        Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
+            NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
+            NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+        },
+        WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, LoadIconW, SetTimer,
+            IDI_APPLICATION, MSG, WM_APP, WM_TIMER, WS_POPUP,
+        },
+    };
+    use windows_sys::w;
+
+    fn text_wide<const N: usize>(text: &str) -> [u16; N] {
+        let mut dest = [0; N];
+        let mut used = 0;
+        for ch in text.chars().take_while(|ch| *ch != '\0') {
+            if used + ch.len_utf16() >= N {
+                break;
+            }
+            ch.encode_utf16(&mut dest[used..]);
+            used += ch.len_utf16();
+        }
+        dest
+    }
+
+    const CALLBACK: u32 = WM_APP + 1;
+    let title = format!("HISYOCODE · {subtitle}");
+    let body = body.to_owned();
+    let worker = std::thread::Builder::new().name("os-notification".into()).spawn(move || {
+        let clicked = unsafe {
+            let null = std::ptr::null_mut();
+            let hwnd = CreateWindowExW(
+                0, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, null, null, null, std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                crate::dlog::err("notify.window", &std::io::Error::last_os_error().to_string());
+                return;
+            }
+            let mut icon = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uFlags: NIF_ICON | NIF_MESSAGE,
+                uCallbackMessage: CALLBACK,
+                hIcon: LoadIconW(null, IDI_APPLICATION),
+                ..Default::default()
+            };
+            let added = Shell_NotifyIconW(NIM_ADD, &icon) != 0;
+            let mut clicked = false;
+            if added {
+                icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &icon);
+                icon.uFlags = NIF_INFO;
+                icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+                icon.szInfoTitle = text_wide(&title);
+                icon.szInfo = text_wide(&body);
+                if SetTimer(hwnd, 1, 60_000, None) != 0 && Shell_NotifyIconW(NIM_MODIFY, &icon) != 0 {
+                    let mut message = MSG::default();
+                    while GetMessageW(&mut message, hwnd, 0, 0) > 0 {
+                        if message.message == WM_TIMER {
+                            break;
+                        }
+                        if message.message == CALLBACK {
+                            match (message.lParam as u32) & 0xffff {
+                                NIN_BALLOONUSERCLICK => {
+                                    clicked = true;
+                                    break;
+                                }
+                                NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => break,
+                                _ => {}
+                            }
+                        }
+                        DispatchMessageW(&message);
+                    }
+                } else {
+                    crate::dlog::err("notify.show", "notification unavailable");
+                }
+                Shell_NotifyIconW(NIM_DELETE, &icon);
+            } else {
+                crate::dlog::err("notify.add", "notification area unavailable");
+            }
+            DestroyWindow(hwnd);
+            clicked
+        };
+        if clicked {
+            activate();
+        }
+    });
+    if let Err(error) = worker {
+        crate::dlog::err("notify.start", &error.to_string());
+    }
+}
 
 #[cfg(target_os = "macos")]
 fn pick_voice() -> String {

@@ -1,6 +1,7 @@
 //! OS ローカル通知。外部サービスや APNs は使わない。
 //! `features.notify` がオフなら送らない。試験は sink を差し込む。
 
+use crate::agent::{AgentEvent, DeltaStream, ItemKind, RunStatus, ThreadEvent, TurnOutcome};
 use crate::session::TurnStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +10,34 @@ pub enum Kind {
     Failed,
     Approval,
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activity {
+    pub at: u64,
+    pub seq: u64,
+    pub kind: Kind,
+}
+
+impl Activity {
+    pub fn marker(self) -> (u64, u64) {
+        (self.at, self.seq)
+    }
+
+    pub fn from_event(event: &ThreadEvent) -> Option<Self> {
+        let kind = match &event.event {
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. } => Kind::Completed,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { .. }, .. }
+            | AgentEvent::Error { fatal: true, .. } => Kind::Failed,
+            AgentEvent::Exited { code: Some(code) } if *code != 0 => Kind::Failed,
+            AgentEvent::Approval { .. }
+            | AgentEvent::Status { status: RunStatus::WaitingApproval } => Kind::Approval,
+            AgentEvent::Delta { stream: DeltaStream::Message, text, .. }
+            | AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if !text.is_empty() => Kind::Other,
+            _ => return None,
+        };
+        Some(Self { at: event.at_ms, seq: event.seq, kind })
+    }
 }
 
 impl Kind {
@@ -35,12 +64,20 @@ pub trait Sink {
 }
 
 pub fn os_enabled() -> bool {
-    !cfg!(windows)
-        && std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
+    std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
 /// 実 OS。テストでは使わない。
 pub struct OsSink;
+
+#[cfg(windows)]
+impl OsSink {
+    pub fn post_with_activation(&mut self, kind: Kind, body: &str, activate: impl FnOnce() + Send + 'static) {
+        if !body.trim().is_empty() {
+            crate::sys::banner_with_activation(kind.subtitle(), body, activate);
+        }
+    }
+}
 
 impl Sink for OsSink {
     fn post(&mut self, kind: Kind, body: &str) {

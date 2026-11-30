@@ -107,6 +107,8 @@ pub(crate) struct HermesPanel {
     status: Option<Status>,
     caps: Capabilities,
     rows: Vec<SessionRow>,
+    has_listing: bool,
+    unread_badges: std::cell::Cell<Option<(u64, (u64, u64))>>,
     detail: Option<DetailDisplay>,
     progress: Option<TurnProgress>,
     transcript_plan: Option<TranscriptPlan>,
@@ -163,6 +165,8 @@ impl HermesPanel {
         });
         self.config = config;
         self.rows.clear();
+        self.has_listing = false;
+        self.unread_badges.set(None);
         self.selected = None;
         self.clear_detail();
         self.caps = Capabilities::default();
@@ -203,6 +207,10 @@ impl HermesPanel {
             .as_ref()
             .ok_or("Hermes に未接続")?
             .send(action)
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = hisyocode_core::threads::ThreadKey> + '_ {
+        self.rows.iter().map(|row| hermes_key(&row.id))
     }
 
     pub(super) fn title(&self, id: &str) -> &str {
@@ -295,6 +303,10 @@ struct HermesInputSpec<'a> {
     focus_target: Focus,
 }
 
+pub(super) fn hermes_key(id: &str) -> hisyocode_core::threads::ThreadKey {
+    hisyocode_core::threads::ThreadKey(format!("hermes:{id}"))
+}
+
 impl RootView {
     pub(super) fn start_hermes(&mut self, config: Config, cx: &mut Context<Self>) {
         self.configure_hermes(config);
@@ -307,6 +319,7 @@ impl RootView {
 
     fn configure_hermes(&mut self, config: Config) {
         self.hermes.configure(config);
+        self.unread.set_hermes_keys(self.hermes.keys().collect());
         self.plugins.native_state.get_mut::<HermesSidebar>().expanded = false;
     }
 
@@ -363,6 +376,7 @@ impl RootView {
         let snapshot = next.clone();
         self.save_state_file("hermes.settings.save", move || snapshot.save(&home))?;
         self.hermes.config.source_filter = next.source_filter;
+        self.hermes.unread_badges.set(None);
         Ok(())
     }
 
@@ -395,7 +409,7 @@ impl RootView {
         }
     }
 
-    fn select_hermes(&mut self, id: String, created: Option<u64>) -> Result<(), String> {
+    pub(super) fn select_hermes(&mut self, id: String, created: Option<u64>) -> Result<(), String> {
         let generation = if let Some(generation) = created {
             generation
         } else {
@@ -419,6 +433,7 @@ impl RootView {
             self.close_new_thread();
         }
         self.hermes.selected = Some(id);
+        self.reopen_unread_item();
         self.hermes.selection_generation = generation;
         self.hermes.loading_transcript = created.is_none() && self.hermes.detail.is_none();
         self.remote_selected = None;
@@ -446,6 +461,7 @@ impl RootView {
             return;
         }
         let mut refresh_metadata = false;
+        let mut activity = Vec::new();
         for update in updates {
             match update {
                 Update::Status(status) => {
@@ -458,8 +474,35 @@ impl RootView {
                 }
                 Update::Capabilities(caps) => self.hermes.caps = caps,
                 Update::Sessions(rows) => {
+                    use hisyocode_core::notify::{Activity, Kind};
+                    let previous: std::collections::HashMap<_, _> = self.hermes.rows.iter()
+                        .map(|row| (row.id.as_str(), row)).collect();
+                    let changes = rows.iter().filter_map(|row| {
+                        let old = previous.get(row.id.as_str());
+                        let transition = old.is_some_and(|old| {
+                            row.waiting && !old.waiting || !row.running && old.running
+                        });
+                        let committed = row.waiting || !row.running;
+                        if !transition && (!committed || old.is_some_and(|old| row.activity <= old.activity)) {
+                            return None;
+                        }
+                        let kind = if row.waiting { Kind::Approval } else { Kind::Completed };
+                        let at = if transition { super::unread::now_ms() } else { row.activity };
+                        let marker = (at != 0).then_some(Activity { at, seq: 0, kind });
+                        Some((hermes_key(&row.id), marker, row.title.clone()))
+                    }).collect::<Vec<_>>();
+                    // Gateway push events have richer completion and failure information.
+                    self.observe_thread_activity(std::mem::take(&mut activity), false, cx);
+                    self.observe_thread_activity(changes, !self.hermes.has_listing, cx);
                     self.hermes.rows = rows;
+                    self.hermes.has_listing = true;
+                    self.hermes.unread_badges.set(None);
+                    self.unread.set_hermes_keys(self.hermes.keys().collect());
                     refresh_metadata = true;
+                }
+                Update::Activity { id, activity: marker } => {
+                    let title = self.hermes.row(&id).map_or_else(|| "Hermes".to_owned(), |row| row.title.clone());
+                    activity.push((hermes_key(&id), Some(marker), title));
                 }
                 Update::Detail(detail) => refresh_metadata |= self.hermes.apply_detail(*detail),
                 Update::Created { id, generation } => {
@@ -485,6 +528,7 @@ impl RootView {
                 }
             }
         }
+        self.observe_thread_activity(activity, false, cx);
         if refresh_metadata {
             self.hermes.apply_transcript_metadata();
         }
@@ -788,6 +832,20 @@ impl RootView {
     fn render_hermes_group(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let filtered = hermes::filter_rows(&self.hermes.rows, &self.hermes.config.source_filter);
         let (visible, collapsed) = hermes::sidebar_rows_slice(&filtered);
+        let (outside_unread, more_unread) = match self.hermes.unread_badges.get() {
+            Some((revision, counts)) if revision == self.unread.revision => counts,
+            _ => {
+                let count = |rows: &[&SessionRow]| {
+                    rows.iter().filter(|row| self.unread.thread(&hermes_key(&row.id))).count() as u64
+                };
+                let counts = (
+                    self.unread.hermes_total.saturating_sub(count(&filtered)),
+                    count(&collapsed),
+                );
+                self.hermes.unread_badges.set(Some((self.unread.revision, counts)));
+                counts
+            }
+        };
         let other_count = self.hermes.rows.len().saturating_sub(filtered.len());
         let open = !self.plugins.config.state(ID).is_some_and(|state| state.collapsed);
         let expanded = self.plugins.native_state.get::<HermesSidebar>().is_some_and(|state| state.expanded);
@@ -803,6 +861,12 @@ impl RootView {
                     .rounded(crate::theme::R_SM).hover(|style| style.bg(rgb(theme.bg[2])))
                     .child(disclosure_icon(open, theme))
                     .child("Hermes")
+                    .children(crate::ui::unread_badge(if open { outside_unread } else { self.unread.hermes_total }, theme))
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, event: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        root.open_mark_all_menu(root.hermes.keys().collect(), Vec::new(), event.position);
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.toggle_hermes_collapsed().err();
                         cx.notify();
@@ -909,6 +973,8 @@ impl RootView {
                             .hover(|style| {
                                 style.text_color(rgb(theme.fg[0])).text_size(crate::theme::TEXT_XS)
                             })
+                            .flex().items_center().gap_1()
+                            .children(crate::ui::unread_badge(if expanded { 0 } else { more_unread }, theme))
                             .child(format!(
                                 "{} ほか {} 件",
                                 if expanded { "▾" } else { "›" },
@@ -942,6 +1008,8 @@ impl RootView {
     ) -> AnyElement {
         let id = row.id.clone();
         let selected = self.hermes.selected.as_ref() == Some(&id);
+        let key = hermes_key(&id);
+        let unread = self.unread.thread(&key);
         let tone = if row.waiting {
             crate::session_list::RowStatus::pending(1, 0)
                 .unwrap_or(crate::session_list::RowStatus::Completed)
@@ -990,9 +1058,10 @@ impl RootView {
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(theme.bg[2])))
             .hover(|style| style.bg(rgb(theme.bg[2])))
-            .child(crate::theme::single_line(RootView::one_line(
-                &row.title, 120,
-            )))
+            .child(div().flex().items_center().gap_1().min_w_0()
+                .when(unread, |title| title.child(crate::theme::dot(theme.accent)))
+                .child(crate::theme::single_line(RootView::one_line(&row.title, 120))
+                    .when(unread, |title| title.font_weight(gpui::FontWeight::BOLD))))
             .child(
                 div()
                     .flex()
@@ -1009,6 +1078,11 @@ impl RootView {
                         .and_then(crate::session_list::active_turn_start)
                         .map(|at| self.elapsed_label(at, super::live_duration::Format::Clock))),
             )
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                root.show_thread_context(key.clone(), event.position);
+                cx.notify();
+            }))
             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                 root.last_error = root.select_hermes(id.clone(), None).err();
                 cx.notify();

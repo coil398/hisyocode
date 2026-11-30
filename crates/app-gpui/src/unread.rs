@@ -1,0 +1,613 @@
+use std::collections::{BTreeMap, BTreeSet};
+use gpui::{App, Window};
+use hisyocode_core::notify::{self, Activity, Kind, OsSink};
+#[cfg(any(not(windows), test))]
+use hisyocode_core::notify::Sink;
+use hisyocode_core::threads::ThreadKey;
+pub(super) use hisyocode_core::ui_prefs::ThreadReads;
+use serde::Deserialize;
+
+use super::{RootView, SidebarContext};
+
+#[derive(Clone, PartialEq, Eq)]
+enum Visible {
+    Thread(ThreadKey),
+    Web(String),
+}
+
+#[derive(Default)]
+struct WebRead {
+    page_count: Option<u32>,
+    explicit: bool,
+    count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+pub(crate) enum WebActivity {
+    #[serde(rename = "hisyocode.document")]
+    Document,
+    #[serde(rename = "hisyocode.metadata")]
+    Metadata {
+        title: String,
+        initial: bool,
+        title_changed: bool,
+        icon_changed: bool,
+    },
+    #[serde(rename = "hisyocode.unread")]
+    Count { count: u32 },
+}
+
+fn title_count(title: &str) -> Option<u32> {
+    let (prefix, _) = title.trim_start().strip_prefix('(')?.split_once(')')?;
+    if prefix.is_empty() || !prefix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(prefix.parse().unwrap_or(u32::MAX))
+}
+
+impl WebRead {
+    fn update(&mut self, event: WebActivity, visible: bool) {
+        let (current, changed) = match event {
+            WebActivity::Document => {
+                self.explicit = false;
+                return;
+            }
+            WebActivity::Metadata { title, initial, title_changed, icon_changed } => {
+                if self.explicit {
+                    (self.page_count, false)
+                } else {
+                    (title_count(&title), !initial && (title_changed || icon_changed))
+                }
+            }
+            WebActivity::Count { count } => {
+                self.explicit = true;
+                (Some(count), false)
+            }
+        };
+        let previous = std::mem::replace(&mut self.page_count, current);
+        if visible {
+            self.count = 0;
+        } else if previous != current {
+            self.count = current.unwrap_or(0);
+        } else if current.is_none() && changed {
+            self.count = 1;
+        }
+    }
+}
+
+pub(super) struct Unread {
+    threads: ThreadReads,
+    unread_threads: BTreeSet<ThreadKey>,
+    web: BTreeMap<String, WebRead>,
+    pub(super) web_total: u64,
+    hermes_keys: BTreeSet<ThreadKey>,
+    pub(super) hermes_total: u64,
+    visible: Option<Visible>,
+    pub(super) focused: bool,
+    started_at: u64,
+    pub(super) revision: u64,
+    dirty: bool,
+    dock_count: Option<u64>,
+    #[cfg(windows)]
+    activations: (std::sync::mpsc::Sender<Visible>, std::sync::mpsc::Receiver<Visible>),
+}
+
+impl Default for Unread {
+    fn default() -> Self {
+        Self::new(ThreadReads::default(), now_ms())
+    }
+}
+
+pub(super) fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64
+}
+
+impl Unread {
+    pub(super) fn new(threads: ThreadReads, started_at: u64) -> Self {
+        let unread_threads = threads.0.iter().filter(|(_, read)| read.unread())
+            .map(|(key, _)| key.clone()).collect();
+        Self {
+            threads,
+            unread_threads,
+            web: BTreeMap::new(),
+            web_total: 0,
+            hermes_keys: BTreeSet::new(),
+            hermes_total: 0,
+            visible: None,
+            focused: false,
+            started_at,
+            revision: 0,
+            dirty: false,
+            dock_count: None,
+            #[cfg(windows)]
+            activations: std::sync::mpsc::channel(),
+        }
+    }
+
+    pub(super) fn thread(&self, key: &ThreadKey) -> bool {
+        self.unread_threads.contains(key)
+    }
+
+    pub(super) fn threads(&self) -> &BTreeSet<ThreadKey> {
+        &self.unread_threads
+    }
+
+    fn update_index(&mut self, key: &ThreadKey, before: bool, after: bool) {
+        if before != after {
+            if after {
+                self.unread_threads.insert(key.clone());
+                self.hermes_total += u64::from(self.hermes_keys.contains(key));
+            } else {
+                self.unread_threads.remove(key);
+                self.hermes_total -= u64::from(self.hermes_keys.contains(key));
+            }
+            self.revision += 1;
+        }
+    }
+
+    fn observe(
+        &mut self, key: ThreadKey, activity: Option<Activity>, initial: bool, visible: bool,
+    ) -> Option<Kind> {
+        let marker = activity.map(Activity::marker);
+        let is_new = !self.threads.0.contains_key(&key);
+        let read = self.threads.0.entry(key.clone()).or_default();
+        if !is_new && marker <= read.observed {
+            return None;
+        }
+
+        let before = read.unread();
+        read.observed = marker;
+        if visible || (is_new && (initial || marker.is_none_or(|(at, _)| at <= self.started_at))) {
+            read.mark(false);
+        }
+        let after = read.unread();
+        self.dirty = true;
+        self.update_index(&key, before, after);
+        activity.filter(|_| !before && after).map(|activity| activity.kind)
+    }
+
+    fn mark(&mut self, key: &ThreadKey, unread: bool) {
+        let before = self.thread(key);
+        if before == unread {
+            return;
+        }
+        self.threads.0.entry(key.clone()).or_default().mark(unread);
+        self.update_index(key, before, unread);
+        self.dirty = true;
+    }
+
+    pub(super) fn web_count(&self, id: &str) -> u32 {
+        self.web.get(id).map_or(0, |entry| entry.count)
+    }
+
+    pub(super) fn web_has_number(&self, id: &str) -> bool {
+        self.web.get(id).is_some_and(|entry| entry.page_count.is_some())
+    }
+
+    pub(super) fn set_hermes_keys(&mut self, keys: BTreeSet<ThreadKey>) {
+        self.hermes_total = self.unread_threads.intersection(&keys).count() as u64;
+        self.hermes_keys = keys;
+    }
+
+    fn web_update(&mut self, id: &str, event: WebActivity, visible: bool) -> bool {
+        let entry = self.web.entry(id.to_owned()).or_default();
+        let before = entry.count;
+        let numbered = entry.page_count.is_some();
+        entry.update(event, visible);
+        if before != entry.count || (entry.count > 0 && numbered != entry.page_count.is_some()) {
+            self.web_total = self.web_total - u64::from(before) + u64::from(entry.count);
+            self.revision += 1;
+        }
+        before == 0 && entry.count != 0
+    }
+
+    pub(super) fn clear_web(&mut self, id: &str) {
+        if let Some(entry) = self.web.get_mut(id).filter(|entry| entry.count != 0) {
+            self.web_total -= u64::from(entry.count);
+            entry.count = 0;
+            self.revision += 1;
+        }
+    }
+
+    pub(super) fn forget_web(&mut self, id: &str) {
+        if let Some(entry) = self.web.remove(id).filter(|entry| entry.count != 0) {
+            self.web_total -= u64::from(entry.count);
+            self.revision += 1;
+        }
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn post_notices(enabled: bool, sink: &mut dyn Sink, notices: impl IntoIterator<Item = (Kind, String)>) {
+    for (kind, title) in notices {
+        notify::post(enabled, sink, kind, &title);
+    }
+}
+
+impl RootView {
+    fn visible_unread_item(&self) -> Option<Visible> {
+        if !self.unread.focused || self.settings.open || self.usage_page.open
+            || self.file_preview_visible() || self.new_thread.open
+        {
+            return None;
+        }
+        if self.displaying_web_plugin() {
+            return self.plugins.selected.as_ref().filter(|id| self.can_show_webview(id))
+                .map(|id| Visible::Web(id.clone()));
+        }
+        self.displayed_key().map(Visible::Thread)
+    }
+
+    pub(super) fn sync_unread_visibility(&mut self, window: &Window) {
+        self.unread.focused = window.is_window_active();
+        let visible = self.visible_unread_item();
+        if self.unread.visible == visible {
+            return;
+        }
+        match &visible {
+            Some(Visible::Thread(key)) => self.unread.mark(key, false),
+            Some(Visible::Web(id)) => self.unread.clear_web(id),
+            None => {}
+        }
+        self.unread.visible = visible;
+        self.save_unread();
+    }
+
+    pub(super) fn reopen_unread_item(&mut self) {
+        // Explicitly reselecting the current row also acknowledges it.
+        self.unread.visible = None;
+    }
+
+    pub(super) fn observe_thread_activity(
+        &mut self,
+        changes: impl IntoIterator<Item = (ThreadKey, Option<Activity>, String)>,
+        initial: bool,
+        cx: &App,
+    ) {
+        let visible = match self.visible_unread_item() {
+            Some(Visible::Thread(key)) => Some(key),
+            _ => None,
+        };
+        let mut notices = Vec::new();
+        for (key, activity, title) in changes {
+            let seen = visible.as_ref() == Some(&key);
+            if let Some(kind) = self.unread.observe(key.clone(), activity, initial, seen) {
+                notices.push((kind, title, Visible::Thread(key)));
+            }
+        }
+        self.save_unread();
+        self.post_unread(cx, notices);
+    }
+
+    pub(crate) fn sync_web_unread(&mut self, cx: &App) -> bool {
+        let updates = self.plugins.webview.borrow().take_unread_updates();
+        if updates.is_empty() {
+            return false;
+        }
+        let before = self.unread.revision;
+        let visible = self.visible_unread_item();
+        let mut notices = Vec::new();
+        for (id, event) in updates {
+            if !self.is_plugin_enabled(&id) {
+                continue;
+            }
+            let seen = matches!(visible.as_ref(), Some(Visible::Web(open)) if open == &id);
+            if self.unread.web_update(&id, event, seen) {
+                if let Some(plugin) = self.plugins.descriptor(&id) {
+                    notices.push((Kind::Other, plugin.name.clone(), Visible::Web(id)));
+                }
+            }
+        }
+        self.post_unread(cx, notices);
+        self.unread.revision != before
+    }
+
+    fn post_unread(&self, cx: &App, notices: Vec<(Kind, String, Visible)>) {
+        if notices.is_empty() || !self.refresh.frame.features.notify || !notify::os_enabled() {
+            return;
+        }
+        #[cfg(windows)]
+        let activations = self.unread.activations.0.clone();
+        cx.background_executor().spawn(async move {
+            #[cfg(windows)]
+            for (kind, title, item) in notices {
+                let activations = activations.clone();
+                OsSink.post_with_activation(kind, &title, move || {
+                    let _ = activations.send(item);
+                });
+            }
+            #[cfg(not(windows))]
+            post_notices(true, &mut OsSink, notices.into_iter().map(|(kind, title, _)| (kind, title)));
+        }).detach();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn open_unread_notification(&mut self, window: gpui::AnyWindowHandle, cx: &mut gpui::Context<Self>) {
+        let Some(item) = self.unread.activations.1.try_iter().last() else { return };
+        if self.settings.open {
+            let _ = self.dispatch("settings.close");
+        }
+        self.usage_page.open = false;
+        self.palette.close();
+        self.sidebar_context = None;
+        self.last_error = match item {
+            Visible::Thread(key) => {
+                if let Some(id) = key.0.strip_prefix("hermes:") {
+                    self.select_hermes(id.to_owned(), None).err()
+                } else {
+                    self.select_key(&key);
+                    None
+                }
+            }
+            Visible::Web(id) => self.select_plugin(&id).err(),
+        };
+        self.show_conversation();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        });
+        cx.notify();
+    }
+
+    pub(super) fn mark_thread_unread(&mut self, key: &ThreadKey, unread: bool) {
+        self.unread.mark(key, unread);
+        self.save_unread();
+    }
+
+    pub(super) fn mark_all_read(&mut self, keys: &[ThreadKey]) {
+        for key in keys {
+            self.unread.mark(key, false);
+        }
+        self.save_unread();
+    }
+
+    fn save_unread(&mut self) {
+        if !std::mem::take(&mut self.unread.dirty) {
+            return;
+        }
+        if let Some(home) = self.term_base.clone() {
+            let reads = self.unread.threads.clone();
+            if let Err(error) = self.save_unread_preferences(move || reads.save(&home)) {
+                hisyocode_core::dlog::err("unread.save", &error);
+                self.unread.dirty = true;
+            }
+        }
+    }
+
+    pub(super) fn open_mark_all_menu(
+        &mut self, keys: Vec<ThreadKey>, web: Vec<String>, position: gpui::Point<gpui::Pixels>,
+    ) {
+        self.show_sidebar_context(SidebarContext::Unread { keys, web }, position);
+    }
+
+    pub(super) fn section_read_keys(&self, section: Option<&str>) -> Vec<ThreadKey> {
+        let (sections, parents, children) = self.sidebar_layout();
+        let mut keys: Vec<_> = sections.into_iter()
+            .filter(|(name, _, _)| section.is_none_or(|id| {
+                id == name || super::workspaces::sidebar_group(name) == Some(id)
+            }))
+            .flat_map(|(_, _, keys)| keys)
+            .filter(|key| !parents.contains_key(key))
+            .collect();
+        let mut index = 0;
+        while let Some(key) = keys.get(index) {
+            if let Some(descendants) = children.get(key) {
+                keys.extend(descendants.iter().cloned());
+            }
+            index += 1;
+        }
+        keys
+    }
+
+    pub(super) fn open_section_read_menu(&mut self, section: Option<&str>, position: gpui::Point<gpui::Pixels>) {
+        self.open_mark_all_menu(self.section_read_keys(section), Vec::new(), position);
+    }
+
+    pub(super) fn apply_unread_app_badge(&mut self, title: String, count: u64) -> String {
+        if cfg!(target_os = "macos") {
+            if self.unread.dock_count != Some(count) {
+                self.unread.dock_count = Some(count);
+                #[cfg(target_os = "macos")]
+                set_dock_badge(count);
+            }
+            title
+        } else if count > 0 {
+            format!("({count}) {title}")
+        } else {
+            title
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_dock_badge(count: u64) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSDockTile};
+    use objc2_foundation::NSString;
+
+    let Some(main) = MainThreadMarker::new() else { return };
+    let tile: objc2::rc::Retained<NSDockTile> = NSApplication::sharedApplication(main).dockTile();
+    let label = (count != 0).then(|| NSString::from_str(&count.to_string()));
+    tile.setBadgeLabel(label.as_deref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::{AgentEvent, ThreadEvent, ThreadId, TurnOutcome};
+    use hisyocode_core::session::TurnStatus;
+
+    fn completed(at: u64, seq: u64) -> Option<Activity> {
+        Activity::from_event(&ThreadEvent {
+            thread_id: ThreadId("thread".into()),
+            seq,
+            at_ms: at,
+            event: AgentEvent::TurnCompleted {
+                turn_id: seq.to_string(),
+                outcome: TurnOutcome::Completed,
+            },
+        })
+    }
+
+    #[test]
+    fn background_completion_notifies_once_per_transition() {
+        let key = ThreadKey("codex/thread".into());
+        let mut reads = Unread::new(ThreadReads::default(), 10);
+        let mut sink = notify::MemSink::default();
+        for (activity, selected_and_focused) in [
+            (completed(9, 1), false),
+            (completed(11, 2), false),
+            (completed(11, 2), false),
+            (completed(12, 3), false),
+        ] {
+            let notices = reads.observe(key.clone(), activity, false, selected_and_focused)
+                .map(|kind| (kind, "会話".into()));
+            post_notices(true, &mut sink, notices);
+        }
+        assert!(reads.thread(&key));
+        assert_eq!(sink.posts, [(Kind::Completed, "会話".into())]);
+
+        reads.mark(&key, false);
+        assert_eq!(reads.observe(key.clone(), completed(13, 4), false, true), None);
+        assert!(!reads.thread(&key));
+        let next = reads.observe(key.clone(), completed(14, 5), false, false);
+        post_notices(false, &mut sink, next.map(|kind| (kind, "会話".into())));
+        assert!(reads.thread(&key));
+        assert_eq!(sink.posts.len(), 1);
+    }
+
+    #[test]
+    fn first_scan_and_disk_reload_preserve_seen_and_unseen_markers() {
+        let home = tempfile::tempdir().unwrap();
+        let local = ThreadKey("claude/thread".into());
+        let remote = ThreadKey("@laptop:thread".into());
+        let mut reads = Unread::new(ThreadReads::load(home.path()), 10);
+        for key in [&local, &remote] {
+            assert_eq!(reads.observe(key.clone(), completed(11, 2), true, false), None);
+            assert!(!reads.thread(key));
+        }
+        assert_eq!(reads.observe(local.clone(), completed(12, 3), false, false), Some(Kind::Completed));
+        reads.threads.save(home.path()).unwrap();
+
+        let mut reads = Unread::new(ThreadReads::load(home.path()), 20);
+        assert!(reads.thread(&local));
+        assert!(!reads.thread(&remote));
+        assert_eq!(reads.observe(local.clone(), completed(11, 2), true, false), None);
+        assert!(reads.thread(&local));
+        reads.mark(&local, false);
+        reads.mark(&remote, true);
+        reads.threads.save(home.path()).unwrap();
+
+        let mut reads = Unread::new(ThreadReads::load(home.path()), 30);
+        assert_eq!(reads.observe(local.clone(), completed(12, 3), true, false), None);
+        assert!(!reads.thread(&local));
+        assert!(reads.thread(&remote));
+        assert_eq!(reads.observe(local.clone(), completed(21, 4), true, false), Some(Kind::Completed));
+        assert!(reads.thread(&local));
+    }
+
+    #[gpui::test]
+    fn selected_thread_reads_only_while_focused(cx: &mut gpui::TestAppContext) {
+        let row = super::super::tests::session("focus", "Focus", TurnStatus::Completed);
+        let key = ThreadKey::of(&row);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
+                root.sync_unread_visibility(window);
+                cx.notify();
+            }).detach();
+            let mut root = RootView::with_sessions(vec![row]);
+            root.refresh.frame.features.notify = false;
+            root.select_key(&key);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.update(cx, |root, cx| {
+            root.observe_thread_activity([(key.clone(), completed(10, 1), "Focus".into())], true, cx);
+            root.observe_thread_activity([(key.clone(), completed(11, 2), "Focus".into())], false, cx);
+            assert!(!root.unread.thread(&key));
+        });
+        cx.deactivate_window();
+        view.update(cx, |root, cx| {
+            root.observe_thread_activity([(key.clone(), completed(12, 3), "Focus".into())], false, cx);
+            assert!(root.unread.thread(&key));
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| assert!(!root.unread.thread(&key)));
+    }
+
+    #[gpui::test]
+    fn collapsed_workspace_section_badges_and_mark_all_read(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let mut first = super::super::tests::session("a", "First", TurnStatus::Completed);
+        first.cwd = Some("/projects/main".into());
+        let mut second = super::super::tests::session("b", "Second", TurnStatus::Completed);
+        second.cwd = first.cwd.clone();
+        let one = ThreadKey::of(&first);
+        let two = ThreadKey::of(&second);
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![first, second]);
+            root.term_base = Some(home.path().to_owned());
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Main".into(), folder: "/projects/main".into(), ..Default::default()
+            });
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(gpui::size(gpui::px(960.), gpui::px(720.)));
+        view.update(cx, |root, cx| {
+            root.mark_thread_unread(&one, true);
+            root.mark_thread_unread(&two, true);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("thread-unread-codex/a").is_some());
+
+        let section = cx.debug_bounds("section-workspace:1/settled").unwrap().center();
+        cx.simulate_click(section, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("unread-count-2").is_some());
+
+        let group = cx.debug_bounds("section-workspace:1").unwrap().center();
+        cx.simulate_click(group, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("unread-count-2").is_some());
+        cx.simulate_mouse_down(group, gpui::MouseButton::Right, gpui::Modifiers::default());
+        draw(cx);
+        let mark_all = cx.debug_bounds("sidebar-mark-all-read").unwrap().center();
+        cx.simulate_click(mark_all, gpui::Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.unread.threads().is_empty());
+            assert_eq!(root.compute_sidebar_index().unread(&root.unread).total, 0);
+        });
+    }
+
+    #[test]
+    fn favicon_and_explicit_page_counts_update_without_repeating_notifications() {
+        let mut reads = Unread::default();
+        let plugin = "muse";
+        let metadata = |title: &str, initial, title_changed, icon_changed| WebActivity::Metadata {
+            title: title.into(), initial, title_changed, icon_changed,
+        };
+        assert!(!reads.web_update(plugin, metadata("Muse", true, false, false), false));
+        assert!(reads.web_update(plugin, metadata("Muse", false, false, true), false));
+        assert_eq!(reads.web_count(plugin), 1);
+        assert!(!reads.web_has_number(plugin));
+        assert!(!reads.web_update(plugin, WebActivity::Count { count: 3 }, false));
+        assert!(reads.web_has_number(plugin));
+        assert_eq!(reads.web_count(plugin), 3);
+        reads.clear_web(plugin);
+        assert!(!reads.web_update(plugin, WebActivity::Count { count: 3 }, false));
+        assert_eq!(reads.web_count(plugin), 0);
+        reads.web_update(plugin, WebActivity::Document, false);
+        assert!(reads.web_update(plugin, WebActivity::Count { count: 4 }, false));
+        assert!(!reads.web_update(plugin, metadata("Muse", true, false, false), false));
+        assert_eq!(reads.web_total, 4);
+        assert!(!reads.web_update(plugin, WebActivity::Count { count: 0 }, false));
+        assert_eq!(reads.web_total, 0);
+    }
+}

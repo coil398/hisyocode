@@ -69,6 +69,7 @@ pub struct History {
     offset: u64,
     anchor: Vec<u8>,
     seq: Option<u64>,
+    activity: Option<crate::notify::Activity>,
     replay: ReplayState,
     usage_stamps: Vec<Option<UsageStamp>>,
     body: BodyIndex,
@@ -94,6 +95,7 @@ impl History {
             offset: 0,
             anchor: Vec::new(),
             seq: None,
+            activity: None,
             replay: ReplayState::new(id, None),
             usage_stamps: Vec::new(),
             body: BodyIndex::default(),
@@ -171,6 +173,7 @@ impl History {
         let records_read = events.len();
         if rebuild {
             self.replay = ReplayState::new(&self.id, meta.as_ref());
+            self.activity = None;
             self.usage_stamps.clear();
             self.body = BodyIndex::default();
             self.search = None;
@@ -182,6 +185,11 @@ impl History {
             self.replay.rebase_meta(seed);
         }
         for (event, source) in &events {
+            if let Some(activity) = crate::notify::Activity::from_event(event) {
+                if self.activity.is_none_or(|previous| activity.marker() > previous.marker()) {
+                    self.activity = Some(activity);
+                }
+            }
             // A late update needs only the body of the affected turn.
             for pos in self
                 .replay
@@ -459,6 +467,10 @@ impl History {
             turn.items = Vec::new();
             turn.tool_updates.clear();
         }
+    }
+
+    pub fn activity(&self) -> Option<crate::notify::Activity> {
+        self.activity
     }
 
     /// Project the fields needed to list or reconnect a thread.

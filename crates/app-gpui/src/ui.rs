@@ -396,6 +396,20 @@ pub fn kbd_badge(key: impl Into<SharedString>, theme: Theme) -> Div {
         .child(key.into())
 }
 
+pub(crate) fn unread_badge(count: u64, theme: Theme) -> Option<Div> {
+    (count > 0).then(|| div()
+        .flex_shrink_0()
+        .px_1p5()
+        .rounded(theme::R_FULL)
+        .bg(Theme::tint(theme.accent))
+        .font_family(theme::font_mono())
+        .text_size(TEXT_MICRO)
+        .text_color(rgb(theme.accent))
+        .whitespace_nowrap()
+        .child(count.to_string())
+        .debug_selector(move || format!("unread-count-{count}")))
+}
+
 /// エラーバナー枠。危険色の淡い背景と明瞭な枠線を持つ。
 pub fn error_banner_shell(theme: Theme) -> Div {
     let tint = mix_u32(theme.danger, theme.card, 14);
