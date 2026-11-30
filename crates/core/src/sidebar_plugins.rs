@@ -39,7 +39,10 @@ impl SidebarPosition {
 pub enum PluginKind {
     Native,
     WebPage,
+    ExternalLink,
 }
+
+pub const DOT_URL: &str = "https://chatgpt.com/dots";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBookmark {
@@ -119,6 +122,16 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             default_url: Some("https://grok.com".into()),
             icon: Some("grok".into()),
             mcp_client: Some("grok".into()),
+            builtin: true,
+        },
+        PluginDescriptor {
+            id: "dot".into(),
+            name: "Dot".into(),
+            description: "ChatGPT で Dot を開く".into(),
+            kind: PluginKind::ExternalLink,
+            default_url: Some(DOT_URL.into()),
+            icon: None,
+            mcp_client: None,
             builtin: true,
         },
     ]
@@ -399,13 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn builtins_include_muse_and_grok_bot() {
+    fn builtins_include_muse_grok_bot_and_dot() {
         let list = builtins();
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["muse", "grok-bot"]);
-        assert!(list.iter().all(|desc| desc.kind == PluginKind::WebPage));
+        assert_eq!(ids, ["muse", "grok-bot", "dot"]);
+        assert!(list[..2].iter().all(|desc| desc.kind == PluginKind::WebPage));
         assert_eq!(list[0].default_url.as_deref(), Some("https://muse.ai"));
         assert_eq!(list[1].default_url.as_deref(), Some("https://grok.com"));
+        assert_eq!(list[2].kind, PluginKind::ExternalLink);
+        assert_eq!(list[2].default_url.as_deref(), Some(DOT_URL));
     }
 
     #[test]
@@ -496,14 +511,14 @@ mod tests {
         let descs = load_descriptors(&home.0, &builtins);
         assert_eq!(descs[0].kind, PluginKind::Native);
         let ids: Vec<&str> = descs.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["native-demo", "muse", "grok-bot", "my-tool", "my-tool-2"]);
+        assert_eq!(ids, ["native-demo", "muse", "grok-bot", "dot", "my-tool", "my-tool-2"]);
         let muse = descs.iter().find(|d| d.id == "muse").unwrap();
         assert_eq!(muse.default_url.as_deref(), Some("https://muse.ai"));
 
         assert!(remove_custom_manifest(&home.0, "native-demo", &builtins).is_err());
         remove_custom_manifest(&home.0, "my-tool", &builtins).unwrap();
         let after: Vec<String> = load_descriptors(&home.0, &builtins).into_iter().map(|d| d.id).collect();
-        assert_eq!(after, ["native-demo", "muse", "grok-bot", "my-tool-2"]);
+        assert_eq!(after, ["native-demo", "muse", "grok-bot", "dot", "my-tool-2"]);
     }
 
     #[test]

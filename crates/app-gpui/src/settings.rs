@@ -1053,6 +1053,9 @@ impl SettingsRow {
     fn label(self) -> SharedString {
         match self {
             Self::Setting(row) => row.1.into(),
+            Self::Plugin(desc) if desc.kind == PluginKind::ExternalLink => {
+                format!("{} を表示", desc.name).into()
+            }
             Self::Plugin(desc) => format!("{} をつなぐ", desc.name).into(),
         }
     }
@@ -2353,7 +2356,12 @@ mod tests {
         for desc in plugin_host::builtins() {
             let (page, row) = search_rows(&desc.name).find(|(_, row)| row.id() == desc.id).unwrap();
             assert_eq!(page, Page::Plugins);
-            assert_eq!(row.label().as_ref(), format!("{} をつなぐ", desc.name));
+            let expected = if desc.kind == PluginKind::ExternalLink {
+                format!("{} を表示", desc.name)
+            } else {
+                format!("{} をつなぐ", desc.name)
+            };
+            assert_eq!(row.label().as_ref(), expected);
         }
     }
 

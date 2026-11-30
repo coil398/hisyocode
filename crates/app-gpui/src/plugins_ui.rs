@@ -274,6 +274,9 @@ impl RootView {
         if let Some(plugin) = native_plugin(id) {
             return plugin.select(self);
         }
+        if desc.kind == PluginKind::ExternalLink {
+            return self.open_plugin_default_url(id);
+        }
         let target_url = target_url.map(sidebar_plugins::validate_web_url).transpose()?;
         if self.plugins.selected.as_deref() != Some(id) {
             self.selection_revision += 1;
@@ -467,8 +470,17 @@ impl RootView {
     }
 
     pub(super) fn open_plugin_default_url(&self, id: &str) -> Result<(), String> {
-        let url = self.plugin_url(id).ok_or("URL がない")?;
+        let url = self.plugin_launch_url(id).ok_or("URL がない")?;
         self.open_plugin_url(&url)
+    }
+
+    fn plugin_launch_url(&self, id: &str) -> Option<String> {
+        let desc = self.plugins.descriptor(id)?;
+        match desc.kind {
+            PluginKind::WebPage => self.plugin_url(id),
+            PluginKind::ExternalLink => desc.default_url.clone(),
+            PluginKind::Native => None,
+        }
     }
 
     pub(super) fn open_plugin_current_url(&self, id: &str) -> Result<(), String> {
@@ -1045,6 +1057,39 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if desc.kind == PluginKind::ExternalLink {
+            let id = desc.id.clone();
+            let button_id = id.clone();
+            return div()
+                .id(SharedString::from(format!("plugin-row-{id}")))
+                .debug_selector(move || format!("plugin-row-{id}"))
+                .flex()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .rounded(crate::theme::R_SM)
+                .hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 60)))
+                .child(icon(Icon::Globe, px(14.), theme.fg[1]))
+                .child(crate::theme::single_line(desc.name.clone()).flex_1().text_size(crate::theme::TEXT_XS))
+                .child(
+                    control_button(
+                        format!("plugin-open-{button_id}"),
+                        "ChatGPTで開く",
+                        false,
+                        theme,
+                    )
+                    .debug_selector(move || format!("plugin-open-{button_id}"))
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        cx.open_url(sidebar_plugins::DOT_URL);
+                        root.last_error = None;
+                        cx.notify();
+                    })),
+                )
+                .into_any_element();
+        }
         let id = desc.id.clone();
         let selected =
             self.displaying_web_plugin() && self.plugins.selected.as_deref() == Some(id.as_str());
@@ -1223,6 +1268,29 @@ impl RootView {
                     .into_any_element();
                 }
                 let id = desc.id.clone();
+                if desc.kind == PluginKind::ExternalLink {
+                    return div()
+                        .id(SharedString::from(format!("plugin-rail-{}", desc.id)))
+                        .debug_selector(|| "plugin-rail-dot".into())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(crate::theme::SP_8)
+                        .h(crate::theme::SP_8)
+                        .rounded(crate::theme::R_MD)
+                        .cursor_pointer()
+                        .bg(rgb(theme.card))
+                        .text_size(crate::theme::TEXT_XS)
+                        .text_color(rgb(theme.fg[0]))
+                        .tooltip(crate::theme::tooltip("Dot · ChatGPTで開く"))
+                        .child("D")
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            cx.open_url(sidebar_plugins::DOT_URL);
+                            root.last_error = None;
+                            cx.notify();
+                        }))
+                        .into_any_element();
+                }
                 let rail_id = format!("plugin-rail-{id}");
                 let selected = self.displaying_web_plugin()
                     && self.plugins.selected.as_deref() == Some(id.as_str());
@@ -1997,6 +2065,54 @@ impl RootView {
         let Some(desc) = self.plugins.descriptor(id) else {
             return div().into_any_element();
         };
+        if desc.kind == PluginKind::ExternalLink {
+            let enabled = self.is_plugin_enabled(id);
+            let toggle_id = id.to_owned();
+            let row_selector = format!("settings-row-plugin-{id}");
+            return div()
+                .id(SharedString::from(row_selector.clone()))
+                .debug_selector(move || row_selector.clone())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .my_1()
+                .bg(rgb(theme.card))
+                .rounded(crate::theme::R_MD)
+                .border_1()
+                .border_color(rgb(theme.line))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(desc.name.clone()))
+                        .child(hint("有効にすると Dot の項目をサイドバーに表示します。", theme)),
+                )
+                .child(
+                    toggle_switch(
+                        format!("plugin-toggle-{id}"),
+                        "サイドバーに表示",
+                        enabled,
+                        theme,
+                    )
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.last_error = root.toggle_plugin_enabled(&toggle_id).err();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    control_button("plugin-settings-open-dot", "ChatGPTで開く", true, theme)
+                        .debug_selector(|| "plugin-settings-open-dot".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            cx.open_url(sidebar_plugins::DOT_URL);
+                            root.last_error = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
         let enabled = self.is_plugin_enabled(id);
         let hidden = self.is_plugin_hidden(id);
         let saved_url = self.plugin_url(id).unwrap_or_default();
@@ -2486,6 +2602,87 @@ mod tests {
     fn draw_webview_frame(cx: &mut gpui::VisualTestContext) {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dot_actions_capture_the_public_url_and_fit_settings_viewports(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_home, view, cx) = setup_root(cx, Vec::new());
+        cx.simulate_resize(gpui::size(px(960.), px(720.)));
+        view.update(cx, |root, cx| {
+            root.toggle_plugin_enabled("dot").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        assert!(cx.debug_bounds("plugin-row-dot").is_some());
+        let sidebar_open = cx.debug_bounds("plugin-open-dot").unwrap();
+        assert!(sidebar_open.left() >= px(0.) && sidebar_open.right() <= px(960.));
+        cx.update(|_, app| app.open_url("https://example.invalid/test-reset"));
+        cx.simulate_click(sidebar_open.center(), gpui::Modifiers::default());
+        assert_eq!(cx.opened_url().as_deref(), Some(sidebar_plugins::DOT_URL));
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.plugin_launch_url("dot").as_deref(), Some(sidebar_plugins::DOT_URL));
+            assert!(root.is_plugin_enabled("dot"));
+            assert!(!root.displaying_web_plugin());
+            assert!(!root.plugins.webview.borrow().is_visible());
+        });
+
+        view.update(cx, |root, cx| {
+            root.settings.open = true;
+            root.settings.select_page(Page::Plugins);
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        view.update(cx, |root, _| {
+            let scroll = root.settings.scroll();
+            scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+        });
+        draw_webview_frame(cx);
+        for (width, height) in [(960., 720.), (720., 480.)] {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
+            draw_webview_frame(cx);
+            view.update(cx, |root, _| {
+                let scroll = root.settings.scroll();
+                scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().height));
+            });
+            draw_webview_frame(cx);
+            let card = cx.debug_bounds("settings-row-plugin-dot").unwrap();
+            let toggle = cx.debug_bounds("plugin-toggle-dot").unwrap();
+            let open = cx.debug_bounds("plugin-settings-open-dot").unwrap();
+            assert!(card.left() >= px(0.) && card.right() <= px(width));
+            assert!(
+                card.top() >= px(0.) && card.bottom() <= px(height),
+                "size={width}x{height}, card={card:?}"
+            );
+            assert!(toggle.right() <= open.left());
+            assert!(open.left() >= px(0.) && open.right() <= px(width));
+            cx.update(|_, app| app.open_url("https://example.invalid/test-reset"));
+            cx.simulate_click(open.center(), gpui::Modifiers::default());
+            assert_eq!(cx.opened_url().as_deref(), Some(sidebar_plugins::DOT_URL));
+        }
+        view.update(cx, |root, cx| {
+            root.settings.open = false;
+            root.dispatch("sidebar.toggle").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        let rail_open = cx.debug_bounds("plugin-rail-dot").unwrap();
+        assert!(rail_open.left() >= px(0.) && rail_open.right() <= px(720.));
+        assert!(rail_open.top() >= px(0.) && rail_open.bottom() <= px(480.));
+        cx.update(|_, app| app.open_url("https://example.invalid/test-reset"));
+        cx.simulate_click(rail_open.center(), gpui::Modifiers::default());
+        assert_eq!(cx.opened_url().as_deref(), Some(sidebar_plugins::DOT_URL));
+        view.update(cx, |root, cx| {
+            root.dispatch("sidebar.toggle").unwrap();
+            cx.notify();
+        });
+        draw_webview_frame(cx);
+        let sidebar_open = cx.debug_bounds("plugin-open-dot").unwrap();
+        assert!(sidebar_open.left() >= px(0.) && sidebar_open.right() <= px(720.));
+        cx.update(|_, app| app.open_url("https://example.invalid/test-reset"));
+        cx.simulate_click(sidebar_open.center(), gpui::Modifiers::default());
+        assert_eq!(cx.opened_url().as_deref(), Some(sidebar_plugins::DOT_URL));
     }
 
     #[gpui::test]
