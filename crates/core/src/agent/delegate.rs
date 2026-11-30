@@ -211,7 +211,12 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
     let dest = wsl_worktree_path(&home, Path::new(&root), &branch)?;
     let dest_s = dest.to_string_lossy().to_string();
     let exists = location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "test".into(), "-d".into(), dest_s.clone()]).is_ok();
-    if !exists {
+    if exists {
+        check_wsl_worktree(&root, &dest_s, &branch, |args| {
+            let bytes = location::capture_wsl(&wsl_git_argv(distro, args)).map_err(|e| e.to_string())?;
+            Ok(location::decode_wsl_text(&bytes).trim_end().to_owned())
+        })?;
+    } else {
         let parent = dest.parent().ok_or_else(|| "worktree の保存先が不正".to_string())?.to_string_lossy().to_string();
         location::capture_wsl(&["-d".into(), distro.into(), "--exec".into(), "mkdir".into(), "-p".into(), parent]).map_err(|e| e.to_string())?;
         let exists = wsl_branch_exists(distro, &root, &branch);
@@ -222,6 +227,19 @@ fn create_wsl_worktree(distro: &str, cwd: &Path, task: &str, branch: Option<Stri
         location::capture_wsl(&args).map_err(|e| e.to_string())?;
     }
     Ok((dest, branch))
+}
+
+fn check_wsl_worktree(
+    root: &str, dest: &str, branch: &str, git: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    let common = |dir| git(&["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if common(root)? != common(dest)?
+        || !git(&["-C", dest, "rev-parse", "--show-prefix"])?.is_empty()
+        || git(&["-C", dest, "rev-parse", "--abbrev-ref", "HEAD"])? != branch
+    {
+        return Err("同名の worktree が別のリポジトリにある".into());
+    }
+    Ok(())
 }
 
 fn wsl_branch_exists(distro: &str, repo: &str, branch: &str) -> bool {
@@ -348,6 +366,33 @@ mod tests {
         assert!(git(&["branch", &first]).status.success());
         assert_eq!(unique_branch(&path, &first), format!("{first}-1"));
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn wsl_reuse_checks_the_git_directory_and_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = ["source", "dest", "other"].map(|name| tmp.path().join(name));
+        let [source, dest, other] = paths.each_ref().map(|path| path.to_str().unwrap());
+        let git = |args: &[&str]| {
+            let output = crate::sys::cmd("git").args(args).output().unwrap();
+            if output.status.success() {
+                Ok(String::from_utf8(output.stdout).unwrap().trim_end().to_string())
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).into_owned())
+            }
+        };
+        for dir in [source, other] {
+            git(&["init", "-q", "-b", "main", dir]).unwrap();
+            git(&["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "initial", "--allow-empty"]).unwrap();
+        }
+        git(&["-C", source, "worktree", "add", "-b", "task", dest]).unwrap();
+        check_wsl_worktree(source, dest, "task", git).unwrap();
+        assert!(check_wsl_worktree(source, dest, "main", git).is_err());
+        assert!(check_wsl_worktree(other, dest, "task", git).is_err());
+        let subdir = paths[1].join("nested");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(check_wsl_worktree(source, subdir.to_str().unwrap(), "task", git).is_err());
     }
 
     #[test]
