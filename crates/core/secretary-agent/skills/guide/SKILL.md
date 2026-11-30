@@ -1,9 +1,9 @@
 ---
 name: hisyocode-guide
-description: GPUI 版 hisyocode の画面、日常の操作、PC や外部アプリとの接続方法を案内する。
+description: GPUI 版 hisyocode の画面、日常の操作、PC・iPhone・外部アプリとの接続方法を案内する。
 ---
 
-[使い方](docs/usage.md) を参照。端末では `hisyocode help`。
+[使い方](docs/usage.md) · `hisyocode help`
 
 - 左の ＋ で新規、下に「アーカイブ」。「作業」で思考とツールを開く。
 - ヘッダーで右パネルと端末。「フック」に設定と履歴、「プロンプト」に追加指示。会話・ファイルはタブで切り替える。
@@ -12,4 +12,4 @@ description: GPUI 版 hisyocode の画面、日常の操作、PC や外部アプ
 - 承認方法は入力欄の盾か「権限」。Pi は有効なスキルを読み、秘書がオンの間はキューを処理。
 - CLI は「プロバイダー」、起動時の MCP は「MCP」、外部接続は「共有とアクセス」。
 - Notion は「プラグイン」で接続。Web プラグインへ右パネルからリンクを追加。
-- 接続先でサーバーを起動し、「他の PC をつなぐ」に URL を貼る。
+- 「接続」でサーバーを起動。PC は共有 URL、iPhone は QR か共有 URL。

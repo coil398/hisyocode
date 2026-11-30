@@ -27,6 +27,10 @@ pub trait Backend: Send {
         None
     }
 
+    fn phone_home(&self) -> Option<std::path::PathBuf> { None }
+
+    fn phone_sessions(&self) -> Vec<Session> { self.sessions() }
+
     fn mcp_remotes(&self) -> Option<crate::mcp::RemoteCall> { None }
 
     fn load_queue(&self) -> Result<hisyocode_core::queue::QueueStore, &'static str> {
@@ -133,6 +137,43 @@ mod core_backend_tests {
 }
 
 impl Backend for CoreBackend {
+    fn phone_home(&self) -> Option<std::path::PathBuf> { Some(hisyocode_core::sys::home_dir()) }
+
+    fn phone_sessions(&self) -> Vec<Session> {
+        use hisyocode_core::{event_replay, titles};
+        let home = hisyocode_core::sys::home_dir();
+        let mut sessions = Vec::new();
+        let mut native_keys = std::collections::HashSet::new();
+        let mut parents = std::collections::HashMap::new();
+        for id in event_replay::list_thread_ids(&home) {
+            let Ok(mut session) = event_replay::replay_with_supervisor(&home, &id, Some(&self.supervisor)) else {
+                continue;
+            };
+            if session.id.0 != id {
+                native_keys.insert(hisyocode_core::threads::ThreadKey::of(&session));
+                parents.insert(hisyocode_core::threads::ThreadKey::of(&session), id.clone());
+            }
+            session.id.0 = id;
+            if session.title.is_none() {
+                session.title = titles::suggest(&session);
+            }
+            sessions.push(session);
+        }
+        sessions.extend(hisyocode_core::scan::collect().iter().map(hisyocode_core::session::from_agent)
+            .filter(|session| !native_keys.contains(&hisyocode_core::threads::ThreadKey::of(session))));
+        for session in &mut sessions {
+            if let Some(parent) = &session.parent {
+                let parent_key = hisyocode_core::threads::ThreadKey::of(session);
+                if let Some((provider, _)) = parent_key.0.split_once('/') {
+                    if let Some(id) = parents.get(&hisyocode_core::threads::ThreadKey(format!("{provider}/{}", parent.0))) {
+                        session.parent = Some(hisyocode_core::session::SessionId(id.clone()));
+                    }
+                }
+            }
+        }
+        sessions
+    }
+
     fn mcp_remotes(&self) -> Option<crate::mcp::RemoteCall> { self.mcp_remotes.clone() }
 
     fn sessions(&self) -> Vec<Session> {
@@ -203,6 +244,8 @@ impl Backend for CoreBackend {
 
 /// In-memory stand-in. Records each `SendReq` and `DecideReq` and returns the configured result.
 pub struct MemoryBackend {
+    #[cfg(test)]
+    pub(crate) phone_home: Option<std::path::PathBuf>,
     sessions: Vec<Session>,
     sends: Vec<SendReq>,
     decides: Vec<DecideReq>,
@@ -221,6 +264,8 @@ pub struct MemoryBackend {
 impl Default for MemoryBackend {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            phone_home: None,
             sessions: Vec::new(),
             sends: Vec::new(),
             decides: Vec::new(),
@@ -290,6 +335,9 @@ impl MemoryBackend {
 }
 
 impl Backend for MemoryBackend {
+    #[cfg(test)]
+    fn phone_home(&self) -> Option<std::path::PathBuf> { self.phone_home.clone() }
+
     fn sessions(&self) -> Vec<Session> {
         self.sessions.clone()
     }

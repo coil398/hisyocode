@@ -8552,6 +8552,9 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                     cx.notify();
                 }
                 root.poll_state_save(cx);
+                if root.settings.poll_phone_devices() || root.unread.phone_changed() {
+                    cx.notify();
+                }
                 if root.settings.poll_server() {
                     cx.notify();
                 }

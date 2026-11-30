@@ -3093,14 +3093,17 @@ dependencies = [
  "hisyocode-core",
  "hisyocode-relay",
  "hkdf",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tungstenite",
  "url",
  "uuid",
  "x25519-dalek",
+ "zed-reqwest",
  "zeroize",
 ]
 

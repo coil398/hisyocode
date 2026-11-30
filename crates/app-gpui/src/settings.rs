@@ -51,6 +51,7 @@ impl Write for ListenWriter {
 struct Server {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    share_codes: Option<hisyocode_server::ws::RelayClaimer<OsIssuer, CoreBackend>>,
 }
 
 impl Server {
@@ -112,6 +113,7 @@ pub struct Settings {
     pub addr: Option<String>,
     /// 公式形式 `http://host:port/#k=ticket`。ログに出さない。
     share_url: Option<String>,
+    phone_revision: u64,
     link_url: Option<String>,
     ticket: Option<String>,
     port: Option<u16>,
@@ -200,6 +202,7 @@ impl Settings {
             status: "停止中".into(),
             addr: None,
             share_url: None,
+            phone_revision: hisyocode_server::phone_auth::revision(),
             link_url: None,
             ticket: None,
             port: None,
@@ -411,6 +414,12 @@ impl Settings {
         self.server = Some(started.server);
     }
 
+    pub(crate) fn poll_phone_devices(&mut self) -> bool {
+        let revision = hisyocode_server::phone_auth::revision();
+        std::mem::replace(&mut self.phone_revision, revision) != revision
+            && self.open && self.page == Page::Connection
+    }
+
     pub(crate) fn poll_server(&mut self) -> bool {
         match self.server_transition.take() {
             Some(ServerTransition::Starting { stop, result }) => {
@@ -527,13 +536,14 @@ fn start_server(
     ).map_err(|_| "hisyocode-server を起動できない".to_string())?;
     let thread_stop = stop.clone();
     let (tx, rx) = mpsc::channel();
+    let (codes, share_codes) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         let mut out = ListenWriter { sender: tx, pending: Vec::new() };
         let _ = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
                 .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
-            &thread_stop, &mut out, |_| {}, auth);
+            &thread_stop, &mut out, |server| { let _ = codes.send(server.relay_claimer()); }, auth);
     });
-    let server = Server { stop, thread: Some(thread) };
+    let mut server = Server { stop, thread: Some(thread), share_codes: None };
     let outcome = (|| {
         let addr = rx.recv_timeout(LISTEN_WAIT).ok()
             .and_then(|line| line.strip_prefix("listening ").filter(|addr| !addr.is_empty()).map(str::to_string))
@@ -541,6 +551,7 @@ fn start_server(
         if server.stop.load(Ordering::SeqCst) {
             return Err("待ち受けを停止した".into());
         }
+        server.share_codes = share_codes.recv_timeout(LISTEN_WAIT).ok();
         let port = port_of(&addr).unwrap_or(DEFAULT_PORT);
         let ticket = issue_ticket(&pairing_file, host, port)?;
         let ips = hisyocode_core::sys::listen_ips();
@@ -955,6 +966,10 @@ impl Page {
                     Row("listen-address", "待ち受けアドレス", ""),
                     Row("share-qr", "接続用 QR", ""),
                     Row("login-startup", "ログオン時に起動", ""),
+                ]),
+                Group::Settings("スマホ", &[
+                    Row("phone-devices", "つないだ端末", ""),
+                    Row("phone-apns", "プッシュ通知", ""),
                 ]),
                 Group::Settings("他の PC", &[
                     Row("link-url", "他の PC からつなぐ URL", ""),
@@ -1591,10 +1606,78 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .into_any_element()
         }
         "listen-address" => lan_ip_row(settings, theme, cx).into_any_element(),
-        "share-qr" => data.request.as_ref()
-            .filter(|request| request.share_url.as_deref() == settings.share_url())
-            .and(data.qr.as_deref())
-            .map_or_else(|| div().into_any_element(), |qr| qr_grid(qr, theme).into_any_element()),
+        "share-qr" => {
+            let qr = data.request.as_ref()
+                .filter(|request| request.share_url.as_deref() == settings.share_url())
+                .and(data.qr.as_deref());
+            if let Some(qr) = qr {
+                details = details.child(qr_grid(qr, theme));
+            }
+            div().flex().gap_1()
+                .when_some(settings.share_url.clone(), |row, url| row.child(
+                    control_button("settings-share-copy", "URL をコピー", false, theme)
+                        .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            root.fill.note("URL をコピーした");
+                            cx.notify();
+                        }))))
+                .when(settings.server.as_ref().is_some_and(|server| server.share_codes.is_some()), |row| row.child(
+                    control_button("settings-share-renew", "新しい QR", false, theme)
+                        .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                            if let Some(codes) = root.settings.server.as_ref().and_then(|server| server.share_codes.as_ref()) {
+                                root.settings.ticket = Some(codes.issue_share_ticket());
+                                root.settings.rebuild_share();
+                                root.refresh_frame(cx);
+                                cx.notify();
+                            }
+                        }))))
+                .into_any_element()
+        }
+        "phone-devices" => {
+            let home = hisyocode_core::sys::home_dir();
+            match hisyocode_server::phone_auth::list(&home) {
+                Ok(devices) => {
+                    details = details.children(devices.into_iter().map(|device| {
+                        let id = device.id;
+                        let home = home.clone();
+                        setting_row(device.name, "", control_button(format!("phone-revoke-{id}"), "外す", false, theme)
+                            .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                                root.last_error = hisyocode_server::phone_auth::revoke(&home, &id).err();
+                                cx.notify();
+                            })), theme)
+                    }));
+                    div().into_any_element()
+                }
+                Err(error) => setting_value(error, theme).into_any_element(),
+            }
+        }
+        "phone-apns" => {
+            let configured = hisyocode_server::phone_push::configured(&hisyocode_core::sys::home_dir());
+            div().flex().gap_1()
+                .child(control_button("phone-apns-import", "APNs 設定を開く", false, theme)
+                    .on_click(cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+                        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                            files: true, directories: false, multiple: false, prompt: Some("APNs 設定".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let result = match paths.await {
+                                Ok(Ok(Some(paths))) => cx.background_executor().spawn(async move {
+                                    paths.first().and_then(|path| hisyocode_server::phone_push::import(
+                                        &hisyocode_core::sys::home_dir(), path).err())
+                                }).await,
+                                Ok(Err(_)) => Some("APNs 設定を開けない".into()),
+                                _ => return,
+                            };
+                            let _ = this.update(cx, |root, cx| { root.last_error = result; cx.notify(); });
+                        }).detach();
+                    })))
+                .when(configured, |row| row.child(control_button("phone-apns-disable", "解除", false, theme)
+                    .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                        root.last_error = hisyocode_server::phone_push::disable(&hisyocode_core::sys::home_dir()).err();
+                        cx.notify();
+                    }))))
+                .into_any_element()
+        }
         "link-url" => {
             let can_issue = settings.is_running() && settings.lan;
             if let Some(url) = settings.link_url.clone() {
@@ -2240,7 +2323,7 @@ mod tests {
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),
             (Page::Connection, &[
-                "server", "listen-scope", "listen-address", "share-qr", "login-startup", "link-url", "linked-pcs",
+                "server", "listen-scope", "listen-address", "share-qr", "login-startup", "phone-devices", "phone-apns", "link-url", "linked-pcs",
             ]),
             (Page::Sharing, &["mcp"]),
             (Page::Mcp, &["agent-mcp"]),
@@ -2412,7 +2495,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
-        s.server = Some(Server { stop, thread: Some(thread) });
+        s.server = Some(Server { stop, thread: Some(thread), share_codes: None });
         s.select_lan(1);
         assert_eq!(s.selected_lan, 0);
         assert_eq!(
@@ -2431,7 +2514,7 @@ mod tests {
         settings.stop_background().unwrap();
         assert!(stop.load(Ordering::SeqCst));
         started.send(Ok(StartedServer {
-            server: Server { stop, thread: None },
+            server: Server { stop, thread: None, share_codes: None },
             bind: "127.0.0.1:17475".into(),
             addr: "127.0.0.1:17475".into(),
             port: 17475,

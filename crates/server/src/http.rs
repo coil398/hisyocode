@@ -70,7 +70,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, &'static str>
     let mut rest = raw[split + 4..].to_vec();
     let (method, path, query, headers) = parse_head(&head)?;
     let (length, chunked) = body_framing(&headers)?;
-    let max_body = if method == "POST" && path == "/rpc" {
+    let max_body = if method == "POST" && matches!(path.as_str(), "/rpc" | "/phone") {
         MAX_RPC_BODY
     } else {
         MAX_BODY

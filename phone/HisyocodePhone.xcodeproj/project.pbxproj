@@ -9,23 +9,26 @@
 /* Begin PBXBuildFile section */
 		A100000000000000000001 /* HisyocodePhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000001 /* HisyocodePhoneApp.swift */; };
 		A100000000000000000002 /* PairStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000002 /* PairStore.swift */; };
-		A100000000000000000003 /* Client.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000003 /* Client.swift */; };
+		A100000000000000000003 /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000003 /* PairView.swift */; };
 		A100000000000000000004 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000004 /* RootView.swift */; };
-		A100000000000000000005 /* FleetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000005 /* FleetView.swift */; };
-		A100000000000000000006 /* SecretaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000006 /* SecretaryView.swift */; };
+		A100000000000000000005 /* ThreadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000005 /* ThreadView.swift */; };
+		A100000000000000000006 /* ThreadActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000006 /* ThreadActions.swift */; };
 		A100000000000000000007 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000008 /* AppDelegate.swift */; };
+		B10000000000000000000001 /* HisyocodeKit in Frameworks */ = {isa = PBXBuildFile; productRef = B20000000000000000000001 /* HisyocodeKit */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		A200000000000000000001 /* HisyocodePhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HisyocodePhoneApp.swift; sourceTree = "<group>"; };
 		A200000000000000000002 /* PairStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairStore.swift; sourceTree = "<group>"; };
-		A200000000000000000003 /* Client.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Client.swift; sourceTree = "<group>"; };
+		A200000000000000000003 /* PairView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairView.swift; sourceTree = "<group>"; };
 		A200000000000000000004 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
-		A200000000000000000005 /* FleetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetView.swift; sourceTree = "<group>"; };
-		A200000000000000000006 /* SecretaryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretaryView.swift; sourceTree = "<group>"; };
+		A200000000000000000005 /* ThreadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadView.swift; sourceTree = "<group>"; };
+		A200000000000000000006 /* ThreadActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadActions.swift; sourceTree = "<group>"; };
 		A200000000000000000008 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		A200000000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A300000000000000000001 /* HisyocodePhone.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HisyocodePhone.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B40000000000000000000001 /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
+		B40000000000000000000002 /* Push.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Push.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -33,6 +36,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				B10000000000000000000001 /* HisyocodeKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -43,6 +47,7 @@
 			isa = PBXGroup;
 			children = (
 				A500000000000000000002 /* HisyocodePhone */,
+				B40000000000000000000001 /* Config.xcconfig */,
 				A500000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -52,12 +57,13 @@
 			children = (
 				A200000000000000000001 /* HisyocodePhoneApp.swift */,
 				A200000000000000000002 /* PairStore.swift */,
-				A200000000000000000003 /* Client.swift */,
+				A200000000000000000003 /* PairView.swift */,
 				A200000000000000000004 /* RootView.swift */,
-				A200000000000000000005 /* FleetView.swift */,
-				A200000000000000000006 /* SecretaryView.swift */,
+				A200000000000000000005 /* ThreadView.swift */,
+				A200000000000000000006 /* ThreadActions.swift */,
 				A200000000000000000008 /* AppDelegate.swift */,
 				A200000000000000000007 /* Info.plist */,
+				B40000000000000000000002 /* Push.entitlements */,
 			);
 			path = HisyocodePhone;
 			sourceTree = "<group>";
@@ -86,6 +92,7 @@
 			dependencies = (
 			);
 			name = HisyocodePhone;
+			packageProductDependencies = (B20000000000000000000001 /* HisyocodeKit */,);
 			productName = HisyocodePhone;
 			productReference = A300000000000000000001 /* HisyocodePhone.app */;
 			productType = "com.apple.product-type.application";
@@ -116,6 +123,7 @@
 			);
 			mainGroup = A500000000000000000001;
 			productRefGroup = A500000000000000000003 /* Products */;
+			packageReferences = (B30000000000000000000001 /* XCLocalSwiftPackageReference "HisyocodeKit" */,);
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -141,15 +149,30 @@
 			files = (
 				A100000000000000000001 /* HisyocodePhoneApp.swift in Sources */,
 				A100000000000000000002 /* PairStore.swift in Sources */,
-				A100000000000000000003 /* Client.swift in Sources */,
+				A100000000000000000003 /* PairView.swift in Sources */,
 				A100000000000000000004 /* RootView.swift in Sources */,
-				A100000000000000000005 /* FleetView.swift in Sources */,
-				A100000000000000000006 /* SecretaryView.swift in Sources */,
+				A100000000000000000005 /* ThreadView.swift in Sources */,
+				A100000000000000000006 /* ThreadActions.swift in Sources */,
 				A100000000000000000007 /* AppDelegate.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		B30000000000000000000001 /* XCLocalSwiftPackageReference "HisyocodeKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = HisyocodeKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		B20000000000000000000001 /* HisyocodeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B30000000000000000000001 /* XCLocalSwiftPackageReference "HisyocodeKit" */;
+			productName = HisyocodeKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A800000000000000000011 /* Debug */ = {
@@ -191,6 +214,7 @@
 		};
 		A800000000000000000021 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B40000000000000000000001 /* Config.xcconfig */;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -205,19 +229,19 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.hisyocode.phone;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
 		};
 		A800000000000000000022 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = B40000000000000000000001 /* Config.xcconfig */;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -232,13 +256,12 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = app.hisyocode.phone;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;

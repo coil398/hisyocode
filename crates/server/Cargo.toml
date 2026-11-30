@@ -18,6 +18,9 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
 zeroize = "1"
+ring = "0.17"
+reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "http2", "rustls-tls-native-roots"] }
 
 [dev-dependencies]
+tempfile = "3"
 hisyocode-relay = { path = "../relay" }
