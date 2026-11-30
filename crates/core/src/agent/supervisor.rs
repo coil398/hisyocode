@@ -356,7 +356,11 @@ impl Supervisor {
         }
         // Publish the adapter's queued start events before callers can send the first turn.
         for event in rx.try_iter().take(EVENT_RING) {
+            let exited = matches!(event, AgentEvent::Exited { .. });
             deliver(&self.inner, &id, provider, event);
+            if exited {
+                return Ok(id);
+            }
         }
         let mut guard = self.lock();
         if let Some(session) = guard.sessions.iter_mut().find(|session| session.thread_id == id) {
@@ -1328,6 +1332,18 @@ mod tests {
         let fake = Arc::new(FakeAdapter::new(script));
         let sup = Supervisor::new(vec![fake.clone()]);
         (fake, sup)
+    }
+
+    #[test]
+    fn startup_exit_is_delivered_without_waiting_for_another_exit() {
+        let mut script = FakeScript::new("early-exit");
+        script.after_start.push(AgentEvent::Exited { code: Some(3) });
+        let (_, sup) = boot(script);
+        let id = sup.start(&provider(), params()).unwrap();
+        assert!(matches!(sup.events_since(&id, 0).unwrap().events.last().unwrap().event,
+            AgentEvent::Exited { code: Some(3) }));
+        assert!(find(&sup.lock().sessions, &id).unwrap().pump.is_none());
+        sup.shutdown();
     }
 
     #[test]
