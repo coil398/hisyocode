@@ -602,7 +602,7 @@ fn write_group(dest_root: &Path, files: Vec<SkillFileIn>) -> Result<(), String> 
 
 fn read_skill(dir: &Path) -> Option<Skill> {
     let md = dir.join("SKILL.md");
-    let raw = fs::read_to_string(&md).ok()?;
+    let raw = fs::read_to_string(&md).ok()?.replace("\r\n", "\n");
     let fm = parse_frontmatter(&raw);
     let id = dir.file_name()?.to_str()?.to_string();
     let mut docs = Vec::new();

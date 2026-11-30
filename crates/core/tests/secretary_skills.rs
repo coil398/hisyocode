@@ -30,6 +30,11 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
     let ids = [
         "bug", "db", "extend", "guide", "inspect", "memory", "ops", "voice",
     ];
+    for id in ids {
+        let path = dir.join(format!("hisyocode-{id}/SKILL.md"));
+        let raw = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        fs::write(path, raw.replace('\n', "\r\n")).unwrap();
+    }
     let installed = skills::list().unwrap();
     let context = skills::context_block();
     for id in ids {
@@ -79,7 +84,9 @@ fn secretary_home_seeds_current_skills_and_refreshes_managed_files() {
     );
     for id in ids {
         let skill = fs::read_to_string(dir.join(format!("hisyocode-{id}/SKILL.md"))).unwrap();
-        assert!(skill.starts_with(&format!("---\nname: hisyocode-{id}\n")));
+        let mut lines = skill.lines();
+        assert_eq!(lines.next(), Some("---"));
+        assert_eq!(lines.next(), Some(format!("name: hisyocode-{id}").as_str()));
     }
     let voice = skills::list().unwrap().into_iter()
         .find(|skill| skill.id == "hisyocode-voice").unwrap();
