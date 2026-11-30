@@ -1944,7 +1944,7 @@ mod queue_tests {
     fn resume(root: &RootView) -> ThreadId {
         let thread = ThreadId(THREAD.into());
         root.live.supervisor_handle().unwrap().resume_owned(&ProviderId("agy".into()), StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: std::env::temp_dir(),
             additional_folders: Vec::new(),
             model: None,
@@ -2179,7 +2179,7 @@ mod queue_tests {
         let (tx, events) = mpsc::channel();
         supervisor.subscribe(Arc::new(move |record| { let _ = tx.send(record.event.clone()); }));
         supervisor.start_reserved(&provider, StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None, effort: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
@@ -2519,7 +2519,7 @@ mod owned_watch_tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         event_replay::persist_supervised(home.clone(), &supervisor);
         let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: home.clone(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None, resume_native_id: None, fork_from_native_id: None,

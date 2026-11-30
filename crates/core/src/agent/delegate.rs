@@ -53,10 +53,10 @@ fn delegate_with_wait(
         let (cwd, branch) = prepare_worktree(&req.location, &req.cwd, &req.task, choice.branch, None)?;
         (cwd, Some(branch))
     } else { (req.cwd.clone(), None) };
-    let parent_params = sup.start_meta(&req.parent).map(|(_, params, _)| params);
-    let codex_profile = parent_params.as_ref().filter(|_| req.provider.0 == "codex")
-        .and_then(|params| params.codex_profile.clone());
-    let permission_mode = parent_params.map(|params| params.permission_mode).unwrap_or(PermissionMode::Supervised);
+    let parent_params = sup.start_meta(&req.parent);
+    let account_profile = parent_params.as_ref().filter(|(provider, _, _)| *provider == req.provider)
+        .and_then(|(_, params, _)| params.account_profile.clone());
+    let permission_mode = parent_params.map(|(_, params, _)| params.permission_mode).unwrap_or(PermissionMode::Supervised);
     let (tx, rx) = mpsc::channel();
     let observed_parent = req.parent.clone();
     let child_slot: Arc<std::sync::OnceLock<ThreadId>> = Arc::new(std::sync::OnceLock::new());
@@ -71,7 +71,7 @@ fn delegate_with_wait(
             let _ = tx_events.send(event.clone());
         }
     }));
-    let child = sup.start_delegated(&req.provider, StartParams { codex_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, effort: None, location: req.location }, req.parent.clone())
+    let child = sup.start_delegated(&req.provider, StartParams { account_profile, cwd: cwd.clone(), additional_folders: Vec::new(), model: req.model, permission_mode, initial_prompt: Some(req.task), resume_native_id: None, fork_from_native_id: None, effort: None, location: req.location }, req.parent.clone())
         .map_err(|e| { sup.unsubscribe(sub); e.to_string() })?;
     let _ = child_slot.set(child.clone());
     let child_id = child.clone(); let parent_id = req.parent.clone();
@@ -254,7 +254,7 @@ mod tests {
     }
 
     fn start_parent(sup: &Supervisor) -> ThreadId {
-        sup.start(&ProviderId("fake".into()), StartParams { codex_profile: None, cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native }).unwrap()
+        sup.start(&ProviderId("fake".into()), StartParams { account_profile: None, cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None, permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native }).unwrap()
     }
 
     fn wait_send(adapter: &super::super::FakeAdapter, contains: &str) -> String {

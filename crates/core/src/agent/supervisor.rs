@@ -818,7 +818,7 @@ impl Supervisor {
                 let guard = lock_of(&inner);
                 let session = find(&guard.sessions, id)?;
                 Some(crate::event_replay::MetaHint {
-                    codex_profile: session.params.codex_profile.clone(),
+                    account_profile: session.params.account_profile.clone(),
                     agent: session.provider.0.clone(),
                     cwd: Some(session.params.cwd.to_string_lossy().into_owned()),
                     model: session.params.model.clone(),
@@ -1267,7 +1267,7 @@ mod tests {
 
     fn params() -> StartParams {
         StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: PathBuf::from("."),
             additional_folders: Vec::new(),
             model: None,

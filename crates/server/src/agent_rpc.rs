@@ -22,7 +22,8 @@ use crate::{fail, json_ok, RpcResponse};
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStartBody {
-    pub codex_profile: Option<String>,
+    #[serde(alias = "codexProfile")]
+    pub account_profile: Option<String>,
     pub provider: String,
     pub cwd: PathBuf,
     #[serde(default)]
@@ -46,7 +47,8 @@ pub struct AgentStartBody {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentResumeBody {
-    pub codex_profile: Option<String>,
+    #[serde(alias = "codexProfile")]
+    pub account_profile: Option<String>,
     pub provider: String,
     pub resume_native_id: String,
     pub cwd: PathBuf,
@@ -454,7 +456,7 @@ fn resume(supervisor: &Supervisor, id: String, body: serde_json::Value) -> RpcRe
         supervisor,
         id,
         AgentStartBody {
-            codex_profile: incoming.codex_profile,
+            account_profile: incoming.account_profile,
             provider: incoming.provider,
             cwd: incoming.cwd,
             additional_folders: Vec::new(),
@@ -475,7 +477,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
     }
     let provider = ProviderId(body.provider);
     let mut params = StartParams {
-        codex_profile: body.codex_profile,
+        account_profile: body.account_profile,
         cwd: body.cwd,
         additional_folders: body.additional_folders,
         model: body.model,
@@ -491,7 +493,7 @@ fn launch(supervisor: &Supervisor, id: String, body: AgentStartBody) -> RpcRespo
         let home = hisyocode_core::sys::home_dir();
         if let Some(thread_id) = event_replay::thread_id_for(&home, native_id) {
             if let Some(meta) = event_replay::load_meta(&home, &thread_id).filter(|meta| meta.agent == provider.0) {
-                params.codex_profile = meta.codex_profile;
+                params.account_profile = meta.account_profile;
                 if let Ok(saved) = event_replay::replay(&home, &thread_id) {
                     if let Some(location) = saved.location {
                         params.location = location;

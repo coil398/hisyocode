@@ -34,7 +34,7 @@ pub(super) enum ComposerMenu {
 
 #[derive(Default)]
 pub(super) struct FreshThread {
-    pub(super) codex_profile: Option<String>,
+    pub(super) account_profile: Option<String>,
     pub(super) open: bool,
     pub(super) cwd: String,
     pub(super) workspace: Option<u64>,
@@ -115,7 +115,7 @@ enum PickerFocus {
 
 #[derive(Default)]
 pub(super) struct Picker {
-    codex_profiles: Vec<String>,
+    account_profiles: BTreeMap<String, Vec<String>>,
     tab: Option<ProviderId>,
     favorites: bool,
     location_open: bool,
@@ -699,10 +699,10 @@ impl RootView {
         let selected = tabs.iter().find(|tab| {
             tab.disabled.is_none() && Some(&tab.id) == self.new_thread.provider.as_ref()
         });
-        let named_codex = self.new_thread.codex_profile.is_some()
-            && self.new_thread.provider.as_ref().is_some_and(|id| id.as_str() == "codex")
+        let named_account = self.new_thread.account_profile.is_some()
+            && self.new_thread.provider.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str()))
             && self.new_thread.remote.is_none() && self.composer_location() == Location::Native;
-        if named_codex || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
+        if named_account || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
             return selected.map(|tab| tab.id.clone());
         }
         selected
@@ -1088,7 +1088,10 @@ impl RootView {
         self.picker = Picker::default();
         if menu == ComposerMenu::Model {
             if self.new_composer() && self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
-                self.picker.codex_profiles = hisyocode_core::codex_profiles::names(&hisyocode_core::sys::home_dir());
+                let home = hisyocode_core::sys::home_dir();
+                for provider in ["codex", "claude"] {
+                    self.picker.account_profiles.insert(provider.into(), hisyocode_core::account_profiles::names(&home, provider));
+                }
             }
             self.picker.tab = self.composer_provider();
             self.settings.data_generation += 1;
@@ -1157,6 +1160,7 @@ impl RootView {
                     .map(str::to_owned);
                 let model_id = row.model.id;
                 if self.new_composer() {
+                    if self.new_thread.provider.as_ref() != Some(&row.provider) { self.new_thread.account_profile = None; }
                     self.new_thread.provider = Some(row.provider.clone());
                     self.composer.set_model(Some(model_id));
                     if !same {
@@ -1516,7 +1520,7 @@ impl RootView {
             self.composer.attachments.clear();
         }
         self.new_thread = FreshThread {
-            codex_profile: saved.filter(|_| use_saved_model).and_then(|choice| choice.codex_profile.clone()),
+            account_profile: saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone()),
             open, cwd, provider: provider.clone(), location, remote: remote_id,
             previous_composer: open.then_some(previous_composer), empty_initialized: !open,
             waiting_default_permission,
@@ -1540,6 +1544,7 @@ impl RootView {
             let usable = saved.provider.as_ref().is_some_and(|id| self.composer_provider_tabs().iter()
                 .any(|tab| &tab.id == id && tab.disabled.is_none()));
             if usable || saved.remote == self.new_thread.remote && saved.location == self.composer_location() {
+                self.new_thread.account_profile = saved.account_profile;
                 self.new_thread.provider = saved.provider;
                 self.composer.set_model(saved.model.filter(|id| self.current_model_exists(id)));
                 self.composer.effort = saved.effort.map(parse_reasoning_effort);
@@ -1635,7 +1640,7 @@ impl RootView {
 
     fn remember_fresh_choice(&mut self) {
         let choice = hisyocode_core::ui_prefs::NewThreadChoice {
-            codex_profile: self.new_thread.codex_profile.clone(),
+            account_profile: self.new_thread.account_profile.clone(),
             location: self.composer_location(),
             remote: self.new_thread.remote.clone(),
             provider: self.composer_provider().or_else(|| self.new_thread.provider.clone()),
@@ -1711,8 +1716,8 @@ impl RootView {
             .find(|mode| *mode == self.composer.permission)
             .unwrap_or(PermissionMode::Supervised);
         let params = StartParams {
-            codex_profile: self.new_thread.codex_profile.clone().filter(|_| {
-                provider.as_str() == "codex" && self.new_thread.remote.is_none()
+            account_profile: self.new_thread.account_profile.clone().filter(|_| {
+                hisyocode_core::account_profiles::supported(provider.as_str()) && self.new_thread.remote.is_none()
                     && self.composer_location() == Location::Native
             }),
             cwd: PathBuf::from(cwd),
@@ -1927,7 +1932,7 @@ impl RootView {
         id: &ThreadId, provider: &ProviderId, params: &StartParams,
     ) -> hisyocode_core::event_replay::ThreadMeta {
         hisyocode_core::event_replay::ThreadMeta {
-            codex_profile: params.codex_profile.clone(),
+            account_profile: params.account_profile.clone(),
             thread_id: id.0.clone(),
             agent: provider.0.clone(),
             cwd: Some(params.cwd.display().to_string()),
@@ -2238,40 +2243,44 @@ mod tests {
     }
 
     #[gpui::test]
-    fn codex_profile_picker_sets_launch_and_saved_thread(cx: &mut gpui::TestAppContext) {
-        let home = hisyocode_core::sys::home_dir();
-        let profiles = home.join(".hisyocode/codex-profiles");
-        for name in ["personal", "work"] { std::fs::create_dir_all(profiles.join(name)).unwrap(); }
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(vec![]);
-            root.live = fake_live();
-            root.open_new_thread().unwrap();
-            root.new_thread.cwd = home.display().to_string();
-            catalog(&mut root, "codex", Location::Native, vec![model("ready", "Ready", true)]);
-            root.open_model_picker();
-            root.browse_provider(Some(ProviderId("codex".into())));
-            root
-        });
-        cx.update(crate::ui_diagnostics::draw_for_bounds);
-        view.read_with(cx, |root, _| assert!(root.fresh_start_params().unwrap().1.codex_profile.is_none()));
-        let work = cx.debug_bounds("codex-profile-2").unwrap();
-        cx.simulate_click(work.center(), gpui::Modifiers::default());
-        view.read_with(cx, |root, _| {
-            let (provider, params) = root.fresh_start_params().unwrap();
-            let prefs_home = tempfile::tempdir().unwrap();
-            hisyocode_core::ui_prefs::save(prefs_home.path(), &root.fill.prefs).unwrap();
-            let prefs = hisyocode_core::ui_prefs::load(prefs_home.path());
-            assert_eq!(prefs.new_thread.unwrap().codex_profile, params.codex_profile);
-            assert_eq!(params.codex_profile.as_deref(), Some("work"));
-            let thread = ThreadId("h-profile-picker".into());
-            let meta = RootView::fresh_thread_meta(&thread, &provider, &params);
-            hisyocode_core::event_replay::save_meta(&home, &meta).unwrap();
-            let session = root.provisional_session(&meta);
-            let (restored, _, _) = hisyocode_core::event_replay::owned_restart_params(
-                &home, &thread, &session, PermissionMode::Supervised,
-            ).unwrap();
-            assert_eq!(restored.codex_profile, params.codex_profile);
-        });
+    fn account_profile_picker_sets_launch_and_saved_thread(cx: &mut gpui::TestAppContext) {
+        for (provider_name, selector) in [("codex", "codex-profile-2"), ("claude", "claude-profile-2")] {
+            let home = hisyocode_core::sys::home_dir();
+            let profiles = home.join(".hisyocode").join(format!("{provider_name}-profiles"));
+            for name in ["personal", "work"] { std::fs::create_dir_all(profiles.join(name)).unwrap(); }
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut root = RootView::with_sessions(vec![]);
+                let mut script = FakeScript::new("native");
+                script.provider_id = Some(provider_name.into());
+                root.live = LivePanel::fake(script);
+                root.open_new_thread().unwrap();
+                root.new_thread.cwd = home.display().to_string();
+                catalog(&mut root, provider_name, Location::Native, vec![model("ready", "Ready", true)]);
+                root.open_model_picker();
+                root.browse_provider(Some(ProviderId(provider_name.into())));
+                root
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            view.read_with(cx, |root, _| assert!(root.fresh_start_params().unwrap().1.account_profile.is_none()));
+            let work = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(work.center(), gpui::Modifiers::default());
+            view.read_with(cx, |root, _| {
+                let (provider, params) = root.fresh_start_params().unwrap();
+                let prefs_home = tempfile::tempdir().unwrap();
+                hisyocode_core::ui_prefs::save(prefs_home.path(), &root.fill.prefs).unwrap();
+                let prefs = hisyocode_core::ui_prefs::load(prefs_home.path());
+                assert_eq!(prefs.new_thread.unwrap().account_profile, params.account_profile);
+                assert_eq!(params.account_profile.as_deref(), Some("work"));
+                let thread = ThreadId(format!("h-profile-{provider_name}"));
+                let meta = RootView::fresh_thread_meta(&thread, &provider, &params);
+                hisyocode_core::event_replay::save_meta(&home, &meta).unwrap();
+                let session = root.provisional_session(&meta);
+                let (restored, _, _) = hisyocode_core::event_replay::owned_restart_params(
+                    &home, &thread, &session, PermissionMode::Supervised,
+                ).unwrap();
+                assert_eq!(restored.account_profile, params.account_profile);
+            });
+        }
     }
 
     #[gpui::test]

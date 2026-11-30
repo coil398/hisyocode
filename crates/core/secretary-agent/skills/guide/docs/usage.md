@@ -373,3 +373,13 @@ mkdir -p "$HOME/.hisyocode/codex-profiles/work" && CODEX_HOME="$HOME/.hisyocode/
 ```
 
 会話を再開する間はフォルダーとログイン先を維持する。プロファイルを削除した場合やログアウトした場合は、その会話の起動時にエラーが出る。
+
+### Claude Code アカウントを選ぶ
+
+新規スレッドのモデル選択で Claude タブを開き、登録した名前を選ぶ。名前ごとに専用フォルダーを作り、claude.ai アカウントでログインする。
+
+```sh
+mkdir -p "$HOME/.hisyocode/claude-profiles/work" && CLAUDE_CONFIG_DIR="$HOME/.hisyocode/claude-profiles/work" claude auth login --claudeai
+```
+
+macOS では CLI がこのパスに対応する Keychain 項目を使う。登録時と同じパスを使う。選んだ会話は再開時も同じアカウントを使い、プロファイルの削除後やログアウト後は送信前に止まる。

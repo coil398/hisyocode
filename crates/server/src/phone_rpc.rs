@@ -337,7 +337,7 @@ impl Phone {
                     .and_then(|supervisor| supervisor.start_meta(&info.thread_id))
                 {
                     let meta = hisyocode_core::event_replay::ThreadMeta {
-                        codex_profile: params.codex_profile,
+                        account_profile: params.account_profile,
                         thread_id: info.thread_id.0.clone(),
                         agent: provider.0,
                         cwd: Some(params.cwd.display().to_string()),
@@ -1109,7 +1109,7 @@ fn deliver_parts(
                 .and_then(|meta| meta.permission_mode.clone())
                 .unwrap_or(hisyocode_core::session::PermissionMode::Supervised);
             let params = hisyocode_core::agent::StartParams {
-                codex_profile: None,
+                account_profile: None,
                 cwd: cwd.clone(),
                 additional_folders: Vec::new(),
                 model: item

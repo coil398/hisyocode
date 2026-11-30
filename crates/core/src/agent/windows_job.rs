@@ -78,7 +78,7 @@ impl Child {
     }
 }
 
-pub(super) fn spawn(spec: &LaunchSpec) -> io::Result<Child> {
+pub(super) fn spawn(spec: &LaunchSpec, remove: &[&str]) -> io::Result<Child> {
     let program = if spec.program.eq_ignore_ascii_case("wsl.exe") {
         let root = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
         std::path::PathBuf::from(root).join("System32/wsl.exe")
@@ -95,7 +95,7 @@ pub(super) fn spawn(spec: &LaunchSpec) -> io::Result<Child> {
         .as_ref()
         .map(|path| wide(path.as_os_str()))
         .transpose()?;
-    let env = environment(&spec.env)?;
+    let env = environment(&spec.env, remove)?;
 
     let job = owned(unsafe { CreateJobObjectW(ptr::null(), ptr::null()) })?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -251,13 +251,14 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn environment(overrides: &[(String, String)]) -> io::Result<Option<Vec<u16>>> {
-    if overrides.is_empty() {
+fn environment(overrides: &[(String, String)], remove: &[&str]) -> io::Result<Option<Vec<u16>>> {
+    if overrides.is_empty() && remove.is_empty() {
         return Ok(None);
     }
     let mut vars: std::collections::BTreeMap<String, (OsString, OsString)> = std::env::vars_os()
         .map(|(key, value)| (key.to_string_lossy().to_uppercase(), (key, value)))
         .collect();
+    for key in remove { vars.remove(*key); }
     for (key, value) in overrides {
         vars.insert(key.to_uppercase(), (key.into(), value.into()));
     }

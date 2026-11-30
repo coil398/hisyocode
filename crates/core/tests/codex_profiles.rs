@@ -43,7 +43,7 @@ for line in sys.stdin:
     }
     let legacy = serde_json::json!({"cwd":home,"permission_mode":"Supervised"});
     let params: StartParams = serde_json::from_value(legacy).unwrap();
-    assert!(params.codex_profile.is_none());
+    assert!(params.account_profile.is_none());
     let default_home = home.join("default-account");
     fs::create_dir(&default_home).unwrap();
     std::env::set_var("CODEX_HOME", &default_home);
@@ -53,7 +53,7 @@ for line in sys.stdin:
     default.stop().unwrap();
     let start = |name: &str| {
         let mut params = params.clone();
-        params.codex_profile = Some(name.into());
+        params.account_profile = Some(name.into());
         CodexAdapter::new().start(params, mpsc::channel().0)
     };
     let a = start("a").unwrap();

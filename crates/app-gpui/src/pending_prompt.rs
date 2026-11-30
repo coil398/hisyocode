@@ -245,7 +245,7 @@ mod tests {
         fs::write(&native, NATIVE).unwrap();
         fs::create_dir_all(log.parent().unwrap()).unwrap();
         event_replay::save_meta(home.path(), &ThreadMeta {
-            codex_profile: None,
+            account_profile: None,
             thread_id: id.0.clone(),
             agent: "claude".into(),
             cwd: Some(home.path().to_string_lossy().into_owned()),
@@ -310,7 +310,7 @@ mod tests {
         script.provider_id = Some("claude".into());
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
         let params = StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: home.path().to_owned(), initial_prompt: None, resume_native_id: Some(native_id.into()),
             permission_mode: PermissionMode::Supervised, additional_folders: Vec::new(),
             model: None, effort: None, fork_from_native_id: None, location: Default::default(),

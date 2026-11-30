@@ -441,10 +441,10 @@ fn start_live(
             message: err.to_string(),
         })?;
     let home = crate::sys::home_dir();
-    let profile_home = match &params.codex_profile {
+    let profile_home = match &params.account_profile {
         None => None,
         Some(name) if params.location == Location::Native => Some(
-            crate::codex_profiles::resolve(&home, name).ok_or_else(|| AgentError::Rejected {
+            crate::account_profiles::resolve(&home, "codex", name).ok_or_else(|| AgentError::Rejected {
                 message: format!("Codex プロファイル「{name}」が見つかりません"),
             })?,
         ),
@@ -475,7 +475,7 @@ fn start_live(
         return Err(rpc.failed_start(err));
     }
 
-    if params.codex_profile.is_some() {
+    if params.account_profile.is_some() {
         let account = rpc.request("account/read", json!({"refreshToken": false}), INIT_TIMEOUT);
         if !account.is_ok_and(|reply| reply.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt")) {
             return Err(rpc.failed_start(AgentError::Rejected {
@@ -1687,7 +1687,7 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
             model: None,
@@ -2498,7 +2498,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let result = CodexAdapter::new().start(
             StartParams {
-                codex_profile: None,
+                account_profile: None,
                 cwd: dir.clone(),
                 additional_folders: Vec::new(),
                 model: None,

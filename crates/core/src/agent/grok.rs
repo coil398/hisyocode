@@ -80,7 +80,7 @@ mod tests {
 
     fn params(mode: PermissionMode) -> crate::agent::StartParams {
         crate::agent::StartParams {
-            codex_profile: None,
+            account_profile: None,
             cwd: PathBuf::from("/tmp/example"),
             additional_folders: Vec::new(),
             model: None,

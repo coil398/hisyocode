@@ -422,9 +422,9 @@ impl RootView {
             let native_id = live.as_ref().and_then(|info| info.native_session_id.clone())
                 .or_else(|| saved.as_ref().and_then(|meta| meta.native_session_id.clone()))
                 .or_else(|| (!parent.starts_with("h-")).then(|| parent.clone()));
-            let codex_profile = supervisor.as_ref().and_then(|sup| sup.start_meta(&ThreadId(parent.clone())))
-                .and_then(|(_, params, _)| params.codex_profile)
-                .or_else(|| saved.as_ref().and_then(|meta| meta.codex_profile.clone()));
+            let account_profile = supervisor.as_ref().and_then(|sup| sup.start_meta(&ThreadId(parent.clone())))
+                .and_then(|(_, params, _)| params.account_profile)
+                .or_else(|| saved.as_ref().and_then(|meta| meta.account_profile.clone()));
             let model = session.model.model.clone();
             let path = session.cwd.clone().unwrap_or(project.cwd);
             let location = live.map(|info| info.location)
@@ -432,7 +432,7 @@ impl RootView {
                 .or_else(|| session.location.clone())
                 .unwrap_or(project.location);
             let mut params = StartParams {
-                codex_profile: codex_profile.clone(),
+                account_profile: account_profile.clone(),
                 cwd: path.clone(), additional_folders: Vec::new(), model: model.clone(),
                 permission_mode: permission, initial_prompt: None, resume_native_id: None,
                 fork_from_native_id: None, effort: None, location: location.clone(),
@@ -453,7 +453,7 @@ impl RootView {
             let native_session_id = supervisor.as_ref()
                 .and_then(|supervisor| supervisor.start_meta(&thread)).and_then(|(_, _, native)| native);
             let meta = hisyocode_core::event_replay::ThreadMeta {
-                codex_profile: codex_profile.clone(),
+                account_profile: account_profile.clone(),
                 thread_id: thread.0, agent: provider.0, cwd: Some(path.to_string_lossy().into_owned()),
                 location: Some(location), title: Some(title), native_session_id, model, parent: Some(parent),
             };

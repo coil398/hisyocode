@@ -528,6 +528,7 @@ pub(crate) fn claude_launch(
     home: &Path,
     location: &Location,
     cwd: &Path,
+    profile: Option<&Path>,
 ) -> Result<ClaudeLaunch, AgentError> {
     let _timer = crate::dlog::slow("mcp.claude.launch");
     let prefs = crate::ui_prefs::load(home).mcp;
@@ -544,7 +545,8 @@ pub(crate) fn claude_launch(
     {
         return Ok(launch);
     }
-    let paths = Paths::resolve(home, location, Some(cwd))?;
+    let mut paths = Paths::resolve(home, location, Some(cwd))?;
+    if let Some(dir) = profile { paths.claude_config = Some(dir.to_path_buf()); }
     let sources = ClaudeSources::read(&paths);
     let disabled: BTreeSet<_> = sources
         .definitions
@@ -854,7 +856,7 @@ mod tests {
         }
         crate::ui_prefs::save(home.path(), &prefs).unwrap();
 
-        let launch = claude_launch(home.path(), &Location::Native, &cwd).unwrap();
+        let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
         let path = launch.config.as_deref().unwrap();
         assert_eq!(&launch.args[..2], ["--strict-mcp-config", "--mcp-config"]);
         assert_eq!(Path::new(&launch.args[2]), path);
@@ -918,7 +920,7 @@ mod tests {
                         .mcp
                         .set_enabled(Provider::Claude, connector.clone(), connector_on);
                     crate::ui_prefs::save(home.path(), &prefs).unwrap();
-                    let launch = claude_launch(home.path(), &Location::Native, &cwd).unwrap();
+                    let launch = claude_launch(home.path(), &Location::Native, &cwd, None).unwrap();
                     assert_eq!(
                         launch.env,
                         if connectors_on {
