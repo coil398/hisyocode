@@ -511,8 +511,8 @@ fn permission_text(provider: Option<&str>, mode: &PermissionMode) -> (&'static s
         (Some("claude"), FullAccess) => ("Bypass permissions", "操作を確認なしで実行"),
         (Some("agy"), FullAccess) => ("Bypass", "許可できる操作を自動で承認"),
         (Some("codex"), Supervised) => ("Read Only", "読み取りのみ、編集と通信は確認"),
-        (Some("codex"), AutoEdits) => ("Default", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
-        (Some("codex"), Auto) => ("Default", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
+        (Some("codex"), AutoEdits) => ("Ask for approval", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
+        (Some("codex"), Auto) => ("Workspace (never)", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
         (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
         _ => hisyocode_core::settings_catalog::permission_text(mode),
     }
@@ -623,7 +623,7 @@ mod tests {
 
         for (provider, labels) in [
             ("claude", ["Default", "Accept edits", "Auto", "Bypass permissions"]),
-            ("codex", ["Read Only", "Default", "Default", "Full Access"]),
+            ("codex", ["Read Only", "Ask for approval", "Workspace (never)", "Full Access"]),
             ("agy", ["Default", "Accept edits", "Auto", "Bypass"]),
             ("other", ["毎回確認", "編集のみ自動", "自動判定", "確認なし"]),
         ] {
