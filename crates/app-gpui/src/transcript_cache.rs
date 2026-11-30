@@ -260,9 +260,13 @@ impl MarkdownCache {
                             cache.entries.remove(&key);
                         }
                     }
-                    false
+                    Vec::new()
                 };
-                if changed {
+                if !changed.is_empty() {
+                    for key in changed {
+                        let (Key::Message(key) | Key::Attachments(key)) = key;
+                        root.transcript_item_changed(key);
+                    }
                     if root.find.open {
                         root.refresh_find();
                     }
@@ -283,11 +287,11 @@ impl MarkdownCache {
         self.apply(self.generation, vec![(key, input, Prepared::Message(build(source.into())))]);
     }
 
-    fn apply(&mut self, generation: u64, completed: Vec<(Key, Arc<Input>, Prepared)>) -> bool {
+    fn apply(&mut self, generation: u64, completed: Vec<(Key, Arc<Input>, Prepared)>) -> Vec<Key> {
         if generation != self.generation {
-            return false;
+            return Vec::new();
         }
-        let mut changed = false;
+        let mut changed = Vec::new();
         for (key, requested, prepared) in completed {
             if let Some(entry) = self.entries.get_mut(&key).filter(|entry|
                 Arc::ptr_eq(&entry.requested, &requested))
@@ -297,7 +301,7 @@ impl MarkdownCache {
                     Arc::make_mut(&mut self.models).insert(key, model.clone());
                 }
                 entry.ready = Some((self.version, prepared));
-                changed = true;
+                changed.push(key);
             }
         }
         changed
@@ -364,14 +368,14 @@ mod tests {
         let previous = finish(&mut cache, "same length");
         assert!(cache.document(key, "new content", false).is_none());
         let latest = finish(&mut cache, "new content");
-        assert!(cache.apply(generation, vec![latest]));
-        assert!(!cache.apply(generation, vec![previous]));
+        assert!(!cache.apply(generation, vec![latest]).is_empty());
+        assert!(cache.apply(generation, vec![previous]).is_empty());
         assert_eq!(cache.display_text(&thread, key, "new content"), Some("new content\n"));
         assert!(cache.document(key, "third", false).is_some());
         let late = finish(&mut cache, "third");
         cache.begin(ThreadKey("b".into()));
         cache.begin(thread.clone());
-        assert!(!cache.apply(generation, vec![late]));
+        assert!(cache.apply(generation, vec![late]).is_empty());
         assert!(cache.display_text(&thread, key, "third").is_none());
     }
 }

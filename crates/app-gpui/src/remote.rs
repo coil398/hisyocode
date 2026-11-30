@@ -204,6 +204,41 @@ mod tests {
         AgentEvent::TurnStarted { turn_id: id.into() }
     }
 
+    #[gpui::test]
+    fn remote_transcript_find_navigates_and_highlights(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{ItemKind, ItemPhase};
+        let mut panel = RemotePanel::new(Remote {
+            id: "pc".into(),
+            name: "PC".into(),
+            origin: "http://localhost".into(),
+            token: String::new(),
+        });
+        let mut events = vec![(1, turn("turn"))];
+        for index in 0..40 {
+            let (kind, text) = match index {
+                0 => (ItemKind::Reasoning, "最初の検索対象"),
+                25 => (ItemKind::AgentMessage, "次の検索対象"),
+                _ => (ItemKind::AgentMessage, "別の発言"),
+            };
+            events.push((index + 2, AgentEvent::Item {
+                turn_id: "turn".into(), item_id: index.to_string(), phase: ItemPhase::Completed,
+                kind, text: text.into(), exit_code: None, outcome: None,
+            }));
+        }
+        let history = panel.history_worker.lock().unwrap()
+            .apply("pc", vec![window("remote-find", 0, false, events)]);
+        assert!(panel.finish_poll(panel.generation, Ok(RemoteSnapshot {
+            catalog: None, models: None, history, usage: None,
+        }), 0, false));
+        let thread = ThreadId("remote-find".into());
+        let turn = panel.session(&thread).unwrap().turns[0].index;
+        let key = panel.key(&thread);
+        let mut root = crate::root::RootView::with_sessions(Vec::new());
+        root.remotes.push(panel);
+        root.select_key(&key);
+        crate::root::assert_displayed_transcript_find(cx, root, (turn, 0), (turn, 25));
+    }
+
     fn approval(id: &str) -> AgentEvent {
         AgentEvent::Approval {
             request: ApprovalRequest {

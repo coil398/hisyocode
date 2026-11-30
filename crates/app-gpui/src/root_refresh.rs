@@ -154,12 +154,38 @@ struct OwnedEntry {
 
 struct WindowedHistory {
     key: ThreadKey,
-    stubs: BTreeMap<usize, TurnStub>,
+    stubs: Arc<BTreeMap<usize, TurnStub>>,
     plan: session_list::TranscriptPlan,
     source: std::sync::Weak<Session>,
+    row_window_change: Option<(std::sync::Weak<Session>, Vec<usize>)>,
     progress: Option<TurnProgress>,
     find_query: String,
     archived_hits: Arc<[hisyocode_core::search::SessionHit]>,
+}
+
+fn changed_history_window(
+    previous: &Session, previous_stubs: &BTreeMap<usize, TurnStub>,
+    current: &Session, stubs: &BTreeMap<usize, TurnStub>,
+) -> Option<Vec<usize>> {
+    if previous.turns.len() != current.turns.len() || previous.agent != current.agent
+        || previous.cwd != current.cwd || previous.location != current.location
+    {
+        return None;
+    }
+    let mut turns = Vec::new();
+    for (pos, (before, after)) in previous.turns.iter().zip(&current.turns).enumerate() {
+        let stub_before = previous_stubs.get(&pos);
+        let stub_after = stubs.get(&pos);
+        if before.index != after.index {
+            return None;
+        }
+        if stub_before.is_some() != stub_after.is_some() {
+            turns.push(pos);
+        } else if before != after || stub_before != stub_after {
+            return None;
+        }
+    }
+    Some(turns)
 }
 
 #[derive(PartialEq, Eq)]
@@ -441,7 +467,7 @@ impl RootView {
 
     pub(super) fn history_stubs(&self) -> Option<&BTreeMap<usize, TurnStub>> {
         let history = self.refresh.history.as_ref()?;
-        (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
+        (self.displayed_key().as_ref() == Some(&history.key)).then_some(history.stubs.as_ref())
     }
 
     pub(super) fn owned_transcript_plan(&self, session: &Session) -> Option<&session_list::TranscriptPlan> {
@@ -449,11 +475,25 @@ impl RootView {
         std::ptr::eq(session, history.source.as_ptr()).then_some(&history.plan)
     }
 
-    pub(crate) fn find_target(&self) -> Option<(ThreadKey, u64)> {
-        let session = self.list.selected_session().filter(|_| {
-            self.remote_selected.is_none() && !self.displaying_hermes() && !self.displaying_web_plugin()
-        })?;
-        Some((ThreadKey::of(session), self.refresh.revision))
+    pub(super) fn patch_history_rows(
+        &mut self, previous: &TranscriptRevision, list: &gpui::ListState, hit: Option<(u32, usize)>,
+    ) -> bool {
+        let TranscriptRevision::Snapshot(previous) = previous else { return false };
+        let Some(history) = &self.refresh.history else { return false };
+        let Some((source, turns)) = &history.row_window_change else { return false };
+        let Some(session) = self.list.selected_session() else { return false };
+        if !previous.ptr_eq(source) || !std::ptr::eq(session, history.source.as_ptr()) {
+            return false;
+        }
+        let logs = self.work_logs.get(&history.key);
+        for &pos in turns {
+            let turn = &session.turns[pos];
+            let rows = session_list::windowed_turn_rows(
+                pos, turn, history.stubs.get(&pos), self.expand_all_tools, hit, logs,
+            );
+            self.detail_rows.replace_turn(pos, turn, rows, &history.plan, list, &mut self.detail_row_stamps);
+        }
+        true
     }
 
     pub(crate) fn archived_find_hits(&mut self) -> Arc<[hisyocode_core::search::SessionHit]> {
@@ -656,6 +696,12 @@ impl RootView {
         let window = self.refresh.history.as_ref().filter(|history| history.key == key)
             .map_or(0..0, |_| self.refresh.window.clone());
         let window_after = window.clone();
+        let previous_history = self.refresh.history.as_ref().filter(|history| history.key == key)
+            .and_then(|history| {
+                std::ptr::eq(session, history.source.as_ptr())
+                    .then(|| history.source.upgrade().map(|session| (session, history.stubs.clone())))
+                    .flatten()
+            });
         let thread = session.id.0.clone();
         let agy = self.usage_page.agy.clone();
         let agy_source = is_agy.then(|| (
@@ -698,10 +744,14 @@ impl RootView {
                         let progress = session.turns.last().filter(|turn| turn.status.is_active())
                             .map(TurnProgress::from_turn);
                         let plan = session_list::TranscriptPlan::prepare(&session, Some(&stubs));
+                        let row_window_change = previous_history.and_then(|(previous, previous_stubs)| {
+                            let positions = changed_history_window(&previous, &previous_stubs, &session, &stubs)?;
+                            Some((Arc::downgrade(&previous), positions))
+                        });
                         let session = Arc::new(session);
                         let source = Arc::downgrade(&session);
                         let history = WindowedHistory {
-                            key: background_key, stubs, plan, source, progress, find_query,
+                            key: background_key, stubs: Arc::new(stubs), plan, source, row_window_change, progress, find_query,
                             archived_hits: archived_hits.into(),
                         };
                         Some(((session, history), usage))
@@ -772,11 +822,13 @@ impl RootView {
                     root.refresh.agy_usage_checked = is_agy.then(std::time::Instant::now);
                     if let Some((session, history)) = detail {
                         root.refresh.window = window_after;
+                        let previous_session = root.list.take_detail();
                         root.list.set_detail(session);
                         root.markdown_cache.borrow_mut()
                             .retain_turns(|turn| !history.stubs.contains_key(&(turn as usize)));
-                        root.refresh.history = Some(history);
+                        let previous_history = root.refresh.history.replace(history);
                         root.refresh_find();
+                        cx.background_executor().spawn(async move { drop((previous_session, previous_history)); }).detach();
                     }
                     root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
@@ -2619,9 +2671,10 @@ mod owned_watch_tests {
             }
         };
         settle(cx);
-        view.read_with(cx, |root, _| {
+        let layout_storage = view.read_with(cx, |root, _| {
             assert!(root.history_stubs().unwrap().contains_key(&0));
             assert!(root.list.selected_session().unwrap().turns[0].items.is_empty());
+            root.detail_rows.storage()
         });
 
         cx.update(crate::ui_diagnostics::draw_for_bounds);
@@ -2636,7 +2689,8 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert_eq!(session.turns[0].items, [TurnItem::UserMessage { text: "scroll-fixture-0".into() }]);
             assert!(session.turns[20].items.is_empty());
-            assert!(root.detail_rows.contains(&session_list::TranscriptRow::Item(0, 0)));
+            assert!(root.detail_rows.flatten().contains(&session_list::TranscriptRow::Item(0, 0)));
+            assert_eq!(root.detail_rows.storage(), layout_storage);
         });
 
         view.update(cx, |root, cx| {
@@ -2650,7 +2704,8 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert!(session.turns[0].items.is_empty());
             assert!(!session.turns[39].items.is_empty());
-            assert!(root.detail_rows.contains(&session_list::TranscriptRow::History(0)));
+            assert!(root.detail_rows.flatten().contains(&session_list::TranscriptRow::History(0)));
+            assert_eq!(root.detail_rows.storage(), layout_storage);
         });
 
         view.update(cx, |root, cx| {
@@ -2665,6 +2720,7 @@ mod owned_watch_tests {
             let session = root.list.selected_session().unwrap();
             assert!(!session.turns[20].items.is_empty());
             assert_eq!(root.detail_list_hit, Some((20, 0)));
+            assert_eq!(root.detail_rows.storage(), layout_storage);
         });
 
         event_replay::append(home.path(), &ThreadEvent {
@@ -2682,7 +2738,7 @@ mod owned_watch_tests {
             view.update(cx, |root, cx| root.poll_owned_list(cx));
             settle(cx);
             if view.read_with(cx, |root, _| {
-                root.detail_rows.contains(&session_list::TranscriptRow::Item(39, 1))
+                root.detail_rows.flatten().contains(&session_list::TranscriptRow::Item(39, 1))
             }) {
                 break;
             }

@@ -129,11 +129,13 @@ impl SessionList {
     }
 
     pub(crate) fn selected_snapshot(&self) -> Option<Arc<Session>> {
-        let index = self.selected?;
-        match &self.detail {
-            Some((loaded, detail)) if *loaded == index => Some(detail.clone()),
-            _ => self.sessions.get(index).map(|session| Arc::new(session.clone())),
-        }
+        self.selected_detail().cloned()
+            .or_else(|| self.sessions.get(self.selected?).map(|session| Arc::new(session.clone())))
+    }
+
+    pub(super) fn selected_detail(&self) -> Option<&Arc<Session>> {
+        let (index, detail) = self.detail.as_ref()?;
+        (self.selected == Some(*index)).then_some(detail)
     }
 
     pub fn index_of(&self, key: &ThreadKey) -> Option<usize> {
@@ -200,28 +202,7 @@ pub(crate) fn session_detail_header(
     body
 }
 
-pub(crate) fn session_detail(
-    session: &Session,
-    sessions: &[Session],
-    expand_all: bool,
-    find_hit: Option<(u32, usize)>,
-    find_query: Option<&str>,
-    expanded: &BTreeSet<(u32, usize)>,
-    work_logs: Option<&WorkLogs>,
-    plan: Option<&TranscriptPlan>,
-    expanded_reasoning: &BTreeSet<(u32, usize, bool)>,
-    markdown_cache: &std::cell::RefCell<crate::transcript_cache::MarkdownCache>,
-    live_durations: Option<&LiveDurations>,
-    cx: &mut Context<crate::root::RootView>,
-) -> impl IntoElement {
-    let rows = windowed_rows(session, expand_all, find_hit, work_logs, None, plan);
-    session_detail_header(session, sessions, cx).child(render_rows(
-        session, &rows, true, expand_all, find_hit, find_query, expanded, expanded_reasoning,
-        markdown_cache, &[], live_durations, plan, cx,
-    ))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TranscriptRow {
     Item(usize, usize),
     Pending(usize),
@@ -252,19 +233,359 @@ impl TranscriptRow {
         }
     }
 
-    pub(crate) fn matches(&self, session: &Session, hit: (u32, usize)) -> bool {
-        match self {
-            Self::Item(turn, item) | Self::WorkItem(turn, item) =>
-                (session.turns[*turn].index, *item) == hit,
-            _ => false,
-        }
-    }
-
     pub(crate) fn gap_before(&self) -> gpui::Pixels {
         match self {
             Self::WorkMore { .. } | Self::WorkItem(..) => crate::theme::SP_1,
             _ => crate::theme::SP_4,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TranscriptRows {
+    turns: Vec<TurnRows>,
+    counts: RowCounts,
+    turn_positions: HashMap<u32, usize>,
+    pending_rows: HashMap<usize, (usize, usize)>,
+}
+
+#[derive(Default)]
+struct TurnRows {
+    groups: Vec<RowGroup>,
+    counts: RowCounts,
+    items: HashMap<usize, usize>,
+    work: BTreeMap<WorkLogKey, usize>,
+    interrupted: Option<usize>,
+}
+
+// Each leaf holds a visible row count. Parent sums give offsets and locate a row in logarithmic time.
+#[derive(Default)]
+struct RowCounts(Vec<usize>);
+
+impl RowCounts {
+    fn new(counts: impl ExactSizeIterator<Item = usize>) -> Self {
+        let leaf = counts.len().next_power_of_two();
+        let mut sums = vec![0; 2 * leaf];
+        for (slot, count) in sums[leaf..].iter_mut().zip(counts) {
+            *slot = count;
+        }
+        for node in (1..leaf).rev() {
+            sums[node] = sums[2 * node] + sums[2 * node + 1];
+        }
+        Self(sums)
+    }
+
+    fn len(&self) -> usize {
+        self.0.get(1).copied().unwrap_or(0)
+    }
+
+    fn start(&self, index: usize) -> usize {
+        let mut node = self.0.len() / 2 + index;
+        let mut start = 0;
+        while node > 1 {
+            if node % 2 == 1 {
+                start += self.0[node - 1];
+            }
+            node /= 2;
+        }
+        start
+    }
+
+    fn locate(&self, mut row: usize) -> Option<(usize, usize)> {
+        if row >= self.len() {
+            return None;
+        }
+        let leaf = self.0.len() / 2;
+        let mut node = 1;
+        while node < leaf {
+            node *= 2;
+            let left = self.0[node];
+            if row >= left {
+                row -= left;
+                node += 1;
+            }
+        }
+        Some((node - leaf, row))
+    }
+
+    fn set(&mut self, index: usize, count: usize) {
+        let mut node = self.0.len() / 2 + index;
+        self.0[node] = count;
+        while node > 1 {
+            node /= 2;
+            self.0[node] = self.0[2 * node] + self.0[2 * node + 1];
+        }
+    }
+}
+
+enum RowGroup {
+    Row(TranscriptRow),
+    Work(WorkRows),
+}
+
+struct WorkRows {
+    key: WorkLogKey,
+    turn: usize,
+    range: Range<usize>,
+    entries: Arc<[usize]>,
+    active: bool,
+    hidden: Option<usize>,
+    header: Option<WorkLogPresentation>,
+}
+
+impl WorkRows {
+    fn len(&self) -> usize {
+        1 + self.hidden.map_or(0, |hidden| self.entries.len() - hidden + usize::from(hidden > 0))
+    }
+
+    fn row(&self, offset: usize) -> TranscriptRow {
+        if offset == 0 {
+            return TranscriptRow::WorkLog {
+                key: self.key, turn: self.turn, range: self.range.clone(), open: self.hidden.is_some(),
+            };
+        }
+        let hidden = self.hidden.expect("visible work row");
+        if offset == 1 && hidden > 0 {
+            TranscriptRow::WorkMore { key: self.key, hidden }
+        } else {
+            TranscriptRow::WorkItem(self.turn, self.entries[hidden + offset - 1 - usize::from(hidden > 0)])
+        }
+    }
+}
+
+impl TurnRows {
+    fn push(
+        &mut self, row: TranscriptRow, rows: &mut std::iter::Peekable<impl Iterator<Item = TranscriptRow>>,
+        turn: Option<&Turn>, plan: Option<&TranscriptPlan>,
+    ) {
+        let group = self.groups.len();
+        match row {
+            TranscriptRow::WorkLog { key, turn: turn_pos, range, open } => {
+                let turn = turn.expect("work log turn");
+                let planned = plan.and_then(|plan| plan.work_entries(key));
+                let entries = planned.cloned().unwrap_or_else(|| {
+                    range.clone().filter(|&item| shows_in_detail(&turn.items[item])).collect()
+                });
+                let header = plan.is_none().then(|| WorkLogPresentation::from_turn(turn, range.clone(), &entries));
+                self.items.extend(entries.iter().map(|&item| (item, group)));
+                self.work.insert(key, group);
+                let hidden = open.then(|| {
+                    if let Some(TranscriptRow::WorkMore { hidden, .. }) = rows.peek() {
+                        let hidden = *hidden;
+                        rows.next();
+                        hidden
+                    } else {
+                        0
+                    }
+                });
+                while matches!(rows.peek(), Some(TranscriptRow::WorkItem(..))) {
+                    rows.next();
+                }
+                self.groups.push(RowGroup::Work(WorkRows {
+                    key, turn: turn_pos, range, entries, active: turn.status.is_active(), hidden, header,
+                }));
+            }
+            row => {
+                let item = match &row {
+                    TranscriptRow::Item(_, item) => Some(*item),
+                    TranscriptRow::Attachments { range, .. } => Some(range.start),
+                    _ => None,
+                };
+                if let Some(item) = item {
+                    self.items.insert(item, group);
+                }
+                self.groups.push(RowGroup::Row(row));
+            }
+        }
+    }
+
+    fn finish(&mut self, turn: Option<&Turn>) {
+        self.counts = RowCounts::new(self.groups.iter().map(|group| match group {
+            RowGroup::Row(_) => 1,
+            RowGroup::Work(work) => work.len(),
+        }));
+        self.interrupted = turn.and_then(interrupted_message_index);
+    }
+
+    fn row(&self, row: usize) -> Option<TranscriptRow> {
+        let (group, offset) = self.counts.locate(row)?;
+        Some(match &self.groups[group] {
+            RowGroup::Row(row) => row.clone(),
+            RowGroup::Work(work) => work.row(offset),
+        })
+    }
+
+    fn append_rows(&self, rows: &mut Vec<TranscriptRow>) {
+        for group in &self.groups {
+            match group {
+                RowGroup::Row(row) => rows.push(row.clone()),
+                RowGroup::Work(work) => rows.extend((0..work.len()).map(|offset| work.row(offset))),
+            }
+        }
+    }
+
+    fn index_of(&self, item: usize) -> Option<usize> {
+        let group = *self.items.get(&item)?;
+        let offset = match &self.groups[group] {
+            RowGroup::Row(_) => 0,
+            RowGroup::Work(work) => {
+                let hidden = work.hidden?;
+                let entry = work.entries.binary_search(&item).ok()?;
+                1 + entry.checked_sub(hidden)? + usize::from(hidden > 0)
+            }
+        };
+        Some(self.counts.start(group) + offset)
+    }
+}
+
+impl TranscriptRows {
+    pub(super) fn new(session: &Session, rows: Vec<TranscriptRow>, plan: Option<&TranscriptPlan>) -> Self {
+        let mut layout = Self::default();
+        layout.turns.resize_with(session.turns.len() + 1, TurnRows::default);
+        layout.turn_positions.extend(session.turns.iter().enumerate().map(|(pos, turn)| (turn.index, pos)));
+        let mut rows = rows.into_iter().peekable();
+        let mut pos = 0;
+        while let Some(row) = rows.next() {
+            if let TranscriptRow::Pending(id) = row {
+                // A pending prompt can replace a user row in place. Keep its order even across turns.
+                layout.pending_rows.insert(id, (pos, layout.turns[pos].groups.len()));
+            } else {
+                pos = row.turn_pos();
+            }
+            layout.turns[pos].push(row, &mut rows, session.turns.get(pos), plan);
+        }
+        for (pos, rows) in layout.turns.iter_mut().enumerate() {
+            rows.finish(session.turns.get(pos));
+        }
+        layout.counts = RowCounts::new(layout.turns.iter().map(|rows| rows.counts.len()));
+        layout
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn storage(&self) -> *const usize {
+        self.counts.0.as_ptr()
+    }
+
+    pub(super) fn row(&self, index: usize) -> Option<TranscriptRow> {
+        let (turn, offset) = self.counts.locate(index)?;
+        self.turns[turn].row(offset)
+    }
+
+    pub(super) fn flatten(&self) -> Vec<TranscriptRow> {
+        let mut rows = Vec::with_capacity(self.len());
+        for turn in &self.turns {
+            turn.append_rows(&mut rows);
+        }
+        rows
+    }
+
+    pub(super) fn work_at(&self, item: (u32, usize)) -> Option<WorkLogKey> {
+        let pos = *self.turn_positions.get(&item.0)?;
+        let rows = &self.turns[pos];
+        match &rows.groups[*rows.items.get(&item.1)?] {
+            RowGroup::Work(work) => Some(work.key),
+            RowGroup::Row(_) => None,
+        }
+    }
+
+    fn work_header(&self, key: &WorkLogKey) -> Option<&WorkLogPresentation> {
+        let rows = &self.turns[*self.turn_positions.get(&key.turn.index)?];
+        match &rows.groups[*rows.work.get(key)?] {
+            RowGroup::Work(work) => work.header.as_ref(),
+            RowGroup::Row(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn index_of(&self, item: (u32, usize)) -> Option<usize> {
+        let (pos, offset) = if item.0 == u32::MAX {
+            let (pos, group) = *self.pending_rows.get(&item.1)?;
+            (pos, self.turns[pos].counts.start(group))
+        } else {
+            let pos = *self.turn_positions.get(&item.0)?;
+            (pos, self.turns[pos].index_of(item.1)?)
+        };
+        Some(self.counts.start(pos) + offset)
+    }
+
+    pub(super) fn update_work(
+        &mut self, key: WorkLogKey, hit: Option<WorkLogKey>, expand_all: bool, logs: Option<&WorkLogs>,
+        list: Option<&gpui::ListState>,
+    ) {
+        let Some(&pos) = self.turn_positions.get(&key.turn.index) else { return };
+        let turn = &mut self.turns[pos];
+        let Some(&group) = turn.work.get(&key) else { return };
+        let start = self.counts.start(pos) + turn.counts.start(group) + 1; // The list starts with the transcript header.
+        let RowGroup::Work(work) = &mut turn.groups[group] else { unreachable!() };
+        let hidden = work_hidden(key, work.entries.len(), work.active, hit == Some(key), expand_all, logs);
+        let old = work.hidden;
+        if hidden == old {
+            return;
+        }
+        let before = work.len();
+        work.hidden = hidden;
+        let after = work.len();
+        if let Some(list) = list {
+            // Both open states share the recent entries. Keep their measured heights and offsets.
+            let suffix = work.entries.len() - old.unwrap_or(work.entries.len()).max(hidden.unwrap_or(work.entries.len()));
+            let range = start + 1..start + before - suffix;
+            let top = list.logical_scroll_top();
+            let anchor_header = hidden.is_none() && range.contains(&top.item_ix);
+            list.splice(range, after - 1 - suffix);
+            if old.is_some() != hidden.is_some() {
+                invalidate_list_row(list, start);
+            }
+            if anchor_header {
+                list.scroll_to(gpui::ListOffset { item_ix: start, offset_in_item: px(0.) });
+            }
+        }
+        turn.counts.set(group, after);
+        self.counts.set(pos, turn.counts.len());
+    }
+
+    pub(super) fn replace_turn(
+        &mut self, pos: usize, turn: &Turn, rows: Vec<TranscriptRow>, plan: &TranscriptPlan,
+        list: &gpui::ListState, stamps: &mut HashMap<TranscriptRow, u64>,
+    ) {
+        let start = self.counts.start(pos) + 1;
+        let previous = &self.turns[pos];
+        let range = start..start + previous.counts.len();
+        let top = list.logical_scroll_top();
+        let mut old_rows = Vec::new();
+        previous.append_rows(&mut old_rows);
+        let restore = range.contains(&top.item_ix).then(|| {
+            let same = rows.iter().position(|row| row.same_slot(&old_rows[top.item_ix - start]));
+            gpui::ListOffset {
+                item_ix: start + same.unwrap_or(0), offset_in_item: same.map_or(px(0.), |_| top.offset_in_item),
+            }
+        });
+        for row in &old_rows {
+            stamps.remove(row);
+        }
+        list.splice(range, rows.len());
+        if let Some(top) = restore {
+            list.scroll_to(top);
+        }
+        let mut replacement = TurnRows::default();
+        let mut rows = rows.into_iter().peekable();
+        while let Some(row) = rows.next() {
+            replacement.push(row, &mut rows, Some(turn), Some(plan));
+        }
+        replacement.finish(Some(turn));
+        self.counts.set(pos, replacement.counts.len());
+        self.turns[pos] = replacement;
+    }
+}
+
+/// Remeasure one row while keeping its offset when it anchors the viewport.
+pub(super) fn invalidate_list_row(list: &gpui::ListState, item_ix: usize) {
+    let top = list.logical_scroll_top();
+    list.splice(item_ix..item_ix + 1, 1);
+    if top.item_ix == item_ix {
+        list.scroll_to(top);
     }
 }
 
@@ -279,7 +600,7 @@ pub(crate) fn transcript_rows(
 
 pub(crate) struct TranscriptPlan {
     parts: Vec<TranscriptPart>,
-    work_logs: BTreeMap<WorkLogKey, WorkLogPresentation>,
+    work_logs: BTreeMap<WorkLogKey, (WorkLogPresentation, Arc<[usize]>)>,
     work_items: HashMap<(usize, usize), WorkPresentation>,
     default_rows: Arc<Vec<TranscriptRow>>,
     latest_active: Option<WorkLogTurn>,
@@ -287,7 +608,7 @@ pub(crate) struct TranscriptPlan {
 
 enum TranscriptPart {
     Row(TranscriptRow),
-    Work { turn: usize, key: WorkLogKey, range: Range<usize>, entries: Vec<usize> },
+    Work { turn: usize, key: WorkLogKey, range: Range<usize>, entries: Arc<[usize]> },
 }
 
 impl TranscriptPlan {
@@ -299,7 +620,7 @@ impl TranscriptPlan {
         transcript_parts(session, stubs, |part| {
             if let TranscriptPart::Work { key, turn, range, entries } = &part {
                 let turn_data = &session.turns[*turn];
-                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries));
+                work_logs.insert(*key, (WorkLogPresentation::from_turn(turn_data, range.clone(), entries), entries.clone()));
                 work_items.extend(entries.iter().map(|&item| ((*turn, item), WorkPresentation::new(turn_data, item))));
             }
             parts.push(part);
@@ -308,6 +629,10 @@ impl TranscriptPlan {
         let mut plan = Self { parts, work_logs, work_items, default_rows: Arc::default(), latest_active };
         plan.default_rows = Arc::new(windowed_rows(session, false, None, None, stubs, Some(&plan)));
         plan
+    }
+
+    fn work_entries(&self, key: WorkLogKey) -> Option<&Arc<[usize]>> {
+        self.work_logs.get(&key).map(|(_, entries)| entries)
     }
 
     pub(super) fn default_rows(&self, expand_all: bool, hit: Option<(u32, usize)>, logs: Option<&WorkLogs>) -> Option<Arc<Vec<TranscriptRow>>> {
@@ -326,25 +651,12 @@ pub(super) fn windowed_rows(
     plan: Option<&TranscriptPlan>,
 ) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
-    let mut append = |part: &TranscriptPart| match part {
-        TranscriptPart::Row(row) => rows.push(row.clone()),
-        TranscriptPart::Work { turn, key, range, entries } => {
-            let auto_open = session.turns[*turn].status.is_active()
-                || work_logs.is_some_and(|logs| logs.auto_open == Some(key.turn));
-            let state = work_logs.and_then(|logs| logs.choices.get(key)).copied().unwrap_or_default();
-            let hit = find_hit.is_some_and(|(t, i)| t == key.turn.index && entries.binary_search(&i).is_ok());
-            let open = hit || state.open.unwrap_or(auto_open || expand_all);
-            rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
-            if open {
-                let hidden = if auto_open && !hit && !expand_all && !state.show_all {
-                    entries.len().saturating_sub(RECENT_WORK_ENTRIES)
-                } else { 0 };
-                if hidden > 0 {
-                    rows.push(TranscriptRow::WorkMore { key: *key, hidden });
-                }
-                rows.extend(entries[hidden..].iter().map(|&item| TranscriptRow::WorkItem(*turn, item)));
-            }
-        }
+    let mut append = |part: &TranscriptPart| {
+        let active = match part {
+            TranscriptPart::Work { turn, .. } => session.turns[*turn].status.is_active(),
+            TranscriptPart::Row(_) => false,
+        };
+        append_part(part, active, expand_all, find_hit, work_logs, &mut rows);
     };
     if let Some(plan) = plan {
         plan.parts.iter().for_each(append);
@@ -354,37 +666,91 @@ pub(super) fn windowed_rows(
     rows
 }
 
+pub(super) fn windowed_turn_rows(
+    pos: usize, turn: &Turn, stub: Option<&event_replay::TurnStub>,
+    expand_all: bool, find_hit: Option<(u32, usize)>, work_logs: Option<&WorkLogs>,
+) -> Vec<TranscriptRow> {
+    let mut rows = Vec::new();
+    transcript_turn_parts(pos, turn, stub, |part| {
+        append_part(&part, turn.status.is_active(), expand_all, find_hit, work_logs, &mut rows);
+    });
+    rows
+}
+
+fn append_part(
+    part: &TranscriptPart, active: bool, expand_all: bool, find_hit: Option<(u32, usize)>,
+    work_logs: Option<&WorkLogs>, rows: &mut Vec<TranscriptRow>,
+) {
+    match part {
+        TranscriptPart::Row(row) => rows.push(row.clone()),
+        TranscriptPart::Work { turn, key, range, entries } => {
+            let hit = find_hit.is_some_and(|(t, i)| t == key.turn.index && entries.binary_search(&i).is_ok());
+            let hidden = work_hidden(*key, entries.len(), active, hit, expand_all, work_logs);
+            rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open: hidden.is_some() });
+            if let Some(hidden) = hidden {
+                if hidden > 0 {
+                    rows.push(TranscriptRow::WorkMore { key: *key, hidden });
+                }
+                rows.extend(entries[hidden..].iter().map(|&item| TranscriptRow::WorkItem(*turn, item)));
+            }
+        }
+    }
+}
+
+fn work_hidden(
+    key: WorkLogKey, count: usize, active: bool, hit: bool, expand_all: bool, logs: Option<&WorkLogs>,
+) -> Option<usize> {
+    let auto_open = active || logs.is_some_and(|logs| logs.auto_open == Some(key.turn));
+    let state = logs.and_then(|logs| logs.choices.get(&key)).copied().unwrap_or_default();
+    (hit || state.open.unwrap_or(auto_open || expand_all)).then(|| {
+        if auto_open && !hit && !expand_all && !state.show_all {
+            count.saturating_sub(RECENT_WORK_ENTRIES)
+        } else {
+            0
+        }
+    })
+}
+
 fn transcript_parts(
     session: &Session,
     stubs: Option<&BTreeMap<usize, event_replay::TurnStub>>,
     mut append: impl FnMut(TranscriptPart),
 ) {
-    for (turn_index, turn) in session.turns.iter().enumerate() {
-        if let Some(stub) = stubs.and_then(|stubs| stubs.get(&turn_index)) {
-            if stub.items > stub.hook_items.as_deref().map_or(0, <[_]>::len) {
-                append(TranscriptPart::Row(TranscriptRow::History(turn_index)));
+    for (pos, turn) in session.turns.iter().enumerate() {
+        transcript_turn_parts(pos, turn, stubs.and_then(|stubs| stubs.get(&pos)), &mut append);
+    }
+}
+
+fn transcript_turn_parts(
+    pos: usize, turn: &Turn, stub: Option<&event_replay::TurnStub>,
+    mut append: impl FnMut(TranscriptPart),
+) {
+    if let Some(stub) = stub {
+        if stub.items > stub.hook_items.as_deref().map_or(0, <[_]>::len) {
+            append(TranscriptPart::Row(TranscriptRow::History(pos)));
+        }
+        return;
+    }
+    let mut block = 0;
+    for segment in timeline_segments(&turn.items) {
+        append(match segment {
+            TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(pos, index)),
+            TimelineSegment::Attachments(range) => TranscriptPart::Row(TranscriptRow::Attachments { turn: pos, range }),
+            TimelineSegment::Work(range) => {
+                let key = WorkLogKey::new(turn, block);
+                block += 1;
+                let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect();
+                TranscriptPart::Work { key, turn: pos, range, entries }
             }
-            continue;
-        }
-        let mut block = 0;
-        for segment in timeline_segments(&turn.items) {
-            append(match segment {
-                TimelineSegment::Item(index) => TranscriptPart::Row(TranscriptRow::Item(turn_index, index)),
-                TimelineSegment::Attachments(range) => TranscriptPart::Row(TranscriptRow::Attachments { turn: turn_index, range }),
-                TimelineSegment::Work(range) => {
-                    let key = WorkLogKey::new(turn, block);
-                    block += 1;
-                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect();
-                    TranscriptPart::Work { key, turn: turn_index, range, entries }
-                }
-            });
-        }
+        });
     }
 }
 
 pub(crate) fn render_rows(
     session: &Session,
     rows: &[TranscriptRow],
+    layout: &TranscriptRows,
+    find_scroll: Option<(usize, gpui::ScrollHandle)>,
     local: bool,
     expand_all: bool,
     find_hit: Option<(u32, usize)>,
@@ -425,7 +791,7 @@ pub(crate) fn render_rows(
                     _ => (None, None),
                 };
                 append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
-                    theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
+                    theme, find_hit == Some(key), find_query, expanded, layout.turns[*turn_index].interrupted == Some(index),
                     session, &markdown, document.as_deref(), false, cx)
             }
             TranscriptRow::Pending(id) => {
@@ -465,16 +831,9 @@ pub(crate) fn render_rows(
                     false,
                 ))
             }
-            TranscriptRow::WorkLog { key, turn, range, open } => {
-                let on_demand;
-                let presentation = if let Some(header) = plan.and_then(|plan| plan.work_logs.get(key)) {
-                    header
-                } else {
-                    let turn = &session.turns[*turn];
-                    let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index])).collect::<Vec<_>>();
-                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), &entries);
-                    &on_demand
-                };
+            TranscriptRow::WorkLog { key, open, .. } => {
+                let presentation = plan.and_then(|plan| plan.work_logs.get(key)).map(|(header, _)| header)
+                    .or_else(|| layout.work_header(key)).expect("work log presentation");
                 div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
             }
             TranscriptRow::WorkMore { key, hidden } => {
@@ -508,7 +867,23 @@ pub(crate) fn render_rows(
                 })
             }
         };
-        body = body.child(content.w_full().min_w_0().when(position > 0, |content| content.pt(row.gap_before())));
+        let scroll = find_scroll.as_ref().filter(|(row, _)| *row == position)
+            .map(|(_, scroll)| scroll.clone());
+        body = body.child(content.w_full().min_w_0()
+            .when(position > 0, |content| content.pt(row.gap_before()))
+            .when_some(scroll, |content, scroll| {
+                let view = cx.entity_id();
+                content.relative().child(gpui::canvas(|_, _, _| (), move |bounds, (), _, cx| {
+                    let offset = scroll.offset();
+                    let y = (scroll.bounds().top() - bounds.top() + offset.y)
+                        .clamp(-scroll.max_offset().height, px(0.));
+                    if y != offset.y {
+                        scroll.set_offset(gpui::point(offset.x, y));
+                        // Paint uses the offset captured in prepaint.
+                        cx.defer(move |cx| cx.notify(view));
+                    }
+                }).absolute().inset_0())
+            }));
     }
     crate::transcript_cache::MarkdownCache::finish(markdown_cache, cx);
     body
@@ -920,7 +1295,7 @@ pub(crate) struct WorkLogExpansion {
     pub(crate) show_all: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct WorkLogTurn {
     index: u32,
     started_at: Option<hisyocode_core::session::Timestamp>,
@@ -932,7 +1307,7 @@ impl From<&Turn> for WorkLogTurn {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct WorkLogKey {
     turn: WorkLogTurn,
     // 先頭にユーザー発言や添付が補われても、作業ブロックの順番は同じ。
@@ -1300,6 +1675,7 @@ fn speaker_row(
 fn mark_hit(block: gpui::Div, hit: bool, theme: crate::theme::Theme) -> gpui::Div {
     if hit {
         div()
+            .debug_selector(|| "find-current-hit".into())
             .border_1()
             .border_color(rgb(theme.ring))
             .rounded(crate::theme::R_MD)

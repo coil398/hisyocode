@@ -109,7 +109,8 @@ pub(crate) struct HermesPanel {
     rows: Vec<SessionRow>,
     detail: Option<DetailDisplay>,
     progress: Option<TurnProgress>,
-    transcript_plan: Option<TranscriptPlan>,
+    pub(super) transcript_plan: Option<TranscriptPlan>,
+    pub(super) transcript_revision: u64,
     next_generation: u64,
     selection_generation: u64,
     loading_transcript: bool,
@@ -177,6 +178,7 @@ impl HermesPanel {
     }
 
     fn clear_detail(&mut self) {
+        self.transcript_revision += 1;
         self.detail = None;
         self.progress = None;
         self.transcript_plan = None;
@@ -241,6 +243,7 @@ impl HermesPanel {
         }
         self.loading_transcript = false;
         self.detail = Some(detail);
+        self.transcript_revision += 1;
         self.progress = progress;
         self.transcript_plan = Some(plan);
         true
@@ -1070,6 +1073,7 @@ impl RootView {
                 "hermes.refresh",
                 theme,
             ))
+            .when(self.hermes.transcript().is_some(), |bar| bar.child(self.render_find_button(cx)))
             .when(
                 self.hermes.can_interrupt()
                     && (self.progress_turn().is_some() || row.is_some_and(|row| row.running || row.waiting)),
@@ -1600,20 +1604,7 @@ impl RootView {
                     "この Hermes では履歴を表示できない",
                 ))
             })
-            .child(crate::session_list::session_detail(
-                session,
-                &[],
-                self.expand_all_tools,
-                None,
-                None,
-                &self.expanded_tools,
-                self.selected_work_logs(),
-                self.hermes.transcript_plan.as_ref(),
-                &self.expanded_reasoning,
-                &self.markdown_cache,
-                self.visible_live_durations(),
-                cx,
-            ))
+            .child(crate::session_list::session_detail_header(session, &[], cx))
             .into_any_element()
     }
 
@@ -1759,6 +1750,27 @@ mod tests {
         panel.selected = None;
         panel.clear_detail();
         assert!(!panel.apply_detail(detail("a", panel.selection_generation)));
+    }
+
+    #[gpui::test]
+    fn hermes_transcript_find_navigates_and_highlights(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::{AgentKind, TurnItem, TurnStatus};
+        let mut root = RootView::with_sessions(Vec::new());
+        let mut session = super::super::test_session("hermes-find", "Hermes", TurnStatus::Completed);
+        session.agent = AgentKind::Other("Hermes".into());
+        session.turns[0].items = (0..12).map(|index| match index {
+            0 => TurnItem::Reasoning { text: "最初の検索対象".into() },
+            10 => TurnItem::AssistantMessage { text: "次の検索対象".into() },
+            _ => TurnItem::AssistantMessage { text: "別の発言\n\n".repeat(8) },
+        }).collect();
+        root.hermes.selected = Some(session.id.0.clone());
+        root.hermes.caps.transcript = true;
+        let generation = root.hermes.next_generation();
+        root.hermes.selection_generation = generation;
+        assert!(root.hermes.apply_detail(HermesTranscript::prepare(DetailDisplay {
+            generation, session, has_older: false, prompt_count: 0, prompt: None,
+        })));
+        crate::root::assert_displayed_transcript_find(cx, root, (0, 0), (0, 10));
     }
 
     #[gpui::test]
