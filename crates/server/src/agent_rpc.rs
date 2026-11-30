@@ -861,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn wsl_location_on_unix_is_rejected() {
+    fn wsl_start_respects_the_host_platform() {
         let mut loopback = loopback();
         let response = loopback.call(request(
             "s",
@@ -872,8 +872,15 @@ mod tests {
                 "location": { "type": "wsl", "distro": "Ubuntu" }
             }),
         ));
-        let error = response.error.as_deref().unwrap_or("");
-        assert!(error.starts_with("WSL が起動していない（WSL2 Ubuntu）"), "{response:?}");
+        if cfg!(windows) {
+            assert_eq!(response.error, None, "{response:?}");
+            let thread = response.body.as_ref().unwrap()["threadId"].as_str().unwrap();
+            let row = wait_native(&mut loopback, thread);
+            assert_eq!(row["location"], json!({ "type": "wsl", "distro": "Ubuntu" }));
+        } else {
+            let error = response.error.as_deref().unwrap_or("");
+            assert!(error.starts_with("WSL が起動していない（WSL2 Ubuntu）"), "{response:?}");
+        }
     }
 
     #[test]
