@@ -1109,9 +1109,6 @@ impl Page {
                     Row("provider-status", "導入・ログイン状態", ""),
                     Row("provider-versions", "プロバイダーのバージョン", ""),
                 ]),
-                Group::Settings("プロジェクト", &[
-                    Row("project-providers", "プロバイダーの有効・無効", ""),
-                ]),
                 Group::Settings("モデル", &[
                     Row("model-visibility", "モデルの表示・非表示", ""),
                     Row("model-prices", "モデルの価格", ""),
@@ -1178,6 +1175,7 @@ impl Page {
             Self::Project => &[
                 Group::Settings("", &[
                     Row("project.identity", "プロジェクト", ""),
+                    Row("project-providers", "このプロジェクトで使うプロバイダー", "使う AI を切り替える"),
                     Row("repository", "リポジトリ", ""),
                     Row("diff-comments", "差分コメント", ""),
                     Row("project-actions", "アクション", ""),
@@ -2802,7 +2800,7 @@ mod tests {
                 "features.toggleOpenCodeCacheCompact", "cache-compact-opencode-ttl",
             ]),
             (Page::Providers, &[
-                "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
+                "provider-status", "provider-versions", "model-visibility", "model-prices",
             ]),
             (Page::Plugins, &[
                 "plugins-visibility", "plugins-position", "plugins-custom",
@@ -2817,7 +2815,7 @@ mod tests {
             (Page::Mcp, &["agent-mcp"]),
             (Page::Data, &["history", "thread.export", "usage"]),
             (Page::Resources, &["resources"]),
-            (Page::Project, &["project.identity", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
+            (Page::Project, &["project.identity", "project-providers", "repository", "diff-comments", "project-actions", "running-servers", "schedule", "issues", "settings.resetProject"]),
             (Page::About, &["version", "log-path", "diagnostics.export"]),
         ];
         let mut all_ids = std::collections::BTreeSet::new();
@@ -2846,6 +2844,9 @@ mod tests {
     fn search_finds_a_setting_by_its_label_across_pages() {
         let matches: Vec<_> = search_rows(" PC とつなぐ ").map(|(page, row)| (page, row.id())).collect();
         assert_eq!(matches, [(Page::Connection, "link-url")]);
+        let matches: Vec<_> = search_rows("このプロジェクトで使うプロバイダー")
+            .map(|(page, row)| (page, row.id())).collect();
+        assert_eq!(matches, [(Page::Project, "project-providers")]);
         assert_eq!(search_rows("該当しない語").count(), 0);
         for desc in plugin_host::builtins() {
             let (page, row) = search_rows(&desc.name).find(|(_, row)| row.id() == desc.id).unwrap();
