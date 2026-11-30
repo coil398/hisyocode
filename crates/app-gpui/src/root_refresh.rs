@@ -1668,11 +1668,13 @@ impl RootView {
         let (job, pending) = match target {
             QueueTarget::Running(thread) => {
                 let Some(item) = self.next_queued_prompt(key, ThreadState::Busy) else { return Ok(false) };
-                let steer = supervisor.list().iter().find(|info| info.thread_id == thread)
-                    .and_then(|info| supervisor.provider_capabilities(&info.provider))
-                    .is_some_and(|caps| caps.steer);
-                let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images)).flatten();
-                (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), pending)
+                let action = QueueSendAction::for_busy(&supervisor, &thread);
+                let pending = matches!(action, Ok(QueueSendAction::Steer))
+                    .then(|| self.show_pending_prompt(key, &item.text, &item.images)).flatten();
+                let job = action.map_err(str::to_owned).and_then(|action| {
+                    ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item, action))
+                });
+                (job, pending)
             }
             QueueTarget::Idle(thread) => {
                 let target = match thread {
@@ -2000,11 +2002,17 @@ mod queue_tests {
         let (mut root, key, events) = queued_root(TurnStatus::Running);
         let thread = resume(&root);
         let supervisor = root.live.supervisor_handle().unwrap();
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        root.queue_selected = Some(item.id.clone());
+        let (idle, _) = root.queue_send_plan(&item).unwrap();
+        assert_eq!(idle.label(), "今すぐ送る");
         supervisor.send(&thread, "working").unwrap();
         expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
-        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
-        root.queue_selected = Some(item.id);
-        root.dispatch("queue.sendNow").unwrap();
+        assert!(root.dispatch_with_queue_action("queue.sendNow", Some(idle)).is_err());
+        assert_eq!(root.queue.list(&key).as_slice(), std::slice::from_ref(&item));
+        let (busy, _) = root.queue_send_plan(&item).unwrap();
+        assert_eq!(busy.label(), "中断して送る");
+        root.dispatch_with_queue_action("queue.sendNow", Some(busy)).unwrap();
         expect_event(&events, |event| matches!(event,
             AgentEvent::TurnCompleted { outcome: TurnOutcome::Interrupted, .. }));
         wait_agent_jobs(&mut root);
@@ -2012,6 +2020,32 @@ mod queue_tests {
         assert!(root.try_start_queue_send(&key).unwrap());
         wait_agent_jobs(&mut root);
         assert!(root.queue.list(&key).is_empty());
+        expect_prompt(&events);
+    }
+
+    #[test]
+    fn queue_send_now_while_a_send_is_pending_waits_for_that_turn_to_finish() {
+        let (mut root, key, events) = queued_root(TurnStatus::Completed);
+        let thread = resume(&root);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        root.composer.set_draft("working");
+        root.dispatch("composer.send").unwrap();
+        expect_event(&events, |event| matches!(event, AgentEvent::Approval { .. }));
+
+        let item = root.queue.enqueue(key.clone(), MESSAGE, 1).unwrap();
+        let (action, _) = root.queue_send_plan(&item).unwrap();
+        assert_eq!(action.label(), "送信を予約");
+        root.dispatch_with_queue_action("queue.sendNow", Some(action)).unwrap();
+        wait_agent_jobs(&mut root);
+        assert!(!root.try_start_queue_send(&key).unwrap());
+        assert!(supervisor.status(&thread).is_some_and(queue_thread_busy));
+        assert_eq!(root.queue.list(&key), [item]);
+
+        supervisor.approve(&thread, "finish", ApprovalDecision::Accept).unwrap();
+        expect_event(&events, |event| matches!(event,
+            AgentEvent::TurnCompleted { outcome: TurnOutcome::Completed, .. }));
+        assert!(root.try_start_queue_send(&key).unwrap());
+        wait_agent_jobs(&mut root);
         expect_prompt(&events);
     }
 

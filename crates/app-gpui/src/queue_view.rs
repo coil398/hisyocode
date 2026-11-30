@@ -6,7 +6,7 @@ use gpui::{
 };
 use hisyocode_core::{queue::QueueItem, threads::ThreadKey};
 
-use super::{RootView, SelectableText, TextRegion, Theme};
+use super::{QueueSendAction, RootView, SelectableText, TextRegion, Theme};
 use crate::{theme, ui};
 
 impl RootView {
@@ -216,9 +216,8 @@ impl RootView {
                     .group_hover(row_group, |style| style.visible())
                     .child(copy)
                     .when(!sending, |actions| {
-                        actions.children(
+                        actions.child(self.queue_send_button(item, theme, cx)).children(
                             [
-                                ("queue-send", "➤", "今すぐ送る", "queue.sendNow", true),
                                 ("queue-edit", "✎", "編集", "queue.edit", true),
                                 ("queue-up", "↑", "上へ", "queue.moveUp", index > 0),
                                 (
@@ -268,6 +267,44 @@ impl RootView {
                         )
                     }),
             )
+    }
+
+    fn queue_send_button(
+        &self,
+        item: &QueueItem,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let action = self.queue_send_plan(item).map(|(action, _)| action);
+        let label = action.map_or(QueueSendAction::Send.label(), QueueSendAction::label);
+        let id: Arc<str> = item.id.as_str().into();
+        let key = item.thread.clone();
+        ui::compact_button(
+            SharedString::from(format!("queue-send-{id}")),
+            label,
+            ui::ButtonVariant::Ghost,
+            false,
+            action.is_ok(),
+            theme,
+        )
+        .debug_selector({
+            let id = id.clone();
+            move || format!("queue.sendNow-{id}")
+        })
+        .when_some(action.err(), |button, error| button.tooltip(theme::tooltip(error)))
+        .when_some(action.ok(), |button, action| {
+            button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                if root.queue_key().as_ref() != Some(&key)
+                    || !root.queue_items().iter().any(|item| item.id == id.as_ref())
+                {
+                    return;
+                }
+                root.queue_selected = Some(id.to_string());
+                let _ = root.dispatch_with_queue_action("queue.sendNow", Some(action));
+                cx.notify();
+                cx.stop_propagation();
+            }))
+        })
     }
 }
 
