@@ -724,6 +724,8 @@ fn session_file(root: &ScanRoot, path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    static NATIVE_WATCH_TESTS: Mutex<()> = Mutex::new(());
+
     struct TestHome(PathBuf);
 
     impl TestHome {
@@ -758,6 +760,7 @@ mod tests {
 
     #[test]
     fn register_skips_noise_dirs() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         for path in [
             "ok/sub",
@@ -785,6 +788,7 @@ mod tests {
 
     #[test]
     fn session_file_events_rescan_once_then_stay_idle() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let codex = home.0.join(".codex/sessions");
         let claude = home.0.join(".claude/projects");
@@ -824,6 +828,7 @@ mod tests {
 
     #[test]
     fn owned_event_watcher_publishes_metadata_changes() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let base = home.0.clone();
         let (published, updates) = mpsc::channel();
@@ -857,6 +862,7 @@ mod tests {
     #[test]
     fn session_watch_rescans_when_a_link_target_changes() {
         use std::os::unix::fs::symlink;
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let root = home.0.join(".codex/sessions");
         let outside = tempfile::tempdir().unwrap();
@@ -882,6 +888,7 @@ mod tests {
 
     #[test]
     fn opencode_watch_matches_only_the_configured_database_and_its_wal() {
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let root = ScanRoot {
             path: home.0.join("custom.sqlite"),
@@ -998,6 +1005,7 @@ mod tests {
         use crate::event_replay::{self, ThreadMeta};
         use std::collections::BTreeMap;
 
+        let _native_watch = NATIVE_WATCH_TESTS.lock().unwrap();
         let home = TestHome::new();
         let projects = home.0.join(".claude/projects");
         let events = crate::events::events_dir(&home.0);
