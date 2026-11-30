@@ -1115,18 +1115,18 @@ impl Page {
                 ]),
             ],
             Self::Connection => &[
-                Group::Settings("スマホ", &[
+                Group::Settings("この PC", &[
                     Row("listen-scope", "他の端末からつなぐ", "スマホや他の PC からこの PC を使えるようにする"),
                     Row("connection-autostart", "起動時につなぐ", "hisyocode を開いたら自動でつなげる状態にする"),
-                    Row("phone-pair", "スマホをつなぐ", ""),
-                    Row("phone-devices", "つないだ端末", ""),
-                ]),
-                Group::Settings("", &[
                     Row("connection-details", "詳細", ""),
                     Row("server", "接続サーバー", "今すぐ接続サーバーを起動・停止する"),
                     Row("listen-address", "接続先アドレス", ""),
                     Row("login-startup", "ログオン時に起動", "PC にログオンしたら接続サーバーを起動する"),
                     Row("phone-apns", "プッシュ通知", ""),
+                ]),
+                Group::Settings("スマホ", &[
+                    Row("phone-pair", "スマホをつなぐ", ""),
+                    Row("phone-devices", "つないだ端末", ""),
                 ]),
                 Group::Settings("他の PC", &[
                     Row("link-url", "他の PC とつなぐ", ""),
@@ -2278,7 +2278,8 @@ fn phone_pairing_row(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
     let url = settings.phone_url();
     let qr = data.request.as_ref().filter(|request| request.share_url == url).and(data.qr.as_deref());
     let ready = url.zip(qr);
-    let can_pair = settings.lan && !settings.phone_requested;
+    let can_pair = settings.lan;
+    let label = if settings.phone_requested { "閉じる" } else { "スマホをつなぐ" };
     div().id("phone-pair").debug_selector(|| "settings-row-phone-pair".into())
         .flex()
         .flex_col()
@@ -2288,12 +2289,18 @@ fn phone_pairing_row(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
         .child(crate::ui::button_shell("settings-phone-connect", crate::ui::ButtonVariant::Primary,
             false, can_pair, theme)
             .debug_selector(|| "settings-phone-connect".into())
-            .child("スマホをつなぐ")
+            .child(label)
             .when(!settings.lan, |button| button.tooltip(crate::theme::tooltip("「他の端末からつなぐ」をオンにする")))
             .when(can_pair, |button| button
                 .tab_index(1)
                 .focus(move |style| style.border_color(rgb(theme.ring)))
                 .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
+                    if root.settings.phone_requested {
+                        root.settings.phone_requested = false;
+                        root.settings.phone_invite = None;
+                        cx.notify();
+                        return;
+                    }
                     let _ = root.dispatch("settings.phone");
                     cx.notify();
                 }))))
@@ -2692,6 +2699,35 @@ mod tests {
         phone_auth::revoke(&hisyocode_core::sys::home_dir(), &device_id).unwrap();
     }
 
+    #[gpui::test]
+    fn phone_pair_button_closes_an_open_invite(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::new();
+            root.settings = Settings::with_pairing_file(temp.path().join("pairing"));
+            root.settings.open = true;
+            root.settings.select_page(Page::Connection);
+            root.settings.start_on("127.0.0.1:0", Supervisor::new(vec![])).unwrap();
+            root.settings.lan = true;
+            root.settings.connect_phone(Supervisor::new(vec![])).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(760.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("pairing-qr").is_some());
+        let button = cx.debug_bounds("settings-phone-connect").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(!root.settings.phone_requested);
+            assert!(root.settings.phone_url().is_none());
+        });
+        assert!(cx.debug_bounds("settings-phone-connect").is_some());
+    }
+
     #[test]
     fn settings_ids_belong_to_exactly_one_page() {
         let expected: &[(Page, &[&str])] = &[
@@ -2713,8 +2749,8 @@ mod tests {
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),
             (Page::Connection, &[
-                "listen-scope", "connection-autostart", "phone-pair", "phone-devices", "connection-details", "server",
-                "listen-address", "login-startup", "phone-apns", "link-url", "linked-pcs",
+                "listen-scope", "connection-autostart", "connection-details", "server", "listen-address",
+                "login-startup", "phone-apns", "phone-pair", "phone-devices", "link-url", "linked-pcs",
             ]),
             (Page::Sharing, &["mcp"]),
             (Page::Mcp, &["agent-mcp"]),
@@ -2734,6 +2770,15 @@ mod tests {
             assert!(ids.into_iter().all(|id| all_ids.insert(id)));
         }
         assert_eq!(expected.len(), Page::ALL.len());
+        let groups: Vec<_> = Page::Connection.groups().iter()
+            .map(|group| (group.title(), group.rows().map(SettingsRow::id).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(groups[0].0, "この PC");
+        assert_eq!(groups[0].1, ["listen-scope", "connection-autostart", "connection-details", "server", "listen-address", "login-startup", "phone-apns"]);
+        assert_eq!(groups[1].0, "スマホ");
+        assert_eq!(groups[1].1, ["phone-pair", "phone-devices"]);
+        assert_eq!(groups[2].0, "他の PC");
+        assert_eq!(groups[2].1, ["link-url", "linked-pcs"]);
     }
 
     #[test]
