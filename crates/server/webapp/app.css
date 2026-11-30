@@ -192,7 +192,10 @@ fieldset.actions { border: 0; padding: 0; margin-inline: 0; min-inline-size: 0; 
 .jump { position: relative; }
 #latest { position: absolute; z-index: 1; right: 16px; bottom: 8px; }
 .stop { color: var(--danger); background: var(--danger-surface); }
-.connection { background: var(--subtle); color: var(--muted); text-align: center; padding: 4px 12px; }
+.connection { background: var(--subtle); color: var(--muted); text-align: center; padding: 4px 12px; transition: opacity .18s ease; }
+.connection-waiting { opacity: .72; }
+.connection-success { background: var(--positive-surface); color: var(--positive); }
+@media (prefers-reduced-motion: reduce) { .connection { transition: none; } }
 .approval p, .queued p { white-space: pre-wrap; }
 .queued { background: var(--subtle); }
 .status-error { color: var(--danger); }

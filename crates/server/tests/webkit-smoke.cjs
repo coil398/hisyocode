@@ -33,7 +33,16 @@ async function observe(page, name, run) {
 }
 
 function screenshot(page, name) {
-  if (screenshots) return page.screenshot({ path: path.join(screenshots, `blank-${name}.png`), caret: "initial" });
+  if (screenshots) return page.screenshot({ path: path.join(screenshots, `connbar-${name}.png`), caret: "initial" });
+}
+
+async function screenshotBoth(page, name) {
+  if (name === "connected") assert.match(await page.locator("#connection").evaluate(node => getComputedStyle(node).color), /rgb\(158, 225, 196\)/);
+  await screenshot(page, `dark-${name}`);
+  await page.emulateMedia({ colorScheme: "light" });
+  if (name === "connected") assert.match(await page.locator("#connection").evaluate(node => getComputedStyle(node).color), /rgb\(33, 98, 77\)/);
+  await screenshot(page, `light-${name}`);
+  await page.emulateMedia({ colorScheme: "dark" });
 }
 
 async function main() {
@@ -48,8 +57,26 @@ async function main() {
       page.on("request", request => { if (new URL(request.url()).pathname === "/pair") pairRequests++; });
       const paired = page.waitForResponse(response => new URL(response.url()).pathname === "/pair");
       await page.goto(normalQr);
+      await page.getByText("接続中…", { exact: true }).waitFor();
       assert.equal((await paired).status(), 200);
       await page.getByText("Web thread", { exact: true }).waitFor();
+      await page.getByText("接続しました", { exact: true }).waitFor();
+      await screenshotBoth(page, "connected");
+      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
+      await screenshotBoth(page, "hidden");
+      let serverAvailable = false;
+      await page.route("**/phone", route => serverAvailable ? route.continue() : route.abort());
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText("接続中…", { exact: true }).waitFor();
+      await screenshotBoth(page, "reconnecting");
+      await page.getByText("PC と切断中", { exact: true }).waitFor({ timeout: 5000 });
+      await screenshotBoth(page, "disconnected");
+      serverAvailable = true;
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText("Web thread", { exact: true }).waitFor();
+      await page.getByText("接続しました", { exact: true }).waitFor();
+      await screenshotBoth(page, "restored");
+      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
       assert.equal(new URL(page.url()).hash, "");
       const cookie = (await context.cookies()).find(cookie => cookie.name === "hisyocode_web");
       assert.ok(cookie?.httpOnly);

@@ -20,6 +20,7 @@ const state = {
   connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null,
   marked: null, timer: null, revision: 0, drafts: new Map(), collapsed: new Set(),
   online: false, following: true, activitySince: null, renderedQuery: null,
+  connectionTimer: null, connectionSince: 0, connectionNotice: 0,
 };
 const cacheKey = "hisyocode-phone-sidebar";
 const cache = { sidebar: null, details: [] };
@@ -47,8 +48,35 @@ function errorMessage(error, id = "error") {
 }
 
 function setOnline(online) {
+  const wasOnline = state.online;
   state.online = online;
-  show("connection", state.connected && !online);
+  clearTimeout(state.connectionTimer);
+  if (online) {
+    $("connection").classList.remove("connection-waiting");
+    if (!wasOnline) {
+      const notice = $("connection");
+      notice.textContent = "接続しました";
+      notice.classList.add("connection-success");
+      show("connection", true);
+      clearTimeout(state.connectionNotice);
+      state.connectionNotice = setTimeout(() => show("connection", false), 1800);
+    } else if (!$("connection").classList.contains("connection-success")) {
+      show("connection", false);
+    }
+  } else {
+    if (wasOnline) state.connectionSince = Date.now();
+    clearTimeout(state.connectionNotice);
+    $("connection").classList.remove("connection-success");
+    if (!state.connectionSince) state.connectionSince = Date.now();
+    const updateConnectionLabel = () => {
+      const waiting = Date.now() - state.connectionSince < 4000;
+      $("connection").textContent = waiting ? "接続中…" : "PC と切断中";
+      $("connection").classList.toggle("connection-waiting", waiting);
+      show("connection", true);
+      if (waiting) state.connectionTimer = setTimeout(updateConnectionLabel, 4000 - (Date.now() - state.connectionSince));
+    };
+    updateConnectionLabel();
+  }
   for (const id of ["new-thread", "thread-menu", "show-diff", "alerts"]) $(id).disabled = !online;
   $("compose").inert = !online;
   $("pending").inert = !online;
@@ -225,6 +253,8 @@ async function pair(code) {
 
 async function connect() {
   errorMessage(null);
+  state.connectionSince = Date.now();
+  setOnline(false);
   $("startup-label").textContent = "PC に接続中";
   show("startup-progress", true);
   show("pair", false);
@@ -236,6 +266,7 @@ async function connect() {
       setOnline(true);
       routeToLocation();
       show("startup-progress", false);
+      restartRefresh();
       return;
     } catch (error) {
       if (error !== listLoading) throw error;
@@ -251,6 +282,7 @@ function restoreCache() {
   if (!Array.isArray(saved?.sidebar?.sections) || !Array.isArray(saved?.details)) return false;
   Object.assign(cache, saved);
   state.connected = true;
+  state.connectionSince = Date.now();
   setOnline(false);
   updateSidebar(saved.sidebar, false);
   routeToLocation();
@@ -1276,10 +1308,15 @@ if (window.visualViewport) {
 }
 
 export async function start() {
+  state.connectionSince = Date.now();
+  setOnline(false);
   const code = new URLSearchParams(location.hash.slice(1)).get("k");
   try {
     if (code) await pair(code);
-    else if (restoreCache()) show("startup-progress", false);
+    else if (restoreCache()) {
+      show("startup-progress", false);
+      restartRefresh();
+    }
     else await connect();
   } catch (error) {
     showPair();
