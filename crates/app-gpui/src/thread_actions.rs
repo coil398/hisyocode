@@ -166,7 +166,7 @@ impl RootView {
                 command: "thread.rollback".into(),
                 title: "会話を巻き戻す".into(),
                 detail: "最後のターンを会話から取り除く".into(),
-                thread_keys: Vec::new(),
+                thread_keys: vec![key.clone()],
             });
             return Ok(());
         }
@@ -637,7 +637,9 @@ mod tests {
         assert!(std::fs::read_to_string(export).unwrap().starts_with("# 変更後\n"));
         assert!(root.last_export.is_none());
         root.run_thread_menu_action(&target, "thread.rollback").unwrap();
-        assert_eq!(root.pending_confirm.take().unwrap().command, "thread.rollback");
+        root.handle_key("down").unwrap();
+        assert_eq!(root.selected_key().as_ref(), Some(&target));
+        assert_eq!(root.pending_confirm.take().unwrap().thread_keys, vec![target.clone()]);
         root.run_thread_menu_action(&target, "thread.delete").unwrap();
         assert!(matches!(root.sidebar.store.threads[&target].placement, Placement::Deleted { .. }));
     }

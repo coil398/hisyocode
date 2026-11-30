@@ -881,6 +881,13 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
+        if self.pending_confirm.is_some() {
+            return match normalized.as_str() {
+                "enter" => self.dispatch("confirm"),
+                "escape" => self.dispatch("palette.close"),
+                _ => Ok(()),
+            };
+        }
         if normalized == "escape" && self.thread_info_open {
             if !std::mem::take(&mut self.project_git.picker) {
                 self.close_thread_info();
@@ -985,14 +992,6 @@ impl RootView {
             if normalized == "shift-enter" {
                 self.find.prev();
                 return Ok(());
-            }
-        }
-        if self.pending_confirm.is_some() {
-            if normalized == "enter" {
-                return self.dispatch("confirm");
-            }
-            if normalized == "escape" {
-                return self.dispatch("palette.close");
             }
         }
         if self.palette.open {
@@ -5015,6 +5014,11 @@ impl RootView {
             return self.confirm_github_rerun();
         }
         if pending.command == "thread.rollback" {
+            let key = pending.thread_keys.first().ok_or("未選択")?;
+            if self.displayed_key().as_ref() != Some(key) {
+                self.select_key(key);
+            }
+            if self.displayed_key().as_ref() != Some(key) { return Err("スレッドが見つからない".into()); }
             return self.rollback_thread();
         }
         if pending.command == "provider.account.delete" {
