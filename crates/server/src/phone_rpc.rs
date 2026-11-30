@@ -309,12 +309,7 @@ impl Phone {
                     .sessions
                     .iter()
                     .filter(|other| &other.id != id)
-                    .filter(|other| {
-                        other
-                            .cwd
-                            .as_ref()
-                            .is_some_and(|cwd| cwd.starts_with(&snapshot.repo))
-                    })
+                    .filter(|other| session_in_repo(other, &snapshot.repo))
                     .flat_map(|other| &other.turns)
                     .any(|other| {
                         other
@@ -1169,6 +1164,13 @@ fn supports_images(backend: &impl Backend, session: &Session, live: Option<&Thre
     }
 }
 
+fn session_in_repo(session: &Session, repo: &Path) -> bool {
+    let Some(cwd) = &session.cwd else { return false };
+    ProjectDirectory::new(cwd, session.location.clone().unwrap_or_default())
+        .and_then(|project| project_files::filesystem_root(&project))
+        .is_ok_and(|root| root.starts_with(repo))
+}
+
 fn snapshot_repo(cwd: &Path, location: &Location) -> Option<PathBuf> {
     let project = ProjectDirectory::new(cwd, location.clone()).ok()?;
     let local = project_files::filesystem_root(&project).ok()?;
@@ -1916,6 +1918,25 @@ mod tests {
                 body,
             },
         )
+    }
+
+    #[test]
+    fn overlap_respects_the_sessions_wsl_distribution() {
+        let mut row = session();
+        row.cwd = Some(PathBuf::from("/work/project/subdir"));
+        row.location = Some(Location::Wsl { distro: "PhoneTestDistro".into() });
+        #[cfg(windows)]
+        {
+            assert!(session_in_repo(&row, Path::new(r"\\wsl.localhost\PhoneTestDistro\work\project")));
+            assert!(!session_in_repo(&row, Path::new(r"\\wsl.localhost\OtherDistro\work\project")));
+        }
+        #[cfg(not(windows))]
+        {
+            let local = std::env::var("WSL_DISTRO_NAME").is_ok_and(|name| name.eq_ignore_ascii_case("PhoneTestDistro"));
+            assert_eq!(session_in_repo(&row, Path::new("/work/project")), local);
+            row.location = None;
+            assert!(session_in_repo(&row, Path::new("/work/project")));
+        }
     }
 
     #[test]
