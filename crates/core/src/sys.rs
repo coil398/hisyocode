@@ -491,7 +491,12 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn banner(kind: &str, subtitle: &str, body: &str) {
+pub(crate) const BANNER_COMMAND: &str = "osascript";
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) const BANNER_COMMAND: &str = "notify-send";
+
+#[cfg(target_os = "macos")]
+pub fn banner(kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
     let sound = match kind {
         "permit" => "Glass",
         "error" => "Basso",
@@ -508,18 +513,69 @@ pub fn banner(kind: &str, subtitle: &str, body: &str) {
         esc(subtitle),
         sound
     );
-    let _ = cmd("osascript").args(["-e", &script]).spawn();
+    run_banner_command(BANNER_COMMAND, &["-e", &script])
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn banner(_kind: &str, subtitle: &str, body: &str) {
-    if has_bin("notify-send") {
-        let _ = cmd("notify-send").args(["--", subtitle, body]).spawn();
+pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
+    run_banner_command(BANNER_COMMAND, &["--", subtitle, body])
+}
+
+#[cfg(unix)]
+fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
+    let output = cmd(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("{program} がない"),
+            _ => format!("{program} を起動できない（{error}）"),
+        })?;
+    if output.status.success() {
+        return Ok(());
     }
+    let status = output.status.code().map_or_else(
+        || "中断".to_owned(),
+        |code| format!("終了コード {code}"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut reason = format!("{program} で送れない（{status}）");
+    if let Some(detail) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+        reason.push_str(" · ");
+        reason.extend(detail.chars().take(100));
+    }
+    Err(reason)
 }
 
 #[cfg(target_os = "windows")]
-pub fn banner(_kind: &str, _subtitle: &str, _body: &str) {}
+pub fn banner(_kind: &str, _subtitle: &str, _body: &str) -> Result<(), String> {
+    Err("Windows では使えない".into())
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("notify-test");
+    let path = program.to_str().unwrap();
+    assert_eq!(run_banner_command(path, &[]), Err(format!("{path} がない")));
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    assert!(run_banner_command(path, &[])
+        .unwrap_err()
+        .contains("起動できない"));
+    assert_eq!(
+        run_banner_command(
+            "/bin/sh",
+            &["-c", "printf '\\n通知サービスがない\\n詳細\\n' >&2; exit 3"],
+        ),
+        Err("/bin/sh で送れない（終了コード 3） · 通知サービスがない".into()),
+    );
+    assert_eq!(
+        run_banner_command("/bin/sh", &["-c", "exit 4"]),
+        Err("/bin/sh で送れない（終了コード 4）".into()),
+    );
+    assert_eq!(run_banner_command("/bin/sh", &["-c", "exit 0"]), Ok(()));
+}
 
 #[cfg(target_os = "macos")]
 fn pick_voice() -> String {

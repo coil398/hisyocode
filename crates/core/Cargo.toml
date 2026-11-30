@@ -40,6 +40,7 @@ libc = "0.2"
 async_zip = { version = "0.0.17", features = ["deflate"] }
 futures-lite = "2.6"
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -48,7 +49,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
     "Win32_System_Console",
     "Win32_System_Memory",
     "Win32_System_Pipes",

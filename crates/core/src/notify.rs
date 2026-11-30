@@ -2,6 +2,9 @@
 //! `features.notify` がオフなら送らない。試験は sink を差し込む。
 
 use crate::session::TurnStatus;
+use std::sync::Mutex;
+
+static LAST_OS_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -35,8 +38,32 @@ pub trait Sink {
 }
 
 pub fn os_enabled() -> bool {
-    !cfg!(windows)
-        && std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
+    os_disabled_reason().is_none()
+}
+
+fn os_disabled_reason() -> Option<&'static str> {
+    if cfg!(windows) {
+        return Some("Windows では使えない");
+    }
+    if std::env::var_os("HISYOCODE_NO_BANNER").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Some("環境設定でオフ");
+    }
+    None
+}
+
+/// 送信前に分かる理由と、直近の送信結果を設定画面に出す。
+pub fn os_problem() -> Option<String> {
+    if let Some(reason) = os_disabled_reason() {
+        return Some(reason.into());
+    }
+    if let Some(reason) = LAST_OS_ERROR.lock().unwrap().clone() {
+        return Some(reason);
+    }
+    #[cfg(unix)]
+    if !crate::sys::has_bin(crate::sys::BANNER_COMMAND) {
+        return Some(format!("{} が見つからない", crate::sys::BANNER_COMMAND));
+    }
+    None
 }
 
 /// 実 OS。テストでは使わない。
@@ -44,7 +71,18 @@ pub struct OsSink;
 
 impl Sink for OsSink {
     fn post(&mut self, kind: Kind, body: &str) {
-        crate::sys::banner(kind.as_str(), kind.subtitle(), body);
+        let start = std::time::Instant::now();
+        let result = crate::sys::banner(kind.as_str(), kind.subtitle(), body);
+        let outcome = if result.is_ok() { "ok" } else { "failed" };
+        *LAST_OS_ERROR.lock().unwrap() = result.err();
+        crate::dlog::kv(
+            "notify.os",
+            &[
+                ("notice", kind.as_str()),
+                ("result", outcome),
+                ("elapsed_ms", &start.elapsed().as_millis().to_string()),
+            ],
+        );
     }
 }
 
