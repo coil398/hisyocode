@@ -24,7 +24,7 @@ if directory.name != "default":
     assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in os.environ
 if "status" in args:
     assert args[-3:] == ["auth", "status", "--json"]
-    print(json.dumps({"loggedIn": (directory / "signed-in").exists(), "authMethod": "claude.ai"}))
+    print(json.dumps({"loggedIn": (directory / "signed-in").exists(), "authMethod": "claude.ai", "apiProvider": "bedrock" if directory.name == "cloud" else "firstParty"}))
 else:
     assert "--input-format" in args
     for line in sys.stdin:
@@ -46,7 +46,7 @@ else:
     fs::create_dir(&default).unwrap();
     std::env::set_var("CLAUDE_CONFIG_DIR", &default);
     let profiles = home.join(".hisyocode/claude-profiles");
-    for name in ["work", "personal", "logged-out"] {
+    for name in ["work", "personal", "logged-out", "cloud"] {
         fs::create_dir_all(profiles.join(name)).unwrap();
         if name != "logged-out" {
             fs::write(profiles.join(name).join("signed-in"), "").unwrap();
@@ -91,6 +91,7 @@ else:
     fs::remove_dir_all(profiles.join("work")).unwrap();
     assert!(start(Some("work"), Some("work-session")).is_err());
     assert!(start(Some("logged-out"), None).is_err());
+    assert!(start(Some("cloud"), None).is_err());
     assert_eq!(
         fs::read_to_string(default.join("received")).unwrap(),
         "legacy new\n"

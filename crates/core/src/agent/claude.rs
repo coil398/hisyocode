@@ -451,7 +451,7 @@ pub(super) fn start_claude(
             .output().map_err(|error| AgentError::Io { message: error.to_string() })?;
         let account: Option<Value> = serde_json::from_slice(&output.stdout).ok();
         if !output.status.success() || !account.is_some_and(|a|
-            a["loggedIn"] == true && a["authMethod"] == "claude.ai"
+            a["loggedIn"] == true && a["authMethod"] == "claude.ai" && a["apiProvider"] == "firstParty"
         ) {
             return Err(AgentError::Rejected { message: "選んだ Claude プロファイルでログインしてください".into() });
         }

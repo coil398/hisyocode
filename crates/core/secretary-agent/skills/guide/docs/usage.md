@@ -382,4 +382,4 @@ mkdir -p "$HOME/.hisyocode/codex-profiles/work" && CODEX_HOME="$HOME/.hisyocode/
 mkdir -p "$HOME/.hisyocode/claude-profiles/work" && CLAUDE_CONFIG_DIR="$HOME/.hisyocode/claude-profiles/work" claude auth login --claudeai
 ```
 
-macOS では CLI がこのパスに対応する Keychain 項目を使う。登録時と同じパスを使う。選んだ会話は再開時も同じアカウントを使い、プロファイルの削除後やログアウト後は送信前に止まる。
+名前付きの Claude はユーザー設定を読み、claude.ai の直接ログインを使う。macOS では CLI がこのパスに対応する Keychain 項目を使う。登録時と同じパスを使う。選んだ会話は再開時も同じアカウントを使い、プロファイルの削除後やログアウト後は送信前に止まる。
