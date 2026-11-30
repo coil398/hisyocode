@@ -15,6 +15,8 @@ cargo run -p hisyocode
 
 Command Line Tools が必要。Xcode 本体は不要。
 
+macOS のビルドは `cargo build --workspace --locked`。既存の設定や作業データを使わない一時 HOME でのテスト・起動手順は [AI.md の「起動」](./AI.md#3-起動)。Finder からの起動と外部 CLI の確認は、シェルからの起動とは分けて行う。
+
 テストは `cargo test --workspace`。
 
 cargo workspace。
