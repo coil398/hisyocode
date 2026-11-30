@@ -4,8 +4,10 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     div, px, rgb, AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent,
+    ScrollHandle,
 };
 use hisyocode_core::agent::location::Location;
+use hisyocode_core::githost::GitHost;
 use hisyocode_core::github::{self, Comment, Data, IssueFilter, Pull, Query, Repository, Run};
 use hisyocode_core::pr_open::CheckState;
 use hisyocode_core::terminal::ProjectDirectory;
@@ -17,6 +19,20 @@ use crate::{session_list, theme::single_line};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const REPOSITORY_INTERVAL: Duration = Duration::from_secs(3);
+const JOB_LOG_PAGE_SIZE: usize = 80;
+
+struct SelectedJob {
+    id: u64,
+    name: String,
+    page: usize,
+    scroll: ScrollHandle,
+}
+
+fn job_log_range(page: usize, total: usize) -> std::ops::Range<usize> {
+    let last = total.saturating_sub(1) / JOB_LOG_PAGE_SIZE;
+    let start = page.min(last) * JOB_LOG_PAGE_SIZE;
+    start..(start + JOB_LOG_PAGE_SIZE).min(total)
+}
 
 #[derive(Default)]
 struct Refresh {
@@ -76,6 +92,7 @@ pub(super) struct GithubPanel {
     tab: Option<PanelTab>,
     shown: Option<Query>,
     detail: Option<Query>,
+    job_log: Option<SelectedJob>,
     issue_filter: IssueFilter,
     pub(super) search: String,
     submitted_search: String,
@@ -171,6 +188,7 @@ impl RootView {
             state.repository = None;
             state.shown = None;
             state.detail = None;
+            state.job_log = None;
             state.search.clear();
             state.submitted_search.clear();
             state.issue_filter = IssueFilter::Open;
@@ -201,7 +219,7 @@ impl RootView {
                     .background_executor()
                     .spawn(async move {
                         match github::repository(&source) {
-                            Err(error) if error == github::NOT_GITHUB => {
+                            Err(error) if error == github::UNSUPPORTED_ORIGIN => {
                                 fallback.as_ref().map_or(Err(error), github::repository)
                             }
                             result => result,
@@ -219,6 +237,7 @@ impl RootView {
                             != result.as_ref().ok().map(RepoKey::from)
                         {
                             state.detail = None;
+                            state.job_log = None;
                             state.shown = None;
                         }
                         state.repository = Some(result);
@@ -231,13 +250,23 @@ impl RootView {
         let Some(repo) = state.repo().cloned() else {
             return;
         };
-        if let Some(tab) = tab {
+        if let Some(tab) =
+            tab.filter(|tab| *tab != PanelTab::Actions || repo.host == GitHost::GitHub)
+        {
             let list = state.list_query(tab);
             let changed = state.shown.replace(list.clone()).as_ref() != Some(&list);
             let detail = state.visible_detail(tab).cloned();
+            let job_log = state
+                .job_log
+                .as_ref()
+                .filter(|_| matches!(detail, Some(Query::Run(_))))
+                .map(|job| Query::JobLog(job.id));
             self.fetch_github(&repo, list, now, force || changed, cx);
             if let Some(detail) = detail {
                 self.fetch_github(&repo, detail, now, force, cx);
+            }
+            if let Some(job_log) = job_log {
+                self.fetch_github(&repo, job_log, now, force, cx);
             }
         }
         if header || tab == Some(PanelTab::Pull) {
@@ -301,9 +330,23 @@ impl RootView {
 
     fn show_github_detail(&mut self, detail: Query, cx: &mut Context<Self>) {
         self.focus_composer();
+        self.github.job_log = None;
         self.github.detail = Some(detail.clone());
         if let Some(repo) = self.github.repo().cloned() {
             self.fetch_github(&repo, detail, Instant::now(), true, cx);
+        }
+        cx.notify();
+    }
+
+    fn show_job_log(&mut self, id: u64, name: String, cx: &mut Context<Self>) {
+        self.github.job_log = Some(SelectedJob {
+            id,
+            name,
+            page: 0,
+            scroll: ScrollHandle::new(),
+        });
+        if let Some(repo) = self.github.repo().cloned() {
+            self.fetch_github(&repo, Query::JobLog(id), Instant::now(), true, cx);
         }
         cx.notify();
     }
@@ -331,6 +374,7 @@ impl RootView {
     fn submit_issue_search(&mut self) {
         self.github.submitted_search = self.github.search.trim().into();
         self.github.detail = None;
+        self.github.job_log = None;
         self.github.refresh_now = true;
     }
 
@@ -410,26 +454,23 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pr = self.github.branch_pr()?;
+        let repo = self.github.repo()?;
         let number = pr.number;
-        let url = self
-            .github
-            .repo()
-            .map_or_else(|| pr.url.clone(), |repo| pull_url(repo, pr));
-        let item = LinkItem::github("PR", number, &pr.title, url);
+        let item = pull_item(repo, pr);
         let (symbol, color, _) = check_style(pr.checks_state(), theme);
-        let chip = toolbar_button(
-            "github-thread-pr",
-            &format!("PR #{number} {symbol}"),
-            &pr.checks_summary(),
-            theme,
-        )
-        .debug_selector(|| "github-thread-pr".into())
-        .text_color(rgb(color))
-        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-            root.close_thread_info();
-            root.show_panel_tab(PanelTab::Pull);
-            root.show_github_detail(Query::Pull(number), cx);
-        }));
+        let (label, tip, color) = if repo.host == GitHost::GitLab {
+            (format!("MR !{number}"), pr.title.clone(), theme.fg[1])
+        } else {
+            (format!("PR #{number} {symbol}"), pr.checks_summary(), color)
+        };
+        let chip = toolbar_button("github-thread-pr", &label, &tip, theme)
+            .debug_selector(|| "github-thread-pr".into())
+            .text_color(rgb(color))
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.close_thread_info();
+                root.show_panel_tab(PanelTab::Pull);
+                root.show_github_detail(Query::Pull(number), cx);
+            }));
         Some(with_link_actions(chip, item, true, cx).into_any_element())
     }
 
@@ -449,7 +490,12 @@ impl RootView {
             .text_size(crate::theme::TEXT_XS);
         let detail = state.visible_detail(tab);
         let list = state.list_query(tab);
-        let key = detail.unwrap_or(&list);
+        let job = state
+            .job_log
+            .as_ref()
+            .filter(|_| matches!(detail, Some(Query::Run(_))));
+        let log_query = job.map(|job| Query::JobLog(job.id));
+        let key = log_query.as_ref().or(detail).unwrap_or(&list);
         let busy = state.cached(key).is_some_and(|cache| cache.refresh.busy)
             || (state.repository.is_none() && state.discovery.busy);
         panel = panel.child(
@@ -465,12 +511,28 @@ impl RootView {
                 .border_color(rgb(theme.line))
                 .when(detail.is_some(), |bar| {
                     bar.child(
-                        toolbar_button("github-back", "← 一覧", "一覧に戻る", theme).on_click(
-                            cx.listener(|root, _: &ClickEvent, _, cx| {
-                                root.github.detail = None;
+                        toolbar_button(
+                            "github-back",
+                            if job.is_some() {
+                                "← ジョブ"
+                            } else {
+                                "← 一覧"
+                            },
+                            if job.is_some() {
+                                "ジョブに戻る"
+                            } else {
+                                "一覧に戻る"
+                            },
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            |root, _: &ClickEvent, _, cx| {
+                                if root.github.job_log.take().is_none() {
+                                    root.github.detail = None;
+                                }
                                 cx.notify();
-                            }),
-                        ),
+                            },
+                        )),
                     )
                 })
                 .when_some(state.repo(), |bar, repo| {
@@ -488,7 +550,7 @@ impl RootView {
                     toolbar_button(
                         "github-refresh",
                         if busy { "更新中…" } else { "更新" },
-                        "GitHub を更新",
+                        "更新",
                         theme,
                     )
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
@@ -507,6 +569,11 @@ impl RootView {
                 .when_some(status, |panel, status| panel.child(message(status, theme)))
                 .into_any_element();
         };
+        if tab == PanelTab::Actions && repo.host == GitHost::GitLab {
+            return panel
+                .child(message(github::GITHUB_ACTIONS_ONLY, theme))
+                .into_any_element();
+        }
         if detail.is_none() {
             match tab {
                 PanelTab::Issue => panel = panel.child(self.render_issue_filters(theme, cx)),
@@ -517,12 +584,16 @@ impl RootView {
             }
         }
         let cached = state.cached(key);
-        let scroll_id = if detail.is_some() {
+        let scroll_id = if let Some(job) = job {
+            panel = panel.child(self.render_job_log_controls(job, cached, theme, cx));
+            "github-job-log"
+        } else if detail.is_some() {
             "github-detail"
         } else {
             "github-list"
         };
-        let mut scroll = panel_scroll(scroll_id);
+        let mut scroll =
+            panel_scroll(scroll_id).when_some(job, |scroll, job| scroll.track_scroll(&job.scroll));
         if let Some(error) = cached.and_then(|cached| cached.error.as_deref()) {
             scroll = scroll.child(message(error, theme).text_color(rgb(theme.danger)));
         }
@@ -535,6 +606,45 @@ impl RootView {
             scroll = scroll.child(message("読み込み中…", theme));
         }
         panel.child(scroll).into_any_element()
+    }
+
+    fn render_job_log_controls(
+        &self,
+        job: &SelectedJob,
+        cached: Option<&Cached>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let controls = div().px_2().py_1().flex_shrink_0().child(single_line(job.name.clone()));
+        let Some(Data::JobLog(lines)) = cached.and_then(|cache| cache.data.as_ref()) else {
+            return controls;
+        };
+        if lines.is_empty() {
+            return controls;
+        }
+        let range = job_log_range(job.page, lines.len());
+        let page = range.start / JOB_LOG_PAGE_SIZE;
+        let mut bar = actions().items_center().child(message(
+            &format!("全 {} 行 · {}〜{} 行", lines.len(), range.start + 1, range.end),
+            theme,
+        ));
+        for (id, label, destination) in [
+            ("github-log-prev", "前へ", page.checked_sub(1)),
+            ("github-log-next", "次へ", (range.end < lines.len()).then_some(page + 1)),
+        ] {
+            if let Some(destination) = destination {
+                bar = bar.child(toolbar_button(id, label, label, theme).on_click(
+                    cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        if let Some(job) = &mut root.github.job_log {
+                            job.page = destination;
+                            job.scroll.set_offset(gpui::Point::default());
+                            cx.notify();
+                        }
+                    }),
+                ));
+            }
+        }
+        controls.child(bar)
     }
 
     fn render_issue_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -657,7 +767,7 @@ impl RootView {
                         "Issue",
                         issue.number,
                         &issue.title,
-                        issue_url(repo, issue),
+                        issue_url(repo, issue.number, &issue.url),
                     );
                     with_link_actions(
                         row(
@@ -719,9 +829,7 @@ impl RootView {
             Data::Issue(issue) => {
                 let target = repo.clone();
                 let draft = format!("# {}\n\n{}", issue.title, issue.body);
-                let url = github_web_url(&issue.url, || {
-                    format!("https://{}/issues/{}", repo.slug, issue.number)
-                });
+                let url = issue_url(repo, issue.number, &issue.url);
                 let issue_item = LinkItem::github("Issue", issue.number, &issue.title, url);
                 div()
                     .flex()
@@ -759,7 +867,10 @@ impl RootView {
             }
             Data::Pull(detail) => {
                 let pr = &detail.pull;
-                let pr_item = LinkItem::github("PR", pr.number, &pr.title, pull_url(repo, pr));
+                let pr_item = pull_item(repo, pr);
+                let is_github = repo.host == GitHost::GitHub;
+                let reference = pull_reference(repo, pr.number);
+                let kind = if is_github { "PR" } else { "MR" };
                 let inline = detail
                     .inline
                     .as_ref()
@@ -773,8 +884,8 @@ impl RootView {
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 let mut draft = format!(
-                    "PR #{} {} のレビューを確認して。\n{}\nブランチ: {}\n\n{}",
-                    pr.number, pr.title, pr.url, pr.head_ref_name, detail.body
+                    "{kind} {reference} {} のレビューを確認して。\n{}\nブランチ: {}\n\n{}",
+                    pr.title, pr.url, pr.head_ref_name, detail.body
                 );
                 if !review_text.is_empty() {
                     draft.push_str("\n\n");
@@ -789,7 +900,9 @@ impl RootView {
                 if let Some(state) = review_state(pr) {
                     meta.push_str(&format!(" · {state}"));
                 }
-                meta.push_str(&format!(" · 変更 {} ファイル", detail.changed_files));
+                if let Some(count) = detail.changed_files {
+                    meta.push_str(&format!(" · 変更 {count} ファイル"));
+                }
                 div()
                     .flex()
                     .flex_col()
@@ -799,7 +912,7 @@ impl RootView {
                     .child(detail_link_heading(
                         ("github-pr-detail", pr.number),
                         format!("github-pr-detail-{}", pr.number),
-                        format!("#{} {}", pr.number, pr.title),
+                        format!("{reference} {}", pr.title),
                         pr_item.clone(),
                         theme,
                         cx,
@@ -808,37 +921,39 @@ impl RootView {
                     .child(
                         actions()
                             .child(browser(pr_item, theme, cx))
-                            .child(
-                                toolbar_button(
-                                    "github-pr-branch",
-                                    "このブランチに切り替え",
-                                    "PR のブランチに切り替え",
-                                    theme,
+                            .when(is_github, |bar| {
+                                bar.child(
+                                    toolbar_button(
+                                        "github-pr-branch",
+                                        "このブランチに切り替え",
+                                        "PR のブランチに切り替え",
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |root, _: &ClickEvent, _, cx| {
+                                            let repo = checkout.clone();
+                                            let branch = branch.clone();
+                                            root.last_error = root
+                                                .queue_branch_switch(
+                                                    &checkout.project,
+                                                    &checkout.project.cwd,
+                                                    move || {
+                                                        github::switch_pull(
+                                                            &repo, number, &branch, fork,
+                                                        )
+                                                    },
+                                                )
+                                                .err();
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
-                                .on_click(cx.listener(
-                                    move |root, _: &ClickEvent, _, cx| {
-                                        let repo = checkout.clone();
-                                        let branch = branch.clone();
-                                        root.last_error = root
-                                            .queue_branch_switch(
-                                                &checkout.project,
-                                                &checkout.project.cwd,
-                                                move || {
-                                                    github::switch_pull(
-                                                        &repo, number, &branch, fork,
-                                                    )
-                                                },
-                                            )
-                                            .err();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
+                            })
                             .child(
                                 toolbar_button(
                                     "github-pr-review",
                                     "レビューをスレッドに",
-                                    "PR のレビューを下書きに入れる",
+                                    &format!("{kind} のレビューを下書きに入れる"),
                                     theme,
                                 )
                                 .on_click(cx.listener(
@@ -851,13 +966,16 @@ impl RootView {
                             ),
                     )
                     .children(body(&detail.body, theme))
-                    .child(heading("チェック".into()))
-                    .children(pr.checks.iter().map(|check| {
-                        let (symbol, color, label) = check_style(check.state, theme);
-                        div()
-                            .text_color(rgb(color))
-                            .child(format!("{symbol} {} · {label}", check.name))
-                    }))
+                    .when(is_github, |panel| {
+                        panel
+                            .child(heading("チェック".into()))
+                            .children(pr.checks.iter().map(|check| {
+                                let (symbol, color, label) = check_style(check.state, theme);
+                                div()
+                                    .text_color(rgb(color))
+                                    .child(format!("{symbol} {} · {label}", check.name))
+                            }))
+                    })
                     .child(comments("コメント", &detail.comments, theme))
                     .child(comments("レビュー", &detail.reviews, theme))
                     .when_some(detail.inline.as_ref(), |panel, result| match result {
@@ -867,7 +985,7 @@ impl RootView {
                         }
                     })
             }
-            Data::Run(detail, log) => {
+            Data::Run(detail) => {
                 let run = &detail.run;
                 let run_item = LinkItem::github_run(&run.workflow_name, run_url(repo, run));
                 let target = repo.clone();
@@ -919,17 +1037,36 @@ impl RootView {
                     )
                     .child(heading("ジョブ".into()))
                     .children(detail.jobs.iter().map(|job| {
+                        let id = job.database_id;
+                        let name = job.name.clone();
                         div()
                             .flex()
                             .flex_col()
                             .p_2()
                             .rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[0]))
-                            .child(heading(format!(
-                                "{} · {}",
-                                job.name,
-                                run_state(&job.status, &job.conclusion).0
-                            )))
+                            .child(
+                                actions()
+                                    .items_center()
+                                    .child(heading(format!(
+                                        "{} · {}",
+                                        job.name,
+                                        run_state(&job.status, &job.conclusion).0
+                                    )))
+                                    .child(
+                                        toolbar_button(
+                                            ("github-job", id),
+                                            "ログ",
+                                            "ジョブのログを開く",
+                                            theme,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                root.show_job_log(id, name.clone(), cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
                             .children(
                                 job.steps
                                     .iter()
@@ -949,16 +1086,16 @@ impl RootView {
                                     }),
                             )
                     }))
-                    .when_some(log.as_ref(), |p, log| {
-                        p.child(heading("失敗したステップのログ末尾".into()))
-                            .when_some(log.as_ref().ok().filter(|log| !log.is_empty()), |p, log| {
-                                p.child(session_list::stacked_text(log, theme, None)
-                                    .font_family("monospace"))
-                            })
-                            .when_some(log.as_ref().err(), |p, error| {
-                                p.child(message(error, theme).text_color(rgb(theme.danger)))
-                            })
-                    })
+            }
+            Data::JobLog(lines) => {
+                let page = self.github.job_log.as_ref().map_or(0, |job| job.page);
+                if lines.is_empty() {
+                    message("ログなし", theme)
+                } else {
+                    let text = lines[job_log_range(page, lines.len())].join("\n");
+                    session_list::stacked_text(&text, theme, None)
+                        .font_family(crate::theme::font_mono())
+                }
             }
         }
     }
@@ -1004,12 +1141,38 @@ fn github_web_url(url: &str, fallback: impl FnOnce() -> String) -> String {
     }
 }
 
-fn issue_url(repo: &Repository, issue: &github::Issue) -> String {
-    github_web_url(&issue.url, || format!("https://{}/issues/{}", repo.slug, issue.number))
+fn issue_url(repo: &Repository, number: u64, url: &str) -> String {
+    github_web_url(url, || {
+        let path = if repo.host == GitHost::GitLab {
+            "-/issues"
+        } else {
+            "issues"
+        };
+        format!("https://{}/{path}/{number}", repo.slug)
+    })
 }
 
-fn pull_url(repo: &Repository, pr: &Pull) -> String {
-    github_web_url(&pr.url, || format!("https://{}/pull/{}", repo.slug, pr.number))
+fn pull_reference(repo: &Repository, number: u64) -> String {
+    let prefix = if repo.host == GitHost::GitLab {
+        '!'
+    } else {
+        '#'
+    };
+    format!("{prefix}{number}")
+}
+
+fn pull_item(repo: &Repository, pr: &Pull) -> LinkItem {
+    if repo.host == GitHost::GitLab {
+        let reference = pull_reference(repo, pr.number);
+        let mut item = LinkItem::web(format!("MR {reference} {}", pr.title), pr.url.clone());
+        item.reference = Some(reference);
+        item
+    } else {
+        let url = github_web_url(&pr.url, || {
+            format!("https://{}/pull/{}", repo.slug, pr.number)
+        });
+        LinkItem::github("PR", pr.number, &pr.title, url)
+    }
 }
 
 fn run_url(repo: &Repository, run: &Run) -> String {
@@ -1056,11 +1219,11 @@ fn pull_row(
         meta.push_str(&format!(" · {state}"));
     }
     let (_, color, _) = check_style(pr.checks_state(), theme);
-    let item = LinkItem::github("PR", pr.number, &pr.title, pull_url(repo, pr));
+    let item = pull_item(repo, pr);
     with_link_actions(
         row(
             Query::Pull(pr.number),
-            format!("#{} {}", pr.number, pr.title),
+            format!("{} {}", pull_reference(repo, pr.number), pr.title),
             meta,
             theme,
             cx,
@@ -1075,7 +1238,9 @@ fn pull_row(
             .flex()
             .items_center()
             .gap_2()
-            .child(div().text_color(rgb(color)).child(pr.checks_summary()))
+            .when(repo.host == GitHost::GitHub, |row| {
+                row.child(div().text_color(rgb(color)).child(pr.checks_summary()))
+            })
             .when(pinned, |row| {
                 row.child(div().text_color(rgb(theme.accent)).child("現在のブランチ"))
             }),
@@ -1177,7 +1342,7 @@ fn browser(item: LinkItem, theme: Theme, cx: &mut Context<RootView>) -> gpui::St
             root.last_error = if let Some(url) = hisyocode_core::thread_details::browser_url(&url) {
                 hisyocode_core::sys::open_url(&url).err()
             } else {
-                Some("GitHub の URL がない".into())
+                Some("開ける URL がない".into())
             };
             cx.notify();
         }),
@@ -1268,6 +1433,7 @@ impl RootView {
         let project = self.github_project().unwrap();
         let repo = Repository {
             project: project.clone(),
+            host: GitHost::GitHub,
             slug: slug.to_owned(),
             branch: Some("main".into()),
         };
@@ -1307,6 +1473,7 @@ mod tests {
                     cwd: std::path::PathBuf::from("/project"),
                     location: Location::Native,
                 },
+                host: GitHost::GitHub,
                 slug: "github.com/coil398/hisyocode".into(),
                 branch: Some("main".into()),
             };
@@ -1343,6 +1510,16 @@ mod tests {
         assert!(refresh.begin(clock, REFRESH_INTERVAL, true));
     }
 
+    #[test]
+    fn job_log_pages_cover_every_line_and_clamp_after_refresh() {
+        assert_eq!(job_log_range(0, 0), 0..0);
+        assert_eq!(job_log_range(0, 161), 0..80);
+        assert_eq!(job_log_range(1, 161), 80..160);
+        assert_eq!(job_log_range(2, 161), 160..161);
+        assert_eq!(job_log_range(2, 160), 80..160);
+        assert_eq!(job_log_range(2, 1), 0..1);
+    }
+
     #[gpui::test]
     fn github_issue_and_pr_rows_support_right_click_menu_and_drag_to_composer(
         cx: &mut gpui::TestAppContext,
@@ -1373,6 +1550,7 @@ mod tests {
             let project = root.github_project().unwrap();
             let repo = Repository {
                 project: project.clone(),
+                host: GitHost::GitHub,
                 slug: "github.com/coil398/hisyocode".into(),
                 branch: Some("main".into()),
             };

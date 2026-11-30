@@ -1,6 +1,6 @@
-//! Read the GitHub repository at origin using the project's own gh CLI.
+//! Read the repository at origin using the project's GitHub or GitLab CLI.
 
-use std::process::{Command, ExitStatus};
+use std::process::{ExitStatus, Output};
 use std::time::Instant;
 
 use serde::{de::DeserializeOwned, Deserialize};
@@ -8,9 +8,16 @@ use serde::{de::DeserializeOwned, Deserialize};
 use crate::agent::location::{self, HostOs, LaunchSpec};
 use crate::pr_open::{self, Check, CheckState};
 use crate::terminal::ProjectDirectory;
-use crate::{githost, project_git};
+use crate::{
+    githost::{self, GitHost},
+    project_git,
+};
 
-pub const NOT_GITHUB: &str = "GitHub のリポジトリではない";
+#[path = "gitlab.rs"]
+mod gitlab;
+
+pub const UNSUPPORTED_ORIGIN: &str = "GitHub・GitLab の origin が見つからない";
+pub const GITHUB_ACTIONS_ONLY: &str = "Actions は GitHub 用";
 const NOT_LOGGED_IN: &str =
     "gh にログインしていない（設定→プロバイダーではなく gh auth login が必要）";
 
@@ -24,6 +31,7 @@ const RUN_FIELDS: &str =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
     pub project: ProjectDirectory,
+    pub host: GitHost,
     pub slug: String,
     pub branch: Option<String>,
 }
@@ -31,7 +39,7 @@ pub struct Repository {
 pub fn repository(project: &ProjectDirectory) -> Result<Repository, String> {
     let root = project_git::git(project, &["rev-parse", "--show-toplevel"]).map_err(|error| {
         if error.contains("not a git repository") {
-            NOT_GITHUB.into()
+            UNSUPPORTED_ORIGIN.into()
         } else {
             error
         }
@@ -40,40 +48,45 @@ pub fn repository(project: &ProjectDirectory) -> Result<Repository, String> {
     let project = ProjectDirectory::new(&root, project.location.clone())?;
     let origin = project_git::git(&project, &["remote", "get-url", "origin"]).map_err(|error| {
         if error.contains("No such remote") {
-            NOT_GITHUB.into()
+            UNSUPPORTED_ORIGIN.into()
         } else {
             error
         }
     })?;
-    let slug = github_slug(String::from_utf8_lossy(&origin).trim()).ok_or(NOT_GITHUB)?;
+    let (host, slug) = origin_repository(String::from_utf8_lossy(&origin).trim(), |host| {
+        gitlab::configured_host(&project, host)
+    })
+    .ok_or(UNSUPPORTED_ORIGIN)?;
     let branch = project_git::git(&project, &["branch", "--show-current"])?;
     let branch = String::from_utf8_lossy(&branch).trim().to_owned();
     Ok(Repository {
         project,
+        host,
         slug,
         branch: (!branch.is_empty()).then_some(branch),
     })
 }
 
-fn github_slug(origin: &str) -> Option<String> {
-    let (host, path) = if let Some((_, address)) = origin.split_once("://") {
+fn origin_repository(
+    origin: &str,
+    configured_gitlab: impl FnOnce(&str) -> bool,
+) -> Option<(GitHost, String)> {
+    let (host, path) = if let Some((scheme, address)) = origin.split_once("://") {
         let (authority, path) = address.split_once('/')?;
-        (authority.rsplit('@').next()?.split(':').next()?, path)
+        let authority = authority.rsplit('@').next()?;
+        let host = match scheme {
+            "http" | "https" => authority,
+            "ssh" | "git" => authority.split(':').next()?,
+            _ => return None,
+        };
+        (host, path)
     } else {
         let (address, path) = origin.split_once(':')?;
         (address.rsplit('@').next()?, path)
     };
-    if githost::detect(host) != githost::GitHost::GitHub {
-        return None;
-    }
-    let host = if host.eq_ignore_ascii_case("ssh.github.com") {
-        "github.com"
-    } else {
-        host
-    };
+    let bare_host = host.split(':').next()?.to_ascii_lowercase();
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, repo) = path.split_once('/')?;
     let valid = |part: &str| {
         !part.is_empty()
             && !matches!(part, "." | "..")
@@ -81,7 +94,31 @@ fn github_slug(origin: &str) -> Option<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     };
-    (valid(owner) && valid(repo)).then(|| format!("{host}/{owner}/{repo}").to_ascii_lowercase())
+    if !path.contains('/') || !path.split('/').all(valid) {
+        return None;
+    }
+    match githost::detect(&bare_host) {
+        GitHost::GitHub if path.matches('/').count() == 1 => {
+            let host = if bare_host == "ssh.github.com" {
+                "github.com"
+            } else {
+                &bare_host
+            };
+            Some((
+                GitHost::GitHub,
+                format!("{host}/{path}").to_ascii_lowercase(),
+            ))
+        }
+        GitHost::GitLab => Some((
+            GitHost::GitLab,
+            format!("{}/{path}", host.to_ascii_lowercase()),
+        )),
+        GitHost::Other(_) if valid(&bare_host) && configured_gitlab(&bare_host) => Some((
+            GitHost::GitLab,
+            format!("{}/{path}", host.to_ascii_lowercase()),
+        )),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -101,6 +138,7 @@ pub enum Query {
     Issue(u64),
     Pull(u64),
     Run(u64),
+    JobLog(u64),
 }
 
 impl Query {
@@ -139,6 +177,15 @@ impl Query {
                     format!("{RUN_FIELDS},jobs"),
                 ]
             }
+            Self::JobLog(id) => {
+                return vec![
+                    "run".into(),
+                    "view".into(),
+                    "--job".into(),
+                    id.to_string(),
+                    "--log".into(),
+                ]
+            }
         };
         let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
         match self {
@@ -153,7 +200,7 @@ impl Query {
             Self::BranchPull(branch) => args.push(format!("--head={branch}")),
             Self::Runs(Some(branch)) => args.push(format!("--branch={branch}")),
             Self::Issue(number) | Self::Pull(number) => args.push(number.to_string()),
-            Self::Pulls | Self::Runs(None) | Self::Run(_) => {}
+            Self::Pulls | Self::Runs(None) | Self::Run(_) | Self::JobLog(_) => {}
         }
         args
     }
@@ -270,7 +317,7 @@ pub struct PullDetail {
     #[serde(flatten)]
     pub pull: Pull,
     pub body: String,
-    pub changed_files: u64,
+    pub changed_files: Option<u64>,
     pub comments: Vec<Comment>,
     pub reviews: Vec<Comment>,
     #[serde(skip)]
@@ -320,6 +367,8 @@ impl Run {
 
 #[derive(Debug, Deserialize)]
 pub struct Job {
+    #[serde(rename = "databaseId")]
+    pub database_id: u64,
     pub name: String,
     pub status: String,
     pub conclusion: String,
@@ -347,7 +396,8 @@ pub enum Data {
     Runs(Vec<Run>),
     Issue(IssueDetail),
     Pull(PullDetail),
-    Run(RunDetail, Option<Result<String, String>>),
+    Run(RunDetail),
+    JobLog(Vec<String>),
 }
 
 fn json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
@@ -361,7 +411,8 @@ fn parse(query: &Query, bytes: &[u8]) -> Result<Data, String> {
         Query::Runs(_) => Data::Runs(json(bytes)?),
         Query::Issue(_) => Data::Issue(json(bytes)?),
         Query::Pull(_) => Data::Pull(json(bytes)?),
-        Query::Run(_) => Data::Run(json(bytes)?, None),
+        Query::Run(_) => Data::Run(json(bytes)?),
+        Query::JobLog(_) => Data::JobLog(log_lines(bytes)),
     })
 }
 
@@ -376,14 +427,6 @@ fn gh_launch(
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     project_git::launch(&repo.project, program, &args, host)
-}
-
-fn gh_command(repo: &Repository, args: Vec<String>) -> Result<Command, String> {
-    crate::project_files::filesystem_root(&repo.project)?;
-    let launch = gh_launch(repo, &pr_open::gh_bin(), args, HostOs::current())?;
-    let mut command = crate::sys::cmd(&launch.program);
-    location::apply_to_command(&launch, &mut command);
-    Ok(command)
 }
 
 fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
@@ -403,21 +446,29 @@ fn gh_error(status: ExitStatus, stderr: &[u8]) -> String {
     }
 }
 
-fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
-    let action = format!("{} {}", args[0], args[1]);
+fn cli_output(
+    repo: &Repository,
+    cli: &str,
+    action: &str,
+    launch: LaunchSpec,
+) -> Result<Output, String> {
+    crate::project_files::filesystem_root(&repo.project)?;
+    let mut command = crate::sys::cmd(&launch.program);
+    location::apply_to_command(&launch, &mut command);
     let started = Instant::now();
-    let result = gh_command(repo, args)?.output().map_err(|error| {
+    let result = command.output().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            "gh が見つからない".into()
+            format!("{cli} が見つからない")
         } else {
             error.to_string()
         }
     });
     crate::dlog::kv(
-        "github.gh",
+        "git_host.cli",
         &[
             ("repo", &repo.slug),
-            ("command", &action),
+            ("cli", cli),
+            ("command", action),
             (
                 "status",
                 &result
@@ -434,7 +485,16 @@ fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
             ("ms", &started.elapsed().as_millis().to_string()),
         ],
     );
-    let output = result?;
+    result
+}
+
+fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
+    let action = match args.as_slice() {
+        [_, _, flag, id, ..] if flag == "--job" => format!("run view --job {id}"),
+        _ => format!("{} {}", args[0], args[1]),
+    };
+    let launch = gh_launch(repo, &pr_open::gh_bin(), args, HostOs::current())?;
+    let output = cli_output(repo, "gh", &action, launch)?;
     output
         .status
         .success()
@@ -443,73 +503,49 @@ fn gh(repo: &Repository, args: Vec<String>) -> Result<Vec<u8>, String> {
 }
 
 pub fn read(repo: &Repository, query: &Query) -> Result<Data, String> {
+    if repo.host == GitHost::GitLab {
+        return gitlab::read(repo, query);
+    }
     let mut data = parse(query, &gh(repo, query.args())?)?;
-    match (&mut data, query) {
-        (Data::Pull(detail), Query::Pull(number)) => {
-            let (host, slug) = repo.slug.split_once('/').expect("validated repository");
-            let args = [
-                "api".into(),
-                format!("repos/{slug}/pulls/{number}/comments"),
-                "--hostname".into(),
-                host.into(),
-                "--paginate".into(),
-            ];
-            detail.inline = Some(gh(repo, args.into()).and_then(|bytes| {
-                // --paginate emits a JSON array per page.
-                let mut comments = Vec::new();
-                for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<Comment>>()
-                {
-                    comments.extend(
-                        page.map_err(|err| format!("レビューコメントを読めない（{err}）"))?,
-                    );
-                }
-                Ok(comments)
-            }));
-        }
-        (Data::Run(detail, log), Query::Run(id))
-            if detail
-                .jobs
-                .iter()
-                .any(|job| matches!(job.conclusion.as_str(), "failure" | "timed_out")) =>
-        {
-            *log = Some(
-                gh(
-                    repo,
-                    vec![
-                        "run".into(),
-                        "view".into(),
-                        id.to_string(),
-                        "--log-failed".into(),
-                    ],
-                )
-                .map(|bytes| log_tail(&bytes)),
-            );
-        }
-        _ => {}
+    if let (Data::Pull(detail), Query::Pull(number)) = (&mut data, query) {
+        let (host, slug) = repo.slug.split_once('/').expect("validated repository");
+        let args = [
+            "api".into(),
+            format!("repos/{slug}/pulls/{number}/comments"),
+            "--hostname".into(),
+            host.into(),
+            "--paginate".into(),
+        ];
+        detail.inline = Some(gh(repo, args.into()).and_then(|bytes| {
+            // --paginate emits a JSON array per page.
+            let mut comments = Vec::new();
+            for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<Comment>>() {
+                comments
+                    .extend(page.map_err(|err| format!("レビューコメントを読めない（{err}）"))?);
+            }
+            Ok(comments)
+        }));
     }
     Ok(data)
 }
 
-fn log_tail(bytes: &[u8]) -> String {
-    let bytes = &bytes[bytes.len().saturating_sub(24 * 1024)..];
-    let text = String::from_utf8_lossy(bytes);
-    let start = text
-        .match_indices('\n')
-        .rev()
-        .nth(80)
-        .map_or(0, |(i, _)| i + 1);
+fn log_lines(bytes: &[u8]) -> Vec<String> {
     // Workflow stdout can include ANSI terminal escapes. The panel renders plain text.
-    let mut raw = text[start..].trim_end();
-    let mut cleaned = String::new();
-    while let Some((before, escape)) = raw.split_once("\x1b[") {
-        cleaned.push_str(before);
-        raw = escape
-            .bytes()
-            .position(|c| (0x40..=0x7e).contains(&c))
-            .map_or("", |end| &escape[end + 1..]);
-    }
-    cleaned.push_str(raw);
-    cleaned
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|mut line| {
+            let mut cleaned = String::new();
+            while let Some((before, escape)) = line.split_once("\x1b[") {
+                cleaned.push_str(before);
+                line = escape
+                    .bytes()
+                    .position(|c| (0x40..=0x7e).contains(&c))
+                    .map_or("", |end| &escape[end + 1..]);
+            }
+            cleaned.push_str(line);
+            cleaned
+        })
+        .collect()
 }
 
 pub fn rerun(repo: &Repository, id: u64) -> Result<(), String> {
@@ -526,7 +562,7 @@ pub fn rerun(repo: &Repository, id: u64) -> Result<(), String> {
 }
 
 pub fn switch_pull(repo: &Repository, number: u64, branch: &str, fork: bool) -> Result<(), String> {
-    let branches = project_git::branches(&repo.project)?.ok_or(NOT_GITHUB)?;
+    let branches = project_git::branches(&repo.project)?.ok_or(UNSUPPORTED_ORIGIN)?;
     if !fork && branches.local.iter().any(|local| local == branch) {
         project_git::switch(&repo.project, branch, false)
     } else {
@@ -614,7 +650,7 @@ mod tests {
             panic!("expected pull")
         };
         assert_eq!(detail.pull.number, pr.number);
-        assert_eq!(detail.changed_files, 4);
+        assert_eq!(detail.changed_files, Some(4));
         assert_eq!(
             detail.pull.review_decision.as_deref(),
             Some("REVIEW_REQUIRED")
@@ -625,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_run_list_view_and_failed_log_tail() {
+    fn parses_run_list_and_job_ids() {
         let Data::Runs(runs) = parse(&Query::Runs(None), RUN_LIST).unwrap() else {
             panic!("expected runs")
         };
@@ -634,19 +670,35 @@ mod tests {
         assert!(run.failed());
         assert_eq!(run.elapsed_seconds(0), Some(569));
         assert!(!runs[1].failed());
-        let Data::Run(view, None) = parse(&Query::Run(run.database_id), RUN_VIEW).unwrap() else {
+        let Data::Run(view) = parse(&Query::Run(run.database_id), RUN_VIEW).unwrap() else {
             panic!("expected run")
         };
         assert_eq!(view.run.database_id, run.database_id);
+        assert_eq!(view.jobs[0].database_id, 141016888026);
+        assert_eq!(view.jobs[1].database_id, 141016888236);
+        assert_eq!(
+            Query::JobLog(view.jobs[1].database_id).args(),
+            ["run", "view", "--job", "141016888236", "--log"],
+        );
         assert!(view.jobs.iter().any(|job| {
             job.conclusion == "failure" && job.steps.iter().any(|step| step.conclusion == "failure")
         }));
-        let lines = (1..=100).map(|n| format!("line {n}\n")).collect::<String>();
-        let tail = log_tail(lines.as_bytes());
-        assert_eq!(tail.lines().count(), 80);
-        assert!(tail.starts_with("line 21\n"));
-        assert!(tail.ends_with("line 100"));
-        assert_eq!(log_tail(b"\x1b[31merror\x1b[0m\n"), "error");
+    }
+
+    #[test]
+    fn job_log_keeps_all_lines_and_strips_ansi_codes() {
+        let long_line = "出力".repeat(5_000);
+        let text = format!(
+            "\x1b[31mfirst\x1b[0m\r\n\n{long_line}\n{}",
+            "step\n".repeat(100)
+        );
+        let Data::JobLog(lines) = parse(&Query::JobLog(42), text.as_bytes()).unwrap() else {
+            panic!("expected job log");
+        };
+        assert_eq!(lines.len(), 103);
+        assert_eq!(&lines[..3], &["first", "", &long_line]);
+        assert_eq!(lines.last().unwrap(), "step");
+        assert!(log_lines(b"").is_empty());
     }
 
     #[test]
@@ -657,6 +709,7 @@ mod tests {
                 location: Location::Native,
             },
             slug: "github.com/coil398/hisyocode".into(),
+            host: GitHost::GitHub,
             branch: None,
         };
         let query = Query::Issues(IssueFilter::Assigned, "$(stuff) label:bug".into());
@@ -716,11 +769,42 @@ mod tests {
             "ssh://git@ssh.github.com:443/coil398/hisyocode.git",
         ] {
             assert_eq!(
-                github_slug(origin).as_deref(),
-                Some("github.com/coil398/hisyocode")
+                origin_repository(origin, |_| false),
+                Some((GitHost::GitHub, "github.com/coil398/hisyocode".into()))
             );
         }
-        assert!(github_slug("git@github.com.example.net:coil398/hisyocode.git").is_none());
-        assert!(github_slug("https://github.com/coil398/hisyocode/extra").is_none());
+        assert!(
+            origin_repository("git@github.com.example.net:coil398/hisyocode.git", |_| {
+                false
+            })
+            .is_none()
+        );
+        assert!(
+            origin_repository("https://github.com/coil398/hisyocode/extra", |_| false).is_none()
+        );
+    }
+
+    #[test]
+    fn identifies_gitlab_origin_with_nested_namespace_and_web_port() {
+        for origin in [
+            "https://user:example-secret@gitlab.example.com/Org/Sub/App.git",
+            "ssh://git@gitlab.example.com:2222/Org/Sub/App.git",
+            "git@gitlab.example.com:Org/Sub/App.git",
+        ] {
+            assert_eq!(
+                origin_repository(origin, |_| false),
+                Some((GitHost::GitLab, "gitlab.example.com/Org/Sub/App".into()))
+            );
+        }
+        assert_eq!(
+            origin_repository("https://gitlab.example.com:8443/group/app", |_| false),
+            Some((GitHost::GitLab, "gitlab.example.com:8443/group/app".into()))
+        );
+        assert!(origin_repository("https://gitlab.com/group/../app", |_| false).is_none());
+        assert_eq!(
+            origin_repository("ssh://git@salsa.debian.org/Org/Team/App.git", |host| host
+                == "salsa.debian.org"),
+            Some((GitHost::GitLab, "salsa.debian.org/Org/Team/App".into()))
+        );
     }
 }

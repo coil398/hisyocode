@@ -1,8 +1,10 @@
 //! Read local listening sockets and attribute them to the selected project.
 
 use std::collections::BTreeSet;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
 use std::path::Path;
+#[cfg(any(windows, test))]
+use std::{collections::BTreeMap, path::PathBuf};
 
 use crate::terminal::ProjectDirectory;
 
@@ -84,9 +86,8 @@ pub fn listening(project: &ProjectDirectory, action_pids: &[u32]) -> Result<BTre
                 }
             });
         }
-        if action_pids.is_empty() {
-            return Ok(BTreeSet::new());
-        }
+        let _span = crate::dlog::slow("project_ports.windows");
+        let root = project.cwd.canonicalize().map_err(|err| err.to_string())?;
         let out = crate::sys::cmd("netstat.exe")
             .args(["-ano"])
             .output()
@@ -94,10 +95,15 @@ pub fn listening(project: &ProjectDirectory, action_pids: &[u32]) -> Result<BTre
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().into());
         }
-        Ok(netstat_ports(
-            &String::from_utf8_lossy(&out.stdout),
-            action_pids,
-        ))
+        let listeners = netstat_listeners(&String::from_utf8_lossy(&out.stdout));
+        let cwds = listeners
+            .keys()
+            .filter_map(|&pid| {
+                let cwd = windows_cwd::read(pid)?.canonicalize().ok()?;
+                Some((pid, cwd))
+            })
+            .collect();
+        Ok(ports_in_project(listeners, &root, action_pids, &cwds))
     }
 }
 
@@ -125,22 +131,172 @@ fn proc_ports<'a>(
 }
 
 #[cfg(any(windows, test))]
-fn netstat_ports(text: &str, pids: &[u32]) -> BTreeSet<u16> {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let protocol = fields.next()?;
-            let local = fields.next()?;
-            let peer = fields.next()?;
-            let _state = fields.next()?;
-            let pid = fields.next()?.parse::<u32>().ok()?;
-            if protocol != "TCP" || !matches!(peer, "0.0.0.0:0" | "[::]:0") || !pids.contains(&pid)
-            {
+fn netstat_listeners(text: &str) -> BTreeMap<u32, BTreeSet<u16>> {
+    let sockets = text.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let protocol = fields.next()?;
+        let local = fields.next()?;
+        let peer = fields.next()?;
+        let _state = fields.next()?;
+        let pid = fields.next()?.parse::<u32>().ok()?;
+        if protocol != "TCP" || !matches!(peer, "0.0.0.0:0" | "[::]:0") || pid == 0 {
+            return None;
+        }
+        Some((pid, local_port(local)?))
+    });
+    let mut listeners = BTreeMap::<_, BTreeSet<_>>::new();
+    for (pid, port) in sockets {
+        listeners.entry(pid).or_default().insert(port);
+    }
+    listeners
+}
+
+#[cfg(any(windows, test))]
+fn ports_in_project(
+    listeners: BTreeMap<u32, BTreeSet<u16>>,
+    root: &Path,
+    action_pids: &[u32],
+    canonical_cwds: &BTreeMap<u32, PathBuf>,
+) -> BTreeSet<u16> {
+    listeners
+        .into_iter()
+        .filter(|(pid, _)| {
+            match canonical_cwds.get(pid) {
+                Some(cwd) => cwd.starts_with(root),
+                None => action_pids.contains(pid),
+            }
+        })
+        .flat_map(|(_, ports)| ports)
+        .collect()
+}
+
+#[cfg(windows)]
+mod windows_cwd {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use std::path::PathBuf;
+    #[cfg(target_pointer_width = "64")]
+    use windows_sys::Wdk::System::Threading::ProcessWow64Information;
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::{
+            Diagnostics::Debug::ReadProcessMemory,
+            Threading::{
+                OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_VM_READ,
+            },
+        },
+    };
+
+    pub(super) fn read(pid: u32) -> Option<PathBuf> {
+        let raw =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        // OpenProcess returned an owned handle; keep it alive for every read.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let raw = process.as_raw_handle();
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut peb32 = 0usize;
+            // ProcessWow64Information writes one pointer-sized value.
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    raw,
+                    ProcessWow64Information,
+                    std::ptr::from_mut(&mut peb32).cast(),
+                    size_of_val(&peb32) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if status < 0 {
                 return None;
             }
-            local_port(local)
-        })
-        .collect()
+            if peb32 != 0 {
+                return read_directory(raw, peb32, size_of::<u32>());
+            }
+        }
+        let mut basic = PROCESS_BASIC_INFORMATION::default();
+        let status = unsafe {
+            NtQueryInformationProcess(
+                raw,
+                ProcessBasicInformation,
+                std::ptr::from_mut(&mut basic).cast(),
+                size_of_val(&basic) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        read_directory(raw, basic.PebBaseAddress as usize, size_of::<usize>())
+    }
+
+    fn read_directory(process: HANDLE, peb: usize, pointer_size: usize) -> Option<PathBuf> {
+        // PEB.ProcessParameters follows the initial flags and three pointers.
+        // RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath starts after the header
+        // and console/standard handles (phnt ntpebteb.h, ntrtl.h, ntwow64.h).
+        let mut parameters = [0; size_of::<usize>()];
+        let parameters = &mut parameters[..pointer_size];
+        if peb == 0 || !read_memory(process, peb.checked_add(4 * pointer_size)?, parameters) {
+            return None;
+        }
+        let parameters = read_pointer(parameters);
+        let mut directory = [0; 2 * size_of::<usize>()];
+        let directory = &mut directory[..2 * pointer_size];
+        if parameters == 0
+            || !read_memory(
+                process,
+                parameters.checked_add(0x10 + 5 * pointer_size)?,
+                directory,
+            )
+        {
+            return None;
+        }
+        // UNICODE_STRING contains byte lengths followed by an aligned pointer.
+        let length = u16::from_le_bytes([directory[0], directory[1]]) as usize;
+        let capacity = u16::from_le_bytes([directory[2], directory[3]]) as usize;
+        let address = read_pointer(&directory[pointer_size..]);
+        if address == 0 || length == 0 || length > capacity || length % 2 != 0 {
+            return None;
+        }
+        let mut bytes = vec![0; length];
+        if !read_memory(process, address, &mut bytes) {
+            return None;
+        }
+        let wide: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .collect();
+        let cwd = PathBuf::from(OsString::from_wide(&wide));
+        cwd.is_absolute().then_some(cwd)
+    }
+
+    fn read_pointer(bytes: &[u8]) -> usize {
+        let mut address = [0; size_of::<usize>()];
+        address[..bytes.len()].copy_from_slice(bytes);
+        usize::from_le_bytes(address)
+    }
+
+    fn read_memory(process: HANDLE, address: usize, bytes: &mut [u8]) -> bool {
+        let mut read = 0;
+        // Only the local output is dereferenced here. Windows checks the remote address.
+        let ok = unsafe {
+            ReadProcessMemory(
+                process,
+                address as *const c_void,
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                &mut read,
+            )
+        };
+        ok != 0 && read == bytes.len()
+    }
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -203,14 +359,40 @@ mod tests {
     }
 
     #[test]
-    fn windows_listening_ports_require_a_project_pid_and_wildcard_peer() {
+    fn windows_listening_ports_include_manual_servers_only_in_project() {
         let table = "TCP 127.0.0.1:4173 0.0.0.0:0 LISTENING 7\n\
                      TCP 0.0.0.0:8080 0.0.0.0:0 LISTENING 8\n\
                      TCP 127.0.0.1:9999 127.0.0.1:1234 ESTABLISHED 7\n\
-                     TCP [::]:3000 [::]:0 LISTENING 7";
+                     TCP [::]:3000 [::]:0 LISTENING 7\n\
+                     TCP [::1]:3001 [::]:0 LISTENING 9\n\
+                     TCP 127.0.0.1:3002 0.0.0.0:0 LISTENING 10\n\
+                     TCP 127.0.0.1:3003 0.0.0.0:0 LISTENING 11";
+        let root = Path::new("workspace").join("project");
+        let cwds = BTreeMap::from([
+            (7, root.join("web")),
+            (8, root.with_file_name("project-other")),
+            (9, root.clone()),
+        ]);
         assert_eq!(
-            netstat_ports(table, &[7]),
-            [3000, 4173].into_iter().collect()
+            ports_in_project(netstat_listeners(table), &root, &[], &cwds),
+            [3000, 3001, 4173].into_iter().collect(),
+        );
+        assert_eq!(
+            ports_in_project(netstat_listeners(table), &root, &[8, 11], &cwds),
+            [3000, 3001, 3003, 4173].into_iter().collect()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_cwd_matches_current_directory() {
+        let process_cwd = windows_cwd::read(std::process::id())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            process_cwd,
+            std::env::current_dir().unwrap().canonicalize().unwrap()
         );
     }
 }

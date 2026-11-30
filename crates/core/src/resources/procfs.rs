@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use super::AgentProcess;
+use super::{linux_gpu, AgentProcess};
 use super::{owned_processes, CpuDeltas, Domain, Entry, Owner, Process, ProcessTable, Usage};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -35,7 +35,7 @@ impl Procfs {
     }
 
     fn domain(
-        self,
+        &self,
         at: Instant,
         distro: Option<String>,
         roots: Vec<(u32, Owner)>,
@@ -93,7 +93,12 @@ fn used_memory(meminfo: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn sample(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess]) -> super::Sample {
+pub(super) fn sample(
+    at: Instant,
+    cpu: &mut CpuDeltas,
+    gpu: &mut linux_gpu::Sampler,
+    agents: &[AgentProcess],
+) -> super::Sample {
     use std::fs;
     use std::sync::OnceLock;
     static DISTRO: OnceLock<Option<String>> = OnceLock::new();
@@ -104,11 +109,17 @@ pub(super) fn sample(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess]) 
             .filter(|release| release.to_ascii_lowercase().contains("microsoft"))
             .map(|_| std::env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "WSL".into()))
     });
-    sample_host(at, cpu, agents, distro.clone())
+    sample_host(at, cpu, gpu, agents, distro.clone())
 }
 
 #[cfg(target_os = "linux")]
-fn sample_host(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess], distro: Option<String>) -> super::Sample {
+fn sample_host(
+    at: Instant,
+    cpu: &mut CpuDeltas,
+    gpu: &mut linux_gpu::Sampler,
+    agents: &[AgentProcess],
+    distro: Option<String>,
+) -> super::Sample {
     use std::fs;
 
     let mut proc = Procfs {
@@ -152,12 +163,13 @@ fn sample_host(at: Instant, cpu: &mut CpuDeltas, agents: &[AgentProcess], distro
             .iter()
             .map(|agent| (agent.pid, Owner::Agent(agent.clone()))),
     );
-    let host = proc.domain(at, distro, roots, cpu, |pid| {
+    let mut host = proc.domain(at, distro, roots, cpu, |pid| {
         fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()?
             .lines()
             .find_map(|line| kilobytes(line, "VmRSS:"))
     });
+    gpu.sample(at, &mut host.processes, &proc.ticks);
     super::Sample {
         host,
         guests: Vec::new(),
@@ -266,9 +278,11 @@ mod tests {
             title: None, native_session_id: None, location: Location::Native, guest_pid: None,
         };
         let mut cpu = CpuDeltas::default();
-        sample_host(Instant::now(), &mut cpu, std::slice::from_ref(&agent), None);
+        let mut gpu = linux_gpu::Sampler::default();
+        let agents = std::slice::from_ref(&agent);
+        sample_host(Instant::now(), &mut cpu, &mut gpu, agents, None);
         std::thread::sleep(Duration::from_millis(40));
-        let sample = sample_host(Instant::now(), &mut cpu, std::slice::from_ref(&agent), None);
+        let sample = sample_host(Instant::now(), &mut cpu, &mut gpu, agents, None);
         child.kill().unwrap();
         child.wait().unwrap();
 

@@ -90,7 +90,7 @@ pub fn login_cmd(host: &GitHost) -> Result<LoginCmd, String> {
             label: "gh auth login".into(),
         }),
         GitHost::GitLab => Ok(LoginCmd {
-            program: bin("HISYOCODE_GLAB", "glab"),
+            program: glab_bin(),
             args: vec!["auth".into(), "login".into()],
             label: "glab auth login".into(),
         }),
@@ -134,6 +134,10 @@ pub fn login_available(cmd: &LoginCmd) -> bool {
 
 fn bin(env: &str, fallback: &str) -> String {
     std::env::var(env).unwrap_or_else(|_| fallback.into())
+}
+
+pub(crate) fn glab_bin() -> String {
+    bin("HISYOCODE_GLAB", "glab")
 }
 
 fn host_of(url: &str) -> Option<&str> {

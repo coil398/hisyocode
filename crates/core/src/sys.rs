@@ -491,7 +491,12 @@ pub fn screenshot() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn banner(kind: &str, subtitle: &str, body: &str) {
+pub(crate) const BANNER_COMMAND: &str = "osascript";
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) const BANNER_COMMAND: &str = "notify-send";
+
+#[cfg(target_os = "macos")]
+pub fn banner(kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
     let sound = match kind {
         "permit" => "Glass",
         "error" => "Basso",
@@ -508,25 +513,51 @@ pub fn banner(kind: &str, subtitle: &str, body: &str) {
         esc(subtitle),
         sound
     );
-    let _ = cmd("osascript").args(["-e", &script]).spawn();
+    run_banner_command(BANNER_COMMAND, &["-e", &script])
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn banner(_kind: &str, subtitle: &str, body: &str) {
-    if has_bin("notify-send") {
-        let _ = cmd("notify-send").args(["--", subtitle, body]).spawn();
+pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
+    run_banner_command(BANNER_COMMAND, &["--", subtitle, body])
+}
+
+#[cfg(unix)]
+fn run_banner_command(program: &str, args: &[&str]) -> Result<(), String> {
+    let output = cmd(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("{program} がない"),
+            _ => format!("{program} を起動できない（{error}）"),
+        })?;
+    if output.status.success() {
+        return Ok(());
     }
+    let status = output.status.code().map_or_else(
+        || "中断".to_owned(),
+        |code| format!("終了コード {code}"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut reason = format!("{program} で送れない（{status}）");
+    if let Some(detail) = stderr.lines().map(str::trim).find(|line| !line.is_empty()) {
+        reason.push_str(" · ");
+        reason.extend(detail.chars().take(100));
+    }
+    Err(reason)
 }
 
 #[cfg(windows)]
-pub fn banner(_kind: &str, subtitle: &str, body: &str) {
-    banner_with_activation(subtitle, body, || {});
+pub fn banner(_kind: &str, subtitle: &str, body: &str) -> Result<(), String> {
+    banner_with_activation(subtitle, body, || {})
 }
 
 #[cfg(windows)]
 pub(crate) fn banner_with_activation(
-    subtitle: &str, body: &str, activate: impl FnOnce() + Send + 'static,
-) {
+    subtitle: &str,
+    body: &str,
+    activate: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     use windows_sys::Win32::UI::{
         Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_RESPECT_QUIET_TIME,
@@ -556,6 +587,8 @@ pub(crate) fn banner_with_activation(
     const CALLBACK: u32 = WM_APP + 1;
     let title = format!("HISYOCODE · {subtitle}");
     let body = body.to_owned();
+    // 送信結果を返し、クリックは通知スレッドで待つ。
+    let (submitted, result) = std::sync::mpsc::channel();
     let worker = std::thread::Builder::new().name("os-notification".into()).spawn(move || {
         let clicked = unsafe {
             let null = std::ptr::null_mut();
@@ -563,7 +596,9 @@ pub(crate) fn banner_with_activation(
                 0, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, null, null, null, std::ptr::null(),
             );
             if hwnd.is_null() {
-                crate::dlog::err("notify.window", &std::io::Error::last_os_error().to_string());
+                let error = std::io::Error::last_os_error();
+                crate::dlog::err("notify.window", &error.to_string());
+                let _ = submitted.send(Err(format!("通知ウィンドウを作れない（{error}）")));
                 return;
             }
             let mut icon = NOTIFYICONDATAW {
@@ -584,6 +619,7 @@ pub(crate) fn banner_with_activation(
                 icon.szInfoTitle = text_wide(&title);
                 icon.szInfo = text_wide(&body);
                 if SetTimer(hwnd, 1, 60_000, None) != 0 && Shell_NotifyIconW(NIM_MODIFY, &icon) != 0 {
+                    let _ = submitted.send(Ok(()));
                     let mut message = MSG::default();
                     while GetMessageW(&mut message, hwnd, 0, 0) > 0 {
                         if message.message == WM_TIMER {
@@ -603,10 +639,12 @@ pub(crate) fn banner_with_activation(
                     }
                 } else {
                     crate::dlog::err("notify.show", "notification unavailable");
+                    let _ = submitted.send(Err("通知を送れない".into()));
                 }
                 Shell_NotifyIconW(NIM_DELETE, &icon);
             } else {
                 crate::dlog::err("notify.add", "notification area unavailable");
+                let _ = submitted.send(Err("通知領域が使えない".into()));
             }
             DestroyWindow(hwnd);
             clicked
@@ -617,7 +655,34 @@ pub(crate) fn banner_with_activation(
     });
     if let Err(error) = worker {
         crate::dlog::err("notify.start", &error.to_string());
+        return Err(format!("通知を起動できない（{error}）"));
     }
+    result.recv().map_err(|_| "通知処理が中断された".to_owned())?
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn banner_command_distinguishes_missing_spawn_failure_and_nonzero_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("notify-test");
+    let path = program.to_str().unwrap();
+    assert_eq!(run_banner_command(path, &[]), Err(format!("{path} がない")));
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    assert!(run_banner_command(path, &[])
+        .unwrap_err()
+        .contains("起動できない"));
+    assert_eq!(
+        run_banner_command(
+            "/bin/sh",
+            &["-c", "printf '\\n通知サービスがない\\n詳細\\n' >&2; exit 3"],
+        ),
+        Err("/bin/sh で送れない（終了コード 3） · 通知サービスがない".into()),
+    );
+    assert_eq!(
+        run_banner_command("/bin/sh", &["-c", "exit 4"]),
+        Err("/bin/sh で送れない（終了コード 4）".into()),
+    );
+    assert_eq!(run_banner_command("/bin/sh", &["-c", "exit 0"]), Ok(()));
 }
 
 #[cfg(target_os = "macos")]

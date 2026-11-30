@@ -3,6 +3,9 @@
 
 use crate::agent::{AgentEvent, DeltaStream, ItemKind, RunStatus, ThreadEvent, TurnOutcome};
 use crate::session::TurnStatus;
+use std::sync::Mutex;
+
+static LAST_OS_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -64,7 +67,29 @@ pub trait Sink {
 }
 
 pub fn os_enabled() -> bool {
-    std::env::var_os("HISYOCODE_NO_BANNER").as_deref() != Some(std::ffi::OsStr::new("1"))
+    os_disabled_reason().is_none()
+}
+
+fn os_disabled_reason() -> Option<&'static str> {
+    if std::env::var_os("HISYOCODE_NO_BANNER").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Some("環境設定でオフ");
+    }
+    None
+}
+
+/// 送信前に分かる理由と、直近の送信結果を設定画面に出す。
+pub fn os_problem() -> Option<String> {
+    if let Some(reason) = os_disabled_reason() {
+        return Some(reason.into());
+    }
+    if let Some(reason) = LAST_OS_ERROR.lock().unwrap().clone() {
+        return Some(reason);
+    }
+    #[cfg(unix)]
+    if !crate::sys::has_bin(crate::sys::BANNER_COMMAND) {
+        return Some(format!("{} が見つからない", crate::sys::BANNER_COMMAND));
+    }
+    None
 }
 
 /// 実 OS。テストでは使わない。
@@ -72,17 +97,39 @@ pub struct OsSink;
 
 #[cfg(windows)]
 impl OsSink {
-    pub fn post_with_activation(&mut self, kind: Kind, body: &str, activate: impl FnOnce() + Send + 'static) {
+    pub fn post_with_activation(
+        &mut self,
+        kind: Kind,
+        body: &str,
+        activate: impl FnOnce() + Send + 'static,
+    ) {
         if !body.trim().is_empty() {
-            crate::sys::banner_with_activation(kind.subtitle(), body, activate);
+            let start = std::time::Instant::now();
+            let result = crate::sys::banner_with_activation(kind.subtitle(), body, activate);
+            record_os_result(kind, start, result);
         }
     }
 }
 
 impl Sink for OsSink {
     fn post(&mut self, kind: Kind, body: &str) {
-        crate::sys::banner(kind.as_str(), kind.subtitle(), body);
+        let start = std::time::Instant::now();
+        let result = crate::sys::banner(kind.as_str(), kind.subtitle(), body);
+        record_os_result(kind, start, result);
     }
+}
+
+fn record_os_result(kind: Kind, start: std::time::Instant, result: Result<(), String>) {
+    let outcome = if result.is_ok() { "ok" } else { "failed" };
+    *LAST_OS_ERROR.lock().unwrap() = result.err();
+    crate::dlog::kv(
+        "notify.os",
+        &[
+            ("notice", kind.as_str()),
+            ("result", outcome),
+            ("elapsed_ms", &start.elapsed().as_millis().to_string()),
+        ],
+    );
 }
 
 #[derive(Default)]

@@ -99,7 +99,7 @@ impl RootView {
                             Some(Available::Source(_)) => update::install().map(|_| None),
                             None => Err("更新なし".into()),
                         }
-                    } else if !cfg!(target_os = "macos") && release_update::development() {
+                    } else if release_update::development() {
                         update::check()
                             .map(|source| source.available.then_some(Available::Source(source)))
                     } else {

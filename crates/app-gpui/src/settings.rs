@@ -901,6 +901,7 @@ impl Page {
                     Row("features.toggleAutoPrLink", "PR を自動でひも付ける", ""),
                     Row("features.toggleSuggest", "次の入力を提案", ""),
                     Row("features.toggleAutoSettle", "自動完了", "応答後に自動で完了"),
+                    Row("os-notify", "OS 通知", ""),
                     Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
                     Row("compact-threshold", "圧縮を始める使用率", ""),
                 ]),
@@ -1330,6 +1331,14 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     let mut details = div().flex().flex_col().min_w_0().pl_3();
     let mut subtitle = description.to_owned();
     let control = match id {
+        "os-notify" => {
+            let value = if features.notify {
+                hisyocode_core::notify::os_problem().unwrap_or_else(|| "オン".into())
+            } else {
+                "オフ".into()
+            };
+            long_value(value, theme).into_any_element()
+        }
         "theme" => div().flex().items_center().gap_2()
             .child(hint(if settings.light { "ライト" } else { "ダーク" }, theme))
             .child(toggle(cx, "settings-theme", "ライト", settings.light, theme, "settings.toggleTheme"))
@@ -2191,7 +2200,7 @@ mod tests {
                 "theme", "color-theme", "text-size", "language", "settings.toggleResources", "workspace.toggleGrouping", "features.toggleAutoWorktree", "features.toggleAutoTitle",
                 "titles.setInstructions", "features.toggleWorking", "features.toggleSendKey",
                 "features.toggleAutoPrLink", "features.toggleSuggest", "features.toggleAutoSettle",
-                "features.toggleAutoCompact", "compact-threshold",
+                "os-notify", "features.toggleAutoCompact", "compact-threshold",
                 "features.toggleCacheCompact", "cache-compact-tokens", "cache-compact-claude-ttl",
                 "features.toggleCodexCacheCompact", "cache-compact-codex-ttl",
                 "features.toggleOpenCodeCacheCompact", "cache-compact-opencode-ttl",
