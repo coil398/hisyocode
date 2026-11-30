@@ -8462,23 +8462,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // スキャンの共有キャッシュを使う実データの確認を直列化する。
-    static REAL_HOME: Mutex<()> = Mutex::new(());
-
-    fn collect_real_logs(home: &Path) -> Vec<Agent> {
-        // 実ホームからはログだけを読む。SQLite の WAL や SHM には触れない。
-        let roots = [
-            ("claude", ".claude/projects"),
-            ("codex", ".codex/sessions"),
-        ].map(|(runtime, path)| ScanRoot {
-            path: home.join(path),
-            runtime: runtime.into(),
-            kind: "jsonl".into(),
-        });
-        let changed = roots.iter().map(|root| root.path.clone()).collect();
-        ScanSnapshot::default().collect(&roots, &changed, FIRST_PARSE, &ClaudeStatuses::new(Instant::now()))
-    }
-
     #[test]
     fn watcher_subset_waits_for_the_shared_scan_cache() {
         let dir = std::env::temp_dir().join(format!("hisyocode-scan-contention-{}", std::process::id()));
@@ -8576,10 +8559,98 @@ mod tests {
     }
 
     #[test]
-    fn collect_real_home_is_sane() {
-        let _g = REAL_HOME.lock().unwrap();
-        let Some(home) = crate::test_home::original_home() else { return };
-        let agents = collect_real_logs(home);
+    fn collect_fixture_home_warns_and_retains_old_agents() {
+        // Collection uses only files created inside the process temporary HOME.
+        // keep=0 is the isolated test configuration default: old idle sessions remain visible.
+        assert_eq!(keep_ms(), 0);
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path();
+        let projects = home.join(".claude/projects/fixture-project");
+        fs::create_dir_all(&projects).unwrap();
+        let old_at = now_ms().saturating_sub(48 * 60 * 60 * 1000) as u64;
+        let log = serde_json::json!({
+            "type": "user",
+            "sessionId": "fixture-old-session",
+            "uuid": "fixture-old-event",
+            "timestamp": old_at,
+            "cwd": "/fixture/project",
+            "message": {"role": "user", "content": "fixture prompt"}
+        });
+        let old_path = projects.join("fixture-old-session.jsonl");
+        fs::write(&old_path, format!("{log}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(old_at))
+            .unwrap();
+        let newer_log = serde_json::json!({
+            "type": "user",
+            "sessionId": "fixture-newer-session",
+            "uuid": "fixture-newer-event",
+            "timestamp": old_at + 5_000,
+            "cwd": "/fixture/project",
+            "message": {"role": "user", "content": "newer fixture prompt"}
+        });
+        let newer_path = projects.join("fixture-newer-session.jsonl");
+        fs::write(&newer_path, format!("{newer_log}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&newer_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(old_at + 5_000))
+            .unwrap();
+
+        // An invalid fixture DB exercises scan_devin's pre-open WAL check. The sparse WAL
+        // crosses the warning threshold without allocating that amount of disk space.
+        let devin_dir = home.join(".local/share/devin/cli");
+        fs::create_dir_all(&devin_dir).unwrap();
+        let db = devin_dir.join("sessions.db");
+        fs::write(&db, b"fixture database").unwrap();
+        fs::File::create(wal_path(&db))
+            .unwrap()
+            .set_len(512 * 1024 * 1024 + 1)
+            .unwrap();
+
+        let roots = [
+            ScanRoot {
+                path: home.join(".claude/projects"),
+                runtime: "claude".into(),
+                kind: "jsonl".into(),
+            },
+            ScanRoot {
+                path: devin_dir,
+                runtime: "devin".into(),
+                kind: "devin-db".into(),
+            },
+        ];
+        let changed = roots.iter().map(|root| root.path.clone()).collect();
+        // Hold the same lock as the public collection path through the warning assertion,
+        // so another test cannot clear the shared warning state in between.
+        let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
+        let agents = ScanSnapshot::default().collect_locked(
+            &roots,
+            &changed,
+            FIRST_PARSE,
+            &ClaudeStatuses::new(Instant::now()),
+            false,
+        );
+        assert_eq!(agents.len(), 2, "both isolated session fixtures should be collected");
+        let old = agents
+            .iter()
+            .find(|agent| agent.session_id == "fixture-old-session")
+            .unwrap();
+        let newer = agents
+            .iter()
+            .find(|agent| agent.session_id == "fixture-newer-session")
+            .unwrap();
+        assert!(now_ms().saturating_sub(old.last_beat_at as u128) > 86_400_000);
+        assert!(newer.last_beat_at > old.last_beat_at);
+        assert!(agents.windows(2).any(|w| w[0].last_beat_at > w[1].last_beat_at));
+        assert!(
+            warnings().iter().any(|warning| warning.contains("WAL")),
+            "oversized fixture WAL did not produce a scan warning"
+        );
         for w in agents.windows(2) {
             let (a, b) = (&w[0], &w[1]);
             assert!(
@@ -8593,9 +8664,9 @@ mod tests {
                 b.last_beat_at
             );
         }
-        for a in &agents {
-            assert!(!a.id.is_empty());
-            assert!(a.chain.len() <= 8, "runaway chain on {}", a.id);
+        for agent in &agents {
+            assert!(!agent.id.is_empty());
+            assert!(agent.chain.len() <= 8, "runaway chain on {}", agent.id);
         }
     }
 
@@ -8832,67 +8903,79 @@ mod tests {
     }
 
     #[test]
-    fn opencode_detail_reads_real_db() {
-        let Some(db) = copy_real_db(".local/share/opencode/opencode.db", "opencode.db") else { return };
-        let Ok(conn) =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return;
-        };
-        let Ok(sid) = conn.query_row(
-            "SELECT session_id FROM part GROUP BY session_id ORDER BY MAX(time_created) DESC LIMIT 1",
-            [],
-            |r| r.get::<_, String>(0),
-        ) else {
-            return;
-        };
-        let mut a = stub("opencode:x", &sid, "/proj", 1000, "opencode", "");
-        a.path = db.to_string_lossy().into();
-        opencode_detail(&mut a);
-        assert!(!a.turns.is_empty(), "opencode session {sid} has no turns");
-        // 空バブルは出さない。reasoning だけの turn は「考え中」表示なので許容
-        assert!(a.turns.iter().all(|t| !t.text.is_empty() || !t.reasoning.trim().is_empty()));
-        assert!(!a.logs.is_empty(), "no logs");
+    fn opencode_detail_reads_fixture_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part (
+               id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('message-1','fixture-session',?1,'{\"role\":\"user\"}')",
+            [now_ms() as i64],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES (
+               'part-1','message-1','fixture-session',?1,
+               '{\"type\":\"text\",\"text\":\"fixture transcript\"}'
+             )",
+            [now_ms() as i64],
+        ).unwrap();
+        drop(conn);
+
+        let mut agent = stub(
+            "opencode:fixture",
+            "fixture-session",
+            "/proj",
+            1000,
+            "opencode",
+            "",
+        );
+        agent.path = db.to_string_lossy().into_owned();
+        opencode_detail(&mut agent);
+        assert!(!agent.turns.is_empty());
+        assert!(agent
+            .turns
+            .iter()
+            .all(|turn| !turn.text.is_empty() || !turn.reasoning.trim().is_empty()));
+        assert!(!agent.logs.is_empty());
     }
 
     #[test]
-    fn devin_detail_reads_real_db() {
-        let Some(db) = copy_real_db(".local/share/devin/cli/sessions.db", "sessions.db") else { return };
-        let Ok(conn) =
-            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return;
-        };
-        let Ok(sid) = conn.query_row(
-            "SELECT id FROM sessions ORDER BY last_activity_at DESC LIMIT 1",
-            [],
-            |r| r.get::<_, String>(0),
-        ) else {
-            return;
-        };
-        let mut a = stub("devin:x", &sid, "/proj", 1000, "devin", "");
-        a.path = db.to_string_lossy().into();
-        devin_detail(&mut a);
-        assert!(!a.turns.is_empty(), "devin session {sid} has no turns");
-        assert!(a.turns.iter().any(|t| t.role == "assistant"), "no assistant turn");
-        assert!(a.turns.iter().all(|t| !t.id.is_empty() && !t.text.is_empty()));
-        assert!(a.turns.iter().any(|t| t.at > 0), "no timestamps");
-    }
+    fn devin_detail_reads_fixture_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT, chat_message TEXT);
+             INSERT INTO message_nodes VALUES
+               (1,'fixture-session','{\"role\":\"user\",\"content\":\"fixture question\"}'),
+               (2,'fixture-session','{\"role\":\"assistant\",\"content\":\"fixture answer\",\"metadata\":{\"created_at\":\"2026-11-29T10:00:00Z\"}}');",
+        )
+        .unwrap();
+        drop(conn);
 
-    fn copy_real_db(relative: &str, basename: &str) -> Option<PathBuf> {
-        let src = crate::test_home::original_home()?.join(relative);
-        if !src.is_file() {
-            return None;
-        }
-        // SQLite can write a SHM file even for a read-only connection.
-        let dst = std::env::temp_dir().join(basename);
-        fs::copy(&src, &dst).expect("copy real database into test sandbox");
-        match fs::copy(src.with_extension("db-wal"), dst.with_extension("db-wal")) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => panic!("copy database WAL into test sandbox: {err}"),
-        }
-        Some(dst)
+        let mut agent = stub(
+            "devin:fixture",
+            "fixture-session",
+            "/proj",
+            1000,
+            "devin",
+            "",
+        );
+        agent.path = db.to_string_lossy().into_owned();
+        devin_detail(&mut agent);
+        assert!(!agent.turns.is_empty());
+        assert!(agent.turns.iter().any(|turn| turn.role == "assistant"));
+        assert!(agent
+            .turns
+            .iter()
+            .all(|turn| !turn.id.is_empty() && !turn.text.is_empty()));
+        assert!(agent.turns.iter().any(|turn| turn.at > 0));
     }
 
     #[test]
@@ -9228,34 +9311,6 @@ mod tests {
         assert!(cands.iter().all(|c| c.path.extension().and_then(|e| e.to_str()) == Some("jsonl")));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
-    }
-
-    #[test]
-    fn collect_real_home_warns_and_ages() {
-        // 実機: WAL が閾値超なら警告が出ること、keep=0 なら24h超のエージェントが残ること
-        let _g = REAL_HOME.lock().unwrap();
-        let Some(home) = crate::test_home::original_home() else { return };
-        let agents = collect_real_logs(home);
-        let db = home.join(".local/share/devin/cli/sessions.db");
-        wal_note(&db);
-        if let Ok(m) = fs::metadata(db.with_extension("db-wal")) {
-            if m.len() > 512 * 1024 * 1024 {
-                let w = warnings();
-                assert!(
-                    w.iter().any(|x| x.contains("WAL")),
-                    "WAL が {}B なのに警告なし",
-                    m.len()
-                );
-            }
-        }
-        if keep_ms() == 0 {
-            let now = now_ms() as u64;
-            let old = agents
-                .iter()
-                .filter(|a| a.last_beat_at > 0 && now - a.last_beat_at > 86_400_000)
-                .count();
-            assert!(old > 0, "keep=0 なのに24h超のエージェントが0件");
-        }
     }
 
     #[test]

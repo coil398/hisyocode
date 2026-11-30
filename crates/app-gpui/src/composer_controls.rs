@@ -2284,6 +2284,20 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_window_raw_handles_are_reported_as_unsupported(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| RootView::new());
+        let (window_handle, display_handle) = cx.update(|window, _| {
+            (
+                raw_window_handle::HasWindowHandle::window_handle(window).err(),
+                raw_window_handle::HasDisplayHandle::display_handle(window).err(),
+            )
+        });
+
+        assert!(matches!(window_handle, Some(raw_window_handle::HandleError::NotSupported)));
+        assert!(matches!(display_handle, Some(raw_window_handle::HandleError::NotSupported)));
+    }
+
+    #[gpui::test]
     fn provider_rows_keep_equal_height_below_location_in_light_and_dark(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::with_sessions(vec![]);
