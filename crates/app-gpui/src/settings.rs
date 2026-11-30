@@ -62,13 +62,24 @@ struct StartedServer {
     selected_lan: usize,
 }
 
-#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(crate) struct ConnectionPreferences {
+    #[serde(default = "default_connection_enabled")]
     enabled: bool,
+    #[serde(default = "default_connection_lan")]
     lan: bool,
     address: Option<String>,
     tailscale: bool,
+}
+
+fn default_connection_enabled() -> bool { true }
+fn default_connection_lan() -> bool { true }
+
+impl Default for ConnectionPreferences {
+    fn default() -> Self {
+        Self { enabled: true, lan: true, address: None, tailscale: false }
+    }
 }
 
 struct ServeChange {
@@ -113,7 +124,8 @@ pub struct Settings {
     phone_invite: Option<PhoneInvite>,
     connection_details: bool,
     connection: ConnectionPreferences,
-    restart_for_phone: Option<Supervisor>,
+    restart_after_stop: Option<Supervisor>,
+    restart_after_serve: Option<Supervisor>,
     serve_change: Option<ServeChange>,
     serve_origin: Option<String>,
     link_url: Option<String>,
@@ -217,7 +229,8 @@ impl Settings {
             phone_invite: None,
             connection_details: false,
             connection,
-            restart_for_phone: None,
+            restart_after_stop: None,
+            restart_after_serve: None,
             serve_change: None,
             serve_origin: None,
             link_url: None,
@@ -273,14 +286,16 @@ impl Settings {
         self.server.is_some()
     }
 
+    pub(crate) fn connection_enabled(&self) -> bool { self.connection.enabled }
+
     pub fn issue_link_url(&mut self) -> Result<(), String> {
-        if !self.is_running() || !self.lan { return Err("「同じネットワーク」で起動が必要".into()); }
+        if !self.is_running() || !self.lan { return Err("同じネットワークから使うにはサーバーを起動".into()); }
         let host = self.share_host().ok_or("接続先が見つからない")?;
         if host == "127.0.0.1" { return Err("接続先が見つからない".into()); }
         let codes = self.server.as_ref().and_then(|server| server.share_codes.as_ref())
-            .ok_or("接続用のチケットを発行できない")?;
+            .ok_or("接続情報を作れない")?;
         let code = codes.issue_share_ticket();
-        self.link_url = Some(format!("http://{host}:{}/#link={code}", self.port.ok_or("待ち受け先がない")?));
+        self.link_url = Some(format!("http://{host}:{}/#link={code}", self.port.ok_or("接続先が見つからない")?));
         Ok(())
     }
 
@@ -305,37 +320,44 @@ impl Settings {
         self.port
     }
 
-    pub fn select_lan(&mut self, index: usize) {
+    pub fn select_lan(&mut self, index: usize, supervisor: Supervisor) {
         if !self.lan {
             return;
         }
         if index >= self.lan_ips.len() {
             return;
         }
-        if (self.is_running() || self.server_transition.is_some()) && index != self.selected_lan {
-            self.error = Some("停止してから切り替える".into());
-            return;
-        }
+        let changed = index != self.selected_lan;
         self.selected_lan = index;
         self.connection.address = self.lan_ips.get(index).cloned();
         self.error = None;
         self.save_connection();
+        if changed { self.restart_with(supervisor); }
     }
 
-    pub fn toggle_lan(&mut self) {
-        if self.is_running() || self.server_transition.is_some() {
-            self.error = Some("起動中は切り替えできない。一度停止する".into());
-            return;
-        }
+    pub fn toggle_lan(&mut self, supervisor: Supervisor) {
         self.lan = !self.lan;
         self.connection.lan = self.lan;
         self.refresh_ips();
         if self.lan && self.lan_ips.is_empty() {
-            self.error = Some("同じネットワークのアドレスが見つからない".into());
+            self.error = Some("ネットワークに接続できるアドレスが見つからない".into());
         } else {
             self.error = None;
         }
         self.save_connection();
+        self.restart_with(supervisor);
+    }
+
+    pub(crate) fn set_autostart(&mut self, enabled: bool) {
+        self.connection.enabled = enabled;
+        self.save_connection();
+    }
+
+    fn restart_with(&mut self, supervisor: Supervisor) {
+        if self.is_running() || self.server_transition.is_some() {
+            self.restart_after_stop = Some(supervisor);
+            self.stop_listener();
+        }
     }
 
     fn save_connection(&mut self) {
@@ -376,7 +398,7 @@ impl Settings {
             self.lan = true;
             self.connection.lan = true;
             if self.is_running() {
-                self.restart_for_phone = Some(supervisor);
+                self.restart_after_stop = Some(supervisor);
                 self.phone_requested = true;
                 self.connection.enabled = true;
                 self.save_connection();
@@ -409,7 +431,7 @@ impl Settings {
                 let selected = select_address(&ips, address.as_deref());
                 let host = server_host(lan, &ips, selected)
                     .filter(|host| !lan || *host != "127.0.0.1")
-                    .ok_or("同じネットワークのアドレスが見つからない")?;
+                    .ok_or("ネットワークに接続できるアドレスが見つからない")?;
                 let bind = format!("{host}:{port}");
                 start_server(bind, pairing_file, supervisor, auth, worker_stop, lan, ips, selected)
             })();
@@ -419,7 +441,7 @@ impl Settings {
             }
         }).map_err(|error| error.to_string())?;
         self.error = None;
-        self.status = "開始中".into();
+        self.status = "起動中…".into();
         self.server_transition = Some(ServerTransition::Starting { stop, result });
         Ok(())
     }
@@ -441,7 +463,7 @@ impl Settings {
         self.lan_ips = started.ips;
         self.selected_lan = started.selected_lan;
         self.addr = Some(started.addr);
-        self.status = format!("待ち受け中 {}", self.addr.as_deref().unwrap_or_default());
+        self.status = "起動中".into();
         self.server = Some(started.server);
         if self.connection.tailscale && self.serve_origin.is_none() {
             if let Err(error) = self.change_serve(true, false) {
@@ -496,7 +518,11 @@ impl Settings {
         }
         let enable = !self.connection.tailscale;
         if self.is_running() || self.serve_origin.is_some() {
-            self.change_serve(enable, true)
+            self.change_serve(enable, true)?;
+            if self.is_running() {
+                self.restart_after_serve = Some(supervisor);
+            }
+            Ok(())
         } else {
             self.connection.tailscale = enable;
             self.save_connection();
@@ -509,7 +535,7 @@ impl Settings {
 
     fn change_serve(&mut self, enabled: bool, save: bool) -> Result<(), String> {
         if enabled && !self.server.as_ref().is_some_and(|server| server.loopback) {
-            return Err("Tailscale 用の待ち受けを開けない".into());
+            return Err("Tailscale から接続できない".into());
         }
         let (tx, result) = mpsc::channel();
         std::thread::Builder::new().name("phone-serve".into()).spawn(move || {
@@ -539,8 +565,14 @@ impl Settings {
                     self.connection.tailscale = change.enabled;
                     self.save_connection();
                 }
+                if let Some(supervisor) = self.restart_after_serve.take() {
+                    self.restart_with(supervisor);
+                }
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.restart_after_serve = None;
+                self.error = Some(error);
+            }
         }
         true
     }
@@ -554,7 +586,7 @@ impl Settings {
                         self.server_transition = Some(ServerTransition::Starting { stop, result });
                         return false;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => Err("待ち受け開始を確認できない".into()),
+                    Err(mpsc::TryRecvError::Disconnected) => Err("接続サーバーを起動できなかった".into()),
                 };
                 if stop.load(Ordering::SeqCst) {
                     if let Ok(started) = outcome {
@@ -581,7 +613,7 @@ impl Settings {
                     return false;
                 }
                 self.status = "停止中".into();
-                if let Some(supervisor) = self.restart_for_phone.take() {
+                if let Some(supervisor) = self.restart_after_stop.take() {
                     if let Err(error) = self.start(supervisor) {
                         self.phone_requested = false;
                         self.error = Some(error);
@@ -602,18 +634,18 @@ impl Settings {
             auth.clear_pending();
             let _ = tx.send(());
         });
-        self.status = "停止処理中".into();
+        self.status = "停止中…".into();
         self.server_transition = Some(ServerTransition::Stopping(result));
     }
 
     pub(crate) fn stop_background(&mut self) -> Result<(), String> {
         if self.serve_change.is_some() {
-            return Err("Tailscale の設定中".into());
+            return Err("Tailscale の設定を変更中".into());
         }
         if self.serve_origin.is_some() {
             self.change_serve(false, false)?;
         }
-        self.restart_for_phone = None;
+        self.restart_after_stop = None;
         self.phone_requested = false;
         self.connection.enabled = false;
         self.stop_listener();
@@ -625,7 +657,7 @@ impl Settings {
         self.clear_share();
         if let Some(ServerTransition::Starting { stop, .. }) = &self.server_transition {
             stop.store(true, Ordering::SeqCst);
-            self.status = "停止処理中".into();
+            self.status = "停止中…".into();
         } else if let Some(server) = self.server.take() {
             self.stop_server(server);
         }
@@ -666,9 +698,16 @@ fn server_host(lan: bool, ips: &[String], selected: usize) -> Option<&str> {
 
 fn select_address(ips: &[String], preferred: Option<&str>) -> usize {
     ips.iter().position(|ip| Some(ip.as_str()) == preferred)
-        .or_else(|| ips.iter().position(|ip| ip.parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|address| address.is_private() || address.is_link_local())))
+        .or_else(|| ips.iter().position(|ip| is_tailscale_ip(ip)))
+        .or_else(|| ips.iter().position(|ip| !is_tailscale_ip(ip)))
         .unwrap_or(0)
+}
+
+fn is_tailscale_ip(ip: &str) -> bool {
+    ip.parse::<std::net::Ipv4Addr>().is_ok_and(|address| {
+        let value = u32::from(address);
+        (value & 0xffc0_0000) == 0x6440_0000
+    })
 }
 
 fn serve_args(enabled: bool) -> Vec<String> {
@@ -719,7 +758,7 @@ fn start_server(
     ips: Vec<String>, selected_lan: usize,
 ) -> Result<StartedServer, String> {
     if stop.load(Ordering::SeqCst) {
-        return Err("待ち受けを停止した".into());
+        return Err("接続サーバーを停止した".into());
     }
     if let Some(parent) = pairing_file.parent() {
         fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れない".to_string())?;
@@ -750,7 +789,7 @@ fn start_server(
         }
         Err(_) => {
             server.shutdown();
-            Err("待ち受け開始を確認できない".into())
+            Err("接続サーバーを起動できなかった".into())
         }
     }
 }
@@ -1096,18 +1135,19 @@ impl Page {
                 Group::Settings("スマホ", &[
                     Row("phone-pair", "スマホをつなぐ", ""),
                     Row("phone-tailscale", "外からも使う", ""),
+                    Row("connection-autostart", "起動時につなぐ", ""),
                     Row("phone-devices", "つないだ端末", ""),
                 ]),
                 Group::Settings("", &[
                     Row("connection-details", "詳細", ""),
                     Row("server", "接続サーバー", ""),
-                    Row("listen-scope", "接続できる端末", ""),
-                    Row("listen-address", "待ち受けアドレス", ""),
+                    Row("listen-scope", "接続範囲", ""),
+                    Row("listen-address", "接続先アドレス", ""),
                     Row("login-startup", "ログオン時に起動", ""),
                     Row("phone-apns", "プッシュ通知", ""),
                 ]),
                 Group::Settings("他の PC", &[
-                    Row("link-url", "他の PC からつなぐ URL", ""),
+                    Row("link-url", "他の PC とつなぐ", ""),
                     Row("linked-pcs", "つないだ PC", ""),
                 ]),
             ],
@@ -1440,9 +1480,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                         cx.notify();
                     }))))
             .when_some(
-                root.last_error
-                    .as_ref()
-                    .or_else(|| (page != Page::Sharing).then_some(root.settings.error.as_ref()).flatten()),
+                root.last_error.as_ref(),
                 |panel, error| {
                     panel.child(div().px_6().py_1().text_color(rgb(theme.danger)).child(error.clone()))
                 },
@@ -1753,20 +1791,30 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                 .into_any_element()
         }
         "keys.reset" => chip(cx, "settings-key-reset", "初期化", theme, "keys.reset").into_any_element(),
-        "phone-tailscale" => toggle(cx, "settings-phone-tailscale", label,
-            settings.connection.tailscale, theme, "settings.phoneTailscale").into_any_element(),
+        "phone-tailscale" => div().flex().flex_col().items_end().gap_1()
+            .child(toggle(cx, "settings-phone-tailscale", label,
+                settings.connection.tailscale, theme, "settings.phoneTailscale"))
+            .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
+            .into_any_element(),
+        "connection-autostart" => toggle(cx, "settings-connection-autostart", label,
+            settings.connection_enabled(), theme, "settings.toggleAutostart").into_any_element(),
         "server" => div().flex().items_center().gap_2()
             .child(setting_value(settings.status.clone(), theme))
             .child(toggle(cx, "settings-server-toggle", label, settings.server_toggle_on(), theme,
                 if settings.server_toggle_on() { "settings.stop" } else { "settings.start" }))
+            .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
             .into_any_element(),
         "listen-scope" => {
             div().flex().items_center().gap_2()
-                .child(hint(if settings.lan { "同じネットワーク" } else { "この PC だけ" }, theme))
+                .child(hint(if settings.lan { "同じネットワークから" } else { "この PC だけ" }, theme))
                 .child(toggle(cx, "settings-lan", "同じネットワーク", settings.lan, theme, "settings.toggleLan"))
+                .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
                 .into_any_element()
         }
-        "listen-address" => lan_ip_row(settings, theme, cx).into_any_element(),
+        "listen-address" => div().flex().flex_col().items_end().gap_1()
+            .child(lan_ip_row(settings, theme, cx))
+            .when_some(connection_error(settings, id), |row, error| row.child(hint(error, theme)))
+            .into_any_element(),
         "phone-apns" => {
             let configured = hisyocode_server::phone_push::configured(&hisyocode_core::sys::home_dir());
             div().flex().gap_1()
@@ -1809,8 +1857,6 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             root.fill.note("URL をコピーした");
                             cx.notify();
                         }))))
-                .when(!can_issue && settings.link_url.is_none(), |row| row.child(
-                    setting_value("接続サーバーを「同じネットワーク」で起動", theme)))
                 .into_any_element()
         }
         "linked-pcs" => {
@@ -2127,6 +2173,14 @@ fn setting_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoEleme
     div().max_w_full().text_right().truncate().text_color(rgb(theme.fg[1])).child(label.into())
 }
 
+fn connection_error(settings: &Settings, row: &str) -> Option<String> {
+    let error = settings.error.as_ref()?;
+    let row_for_error = if error.contains("Tailscale") { "phone-tailscale" }
+        else if error.contains("ネットワーク") || error.contains("アドレス") || error.contains("接続先") { "listen-scope" }
+        else { "phone-pair" };
+    (row == row_for_error).then(|| error.clone())
+}
+
 fn long_value(label: impl Into<SharedString>, theme: Theme) -> impl IntoElement {
     div().w_full().text_right().whitespace_normal().text_color(rgb(theme.fg[1])).child(label.into())
 }
@@ -2141,7 +2195,9 @@ fn lan_ip_row(settings: &Settings, theme: Theme, cx: &mut Context<crate::root::R
         .children(settings.lan_ips.iter().enumerate().map(|(index, ip)| {
             control_button(format!("settings-lan-ip-{index}"), ip.clone(), index == settings.selected_lan, theme)
                 .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    this.settings.select_lan(index);
+                    if let Some(supervisor) = this.live.supervisor_handle() {
+                        this.settings.select_lan(index, supervisor);
+                    }
                     cx.notify();
                 }))
         }))
@@ -2271,6 +2327,7 @@ fn phone_pairing_row(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
                             cx.notify();
                         }))))
         })
+        .when_some(connection_error(settings, "phone-pair"), |row, error| row.child(hint(error, theme)))
 }
 
 fn phone_device_rows(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> impl IntoElement {
@@ -2561,7 +2618,7 @@ mod tests {
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),
             (Page::Connection, &[
-                "phone-pair", "phone-tailscale", "phone-devices", "connection-details", "server",
+                "phone-pair", "phone-tailscale", "connection-autostart", "phone-devices", "connection-details", "server",
                 "listen-scope", "listen-address", "login-startup", "phone-apns", "link-url", "linked-pcs",
             ]),
             (Page::Sharing, &["mcp"]),
@@ -2586,7 +2643,7 @@ mod tests {
 
     #[test]
     fn search_finds_a_setting_by_its_label_across_pages() {
-        let matches: Vec<_> = search_rows(" url ").map(|(page, row)| (page, row.id())).collect();
+        let matches: Vec<_> = search_rows(" PC とつなぐ ").map(|(page, row)| (page, row.id())).collect();
         assert_eq!(matches, [(Page::Connection, "link-url")]);
         assert_eq!(search_rows("該当しない語").count(), 0);
         for desc in plugin_host::builtins() {
@@ -2638,11 +2695,11 @@ mod tests {
     }
 
     #[test]
-    fn default_listen_is_this_computer() {
+    fn first_run_enables_network_connection_at_startup() {
         let temp = tempfile::tempdir().unwrap();
         let s = Settings::with_pairing_file(temp.path().join("pairing"));
-        assert!(!s.lan);
-        assert_eq!(s.share_host().as_deref(), Some("127.0.0.1"));
+        assert!(s.lan && s.connection_enabled());
+        assert_eq!(select_address(&["100.100.0.1".into(), "192.168.0.10".into()], None), 0);
     }
 
     #[test]
@@ -2655,7 +2712,7 @@ mod tests {
         s.connection.tailscale = true;
         s.lan_ips = vec!["192.168.0.10".into(), "192.168.0.11".into()];
         s.selected_lan = 0;
-        s.select_lan(1);
+        s.select_lan(1, Supervisor::new(vec![]));
         let (theme, _, connection) = Settings::startup_preferences(&pairing);
         let restored = Settings::from_startup(pairing, theme, vec![
             "100.100.0.1".into(), "192.168.0.11".into(), "192.168.0.10".into(),
@@ -2668,9 +2725,10 @@ mod tests {
     fn select_lan_ignored_when_this_computer_only() {
         let temp = tempfile::tempdir().unwrap();
         let mut s = Settings::with_pairing_file(temp.path().join("pairing"));
+        s.lan = false;
         s.lan_ips = vec!["192.0.2.10".into(), "192.0.2.11".into()];
         s.selected_lan = 0;
-        s.select_lan(1);
+        s.select_lan(1, Supervisor::new(vec![]));
         assert_eq!(s.selected_lan, 0);
         assert!(s.connection.address.is_none());
     }
@@ -2679,24 +2737,40 @@ mod tests {
     fn toggle_lan_changes_bind_when_stopped() {
         let temp = tempfile::tempdir().unwrap();
         let mut s = Settings::with_pairing_file(temp.path().join("pairing"));
-        assert!(!s.lan);
-        s.toggle_lan();
         assert!(s.lan);
-        assert_eq!(s.share_host(), s.lan_ips.get(s.selected_lan).cloned());
-        s.toggle_lan();
+        s.toggle_lan(Supervisor::new(vec![]));
         assert!(!s.lan);
         assert_eq!(s.share_host().as_deref(), Some("127.0.0.1"));
+        s.toggle_lan(Supervisor::new(vec![]));
+        assert!(s.lan);
+        assert_eq!(s.share_host(), s.lan_ips.get(s.selected_lan).cloned());
+    }
+
+    #[test]
+    fn disabling_startup_connection_persists_and_prevents_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let pairing = temp.path().join("pairing");
+        let mut settings = Settings::with_pairing_file(pairing.clone());
+        assert!(settings.connection_enabled());
+        settings.set_autostart(false);
+        let restored = Settings::with_pairing_file(pairing);
+        assert!(!restored.connection_enabled());
+        let mut restored = restored;
+        restored.restore_connection(Supervisor::new(vec![]));
+        assert!(restored.server_transition.is_none());
     }
 
     #[test]
     fn default_address_prefers_lan_over_tailnet() {
         let ips = vec!["100.100.0.1".into(), "192.168.0.11".into()];
-        assert_eq!(select_address(&ips, None), 1);
+        assert_eq!(select_address(&ips, None), 0);
         assert_eq!(select_address(&ips, Some("100.100.0.1")), 0);
+        assert_eq!(select_address(&ips, Some("192.168.0.11")), 1);
+        assert_eq!(select_address(&["192.168.0.11".into(), "192.168.0.12".into()], None), 0);
     }
 
     #[test]
-    fn select_lan_refused_while_running() {
+    fn select_lan_restarts_server_with_the_new_address() {
         let temp = tempfile::tempdir().unwrap();
         let mut s = Settings::with_pairing_file(temp.path().join("pairing"));
         s.lan = true;
@@ -2706,13 +2780,23 @@ mod tests {
         let thread_stop = Arc::clone(&stop);
         let thread = std::thread::spawn(move || while !thread_stop.load(Ordering::SeqCst) { std::thread::yield_now(); });
         s.server = Some(Server { stop, thread: Some(thread), share_codes: None, loopback: false });
-        s.select_lan(1);
-        assert_eq!(s.selected_lan, 0);
-        assert_eq!(
-            s.error.as_deref(),
-            Some("停止してから切り替える")
-        );
-        s.stop().unwrap();
+        s.select_lan(1, Supervisor::new(vec![]));
+        assert_eq!(s.selected_lan, 1);
+        assert!(matches!(s.server_transition, Some(ServerTransition::Stopping(_))));
+        let deadline = Instant::now() + LISTEN_WAIT;
+        while matches!(s.server_transition, Some(ServerTransition::Stopping(_))) {
+            s.poll_server();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(s.server_transition, Some(ServerTransition::Starting { .. })));
+        s.stop_background().unwrap();
+        while s.server_transition.is_some() {
+            s.poll_server();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!s.is_running());
     }
 
     #[test]
@@ -2749,9 +2833,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let pairing = temp.path().join("pairing");
         let mut settings = Settings::with_pairing_file(pairing.clone());
-        settings.toggle_lan();
         let selected = settings.selected_lan;
-        settings.select_lan(selected);
+        settings.select_lan(selected, Supervisor::new(vec![]));
         settings.start_connection(Supervisor::new(vec![])).unwrap();
         let deadline = Instant::now() + LISTEN_WAIT;
         while !settings.poll_server() {

@@ -1290,6 +1290,11 @@ impl RootView {
                     self.settings.toggle_phone_tailscale(supervisor)
                 }
             }
+            "settings.toggleAutostart" => {
+                let enabled = !self.settings.connection_enabled();
+                self.settings.set_autostart(enabled);
+                Ok(())
+            }
             "hermes.toggle" => self.toggle_hermes(),
             "hermes.save" => self.save_hermes(self.hermes.enabled()),
             "hermes.reconnect" => self.reconnect_hermes(),
@@ -1299,7 +1304,8 @@ impl RootView {
             "hermes.approvalSession" => self.respond_hermes("session".into()),
             "settings.link" => self.settings.issue_link_url(),
             "settings.toggleLan" => {
-                self.settings.toggle_lan();
+                let supervisor = self.live.supervisor_handle().ok_or("接続サーバーを起動できない")?;
+                self.settings.toggle_lan(supervisor);
                 Ok(())
             }
             "confirm" => {

@@ -409,7 +409,9 @@ pub(crate) fn element(
                     theme,
                 )
                 .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                    root.settings.select_lan(index);
+                    if let Some(supervisor) = root.live.supervisor_handle() {
+                        root.settings.select_lan(index, supervisor);
+                    }
                     cx.notify();
                 }))
             }),
