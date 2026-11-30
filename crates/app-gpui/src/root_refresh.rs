@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 
 use hisyocode_core::event_replay::{History, TurnStub};
-use hisyocode_core::{diff_comments, extra, project_meta, settings_layers};
+use hisyocode_core::{diff_comments, extra, project_meta, settings_layers, titles};
 use hisyocode_core::usage_history::ThreadBreakdown;
 
 #[derive(Default)]
@@ -35,6 +35,8 @@ pub(super) struct RefreshState {
     pub frame: FrameData,
     project_revision: u64,
     live_busy: bool,
+    title_job: Option<TitleJob>,
+    title_requests: BTreeSet<ThreadKey>,
     pub(super) live_select: Option<ThreadId>,
     schedule_busy: bool,
     git_busy: bool,
@@ -152,6 +154,12 @@ struct OwnedEntry {
     reconnectable: bool,
 }
 
+struct TitleJob {
+    key: ThreadKey,
+    explicit: bool,
+    job: ThreadJob<String>,
+}
+
 struct WindowedHistory {
     key: ThreadKey,
     stubs: BTreeMap<usize, TurnStub>,
@@ -241,6 +249,9 @@ impl OwnedWatcher {
                     entry.history.activity(),
                     session_list::display_title(&entry.summary).to_owned(),
                 ));
+                if titles::supported(&entry.summary.agent) && entry.history.title_input().available() {
+                    list.title_inputs.insert(ThreadKey::of(&entry.summary), entry.history.title_input().clone());
+                }
                 list.push(entry.summary.clone());
             }
             hisyocode_core::dlog::kv("app.owned.load", &[
@@ -261,6 +272,7 @@ impl OwnedWatcher {
 pub(crate) struct FrameData {
     pub features: extra::Features,
     pub resolved: Option<settings_layers::Resolved>,
+    title_enabled: BTreeMap<Option<PathBuf>, bool>,
     pub projects: project_meta::Store,
     pub comment_cwd: Option<PathBuf>,
     pub comments: Vec<diff_comments::DiffComment>,
@@ -886,6 +898,8 @@ impl RootView {
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let cwd = self.active_cwd();
+        let title_folders: BTreeSet<_> = self.title_candidates()
+            .map(|(session, _)| session.cwd.clone()).collect();
         let comment_cwd = self
             .list
             .selected_session()
@@ -912,6 +926,14 @@ impl RootView {
                     let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut features = extra::get_in(&home);
                     resolved.apply_to(&mut features);
+                    let title_enabled = title_folders.into_iter().map(|folder| {
+                        let enabled = if folder == cwd {
+                            resolved.auto_title.value
+                        } else {
+                            settings_layers::resolve_in(&home, folder.as_deref()).auto_title.value
+                        };
+                        (folder, enabled)
+                    }).collect();
                     let projects = project_meta::load(&home);
                     let comments = comment_cwd
                         .as_deref()
@@ -932,6 +954,7 @@ impl RootView {
                     FrameData {
                         features,
                         resolved: Some(resolved),
+                        title_enabled,
                         projects,
                         comment_cwd,
                         comments,
@@ -1434,6 +1457,95 @@ impl RootView {
         .detach();
     }
 
+    pub(super) fn request_thread_title(&mut self, key: &ThreadKey) -> Result<(), String> {
+        let session = self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
+            .ok_or_else(|| "スレッドが見つからない".to_owned())?;
+        if !titles::supported(&session.agent) {
+            return Err("このプロバイダーではタイトルを生成できない".into());
+        }
+        if self.sidebar.store.threads.get(key).is_some_and(|meta| meta.title.is_some()) {
+            return Err("手動で付けたタイトルがある".into());
+        }
+        if session.title_from_provider {
+            return Err("プロバイダーでタイトルが付いている".into());
+        }
+        if self.list.title_inputs.get(key).is_none_or(|input| !input.available()) {
+            return Err("会話がまだない".into());
+        }
+        if self.refresh.title_job.as_ref().is_some_and(|job| &job.key == key && job.explicit) {
+            return Ok(());
+        }
+        self.refresh.title_requests.insert(key.clone());
+        Ok(())
+    }
+
+    fn title_candidates(&self) -> impl Iterator<Item = (&Session, ThreadKey)> {
+        self.list.sessions.iter().filter(|session| !session.title_from_provider).filter_map(|session| {
+            let key = ThreadKey::of(session);
+            let input = self.list.title_inputs.get(&key)?;
+            titles::next_stage(session, input, self.sidebar.store.threads.get(&key))?;
+            Some((session, key))
+        })
+    }
+
+    pub(super) fn drive_thread_titles(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.refresh.title_job {
+            let Some(result) = job.job.poll() else { return };
+            let job = self.refresh.title_job.take().expect("polled title job");
+            if let Ok(title) = result {
+                let undo = self.sidebar.store.finish_title(job.key, title, job.explicit, self.sidebar.now_ms);
+                self.sidebar.persist_title_change(undo);
+                self.palette.invalidate_search();
+                cx.notify();
+            } else if job.explicit {
+                self.last_error = Some("タイトルを生成できなかった".into());
+                cx.notify();
+            }
+        }
+
+        let Some(home) = self.term_base.clone() else { return };
+        let explicit_key = self.refresh.title_requests.pop_first();
+        let key = explicit_key.clone().or_else(|| {
+            let selected = self.selected_key();
+            self.title_candidates()
+                .filter(|(session, _)| self.refresh.frame.title_enabled.get(&session.cwd) == Some(&true))
+                .max_by_key(|(session, key)| (selected.as_ref() == Some(key), session.updated_at))
+                .map(|(_, key)| key)
+        });
+        let Some(key) = key else { return };
+        let Some(session) = self.list.index_of(&key).and_then(|index| self.list.sessions.get(index)) else { return };
+        let Some(input) = self.list.title_inputs.get(&key).cloned() else { return };
+        let explicit = explicit_key.is_some();
+        let meta = self.sidebar.store.threads.get(&key);
+        if explicit && (session.title_from_provider || meta.is_some_and(|meta| meta.title.is_some()) || threads::is_deleted(meta)) {
+            return;
+        }
+        let stage = (!explicit).then(|| titles::next_stage(session, &input, meta)).flatten();
+        let agent = session.agent.clone();
+        let location = session.location.clone().unwrap_or_default();
+        if let Some(stage) = stage {
+            let undo = self.sidebar.store.begin_title(key.clone(), stage, self.sidebar.now_ms);
+            self.sidebar.persist_title_change(undo);
+        }
+        let id = key.0.clone();
+        match ThreadJob::spawn("thread.title", move || {
+            let started = std::time::Instant::now();
+            let instructions = titles::load_instructions(&home);
+            let result = titles::TitleCli.generate(&agent, &location, &input, &instructions);
+            hisyocode_core::dlog::kv("thread.title.generate", &[
+                ("thread", &id),
+                ("provider", session_list::runtime_name(&agent)),
+                ("explicit", if explicit { "true" } else { "false" }),
+                ("outcome", result.as_ref().map_or_else(|error| *error, |_| "ok")),
+                ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+            result.map_err(str::to_owned)
+        }) {
+            Ok(job) => self.refresh.title_job = Some(TitleJob { key, explicit, job }),
+            Err(error) => hisyocode_core::dlog::err("thread.title.spawn", &error),
+        }
+    }
+
     fn start_meta_hooks(&mut self, cx: &mut Context<Self>) {
         let Some(home) = self.term_base.clone() else {
             return;
@@ -1448,14 +1560,6 @@ impl RootView {
                 .spawn(async move {
                     let features = settings_layers::resolve_in(&home, cwd.as_deref());
                     let mut after = before.clone();
-                    for session in &sessions {
-                        let _ = hisyocode_core::titles::apply_auto(
-                            session,
-                            &mut after,
-                            features.auto_title.value,
-                            now,
-                        );
-                    }
                     hisyocode_core::prlink::refresh(
                         &sessions,
                         &mut after,

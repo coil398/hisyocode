@@ -177,6 +177,7 @@ mod tests {
             id: SessionId("src".into()),
             agent: AgentKind::Codex,
             title: Some("src".into()),
+            title_from_provider: false,
             cwd: Some(PathBuf::from("/tmp/example")),
             location: None,
             git: None,

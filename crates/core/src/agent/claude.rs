@@ -697,7 +697,7 @@ fn launch_spec(
     })
 }
 
-fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) {
+pub(crate) fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) {
     #[cfg(windows)]
     if let Some((path, mut prefix)) = crate::provider_login::native_cli("claude") {
         prefix.extend(args);

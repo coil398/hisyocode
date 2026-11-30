@@ -63,6 +63,7 @@ pub mod settings_layers;
 pub mod session;
 pub mod threads;
 pub mod titles;
+mod provider_titles;
 pub mod secretary;
 pub mod send;
 pub mod skills;

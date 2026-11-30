@@ -72,6 +72,7 @@ pub struct History {
     seq: Option<u64>,
     activity: Option<crate::notify::Activity>,
     replay: ReplayState,
+    title_input: crate::titles::Input,
     usage_stamps: Vec<Option<UsageStamp>>,
     body: BodyIndex,
     stubs: BTreeMap<usize, TurnStub>,
@@ -98,6 +99,7 @@ impl History {
             seq: None,
             activity: None,
             replay: ReplayState::new(id, None),
+            title_input: Default::default(),
             usage_stamps: Vec::new(),
             body: BodyIndex::default(),
             stubs: BTreeMap::new(),
@@ -174,6 +176,7 @@ impl History {
         let records_read = events.len();
         if rebuild {
             self.replay = ReplayState::new(&self.id, meta.as_ref());
+            self.title_input = Default::default();
             self.activity = None;
             self.usage_stamps.clear();
             self.body = BodyIndex::default();
@@ -250,6 +253,7 @@ impl History {
         self.offset = offset;
         self.version = Some(version);
         self.meta = meta;
+        self.title_input.observe(&self.replay.session.turns);
         self.evict();
         Ok(changed)
     }
@@ -485,6 +489,10 @@ impl History {
     }
 
     /// Project the fields needed to list or reconnect a thread.
+    pub fn title_input(&self) -> &crate::titles::Input {
+        &self.title_input
+    }
+
     pub fn summary(&self, supervisor: Option<&crate::agent::Supervisor>) -> Session {
         let mut session = self.replay.header();
         let turns = &self.replay.session.turns;
@@ -576,6 +584,7 @@ impl History {
             });
         }
         finish_replay(&self.base, &self.id, supervisor, &mut session, self.replay.process_started_seq, 0, |_| false);
+        apply_native_title(&self.base, &self.id, &mut session);
         session
     }
 

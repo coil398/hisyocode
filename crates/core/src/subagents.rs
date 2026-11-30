@@ -106,6 +106,7 @@ mod tests {
             id: SessionId(id.into()),
             agent: AgentKind::Codex,
             title: Some(id.into()),
+            title_from_provider: false,
             cwd: cwd.map(PathBuf::from),
             location: None,
             git: None,

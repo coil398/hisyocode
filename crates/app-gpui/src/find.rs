@@ -188,6 +188,7 @@ mod tests {
             id: SessionId("sess-find".into()),
             agent: AgentKind::Claude,
             title: Some("README".into()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

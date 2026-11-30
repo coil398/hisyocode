@@ -1,0 +1,366 @@
+//! Title metadata from provider stores. Conversation text stays in transcript readers.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+use rusqlite::OptionalExtension;
+use serde_json::Value;
+
+use crate::agent::location::Location;
+use crate::provider_paths::ProviderPaths;
+use crate::session::{AgentKind, Session};
+
+pub(crate) fn usable(title: &str) -> Option<&str> {
+    let title = title.trim();
+    (!title.is_empty() && crate::scan::injected_user_turn(title).is_none()).then_some(title)
+}
+
+pub(crate) fn opencode_title(title: &str) -> Option<&str> {
+    usable(title).filter(|title| {
+        // OpenCode initializes the title with an ISO date before its title model replies.
+        !["New session - ", "Child session - "].iter().any(|prefix| {
+            title
+                .strip_prefix(prefix)
+                .is_some_and(|date| crate::scan::datetime_ms(date).is_some())
+        })
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct ClaudeTitle {
+    custom: Option<String>,
+    automatic: Option<String>,
+    summary: Option<String>,
+}
+
+impl ClaudeTitle {
+    pub(crate) fn observe(&mut self, value: &Value) {
+        let (slot, primary, legacy) = match value["type"].as_str() {
+            Some("custom-title") => (&mut self.custom, "customTitle", "title"),
+            Some("ai-title") => (&mut self.automatic, "aiTitle", "title"),
+            Some("summary") => (&mut self.summary, "summary", "title"),
+            _ => return,
+        };
+        if let Some(title) = value[primary]
+            .as_str()
+            .or_else(|| value[legacy].as_str())
+            .and_then(usable)
+        {
+            *slot = Some(title.to_owned());
+        }
+    }
+
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.custom
+            .as_deref()
+            .or(self.automatic.as_deref())
+            .or(self.summary.as_deref())
+    }
+}
+
+pub(crate) fn codex_index_dir(path: &Path) -> Option<&Path> {
+    path.ancestors().find_map(|dir| {
+        matches!(dir.file_name()?.to_str()?, "sessions" | "archived_sessions")
+            .then(|| dir.parent())
+            .flatten()
+    })
+}
+
+#[derive(Default)]
+struct CodexIndex {
+    stamp: Option<(SystemTime, u64)>,
+    names: HashMap<String, String>,
+}
+
+static CODEX_INDEXES: LazyLock<Mutex<HashMap<PathBuf, CodexIndex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn codex_title(dir: &Path, id: &str) -> Option<String> {
+    let path = dir.join("session_index.jsonl");
+    let meta = fs::metadata(&path).ok()?;
+    let stamp = Some((meta.modified().ok()?, meta.len()));
+    let mut indexes = CODEX_INDEXES.lock().ok()?;
+    let index = indexes.entry(path.clone()).or_default();
+    if index.stamp != stamp {
+        let mut names = HashMap::new();
+        for line in BufReader::new(File::open(path).ok()?)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(id) = record["id"].as_str() else {
+                continue;
+            };
+            if let Some(title) = record["thread_name"].as_str().and_then(usable) {
+                names.insert(id.to_owned(), title.to_owned());
+            } else {
+                names.remove(id);
+            }
+        }
+        *index = CodexIndex { stamp, names };
+    }
+    index.names.get(id).cloned()
+}
+
+pub(crate) fn owned_title(home: &Path, session: &Session) -> Option<String> {
+    let location = session.location.as_ref().unwrap_or(&Location::Native);
+    let paths = ProviderPaths::resolve(home, location).ok()?;
+    let id = &session.id.0;
+    match &session.agent {
+        AgentKind::Claude => {
+            let cwd = session.cwd.as_deref().and_then(Path::to_str);
+            let path =
+                crate::agent::claude::transcript_path(&paths.claude().join("projects"), cwd, id);
+            path.as_deref()
+                .and_then(claude_log_title)
+                .or_else(|| claude_desktop_title(&paths.home, id))
+        }
+        AgentKind::Codex => codex_title(paths.codex(), id),
+        AgentKind::OpenCode => paths
+            .opencode_databases()
+            .iter()
+            .find_map(|path| {
+                let title = database_title(path, "SELECT title FROM session WHERE id=?1", id)?;
+                opencode_title(&title).map(str::to_owned)
+            })
+            .or_else(|| opencode_storage_title(paths.opencode_data(), id)),
+        AgentKind::Cursor => {
+            let root = paths.home.join(".cursor/projects");
+            let store = fs::read_dir(root)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .find_map(|project| {
+                    uuid::Uuid::parse_str(id).ok()?;
+                    let path = project.path().join(id).join("store.db");
+                    database_title(&path, "SELECT value FROM meta WHERE key=?1", "name")
+                });
+            store.or_else(|| {
+                let path = paths
+                    .home
+                    .join("AppData/Roaming/Cursor/User/globalStorage/state.vscdb");
+                database_title(
+                    &path,
+                    "SELECT json_extract(value,'$.name') FROM cursorDiskKV WHERE key=?1",
+                    &format!("composerData:{id}"),
+                )
+            })
+        }
+        AgentKind::Devin => database_title(
+            &paths.home.join(".local/share/devin/cli/sessions.db"),
+            "SELECT title FROM sessions WHERE id=?1",
+            id,
+        ),
+        AgentKind::Other(provider)
+            if provider.eq_ignore_ascii_case("agy")
+                || provider.eq_ignore_ascii_case("antigravity") =>
+        {
+            database_title(
+                &paths
+                    .home
+                    .join(".gemini/antigravity-cli/conversation_summaries.db"),
+                "SELECT title FROM conversation_summaries WHERE conversation_id=?1",
+                id,
+            )
+        }
+        AgentKind::Grok => {
+            let dir = paths.home.join(".grok/sessions");
+            let direct = matches!(Path::new(id).components().next(), Some(std::path::Component::Normal(name)) if name == id.as_str())
+                .then(|| dir.join(id));
+            direct.as_deref().and_then(grok_title).or_else(|| {
+                let path =
+                    crate::scan::transcript_path("grok", id, |path| path.starts_with(&paths.home))?;
+                grok_title(path.parent()?)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn opencode_storage_title(data: &Path, id: &str) -> Option<String> {
+    if !matches!(Path::new(id).components().next(), Some(std::path::Component::Normal(name)) if name == id)
+    {
+        return None;
+    }
+    let file = format!("{id}.json");
+    fs::read_dir(data.join("storage/session"))
+        .ok()?
+        .filter_map(Result::ok)
+        .find_map(|project| {
+            let record: Value =
+                serde_json::from_reader(File::open(project.path().join(&file)).ok()?).ok()?;
+            (record["id"].as_str() == Some(id)).then_some(())?;
+            record["title"]
+                .as_str()
+                .and_then(opencode_title)
+                .map(str::to_owned)
+        })
+}
+
+fn database_title(path: &Path, query: &str, id: &str) -> Option<String> {
+    let conn = crate::scan::open_scan_db(path).ok()?;
+    let title: Option<String> = conn
+        .query_row(query, [id], |row| row.get(0))
+        .optional()
+        .ok()
+        .flatten()?;
+    title.as_deref().and_then(usable).map(str::to_owned)
+}
+
+#[derive(Default)]
+struct ClaudeLog {
+    identity: u64,
+    modified: Option<SystemTime>,
+    len: u64,
+    offset: u64,
+    title: ClaudeTitle,
+}
+
+static CLAUDE_LOGS: LazyLock<Mutex<HashMap<PathBuf, ClaudeLog>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn claude_log_title(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    let identity = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(windows)]
+    let identity = std::os::windows::fs::MetadataExt::creation_time(&meta);
+    let modified = meta.modified().ok();
+    let mut logs = CLAUDE_LOGS.lock().ok()?;
+    let log = logs.entry(path.to_owned()).or_default();
+    if log.identity != identity || meta.len() <= log.len {
+        if log.identity == identity && log.modified == modified && log.len == meta.len() {
+            return log.title.title().map(str::to_owned);
+        }
+        *log = ClaudeLog {
+            identity,
+            ..ClaudeLog::default()
+        };
+    }
+    let mut reader = BufReader::new(file);
+    reader.seek(SeekFrom::Start(log.offset)).ok()?;
+    let mut row = Vec::new();
+    while let Ok(1..) = reader.read_until(b'\n', &mut row) {
+        if !row.ends_with(b"\n") {
+            break;
+        }
+        if row.len() <= 256 * 1024
+            && std::str::from_utf8(&row).is_ok_and(|line| {
+                ["custom-title", "ai-title", "\"summary\""]
+                    .iter()
+                    .any(|kind| line.contains(kind))
+            })
+        {
+            if let Ok(value) = serde_json::from_slice::<Value>(&row) {
+                log.title.observe(&value);
+            }
+        }
+        log.offset += row.len() as u64;
+        row.clear();
+    }
+    log.len = meta.len();
+    log.modified = modified;
+    log.title.title().map(str::to_owned)
+}
+
+fn claude_desktop_title(home: &Path, id: &str) -> Option<String> {
+    let root = home.join("AppData/Roaming/Claude");
+    ["claude-code-sessions", "local-agent-mode-sessions"]
+        .iter()
+        .find_map(|store| {
+            walkdir::WalkDir::new(root.join(store))
+                .max_depth(3)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry.file_type().is_file()
+                        && entry.file_name().to_str().is_some_and(|name| {
+                            name.starts_with("local_") && name.ends_with(".json")
+                        })
+                })
+                .find_map(|entry| {
+                    let record: Value =
+                        serde_json::from_reader(File::open(entry.path()).ok()?).ok()?;
+                    (record["cliSessionId"].as_str() == Some(id)
+                        || record["sessionId"].as_str() == Some(id))
+                    .then(|| record["title"].as_str().and_then(usable).map(str::to_owned))
+                    .flatten()
+                })
+        })
+}
+
+fn grok_title(dir: &Path) -> Option<String> {
+    let summary: Value =
+        serde_json::from_reader(File::open(dir.join("summary.json")).ok()?).ok()?;
+    grok_summary_title(&summary).map(str::to_owned)
+}
+
+pub(crate) fn grok_summary_title(summary: &Value) -> Option<&str> {
+    ["/session_summary", "/info/title", "/title", "/summary"]
+        .iter()
+        .find_map(|key| summary.pointer(key)?.as_str().and_then(usable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_custom_title_wins_over_later_automatic_and_summary_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thread.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"custom-title\",\"customTitle\":\"自分で付けた題\"}\n",
+                "{\"type\":\"ai-title\",\"aiTitle\":\"自動タイトル\"}\n",
+                "{\"type\":\"summary\",\"summary\":\"概要\"}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(claude_log_title(&path).as_deref(), Some("自分で付けた題"));
+    }
+
+    #[test]
+    fn codex_index_uses_the_last_name_and_sees_appends() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session_index.jsonl");
+        fs::write(&path, "{\"id\":\"abc\",\"thread_name\":\"最初の名前\"}\n").unwrap();
+        assert_eq!(
+            codex_title(dir.path(), "abc").as_deref(),
+            Some("最初の名前")
+        );
+        writeln!(
+            fs::OpenOptions::new().append(true).open(path).unwrap(),
+            "{}",
+            serde_json::json!({"id":"abc","thread_name":"更新した名前"})
+        )
+        .unwrap();
+        assert_eq!(
+            codex_title(dir.path(), "abc").as_deref(),
+            Some("更新した名前")
+        );
+    }
+
+    #[test]
+    fn opencode_default_date_is_not_a_provider_title() {
+        assert_eq!(
+            opencode_title("New session - 2026-11-30T10:30:00.000Z"),
+            None
+        );
+        assert_eq!(
+            opencode_title("Child session - 2026-11-30T10:30:00.000Z"),
+            None
+        );
+        assert_eq!(opencode_title("Rust修正"), Some("Rust修正"));
+    }
+}

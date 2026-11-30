@@ -62,6 +62,8 @@ pub struct ThreadMeta {
     pub permission_mode: Option<crate::session::PermissionMode>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default_title")]
+    pub generated_title: crate::titles::Cached,
     /// pin された並び。小さいほど先。
     #[serde(default)]
     pub pin: Option<u32>,
@@ -87,6 +89,7 @@ impl Default for ThreadMeta {
         Self {
             permission_mode: None,
             title: None,
+            generated_title: Default::default(),
             pin: None,
             order: None,
             placement: Placement::Active,
@@ -122,6 +125,29 @@ impl Default for MetaStore {
 }
 
 impl MetaStore {
+    pub fn begin_title(&mut self, key: ThreadKey, stage: crate::titles::Stage, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if meta.title.is_some() || is_deleted(Some(meta)) || meta.generated_title.attempted == Some(stage) {
+                return false;
+            }
+            meta.generated_title.attempted = Some(stage);
+            true
+        })
+    }
+
+    pub fn finish_title(&mut self, key: ThreadKey, title: String, explicit: bool, now: Timestamp) -> Undo {
+        self.edit(key, now, |meta| {
+            if meta.title.is_some() || is_deleted(Some(meta)) {
+                return false;
+            }
+            meta.generated_title.title = Some(title);
+            if explicit {
+                meta.generated_title.attempted = Some(crate::titles::Stage::Refined);
+            }
+            true
+        })
+    }
+
     pub fn set_title(&mut self, key: ThreadKey, title: &str, now: Timestamp) -> Undo {
         let title = normalize_title(title);
         self.edit(key, now, |meta| {
@@ -395,10 +421,15 @@ impl MetaStore {
     }
 }
 
+fn is_default_title(title: &crate::titles::Cached) -> bool {
+    title == &crate::titles::Cached::default()
+}
+
 /// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
 fn blank(meta: &ThreadMeta) -> bool {
     meta.permission_mode.is_none()
         && meta.title.is_none()
+        && is_default_title(&meta.generated_title)
         && meta.pin.is_none()
         && meta.order.is_none()
         && meta.placement == Placement::Active
@@ -779,6 +810,7 @@ mod tests {
             id: SessionId(id.into()),
             agent,
             title: None,
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,

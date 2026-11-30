@@ -318,7 +318,7 @@ pub fn write_layer(
                 "worktree" | "auto_worktree" => {
                     features.auto_worktree = value.unwrap_or(false);
                 }
-                "title" | "auto_title" => features.auto_title = value.unwrap_or(false),
+                "title" | "auto_title" => features.auto_title = value.unwrap_or(true),
                 "pr" | "auto_pr_link" => features.auto_pr_link = value.unwrap_or(false),
                 "suggest" | "suggest_prompts" => features.suggest_prompts = value.unwrap_or(false),
                 "settle" | "auto_settle" => features.auto_settle = value.unwrap_or(true),
@@ -463,11 +463,11 @@ mod tests {
         let cwd = home.path.join("proj");
         fs::create_dir_all(&cwd).unwrap();
         let resolved = toggle(&home.path, Some(&cwd), "title").unwrap();
-        assert!(resolved.auto_title.value);
+        assert!(!resolved.auto_title.value);
         assert_eq!(resolved.auto_title.source, Layer::Project);
-        assert_eq!(load_patch(&project_path(&cwd)).auto_title, Some(true));
+        assert_eq!(load_patch(&project_path(&cwd)).auto_title, Some(false));
         // ユーザー層は既定のまま
-        assert!(!plugins::load_config(&home.path).features.auto_title);
+        assert!(plugins::load_config(&home.path).features.auto_title);
         clear_env();
     }
 
@@ -477,9 +477,9 @@ mod tests {
         let home = TempHome::new();
         clear_env();
         let resolved = toggle(&home.path, None, "title").unwrap();
-        assert!(resolved.auto_title.value);
+        assert!(!resolved.auto_title.value);
         assert_eq!(resolved.auto_title.source, Layer::User);
-        assert!(plugins::load_config(&home.path).features.auto_title);
+        assert!(!plugins::load_config(&home.path).features.auto_title);
         clear_env();
     }
 

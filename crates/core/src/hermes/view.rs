@@ -408,6 +408,7 @@ impl Detail {
             id: SessionId(self.id.clone()),
             agent: AgentKind::Other("Hermes".into()),
             title: row.map(|row| row.title.clone()),
+            title_from_provider: false,
             cwd: None,
             location: None,
             git: None,
