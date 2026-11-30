@@ -137,7 +137,7 @@ fn apply_change(
                 kind,
                 text,
                 (*phase, *exit_code, *outcome),
-                order,
+                (order, event.at_ms),
             );
         }
         Change::Delta(slot) => {

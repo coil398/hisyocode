@@ -180,6 +180,7 @@ mod tests {
                 text: "[docs](https://example.org/a_(b)) と http://localhost:5173。".into(),
             },
             TurnItem::Command {
+                context: Default::default(),
                 command: "server --port 5173".into(),
                 output: Some("Ready at http://localhost:5173\n`http://[::1]:8000`".into()),
                 exit_code: Some(0),
@@ -211,12 +212,14 @@ mod tests {
                 deletions: None,
             },
             TurnItem::Command {
+                context: Default::default(),
                 command: "apply_patch <<'PATCH'\n*** Add File: with space.txt\nPATCH".into(),
                 exit_code: Some(0),
                 end: CommandEnd::Succeeded,
                 output: None,
             },
             TurnItem::Command {
+                context: Default::default(),
                 command: "apply_patch\n*** Add File: rejected.txt".into(),
                 exit_code: Some(1),
                 end: CommandEnd::Failed,

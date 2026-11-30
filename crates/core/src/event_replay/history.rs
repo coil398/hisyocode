@@ -14,6 +14,7 @@ pub struct TurnStub {
     pub usage_limited: bool,
     pub reports: Vec<crate::subagents::Report>,
     pub hook_items: Option<std::sync::Arc<[TurnItem]>>,
+    shell_calls: Vec<crate::subagents::external::Call>,
     user_message: bool,
     attachment: Option<std::path::PathBuf>,
     timed_out: bool,
@@ -450,6 +451,7 @@ impl History {
                     usage_limited,
                     reports,
                     hook_items: (!hook_items.is_empty()).then(|| hook_items.into()),
+                    shell_calls: crate::subagents::external::Call::in_turn(turn).collect(),
                     user_message,
                     attachment,
                     timed_out,
@@ -459,6 +461,15 @@ impl History {
             turn.items = Vec::new();
             turn.tool_updates.clear();
         }
+    }
+
+    pub fn shell_calls(&self) -> Vec<crate::subagents::external::Call> {
+        self.replay.session.turns.iter().enumerate().flat_map(|(pos, turn)| {
+            self.stubs.get(&pos).map_or_else(
+                || crate::subagents::external::Call::in_turn(turn).collect(),
+                |stub| stub.shell_calls.clone(),
+            )
+        }).collect()
     }
 
     /// Project the fields needed to list or reconnect a thread.
@@ -587,11 +598,13 @@ fn tool_preview(item: &TurnItem) -> TurnItem {
     match item {
         TurnItem::Command {
             command,
+            context,
             exit_code,
             end,
             ..
         } => TurnItem::Command {
             command: command.clone(),
+            context: context.clone(),
             exit_code: *exit_code,
             end: *end,
             output: None,
@@ -816,6 +829,38 @@ mod tests {
                 event,
             })
             .collect()
+    }
+
+    #[test]
+    fn archived_shell_calls_receive_late_output() {
+        let (_home, path, mut history) = fixture();
+        let records = [
+            AgentEvent::TurnStarted { turn_id: "turn".into() },
+            AgentEvent::Item {
+                turn_id: "turn".into(), item_id: "shell".into(),
+                phase: ItemPhase::Started, kind: ItemKind::CommandIn { cwd: "/project".into() },
+                text: "codex exec 'one task'".into(), exit_code: None, outcome: None,
+            },
+            AgentEvent::TurnCompleted { turn_id: "turn".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::Delta {
+                turn_id: "turn".into(), item_id: "shell".into(), stream: DeltaStream::CommandOutput,
+                text: "thread id: 019d9ae1-9afe-7d92-8d3d-9d372536083a".into(),
+            },
+        ].into_iter().enumerate().map(|(i, event)| ThreadEvent {
+            thread_id: ThreadId(ID.into()), seq: i as u64 + 1, at_ms: i as u64 + 1, event,
+        }).collect::<Vec<_>>();
+        append(&path, &records[..3]);
+        history.refresh().unwrap();
+        let before = history.shell_calls();
+        assert!(history.stubs.contains_key(&0));
+        assert_eq!(before.len(), 1);
+        append(&path, &records[3..]);
+        history.refresh().unwrap();
+        let after = history.shell_calls();
+        assert_eq!(after.len(), 1);
+        assert_ne!(after, before);
+        assert_eq!(expanded(&history, &path).turns.iter().flat_map(crate::subagents::external::Call::in_turn)
+            .collect::<Vec<_>>(), after);
     }
 
     fn expanded(history: &History, path: &Path) -> Session {

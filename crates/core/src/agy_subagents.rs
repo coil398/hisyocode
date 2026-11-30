@@ -414,7 +414,7 @@ struct Step {
     created_at: Option<String>,
     content: Option<String>,
     model: Option<String>,
-    tool_calls: Option<Vec<ToolCall>>,
+    tool_calls: Option<Vec<ParentToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -428,12 +428,34 @@ struct UsageFields {
     cache_read_tokens: Option<u64>,
 }
 
-#[derive(Deserialize)]
-struct ToolCall {
-    name: String,
+pub(super) fn read_shell_session(agent: &crate::scan::Agent, session: &mut crate::session::Session) {
+    let Some(root) = Path::new(&agent.path).parent().and_then(Path::parent) else { return };
+    let Ok(id) = Uuid::parse_str(&agent.session_id) else { return };
+    let path = root.join("brain").join(id.to_string()).join(".system_generated/logs/transcript.jsonl");
+    let Ok(file) = File::open(path) else { return };
+    let Ok(transcript) = read_transcript_impl(file, false, true) else { return };
+    session.model.model = transcript.model;
+    session.updated_at = session.updated_at.max(transcript.updated_at);
+    if let Some(turn) = session.turns.last_mut() {
+        turn.items = transcript.items;
+        let mut usage = TokenUsage::default();
+        for step in &transcript.usage {
+            usage.add(&step.tokens);
+        }
+        if usage != TokenUsage::default() {
+            session.usage = usage.clone();
+            if transcript.usage.iter().all(|step| step.model == session.model.model) {
+                turn.usage = Some(usage);
+            }
+        }
+    }
 }
 
 fn read_transcript(file: File, usage_only: bool) -> io::Result<Transcript> {
+    read_transcript_impl(file, usage_only, false)
+}
+
+fn read_transcript_impl(file: File, usage_only: bool, shell_session: bool) -> io::Result<Transcript> {
     let mut out = Transcript::default();
     let mut saw_system = false;
     let mut saw_planner = false;
@@ -447,6 +469,9 @@ fn read_transcript(file: File, usage_only: bool) -> io::Result<Transcript> {
             }
             line.clear();
             continue;
+        }
+        if shell_session {
+            out.usage.extend(parse_usage(&line));
         }
         let parsed = serde_json::from_slice::<Step>(&line);
         line.clear();
@@ -464,6 +489,9 @@ fn read_transcript(file: File, usage_only: bool) -> io::Result<Transcript> {
                 out.task = content.to_owned();
                 saw_system = true;
             }
+            "USER_INPUT" if shell_session && !content.is_empty() => {
+                out.items.push(TurnItem::UserMessage { text: content.to_owned() });
+            }
             "PLANNER_RESPONSE" => {
                 if !saw_planner {
                     out.model = step.model;
@@ -478,7 +506,22 @@ fn read_transcript(file: File, usage_only: bool) -> io::Result<Transcript> {
                     step.tool_calls
                         .into_iter()
                         .flatten()
-                        .map(|call| TurnItem::OtherTool { name: call.name }),
+                        .map(|call| {
+                            if shell_session && call.name == "run_command" {
+                                let args = call.args.as_ref().or(call.arguments.as_ref());
+                                if let Some(command) = args.and_then(|args| args.get("CommandLine")).and_then(decode_arg_str) {
+                                    return TurnItem::Command {
+                                        command,
+                                        context: crate::session::CommandContext {
+                                            started_at: at,
+                                            cwd: args.and_then(|args| args.get("Cwd")).and_then(decode_arg_str).map(PathBuf::from),
+                                        },
+                                        exit_code: None, output: None, end: Default::default(),
+                                    };
+                                }
+                            }
+                            TurnItem::OtherTool { name: call.name }
+                        }),
                 );
             }
             _ => {}

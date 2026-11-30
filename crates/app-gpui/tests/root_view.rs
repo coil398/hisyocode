@@ -211,6 +211,7 @@ fn session_detail_shows_tools_plan_and_error(cx: &mut TestAppContext) {
                 text: "直して".into(),
             },
             TurnItem::Command {
+                context: Default::default(),
                 command: "ls -la".into(),
                 exit_code: Some(0),
                 output: Some("ok".into()),

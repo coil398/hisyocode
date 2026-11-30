@@ -1298,7 +1298,10 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
     let title = update.get("title").and_then(Value::as_str).unwrap_or("");
     let status = update.get("status").and_then(Value::as_str).unwrap_or("");
     let kind = match tool_kind {
-        "execute" => ItemKind::Command,
+        "execute" => ItemKind::command(
+            ["/rawInput/workdir", "/rawInput/cwd"]
+                .into_iter().find_map(|key| update.pointer(key).and_then(Value::as_str)),
+        ),
         "edit" | "delete" | "move" => ItemKind::FileChange,
         "read" => ItemKind::FileRead,
         "think" => ItemKind::Reasoning,

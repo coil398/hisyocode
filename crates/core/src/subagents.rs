@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[path = "agy_subagents.rs"]
 pub mod agy;
 
+pub mod external;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {

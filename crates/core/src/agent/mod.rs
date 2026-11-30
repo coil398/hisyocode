@@ -202,6 +202,7 @@ pub enum ItemKind {
     AgentMessage,
     Reasoning,
     Command,
+    CommandIn { cwd: std::path::PathBuf },
     FileChange,
     FileRead,
     ToolCall,
@@ -217,6 +218,14 @@ pub enum ItemKind {
     HookContext { event: String },
     Plan,
     Other { name: String },
+}
+
+impl ItemKind {
+    fn command(cwd: Option<&str>) -> Self {
+        cwd.filter(|cwd| !cwd.is_empty()).map_or(Self::Command, |cwd| {
+            Self::CommandIn { cwd: cwd.strip_prefix("file://").unwrap_or(cwd).into() }
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -2302,6 +2302,9 @@ impl RootView {
     }
 
     fn send_composer_inner(&mut self, open_new: bool) -> Result<(), String> {
+        if self.showing_external_thread() {
+            return Err("この会話には送信できない".into());
+        }
         if let Some(key) = self.selected_key().filter(|key| self.fresh_launch_failed(key)) {
             return self.retry_local_fresh(key, open_new);
         }
@@ -7753,6 +7756,7 @@ impl Render for RootView {
         self.sync_artifacts(cx);
         self.sync_browser_ports(cx);
         self.sync_agy_subagents(cx);
+        self.sync_shell_subagents(cx);
         self.sync_session_hooks(cx);
         self.sync_session_prompts(cx);
         self.sync_github(cx);
@@ -8006,7 +8010,7 @@ impl Render for RootView {
                                         })
                                         .when(!web_full, |chat| chat.child(self.render_project_terminal(window, cx)))
                                 })
-                                .when(!self.displaying_web_plugin(), |area| {
+                                .when(!self.displaying_web_plugin() && !self.showing_external_thread(), |area| {
                                     area.child(composer_column().relative().min_h_0()
                                         .children(composer_popups)
                                         .child(div().id("composer-dock").flex().flex_col().min_h_0().overflow_y_scroll()
@@ -8369,6 +8373,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.sync_project_git(cx);
                 root.sync_browser_ports(cx);
                 root.sync_agy_subagents(cx);
+                root.sync_shell_subagents(cx);
                 root.sync_github(cx);
                 root.refresh_schedule_background(cx);
                 root.refresh_pr_watches(ticks, cx);
@@ -8597,6 +8602,7 @@ mod tests {
             row.turns[0].items.extend([
                 TurnItem::FileChange { path: "src/main.rs".into(), additions: Some(1), deletions: None },
                 TurnItem::Command {
+                    context: Default::default(),
                     command: "cargo check".into(), exit_code: None, output: None, end: Default::default(),
                 },
             ]);
@@ -9999,6 +10005,7 @@ mod tests {
             row.turns[0].items.extend([
                 TurnItem::OtherTool { name: "Read".into() },
                 TurnItem::Command {
+                    context: Default::default(),
                     command: "echo hello\necho again".into(),
                     exit_code: Some(0),
                     output: Some("hello\nagain\n".into()),
@@ -10165,6 +10172,7 @@ mod tests {
             }));
             row.turns[0].items.push(TurnItem::Reasoning { text: "古い検索対象".into() });
             row.turns[0].items.extend((0..4).map(|index| TurnItem::Command {
+                context: Default::default(),
                 command: format!("echo {index}"),
                 exit_code: Some(0),
                 output: Some("結果\n".repeat(4)),

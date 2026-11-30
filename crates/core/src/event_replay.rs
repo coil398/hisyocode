@@ -867,7 +867,7 @@ impl ReplayState {
                         .map(Vec::as_slice);
                     let text = strip_reasoning_prefix(turn, text, prefix);
                     let slot = item_slot(turn, items, item_id, pos);
-                    apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), index);
+                    apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), (index, ev.at_ms));
                     if matches!(kind, ItemKind::UserMessage) {
                         if let Some(id) = item_id.strip_prefix(crate::agent::SEND_ITEM_PREFIX) {
                             turn.user_message_sends.insert(slot, id.to_owned());
@@ -1195,7 +1195,7 @@ fn replayed_claude_item(
 }
 
 fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
-    update: (ItemPhase, Option<i32>, Option<ItemOutcome>), index: usize,
+    update: (ItemPhase, Option<i32>, Option<ItemOutcome>), (index, at): (usize, Timestamp),
 ) {
     let (phase, exit_code, outcome) = update;
     if let Some(item) = turn.items.get_mut(slot) {
@@ -1203,10 +1203,18 @@ fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
     } else {
         turn.items.push(new_item(kind, text, phase, exit_code, outcome));
     }
+    if let TurnItem::Command { context, .. } = &mut turn.items[slot] {
+        if phase != ItemPhase::Completed && matches!(kind, ItemKind::Command | ItemKind::CommandIn { .. }) {
+            context.started_at.get_or_insert(at);
+        }
+        if let ItemKind::CommandIn { cwd } = kind {
+            context.cwd = Some(cwd.clone());
+        }
+    }
     if crate::tool_view::is_tool(&turn.items[slot]) {
         let operation = match kind {
             ItemKind::FileRead => Some(ToolOperation::Read),
-            ItemKind::Command | ItemKind::FileChange => None,
+            ItemKind::Command | ItemKind::CommandIn { .. } | ItemKind::FileChange => None,
             _ => turn.tool_updates.get(&slot).and_then(|update| update.operation),
         };
         turn.tool_updates.insert(slot, ToolUpdate {
@@ -1318,7 +1326,8 @@ fn new_item(
         ItemKind::UserMessage => TurnItem::UserMessage { text: text.to_string() },
         ItemKind::AgentMessage => TurnItem::AssistantMessage { text: text.to_string() },
         ItemKind::Reasoning => TurnItem::Reasoning { text: text.to_string() },
-        ItemKind::Command => TurnItem::Command {
+        ItemKind::Command | ItemKind::CommandIn { .. } => TurnItem::Command {
+            context: Default::default(),
             command: text.to_string(),
             exit_code,
             output: None,
@@ -1402,11 +1411,11 @@ fn update_item(
                 *dest = text.to_string();
             }
         }
-        TurnItem::Command { command, exit_code, end, output } => {
+        TurnItem::Command { command, exit_code, end, output, .. } => {
             if matches!(kind, ItemKind::Other { name } if name == "tool_result") && !text.is_empty() {
                 *output = Some(text.to_owned());
             }
-            if matches!(kind, ItemKind::Command) && !text.is_empty() {
+            if matches!(kind, ItemKind::Command | ItemKind::CommandIn { .. }) && !text.is_empty() {
                 *command = text.to_string();
             }
             if next_exit.is_some() {
@@ -1429,7 +1438,7 @@ fn update_item(
             }
         }
         TurnItem::OtherTool { name } => {
-            if matches!(kind, ItemKind::Command | ItemKind::FileChange) {
+            if matches!(kind, ItemKind::Command | ItemKind::CommandIn { .. } | ItemKind::FileChange) {
                 *item = new_item(kind, text, phase, next_exit, outcome);
             } else if !text.is_empty() && !matches!(kind, ItemKind::Other { name } if name == "tool_result") {
                 *name = text.to_string();
@@ -1448,6 +1457,7 @@ fn apply_delta_content(turn: &mut Turn, slot: usize, stream: DeltaStream, text: 
             DeltaStream::UserMessage => TurnItem::UserMessage { text: String::new() },
             DeltaStream::Reasoning => TurnItem::Reasoning { text: String::new() },
             DeltaStream::CommandOutput => TurnItem::Command {
+                context: Default::default(),
                 command: String::new(),
                 exit_code: None,
                 output: Some(String::new()),

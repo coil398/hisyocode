@@ -75,6 +75,7 @@ pub struct SessionList {
     pub selected: Option<usize>,
     indices: HashMap<ThreadKey, usize>,
     pub(crate) reconnectable: BTreeSet<ThreadKey>,
+    opened_external: BTreeSet<ThreadKey>,
     detail: Option<(usize, Arc<Session>)>,
     pub(crate) detail_revision: u64,
     pub(super) sidebar_revision: u64,
@@ -86,7 +87,7 @@ impl SessionList {
         for (index, session) in sessions.iter().enumerate() {
             indices.entry(ThreadKey::of(session)).or_insert(index);
         }
-        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None, detail_revision: 0, sidebar_revision: 0 }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), opened_external: BTreeSet::new(), detail: None, detail_revision: 0, sidebar_revision: 0 }
     }
 
     pub fn select(&mut self, index: usize) {
@@ -146,6 +147,30 @@ impl SessionList {
         self.sidebar_revision += 1;
         self.indices.entry(ThreadKey::of(&session)).or_insert(self.sessions.len());
         self.sessions.push(session);
+    }
+
+    pub(super) fn open_external(&mut self, session: Session) -> ThreadKey {
+        let key = ThreadKey::of(&session);
+        if self.index_of(&key).is_none() || self.opened_external.contains(&key) {
+            self.upsert_provisional(&key, session);
+            self.opened_external.insert(key.clone());
+        }
+        key
+    }
+
+    pub(super) fn is_opened_external(&self, key: &ThreadKey) -> bool {
+        self.opened_external.contains(key)
+    }
+
+    pub(super) fn carry_opened_external(&mut self, old: &mut Self) {
+        for key in std::mem::take(&mut old.opened_external) {
+            if self.index_of(&key).is_none() {
+                if let Some(index) = old.index_of(&key) {
+                    self.push(old.sessions[index].clone());
+                    self.opened_external.insert(key);
+                }
+            }
+        }
     }
 
     pub(super) fn upsert_provisional(&mut self, key: &ThreadKey, session: Session) -> bool {
@@ -1419,6 +1444,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
             exit_code,
             output,
             end,
+            ..
         } => Some(command_text(command, *exit_code, output, *end)),
         TurnItem::FileChange {
             path,
@@ -1785,6 +1811,10 @@ pub(crate) fn rollup_status(
 pub(crate) const STATUS_SLOT: gpui::Rems = crate::theme::text_units(54.);
 
 pub(crate) fn status_badge(status: RowStatus, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
+    status_badge_label(status, status.label(), theme)
+}
+
+pub(crate) fn status_badge_label(status: RowStatus, label: &'static str, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
     div()
         .id("status-badge")
         .debug_selector(|| "status-badge".into())
@@ -1795,7 +1825,7 @@ pub(crate) fn status_badge(status: RowStatus, theme: crate::theme::Theme) -> gpu
         .text_size(crate::theme::TEXT_MICRO)
         .text_color(rgb(theme.fg[1]))
         .child(crate::theme::dot(theme.status_bar(status.tone())))
-        .child(crate::theme::single_line(status.label()).id("status-label")
+        .child(crate::theme::single_line(label).id("status-label")
             .debug_selector(|| "status-label".into()))
         .when_some(status.reason(), |badge, reason| badge.tooltip(crate::theme::tooltip(reason)))
 }
@@ -2118,6 +2148,7 @@ mod tool_filter_tests {
     fn only_unfinished_commands_in_a_running_turn_are_running() {
         use hisyocode_core::session::CommandEnd;
         let command = |exit_code, end| TurnItem::Command {
+            context: Default::default(),
             command: "git diff".into(),
             exit_code,
             output: Some("output".into()),

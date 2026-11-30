@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::session::{ErrorClass, PlanStep, PlanStepStatus, ReasoningEffort, TokenUsage, TurnItem};
+use crate::session::{CommandContext, ErrorClass, PlanStep, PlanStepStatus, ReasoningEffort, TokenUsage, TurnItem};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -559,10 +559,11 @@ impl GrokBuild {
             at,
             TurnItem::Command {
                 command,
+                context: command_context(at, update.get("rawInput")),
                 exit_code: None,
                 output: None,
-            end: crate::session::CommandEnd::Unspecified,
-        },
+                end: crate::session::CommandEnd::Unspecified,
+            },
         ));
         self.fill_command(marker_idx, item_idx, update);
         if !id.is_empty() {
@@ -831,7 +832,7 @@ pub fn collect() -> Vec<Agent> {
     let status_paths = status_roots.iter().map(|root| root.path.clone()).collect();
     let mut claude = ClaudeStatuses::new(now);
     claude.refresh(&status_roots, &status_paths, &HashSet::new(), now, claude_proc_root);
-    ScanSnapshot::default().collect_locked(&roots, &changed, budget, &claude)
+    ScanSnapshot::default().collect_locked(&roots, &changed, budget, &claude, false)
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -991,7 +992,14 @@ impl ScanSnapshot {
     ) -> Vec<Agent> {
         // 監視の差分は他の走査の一覧で代用できない。共有キャッシュが空くまで待つ。
         let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
-        self.collect_locked(roots, changed, budget, claude)
+        self.collect_locked(roots, changed, budget, claude, false)
+    }
+
+    pub(crate) fn external_sessions(
+        &mut self, roots: &[ScanRoot], changed: &HashSet<PathBuf>, claude: &ClaudeStatuses,
+    ) -> Vec<Agent> {
+        let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
+        self.collect_locked(roots, changed, usize::MAX, claude, true)
     }
 
     fn collect_locked(
@@ -1000,6 +1008,7 @@ impl ScanSnapshot {
         changed: &HashSet<PathBuf>,
         mut budget: usize,
         claude: &ClaudeStatuses,
+        include_idle: bool,
     ) -> Vec<Agent> {
         let now = now_ms();
         let previous = self.scanned.len();
@@ -1022,13 +1031,13 @@ impl ScanSnapshot {
                     }
                 }
             }
-            self.relink(roots);
+            self.relink(roots, include_idle);
         } else {
             for agent in &mut self.linked {
                 touch_status(agent, now);
             }
         }
-        let agents = self.linked.iter().cloned().map(|mut agent| {
+        let agents: Vec<_> = self.linked.iter().cloned().map(|mut agent| {
             if let Some((dir, id)) = self.claude_sources.get(&agent.path) {
                 if let Some(status) = claude.status(dir, id) {
                     apply_claude_status(&mut agent, status);
@@ -1036,6 +1045,9 @@ impl ScanSnapshot {
             }
             agent
         }).collect();
+        if include_idle {
+            return agents;
+        }
         let agents = prune_idle(agents, now);
         if let Ok(mut cache) = cache().lock() {
             cache.last = agents.clone();
@@ -1043,7 +1055,7 @@ impl ScanSnapshot {
         agents
     }
 
-    fn relink(&mut self, roots: &[ScanRoot]) {
+    fn relink(&mut self, roots: &[ScanRoot], external: bool) {
         let mut agents = Vec::new();
         let mut seen_files = HashSet::new();
         let mut seen_dbs = HashSet::new();
@@ -1068,7 +1080,8 @@ impl ScanSnapshot {
         // ヒットと新規パースの並びに依存せず、毎回同じ順で全ルートを突き合わせる。
         agents.sort_by(|a, b| a.path.cmp(&b.path).then(a.runtime.cmp(&b.runtime)));
         link_continuations(&mut agents);
-        self.linked = link_parents(dedupe(agents));
+        let agents = dedupe(agents);
+        self.linked = if external { agents } else { link_parents(agents) };
         for agent in &mut self.linked {
             if agent.touching.is_empty() {
                 if let Some(file) = agent.files.last() {
@@ -1383,6 +1396,14 @@ pub fn detail(id: &str) -> Option<Agent> {
         }
     }
     Some(agent)
+}
+
+pub(crate) fn read_transcript(path: &Path, runtime: &str) -> Option<Agent> {
+    if runtime == "agy" && path.extension().is_some_and(|ext| ext == "db") {
+        return agy_scan::transcript_agent(path);
+    }
+    let mtime = path.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    parse_path(path, runtime, mtime)
 }
 
 fn parse_path(p: &Path, runtime: &str, mtime: u128) -> Option<Agent> {
@@ -2387,7 +2408,7 @@ fn link_key(s: &Agent) -> String {
         .unwrap_or_else(|| s.runtime.clone())
 }
 
-fn is_spawned_sub(s: &Agent) -> bool {
+pub(crate) fn is_spawned_sub(s: &Agent) -> bool {
     spawned_sub(&s.agent_kind, &s.model, &s.runtime)
 }
 
@@ -3944,7 +3965,7 @@ fn opencode_detail(s: &mut Agent) {
                     text: clip(&format!("{tool} {input}").trim().to_string(), 800),
                     role: "tool".into(),
                 });
-                if let Some(item) = opencode_shell_command(&pv) {
+                if let Some(item) = opencode_shell_command(&pv, at) {
                     s.opencode.items.push((at, item));
                 }
                 if let Some(item) = opencode_file_change(&pv) {
@@ -4208,7 +4229,7 @@ fn opencode_error_text(value: &Value) -> Option<String> {
     })
 }
 
-fn opencode_shell_command(part: &Value) -> Option<TurnItem> {
+fn opencode_shell_command(part: &Value, at: u64) -> Option<TurnItem> {
     let tool = part.get("tool").and_then(|x| x.as_str()).unwrap_or("");
     let name = part.get("name").and_then(|x| x.as_str()).unwrap_or("");
     if !opencode_shell_id(tool) && !opencode_shell_id(name) {
@@ -4231,6 +4252,10 @@ fn opencode_shell_command(part: &Value) -> Option<TurnItem> {
     };
     Some(TurnItem::Command {
         command: command.to_string(),
+        context: command_context(
+            parse_time(part.pointer("/state/time/start")).unwrap_or(at),
+            part.pointer("/state/input"),
+        ),
         exit_code,
         output: state.and_then(opencode_output),
         end,
@@ -4778,12 +4803,14 @@ impl CodexBuild {
 
     fn note_shell(&mut self, payload: &Value, at: u64) {
         let call_id = call_id_of(payload);
-        let command = command_text(&arg_value(payload));
+        let args = arg_value(payload);
+        let command = command_text(&args);
+        let context = command_context(at, Some(&args));
         if let Some(idx) = self.command_index(&call_id) {
-            self.fill_command(idx, command, None, None, crate::session::CommandEnd::Unspecified);
+            self.fill_command(idx, context.cwd, command, None, None, crate::session::CommandEnd::Unspecified);
             return;
         }
-        self.push_command(call_id, at, command, None, None, crate::session::CommandEnd::Unspecified);
+        self.push_command(call_id, (at, context), command, None, None, crate::session::CommandEnd::Unspecified);
     }
 
     fn note_exec_end(&mut self, payload: &Value, at: u64) {
@@ -4797,11 +4824,13 @@ impl CodexBuild {
             Some("declined" | "rejected") => crate::session::CommandEnd::Rejected,
             _ => crate::session::CommandEnd::Finished,
         };
+        let mut context = command_context(at, Some(payload));
+        context.started_at = parse_time(payload.get("started_at"));
         if let Some(idx) = self.command_index(&call_id) {
-            self.fill_command(idx, command, exit_code, output, end);
+            self.fill_command(idx, context.cwd, command, exit_code, output, end);
             return;
         }
-        self.push_command(call_id, at, command, exit_code, output, end);
+        self.push_command(call_id, (at, context), command, exit_code, output, end);
     }
 
     fn note_plan(&mut self, payload: &Value, at: u64) {
@@ -4821,12 +4850,13 @@ impl CodexBuild {
         self.store_patch(call_id_of(payload), at, patch_items(payload));
     }
 
-    fn push_command(&mut self, call_id: String, at: u64, command: String, exit_code: Option<i32>, output: Option<String>, end: crate::session::CommandEnd) {
+    fn push_command(&mut self, call_id: String, (at, context): (u64, CommandContext), command: String, exit_code: Option<i32>, output: Option<String>, end: crate::session::CommandEnd) {
         let idx = self.trace.extras.len();
         self.trace.extras.push((
             at,
             TurnItem::Command {
                 command,
+                context,
                 exit_code,
                 output,
                 end,
@@ -4837,12 +4867,13 @@ impl CodexBuild {
         }
     }
 
-    fn fill_command(&mut self, idx: usize, command: String, exit_code: Option<i32>, output: Option<String>, end: crate::session::CommandEnd) {
+    fn fill_command(&mut self, idx: usize, cwd: Option<PathBuf>, command: String, exit_code: Option<i32>, output: Option<String>, end: crate::session::CommandEnd) {
         let Some((_, item)) = self.trace.extras.get_mut(idx) else {
             return;
         };
         let TurnItem::Command {
             command: slot,
+            context,
             exit_code: exit_slot,
             output: out_slot,
             end: end_slot,
@@ -4852,6 +4883,9 @@ impl CodexBuild {
         };
         if slot.is_empty() && !command.is_empty() {
             *slot = command;
+        }
+        if context.cwd.is_none() {
+            context.cwd = cwd;
         }
         if exit_slot.is_none() {
             *exit_slot = exit_code;
@@ -5064,7 +5098,7 @@ impl ClaudeBuild {
         let role = v.pointer("/message/role").and_then(|x| x.as_str()).unwrap_or("");
         if kind == "assistant" || role == "assistant" {
             for block in blocks {
-                self.note_bash_use(block, at);
+                self.note_bash_use(block, at, v.get("cwd").and_then(Value::as_str));
                 self.note_file_use(block, at);
                 self.note_plan_use(block, at);
             }
@@ -5158,7 +5192,7 @@ impl ClaudeBuild {
         self.trace.effort = Some(parse_effort(raw));
     }
 
-    fn note_bash_use(&mut self, block: &Value, at: u64) {
+    fn note_bash_use(&mut self, block: &Value, at: u64, cwd: Option<&str>) {
         if block.get("type").and_then(|x| x.as_str()) != Some("tool_use") {
             return;
         }
@@ -5174,10 +5208,11 @@ impl ClaudeBuild {
             at,
             TurnItem::Command {
                 command,
+                context: CommandContext { started_at: Some(at), cwd: cwd.map(PathBuf::from) },
                 exit_code: None,
                 output: None,
-            end: crate::session::CommandEnd::Unspecified,
-        },
+                end: crate::session::CommandEnd::Unspecified,
+            },
         );
     }
 
@@ -5560,11 +5595,27 @@ fn arg_value(payload: &Value) -> Value {
     }
 }
 
+fn command_context(at: u64, args: Option<&Value>) -> CommandContext {
+    CommandContext {
+        started_at: (at != 0).then_some(at),
+        cwd: args.and_then(|args| args.get("workdir").or_else(|| args.get("cwd")))
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.is_empty())
+            .map(|cwd| PathBuf::from(cwd.strip_prefix("file://").unwrap_or(cwd))),
+    }
+}
+
 fn command_text(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         return text.trim().to_string();
     }
-    join_cmd(value.get("command").or(value.get("cmd")))
+    let command = value.get("command").or(value.get("cmd"));
+    if let Some(args) = command.and_then(Value::as_array) {
+        if let Ok(command) = shlex::try_join(args.iter().filter_map(Value::as_str)) {
+            return command;
+        }
+    }
+    join_cmd(command)
 }
 
 fn exit_code_of(payload: &Value) -> Option<i32> {
@@ -7271,7 +7322,7 @@ fn parse_loose_json(raw: &str, path: &Path, runtime: &str, modified: u128, now: 
     })
 }
 
-fn parse_time(v: Option<&Value>) -> Option<u64> {
+pub(crate) fn parse_time(v: Option<&Value>) -> Option<u64> {
     let v = v?;
     if let Some(n) = v.as_u64() {
         return Some(if n < 1_000_000_000_000 { n * 1000 } else { n });

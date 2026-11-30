@@ -140,6 +140,8 @@ pub enum TurnItem {
     Reasoning { text: String },
     Command {
         command: String,
+        #[serde(default, flatten)]
+        context: CommandContext,
         exit_code: Option<i32>,
         output: Option<String>,
         /// 終わり方。無い（古い履歴や実行中）のは未指定。終了コード 0 と決めない。
@@ -160,6 +162,14 @@ pub enum TurnItem {
     ProviderSubagent(crate::subagents::Report),
     Attachment { path: PathBuf },
     Error { class: ErrorClass, message: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1663,6 +1673,7 @@ mod tests {
                     text: "hello".into()
                 },
                 TurnItem::Command {
+                    context: CommandContext { started_at: Some(T0 + 1_000), cwd: Some("/tmp/proj".into()) },
                     command: "ls /tmp/proj".into(),
                     exit_code: None,
                     output: Some("a.txt".into()),
@@ -1692,6 +1703,7 @@ mod tests {
                 .iter()
                 .find(|item| matches!(item, TurnItem::Command { .. })),
             Some(&TurnItem::Command {
+                context: CommandContext { started_at: Some(T0 + 1_000), cwd: Some("/tmp/proj".into()) },
                 command: "ls /tmp/proj".into(),
                 exit_code: None,
                 output: Some("nope".into()),
@@ -2165,12 +2177,14 @@ mod tests {
             commands,
             [
                 TurnItem::Command {
+                    context: CommandContext { started_at: Some(1_700_000_602_000), cwd: None },
                     command: "ls /tmp/proj".into(),
                     exit_code: None,
                     output: Some("a.txt".into()),
                     end: CommandEnd::Succeeded,
                 },
                 TurnItem::Command {
+                    context: CommandContext { started_at: Some(1_700_000_604_000), cwd: None },
                     command: "false".into(),
                     exit_code: Some(1),
                     output: Some("nope".into()),
@@ -2442,6 +2456,7 @@ mod tests {
         assert_eq!(
             session.turns[0].items[1],
             TurnItem::Command {
+                context: CommandContext { started_at: Some(T0 + 3), cwd: None },
                 command: "ls -la".into(),
                 exit_code: None,
                 output: None,
@@ -2531,12 +2546,14 @@ mod tests {
             commands,
             [
                 TurnItem::Command {
+                    context: CommandContext { started_at: Some(T0 + 2), cwd: None },
                     command: "ls /tmp/proj".into(),
                     exit_code: None,
                     output: Some("a.txt".into()),
             end: CommandEnd::Unspecified,
         },
                 TurnItem::Command {
+                    context: CommandContext { started_at: Some(T0 + 3), cwd: None },
                     command: "false".into(),
                     exit_code: Some(1),
                     output: Some("nope".into()),

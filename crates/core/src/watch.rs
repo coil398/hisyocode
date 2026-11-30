@@ -180,6 +180,17 @@ pub(crate) fn start_events(tx: Sender<()>) -> ScanWatcher {
     })
 }
 
+pub fn start_external(
+    home: PathBuf, mut publish: impl FnMut(crate::subagents::external::Index) + Send + 'static,
+) -> ScanWatcher {
+    let mut snapshot = ScanSnapshot::default();
+    spawn(home, true, move |roots, changed, claude| {
+        let agents = snapshot.external_sessions(roots, changed, claude);
+        publish(crate::subagents::external::Index::new(&agents));
+        Continue(snapshot.status_refresh_in().map(|delay| Instant::now() + delay))
+    })
+}
+
 fn spawn(
     home: PathBuf,
     watch_claude: bool,

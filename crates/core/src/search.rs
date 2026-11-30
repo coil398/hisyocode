@@ -836,6 +836,7 @@ mod tests {
                         text: "alpha beta".into(),
                     },
                     TurnItem::Command {
+                        context: Default::default(),
                         command: "echo".into(),
                         exit_code: Some(0),
                         output: Some("alpha beta".into()),
@@ -1272,6 +1273,7 @@ mod tests {
 ".into(),
                     },
                     TurnItem::Command {
+                        context: Default::default(),
                         command: "git diff".into(),
                         exit_code: Some(0),
                         output: Some("fn limit() {}
