@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::location::{self, HostOs, Location, LocationError, WslPathCfg};
 use crate::provider_paths::ProviderPaths;
 use crate::session::AgentKind;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Provider {
     Claude,
     Codex,
@@ -240,7 +240,7 @@ impl Filesystems {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Scope {
     User,
     Project,
@@ -248,7 +248,7 @@ pub enum Scope {
     Managed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Hook {
     pub provider: Provider,
     pub scope: Scope,
@@ -258,6 +258,36 @@ pub struct Hook {
     pub source: PathBuf,
     pub kind: String,
     pub timeout: Option<serde_json::Number>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ConfiguredHook {
+    pub hook: Hook,
+    pub description: Option<String>,
+}
+
+pub fn describe_hooks(
+    hooks: Vec<Hook>,
+    filesystem: &Filesystem,
+    location: &Location,
+    cwd: Option<&Path>,
+) -> Vec<ConfiguredHook> {
+    let mut descriptions = HashMap::new();
+    hooks.into_iter().map(|hook| {
+        let description = hook.script_word().and_then(|(_, script)| {
+            let plugin_source = matches!(hook.scope, Scope::Plugin(_)).then(|| hook.source.clone());
+            descriptions
+                .entry((script.clone(), plugin_source))
+                .or_insert_with(|| filesystem.script_description(&hook, &script, location, cwd))
+                .clone()
+        });
+        ConfiguredHook { hook, description }
+    }).collect()
+}
+
+pub fn is_windows_path(path: &str) -> bool {
+    path.starts_with(r"\\")
+        || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
 impl Hook {
@@ -336,8 +366,8 @@ impl Hook {
             }
         }
         let raw = token.as_str();
-        let native_windows =
-            cfg!(windows) && location::unc_linux(&self.source.to_string_lossy()).is_none();
+        let source = self.source.to_string_lossy();
+        let native_windows = is_windows_path(&source) && location::unc_linux(&source).is_none();
         let path = if native_windows {
             raw.trim_matches(['\'', '"']).to_owned()
         } else {

@@ -14,7 +14,7 @@ use hisyocode_core::{
         HookStatus,
     },
     session::{HookRun, TurnItem},
-    session_hooks::{Filesystem, Hook, Provider, Scope},
+    session_hooks::{self, ConfiguredHook, Filesystem, Hook, Provider, Scope},
     sys::local_utc_offset,
 };
 
@@ -53,15 +53,18 @@ pub(super) fn prepare_rows(
     location: &Location,
     cwd: Option<&Path>,
 ) -> Vec<HookRow> {
-    let entries = merge_entries(hooks);
-    let home = filesystem.home();
-    let mut descriptions = HashMap::new();
-    entries
+    prepare_configured_rows(
+        session_hooks::describe_hooks(hooks, filesystem, location, cwd),
+        filesystem.home(),
+    )
+}
+
+pub(super) fn prepare_configured_rows(hooks: Vec<ConfiguredHook>, home: &Path) -> Vec<HookRow> {
+    merge_entries(hooks)
         .into_iter()
-        .map(|(hook, count)| {
+        .map(|(ConfiguredHook { hook, description }, count)| {
             let source = path_label(&hook.source, home);
             let inline_json = hook.inline_json();
-            let mut description = None;
             let command = if let Some((range, path)) = hook.script_word() {
                 let label = path
                     .strip_prefix("$HOME/")
@@ -75,12 +78,6 @@ pub(super) fn prepare_rows(
                 } else {
                     label
                 };
-                let plugin_source =
-                    matches!(hook.scope, Scope::Plugin(_)).then_some(hook.source.as_path());
-                description = descriptions
-                    .entry((path.clone(), plugin_source.map(Path::to_path_buf)))
-                    .or_insert_with(|| filesystem.script_description(&hook, &path, location, cwd))
-                    .clone();
                 CommandPreview {
                     before: hook.action[..range.start].to_owned(),
                     path: Some(label),
@@ -115,17 +112,17 @@ pub(super) fn prepare_rows(
         .collect()
 }
 
-fn merge_entries(hooks: Vec<Hook>) -> Vec<(Hook, usize)> {
+fn merge_entries(hooks: Vec<ConfiguredHook>) -> Vec<(ConfiguredHook, usize)> {
     let mut counts = HashMap::new();
-    for (index, hook) in hooks.into_iter().enumerate() {
+    for (index, ConfiguredHook { hook, description }) in hooks.into_iter().enumerate() {
         counts
             .entry(hook)
-            .and_modify(|(_, count)| *count += 1)
-            .or_insert((index, 1));
+            .and_modify(|(_, count, _)| *count += 1)
+            .or_insert((index, 1, description));
     }
     let mut entries: Vec<_> = counts
         .into_iter()
-        .map(|(hook, (index, count))| (index, hook, count))
+        .map(|(hook, (index, count, description))| (index, ConfiguredHook { hook, description }, count))
         .collect();
     entries.sort_unstable_by_key(|(index, _, _)| *index);
     entries
@@ -138,7 +135,7 @@ fn normalized_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     unc_linux(&raw).map_or_else(
         || {
-            if cfg!(windows) {
+            if cfg!(windows) || session_hooks::is_windows_path(&raw) {
                 raw.replace('\\', "/")
             } else {
                 raw.into_owned()
@@ -393,6 +390,9 @@ impl RootView {
         let (stats, unmatched) = attribute_firings(rows, provider, firings);
         let has_records = matches!(provider, Some(Provider::Claude | Provider::Codex));
         let mut body = panel_scroll("session-hooks").pt_2().gap_2();
+        if panel.error {
+            body = body.child(super::panel_message("フックを読めない", theme));
+        }
         let provider_groups = groups(rows);
         let multiple_providers = provider_groups.len() > 1;
         for (provider, events) in provider_groups {
@@ -938,7 +938,7 @@ mod tests {
         let mut other_matcher = original.clone();
         other_matcher.matcher = Some("Write".into());
         assert_eq!(
-            merge_entries(vec![
+            merge_entries([
                 original.clone(),
                 other_command.clone(),
                 original.clone(),
@@ -946,7 +946,8 @@ mod tests {
                 original.clone(),
                 other_timeout.clone(),
                 other_matcher.clone()
-            ]),
+            ].into_iter().map(|hook| ConfiguredHook { hook, description: None }).collect())
+                .into_iter().map(|(entry, count)| (entry.hook, count)).collect::<Vec<_>>(),
             [
                 (original, 3),
                 (other_command, 1),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Status;
@@ -63,14 +63,23 @@ pub fn is_conversation_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub fn conversation_id(home: &Path, thread: &str, native_id: Option<String>) -> Option<String> {
+    native_id
+        .or_else(|| crate::event_replay::native_session_id(home, thread))
+        .or_else(|| {
+            let id = thread.strip_prefix("agy:").unwrap_or(thread);
+            is_conversation_id(id).then(|| id.to_owned())
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WorkerRole {
     Planner,
     Worker,
     Single,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepStatus {
     Pending,
     InProgress,
@@ -79,13 +88,13 @@ pub enum StepStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkStep {
     pub title: String,
     pub status: StepStatus,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelStats {
     pub model: String,
     pub role: WorkerRole,
@@ -96,14 +105,14 @@ pub struct ModelStats {
     pub last_at: Option<Timestamp>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
     pub step_index: u64,
     pub at: Option<Timestamp>,
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRun {
     pub id: String,
     pub role: WorkerRole,
@@ -116,7 +125,7 @@ pub struct WorkerRun {
     pub handoff: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerState {
     pub orchestrator: bool,
     pub current_role: Option<WorkerRole>,
@@ -133,7 +142,7 @@ pub struct WorkerState {
     pub runs: Vec<WorkerRun>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerLogLinkError {
     OutsideBrain,
     Broken,

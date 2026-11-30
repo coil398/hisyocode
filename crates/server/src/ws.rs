@@ -334,6 +334,10 @@ where
         handle_plain_http(&mut stream, peer, &shared, &request, stop);
         return;
     }
+    if request.path == crate::port_tunnel::PATH {
+        handle_dev_port(stream, &shared, request, stop);
+        return;
+    }
     let shared_for_auth = Arc::clone(&shared);
     let handed = RefCell::new(None);
     let token_scope = RefCell::new(None);
@@ -383,6 +387,58 @@ where
                 continue;
             }
             Err(_) => break,
+        }
+    }
+}
+
+fn linked_token(request: &HttpRequest) -> Option<&str> {
+    let token = request.header("authorization")?.strip_prefix("Bearer ")?;
+    hisyocode_core::links::verify(token).ok().flatten().map(|_| token)
+}
+
+fn handle_dev_port<I, B: Backend>(
+    mut stream: TcpStream, shared: &Mutex<Shared<I, B>>, request: HttpRequest, stop: &AtomicBool,
+) {
+    use crate::port_tunnel;
+    use hisyocode_core::{agent::ThreadId, terminal::ProjectDirectory};
+
+    if linked_token(&request).is_none() {
+        let _ = http::write_response(&mut stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
+        return;
+    }
+    let args = request.header(port_tunnel::THREAD_HEADER).zip(
+        request.header(port_tunnel::PORT_HEADER).and_then(|port| port.parse::<u16>().ok()),
+    );
+    let Some((thread, port)) = args.filter(|(_, port)| !request.has_query && *port != 0) else {
+        let _ = http::write_response(&mut stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
+        return;
+    };
+    let meta = lock(shared).loopback.backend.supervisor()
+        .and_then(|sup| sup.start_meta(&ThreadId(thread.into())));
+    let dial = || {
+        let (_, params, _) = meta.ok_or("スレッドが見つからない")?;
+        let project = ProjectDirectory::new(&params.cwd, params.location)?;
+        let ip = crate::agent_rpc::project_listeners(&project)?.remove(&port)
+            .ok_or("ポートが見つからない")?;
+        port_tunnel::connect_target(&project.location, SocketAddr::new(ip, port))
+            .map_err(|error| error.to_string())
+    };
+    let target = match dial() {
+        Ok(target) => target,
+        Err(error) => {
+            hisyocode_core::dlog::err("dev_port.connect", &format!("thread={thread} port={port} {error}"));
+            let _ = http::write_response(&mut stream, 404, "not found", JSON, br#"{"error":"port unavailable"}"#);
+            return;
+        }
+    };
+    let _span = hisyocode_core::dlog::slow("dev_port.forward");
+    let thread = thread.to_owned();
+    let socket = accept_hdr(ReplayStream::new(request.raw, stream), |_: &Request, response| Ok(response));
+    if let Ok(socket) = socket {
+        let result = port_tunnel::prepare_tcp(&socket.get_ref().inner)
+            .and_then(|()| port_tunnel::forward(socket, target, || !stop.load(Ordering::Relaxed)));
+        if let Err(error) = result {
+            hisyocode_core::dlog::err("dev_port.forward", &format!("thread={thread} port={port} {error}"));
         }
     }
 }
@@ -529,14 +585,10 @@ fn handle_http_pair<I, B>(
 fn handle_http_rpc<I: Issuer, B: Backend>(
     stream: &mut TcpStream, shared: &Mutex<Shared<I, B>>, request: &HttpRequest, stop: &AtomicBool,
 ) {
-    let Some(token) = request.header("authorization").and_then(|header| header.strip_prefix("Bearer ")) else {
+    let Some(token) = linked_token(request) else {
         let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
         return;
     };
-    if hisyocode_core::links::verify(token).ok().flatten().is_none() {
-        let _ = http::write_response(stream, 401, UNAUTHORIZED, JSON, br#"{"error":"unauthorized"}"#);
-        return;
-    }
     let Ok(request) = serde_json::from_slice::<RpcRequest>(&request.body) else {
         let _ = http::write_response(stream, 400, BAD_REQUEST, JSON, br#"{"error":"bad request"}"#);
         return;

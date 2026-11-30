@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::location::{self, Location};
@@ -32,26 +32,26 @@ impl Query {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompts {
     pub instructions: Arc<Vec<Instruction>>,
     pub turns: Arc<Vec<InjectedTurn>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instruction {
     pub source: String,
     pub text: Arc<str>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InjectedTurn {
     pub number: usize,
     pub timestamp: Option<String>,
     pub context: Vec<InjectedPrompt>,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InjectedPrompt {
     Text(String),
     Hook(HookContext),

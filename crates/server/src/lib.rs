@@ -17,6 +17,7 @@ pub mod search_rpc;
 pub mod link;
 pub mod pairing;
 pub mod pending_rpc;
+pub mod port_tunnel;
 pub mod workspace_rpc;
 pub mod ws;
 
@@ -73,6 +74,10 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.list",
     "agent.usage",
     "agent.eventsBatch",
+    "agent.sessionHooks",
+    "agent.sessionPrompts",
+    "agent.agyWorker",
+    "agent.projectPorts",
     "threads.events",
     "threads.handoff",
     "search",
@@ -112,11 +117,12 @@ pub struct RpcResponse {
 
 pub struct Loopback<B> {
     backend: B,
+    panel_readers: agent_rpc::PanelReaders,
 }
 
 impl<B> Loopback<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend }
+        Self { backend, panel_readers: agent_rpc::PanelReaders::default() }
     }
 
     #[cfg(test)]
@@ -174,6 +180,9 @@ impl<B: Backend> Loopback<B> {
             | "agent.usage"
             | "agent.eventsBatch" => {
                 crate::agent_rpc::dispatch(self.backend.supervisor(), id, &method, body)
+            }
+            "agent.sessionHooks" | "agent.sessionPrompts" | "agent.agyWorker" | "agent.projectPorts" => {
+                self.panel_readers.dispatch(self.backend.supervisor(), id, &method, body)
             }
             "search" => {
                 let sessions = self.backend.sessions();
@@ -1007,6 +1016,10 @@ mod tests {
                 "agent.list",
                 "agent.usage",
                 "agent.eventsBatch",
+                "agent.sessionHooks",
+                "agent.sessionPrompts",
+                "agent.agyWorker",
+                "agent.projectPorts",
                 "threads.events",
                 "threads.handoff",
                 "search",

@@ -1,9 +1,9 @@
 //! `/rpc` 経由で別 PC の agent を操作するクライアント。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +20,8 @@ use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage_history::ThreadUsage;
-use hisyocode_server::agent_rpc::{AgentEventCursor, AgentEventsResult};
+use hisyocode_server::agent_rpc::{AgentEventCursor, AgentEventsResult, SessionHooks, WorkerResult};
+use hisyocode_server::port_tunnel;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -31,8 +32,17 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_IMAGE: u64 = 10 * 1024 * 1024;
 
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+trait ReadWrite: Read + Write {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl ReadWrite for TcpStream {
+    fn tcp(&self) -> &TcpStream { self }
+}
+
+impl ReadWrite for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream { &self.sock }
+}
 
 fn origin_parts(origin: &str) -> Result<(&str, &str, &str, u16), String> {
     let (scheme, authority) = origin.split_once("://").ok_or("URL を確認")?;
@@ -98,7 +108,7 @@ fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>)
     Ok((authority, Box::new(rustls::StreamOwned::new(connection, stream))))
 }
 
-fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value, String> {
+fn read_response(stream: &mut (impl Read + Write + ?Sized), status_error: &str) -> Result<Value, String> {
     stream.flush().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -171,6 +181,84 @@ mod tests {
         let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n";
         let mut response = std::io::Cursor::new(bytes.to_vec());
         assert_eq!(read_response(&mut response, "接続に失敗").unwrap(), json!({"ok":true}));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_dev_port_skips_conflicting_client_listener() {
+        use hisyocode_core::agent::{FakeAdapter, FakeScript, Supervisor};
+        use hisyocode_core::session::PermissionMode;
+        use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
+        use std::net::Ipv6Addr;
+        use std::process::{Child, Command, Stdio};
+        use std::time::SystemTime;
+
+        // The fixture needs its own process and working directory for /proc attribution.
+        if let Ok(port) = std::env::var("HISYOCODE_TEST_DEV_PORT") {
+            let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
+            println!("dev-port-fixture-ready");
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+            let mut request = BufReader::new(&mut socket);
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /from-bridge HTTP/1.1\r\n");
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nremote hello").unwrap();
+            return;
+        }
+
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                self.0.wait().expect("reap dev port fixture");
+            }
+        }
+
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = local.local_addr().unwrap().port();
+        let project = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture(Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote::tests::remote_dev_port_skips_conflicting_client_listener", "--nocapture"])
+            .env("HISYOCODE_TEST_DEV_PORT", port.to_string())
+            .current_dir(project.path()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut output = BufReader::new(fixture.0.stdout.take().unwrap());
+        assert!(output.by_ref().lines().map(Result::unwrap).any(|line| line.contains("dev-port-fixture-ready")));
+
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("remote-dev-port")))]);
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            cwd: project.path().to_path_buf(), additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let server = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), OsIssuer,
+            MemoryBackend::with_supervisor(supervisor), Arc::new(SystemTime::now)).unwrap();
+        let (_, token) = hisyocode_core::links::issue("dev port test").unwrap();
+        let authority = server.local_addr().to_string();
+        let socket = TcpStream::connect(server.local_addr()).unwrap();
+        assert!(port_tunnel::connect_client(socket, &authority, "invalid-token", &thread.0, port).is_err());
+        let query = RemotePortQuery {
+            agent: RemoteAgent::new(format!("http://{authority}"), token),
+            thread, forwards: Arc::default(),
+        };
+        let forwards = query.forwards.clone();
+        let ports = query.read().unwrap();
+        let local_url = &ports[&port];
+        assert_ne!(local_url, &format!("http://127.0.0.1:{port}"));
+        let mut browser = TcpStream::connect(local_url.strip_prefix("http://").unwrap()).unwrap();
+        browser.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        browser.write_all(b"GET /from-bridge HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        browser.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("\r\n\r\nremote hello"), "{response:?}");
+        assert!(fixture.0.wait().unwrap().success());
+        local.set_nonblocking(true).unwrap();
+        assert_eq!(local.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(forwards);
     }
 
     fn window(
@@ -507,6 +595,7 @@ mod tests {
     }
 }
 
+#[derive(Clone)]
 pub struct RemoteAgent {
     origin: String,
     token: String,
@@ -525,6 +614,29 @@ impl RemoteAgent {
         cursors: &[AgentEventCursor],
     ) -> Result<HashMap<ThreadId, AgentEventsResult>, String> {
         self.call("agent.eventsBatch", json!({"threads": cursors}))
+    }
+
+    pub(super) fn session_hooks(&self, thread: &ThreadId) -> Result<SessionHooks, String> {
+        self.call("agent.sessionHooks", json!({"threadId": thread}))
+    }
+
+    pub(super) fn session_prompts(&self, thread: &ThreadId) -> Result<hisyocode_core::session_prompts::Prompts, String> {
+        self.call("agent.sessionPrompts", json!({"threadId": thread}))
+    }
+
+    pub(super) fn agy_worker(&self, thread: &ThreadId) -> std::io::Result<Option<Arc<hisyocode_core::subagents::agy::WorkerState>>> {
+        let result: WorkerResult = self.call("agent.agyWorker", json!({"threadId": thread}))
+            .map_err(std::io::Error::other)?;
+        result.map_err(std::io::Error::other)
+    }
+
+    fn forward_port(&self, browser: TcpStream, thread: &ThreadId, port: u16, stop: &AtomicBool) -> Result<(), String> {
+        let (authority, stream) = connect(&self.origin, IO_TIMEOUT)?;
+        let socket = port_tunnel::connect_client(stream, authority, &self.token, &thread.0, port)?;
+        port_tunnel::prepare_tcp(socket.get_ref().tcp()).map_err(|error| error.to_string())?;
+        port_tunnel::prepare_tcp(&browser).map_err(|error| error.to_string())?;
+        port_tunnel::forward(socket, browser, || !stop.load(Ordering::Relaxed))
+            .map_err(|error| error.to_string())
     }
 
     fn call<T: DeserializeOwned>(&self, method: &str, args: Value) -> Result<T, String> {
@@ -791,7 +903,84 @@ pub(crate) struct RemotePanel {
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
     generation: u64,
     refreshing: bool,
+    port_forwards: Arc<Mutex<PortForwards>>,
     next_poll_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RemoteThread {
+    remote_id: String,
+    generation: u64,
+    pub(super) thread: ThreadId,
+}
+
+type PortForwards = HashMap<(ThreadId, u16), PortForward>;
+
+pub(super) struct RemotePortQuery {
+    agent: RemoteAgent,
+    thread: ThreadId,
+    forwards: Arc<Mutex<PortForwards>>,
+}
+
+impl RemotePortQuery {
+    pub(super) fn read(self) -> Result<BTreeMap<u16, String>, String> {
+        let ports: BTreeSet<u16> = self.agent.call("agent.projectPorts", json!({"threadId": self.thread}))?;
+        let mut forwards = self.forwards.lock().unwrap();
+        forwards.retain(|(thread, port), _| thread != &self.thread || ports.contains(port));
+        ports.into_iter().map(|port| {
+            let key = (self.thread.clone(), port);
+            let forward = match forwards.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(PortForward::start(self.agent.clone(), self.thread.clone(), port)?)
+                }
+            };
+            Ok((port, format!("http://127.0.0.1:{}", forward.local_port)))
+        }).collect()
+    }
+}
+
+struct PortForward {
+    local_port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl PortForward {
+    fn start(agent: RemoteAgent, thread: ThreadId, port: u16) -> Result<Self, String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+        let local_port = listener.local_addr().map_err(|error| error.to_string())?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        std::thread::spawn(move || {
+            for browser in listener.incoming() {
+                if stopping.load(Ordering::Relaxed) {
+                    break;
+                }
+                let browser = match browser {
+                    Ok(browser) => browser,
+                    Err(error) => {
+                        hisyocode_core::dlog::err("remote.dev_port.listen", &error.to_string());
+                        break;
+                    }
+                };
+                let (agent, thread, stopping) = (agent.clone(), thread.clone(), stopping.clone());
+                std::thread::spawn(move || {
+                    if let Err(error) = agent.forward_port(browser, &thread, port, &stopping) {
+                        hisyocode_core::dlog::err("remote.dev_port.forward", &format!("thread={} port={port} {error}", thread.0));
+                    }
+                });
+            }
+        });
+        Ok(Self { local_port, stop })
+    }
+}
+
+impl Drop for PortForward {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wake the listener blocked in accept.
+        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.local_port));
+    }
 }
 
 struct RemoteHistory {
@@ -1027,12 +1216,29 @@ impl RemotePanel {
             history_worker: Arc::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             refreshing: false,
+            port_forwards: Arc::default(),
             next_poll_ms: 0,
         }
     }
 
     pub fn agent(&self) -> RemoteAgent {
         RemoteAgent::new(&self.remote.origin, &self.remote.token)
+    }
+
+    pub(super) fn thread_source(&self, thread: &ThreadId) -> RemoteThread {
+        RemoteThread {
+            remote_id: self.remote.id.clone(), generation: self.generation, thread: thread.clone(),
+        }
+    }
+
+    pub(super) fn owns(&self, source: &RemoteThread) -> bool {
+        self.remote.id == source.remote_id && self.generation == source.generation
+    }
+
+    pub(super) fn project_ports(&self, source: &RemoteThread) -> RemotePortQuery {
+        RemotePortQuery {
+            agent: self.agent(), thread: source.thread.clone(), forwards: self.port_forwards.clone(),
+        }
     }
 
     pub fn connected(&self) -> bool {
@@ -1180,6 +1386,9 @@ impl RemotePanel {
         }
         if let Some(usage) = snapshot.usage {
             self.panel.usage = usage;
+        }
+        if !snapshot.history.removed.is_empty() {
+            self.port_forwards.lock().unwrap().retain(|(thread, _), _| !snapshot.history.removed.contains(thread));
         }
         for id in snapshot.history.removed {
             self.displays.remove(&id);

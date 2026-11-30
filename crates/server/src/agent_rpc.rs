@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,8 @@ use hisyocode_core::agent::{
     UsageState,
 };
 use hisyocode_core::session::PermissionMode;
+use hisyocode_core::{project_ports, session_hooks, session_prompts, subagents::agy};
+use hisyocode_core::terminal::ProjectDirectory;
 
 use crate::{fail, json_ok, RpcResponse};
 
@@ -64,6 +68,107 @@ pub struct AgentResumeBody {
 #[serde(rename_all = "camelCase")]
 pub struct AgentThreadBody {
     pub thread_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionHooks {
+    pub home: PathBuf,
+    pub hooks: Vec<session_hooks::ConfiguredHook>,
+}
+
+pub type WorkerResult = Result<Option<Arc<agy::WorkerState>>, agy::WorkerLogLinkError>;
+
+#[derive(Default)]
+pub(crate) struct PanelReaders {
+    filesystems: session_hooks::Filesystems,
+    hooks: session_hooks::Reader,
+    prompts: session_prompts::Reader,
+    worker: Option<(Location, String, agy::Reader)>,
+}
+
+impl PanelReaders {
+    pub(crate) fn dispatch(
+        &mut self, supervisor: Option<&Supervisor>, id: String, method: &str, body: serde_json::Value,
+    ) -> RpcResponse {
+        let Ok(req) = serde_json::from_value::<AgentThreadBody>(body) else {
+            return fail(id, "invalid request");
+        };
+        let _span = hisyocode_core::dlog::slow("agent.panel");
+        let result = self.read(supervisor, method, &req.thread_id);
+        hisyocode_core::dlog::kv("agent.panel", &[
+            ("method", method), ("thread", &req.thread_id),
+            ("result", if result.is_ok() { "ok" } else { "error" }),
+        ]);
+        match result {
+            Ok(body) => json_ok(id, body),
+            Err(error) => fail(id, error),
+        }
+    }
+
+    fn read(
+        &mut self, supervisor: Option<&Supervisor>, method: &str, thread: &str,
+    ) -> Result<serde_json::Value, String> {
+        let (provider, params, native_id) = supervisor
+            .and_then(|sup| sup.start_meta(&ThreadId(thread.into())))
+            .ok_or("スレッドが見つからない")?;
+        if method == "agent.projectPorts" {
+            let project = ProjectDirectory::new(&params.cwd, params.location)?;
+            return encode(project_listeners(&project)?.into_keys().collect::<Vec<_>>());
+        }
+        let provider = session_hooks::Provider::for_id(provider.as_str()).ok_or("プロバイダーを確認")?;
+        let home = hisyocode_core::sys::home_dir();
+        match method {
+            "agent.sessionHooks" | "agent.sessionPrompts" => {
+                let fs = self.filesystems.resolve(home.clone(), &params.location).ok_or("設定を読めない")?;
+                if method == "agent.sessionHooks" {
+                    let cwd = Some(params.cwd.as_path());
+                    let hooks = self.hooks.read(&[provider], &fs, &params.location, cwd);
+                    encode(SessionHooks {
+                        home: fs.home().to_path_buf(),
+                        hooks: session_hooks::describe_hooks(hooks, &fs, &params.location, cwd),
+                    })
+                } else {
+                    let query = session_prompts::Query {
+                        provider, location: params.location, cwd: Some(params.cwd),
+                        thread: thread.into(), native_id,
+                    };
+                    encode(self.prompts.read(&home, &query, &fs))
+                }
+            }
+            "agent.agyWorker" if provider == session_hooks::Provider::Antigravity => {
+                let Some(conversation) = agy::conversation_id(&home, thread, native_id) else {
+                    return encode(WorkerResult::Ok(None));
+                };
+                if self.worker.as_ref().is_none_or(|(location, id, _)| {
+                    location != &params.location || id != &conversation
+                }) {
+                    let reader = agy::Reader::open(&home, &params.location, &conversation)?;
+                    self.worker = Some((params.location, conversation, reader));
+                }
+                let (_, _, reader) = self.worker.as_mut().expect("opened worker reader");
+                match reader.read_worker() {
+                    Ok(worker) => encode(WorkerResult::Ok(worker)),
+                    Err(error) => match error.get_ref().and_then(|inner| inner.downcast_ref::<agy::WorkerLogLinkError>()) {
+                        Some(link) => encode(WorkerResult::Err(*link)),
+                        None => Err(error.to_string()),
+                    },
+                }
+            }
+            _ => Err("プロバイダーを確認".into()),
+        }
+    }
+}
+
+fn encode(value: impl Serialize) -> Result<serde_json::Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+pub(crate) fn project_listeners(project: &ProjectDirectory) -> Result<BTreeMap<u16, IpAddr>, String> {
+    #[cfg(windows)]
+    let pids = project_ports::action_pids(&project.cwd);
+    #[cfg(not(windows))]
+    let pids = [];
+    project_ports::listeners(project, &pids)
 }
 
 #[derive(Debug, Deserialize)]
@@ -587,6 +692,7 @@ fn agent_error(err: &AgentError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{agy, session_hooks, session_prompts, Location, SessionHooks, WorkerResult};
     use crate::backend::MemoryBackend;
     use crate::{Loopback, RpcRequest};
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -595,6 +701,7 @@ mod tests {
         RateWindow, Supervisor,
     };
     use serde_json::{json, Value};
+    use std::{fs, path::Path};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -643,6 +750,87 @@ mod tests {
     fn loopback() -> Loopback<MemoryBackend> {
         let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script()))]);
         Loopback::new(MemoryBackend::with_supervisor(supervisor))
+    }
+
+    fn remote_panel_thread(provider: &str, cwd: &Path, native: &str) -> (Loopback<MemoryBackend>, String) {
+        let mut script = FakeScript::new(native);
+        script.provider_id = Some(provider.into());
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(script))]);
+        let mut rpc = Loopback::new(MemoryBackend::with_supervisor(supervisor));
+        let started = rpc.call(request("start", "agent.start", json!({"provider": provider, "cwd": cwd})));
+        assert_eq!(started.error, None);
+        let thread = started.body.unwrap()["threadId"].as_str().unwrap().to_owned();
+        assert_eq!(wait_native(&mut rpc, &thread)["nativeSessionId"], native);
+        (rpc, thread)
+    }
+
+    #[test]
+    fn remote_panel_reads_project_hooks_and_recorded_prompts() {
+        let home = hisyocode_core::sys::home_dir();
+        let native = uuid::Uuid::new_v4().to_string();
+        let cwd = home.join(format!("panel-project-{native}"));
+        let transcript_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude")).join("projects").join(&native);
+        fs::create_dir_all(&transcript_dir).unwrap();
+        fs::create_dir_all(cwd.join(".claude")).unwrap();
+        fs::write(
+            cwd.join(".claude/settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"bash ./guard.sh","timeout":3}]}]}}"#,
+        ).unwrap();
+        fs::write(cwd.join("guard.sh"), "#!/bin/bash\n# Check the project\nexit 0\n").unwrap();
+        fs::write(cwd.join("CLAUDE.md"), "Project instructions").unwrap();
+        fs::write(
+            transcript_dir.join(format!("{native}.jsonl")),
+            concat!(
+                r#"{"type":"user","message":{"role":"user","content":"typed question"}}"#, "\n",
+                r#"{"type":"system","subtype":"hook_response","hook_event":"UserPromptSubmit","exit_code":0,"stdout":"{\"hookSpecificOutput\":{\"additionalContext\":\"recorded context\",\"hookEventName\":\"UserPromptSubmit\"}}"}"#, "\n",
+            )
+        ).unwrap();
+        let (mut rpc, thread) = remote_panel_thread("claude", &cwd, &native);
+
+        let response = rpc.call(request("hooks", "agent.sessionHooks", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let configuration: SessionHooks = serde_json::from_value(response.body.unwrap()).unwrap();
+        let entry = configuration.hooks.iter().find(|entry| entry.hook.scope == session_hooks::Scope::Project).unwrap();
+        assert_eq!(entry.hook.source, cwd.join(".claude/settings.json"));
+        assert_eq!(entry.hook.matcher.as_deref(), Some("Bash"));
+        assert_eq!(entry.hook.timeout, Some(3.into()));
+        assert_eq!(entry.description.as_deref(), Some("Check the project"));
+
+        let response = rpc.call(request("prompts", "agent.sessionPrompts", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let prompts: session_prompts::Prompts = serde_json::from_value(response.body.unwrap()).unwrap();
+        assert!(prompts.instructions.iter().any(|file| &*file.text == "Project instructions"));
+        assert!(prompts.turns.iter().flat_map(|turn| &turn.context).any(|prompt| {
+            matches!(prompt, session_prompts::InjectedPrompt::Hook(context)
+                if context.event == "UserPromptSubmit" && context.text == "recorded context")
+        }));
+        assert!(rpc.call(request("missing", "agent.sessionHooks", json!({"threadId": native}))).error.is_some());
+    }
+
+    #[test]
+    fn remote_panel_worker_matches_the_local_reader() {
+        let home = hisyocode_core::sys::home_dir();
+        let native = uuid::Uuid::new_v4().to_string();
+        let logs = home.join(".gemini/antigravity-cli/brain").join(&native).join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            concat!(
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T10:00:02Z","model":"gemini-pro-orchestrator-neon","tool_calls":[{"name":"exit_plan_mode","args":{"plan":"\"Run the tests\""}}]}"#, "\n",
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-29T10:00:10Z","model":"gemini-flash-worker-agy","input_tokens":20,"cache_read_tokens":30,"output_tokens":5,"tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"Run the tests\"}]"}}]}"#, "\n",
+            )
+        ).unwrap();
+        let (mut rpc, thread) = remote_panel_thread("agy", &home, &native);
+        let response = rpc.call(request("worker", "agent.agyWorker", json!({"threadId": thread})));
+        assert_eq!(response.error, None);
+        let worker = serde_json::from_value::<WorkerResult>(response.body.unwrap()).unwrap().unwrap().unwrap();
+        let local = agy::Reader::open(&home, &Location::Native, &native).unwrap().read_worker().unwrap().unwrap();
+        assert_eq!(worker, local);
+        assert_eq!(worker.current_role, Some(agy::WorkerRole::Worker));
+        assert_eq!(worker.checklist[0].status, agy::StepStatus::Done);
+        let tokens = worker.models.iter().find(|model| model.role == agy::WorkerRole::Worker).unwrap();
+        assert_eq!((tokens.steps, tokens.input_tokens, tokens.cache_read_tokens, tokens.output_tokens), (1, 20, 30, 5));
     }
 
     fn start_body() -> Value {
