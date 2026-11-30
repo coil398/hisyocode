@@ -452,7 +452,7 @@ impl Monitor {
         let Some(watcher) = &mut self.watcher else {
             return false;
         };
-        let path = if root.kind == "opencode-file" {
+        let path = if root.is_database_file() {
             root.path.parent().unwrap_or(path)
         } else {
             path
@@ -463,12 +463,12 @@ impl Monitor {
         let max_depth = match root.kind.as_str() {
             "sai-runs" => scan::MAX_DEPTH + 8,
             "owned-events" => usize::MAX,
-            "claude-status" | "opencode-file" => 0,
+            "claude-status" | "opencode-file" | "cursor-db" => 0,
             "opencode-db" | "opencode-storage" => scan::MAX_DEPTH + 1, // project/data から MAX_DEPTH
             _ => scan::MAX_DEPTH,
         };
         let targets = self.targets.entry(root.clone()).or_default();
-        if path == root.path || root.kind == "opencode-file" {
+        if path == root.path || root.is_database_file() {
             targets.clear();
         }
         let mut covered = true;
@@ -649,7 +649,7 @@ fn in_sai(path: &Path) -> bool {
 }
 
 fn watchable_dir(root: &ScanRoot, path: &Path) -> bool {
-    if matches!(root.kind.as_str(), "claude-status" | "opencode-file") {
+    if root.kind == "claude-status" || root.is_database_file() {
         return false;
     }
     let name = path
@@ -694,7 +694,7 @@ fn session_file(root: &ScanRoot, path: &Path) -> bool {
         "owned-events" => jsonl || name.ends_with(".meta.json"),
         "opencode-db" => jsonl || json || sqlite,
         "opencode-storage" => jsonl || json,
-        "opencode-file" => path == root.path || path == scan::wal_path(&root.path),
+        "opencode-file" | "cursor-db" => path == root.path || path == scan::wal_path(&root.path),
         "devin-db" => matches!(name, "sessions.db" | "sessions.db-wal"),
         "agy-db" => matches!(name, "conversation_summaries.db" | "conversation_summaries.db-wal"),
         "sqlite-walk" => sqlite,

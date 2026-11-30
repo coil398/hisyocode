@@ -895,6 +895,11 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
                         }
                     }
                 }
+                ("cursor", crate::plugins::CURSOR_DESKTOP_DB) => {
+                    for dir in crate::sys::cursor_config_dirs(home) {
+                        add(dir.join(spec), "cursor-db");
+                    }
+                }
                 _ => {
                     let kind = if plugin.id == "opencode" && spec == "~/.opencode" && plugin.kind == "opencode-db" {
                         "opencode-storage"
@@ -918,6 +923,10 @@ pub(crate) fn roots(home: &Path) -> Vec<ScanRoot> {
 impl ScanRoot {
     pub(crate) fn is_provider(&self) -> bool {
         !matches!(self.kind.as_str(), "owned-events" | "claude-status")
+    }
+
+    pub(crate) fn is_database_file(&self) -> bool {
+        matches!(self.kind.as_str(), "opencode-file" | "cursor-db")
     }
 }
 
@@ -1282,8 +1291,12 @@ fn collect_root(root: &ScanRoot, now: u128, budget: &mut usize) -> ScannedRoot {
         }
         "opencode-storage" => scan_opencode_storage(path, now, budget, files),
         "opencode-file" => {
-            let cand = db_candidate(path, now);
+            let cand = db_candidate(path).filter(|c| now.saturating_sub(c.mtime) <= walk_ms());
             scan_database_candidates(cand, runtime, now, budget, dbs, true)
+        }
+        "cursor-db" => {
+            let cand = db_candidate(path);
+            scan_database_candidates(cand, runtime, now, budget, dbs, false)
         }
         "devin-db" => scan_devin(path, now, dbs),
         "agy-db" => agy_scan::collect(&path, now),
@@ -1364,6 +1377,11 @@ pub fn detail(id: &str) -> Option<Agent> {
                 devin_detail(&mut s);
             } else if s.runtime == "opencode" {
                 opencode_detail(&mut s);
+            } else if is_cursor_desktop(&s) {
+                if let Err(error) = cursor_desktop_detail(&mut s) {
+                    crate::dlog::kv("scan.cursor.detail", &[("path", &s.path), ("err", &error.to_string())]);
+                    return None;
+                }
             }
             if let Some((parent, _)) = listed {
                 s.parent_id = parent;
@@ -2517,6 +2535,12 @@ fn dedupe(agents: Vec<Agent>) -> Vec<Agent> {
             a.chain = vec![a.path.clone()];
         }
         match map.get_mut(&key) {
+            // 同じ会話のファイル版があれば、既存の詳細表示を使う。
+            Some(prev) if is_cursor_desktop(prev) || is_cursor_desktop(&a) => {
+                if !is_cursor_desktop(&a) || (is_cursor_desktop(prev) && a.last_beat_at > prev.last_beat_at) {
+                    *prev = a;
+                }
+            }
             Some(prev) => merge_agent(prev, a, &root),
             None => {
                 map.insert(key, a);
@@ -2658,7 +2682,7 @@ fn scan_sqlite_walk(
     scan_database_candidates(walk_files(&root, FileKind::Db, now), runtime, now, budget, seen, false)
 }
 
-fn db_candidate(path: PathBuf, now: u128) -> Option<Cand> {
+fn db_candidate(path: PathBuf) -> Option<Cand> {
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
@@ -2666,7 +2690,7 @@ fn db_candidate(path: PathBuf, now: u128) -> Option<Cand> {
     let wal_mtime = fs::metadata(wal_path(&path)).ok().and_then(|meta| meta.modified().ok());
     let recent = meta.modified().ok().max(wal_mtime)?;
     let mtime = recent.duration_since(UNIX_EPOCH).ok()?.as_millis();
-    (now.saturating_sub(mtime) <= walk_ms()).then_some(Cand { path, mtime, len: meta.len() })
+    Some(Cand { path, mtime, len: meta.len() })
 }
 
 fn scan_database_candidates(
@@ -2716,6 +2740,15 @@ fn scan_database_candidates(
         let name = c.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let mut agents = if opencode_file || name == "opencode.db" {
             scan_opencode_db(&c.path, now).unwrap_or_default()
+        } else if runtime == "cursor" && name == "state.vscdb" {
+            match scan_cursor_desktop(&c.path, now) {
+                Ok(agents) => agents,
+                Err(error) => {
+                    crate::dlog::kv("scan.cursor.list", &[("path", &key), ("err", &error.to_string())]);
+                    out.extend(stale_hit.into_iter().flatten());
+                    continue;
+                }
+            }
         } else if let Some(mut agent) = scan_cursor_store(&c.path, runtime, c.mtime, now) {
             agent.runtime = runtime.into();
             vec![agent]
@@ -2785,6 +2818,157 @@ fn scan_opencode_storage(
     out.extend(scan_json_dir(root.join("project"), "opencode", now, budget, seen_files));
     out.extend(scan_json_dir(root.join("data"), "opencode", now, budget, seen_files));
     out
+}
+
+pub(crate) fn is_cursor_desktop(agent: &Agent) -> bool {
+    agent.runtime == "cursor" && Path::new(&agent.path).ends_with("state.vscdb")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorComposer {
+    name: Option<String>,
+    created_at: Option<u64>,
+    last_updated_at: Option<u64>,
+    model_config: Option<Value>,
+    workspace_identifier: Option<Value>,
+    #[serde(default)]
+    full_conversation_headers_only: Vec<CursorBubbleHeader>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorBubbleHeader {
+    bubble_id: String,
+    #[serde(rename = "type")]
+    role: Option<u64>,
+    created_at: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorBubble {
+    #[serde(rename = "type")]
+    role: u64,
+    text: Option<String>,
+    created_at: Option<Value>,
+}
+
+fn scan_cursor_desktop(path: &Path, now: u128) -> rusqlite::Result<Vec<Agent>> {
+    let started = Instant::now();
+    let conn = open_scan_db(path)?;
+    let mut stmt = conn.prepare(
+        "SELECT key, CAST(value AS BLOB) FROM cursorDiskKV WHERE key GLOB 'composerData:*'",
+    )?;
+    let mut rows = stmt.query([])?;
+    let path = path.to_string_lossy();
+    let db_id = hash(&path);
+    let mut agents = Vec::new();
+    let mut skipped = 0;
+    let mut without_prompt = 0;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let session_id = key.strip_prefix("composerData:").unwrap_or_default();
+        let raw = row.get_ref(1)?.as_blob_or_null()?;
+        let Some(composer) = raw.and_then(|raw| serde_json::from_slice::<CursorComposer>(raw).ok()) else {
+            skipped += 1;
+            continue;
+        };
+        let headers = &composer.full_conversation_headers_only;
+        if session_id.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        // 発言前の状態やツールだけの記録は一覧に出さない。
+        if !headers.iter().any(|header| header.role == Some(1)) {
+            without_prompt += 1;
+            continue;
+        }
+        let created = composer.created_at.unwrap_or_default();
+        let last_beat_at = headers.iter().filter_map(|header| parse_time(header.created_at.as_ref())).max()
+            .max(composer.last_updated_at).unwrap_or_default().max(created);
+        let cwd = composer.workspace_identifier.as_ref().and_then(|workspace| workspace.get("uri"))
+            .filter(|uri| uri["scheme"].as_str() == Some("file"))
+            .and_then(|uri| uri["fsPath"].as_str().or_else(|| uri["path"].as_str()))
+            .unwrap_or_default();
+        let model = composer.model_config.as_ref().and_then(|config| config["modelName"].as_str())
+            .unwrap_or_default();
+        agents.push(Agent {
+            id: format!("cursor:{db_id}:{session_id}"),
+            name: composer.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| session_id.into()),
+            slug: basename(cwd).unwrap_or_default(),
+            status: "idle".into(),
+            runtime: "cursor".into(),
+            model: model.into(),
+            started_at: created,
+            last_beat_at,
+            heartbeat: heartbeat_from(&[created, last_beat_at], now),
+            session_id: session_id.into(),
+            cwd: cwd.into(),
+            path: path.to_string(),
+            ..Agent::default()
+        });
+    }
+    crate::dlog::kv("scan.cursor.list", &[
+        ("path", &path), ("n", &agents.len().to_string()),
+        ("invalid", &skipped.to_string()), ("without_prompt", &without_prompt.to_string()),
+        ("ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    Ok(agents)
+}
+
+fn cursor_desktop_detail(agent: &mut Agent) -> rusqlite::Result<()> {
+    use rusqlite::types::Type;
+    use rusqlite::OptionalExtension;
+
+    let started = Instant::now();
+    let conn = open_scan_db(Path::new(&agent.path))?;
+    // WAL の同じ時点からヘッダーと発言を読む。
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare("SELECT CAST(value AS BLOB) FROM cursorDiskKV WHERE key = ?1")?;
+    let key = format!("composerData:{}", agent.session_id);
+    let composer: CursorComposer = stmt.query_row([key], |row| {
+        serde_json::from_slice(row.get_ref(0)?.as_blob()?)
+            .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Blob, Box::new(error)))
+    })?;
+    let headers = composer.full_conversation_headers_only.len();
+    let mut turns = Vec::new();
+    let mut unavailable = 0;
+    for header in composer.full_conversation_headers_only {
+        let key = format!("bubbleId:{}:{}", agent.session_id, header.bubble_id);
+        let bubble = stmt.query_row([key], |row| {
+            let raw = row.get_ref(0)?.as_blob_or_null()?;
+            Ok(raw.and_then(|raw| serde_json::from_slice::<CursorBubble>(raw).ok()))
+        }).optional()?.flatten();
+        let Some(bubble) = bubble else {
+            unavailable += 1;
+            continue;
+        };
+        let role = match bubble.role {
+            1 => "user",
+            2 => "assistant",
+            _ => continue,
+        };
+        let Some(text) = bubble.text.filter(|text| !text.trim().is_empty()) else {
+            continue;
+        };
+        turns.push(Turn {
+            id: header.bubble_id,
+            at: parse_time(header.created_at.as_ref()).or_else(|| parse_time(bubble.created_at.as_ref()))
+                .unwrap_or_default(),
+            role: role.into(),
+            text,
+            reasoning: String::new(),
+            images: vec![],
+        });
+    }
+    crate::dlog::kv("scan.cursor.detail", &[
+        ("path", &agent.path), ("id", &agent.session_id), ("headers", &headers.to_string()),
+        ("messages", &turns.len().to_string()), ("unavailable", &unavailable.to_string()),
+        ("ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    agent.turns = turns;
+    Ok(())
 }
 
 fn scan_cursor_store(path: &Path, runtime: &str, modified: u128, now: u128) -> Option<Agent> {
@@ -8708,6 +8892,78 @@ mod tests {
         assert!(agent.turns.iter().any(|turn| turn.text == notification));
         assert!(agent.turns.iter().any(|turn| turn.text == "<system-reminder>note</system-reminder>"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cursor_desktop_discovers_wal_history_and_opens_the_selected_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let db = crate::sys::cursor_config_dirs(home.path())[0].join(crate::plugins::CURSOR_DESKTOP_DB);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);",
+        ).unwrap();
+        let created = 1_795_996_800_000u64;
+        let composer = serde_json::json!({
+            "name": "DB conversation",
+            "createdAt": created - 2,
+            "modelConfig": { "modelName": "test-model" },
+            "fullConversationHeadersOnly": [
+                { "bubbleId": "z-prompt", "type": 1, "createdAt": created },
+                { "bubbleId": "missing", "type": 2 },
+                { "bubbleId": "a-answer", "type": 2, "createdAt": created - 1 }
+            ]
+        }).to_string();
+        let insert = "INSERT INTO cursorDiskKV VALUES (?1, ?2)";
+        for id in ["desktop-only", "duplicate"] {
+            writer.execute(insert, (format!("composerData:{id}"), &composer)).unwrap();
+        }
+        for (key, value) in [
+            ("composerData:draft", r#"{"fullConversationHeadersOnly":[]}"#),
+            ("composerData:invalid", "{"),
+            ("composerData:tool-only", r#"{"fullConversationHeadersOnly":[{"bubbleId":"tool","type":2}]}"#),
+            ("bubbleId:tool-only:tool", r#"{"type":2,"text":"","toolFormerData":{}}"#),
+            ("bubbleId:desktop-only:a-answer", r#"{"type":2,"text":"answer from DB"}"#),
+            ("bubbleId:desktop-only:z-prompt", r#"{"type":1,"text":"prompt from DB"}"#),
+            ("bubbleId:duplicate:missing", r#"{"type":2,"text":"another conversation"}"#),
+        ] {
+            writer.execute(insert, (key, value.as_bytes())).unwrap();
+        }
+        assert!(wal_path(&db).is_file());
+        let pending = writer.transaction().unwrap();
+        pending.execute(insert, ("bubbleId:desktop-only:a-answer", r#"{"type":2,"text":"uncommitted answer"}"#)).unwrap();
+        let projects = home.path().join(".cursor/projects");
+        fs::create_dir_all(&projects).unwrap();
+        let jsonl = projects.join("duplicate.jsonl");
+        fs::write(&jsonl, r#"{"sessionId":"duplicate","type":"user","message":{"role":"user","content":"existing JSONL conversation"}}"#).unwrap();
+
+        let roots: Vec<_> = roots(home.path()).into_iter().filter(|root| root.runtime == "cursor").collect();
+        assert!(roots.iter().any(|root| root.kind == "cursor-db" && root.path == db));
+        let changed = roots.iter().map(|root| root.path.clone()).collect();
+        let _scan = SCANNING.lock().unwrap_or_else(|error| error.into_inner());
+        let agents = ScanSnapshot::default().collect_locked(&roots, &changed, 8, &ClaudeStatuses::new(Instant::now()));
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents.iter().find(|agent| agent.session_id == "duplicate").unwrap().path, jsonl.to_string_lossy());
+        let listed = agents.iter().find(|agent| agent.session_id == "desktop-only").unwrap();
+        assert_eq!(listed.name, "DB conversation");
+        assert_eq!(listed.model, "test-model");
+        assert_eq!(listed.last_beat_at, created);
+        assert!(listed.turns.is_empty());
+
+        let opened = detail(&listed.id).unwrap();
+        let messages: Vec<_> = opened.turns.iter().map(|turn| (turn.role.as_str(), turn.text.as_str())).collect();
+        assert_eq!(messages, [("user", "prompt from DB"), ("assistant", "answer from DB")]);
+        let hits = crate::extra::search("answer from DB".into());
+        assert_eq!(hits.iter().map(|hit| &hit.id).collect::<Vec<_>>(), [&listed.id]);
+        let session = crate::session::from_agent(&opened);
+        assert!(matches!(session.turns[0].items.as_slice(), [TurnItem::UserMessage { .. }, TurnItem::AssistantMessage { .. }]));
+        pending.rollback().unwrap();
+        let error = open_scan_db(&db).unwrap().execute(insert, ("unexpected", "mutation")).unwrap_err();
+        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
+
+        writer.execute("DELETE FROM cursorDiskKV WHERE key = 'composerData:desktop-only'", []).unwrap();
+        assert!(detail(&listed.id).is_none());
     }
 
     #[test]

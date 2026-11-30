@@ -98,6 +98,50 @@ fn env_home() -> Option<std::path::PathBuf> {
     None
 }
 
+pub(crate) fn cursor_config_dirs(home: &Path) -> Vec<std::path::PathBuf> {
+    let use_env = home == home_dir();
+    let configured = |name| {
+        use_env.then(|| std::env::var_os(name)).flatten()
+            .map(std::path::PathBuf::from).filter(|path| path.is_absolute())
+    };
+    let base = if cfg!(windows) {
+        configured("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"))
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        configured("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let windows = None;
+    #[cfg(target_os = "linux")]
+    let windows = (use_env && std::env::var_os("WSL_DISTRO_NAME").is_some())
+        .then(|| configured("APPDATA").or_else(wsl_windows_appdata))
+        .flatten();
+    std::iter::once(base).chain(windows).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn wsl_windows_appdata() -> Option<std::path::PathBuf> {
+    use std::sync::OnceLock;
+
+    static APPDATA: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    APPDATA.get_or_init(|| {
+        let output = cmd("cmd.exe").args(["/d", "/u", "/c", "set", "APPDATA"]).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = crate::agent::location::decode_wsl_text(&output.stdout);
+        let (_, path) = text.lines().filter_map(|line| line.split_once('='))
+            .find(|(key, _)| key.eq_ignore_ascii_case("APPDATA"))?;
+        let output = cmd("wslpath").args(["-u", path]).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(std::str::from_utf8(&output.stdout).ok()?.trim_end());
+        path.is_absolute().then_some(path)
+    }).clone()
+}
+
 #[cfg(unix)]
 fn executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;

@@ -983,7 +983,10 @@ fn timed_items(agent: &Agent) -> Vec<(u64, TurnItem)> {
             ));
         }
     }
-    items.sort_by_key(|(at, _)| *at);
+    // Cursor Desktop はヘッダーの並びを会話順として保存する。
+    if !crate::scan::is_cursor_desktop(agent) {
+        items.sort_by_key(|(at, _)| *at);
+    }
     items
 }
 
