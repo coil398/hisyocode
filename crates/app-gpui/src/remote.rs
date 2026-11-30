@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -65,14 +65,20 @@ fn origin_parts(origin: &str) -> Result<(&str, &str, &str, u16), String> {
     Ok((scheme, authority, host, port))
 }
 
+fn connect_resolved(addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream, String> {
+    let mut last_error = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.map_or_else(|| "接続先が見つからない".into(), |error| error.to_string()))
+}
+
 fn connect(origin: &str, timeout: Duration) -> Result<(&str, Box<dyn ReadWrite>), String> {
     let (scheme, authority, host, port) = origin_parts(origin)?;
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("接続先が見つからない")?;
-    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| e.to_string())?;
+    let stream = connect_resolved((host, port).to_socket_addrs().map_err(|e| e.to_string())?)?;
     stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     if scheme == "http" {
@@ -156,6 +162,15 @@ fn read_response(stream: &mut dyn ReadWrite, status_error: &str) -> Result<Value
 mod tests {
     use super::*;
     use hisyocode_core::agent::{AgentEvent, ApprovalKind, SessionStatus};
+
+    #[test]
+    fn connects_to_the_next_resolved_address_after_a_refusal() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let listening = listener.local_addr().unwrap();
+        let refused = SocketAddr::new(listening.ip(), 0);
+        let stream = connect_resolved([refused, listening].into_iter()).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listening);
+    }
 
     #[test]
     fn https_origin_uses_port_443_by_default() {
