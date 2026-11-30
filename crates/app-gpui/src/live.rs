@@ -983,7 +983,14 @@ impl LivePanel {
         if self.cwd.is_empty() {
             return self.fail("フォルダ未選択");
         }
+        let codex_profile = resume_native_id.as_deref().filter(|_| provider.as_str() == "codex" && self.supervisor_handle().is_some())
+            .and_then(|native| {
+                let home = hisyocode_core::sys::home_dir();
+                let thread = hisyocode_core::event_replay::thread_id_for(&home, native)?;
+                hisyocode_core::event_replay::load_meta(&home, &thread)?.codex_profile
+            });
         let params = StartParams {
+            codex_profile,
             cwd: PathBuf::from(&self.cwd),
             additional_folders: Vec::new(),
             model: if self.model.trim().is_empty() {

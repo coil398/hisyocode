@@ -129,6 +129,8 @@ pub enum Availability {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_profile: Option<String>,
     pub cwd: std::path::PathBuf,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_folders: Vec<String>,

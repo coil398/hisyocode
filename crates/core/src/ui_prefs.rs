@@ -13,6 +13,8 @@ pub struct FolderChoice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewThreadChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_profile: Option<String>,
     pub location: crate::agent::location::Location,
     pub remote: Option<String>,
     pub provider: Option<crate::agent::ProviderId>,

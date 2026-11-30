@@ -760,6 +760,28 @@ impl RootView {
                                 })
                                 .child(div().id("picker-provider-scroll").flex().flex_col()
                                 .flex_1().min_h_0().gap_1().overflow_y_scroll()
+                                .when(self.new_composer() && self.new_thread.remote.is_none()
+                                    && location == Location::Native && tab.as_ref().is_some_and(|id| id.as_str() == "codex"), |pane| {
+                                    let names = &self.picker.codex_profiles;
+                                    if names.is_empty() && self.new_thread.codex_profile.is_none() { return pane; }
+                                    let selected = self.new_thread.codex_profile.as_deref();
+                                    pane.children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
+                                        let label = format!("{} {}", if name.as_deref() == selected { "✓" } else { "" }, name.as_deref().unwrap_or("既定のアカウント"));
+                                        menu_row(("codex-profile", index), theme)
+                                            .debug_selector(move || format!("codex-profile-{index}"))
+                                            .child(label)
+                                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                if root.composer_provider().as_ref().map(ProviderId::as_str) != Some("codex") {
+                                                    root.new_thread.provider = Some(ProviderId("codex".into()));
+                                                    root.composer.set_model(None);
+                                                    root.composer.effort = None;
+                                                }
+                                                root.new_thread.codex_profile = name.clone();
+                                                root.remember_fresh_choice();
+                                                cx.notify();
+                                            }))
+                                    }))
+                                })
                                 .child(
                                     menu_row("picker-favorites", theme)
                                         .text_size(crate::theme::TEXT_XS)

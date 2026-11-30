@@ -2078,6 +2078,7 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            codex_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
             model: None,

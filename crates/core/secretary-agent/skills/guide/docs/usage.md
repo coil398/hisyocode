@@ -361,3 +361,15 @@ OAuth は HTTPS または localhost で使う。別の端末の Hermes やチャ
 音声入力は `HISYOCODE_STT` に実行ファイルを指定して使う。入力欄の「…」→「音声入力を開始」でその実行ファイルを起動する。
 
 設定の「一般」でテーマ、カラーセット、文字の大きさを変えられる。
+
+### Codex アカウントを選ぶ
+
+ローカル PC の新規スレッドでモデル選択を開き、Codex タブでプロファイル名を選ぶ。「既定のアカウント」は普段の Codex CLI と同じ。選んだ名前は会話に保存される。
+
+名前ごとに専用フォルダーを作り、公式 CLI で ChatGPT にログインする。名前には英数字、ハイフン、アンダースコアが使える。macOS / Linux で work を登録する例。
+
+```sh
+mkdir -p "$HOME/.hisyocode/codex-profiles/work" && CODEX_HOME="$HOME/.hisyocode/codex-profiles/work" codex -c 'cli_auth_credentials_store="file"' login
+```
+
+会話を再開する間はフォルダーとログイン先を維持する。プロファイルを削除した場合やログアウトした場合は、その会話の起動時にエラーが出る。

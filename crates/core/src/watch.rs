@@ -980,6 +980,7 @@ mod tests {
             ("app-child", "owned-child", Some("provider-parent")),
         ] {
             event_replay::save_meta(&home.0, &ThreadMeta {
+                codex_profile: None,
                 thread_id: thread.into(), agent: "claude".into(), native_session_id: Some(native.into()),
                 parent: parent.map(str::to_owned), cwd: None, location: None, title: None, model: None,
             }).unwrap();

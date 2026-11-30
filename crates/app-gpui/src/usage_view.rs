@@ -2126,6 +2126,7 @@ mod limit_tests {
         std::fs::create_dir_all(&agy).unwrap();
         std::fs::write(agy.join("transcript.jsonl"), include_str!("../../core/tests/fixtures/usage/agy-parent.jsonl")).unwrap();
         event_replay::save_meta(&home, &ThreadMeta {
+            codex_profile: None,
             thread_id: id.into(), agent: "agy".into(), cwd: None,
             location: Some(Location::Native), title: Some("Antigravity".into()),
             native_session_id: Some(native_id.into()), model: None, parent: None,

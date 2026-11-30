@@ -440,8 +440,26 @@ fn start_live(
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
-    let overrides = crate::mcp_selection::codex_args(&crate::sys::home_dir(), &params.location, &params.cwd)?;
-    let launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current(), overrides)?;
+    let home = crate::sys::home_dir();
+    let profile_home = match &params.codex_profile {
+        None => None,
+        Some(name) if params.location == Location::Native => Some(
+            crate::codex_profiles::resolve(&home, name).ok_or_else(|| AgentError::Rejected {
+                message: format!("Codex プロファイル「{name}」が見つかりません"),
+            })?,
+        ),
+        Some(_) => return Err(AgentError::Rejected {
+            message: "この場所ではアカウントを選べません".into(),
+        }),
+    };
+    let mut overrides = crate::mcp_selection::codex_args(&home, &params.location, &params.cwd, profile_home.as_deref())?;
+    if profile_home.is_some() {
+        overrides.extend(["-c", r#"cli_auth_credentials_store="file""#, "-c", r#"model_provider="openai""#].map(String::from));
+    }
+    let mut launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current(), overrides)?;
+    if let Some(home) = profile_home {
+        launch.env.push(("CODEX_HOME".into(), home.to_string_lossy().into_owned()));
+    }
     let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
@@ -457,6 +475,14 @@ fn start_live(
         return Err(rpc.failed_start(err));
     }
 
+    if params.codex_profile.is_some() {
+        let account = rpc.request("account/read", json!({"refreshToken": false}), INIT_TIMEOUT);
+        if !account.is_ok_and(|reply| reply.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt")) {
+            return Err(rpc.failed_start(AgentError::Rejected {
+                message: "選んだ Codex プロファイルで ChatGPT にログインしてください".into(),
+            }));
+        }
+    }
     let native_id = match handshake_thread(&rpc, &params, &cwd) {
         Ok(v) => v,
         Err(err) => return Err(rpc.failed_start(err)),
@@ -1661,6 +1687,7 @@ mod tests {
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {
+            codex_profile: None,
             cwd: PathBuf::from(cwd),
             additional_folders: Vec::new(),
             model: None,
@@ -2471,6 +2498,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let result = CodexAdapter::new().start(
             StartParams {
+                codex_profile: None,
                 cwd: dir.clone(),
                 additional_folders: Vec::new(),
                 model: None,

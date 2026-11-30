@@ -2081,8 +2081,23 @@ impl RootView {
         } else {
             Some(std::path::PathBuf::from(&self.live.cwd))
         };
-        let provider = self.live.selected_provider_id();
-        let location = self.live.selected_location();
+        let mut provider = self.live.selected_provider_id();
+        let mut location = self.live.selected_location();
+        let codex_profile = if self.composer_provider().as_ref().is_some_and(|id| id.as_str() == "codex") {
+            if self.new_composer() {
+                self.new_thread.codex_profile.clone().filter(|_| self.new_thread.remote.is_none() && self.composer_location() == Location::Native)
+            } else {
+                self.list.selected_session().and_then(|session| {
+                    let home = hisyocode_core::sys::home_dir();
+                    let thread = hisyocode_core::event_replay::thread_id_for(&home, &session.id.0)?;
+                    hisyocode_core::event_replay::load_meta(&home, &thread)?.codex_profile
+                })
+            }
+        } else { None };
+        if codex_profile.is_some() {
+            provider = self.composer_provider();
+            location = self.composer_location();
+        }
         let permission = self.live.permission.clone();
         let client = self.live.client();
         self.manual_command("thread.fanout", move || {
@@ -2106,6 +2121,7 @@ impl RootView {
                 let model = plan.model;
                 last_plan = Some((cwd.clone(), model.clone()));
                 let params = StartParams {
+                    codex_profile: codex_profile.clone(),
                     cwd: cwd.into(), model: Some(model.trim().into()), location: location.clone(),
                     permission_mode: permission.clone(), additional_folders: Vec::new(), initial_prompt: None,
                     resume_native_id: None, fork_from_native_id: None, effort: None,
@@ -11739,6 +11755,7 @@ mod tests {
                 event: AgentEvent::Started { native_session_id: native.into(), model: "demo".into() },
             }, None).unwrap();
             event_replay::save_meta(&home, &ThreadMeta {
+                codex_profile: None,
                 thread_id: id.into(), parent: parent.map(str::to_owned), agent: "codex".into(),
                 native_session_id: Some(native.into()), cwd: None, location: None, title: None, model: None,
             }).unwrap();
@@ -12646,6 +12663,7 @@ mod tests {
         let supervisor = root.live.supervisor_handle().unwrap();
         let thread = ThreadId("h-queue-reconnected".into());
         supervisor.resume_owned(&ProviderId("agy".into()), StartParams {
+            codex_profile: None,
             cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
             permission_mode: hisyocode_core::session::PermissionMode::Supervised,
             initial_prompt: None, resume_native_id: Some("native-agy".into()),
@@ -12688,6 +12706,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             supervisor.subscribe(Arc::new(move |event| { let _ = tx.send(event.event.clone()); }));
             let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+                codex_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
                 initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
@@ -12763,6 +12782,7 @@ mod tests {
             root.live = LivePanel::fake(script);
             let supervisor = root.live.supervisor_handle().unwrap();
             let thread = supervisor.start(&ProviderId("claude".into()), StartParams {
+                codex_profile: None,
                 cwd: std::env::temp_dir(), additional_folders: Vec::new(), model: None,
                 permission_mode: hisyocode_core::session::PermissionMode::Supervised,
                 initial_prompt: None, resume_native_id: None, fork_from_native_id: None,
