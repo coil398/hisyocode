@@ -10,7 +10,7 @@ pub(super) fn collect(root: &Path, now: u128) -> Vec<Agent> {
     if !db.is_file() {
         return Vec::new();
     }
-    match read_summaries(root, &db, now) {
+    match read_summaries(root, &db, now, None) {
         Ok(agents) => agents,
         Err(error) => {
             crate::dlog::err("scan.agy", &error.to_string());
@@ -19,13 +19,24 @@ pub(super) fn collect(root: &Path, now: u128) -> Vec<Agent> {
     }
 }
 
-fn read_summaries(root: &Path, db: &Path, now: u128) -> rusqlite::Result<Vec<Agent>> {
+pub(super) fn transcript_agent(path: &Path) -> Option<Agent> {
+    let root = path.parent()?.parent()?;
+    let id = path.file_stem()?.to_str()?;
+    read_summaries(root, &root.join("conversation_summaries.db"), crate::scan::now_ms(), Some(id))
+        .ok()?.into_iter().next()
+}
+
+fn read_summaries(root: &Path, db: &Path, now: u128, id: Option<&str>) -> rusqlite::Result<Vec<Agent>> {
     let conn = crate::scan::open_scan_db(db)?;
-    let mut stmt = conn.prepare(
-        "SELECT conversation_id,title,preview,last_modified_time,workspace_uris,\
-         parent_conversation_id,not_fully_idle,killed FROM conversation_summaries",
-    )?;
-    let mut rows = stmt.query([])?;
+    let query = "SELECT conversation_id,title,preview,last_modified_time,workspace_uris,\
+                 parent_conversation_id,not_fully_idle,killed FROM conversation_summaries";
+    let mut stmt = if id.is_some() {
+        conn.prepare(&format!("{query} WHERE conversation_id=?1"))?
+    } else {
+        conn.prepare(query)?
+    };
+    let mut rows = stmt.query(rusqlite::params_from_iter(id))?;
+    let specific = id.is_some();
     let mut agents = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
@@ -36,7 +47,7 @@ fn read_summaries(root: &Path, db: &Path, now: u128) -> rusqlite::Result<Vec<Age
             continue;
         };
         let age = now.saturating_sub(u128::from(updated_at));
-        if age > walk_ms() {
+        if !specific && age > walk_ms() {
             continue;
         }
         let path = root.join("conversations").join(format!("{id}.db"));

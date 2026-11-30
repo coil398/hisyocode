@@ -34,6 +34,10 @@ use crate::ui::{icon_button, ButtonVariant, Icon};
 mod hooks;
 use hooks::{Disclosure, HookRow};
 
+#[path = "shell_subagents.rs"]
+mod shell_subagents;
+use shell_subagents::ShellSubagents;
+
 pub(super) use hisyocode_core::ui_prefs::PanelTab;
 
 const TABS: [(PanelTab, &str); 10] = [
@@ -58,6 +62,7 @@ pub(super) struct RightPanel {
     port_reading: bool,
     expanded: BTreeSet<(ThreadKey, String)>,
     agy: AgySubagents,
+    shell: ShellSubagents,
     filesystems: session_hooks::Filesystems,
     hooks: HookPanel,
     prompts: PromptPanel,
@@ -1100,7 +1105,11 @@ impl RootView {
         })
             .filter(|report| !known_ids.contains(report.id.as_str()))
             .collect();
-        if children.is_empty() && reports.is_empty() && agy_children.is_empty() {
+        let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
+        let shell_children: Vec<_> = self.shell_children(&parent_key).iter()
+            .filter(|child| !known_ids.contains(child.id.as_str()))
+            .collect();
+        if children.is_empty() && reports.is_empty() && agy_children.is_empty() && shell_children.is_empty() {
             let message = if agy.reading && agy.checked_at.is_none() {
                 Some("読み込み中…")
             } else if agy.error.is_some() {
@@ -1136,7 +1145,7 @@ impl RootView {
                     ("child-thread", index),
                     self.presented_title(child),
                     (session_list::runtime_name(&child.agent), &session_list::agent_label(&child.agent)),
-                    status,
+                    session_list::status_badge(status, theme),
                     elapsed(
                         status,
                         child.started_at,
@@ -1156,7 +1165,6 @@ impl RootView {
             );
         }
 
-        let parent_key = self.panel_key().unwrap_or_else(|| ThreadKey::of(parent));
         for (index, report) in reports.into_iter().enumerate() {
             let status = provider_status(report.status);
             let key = (parent_key.clone(), report.id.clone());
@@ -1166,7 +1174,7 @@ impl RootView {
                     ("provider-child", index),
                     title,
                     (session_list::runtime_name(&parent.agent), &session_list::agent_label(&parent.agent)),
-                    status,
+                    session_list::status_badge(status, theme),
                     elapsed(status, report.started_at, Some(report.updated_at)),
                     &report.summary,
                     theme,
@@ -1199,7 +1207,7 @@ impl RootView {
             let expanded = self.right_panel.expanded.contains(&key);
             let id = child.id.clone();
             let row = subagent_row(
-                gpui::SharedString::from(format!("agy-child-{id}")), title, ("agy", model), status,
+                gpui::SharedString::from(format!("agy-child-{id}")), title, ("agy", model), session_list::status_badge(status, theme),
                 elapsed(status, transcript.started_at, transcript.updated_at), &activity, theme,
             )
             .debug_selector(move || format!("agy-child-{id}"))
@@ -1207,6 +1215,31 @@ impl RootView {
                 row.child(agy_subagent_detail(child, self.sidebar.now_ms, theme))
             });
             rows = rows.child(expandable_panel_row(row, key, cx));
+        }
+        for (index, child) in shell_children.into_iter().enumerate() {
+            let status = provider_status(child.status);
+            let provider = child.source.provider();
+            let label = match child.status {
+                subagents::Status::Attention => "失敗",
+                _ => status.label(),
+            };
+            let duration = child.started_at.filter(|_| status == RowStatus::Running || child.finished_at.is_some())
+                .map(|start| elapsed(status, Some(start), child.finished_at));
+            let mut row = subagent_row(
+                ("shell-child", index), &child.title,
+                (provider, child.model.as_deref().unwrap_or_else(|| crate::live::provider_label(provider))),
+                session_list::status_badge_label(status, label, theme),
+                duration, child.preview.as_deref().unwrap_or_default(), theme,
+            );
+            let usage = child.tokens.map(|tokens| format!("{} tokens", hisyocode_core::usage::format_usage_tokens(tokens)));
+            let usage = usage.as_deref().into_iter().chain(child.cost.as_deref()).collect::<Vec<_>>().join(" · ");
+            if !usage.is_empty() {
+                row = row.child(single_line(usage).text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])));
+            }
+            let child = child.clone();
+            rows = rows.child(row.debug_selector(move || format!("shell-child-{index}"))
+                .cursor_pointer()
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| root.open_shell_child(child.clone(), cx))));
         }
         rows.into_any_element()
     }
@@ -1878,8 +1911,8 @@ fn subagent_row(
     id: impl Into<gpui::ElementId>,
     title: &str,
     (provider_id, provider_label): (&str, &str),
-    status: session_list::RowStatus,
-    elapsed: gpui::Div,
+    badge: gpui::Stateful<gpui::Div>,
+    elapsed: impl Into<Option<gpui::Div>>,
     activity: &str,
     theme: Theme,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1910,10 +1943,9 @@ fn subagent_row(
                         .text_size(crate::theme::TEXT_XS)
                         .text_color(rgb(theme.fg[1]))
                         .child(single_line(provider_label.to_owned()))
-                        .child("·")
-                        .child(elapsed),
+                        .when_some(elapsed.into(), |label, elapsed| label.child("·").child(elapsed)),
                 )
-                .child(session_list::status_badge(status, theme)),
+                .child(badge),
         )
         .when_some(activity, |row, activity| row.child(
             single_line(activity.to_owned())
@@ -2172,6 +2204,56 @@ mod tests {
             let data = &root.right_panel.prompts.data;
             assert!(data.instructions.is_empty());
             assert!(data.turns.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn shell_child_opens_the_provider_transcript(cx: &mut gpui::TestAppContext) {
+        const CHILD: &str = "019d9ae1-9afe-7d92-8d3d-9d372536083a";
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".codex/sessions/2023/11/14");
+        fs::create_dir_all(&directory).unwrap();
+        let child = directory.join(format!("rollout-2023-11-14T22-13-20-{CHILD}.jsonl"));
+        let events = [
+            serde_json::json!({"type":"session_meta","timestamp":1700000000001_u64,"payload":{"id":CHILD,"cwd":"/child","source":"exec"}}),
+            serde_json::json!({"type":"event_msg","timestamp":1700000000002_u64,"payload":{"type":"user_message","message":"Child prompt"}}),
+            serde_json::json!({"type":"event_msg","timestamp":1700000000003_u64,"payload":{"type":"agent_message","message":"Child reply"}}),
+        ];
+        fs::write(&child, events.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        fs::write(home.path().join("codex-test-state.txt"), format!("OBSERVATION_ROLLOUT_THREAD_ID={CHILD}\n")).unwrap();
+        fs::write(home.path().join("codex-test-done"), "EXIT=0\n").unwrap();
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut parent = session("parent", "Parent", TurnStatus::Completed);
+            parent.agent = AgentKind::Claude;
+            parent.turns[0].items.push(TurnItem::Command {
+                command: "python3 ~/scripts/codex-run.py --work-dir ~ --run-id test".into(),
+                context: hisyocode_core::session::CommandContext {
+                    started_at: Some(1_700_000_000_000), cwd: None,
+                },
+                exit_code: Some(0), output: None, end: Default::default(),
+            });
+            let mut root = RootView::with_sessions(vec![parent]);
+            root.term_base = Some(home.path().to_owned());
+            root.list.select(0);
+            root.show_panel_tab(PanelTab::Subagents);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        let row = cx.debug_bounds("shell-child-0").expect("shell-launched Codex row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+        view.read_with(cx, |root, _| {
+            let child = root.list.selected_session().unwrap();
+            assert_eq!(child.id.0, CHILD);
+            assert!(child.turns.iter().flat_map(|turn| &turn.items).any(|item| {
+                matches!(item, TurnItem::AssistantMessage { text } if text == "Child reply")
+            }));
         });
     }
 

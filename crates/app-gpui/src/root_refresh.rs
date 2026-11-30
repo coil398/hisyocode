@@ -155,6 +155,7 @@ struct OwnedEntry {
 struct WindowedHistory {
     key: ThreadKey,
     stubs: BTreeMap<usize, TurnStub>,
+    shell_calls: Arc<[hisyocode_core::subagents::external::Call]>,
     plan: session_list::TranscriptPlan,
     source: std::sync::Weak<Session>,
     progress: Option<TurnProgress>,
@@ -342,6 +343,7 @@ impl RootView {
         let first = self.refresh.revision == 0;
         let selected = self.selected_key();
         let mut old = std::mem::replace(&mut self.list, next);
+        self.list.carry_opened_external(&mut old);
         self.refresh.revision += 1;
         if self.palette.open && self.palette.argument.is_none() {
             self.palette.invalidate_search();
@@ -449,6 +451,11 @@ impl RootView {
     pub(super) fn history_stubs(&self) -> Option<&BTreeMap<usize, TurnStub>> {
         let history = self.refresh.history.as_ref()?;
         (self.displayed_key().as_ref() == Some(&history.key)).then_some(&history.stubs)
+    }
+
+    pub(super) fn history_shell_calls(&self, key: &ThreadKey) -> Option<Arc<[hisyocode_core::subagents::external::Call]>> {
+        let history = self.refresh.history.as_ref().filter(|history| &history.key == key)?;
+        Some(history.shell_calls.clone())
     }
 
     pub(super) fn owned_transcript_plan(&self, session: &Session) -> Option<&session_list::TranscriptPlan> {
@@ -623,6 +630,10 @@ impl RootView {
         if !self.desktop_services || self.refresh.detail_busy {
             return;
         }
+        if self.showing_external_thread() {
+            self.release_history(cx);
+            return;
+        }
         if self.list.selected_session().is_some_and(|session| {
             self.provisional_owned.contains_key(&session.id.0)
                 || self.fresh_launches.contains_key(&ThreadKey::of(session))
@@ -709,6 +720,7 @@ impl RootView {
                         let source = Arc::downgrade(&session);
                         let history = WindowedHistory {
                             key: background_key, stubs, plan, source, progress, find_query,
+                            shell_calls: entry.history.shell_calls().into(),
                             archived_hits: archived_hits.into(),
                         };
                         Some(((session, history), usage))
@@ -2607,7 +2619,8 @@ mod owned_watch_tests {
         }
 
         let mut rollout = std::fs::OpenOptions::new().append(true).open(&codex).unwrap();
-        writeln!(rollout, "{}", r#"{"timestamp":"2026-11-28T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"external Codex"}]}}"#).unwrap();
+        rollout.write_all(br#"{"timestamp":"2026-11-28T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"external Codex"}]}}"#).unwrap();
+        rollout.write_all(b"\n").unwrap();
 
         let event = |seq, event| ThreadEvent {
             thread_id: ThreadId("h-owned".into()),

@@ -1088,7 +1088,7 @@ fn item_kind_text(typ: &str, item: &Value) -> (ItemKind, String) {
                 .unwrap_or_default(),
         ),
         "commandExecution" => (
-            ItemKind::Command,
+            ItemKind::command(item.get("cwd").and_then(Value::as_str)),
             item.get("command").and_then(Value::as_str).unwrap_or("").into(),
         ),
         "fileChange" => (ItemKind::FileChange, file_change_text(item)),
@@ -2032,7 +2032,10 @@ mod tests {
             }),
         );
         match cmd {
-            AgentEvent::Item { kind: ItemKind::Command, text, .. } => assert_eq!(text, "ls"),
+            AgentEvent::Item { kind: ItemKind::CommandIn { cwd }, text, .. } => {
+                assert_eq!(cwd, std::path::Path::new("/tmp"));
+                assert_eq!(text, "ls");
+            },
             other => panic!("{other:?}"),
         }
 

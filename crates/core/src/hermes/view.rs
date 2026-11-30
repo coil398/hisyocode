@@ -799,7 +799,7 @@ impl Detail {
                     let (operation, target) = tool_operation(payload);
                     let index = live.turn.items.len();
                     live.tools.insert(tool_id, index);
-                    live.turn.items.push(TurnItem::Command { command: target.into(), output, end, exit_code: None });
+                    live.turn.items.push(TurnItem::Command { command: target.into(), output, end, exit_code: None, context: Default::default() });
                     live.turn.tool_updates.insert(index, ToolUpdate {
                         order: live.tool_order, finished, operation: Some(operation), outcome: None,
                     });
@@ -875,6 +875,7 @@ fn history_row(row: &Value) -> Option<HistoryRow> {
             TurnItem::Reasoning { text }
         }
         "tool" => TurnItem::Command {
+            context: Default::default(),
             command: string(&row["name"])
                 .or_else(|| string(&row["tool_name"]))
                 .unwrap_or_else(|| "ツール".into()),
