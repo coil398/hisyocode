@@ -41,11 +41,11 @@ impl McpSettings {
         }
     }
 
-    pub(crate) fn select_client(&mut self, id: &str) {
+    pub(crate) fn select_client(&mut self, id: Option<&str>) {
         self.app = match id {
-            "hermes" => Client::Hermes,
-            "muse" => Client::Muse,
-            "grok" | "grok-bot" => Client::Grok,
+            Some("hermes") => Client::Hermes,
+            Some("muse") => Client::Muse,
+            Some("grok") => Client::Grok,
             _ => Client::Other,
         };
         self.issued = None;

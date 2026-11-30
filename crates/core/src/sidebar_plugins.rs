@@ -1,4 +1,4 @@
-//! 左サイドバーに表示するプラグイン（Hermes・Muse・Grok Bot・カスタム Web ページ）の定義と状態保存。
+//! 左サイドバーに表示するプラグイン（組み込み・カスタム Web ページ）の定義と状態保存。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -37,7 +37,7 @@ impl SidebarPosition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
-    Hermes,
+    Native,
     WebPage,
 }
 
@@ -102,16 +102,6 @@ impl SidebarPluginsConfig {
 pub fn builtins() -> Vec<PluginDescriptor> {
     vec![
         PluginDescriptor {
-            id: "hermes".into(),
-            name: "Hermes".into(),
-            description: "SSH 経由で Hermes Gateway に接続し、会話・送信・承認を操作".into(),
-            kind: PluginKind::Hermes,
-            default_url: None,
-            icon: Some("hermes".into()),
-            mcp_client: Some("hermes".into()),
-            builtin: true,
-        },
-        PluginDescriptor {
             id: "muse".into(),
             name: "Muse".into(),
             description: "Muse のブラウザページへ接続".into(),
@@ -174,8 +164,8 @@ pub fn save_config(home: &Path, cfg: &SidebarPluginsConfig) -> Result<(), String
     save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
 }
 
-pub fn load_descriptors(home: &Path) -> Vec<PluginDescriptor> {
-    let mut out = builtins();
+pub fn load_descriptors(home: &Path, builtins: &[PluginDescriptor]) -> Vec<PluginDescriptor> {
+    let mut out = builtins.to_vec();
     let mut seen: BTreeSet<String> = out.iter().map(|d| d.id.clone()).collect();
     let dir = custom_dir(home);
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -269,13 +259,14 @@ pub fn save_custom_manifest(
     home: &Path,
     name: &str,
     raw_url: &str,
+    builtins: &[PluginDescriptor],
 ) -> Result<PluginDescriptor, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("プラグイン名を入力".into());
     }
     let url = validate_web_url(raw_url)?;
-    let existing: BTreeSet<String> = load_descriptors(home).into_iter().map(|d| d.id).collect();
+    let existing: BTreeSet<String> = load_descriptors(home, builtins).into_iter().map(|d| d.id).collect();
     let id = slug_id(name, &existing);
     let description = format!("{name} のブラウザページへ接続");
     let manifest = PluginManifest {
@@ -301,9 +292,13 @@ pub fn save_custom_manifest(
     })
 }
 
-pub fn remove_custom_manifest(home: &Path, id: &str) -> Result<(), String> {
+pub fn remove_custom_manifest(
+    home: &Path,
+    id: &str,
+    builtins: &[PluginDescriptor],
+) -> Result<(), String> {
     validate_plugin_id(id)?;
-    if builtins().iter().any(|d| d.id == id) {
+    if builtins.iter().any(|d| d.id == id) {
         return Err("組み込みプラグインは削除できない".into());
     }
     let dir = custom_dir(home);
@@ -404,13 +399,13 @@ mod tests {
     }
 
     #[test]
-    fn builtins_include_hermes_muse_and_grok_bot() {
+    fn builtins_include_muse_and_grok_bot() {
         let list = builtins();
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["hermes", "muse", "grok-bot"]);
-        assert_eq!(list[0].kind, PluginKind::Hermes);
-        assert_eq!(list[1].default_url.as_deref(), Some("https://muse.ai"));
-        assert_eq!(list[2].default_url.as_deref(), Some("https://grok.com"));
+        assert_eq!(ids, ["muse", "grok-bot"]);
+        assert!(list.iter().all(|desc| desc.kind == PluginKind::WebPage));
+        assert_eq!(list[0].default_url.as_deref(), Some("https://muse.ai"));
+        assert_eq!(list[1].default_url.as_deref(), Some("https://grok.com"));
     }
 
     #[test]
@@ -459,12 +454,23 @@ mod tests {
     #[test]
     fn custom_manifests_save_load_skip_invalid_or_builtin_collisions_and_remove() {
         let home = Tmp::new("custom");
-        let created = save_custom_manifest(&home.0, "My Tool", "example.com/app").unwrap();
+        let mut builtins = builtins();
+        builtins.insert(0, PluginDescriptor {
+            id: "native-demo".into(),
+            name: "Native Demo".into(),
+            description: String::new(),
+            kind: PluginKind::Native,
+            default_url: None,
+            icon: None,
+            mcp_client: None,
+            builtin: true,
+        });
+        let created = save_custom_manifest(&home.0, "My Tool", "example.com/app", &builtins).unwrap();
         assert_eq!(created.id, "my-tool");
         assert_eq!(created.default_url.as_deref(), Some("https://example.com/app"));
 
         // 重複名は連番 ID になる
-        let created2 = save_custom_manifest(&home.0, "My Tool", "https://example.com/v2").unwrap();
+        let created2 = save_custom_manifest(&home.0, "My Tool", "https://example.com/v2", &builtins).unwrap();
         assert_eq!(created2.id, "my-tool-2");
 
         // 不正 JSON / 不正 URL / 組み込み衝突は無視される
@@ -481,16 +487,23 @@ mod tests {
         )
         .unwrap();
 
-        let descs = load_descriptors(&home.0);
+        fs::write(
+            dir.join("native-collision.json"),
+            r#"{"id":"native-demo","name":"Fake Native","url":"https://evil.example"}"#,
+        )
+        .unwrap();
+
+        let descs = load_descriptors(&home.0, &builtins);
+        assert_eq!(descs[0].kind, PluginKind::Native);
         let ids: Vec<&str> = descs.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["hermes", "muse", "grok-bot", "my-tool", "my-tool-2"]);
+        assert_eq!(ids, ["native-demo", "muse", "grok-bot", "my-tool", "my-tool-2"]);
         let muse = descs.iter().find(|d| d.id == "muse").unwrap();
         assert_eq!(muse.default_url.as_deref(), Some("https://muse.ai"));
 
-        assert!(remove_custom_manifest(&home.0, "hermes").is_err());
-        remove_custom_manifest(&home.0, "my-tool").unwrap();
-        let after: Vec<String> = load_descriptors(&home.0).into_iter().map(|d| d.id).collect();
-        assert_eq!(after, ["hermes", "muse", "grok-bot", "my-tool-2"]);
+        assert!(remove_custom_manifest(&home.0, "native-demo", &builtins).is_err());
+        remove_custom_manifest(&home.0, "my-tool", &builtins).unwrap();
+        let after: Vec<String> = load_descriptors(&home.0, &builtins).into_iter().map(|d| d.id).collect();
+        assert_eq!(after, ["native-demo", "muse", "grok-bot", "my-tool-2"]);
     }
 
     #[test]

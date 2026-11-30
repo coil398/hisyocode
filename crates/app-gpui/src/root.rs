@@ -136,6 +136,8 @@ mod sidebar_index;
 use sidebar_index::{SidebarIndex, SidebarRequest, SidebarStatuses};
 #[path = "hermes.rs"]
 mod hermes;
+#[path = "plugin_host.rs"]
+pub(crate) mod plugin_host;
 #[path = "plugins_ui.rs"]
 mod plugins_ui;
 use refresh::RefreshState;
@@ -8193,7 +8195,7 @@ pub fn open(cx: &mut App) {
             remotes: links::remotes(), sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
             recent_folders: RecentFolders::load(&home), hermes: Config::load(&home),
-            plugins: sidebar_plugins::load_descriptors(&home), plugin_config: sidebar_plugins::load_config(&home),
+            plugins: sidebar_plugins::load_descriptors(&home, plugin_host::builtins()), plugin_config: sidebar_plugins::load_config(&home),
             projects: project_meta::load(&home), queue: QueueStore::load(&home),
             providers: ProjectProviders::load(&home), live: LivePanel::desktop(), home,
         }
@@ -8258,6 +8260,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
+                root.start_native_plugins(&home, cx);
                 cx.on_app_quit(|root, cx| {
                     let webview = root.plugins.webview.borrow_mut().shutdown(cx);
                     let state = root.state_writer.take();

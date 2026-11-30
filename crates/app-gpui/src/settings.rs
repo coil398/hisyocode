@@ -14,6 +14,7 @@ use hisyocode_core::{
     agent::Supervisor, model_prefs::ModelPrefs, session::PermissionMode,
     usage_history::ModelSummary,
 };
+use hisyocode_core::sidebar_plugins::{PluginDescriptor, PluginKind};
 use hisyocode_server::backend::CoreBackend;
 use hisyocode_server::launch::{self, Env};
 use hisyocode_server::pairing::OsIssuer;
@@ -22,7 +23,7 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, Context, SharedString};
 
 use crate::qr;
-use crate::root::{input_field, settings_filter_field, Focus, InputField, RootView};
+use crate::root::{input_field, plugin_host, settings_filter_field, Focus, InputField, RootView};
 use crate::theme::{Theme, ThemePreset};
 
 const DEFAULT_PORT: u16 = 17_475;
@@ -880,9 +881,9 @@ impl Page {
 
     fn groups(self) -> &'static [Group] {
         match self {
-            Self::Resources => &[Group("", &[Row("resources", "リソース使用量", "")])],
+            Self::Resources => &[Group::Settings("", &[Row("resources", "リソース使用量", "")])],
             Self::General => &[
-                Group("表示", &[
+                Group::Settings("表示", &[
                     Row("theme", "テーマ", ""),
                     Row("color-theme", "カラーセット", ""),
                     Row("text-size", "文字の大きさ", ""),
@@ -890,7 +891,7 @@ impl Page {
                     Row("settings.toggleResources", "リソース使用量を表示", ""),
                     Row("workspace.toggleGrouping", "ワークスペースでまとめる", ""),
                 ]),
-                Group("動き", &[
+                Group::Settings("動き", &[
                     Row("features.toggleAutoWorktree", "worktree を自動で作る", "新規スレッドを別の worktree で開始"),
                     Row("features.toggleAutoTitle", "タイトルを自動で付ける", ""),
                     Row("titles.setInstructions", "タイトルの指示文", ""),
@@ -902,7 +903,7 @@ impl Page {
                     Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
                     Row("compact-threshold", "圧縮を始める使用率", ""),
                 ]),
-                Group("送信前の圧縮", &[
+                Group::Settings("送信前の圧縮", &[
                     Row("features.toggleCacheCompact", "キャッシュ切れ後は圧縮してから送る", ""),
                     Row("cache-compact-tokens", "圧縮を始めるトークン数", ""),
                     Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", ""),
@@ -913,76 +914,72 @@ impl Page {
                 ]),
             ],
             Self::Providers => &[
-                Group("この PC と WSL", &[
+                Group::Settings("この PC と WSL", &[
                     Row("provider-status", "導入・ログイン状態", ""),
                     Row("provider-versions", "プロバイダーのバージョン", ""),
                 ]),
-                Group("プロジェクト", &[
+                Group::Settings("プロジェクト", &[
                     Row("project-providers", "プロバイダーの有効・無効", ""),
                 ]),
-                Group("モデル", &[
+                Group::Settings("モデル", &[
                     Row("model-visibility", "モデルの表示・非表示", ""),
                     Row("model-prices", "モデルの価格", ""),
                 ]),
             ],
             Self::Plugins => &[
-                Group("左サイドバー", &[
+                Group::Settings("左サイドバー", &[
                     Row("plugins-visibility", "左サイドバーに表示", ""),
                     Row("plugins-position", "表示位置", ""),
                 ]),
-                Group("組み込み", &[
-                    Row("hermes", "Hermes をつなぐ", ""),
-                    Row("plugin-muse", "Muse をつなぐ", ""),
-                    Row("plugin-grok-bot", "Grok Bot をつなぐ", ""),
-                ]),
-                Group("Web プラグイン", &[
+                Group::BuiltinPlugins,
+                Group::Settings("Web プラグイン", &[
                     Row("plugins-custom", "カスタムプラグイン", ""),
                 ]),
             ],
             Self::Permissions => &[
-                Group("新規スレッド", &[
+                Group::Settings("新規スレッド", &[
                     Row("default-permission", "既定の承認方法", ""),
                 ]),
             ],
             Self::Keys => &[
-                Group("ショートカット", &[
+                Group::Settings("ショートカット", &[
                     Row("keys.reset", "キー割り当ての初期化", ""),
                     Row("keys.list", "キー割り当て", ""),
                 ]),
             ],
             Self::Connection => &[
-                Group("接続サーバー", &[
+                Group::Settings("接続サーバー", &[
                     Row("server", "接続サーバー", ""),
                     Row("listen-scope", "接続できる端末", ""),
                     Row("listen-address", "待ち受けアドレス", ""),
                     Row("share-qr", "接続用 QR", ""),
                     Row("login-startup", "ログオン時に起動", ""),
                 ]),
-                Group("他の PC", &[
+                Group::Settings("他の PC", &[
                     Row("link-url", "他の PC からつなぐ URL", ""),
                     Row("linked-pcs", "つないだ PC", ""),
                 ]),
             ],
-            Self::Mcp => &[Group("", &[Row("agent-mcp", "MCP", "")])],
-            Self::Sharing => &[Group("", &[Row("mcp", "外部アプリの接続", "")])],
+            Self::Mcp => &[Group::Settings("", &[Row("agent-mcp", "MCP", "")])],
+            Self::Sharing => &[Group::Settings("", &[Row("mcp", "外部アプリの接続", "")])],
             Self::Data => &[
-                Group("会話履歴", &[
+                Group::Settings("会話履歴", &[
                     Row("history", "会話の記録", ""),
                     Row("thread.export", "会話の書き出し", "選択中の会話を Markdown で保存"),
                 ]),
-                Group("", &[
+                Group::Settings("", &[
                     Row("usage", "使用量", ""),
                 ]),
             ],
             Self::About => &[
-                Group("hisyocode", &[
+                Group::Settings("hisyocode", &[
                     Row("version", "バージョン", ""),
                     Row("log-path", "ログの場所", ""),
                     Row("diagnostics.export", "診断の書き出し", "調査用ログをまとめて保存"),
                 ]),
             ],
             Self::Project => &[
-                Group("", &[
+                Group::Settings("", &[
                     Row("project.identity", "プロジェクト", ""),
                     Row("repository", "リポジトリ", ""),
                     Row("diff-comments", "差分コメント", ""),
@@ -997,16 +994,69 @@ impl Page {
     }
 }
 
-struct Group(&'static str, &'static [Row]);
+enum Group {
+    Settings(&'static str, &'static [Row]),
+    BuiltinPlugins,
+}
+
+impl Group {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Settings(title, _) => title,
+            Self::BuiltinPlugins => "組み込み",
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = SettingsRow> {
+        let (settings, plugins) = match self {
+            Self::Settings(_, rows) => (*rows, &[][..]),
+            Self::BuiltinPlugins => (&[][..], plugin_host::builtins()),
+        };
+        settings.iter().copied().map(SettingsRow::Setting)
+            .chain(plugins.iter().map(SettingsRow::Plugin))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Row(&'static str, &'static str, &'static str);
 
-fn search_rows(query: &str) -> impl Iterator<Item = (Page, Row)> {
+#[derive(Clone, Copy)]
+enum SettingsRow {
+    Setting(Row),
+    Plugin(&'static PluginDescriptor),
+}
+
+impl SettingsRow {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Setting(row) => row.0,
+            Self::Plugin(desc) => &desc.id,
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Setting(row) => row.1.into(),
+            Self::Plugin(desc) => format!("{} をつなぐ", desc.name).into(),
+        }
+    }
+
+    fn search_id(self) -> String {
+        match self {
+            Self::Plugin(desc) if desc.kind == PluginKind::WebPage => format!("plugin-{}", desc.id),
+            _ => self.id().to_owned(),
+        }
+    }
+}
+
+fn search_rows(query: &str) -> impl Iterator<Item = (Page, SettingsRow)> {
     let query = query.trim().to_lowercase();
     Page::ALL.into_iter().flat_map(|page| {
-        page.groups().iter().flat_map(move |group| group.1.iter().map(move |row| (page, *row)))
-    }).filter(move |(_, row)| row.1.to_lowercase().contains(&query) || row.2.to_lowercase().contains(&query))
+        page.groups().iter().flat_map(move |group| group.rows().map(move |row| (page, row)))
+    }).filter(move |(_, row)| {
+        row.label().to_lowercase().contains(&query)
+            || matches!(row, SettingsRow::Setting(Row(_, _, description)) if description.to_lowercase().contains(&query))
+    })
 }
 
 impl Settings {
@@ -1058,7 +1108,7 @@ impl Settings {
     }
 }
 
-fn matches(root: &RootView) -> impl Iterator<Item = (Page, Row)> + '_ {
+fn matches(root: &RootView) -> impl Iterator<Item = (Page, SettingsRow)> + '_ {
     search_rows(&root.settings.query).filter(|(_, row)| row_available(root, *row))
 }
 
@@ -1072,7 +1122,7 @@ pub(crate) fn move_search(root: &mut RootView, delta: isize) {
 pub(crate) fn submit_search(root: &mut RootView) {
     let result = matches(root).nth(root.settings.search_index);
     if let Some((page, row)) = result {
-        root.settings.jump(page, row.0);
+        root.settings.jump(page, row.id());
         root.remember_settings_page();
     }
 }
@@ -1081,7 +1131,10 @@ fn meaningfully_present(value: &str) -> bool {
     !matches!(value.trim(), "" | "なし" | "設定なし" | "未確認" | "未取得")
 }
 
-fn row_available(root: &RootView, row: Row) -> bool {
+fn row_available(root: &RootView, row: SettingsRow) -> bool {
+    let SettingsRow::Setting(row) = row else {
+        return true;
+    };
     let settings = &root.settings;
     let data = &root.frame_data().settings;
     let project_loaded = data.project_cwd.is_some()
@@ -1131,12 +1184,12 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
     } else {
         let results: Vec<_> = matches(root).collect();
         nav = nav.children(results.into_iter().enumerate().map(|(index, (page, row))| {
-                nav_item(format!("settings-result-{}", row.0), row.1, index == settings.search_index, theme)
+                nav_item(format!("settings-result-{}", row.search_id()), row.label(), index == settings.search_index, theme)
                     .child(hint(page.title(), theme))
                     .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
                         root.hermes.editing = None;
                         root.plugins.settings_editing = None;
-                        root.settings.jump(page, row.0);
+                        root.settings.jump(page, row.id());
                         root.remember_settings_page();
                         root.ensure_focus(cx).focus(window);
                         cx.notify();
@@ -1150,12 +1203,13 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         .track_scroll(settings.scroll()).px_6().pb_6();
     let mut row_index = 0;
     let mut shown_groups = 0usize;
-    for Group(title, rows) in page.groups() {
-        let rows = rows.iter().copied().filter(|row| row_available(root, *row));
+    for group in page.groups() {
+        let title = group.title();
+        let rows = group.rows().filter(|row| row_available(root, *row));
         let mut group_has_row = false;
         for (index, row) in rows.enumerate() {
             group_has_row = true;
-            if jump_to == Some(row.0) {
+            if jump_to == Some(row.id()) {
                 settings.scroll().scroll_to_top_of_item(row_index);
             }
             row_index += 1;
@@ -1163,7 +1217,13 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             content = content.child(div().w(content_width).min_w_0().flex_shrink_0()
                 .when(show_divider, |section| section.mt_3().pt_1().border_t_1().border_color(rgb(theme.line)))
                 .when(index == 0 && !title.is_empty(), |section| section.child(section_label(title, theme)))
-                .child(render_row(root, row, theme, cx)));
+                .child(match row {
+                    SettingsRow::Setting(row) => render_row(root, row, theme, cx),
+                    SettingsRow::Plugin(desc) => match plugin_host::native_plugin(&desc.id) {
+                        Some(plugin) => plugin.render_settings(root, theme, cx),
+                        None => root.render_web_plugin_settings(&desc.id, theme, cx),
+                    },
+                }));
         }
         if group_has_row {
             shown_groups += 1;
@@ -1234,11 +1294,12 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             }))
 }
 
-fn nav_item(id: String, label: &'static str, active: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
+fn nav_item(id: String, label: impl Into<SharedString>, active: bool, theme: Theme) -> gpui::Stateful<gpui::Div> {
     let selector = id.clone();
-    let caption = div().flex().items_center().gap_2().child(label);
+    let label = label.into();
+    let caption = div().flex().items_center().gap_2().child(label.clone());
     #[cfg(test)]
-    let caption = crate::theme::hover_test::measure_label(caption, label.into());
+    let caption = crate::theme::hover_test::measure_label(caption, label);
     div().id(SharedString::from(id)).debug_selector(move || selector.clone())
         .flex().flex_col().justify_center().min_h(px(36.)).flex_shrink_0().px_2().py_1()
         .rounded(crate::theme::R_SM).cursor_pointer()
@@ -1260,9 +1321,6 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
     if id == "mcp" { return crate::mcp_settings::element(root, theme, cx).into_any_element(); }
     if id == "plugins-visibility" { return root.render_plugins_visibility_settings(theme, cx); }
     if id == "plugins-position" { return root.render_plugins_position_settings(theme, cx); }
-    if id == "hermes" { return root.render_hermes_settings(theme, cx); }
-    if id == "plugin-muse" { return root.render_web_plugin_settings("muse", theme, cx); }
-    if id == "plugin-grok-bot" { return root.render_web_plugin_settings("grok-bot", theme, cx); }
     if id == "plugins-custom" { return root.render_custom_plugins_settings(theme, cx); }
     let settings = &root.settings;
     let frame = root.frame_data();
@@ -2163,7 +2221,7 @@ mod tests {
                 "provider-status", "provider-versions", "project-providers", "model-visibility", "model-prices",
             ]),
             (Page::Plugins, &[
-                "plugins-visibility", "plugins-position", "hermes", "plugin-muse", "plugin-grok-bot", "plugins-custom",
+                "plugins-visibility", "plugins-position", "plugins-custom",
             ]),
             (Page::Permissions, &["default-permission"]),
             (Page::Keys, &["keys.reset", "keys.list"]),
@@ -2179,8 +2237,12 @@ mod tests {
         ];
         let mut all_ids = std::collections::BTreeSet::new();
         for (page, expected_ids) in expected {
-            let ids: Vec<_> = page.groups().iter().flat_map(|group| group.1.iter().map(|row| row.0)).collect();
-            assert_eq!(&ids, expected_ids, "{}", page.title());
+            let mut expected_ids = expected_ids.to_vec();
+            if *page == Page::Plugins {
+                expected_ids.splice(2..2, plugin_host::builtins().iter().map(|desc| desc.id.as_str()));
+            }
+            let ids: Vec<_> = page.groups().iter().flat_map(|group| group.rows().map(SettingsRow::id)).collect();
+            assert_eq!(ids, expected_ids, "{}", page.title());
             assert!(ids.into_iter().all(|id| all_ids.insert(id)));
         }
         assert_eq!(expected.len(), Page::ALL.len());
@@ -2188,9 +2250,14 @@ mod tests {
 
     #[test]
     fn search_finds_a_setting_by_its_label_across_pages() {
-        let matches: Vec<_> = search_rows(" url ").map(|(page, row)| (page, row.0)).collect();
+        let matches: Vec<_> = search_rows(" url ").map(|(page, row)| (page, row.id())).collect();
         assert_eq!(matches, [(Page::Connection, "link-url")]);
         assert_eq!(search_rows("該当しない語").count(), 0);
+        for desc in plugin_host::builtins() {
+            let (page, row) = search_rows(&desc.name).find(|(_, row)| row.id() == desc.id).unwrap();
+            assert_eq!(page, Page::Plugins);
+            assert_eq!(row.label().as_ref(), format!("{} をつなぐ", desc.name));
+        }
     }
 
     #[test]

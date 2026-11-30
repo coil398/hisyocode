@@ -356,6 +356,7 @@ pub(crate) enum InputField {
     HermesHost,
     HermesProfile,
     PluginSettingsUrl,
+    NativePlugin(&'static str, &'static str),
     CustomPluginName,
     CustomPluginUrl,
     PluginPageUrl,
@@ -1207,8 +1208,8 @@ fn input_field_with_id(
     let single_line = field != InputField::Composer;
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
-        Some(tag) => format!("text-input-{}-{tag}", field as usize).into(),
-        None => format!("text-input-{}", field as usize).into(),
+        Some(tag) => format!("text-input-{field:?}-{tag}").into(),
+        None => format!("text-input-{field:?}").into(),
     };
     div()
         .id(elem_id)
@@ -1544,6 +1545,8 @@ impl RootView {
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
             InputField::PluginSettingsUrl => self.plugins.editing_url_text(),
+            InputField::NativePlugin(id, key) => super::plugin_host::native_plugin(id)
+                .map_or("", |plugin| plugin.field_text(self, key)),
             InputField::CustomPluginName => &self.plugins.custom_name,
             InputField::CustomPluginUrl => &self.plugins.custom_url,
             InputField::PluginPageUrl => &self.plugins.page_url_draft,
@@ -1772,6 +1775,11 @@ impl RootView {
             InputField::HermesHost => self.hermes.host = text,
             InputField::HermesProfile => self.hermes.profile = text,
             InputField::PluginSettingsUrl => self.plugins.set_editing_url_text(text),
+            InputField::NativePlugin(id, key) => {
+                if let Some(plugin) = super::plugin_host::native_plugin(id) {
+                    plugin.set_field_text(self, key, text);
+                }
+            }
             InputField::CustomPluginName => self.plugins.custom_name = text,
             InputField::CustomPluginUrl => self.plugins.custom_url = text,
             InputField::PluginPageUrl => self.plugins.page_url_draft = text,
@@ -1795,6 +1803,14 @@ impl RootView {
         if field != InputField::Terminal {
             self.set_input_selection(field, Selection::at(caret.into()), None);
         }
+    }
+
+    pub(super) fn focus_plugin_settings_input(&mut self, field: InputField, filter: Option<&str>) {
+        self.focus = Focus::Settings;
+        self.settings.search_focused = false;
+        self.settings.focused_filter = None;
+        self.hermes.editing = None;
+        self.plugins.settings_editing = Some((field, filter.map(str::to_owned)));
     }
 
     fn press_text_field(
@@ -1845,13 +1861,10 @@ impl RootView {
                 self.hermes.editing = Some(field);
                 self.plugins.settings_editing = None;
             }
-            InputField::PluginSettingsUrl | InputField::CustomPluginName | InputField::CustomPluginUrl => {
-                self.focus = Focus::Settings;
-                self.settings.search_focused = false;
-                self.settings.focused_filter = None;
-                self.hermes.editing = None;
-                self.plugins.settings_editing = Some((field, filter.map(str::to_owned)));
-            }
+            InputField::PluginSettingsUrl
+            | InputField::NativePlugin(..)
+            | InputField::CustomPluginName
+            | InputField::CustomPluginUrl => self.focus_plugin_settings_input(field, filter),
             _ => {}
         }
         if self.input_target() != Some(field) {

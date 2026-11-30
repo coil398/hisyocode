@@ -71,8 +71,6 @@ pub struct Config {
     #[serde(default)]
     pub features: crate::extra::Features,
     #[serde(default)]
-    pub addon_off: Vec<String>,
-    #[serde(default)]
     pub cursor_api_key: Option<String>,
 }
 

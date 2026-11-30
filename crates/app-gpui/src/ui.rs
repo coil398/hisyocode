@@ -80,11 +80,11 @@ lucide_icons! {
 
 pub struct IconAssets;
 
-struct ProviderAsset {
-    id: &'static str,
-    path: &'static str,
-    bytes: &'static [u8],
-    color: bool,
+pub(crate) struct ProviderAsset {
+    pub(crate) id: &'static str,
+    pub(crate) path: &'static str,
+    pub(crate) bytes: &'static [u8],
+    pub(crate) color: bool,
 }
 
 macro_rules! provider_assets {
@@ -108,14 +108,19 @@ provider_assets! {
     "agy" => "antigravity-color", true;
     "devin" => "devin", false;
     "opencode" => "opencode", false;
-    "hermes" => "nousresearch", false;
     "muse" => "muse", false;
+}
+
+fn provider_assets() -> impl Iterator<Item = &'static ProviderAsset> {
+    PROVIDER_ASSETS.iter().chain(
+        crate::root::plugin_host::NATIVE_PLUGINS.iter().filter_map(|plugin| plugin.logo()),
+    )
 }
 
 impl IconAssets {
     fn entries() -> impl Iterator<Item = (&'static str, &'static [u8])> {
         ICON_ASSETS.iter().map(|(icon, bytes)| (icon.path(), *bytes))
-            .chain(PROVIDER_ASSETS.iter().map(|asset| (asset.path, asset.bytes)))
+            .chain(provider_assets().map(|asset| (asset.path, asset.bytes)))
     }
 }
 
@@ -142,12 +147,9 @@ pub fn icon(icon: Icon, size: Pixels, color: u32) -> Svg {
 fn provider_asset(provider_id: &str) -> Option<&'static ProviderAsset> {
     let id = match provider_id {
         "antigravity" => "agy",
-        "Hermes" => "hermes",
-        "Muse" => "muse",
-        "grok-bot" | "Grok Bot" => "grok",
         id => id,
     };
-    PROVIDER_ASSETS.iter().find(|asset| asset.id == id)
+    provider_assets().find(|asset| asset.id == id)
 }
 
 pub fn provider_logo(provider_id: &str, size: Pixels) -> Option<Div> {
@@ -173,11 +175,8 @@ fn provider_logos_resolve_to_embedded_assets() {
         ("antigravity", "antigravity-color"),
         ("devin", "devin"),
         ("opencode", "opencode"),
-        ("Hermes", "nousresearch"),
         ("hermes", "nousresearch"),
-        ("Muse", "muse"),
         ("muse", "muse"),
-        ("grok-bot", "grok"),
     ] {
         let path = provider_asset(id).expect(id).path;
         assert_eq!(path, format!("providers/{name}.svg"));

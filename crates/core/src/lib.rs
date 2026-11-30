@@ -3,7 +3,6 @@
 mod test_home;
 
 pub mod agent;
-pub mod addon;
 pub mod bridge;
 pub mod checkpoint;
 pub mod checkpoints;
@@ -35,6 +34,7 @@ pub mod model_prefs;
 pub mod multimodel;
 pub mod node;
 pub mod notify;
+pub mod notion;
 pub mod oauth;
 pub mod openai;
 pub mod pending;
