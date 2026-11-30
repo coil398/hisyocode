@@ -19,7 +19,7 @@ pub(crate) struct McpSettings {
     pub pending: Option<PendingApproval>,
     pub issued: Option<String>,
     pub tailnet: Option<Tailnet>,
-    tailnet_checked: bool,
+    tailnet_check: Option<u64>,
     use_https: bool,
     use_bearer: bool,
     app: Client,
@@ -33,7 +33,7 @@ impl McpSettings {
             pending: None,
             issued: None,
             tailnet: None,
-            tailnet_checked: false,
+            tailnet_check: None,
             use_https: false,
             use_bearer: false,
             app: Client::Claude,
@@ -54,29 +54,33 @@ impl McpSettings {
 
 pub(crate) struct Tailnet {
     pub origin: String,
+    pub https_enabled: bool,
     ip: Option<String>,
 }
 
+pub(crate) fn detect_tailnet() -> Option<(std::path::PathBuf, Tailnet)> {
+    let cli = hisyocode_core::bridge::tailscale_bin()?;
+    let output = hisyocode_core::sys::cmd(&cli).args(["status", "--json"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some((cli, parse_tailnet(&output.stdout)?))
+}
+
 pub(crate) fn check_tailnet(root: &mut RootView, cx: &mut Context<RootView>) {
-    if root.settings.mcp.tailnet_checked {
+    let generation = root.settings.data_generation;
+    if root.settings.mcp.tailnet_check == Some(generation) {
         return;
     }
-    root.settings.mcp.tailnet_checked = true;
+    root.settings.mcp.tailnet_check = Some(generation);
     cx.spawn(async move |this, cx| {
-        let detected = cx
-            .background_executor()
-            .spawn(async move {
-                let output = hisyocode_core::sys::cmd("tailscale")
-                    .args(["status", "--json"])
-                    .output()
-                    .ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                parse_tailnet(&output.stdout)
-            })
-            .await;
+        let detected = cx.background_executor().spawn(async move {
+            detect_tailnet().map(|(_, tailnet)| tailnet)
+        }).await;
         let _ = this.update(cx, |root, cx| {
+            if root.settings.mcp.tailnet_check != Some(generation) {
+                return;
+            }
             root.settings
                 .mcp
                 .auth
@@ -114,6 +118,8 @@ fn parse_tailnet(bytes: &[u8]) -> Option<Tailnet> {
         .map(str::to_owned);
     Some(Tailnet {
         origin: format!("https://{}", host.to_ascii_lowercase()),
+        https_enabled: this["CapMap"].get("https").is_some()
+            || this["Capabilities"].as_array().is_some_and(|caps| caps.iter().any(|cap| cap == "https")),
         ip,
     })
 }
@@ -252,22 +258,19 @@ fn copy_row(
         .child(copy(id, value, theme, cx))
 }
 
+pub(crate) fn relative_age(time: u64) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let age = now.saturating_sub(time);
+    match age {
+        0..60 => "たった今".into(),
+        60..3600 => format!("{} 分前", age / 60),
+        3600..86400 => format!("{} 時間前", age / 3600),
+        _ => format!("{} 日前", age / 86400),
+    }
+}
+
 fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> impl IntoElement {
-    let last_used = grant
-        .last_used
-        .map(|time| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            match now.saturating_sub(time) {
-                0..60 => "たった今".into(),
-                60..3600 => format!("{} 分前", (now - time) / 60),
-                3600..86400 => format!("{} 時間前", (now - time) / 3600),
-                _ => format!("{} 日前", (now - time) / 86400),
-            }
-        })
-        .unwrap_or_else(|| "使用履歴なし".into());
+    let last_used = grant.last_used.map(relative_age).unwrap_or_else(|| "使用履歴なし".into());
     let id = grant.id;
     div()
         .flex()

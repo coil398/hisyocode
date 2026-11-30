@@ -178,7 +178,7 @@ pub fn listen_ips() -> Vec<String> {
     crate::sys::listen_ips()
 }
 
-fn tailscale_bin() -> Option<PathBuf> {
+pub fn tailscale_bin() -> Option<PathBuf> {
     for p in [
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -202,6 +202,13 @@ fn tailscale_bin() -> Option<PathBuf> {
                 return Some(path);
             }
         }
+    }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join("Tailscale/tailscale.exe"))
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
     }
     None
 }

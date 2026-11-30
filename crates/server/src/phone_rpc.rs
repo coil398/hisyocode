@@ -1798,7 +1798,7 @@ mod tests {
     #[test]
     fn web_push_uses_phone_notice_transitions_without_apns() {
         let home = tempfile::tempdir().unwrap();
-        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into()).unwrap();
+        let paired = crate::phone_auth::issue(home.path(), "Safari".into(), "PC".into(), crate::phone_auth::DeviceKind::Web).unwrap();
         crate::web_push::register(
             home.path(), &paired.device_id,
             &json!({ "subscription": crate::web_push::test_subscription() }),

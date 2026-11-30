@@ -37,9 +37,17 @@ const PAIRING_FILE: &str = "pairing file";
 /// Resolved listen address, pairing file, and optional relay join.
 pub struct Launch {
     addr: SocketAddr,
+    loopback: bool,
     pairing_file: PathBuf,
     relay: Option<RelayJoin>,
     e2e_base: PathBuf,
+}
+
+impl Launch {
+    pub fn with_loopback(mut self, loopback: bool) -> Self {
+        self.loopback = loopback;
+        self
+    }
 }
 
 /// Environment values the process shell already read.
@@ -132,6 +140,7 @@ pub fn parse(
     };
     Ok(Launch {
         addr: parse_bind(&bind_text)?,
+        loopback: false,
         pairing_file: PathBuf::from(pairing_file),
         relay,
         e2e_base,
@@ -194,12 +203,18 @@ where
 {
     let Launch {
         addr,
+        loopback,
         pairing_file,
         relay,
         e2e_base,
     } = launch;
     let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(SystemTime::now);
     let mut server = ws::Server::bind_with_mcp(addr, issuer, backend(), clock, mcp_auth)?;
+    if loopback {
+        if let Err(error) = server.listen_on_loopback() {
+            hisyocode_core::dlog::err("server.loopback", &error.to_string());
+        }
+    }
     let code = server.issue_code(CODE_TTL);
     write_pairing_file(&pairing_file, code.as_bytes())?;
     let claimer = server.relay_claimer();

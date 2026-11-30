@@ -457,6 +457,9 @@ pub const R_CTRL: Pixels = R_SM;
 pub const R_CARD: Pixels = R_MD;
 pub const R_SHEET: Pixels = R_LG;
 
+pub const QR_DARK: u32 = 0x000000;
+pub const QR_LIGHT: u32 = 0xffffff;
+
 const STANDARD_REM_PX: f32 = 16.;
 
 pub fn text_rem_size(text_size: hisyocode_core::ui_prefs::TextSize) -> Pixels {

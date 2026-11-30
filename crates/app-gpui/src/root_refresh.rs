@@ -866,9 +866,11 @@ impl RootView {
             page,
             cwd: self.settings_project_path(),
             share_url: (page == crate::settings::Page::Connection)
-                .then(|| self.settings.share_url().map(str::to_owned)).flatten(),
+                .then(|| self.settings.phone_url()).flatten(),
             data_revision: if page == crate::settings::Page::Data {
                 (self.refresh.revision, self.usage_page.data_revision, self.models.revision)
+            } else if page == crate::settings::Page::Connection {
+                (self.settings.phone_revision(), 0, 0)
             } else {
                 (0, 0, 0)
             },

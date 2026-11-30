@@ -1,6 +1,6 @@
 # iPhone 版 hisyocode
 
-iPhone のカメラで PC の「接続」の QR を読むと、Safari から使える[ウェブアプリ](../crates/core/secretary-agent/skills/guide/docs/usage.md#ウェブアプリ)が開く。
+iPhone のカメラで PC の「設定」→「接続」→「スマホをつなぐ」の QR を読むと、Safari から使える[ウェブアプリ](../crates/core/secretary-agent/skills/guide/docs/usage.md#ウェブアプリ)が開く。
 
 ## Mac でビルド
 
@@ -18,11 +18,11 @@ swift test
 
 ## PC をつなぐ
 
-1. PC の「設定」→「接続」で「同じネットワーク」を選び、iPhone から届く LAN または Tailscale のアドレスを指定してサーバーを起動。
-2. iPhone の「PC を追加」で「QR を読む」。PC の「URL をコピー」で共有 URL を送って貼り付けてもつなげる。ローカルネットワークと、QR を使う場合はカメラの利用を許可する。
-3. 左上の PC メニューで切り替える。別の端末をつなぐときは PC で「新しい QR」を押す。解除は PC の「つないだ端末」で「外す」。
+1. PC の「設定」→「接続」で「スマホをつなぐ」を押す。
+2. iPhone の「PC を追加」で「QR を読む」。PC の QR の下にある「コピー」で取った URL を貼り付けてもつなげる。ローカルネットワークと、QR を使う場合はカメラの利用を許可する。
+3. 左上の PC メニューで切り替える。別の端末をつなぐときは PC でもう一度「スマホをつなぐ」。解除は PC の「つないだ端末」で「外す」。
 
-平文 HTTP は信頼できる LAN または Tailscale 内で使う。HTTPS の場合は PC の手前に信頼済みの HTTPS プロキシを置き、共有 URL の接続先だけを HTTPS に変える。端末キーは iPhone の Keychain に保存する。
+平文 HTTP は信頼できる LAN 内で使う。PC と iPhone を同じ Tailscale ネットワークにつなぐ場合は、PC で「外からも使う」をオンにして HTTPS の QR を読む。端末キーは iPhone の Keychain に保存する。
 
 ## スレッド
 
@@ -38,7 +38,7 @@ iPhone の「接続」→「通知」で「バックグラウンド更新」を�
 
 1. Apple Developer Program の App ID で Push Notifications を有効にする。App ID と `PRODUCT_BUNDLE_IDENTIFIER` を揃える。
 2. `Config.xcconfig` の `HISYOCODE_PUSH_ENTITLEMENTS` を `HisyocodePhone/Push.entitlements` に設定する。実機での開発署名は `HISYOCODE_APNS_ENVIRONMENT = development`。配布署名は `production`。Xcode のプロビジョニングプロファイルを確認してビルドする。
-3. 接続サーバーを動かす PC に APNs の `.p8` を置く。次の形式で設定 JSON を作り、PC の「設定」→「接続」→「APNs 設定を開く」で選ぶ。`sandbox` は開発署名なら `true`、配布署名なら `false`。Windows のパスは JSON 内で `C:/...` のように書ける。鍵はリポジトリの外に置く。
+3. 接続サーバーを動かす PC に APNs の `.p8` を置く。次の形式で設定 JSON を作り、PC の「設定」→「接続」→「詳細」→「APNs 設定を開く」で選ぶ。`sandbox` は開発署名なら `true`、配布署名なら `false`。Windows のパスは JSON 内で `C:/...` のように書ける。鍵はリポジトリの外に置く。
 
 ```json
 {

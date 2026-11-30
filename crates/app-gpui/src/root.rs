@@ -1279,9 +1279,17 @@ impl RootView {
                     self.remember_settings_page();
                 }
                 let supervisor = self.live.supervisor_handle().ok_or_else(|| "接続サーバーを起動できない".to_string())?;
-                self.settings.start(supervisor)
+                self.settings.start_connection(supervisor)
             }
             "settings.stop" => self.settings.stop_background(),
+            "settings.phone" | "settings.phoneTailscale" => {
+                let supervisor = self.live.supervisor_handle().ok_or("接続サーバーを起動できない")?;
+                if command == "settings.phone" {
+                    self.settings.connect_phone(supervisor)
+                } else {
+                    self.settings.toggle_phone_tailscale(supervisor)
+                }
+            }
             "hermes.toggle" => self.toggle_hermes(),
             "hermes.save" => self.save_hermes(self.hermes.enabled()),
             "hermes.reconnect" => self.reconnect_hermes(),
@@ -7868,7 +7876,7 @@ impl Render for RootView {
         self.log_first_list_paint(window);
         self.drive_app_update(cx);
         crate::agent_mcp_settings::sync(self, cx);
-        if self.settings.open && self.settings.page() == crate::settings::Page::Sharing {
+        if self.settings.open && matches!(self.settings.page(), crate::settings::Page::Sharing | crate::settings::Page::Connection) {
             crate::mcp_settings::check_tailnet(self, cx);
         }
         if self.settings.open && self.settings.page() == crate::settings::Page::Providers
@@ -8337,9 +8345,9 @@ pub fn open(cx: &mut App) {
         use hisyocode_core::workspaces::{RecentFolders, Workspaces};
         let home = hisyocode_core::sys::home_dir();
         let pairing_file = crate::settings::default_pairing_file();
-        let (theme, lan_ips) = Settings::startup_preferences(&pairing_file);
+        let (theme, lan_ips, connection) = Settings::startup_preferences(&pairing_file);
         StartupData {
-            fill: crate::fill::FillState::load(), pairing_file, theme, lan_ips,
+            fill: crate::fill::FillState::load(), pairing_file, theme, lan_ips, connection,
             remotes: links::remotes(), sidebar: Sidebar::load_from(home.clone()),
             project_terminals: ProjectTerminals::load(&home), workspaces: Workspaces::load(&home),
             recent_folders: RecentFolders::load(&home), hermes: Config::load(&home),
@@ -8362,6 +8370,7 @@ struct StartupData {
     pairing_file: std::path::PathBuf,
     theme: (bool, ThemePreset),
     lan_ips: Vec<String>,
+    connection: crate::settings::ConnectionPreferences,
     remotes: Result<Vec<Remote>, String>,
     sidebar: Sidebar,
     project_terminals: ProjectTerminals,
@@ -8394,7 +8403,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
         move |window, cx| {
             cx.set_global(Theme::current());
             let root = cx.new(|cx| {
-                let settings = Settings::from_startup(startup.pairing_file, startup.theme, startup.lan_ips);
+                let settings = Settings::from_startup(startup.pairing_file, startup.theme, startup.lan_ips, startup.connection);
                 let mut root = RootView::with_startup(Vec::new(), startup.fill, settings);
                 root.focus_handle = Some(cx.focus_handle());
                 if let Some(handle) = root.focus_handle.as_ref() {
@@ -8449,6 +8458,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.sidebar.start_background_saves();
                 root.start_desktop_services(startup.live, cx);
                 if let Some(supervisor) = root.live.supervisor_handle() {
+                    root.settings.restore_connection(supervisor.handle());
                     root.start_resource_sampler(supervisor, cx);
                 }
                 root.start_owned_list(home.clone(), started);
@@ -8568,10 +8578,10 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                     cx.notify();
                 }
                 root.poll_state_save(cx);
-                if root.settings.poll_phone_devices() || root.unread.phone_changed() {
+                if root.settings.poll_server() | root.settings.poll_serve() {
                     cx.notify();
                 }
-                if root.settings.poll_server() {
+                if root.settings.poll_phone(Instant::now()) | root.unread.phone_changed() {
                     cx.notify();
                 }
                 if root.apply_terminal_updates(cx) | root.poll_project_files() | root.poll_project_git() {

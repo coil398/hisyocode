@@ -317,6 +317,21 @@ pub fn compact_button(
         .child(label.into())
 }
 
+pub(crate) fn pairing_qr(qr: &crate::qr::Qr) -> impl IntoElement {
+    let size = qr.size;
+    let cell = 5.;
+    let quiet = 4. * cell;
+    let side = cell * size as f32 + 2. * quiet;
+    div().id("pairing-qr").debug_selector(|| "pairing-qr".into())
+        .size(px(side)).flex().flex_col().p(px(quiet)).bg(rgb(theme::QR_LIGHT))
+        .children((0..size).map(move |row| {
+            div().flex().children((0..size).map(move |col| {
+                let color = if qr.module(row, col) { theme::QR_DARK } else { theme::QR_LIGHT };
+                div().size(px(cell)).bg(rgb(color))
+            }))
+        }))
+}
+
 pub(crate) fn toggle_switch(
     id: impl Into<SharedString>,
     label: &str,

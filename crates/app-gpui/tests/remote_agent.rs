@@ -256,9 +256,8 @@ fn in_process_server_shares_the_app_supervisor(cx: &mut TestAppContext) {
     let local_thread = local_thread.unwrap();
     let addr = view.read_with(cx, |root, _| root.settings.addr.clone().unwrap());
     let origin = format!("http://{addr}");
-    let share_url = view.read_with(cx, |root, _| root.settings.share_url().unwrap().to_string());
-    let code = share_url.split_once("#k=").unwrap().1;
-    let token = RemoteAgent::pair(&origin, code, "リンク PC").unwrap();
+    let code = std::fs::read_to_string(&pairing).unwrap();
+    let token = RemoteAgent::pair(&origin, code.trim(), "リンク PC").unwrap();
     let remote = RemoteAgent::new(&origin, token);
     assert!(remote.list().unwrap().iter().any(|thread| thread.thread_id == local_thread));
     remote.send(&local_thread, FIRST_PROMPT).unwrap();
