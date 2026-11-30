@@ -390,6 +390,10 @@ impl Settings {
     }
 
     pub fn start(&mut self, supervisor: Supervisor) -> Result<(), String> {
+        self.start_with_port(supervisor, if cfg!(test) { 0 } else { DEFAULT_PORT })
+    }
+
+    fn start_with_port(&mut self, supervisor: Supervisor, port: u16) -> Result<(), String> {
         if self.server_transition.is_some() {
             if !self.server_toggle_on() {
                 self.restart_after_stop = Some(supervisor);
@@ -409,7 +413,6 @@ impl Settings {
         let serve = Arc::new(ServeProcess::default());
         let worker_serve = serve.clone();
         let (tx, result) = mpsc::channel();
-        let port = if cfg!(test) { 0 } else { DEFAULT_PORT };
         std::thread::Builder::new().name("share-start".into()).spawn(move || {
             let _span = hisyocode_core::dlog::slow("server.start");
             let started = (|| {
@@ -417,7 +420,7 @@ impl Settings {
                 let selected = select_address(&ips, address.as_deref());
                 let host = server_host(lan, &ips, selected)
                     .filter(|host| !lan || *host != "127.0.0.1")
-                    .ok_or("ネットワークに接続できるアドレスが見つからない")?;
+                    .ok_or("選んだ IP が使えない")?;
                 let bind = format!("{host}:{port}");
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
                     worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
@@ -457,6 +460,7 @@ impl Settings {
     }
 
     fn apply_started(&mut self, started: StartedServer) {
+        self.error = None;
         self.port = Some(started.port);
         self.lan_ips = started.ips;
         self.selected_lan = started.selected_lan;
@@ -515,11 +519,16 @@ impl Settings {
                     Err(mpsc::TryRecvError::Disconnected) => Err("接続サーバーを起動できなかった".into()),
                 };
                 if stop.load(Ordering::SeqCst) {
-                    if let Ok(started) = outcome {
-                        self.stop_server(started.server);
-                    } else {
-                        self.mcp.auth.clear_pending();
-                        self.finish_stop();
+                    match outcome {
+                        Ok(started) => self.stop_server(started.server),
+                        Err(error) => {
+                            self.mcp.auth.clear_pending();
+                            if error != "接続サーバーを停止した" {
+                                self.phone_requested = false;
+                                self.error = Some(error);
+                            }
+                            self.finish_stop();
+                        }
                     }
                 } else {
                     match outcome {
@@ -752,23 +761,38 @@ fn start_server(
         &Env { bind: None, pairing_file: None, relay: None, relay_room: None, relay_token_file: None, relay_token: None, e2e_base: None },
     ).map_err(|_| "hisyocode-server を起動できない".to_string())?.with_loopback(lan);
     let thread_stop = stop.clone();
-    let (tx, listening) = mpsc::channel();
+    let (tx, listening) = mpsc::channel::<Result<(std::net::SocketAddr, _, bool), String>>();
     let thread = std::thread::spawn(move || {
         let outcome = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
                 .with_phone_sidebar(phone_sidebar.clone())
                 .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
             &thread_stop, &mut std::io::sink(), |server| {
-                let _ = tx.send((server.local_addr(), server.relay_claimer(), server.has_v4_loopback()));
+                let _ = tx.send(Ok((server.local_addr(), server.relay_claimer(), server.has_v4_loopback())));
             }, auth);
         if let Err(error) = outcome {
             hisyocode_core::dlog::err("connection.listen", error);
+            let message = if error == "bind failed" {
+                format!("ポート {} が使用中", bind.rsplit(':').next().unwrap_or("?"))
+            } else if error == "refused address" {
+                "選んだ IP が使えない".to_string()
+            } else {
+                "接続サーバーを起動できなかった".to_string()
+            };
+            let _ = tx.send(Err(message));
         }
     });
     let mut server = Server { stop, thread: Some(thread), share_codes: None, serve, https_origin: None };
     match listening.recv_timeout(LISTEN_WAIT) {
-        Ok((addr, codes, loopback)) => {
+        Ok(Ok((addr, codes, loopback))) => {
             server.share_codes = Some(codes);
             Ok(StartedServer { server, addr: addr.to_string(), port: addr.port(), ips, selected_lan, loopback })
+        }
+        Ok(Err(error)) => {
+            if let Some(thread) = server.thread.take() {
+                let _ = thread.join();
+            }
+            server.serve.stop();
+            Err(error)
         }
         Err(_) => {
             server.shutdown();
@@ -2319,7 +2343,8 @@ fn phone_pairing_row(root: &RootView, theme: Theme, cx: &mut Context<RootView>) 
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
                             }))))))
-        .when_some(connection_error(settings, "phone-pair"), |row, error| row.child(hint(error, theme)))
+        .when_some(connection_error(settings, "phone-pair"), |row, error| row.child(
+            hint(error, theme).id("settings-phone-error").debug_selector(|| "settings-phone-error".into())))
 }
 
 fn phone_device_rows(root: &RootView, theme: Theme, cx: &mut Context<RootView>) -> impl IntoElement {
@@ -2594,6 +2619,42 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("pairing-qr").is_some());
+    }
+
+    #[gpui::test]
+    fn phone_bind_failure_clears_preparing_and_shows_port_error(cx: &mut gpui::TestAppContext) {
+        let occupied = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let temp = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.settings = Settings::with_pairing_file(temp.path().join("pairing"));
+            root.settings.open = true;
+            root.settings.select_page(Page::Connection);
+            root.settings.lan = true;
+            root.settings.phone_requested = true;
+            root.settings.start_with_port(Supervisor::new(vec![]), port).unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(760.)));
+        let deadline = Instant::now() + LISTEN_WAIT;
+        while !view.update(cx, |root, cx| {
+            root.settings.poll_server();
+            cx.notify();
+            root.settings.server_transition.is_none()
+        }) {
+            assert!(Instant::now() < deadline, "bind failure did not reach settings");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.read_with(cx, |root, _| {
+            assert!(!root.settings.phone_requested, "error={:?} status={}", root.settings.error, root.settings.status);
+            assert_eq!(root.settings.error.as_deref(), Some(format!("ポート {port} が使用中").as_str()));
+        });
+        assert!(cx.debug_bounds("settings-phone-error").is_some());
+        assert!(cx.debug_bounds("settings-phone-invite").is_none());
+        assert!(cx.debug_bounds("settings-phone-connect").is_some());
+        drop(occupied);
     }
 
     #[gpui::test]
