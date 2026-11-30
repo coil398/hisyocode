@@ -1999,6 +1999,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_webkit_smoke() {
+        let home = tempfile::tempdir().unwrap();
+        let slow_home = tempfile::tempdir().unwrap();
+        let ip = std::env::var("HISYOCODE_WEBKIT_BIND")
+            .unwrap_or_else(|_| "127.0.0.1".into())
+            .parse::<IpAddr>()
+            .unwrap();
+        let addr = SocketAddr::new(ip, 0);
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        backend.insert_session(fixture_session("web", "Web thread", AgentKind::Codex));
+        let server = Server::bind(addr, OsIssuer, backend, Arc::new(SystemTime::now)).unwrap();
+        let (entered, mut scanning) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let slow = Server::bind(
+            addr,
+            OsIssuer,
+            BlockedScan { home: slow_home.path().to_owned(), entered, release: Mutex::new(blocked) },
+            Arc::new(SystemTime::now),
+        ).unwrap();
+        let qr = |addr: SocketAddr, invite: PhoneInvite| invite.url(&format!("http://{addr}"));
+        std::thread::scope(|scope| {
+            let scanning = &mut scanning;
+            scope.spawn(move || {
+                if scanning.recv_timeout(Duration::from_secs(15)).is_ok() {
+                    thread::sleep(Duration::from_secs(2));
+                    release.send(()).unwrap();
+                }
+                drop(release);
+            });
+            let status = std::process::Command::new("node")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-smoke.cjs"))
+                .arg(qr(server.local_addr(), server.relay_claimer().issue_phone_invite()))
+                .arg(qr(slow.local_addr(), slow.relay_claimer().issue_phone_invite()))
+                .status()
+                .unwrap();
+            assert!(status.success(), "WebKit smoke failed");
+        });
+    }
+
+    #[test]
     fn phone_qr_expires_and_can_only_enroll_one_device() {
         let home = tempfile::tempdir().unwrap();
         let mut backend = MemoryBackend::new();

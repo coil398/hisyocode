@@ -206,48 +206,43 @@ function showPair() {
 async function pair(code) {
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(code)) throw new Error("共有 URL を確認");
   const name = /iPhone|iPod/.test(navigator.userAgent) ? "iPhone" : "ブラウザー";
+  errorMessage(null);
+  $("startup-label").textContent = "PC に接続中";
   show("startup-progress", true);
-  try {
-    const { status, data } = await request("/pair", {
-      headers: {
-        "X-Hisyocode-Token-Scope": "phone",
-        "X-Hisyocode-Pairing-Code": code,
-        "X-Hisyocode-Device-Name": encodeURIComponent(name + " · ウェブアプリ"),
-      },
-    });
-    if (status === 429) throw new Error("少し待って再試行");
-    if (status !== 200 || !data.deviceId) throw new Error("PC で新しい QR を出す");
-    $("pair-link").value = "";
-    if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
-    await connect();
-  } catch (error) {
-    show("startup-progress", false);
-    throw error;
-  }
+  const { status, data } = await request("/pair", {
+    headers: {
+      "X-Hisyocode-Token-Scope": "phone",
+      "X-Hisyocode-Pairing-Code": code,
+      "X-Hisyocode-Device-Name": encodeURIComponent(name + " · ウェブアプリ"),
+    },
+  });
+  if (status === 429) throw new Error("少し待って再試行");
+  if (status !== 200 || !data.deviceId) throw new Error("PC で新しい QR を出す");
+  $("pair-link").value = "";
+  if (new URLSearchParams(location.hash.slice(1)).has("k")) history.replaceState(null, "", "/");
+  await connect();
 }
 
 async function connect() {
+  errorMessage(null);
+  $("startup-label").textContent = "PC に接続中";
   show("startup-progress", true);
-  try {
-    openProjects(await rpc("phone.list"));
-  } catch (error) {
-    if (error !== listLoading) {
-      show("startup-progress", false);
-      throw error;
-    }
-    state.connected = true;
-    show("pair", false);
-    restartRefresh();
-  }
-}
-
-function openProjects(projects) {
-  state.connected = true;
-  setOnline(true);
-  show("startup-progress", false);
   show("pair", false);
-  updateProjects(projects);
-  routeToLocation();
+  for (;;) {
+    try {
+      const projects = await rpc("phone.list");
+      updateProjects(projects);
+      state.connected = true;
+      setOnline(true);
+      routeToLocation();
+      show("startup-progress", false);
+      return;
+    } catch (error) {
+      if (error !== listLoading) throw error;
+    }
+    $("startup-label").textContent = listLoading.message;
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
 }
 
 function restoreCache() {
@@ -414,12 +409,8 @@ async function refresh() {
     } else {
       const projects = await liveRead("phone.list", {});
       if (revision !== state.revision) return;
-      if ($("startup-progress").hidden) {
-        setOnline(true);
-        updateProjects(projects);
-      } else {
-        openProjects(projects);
-      }
+      setOnline(true);
+      updateProjects(projects);
     }
     if ($("error").textContent === unreachable.message) errorMessage(null);
   } catch (error) {
@@ -1081,7 +1072,7 @@ async function togglePush() {
 
 $("pair-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const submit = event.submitter;
+  const submit = $("pair-submit");
   submit.disabled = true;
   try {
     const url = new URL($("pair-link").value.trim());
@@ -1090,7 +1081,8 @@ $("pair-form").addEventListener("submit", async event => {
     }
     await pair(new URLSearchParams(url.hash.slice(1)).get("k"));
   } catch (error) {
-    handleError(error instanceof TypeError ? new Error("共有 URL を確認") : error);
+    showPair();
+    errorMessage(error instanceof TypeError ? new Error("共有 URL を確認") : error);
   } finally {
     submit.disabled = false;
   }
@@ -1205,7 +1197,7 @@ window.addEventListener("popstate", locationChanged);
 document.addEventListener("visibilitychange", restartRefresh);
 window.addEventListener("online", () => {
   if (state.connected) restartRefresh();
-  else if ($("startup-progress").hidden) connect().catch(handleError);
+  else if ($("startup-progress").hidden) start();
 });
 window.addEventListener("offline", () => setOnline(false));
 
@@ -1213,8 +1205,14 @@ if (window.visualViewport) {
   const viewport = window.visualViewport;
   const fitViewport = () => {
     if (viewport.scale !== 1) return;
-    document.documentElement.style.setProperty("--viewport-height", `${viewport.height}px`);
-    document.documentElement.style.setProperty("--viewport-top", `${viewport.offsetTop}px`);
+    const style = document.documentElement.style;
+    if (viewport.height > 0) {
+      style.setProperty("--viewport-height", `${viewport.height}px`);
+      style.setProperty("--viewport-top", `${viewport.offsetTop}px`);
+    } else {
+      style.removeProperty("--viewport-height");
+      style.removeProperty("--viewport-top");
+    }
     followTranscript();
   };
   viewport.addEventListener("resize", fitViewport);
@@ -1222,12 +1220,14 @@ if (window.visualViewport) {
   fitViewport();
 }
 
-const code = new URLSearchParams(location.hash.slice(1)).get("k");
-try {
-  if (code) await pair(code);
-  else if (restoreCache()) show("startup-progress", false);
-  else await connect();
-} catch (error) {
-  showPair();
-  if (code || error !== revoked) errorMessage(error);
+export async function start() {
+  const code = new URLSearchParams(location.hash.slice(1)).get("k");
+  try {
+    if (code) await pair(code);
+    else if (restoreCache()) show("startup-progress", false);
+    else await connect();
+  } catch (error) {
+    showPair();
+    if (code || error !== revoked) errorMessage(error);
+  }
 }

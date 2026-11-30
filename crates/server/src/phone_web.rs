@@ -8,6 +8,10 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
             "text/html; charset=utf-8",
             include_bytes!("../webapp/index.html"),
         ),
+        "/webapp/startup.js" => (
+            "text/javascript; charset=utf-8",
+            include_bytes!("../webapp/startup.js"),
+        ),
         "/webapp/app.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("../webapp/app.js"),
