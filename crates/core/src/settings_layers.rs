@@ -388,7 +388,6 @@ mod tests {
 
     struct TempHome {
         path: PathBuf,
-        prev: Option<std::ffi::OsString>,
     }
 
     impl TempHome {
@@ -402,18 +401,12 @@ mod tests {
                     .unwrap_or(0)
             ));
             fs::create_dir_all(path.join(".hisyocode")).unwrap();
-            let prev = std::env::var_os("HOME");
-            unsafe { std::env::set_var("HOME", &path) };
-            Self { path, prev }
+            Self { path }
         }
     }
 
     impl Drop for TempHome {
         fn drop(&mut self) {
-            match &self.prev {
-                Some(value) => unsafe { std::env::set_var("HOME", value) },
-                None => unsafe { std::env::remove_var("HOME") },
-            }
             let _ = fs::remove_dir_all(&self.path);
         }
     }
