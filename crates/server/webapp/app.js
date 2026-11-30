@@ -17,12 +17,12 @@ const invalidReply = new Error("PC の応答を読めません");
 const listLoading = new Error("スレッド一覧を読み込み中");
 const target = thread => ({ key: thread.key, threadId: thread.threadId });
 const state = {
-  connected: false, projects: [], detail: null, earlier: [], route: "", target: null,
+  connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null,
   marked: null, timer: null, revision: 0, drafts: new Map(), collapsed: new Set(),
   online: false, following: true, activitySince: null, renderedQuery: null,
 };
-const cacheKey = "hisyocode-phone-conversations";
-const cache = { projects: null, details: [] };
+const cacheKey = "hisyocode-phone-sidebar";
+const cache = { sidebar: null, details: [] };
 let nextId = 0;
 let socket;
 let socketRetryAt = 0;
@@ -174,7 +174,7 @@ function heading(title, subtitle = "") {
 
 function showPair() {
   state.connected = false;
-  state.projects = [];
+  state.sidebar = null;
   state.detail = null;
   state.earlier = [];
   state.route = "";
@@ -184,7 +184,7 @@ function showPair() {
   state.collapsed.clear();
   turnOptions.clear();
   state.revision += 1;
-  cache.projects = null;
+  cache.sidebar = null;
   cache.details = [];
   try { localStorage.removeItem(cacheKey); } catch { /* Storage may be disabled. */ }
   setOnline(false);
@@ -230,8 +230,8 @@ async function connect() {
   show("pair", false);
   for (;;) {
     try {
-      const projects = await rpc("phone.list");
-      updateProjects(projects);
+      const sidebar = await rpc("phone.list");
+      updateSidebar(sidebar);
       state.connected = true;
       setOnline(true);
       routeToLocation();
@@ -241,18 +241,18 @@ async function connect() {
       if (error !== listLoading) throw error;
     }
     $("startup-label").textContent = listLoading.message;
-    await new Promise(resolve => setTimeout(resolve, 2000));
+    await new Promise(resolve => setTimeout(resolve, 200));
   }
 }
 
 function restoreCache() {
   let saved;
   try { saved = JSON.parse(localStorage.getItem(cacheKey)); } catch { return false; }
-  if (!Array.isArray(saved?.projects) || !Array.isArray(saved?.details)) return false;
+  if (!Array.isArray(saved?.sidebar?.sections) || !Array.isArray(saved?.details)) return false;
   Object.assign(cache, saved);
   state.connected = true;
   setOnline(false);
-  updateProjects(saved.projects, false);
+  updateSidebar(saved.sidebar, false);
   routeToLocation();
   return true;
 }
@@ -262,79 +262,132 @@ function badge(count) {
   result?.catch(() => {});
 }
 
-function updateProjects(projects, persist = true) {
-  const before = JSON.stringify(state.projects);
-  state.projects = projects;
+function updateSidebar(sidebar, persist = true) {
+  // A standalone server returns its owned project list in the native phone format.
+  if (Array.isArray(sidebar)) {
+    sidebar = {
+      sections: sidebar.map(project => ({ ...project, threads: project.threads.map(thread => ({
+        ...thread, agent: providerName(thread.provider), statusLabel: labels[thread.status] || "",
+        subtitle: "", depth: 0,
+      })) })),
+      projects: sidebar.filter(project => project.cwd).map(({ id, name, cwd, location }) => ({ id, name, cwd, location })),
+    };
+  }
+  const previous = state.sidebar;
+  state.sidebar = sidebar;
   const query = $("search").value.trim().toLocaleLowerCase();
-  badge(projects.reduce((total, project) => total + project.unreadCount, 0));
-  if (persist && JSON.stringify(cache.projects) !== JSON.stringify(projects)) {
-    cache.projects = projects;
+  const serialized = JSON.stringify(sidebar);
+  badge(sidebar.sections.flatMap(section => section.threads).filter(thread => thread.unread).length);
+  if (persist && JSON.stringify(cache.sidebar) !== serialized) {
+    cache.sidebar = sidebar;
     saveCache();
   }
-  show("new-thread", !state.target && projects.some(project => project.cwd));
-  if (before === JSON.stringify(projects) && query === state.renderedQuery && $("list").childElementCount) return;
+  show("new-thread", !state.target && sidebar.projects.length > 0);
+  if (JSON.stringify(previous) === serialized && query === state.renderedQuery) return;
   state.renderedQuery = query;
-  const sections = projects.flatMap(project => {
-    const matches = text => text?.toLocaleLowerCase().includes(query);
-    const threads = !query || matches(project.name) || matches(project.cwd) ? project.threads :
-      project.threads.filter(thread => matches(thread.title) || matches(providerName(thread.provider)));
-    if (query && !threads.length && !matches(project.name) && !matches(project.cwd)) return [];
-    const section = element("section", null, "project");
-    const title = element("div", null, "project-heading");
-    const heading = element("h2");
-    const expanded = Boolean(query) || !state.collapsed.has(project.id);
-    const group = element("div", null, "thread-group");
-    if (threads.length) {
+  drawSidebar(sidebar.sections, query);
+}
+
+function drawSidebar(sections, query) {
+  const matches = text => text.toLocaleLowerCase().includes(query);
+  const groupMatches = new Set(sections.filter(section => matches(section.name)).map(section => section.id));
+  const filtered = sections.map(section => ({
+    ...section,
+    threads: !query || groupMatches.has(section.id) || groupMatches.has(section.group) ? section.threads :
+      section.threads.filter(thread => [thread.title, thread.agent, thread.subtitle].some(matches)),
+  }));
+  const groupsWithMatches = new Set(filtered.filter(section => section.threads.length || groupMatches.has(section.id))
+    .map(section => section.group).filter(Boolean));
+  const visible = filtered.filter(section => !query || section.threads.length || groupMatches.has(section.id) ||
+    groupMatches.has(section.group) || groupsWithMatches.has(section.id));
+  const groupIds = new Set(visible.map(section => section.group).filter(Boolean));
+  const list = $("list");
+  const old = new Map(Array.from(list.children, node => [node.dataset.section, node]));
+  let cursor = list.firstElementChild;
+  for (const section of visible) {
+    const hasChildren = groupIds.has(section.id);
+    const hidden = Boolean(section.group && !query && state.collapsed.has(section.group));
+    const expanded = Boolean(query) || !state.collapsed.has(section.id);
+    const signature = JSON.stringify([section, hasChildren, hidden, expanded]);
+    let node = old.get(section.id);
+    if (node?.dataset.content !== signature) {
+      const replacement = sidebarSection(section, hasChildren, expanded);
+      replacement.hidden = hidden;
+      replacement.dataset.content = signature;
+      if (node === cursor) {
+        node.replaceWith(replacement);
+        cursor = replacement;
+      } else {
+        node?.remove();
+      }
+      node = replacement;
+    }
+    if (node !== cursor) list.insertBefore(node, cursor);
+    cursor = node.nextElementSibling;
+    old.delete(section.id);
+  }
+  for (const node of old.values()) node.remove();
+  if (!visible.length && !query) list.append(element("p", "スレッドがありません", "muted"));
+}
+
+function sidebarSection(section, hasChildren, expanded) {
+  const node = element("section", null, section.group ? "project project-section" : "project");
+  node.dataset.section = section.id;
+  if (section.group) node.dataset.group = section.group;
+  const group = element("ul", null, "thread-group");
+  group.setAttribute("role", "list");
+  if (section.name) {
+    const header = element("div", null, "project-heading");
+    const heading = element(section.group ? "h3" : "h2");
+    if (hasChildren || section.threads.length) {
       const toggle = button(null, () => {
-        group.hidden = !group.hidden;
-        toggle.setAttribute("aria-expanded", String(!group.hidden));
-        if (group.hidden) state.collapsed.add(project.id);
-        else state.collapsed.delete(project.id);
+        if (state.collapsed.has(section.id)) state.collapsed.delete(section.id);
+        else state.collapsed.add(section.id);
+        drawSidebar(state.sidebar.sections, state.renderedQuery);
+        $("list").querySelector(`[data-section="${CSS.escape(section.id)}"] button`)?.focus({ preventScroll: true });
       }, "project-toggle");
       const chevron = element("span", "›", "chevron");
       chevron.setAttribute("aria-hidden", "true");
       toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.append(chevron, project.name);
-      if (project.unreadCount) toggle.append(element("span", project.unreadCount, "unread-count"));
+      toggle.append(chevron, section.name);
+      if (!expanded && section.unreadCount) toggle.append(element("span", section.unreadCount, "unread-count"));
       heading.append(toggle);
-    } else heading.textContent = project.name;
-    title.append(heading);
-    section.append(title);
-    if (threads.length) {
-      group.hidden = !expanded;
-      for (const thread of threads) {
-        const link = element("a", null, thread.unread ? "thread unread" : "thread");
-        link.href = threadHash(thread);
-        link.addEventListener("click", event => {
-          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          event.preventDefault();
-          openThread(link.hash);
-        });
-        const info = element("div");
-        info.append(element("span", thread.title, "thread-title"),
-          element("span", providerName(thread.provider), "muted"));
-        const status = element("span", labels[thread.status] || "", "state");
-        status.dataset.status = thread.status;
-        const meta = element("div", null, "thread-meta");
-        if (thread.updatedAt) {
-          const date = new Date(thread.updatedAt);
-          const today = date.toDateString() === new Date().toDateString();
-          const time = element("time", date.toLocaleString("ja-JP", today ? { hour: "2-digit", minute: "2-digit" } :
-            { month: "numeric", day: "numeric" }));
-          time.dateTime = date.toISOString();
-          time.title = date.toLocaleString("ja-JP");
-          meta.append(time);
-        }
-        if (["running", "starting", "waitingApproval", "failed"].includes(thread.status)) meta.append(status);
-        if (thread.unread) meta.append(element("span", "未読", "unread-badge"));
-        link.append(info, meta);
-        group.append(link);
-      }
-      section.append(group);
+    } else heading.textContent = section.name;
+    header.append(heading);
+    node.append(header);
+  }
+  if (section.threads.length) {
+    group.hidden = !expanded;
+    for (const thread of section.threads) {
+      const item = element("li");
+      const link = element("a", null, thread.unread ? "thread unread" : "thread");
+      link.dataset.thread = thread.key;
+      link.style.setProperty("--depth", Math.min(thread.depth, 3));
+      link.href = threadHash(thread);
+      link.addEventListener("click", event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openThread(link.hash);
+      });
+      const info = element("div");
+      const subtitle = thread.subtitle.startsWith(thread.agent) ? thread.subtitle :
+        [thread.agent, thread.subtitle].filter(Boolean).join(" · ");
+      info.append(element("span", thread.title, "thread-title"),
+        element("span", subtitle, "muted"));
+      const meta = element("div", null, "thread-meta");
+      if (thread.elapsed) meta.append(element("span", thread.elapsed, "elapsed"));
+      const status = element("span", thread.statusLabel, "state");
+      status.dataset.status = thread.status;
+      meta.append(status);
+      if (thread.statusHint) meta.append(element("span", thread.statusHint, "status-hint"));
+      if (thread.unread) meta.append(element("span", "未読", "unread-badge"));
+      link.append(info, meta);
+      item.append(link);
+      group.append(item);
     }
-    return section;
-  });
-  $("list").replaceChildren(...(sections.length ? sections : [element("p", query ? "見つかりません" : "スレッドがありません", "muted")]));
+    node.append(group);
+  }
+  return node;
 }
 
 function openThread(hash) {
@@ -348,7 +401,7 @@ function routeToLocation() {
   const params = new URLSearchParams(location.hash.slice(1));
   const key = params.get("thread");
   const threadId = params.get("id");
-  const thread = state.projects.flatMap(project => project.threads)
+  const thread = state.sidebar.sections.flatMap(section => section.threads)
     .find(row => (threadId && row.threadId === threadId) || (key && row.key === key));
   state.route = location.hash;
   state.target = thread ? target(thread) : (key || threadId ? { key: key || "", threadId } : null);
@@ -377,8 +430,8 @@ function routeToLocation() {
   show("compose", false);
   show("older", false);
   show("alerts", !state.target && canPush);
-  show("new-thread", !state.target && state.projects.some(project => project.cwd));
-  heading(state.target ? thread?.title || "会話" : "スレッド", thread ? providerName(thread.provider) : "");
+  show("new-thread", !state.target && state.sidebar.projects.length > 0);
+  heading(state.target ? thread?.title || "会話" : "スレッド", thread?.agent || "");
   $("title").focus({ preventScroll: true });
   errorMessage(null);
   const saved = state.target && cache.details.find(row =>
@@ -387,30 +440,32 @@ function routeToLocation() {
   restartRefresh();
 }
 
-let refreshing = false;
+let refreshingRevision;
 function restartRefresh() {
   state.revision += 1;
   clearTimeout(state.timer);
-  if (!refreshing && state.connected && document.visibilityState === "visible") refresh();
+  if (state.connected && document.visibilityState === "visible") refresh();
 }
 
 async function refresh() {
   const revision = state.revision;
   const selected = state.target;
-  refreshing = true;
+  if (refreshingRevision === revision) return;
+  refreshingRevision = revision;
   let delay = 2000;
   try {
     if (selected) {
-      const detail = await liveRead("phone.detail", { ...selected, web: true });
+      const read = state.detail ? liveRead : rpc;
+      const detail = await read("phone.detail", { ...selected, web: true });
       if (revision !== state.revision) return;
       setOnline(true);
       applyDetail(detail);
       if (isActive(detail.thread.status)) delay = 650;
     } else {
-      const projects = await liveRead("phone.list", {});
+      const sidebar = await liveRead("phone.list", {});
       if (revision !== state.revision) return;
       setOnline(true);
-      updateProjects(projects);
+      updateSidebar(sidebar);
     }
     if ($("error").textContent === unreachable.message) errorMessage(null);
   } catch (error) {
@@ -419,9 +474,9 @@ async function refresh() {
       else if (error !== listLoading) handleError(error);
     }
   } finally {
-    refreshing = false;
-    if (state.connected && document.visibilityState === "visible") {
-      state.timer = setTimeout(refresh, revision === state.revision ? delay : 0);
+    if (refreshingRevision === revision) refreshingRevision = undefined;
+    if (revision === state.revision && state.connected && document.visibilityState === "visible") {
+      state.timer = setTimeout(refresh, delay);
     }
   }
 }
@@ -447,8 +502,8 @@ function applyDetail(detail, fresh = true) {
   heading(detail.thread.title,
     [providerName(detail.thread.provider), detail.model].filter(Boolean).join(" · "));
   show("show-diff", true);
-  show("thread-menu", true);
-  show("compose", detail.canSend || detail.canInterrupt);
+  show("thread-menu", !detail.archived);
+  show("compose", !detail.archived && (detail.canSend || detail.canInterrupt));
   show("prompt", detail.canSend);
   show("photo-button", detail.supportsImages);
   show("choose-model", detail.canSend);
@@ -905,7 +960,7 @@ function fillModels(model = "", effort = "") {
 
 async function openModel(fresh) {
   if (!state.online || $("model").open) return;
-  const projects = fresh ? state.projects.filter(project => project.cwd) : [];
+  const projects = fresh ? state.sidebar.projects : [];
   const project = projects[0];
   if (fresh && !project) return;
   const next = {
@@ -1107,7 +1162,9 @@ $("show-diff").addEventListener("click", () => showDiff());
 $("alerts").addEventListener("click", openPush);
 $("push-toggle").addEventListener("click", togglePush);
 $("interrupt").addEventListener("click", event => act(event.currentTarget, "phone.interrupt", state.target));
-$("search").addEventListener("input", () => updateProjects(state.projects, false));
+$("search").addEventListener("input", () => {
+  if (state.sidebar) updateSidebar(state.sidebar, false);
+});
 $("prompt").addEventListener("input", () => { resizePrompt(); updateComposer(); });
 $("transcript").addEventListener("scroll", () => {
   const scroll = $("transcript");
@@ -1160,8 +1217,6 @@ async function editThread(method, fields) {
   try {
     await rpc(method, { ...target(current), ...fields });
     const archived = method === "phone.archive";
-    updateProjects(state.projects.map(project => ({ ...project, threads: project.threads.flatMap(thread =>
-      thread.key !== current.key ? [thread] : archived ? [] : [{ ...thread, title: fields.title }]) })));
     if (archived) {
       cache.details = cache.details.filter(detail => detail.thread.key !== current.key);
       saveCache();

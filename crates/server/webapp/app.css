@@ -108,32 +108,36 @@ input, textarea, select {
 }
 textarea { resize: vertical; }
 .project + .project { margin-top: 14px; }
+.project-section { margin-inline-start: 12px; }
 .project-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-height: 44px; }
-.project-heading h2 { flex: 1; overflow-wrap: anywhere; }
+.project-heading :is(h2, h3) { flex: 1; overflow-wrap: anywhere; }
+.project-heading h3 { margin: 0; color: var(--muted); font-size: 0.9rem; }
 .project-heading button { min-width: 44px; font-size: 1.2rem; }
 .project-heading .project-toggle { display: flex; align-items: center; width: 100%; gap: 8px; border: 0; padding: 0; background: transparent; text-align: left; font-size: inherit; font-weight: 650; }
 .project-toggle[aria-expanded="true"] .chevron { transform: rotate(90deg); }
 .chevron { font-size: 1.25rem; }
 .unread-count { color: var(--accent); }
-.thread-group { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.thread-group { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
 .thread {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
+  padding-inline-start: calc(14px + var(--depth, 0) * 12px);
   min-height: 60px;
   text-decoration: none;
   color: var(--text);
 }
-.thread + .thread { border-top: 1px solid var(--line); }
+.thread-group li + li { border-top: 1px solid var(--line); }
 .thread[aria-current="true"] { background: var(--subtle); }
 .thread-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .unread .thread-title { font-weight: 700; }
 .thread-meta { display: flex; align-items: end; flex-direction: column; gap: 3px; color: var(--muted); }
+.status-hint { font-size: 0.8rem; text-align: end; }
 .state, .unread-badge { border-radius: 6px; padding: 1px 6px; }
 .unread-badge, .state[data-status="running"], .state[data-status="starting"] { color: var(--accent); background: var(--user); }
-.state[data-status="waitingApproval"] { color: var(--warning); background: var(--warning-surface); }
+.state[data-status="waitingApproval"], .state[data-status="attention"] { color: var(--warning); background: var(--warning-surface); }
 .state[data-status="failed"] { color: var(--danger); }
 #conversation { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .transcript { flex: 1; min-height: 0; overflow: hidden auto; padding: 16px; overflow-wrap: anywhere; }

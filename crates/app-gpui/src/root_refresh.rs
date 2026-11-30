@@ -560,6 +560,26 @@ impl RootView {
         self.refresh.home.as_deref()
     }
 
+    pub(super) fn phone_history(&self) -> Option<hisyocode_server::phone_sidebar::ReadHistory> {
+        let histories = self.refresh.owned_watcher.as_ref()?.histories.clone();
+        let supervisor = self.live.supervisor_handle();
+        Some(Arc::new(move |id, before| {
+            let cache = histories.try_lock().ok()?;
+            let history = &cache.entries.get(id)?.history;
+            // Serve the index already held by the desktop. Its watcher applies later appends.
+            let result = history.snapshot_page(supervisor.as_ref(), before, 25);
+            hisyocode_core::dlog::ok_err("phone.history.page", &result);
+            result.ok()
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_phone_test_home(&mut self, home: PathBuf) {
+        let watcher = OwnedWatcher::start(home, None).unwrap();
+        self.list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        self.refresh.owned_watcher = Some(watcher);
+    }
+
     pub(crate) fn refresh_palette_history(&mut self, cx: &mut Context<Self>) {
         if !self.palette.open || self.palette.argument.is_some() {
             return;

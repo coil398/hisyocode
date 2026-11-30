@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 
 use crate::agent_rpc::{deliver_prompt, AgentPromptBody, AgentPromptPart, AgentStartBody};
 use crate::backend::Backend;
+use crate::phone_auth::DeviceKind;
+use crate::phone_sidebar::{Edit, SidebarSnapshot};
 use crate::{fail, json_ok, Loopback, RpcRequest, RpcResponse};
 
 pub(crate) const PHONE_WRITES: &[&str] = &[
@@ -46,6 +48,7 @@ pub(crate) struct Phone {
     queue: VecDeque<Queued>,
     notices: Option<HashMap<String, NoticeState>>,
     snapshots: HashMap<SessionId, TurnSnapshot>,
+    web_started: std::collections::HashSet<String>,
 }
 
 struct TurnSnapshot {
@@ -118,6 +121,8 @@ struct Detail {
     can_interrupt: bool,
     can_send: bool,
     model: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archived: bool,
 }
 
 #[derive(Serialize)]
@@ -294,7 +299,11 @@ impl Phone {
             .scanned
             .is_none_or(|time| time.elapsed() >= Duration::from_millis(850))
         {
-            self.sessions = backend.phone_sessions();
+            self.sessions = if let Some(sidebar) = backend.phone_sidebar() {
+                sidebar.snapshot().map_or_else(Vec::new, |cache| cache.sessions.as_ref().clone())
+            } else {
+                backend.phone_sessions()
+            };
             self.finish_snapshots();
             if let Some(home) = backend.phone_home() {
                 self.titles = GeneratedTitles::load(&home);
@@ -310,8 +319,22 @@ impl Phone {
         device: &str,
         request: RpcRequest,
     ) -> RpcResponse {
+        self.call_for_device(loopback, home, device, request, DeviceKind::App)
+    }
+
+    pub(crate) fn call_for_device<B: Backend>(
+        &mut self,
+        loopback: &mut Loopback<B>,
+        home: &Path,
+        device: &str,
+        request: RpcRequest,
+        kind: DeviceKind,
+    ) -> RpcResponse {
         let RpcRequest { id, method, body } = request;
         let backend = &mut loopback.backend;
+        let desktop = backend.phone_sidebar();
+        let web = desktop.as_ref().filter(|_| kind == DeviceKind::Web);
+        let sidebar = web.and_then(|sidebar| sidebar.snapshot());
         let result = match method.as_str() {
             "phone.status" => Ok(status(home)),
             "phone.revoke" => crate::phone_auth::revoke(home, device).map(|()| ok()),
@@ -327,7 +350,7 @@ impl Phone {
                     json!(self.projects(&meta, &reads, &project_meta::load(home), &live))
                 })
             }
-            "phone.start" => self.start(backend, home, body),
+            "phone.start" => self.start(backend, home, body, sidebar.as_deref()),
             "phone.options" => phone_options(backend, home),
             "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
@@ -335,8 +358,10 @@ impl Phone {
                 if method == "phone.approve" {
                     self.scanned = None;
                 }
-                self.refresh(backend);
-                self.thread_call(backend, home, &method, body)
+                if web.is_none() {
+                    self.refresh(backend);
+                }
+                self.thread_call(backend, home, &method, body, sidebar.as_deref(), web.is_some())
             }
             _ => Err("unknown method".into()),
         };
@@ -429,7 +454,9 @@ impl Phone {
             .collect()
     }
 
-    fn start(&mut self, backend: &impl Backend, home: &Path, body: Value) -> Result<Value, String> {
+    fn start(
+        &mut self, backend: &impl Backend, home: &Path, body: Value, sidebar: Option<&SidebarSnapshot>,
+    ) -> Result<Value, String> {
         let parts: Vec<AgentPromptPart> = body
             .get("parts")
             .cloned()
@@ -438,13 +465,17 @@ impl Phone {
             .unwrap_or_default();
         let incoming: AgentStartBody = decode(body)?;
         let supervisor = backend.supervisor().ok_or("起動できない")?;
-        self.refresh(backend);
+        if sidebar.is_none() {
+            self.refresh(backend);
+        }
         let projects = project_meta::load(home);
-        let known = self.sessions.iter().any(|session| {
+        let known = sidebar.map_or_else(|| self.sessions.iter().any(|session| {
             session.cwd.as_ref() == Some(&incoming.cwd)
                 && session.location.clone().unwrap_or_default() == incoming.location
         }) || (incoming.location == Location::Native
-            && project_meta::get(&projects, &incoming.cwd).is_some());
+            && project_meta::get(&projects, &incoming.cwd).is_some()), |sidebar| {
+            sidebar.projects.iter().any(|project| project.cwd == incoming.cwd && project.location == incoming.location)
+        });
         if !known || project_meta::get(&projects, &incoming.cwd).is_some_and(|meta| meta.archived) {
             return Err("プロジェクトが見つからない".into());
         }
@@ -478,6 +509,10 @@ impl Phone {
         let mut started = response
             .body
             .ok_or_else(|| response.error.unwrap_or_else(|| "起動できない".into()))?;
+        if sidebar.is_some() {
+            let id: String = decode(started["threadId"].clone())?;
+            self.web_started.insert(id);
+        }
         if !parts.is_empty() {
             let id: String = decode(started["threadId"].clone())?;
             let session_id = SessionId(id.clone());
@@ -505,15 +540,56 @@ impl Phone {
         home: &Path,
         method: &str,
         body: Value,
+        sidebar: Option<&SidebarSnapshot>,
+        mirrored: bool,
     ) -> Result<Value, String> {
         let target: Target = decode(body.clone())?;
         let meta = backend.load_threads().map_err(str::to_owned)?;
         let live = backend.supervisor().map_or_else(Vec::new, Supervisor::list);
-        let mut session = find(&self.sessions, &target, &live).cloned();
+        if let Some(sidebar) = sidebar.filter(|_| !self.web_started.is_empty()) {
+            for session in sidebar.sessions.iter() {
+                self.web_started.remove(&session.id.0);
+            }
+        }
+        let row = sidebar.filter(|_| mirrored).and_then(|sidebar| sidebar.thread(&target.key, target.thread_id.as_deref()));
+        let starting = target.thread_id.as_ref().filter(|id| self.web_started.contains(*id));
+        if mirrored && row.is_none() && starting.is_none() {
+            return Err("スレッドが見つからない".into());
+        }
+        let mut session = if mirrored {
+            sidebar.and_then(|sidebar| sidebar.sessions.iter().find(|session| {
+                row.map_or_else(|| starting == Some(&session.id.0), |row| row.key == ThreadKey::of(session))
+            })).cloned()
+        } else {
+            find(&self.sessions, &target, &live).cloned()
+        };
+        let mut total_turns = None;
+        if let Some(summary) = &session {
+            if let Some(snapshot) = backend.phone_sidebar().and_then(|source| source.snapshot()) {
+                if matches!(method, "phone.detail" | "phone.turnDiff") {
+                    let before = decode(body.get("before").cloned().unwrap_or(Value::Null))?;
+                    let cached = (method == "phone.detail").then(|| snapshot.history.as_ref()?.as_ref()(&summary.id.0, before)).flatten();
+                    if let Some((mut detail, count)) = cached {
+                        detail.id.0.clone_from(&summary.id.0);
+                        total_turns = Some(count);
+                        session = Some(detail);
+                    } else if snapshot.history.is_some() || method == "phone.turnDiff" {
+                        match hisyocode_core::event_replay::replay_with_supervisor(home, &summary.id.0, backend.supervisor()) {
+                            Ok(mut detail) => {
+                                detail.id.0.clone_from(&summary.id.0);
+                                session = Some(detail);
+                            }
+                            Err(error) => hisyocode_core::dlog::err("phone.history.replay", &error),
+                        }
+                    }
+                }
+            }
+        }
         if session.is_none() {
             if let Some(info) = target
                 .thread_id
                 .as_ref()
+                .filter(|id| !mirrored || starting == Some(*id))
                 .and_then(|id| live.iter().find(|row| row.thread_id.0 == *id))
             {
                 session = hisyocode_core::event_replay::replay_with_supervisor(
@@ -551,7 +627,10 @@ impl Phone {
         }
         let session = session.ok_or("スレッドが見つからない")?;
         let key = ThreadKey::of(&session);
-        if hidden(&meta, &key) {
+        if hidden(&meta, &key)
+            && !(row.is_some() && !hisyocode_core::threads::is_deleted(meta.threads.get(&key))
+                && matches!(method, "phone.detail" | "phone.read" | "phone.diff" | "phone.turnDiff"))
+        {
             return Err("スレッドが見つからない".into());
         }
         let live = owned(&session, &live);
@@ -559,6 +638,7 @@ impl Phone {
         match method {
             "phone.detail" => {
                 let reads = ThreadReads::load(home);
+                let archived = mirrored && hisyocode_core::threads::is_archived(meta.threads.get(&key));
                 let before = body.get("before").and_then(Value::as_u64);
                 let turns = session
                     .turns
@@ -573,12 +653,17 @@ impl Phone {
                     .collect();
                 let caps =
                     live.and_then(|row| backend.supervisor()?.provider_capabilities(&row.provider));
+                let mut thread = summary(&session, &meta, &reads, &self.titles, live);
+                if let Some(row) = row {
+                    thread.title.clone_from(&row.title);
+                    thread.unread = row.unread;
+                }
                 let detail = Detail {
-                    thread: summary(&session, &meta, &reads, &self.titles, live),
+                    thread,
                     observed: reads.0.get(&key).and_then(|read| read.observed),
                     turns,
                     approvals: approvals(&session, backend.supervisor(), live),
-                    total_turns: session.turns.len(),
+                    total_turns: total_turns.unwrap_or(session.turns.len()),
                     queue: self
                         .queue
                         .iter()
@@ -594,7 +679,7 @@ impl Phone {
                         && live.is_some_and(|row| row.status == SessionStatus::Running),
                     can_interrupt: caps.as_ref().is_some_and(|caps| caps.interrupt)
                         && live.is_some_and(|row| busy(row.status)),
-                    can_send: live.is_some_and(|row| !row.status.is_exited())
+                    can_send: !archived && (live.is_some_and(|row| !row.status.is_exited())
                         || backend
                             .supervisor()
                             .and_then(|supervisor| {
@@ -606,16 +691,16 @@ impl Phone {
                         || matches!(
                             provider(&session).as_str(),
                             "codex" | "claude" | "opencode" | "grok" | "cursor" | "devin"
-                        ),
+                        )),
                     model: session.model.model,
+                    archived,
                 };
                 Ok(json!(detail))
             }
             "phone.diff" => diff(&session, body.get("path").and_then(Value::as_str)),
             "phone.turnDiff" => turn_diff(&session, &body),
             "phone.rename" | "phone.archive" => {
-                let mut meta = meta;
-                let mutation = if method == "phone.rename" {
+                let edit = if method == "phone.rename" {
                     let title = body
                         .get("title")
                         .and_then(Value::as_str)
@@ -624,12 +709,21 @@ impl Phone {
                     if title.is_empty() {
                         return Err("名前が空".into());
                     }
-                    crate::MutationKind::Rename(title.into())
+                    Edit::Rename(title.into())
                 } else {
-                    crate::MutationKind::Archive
+                    Edit::Archive
                 };
-                crate::apply(&mut meta, key, backend.now_ms(), mutation);
-                backend.save_threads(&meta).map_err(str::to_owned)?;
+                if let Some(sidebar) = backend.phone_sidebar() {
+                    sidebar.edit(key, edit)?;
+                } else {
+                    let mut meta = meta;
+                    let mutation = match edit {
+                        Edit::Rename(title) => crate::MutationKind::Rename(title),
+                        Edit::Archive => crate::MutationKind::Archive,
+                    };
+                    crate::apply(&mut meta, key, backend.now_ms(), mutation);
+                    backend.save_threads(&meta).map_err(str::to_owned)?;
+                }
                 Ok(ok())
             }
             "phone.read" => {

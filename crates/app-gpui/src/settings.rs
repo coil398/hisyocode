@@ -140,6 +140,7 @@ pub struct Settings {
     pub(crate) provider_checked: Option<std::time::Instant>,
     pub provider_status_loaded: bool,
     server: Option<Server>,
+    pub(crate) phone_sidebar: hisyocode_server::phone_sidebar::PhoneSidebar,
     server_transition: Option<ServerTransition>,
     pairing_file: PathBuf,
 }
@@ -236,6 +237,7 @@ impl Settings {
             provider_checked: None,
             provider_status_loaded: false,
             server: None,
+            phone_sidebar: Default::default(),
             server_transition: None,
             pairing_file,
         }
@@ -399,6 +401,7 @@ impl Settings {
         }
         let pairing_file = self.pairing_file.clone();
         let auth = self.mcp.auth.clone();
+        let phone_sidebar = self.phone_sidebar.clone();
         let lan = self.lan;
         let address = self.connection.address.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -417,7 +420,7 @@ impl Settings {
                     .ok_or("ネットワークに接続できるアドレスが見つからない")?;
                 let bind = format!("{host}:{port}");
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
-                    worker_serve.clone(), lan, ips, selected)?;
+                    worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
                 if !cfg!(test) && lan && is_tailscale_ip(&started.ips[selected]) {
                     let outcome = if started.loopback {
                         worker_serve.start(&started.ips[selected], started.port, &worker_stop)
@@ -447,7 +450,7 @@ impl Settings {
         let started = start_server(
             bind.into(), self.pairing_file.clone(), supervisor, self.mcp.auth.clone(),
             Arc::new(AtomicBool::new(false)), Arc::new(ServeProcess::default()),
-            self.lan, self.lan_ips.clone(), self.selected_lan,
+            self.lan, self.lan_ips.clone(), self.selected_lan, self.phone_sidebar.clone(),
         )?;
         self.apply_started(started);
         Ok(())
@@ -735,6 +738,7 @@ fn start_server(
     auth: hisyocode_server::mcp_auth::Authorization, stop: Arc<AtomicBool>,
     serve: Arc<ServeProcess>, lan: bool,
     ips: Vec<String>, selected_lan: usize,
+    phone_sidebar: hisyocode_server::phone_sidebar::PhoneSidebar,
 ) -> Result<StartedServer, String> {
     if stop.load(Ordering::SeqCst) {
         return Err("接続サーバーを停止した".into());
@@ -751,6 +755,7 @@ fn start_server(
     let (tx, listening) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         let outcome = launch::run_with_mcp(launch, OsIssuer, move || CoreBackend::with_supervisor(supervisor.handle())
+                .with_phone_sidebar(phone_sidebar.clone())
                 .with_mcp_remotes(Arc::new(crate::remote::RemoteAgent::mcp_call)),
             &thread_stop, &mut std::io::sink(), |server| {
                 let _ = tx.send((server.local_addr(), server.relay_claimer(), server.has_v4_loopback()));

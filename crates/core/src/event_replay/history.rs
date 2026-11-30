@@ -612,6 +612,39 @@ impl History {
         (session, self.stubs.clone())
     }
 
+    /// Read a page from the existing index without changing the desktop's retained window.
+    pub fn snapshot_page(
+        &self,
+        supervisor: Option<&crate::agent::Supervisor>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Session, usize), String> {
+        let turns = &self.replay.session.turns;
+        let end = before.map_or(turns.len(), |before| {
+            turns.partition_point(|turn| u64::from(turn.index) < before)
+        });
+        let page = end.saturating_sub(limit)..end;
+        let legacy_end = self.legacy_prompt_end();
+        if self.replay.session.id.0 != self.id && page.start < legacy_end {
+            let mut session = replay_with_supervisor(&self.base, &self.id, supervisor)?;
+            let total = session.turns.len();
+            session.turns = session.turns.into_iter().skip(page.start).take(page.len()).collect();
+            return Ok((session, total));
+        }
+        let mut session = self.replay.header();
+        let mut file = self.stubs.range(page.clone()).next().map(|_| self.open_indexed()).transpose()?;
+        for pos in page {
+            let turn = if self.stubs.contains_key(&pos) {
+                self.body.restore(pos, file.as_mut().unwrap(), &turns[pos]).map_err(|error| error.to_string())?
+            } else {
+                turns[pos].clone()
+            };
+            session.turns.push(turn);
+        }
+        finish_status(&self.id, supervisor, &mut session, self.replay.process_started_seq);
+        Ok((session, turns.len()))
+    }
+
     fn legacy_prompt_end(&self) -> usize {
         if self.replay.session.agent != AgentKind::Claude {
             return 0;

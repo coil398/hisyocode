@@ -106,6 +106,7 @@ struct Shared<I, B> {
     pair: Mutex<PairState<I>>,
     rpc: mpsc::SyncSender<Job<B>>,
     phone_list: Arc<(Mutex<PhoneList>, Condvar)>,
+    phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
     phone_home: Option<PathBuf>,
     supervisor: Option<hisyocode_core::agent::Supervisor>,
     remotes: Option<crate::mcp::RemoteCall>,
@@ -258,6 +259,7 @@ where
             }),
             rpc,
             phone_list: Arc::default(),
+            phone_sidebar: backend.phone_sidebar(),
             phone_home: backend.phone_home(),
             supervisor: backend.supervisor().map(|supervisor| supervisor.handle()),
             remotes: backend.mcp_remotes(),
@@ -598,7 +600,18 @@ fn phone_response<I, B: Backend + 'static>(
         "phone.webPushStatus" if secure_web => crate::web_push::status(home, &device_id),
         "phone.webPush" if secure_web => crate::web_push::register(home, &device_id, &request.body),
         "phone.webPushStatus" | "phone.webPush" => return crate::fail(request.id, UNAUTHORIZED),
-        "phone.list" => return phone_list(shared, home.to_owned(), device_id, request),
+        "phone.list" => {
+            if let (DeviceKind::Web, Some(sidebar)) = (kind, &shared.phone_sidebar) {
+                return match sidebar.snapshot() {
+                    Some(snapshot) => {
+                        let now = (shared.clock)().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+                        crate::json_ok(request.id, snapshot.response(now.as_millis() as u64))
+                    }
+                    None => crate::fail(request.id, PHONE_LIST_LOADING),
+                };
+            }
+            return phone_list(shared, home.to_owned(), device_id, request);
+        }
         _ => {
             let id = request.id.clone();
             let home = home.to_owned();
@@ -607,7 +620,7 @@ fn phone_response<I, B: Backend + 'static>(
             let (reply, result) = mpsc::channel();
             let job: Job<B> = Box::new(move |loopback, phone| {
                 if Instant::now() < deadline {
-                    let _ = reply.send(phone.call(loopback, &home, &device_id, request));
+                    let _ = reply.send(phone.call_for_device(loopback, &home, &device_id, request, kind));
                 }
             });
             return match shared.rpc.try_send(job) {

@@ -31,6 +31,8 @@ pub trait Backend: Send {
 
     fn phone_sessions(&self) -> Vec<Session> { self.sessions() }
 
+    fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> { None }
+
     fn mcp_remotes(&self) -> Option<crate::mcp::RemoteCall> { None }
 
     fn load_queue(&self) -> Result<hisyocode_core::queue::QueueStore, &'static str> {
@@ -71,6 +73,7 @@ pub trait Backend: Send {
 pub struct CoreBackend {
     supervisor: std::sync::Arc<hisyocode_core::agent::Supervisor>,
     mcp_remotes: Option<crate::mcp::RemoteCall>,
+    phone_sidebar: Option<crate::phone_sidebar::PhoneSidebar>,
 }
 
 impl Default for CoreBackend {
@@ -84,6 +87,7 @@ impl Clone for CoreBackend {
         Self {
             supervisor: std::sync::Arc::clone(&self.supervisor),
             mcp_remotes: self.mcp_remotes.clone(),
+            phone_sidebar: self.phone_sidebar.clone(),
         }
     }
 }
@@ -91,7 +95,12 @@ impl Clone for CoreBackend {
 impl CoreBackend {
     /// 既存のアプリ所有 `Supervisor` を使う。イベント永続化は所有側に任せる。
     pub fn with_supervisor(supervisor: hisyocode_core::agent::Supervisor) -> Self {
-        Self { supervisor: std::sync::Arc::new(supervisor), mcp_remotes: None }
+        Self { supervisor: std::sync::Arc::new(supervisor), mcp_remotes: None, phone_sidebar: None }
+    }
+
+    pub fn with_phone_sidebar(mut self, sidebar: crate::phone_sidebar::PhoneSidebar) -> Self {
+        self.phone_sidebar = Some(sidebar);
+        self
     }
 
     pub fn with_mcp_remotes(mut self, remotes: crate::mcp::RemoteCall) -> Self {
@@ -112,7 +121,7 @@ impl CoreBackend {
                 Arc::new(hisyocode_core::agent::acp::AcpAdapter::devin()),
         ]));
         hisyocode_core::event_replay::persist_supervised(hisyocode_core::sys::home_dir(), &supervisor);
-        Self { supervisor, mcp_remotes: None }
+        Self { supervisor, mcp_remotes: None, phone_sidebar: None }
     }
 }
 
@@ -140,18 +149,20 @@ mod core_backend_tests {
 impl Backend for CoreBackend {
     fn phone_home(&self) -> Option<std::path::PathBuf> { Some(hisyocode_core::sys::home_dir()) }
 
+    fn phone_sidebar(&self) -> Option<crate::phone_sidebar::PhoneSidebar> {
+        self.phone_sidebar.clone()
+    }
+
     fn phone_sessions(&self) -> Vec<Session> {
         use hisyocode_core::{event_replay, titles};
         let home = hisyocode_core::sys::home_dir();
         let mut sessions = Vec::new();
-        let mut native_keys = std::collections::HashSet::new();
         let mut parents = std::collections::HashMap::new();
         for id in event_replay::list_thread_ids(&home) {
             let Ok(mut session) = event_replay::replay_with_supervisor(&home, &id, Some(&self.supervisor)) else {
                 continue;
             };
             if session.id.0 != id {
-                native_keys.insert(hisyocode_core::threads::ThreadKey::of(&session));
                 parents.insert(hisyocode_core::threads::ThreadKey::of(&session), id.clone());
             }
             session.id.0 = id;
@@ -160,8 +171,6 @@ impl Backend for CoreBackend {
             }
             sessions.push(session);
         }
-        sessions.extend(hisyocode_core::scan::collect().iter().map(hisyocode_core::session::from_agent)
-            .filter(|session| !native_keys.contains(&hisyocode_core::threads::ThreadKey::of(session))));
         for session in &mut sessions {
             if let Some(parent) = &session.parent {
                 let parent_key = hisyocode_core::threads::ThreadKey::of(session);

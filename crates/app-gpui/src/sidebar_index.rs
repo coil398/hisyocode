@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use hisyocode_core::agent::ThreadInfo;
 use hisyocode_core::{project_meta, workspaces::Workspaces};
+use hisyocode_server::phone_sidebar::{LaunchProject, SidebarSection, SidebarSnapshot, SidebarThread};
 
 use super::*;
 use crate::session_list::AttentionReason;
@@ -12,6 +13,15 @@ pub(super) struct SidebarIndex {
     pub statuses: SidebarStatuses,
     pub owned_revision: (u64, u64),
     unread: std::cell::RefCell<Option<(u64, SidebarUnread)>>,
+    phone_view: std::cell::RefCell<Option<PhoneView>>,
+}
+
+struct PhoneView {
+    unread: u64,
+    models: u64,
+    rail: bool,
+    show_working: bool,
+    open_children: BTreeMap<ThreadKey, bool>,
 }
 
 #[derive(Default)]
@@ -365,6 +375,7 @@ impl SidebarIndex {
             statuses,
             owned_revision: request.owned_revision,
             unread: Default::default(),
+            phone_view: Default::default(),
         }
     }
 }
@@ -469,6 +480,134 @@ pub(super) fn project_sections(
 }
 
 impl RootView {
+    pub(super) fn apply_phone_sidebar_edits(&mut self) -> bool {
+        use hisyocode_server::phone_sidebar::Edit;
+        self.settings.phone_sidebar.apply_edits(|key, edit| {
+            if self.list.index_of(&key).is_none() || threads::is_deleted(self.sidebar.store.threads.get(&key)) {
+                return Err("スレッドが見つからない".into());
+            }
+            match edit {
+                Edit::Rename(title) => {
+                    let undo = self.sidebar.store.set_title(key, &title, self.sidebar.now_ms);
+                    self.sidebar.persist_title_change(undo);
+                    Ok(())
+                }
+                Edit::Archive => self.sidebar.archive(&self.list.sessions, &key),
+            }
+        })
+    }
+
+    fn phone_sidebar_snapshot(&self, index: &SidebarIndex) -> SidebarSnapshot {
+        use hisyocode_core::terminal::ProjectDirectory;
+
+        let (sections, parents, children) = &index.layout;
+        let unread = index.unread(&self.unread);
+        let local = |key: &ThreadKey| !key.0.starts_with('@') && !self.list.is_opened_external(key);
+        let local_groups: BTreeSet<_> = sections.iter()
+            .filter(|(_, _, keys)| keys.iter().any(local))
+            .filter_map(|(name, _, _)| workspaces::sidebar_group(name))
+            .collect();
+        let mut mirror = Vec::new();
+        for (name, label, keys) in sections {
+            if name.starts_with('@') || !self.sidebar_section_visible(name) {
+                continue;
+            }
+            let group = workspaces::sidebar_group(name);
+            if group == Some(name) {
+                let local_workspace = name.strip_prefix("workspace:").and_then(|id| id.parse().ok())
+                    .and_then(|id| self.workspaces.get(id)).is_some_and(|workspace| workspace.remote.is_none());
+                if !local_workspace && !local_groups.contains(name.as_str()) {
+                    continue;
+                }
+                mirror.push(SidebarSection {
+                    id: name.clone(), name: label.clone(), group: None,
+                    unread_count: unread.groups.get(name).copied().unwrap_or(0), threads: Vec::new(),
+                });
+                continue;
+            }
+            if name != ARCHIVE_SECTION && !keys.iter().any(|key| local(key) && !parents.contains_key(key)) {
+                continue;
+            }
+            let threads = self.section_rows(name, keys, parents, children, &index.statuses)
+                .into_iter().filter(|(_, key, _, _, _)| local(key)).filter_map(|(_, key, depth, _, _)| {
+                    let session = self.sidebar_session(&key)?;
+                    let status = index.statuses.get(&key);
+                    Some(SidebarThread {
+                        thread_id: session.id.0.clone(),
+                        title: self.presented_title(session).to_owned(),
+                        provider: session_list::runtime_name(&session.agent).to_owned(),
+                        agent: session_list::agent_label(&session.agent),
+                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), name.starts_with("workspace:"), depth),
+                        status: match status {
+                            RowStatus::Running => "running",
+                            RowStatus::Completed => "completed",
+                            RowStatus::Attention(AttentionReason::Pending { .. }) => "waitingApproval",
+                            RowStatus::Attention(AttentionReason::Failure) => "failed",
+                            RowStatus::Attention(_) => "attention",
+                        },
+                        status_label: status.label(), status_hint: status.reason(),
+                        unread: self.unread.thread(&key),
+                        started_at: (status == RowStatus::Running).then(|| session_list::active_turn_start(session)).flatten(),
+                        elapsed: None,
+                        depth, key,
+                    })
+                }).collect();
+            mirror.push(SidebarSection {
+                id: name.clone(),
+                name: if self.sidebar_section_heading(name, self.section_open(name)) { label.clone() } else { String::new() },
+                group: group.map(str::to_owned),
+                unread_count: unread.sections.get(name).copied().unwrap_or(0),
+                threads,
+            });
+        }
+        let sessions: Vec<_> = self.list.sessions.iter()
+            .filter(|session| !self.list.is_opened_external(&ThreadKey::of(session))).cloned().collect();
+        let projects = &self.refresh.frame.projects;
+        let mut seen = BTreeSet::new();
+        let launch = sessions.iter().filter(|session| {
+            let key = ThreadKey::of(session);
+            let meta = self.sidebar.store.threads.get(&key);
+            !threads::is_deleted(meta) && !threads::is_archived(meta)
+        }).filter_map(|session| Some((session.cwd.as_deref()?, self.live.session_location(session))))
+            .chain(projects.projects.iter().map(|project| (std::path::Path::new(&project.path), Location::Native)))
+            .filter_map(|(cwd, location)| {
+                let meta = project_meta::get(projects, cwd);
+                if meta.is_some_and(|meta| meta.archived) {
+                    return None;
+                }
+                let directory = ProjectDirectory::new(cwd, location).ok()?;
+                let id = directory.key();
+                seen.insert(id.clone()).then(|| LaunchProject {
+                    id,
+                    name: project_meta::label(meta, &workspaces::folder_name(&cwd.to_string_lossy())),
+                    cwd: directory.cwd,
+                    location: directory.location,
+                })
+            }).collect();
+        SidebarSnapshot { sections: mirror, projects: launch, sessions: Arc::new(sessions), history: self.phone_history() }
+    }
+
+    fn publish_phone_sidebar(&self, index: &SidebarIndex) {
+        // A new index already covers changes to grouping, progress, and titles.
+        let mut last = index.phone_view.borrow_mut();
+        if last.as_ref().is_some_and(|view| {
+            view.unread == self.unread.revision && view.models == self.models.revision
+                && view.rail == self.sidebar.collapsed && view.show_working == self.fill.prefs.show_working
+                && view.open_children == self.open_children
+        }) {
+            return;
+        }
+        if self.list.sessions.is_empty() && self.initial_list_pending() {
+            return;
+        }
+        let _span = hisyocode_core::dlog::slow("phone.sidebar.publish");
+        self.settings.phone_sidebar.publish(self.phone_sidebar_snapshot(index));
+        *last = Some(PhoneView {
+            unread: self.unread.revision, models: self.models.revision, rail: self.sidebar.collapsed,
+            show_working: self.fill.prefs.show_working, open_children: self.open_children.clone(),
+        });
+    }
+
     pub(super) fn compute_sidebar_index(&self) -> SidebarIndex {
         let request = SidebarRequest::capture(self);
         let remotes = self
@@ -486,6 +625,9 @@ impl RootView {
         }
         let request = SidebarRequest::capture(self);
         if self.sidebar_request.as_deref() == Some(&request) {
+            if let Some(index) = self.sidebar_layout_cache.as_ref().filter(|_| self.sidebar_task.is_none()) {
+                self.publish_phone_sidebar(index);
+            }
             return;
         }
         let request = Arc::new(request);
@@ -509,7 +651,9 @@ impl RootView {
                     .as_ref()
                     .is_some_and(|latest| Arc::ptr_eq(latest, &request))
                 {
+                    root.publish_phone_sidebar(&index);
                     root.sidebar_layout_cache = Some(Rc::new(index));
+                    root.sidebar_task = None;
                     cx.notify();
                 }
             });
@@ -546,5 +690,248 @@ mod tests {
                 RowStatus::Running
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+    use hisyocode_core::agent::{AgentEvent, ItemKind, ItemPhase, ThreadEvent, TurnOutcome};
+    use hisyocode_core::event_replay::{self, MetaHint};
+    use hisyocode_server::{backend::Backend, pairing::OsIssuer, phone_sidebar::PhoneSidebar, ws::Server};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::SystemTime;
+
+    const CHAT: &str = "codex/h-main";
+    const NOW: u64 = 1_800_000_000_000;
+
+    struct TestBackend {
+        home: PathBuf,
+        sidebar: PhoneSidebar,
+    }
+
+    impl Backend for TestBackend {
+        fn sessions(&self) -> Vec<Session> {
+            panic!("a phone read must not scan sessions")
+        }
+
+        fn send(&mut self, _: hisyocode_core::send::SendReq) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn decide(&mut self, _: hisyocode_core::permit::DecideReq) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn phone_home(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
+        }
+
+        fn phone_sidebar(&self) -> Option<PhoneSidebar> {
+            Some(self.sidebar.clone())
+        }
+
+        fn load_threads(&self) -> Result<threads::MetaStore, &'static str> {
+            threads::MetaStore::load(&self.home)
+        }
+    }
+
+    fn write_chat(home: &Path, id: &str, provider: &str, cwd: &str, turns: u64, at: u64) {
+        let mut seq = 0;
+        let mut persist = |event, hint| {
+            seq += 1;
+            event_replay::persist(home, &ThreadEvent {
+                thread_id: ThreadId(id.into()), seq, at_ms: at + seq, event,
+            }, hint).unwrap();
+        };
+        let hint = MetaHint {
+            agent: provider.into(), cwd: Some(cwd.into()), ..Default::default()
+        };
+        persist(AgentEvent::Started { native_session_id: id.into(), model: "model".into() }, Some(&hint));
+        for number in 1..=turns {
+            let turn_id = format!("turn-{number}");
+            persist(AgentEvent::TurnStarted { turn_id: turn_id.clone() }, None);
+            for (kind, text) in [
+                (ItemKind::UserMessage, format!("リリース手順を確認します（{number}）")),
+                (ItemKind::AgentMessage, "**リリース手順**\n\n- 差分を確認\n- テストを実行".into()),
+            ] {
+                persist(AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: format!("{kind:?}"), phase: ItemPhase::Completed,
+                    kind, text, exit_code: None, outcome: None,
+                }, None);
+            }
+            persist(AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed }, None);
+        }
+    }
+
+    fn fixture(home: &Path) -> RootView {
+        let external = home.join(".claude/projects/system32/external.jsonl");
+        std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+        std::fs::write(external, r#"{"type":"user","sessionId":"external","cwd":"/system32","message":{"role":"user","content":"外部の生ログ"}}"#).unwrap();
+        for (id, provider, cwd, turns, at) in [
+            ("h-main", "codex", "/projects/app", 27, NOW - 20_000),
+            ("h-running", "claude", "/projects/app/tools", 1, NOW - 10_000),
+            ("h-approval", "codex", "/projects/app", 1, NOW - 30_000),
+            ("h-pinned-first", "claude", "/projects/docs", 1, NOW - 70_000),
+            ("h-pinned-second", "codex", "/projects/docs", 1, NOW - 60_000),
+            ("h-archive", "codex", "/projects/docs", 1, NOW - 50_000),
+            ("h-deleted", "codex", "/projects/docs", 1, NOW - 40_000),
+            ("h-hidden-project", "codex", "/projects/hidden", 1, NOW - 35_000),
+        ] {
+            write_chat(home, id, provider, cwd, turns, at);
+        }
+        let mut root = RootView::with_sessions(Vec::new());
+        root.load_phone_test_home(home.to_owned());
+        root.sidebar.now_ms = NOW;
+        root.workspaces.put(hisyocode_core::workspaces::Workspace {
+            name: "アプリ開発".into(), folder: "/projects/app".into(), ..Default::default()
+        });
+        root.list_mode = ListMode::Project;
+        root.refresh.frame.projects = {
+            project_meta::set_archived(home, Path::new("/projects/hidden"), true).unwrap();
+            project_meta::set_name(home, Path::new("/projects/docs"), "ドキュメント").unwrap();
+            project_meta::load(home)
+        };
+        let meta = &mut root.sidebar.store;
+        meta.set_title(ThreadKey(CHAT.into()), "リリース手順", NOW);
+        meta.set_title(ThreadKey("claude/h-running".into()), "ビルドを確認", NOW);
+        meta.set_title(ThreadKey("codex/h-approval".into()), "公開前の確認", NOW);
+        meta.set_title(ThreadKey("claude/h-pinned-first".into()), "運用メモ", NOW);
+        meta.set_title(ThreadKey("codex/h-pinned-second".into()), "更新履歴", NOW);
+        meta.set_pins(&[ThreadKey("claude/h-pinned-first".into()), ThreadKey("codex/h-pinned-second".into())], NOW);
+        meta.archive(ThreadKey("codex/h-archive".into()), NOW);
+        meta.delete(ThreadKey("codex/h-deleted".into()), NOW);
+        meta.save(home).unwrap();
+        root.mark_thread_unread(&ThreadKey(CHAT.into()), true);
+        let running = root.list.index_of(&ThreadKey("claude/h-running".into())).unwrap();
+        root.list.sessions[running].turns[0].status = TurnStatus::Running;
+        root.list.sessions[running].turns[0].started_at = Some(NOW - 12_000);
+        let approval = root.list.index_of(&ThreadKey("codex/h-approval".into())).unwrap();
+        root.list.sessions[approval].turns[0].status = TurnStatus::WaitingApproval;
+        root
+    }
+
+    fn desktop_rows(root: &RootView) -> Value {
+        let index = root.compute_sidebar_index();
+        let (sections, parents, children) = &index.layout;
+        json!(sections.iter().filter_map(|(id, label, keys)| {
+            if id != ARCHIVE_SECTION && !root.section_open(id)
+                && workspaces::sidebar_group(id).is_some_and(|group| group != id && !root.sidebar_group_open(group)) {
+                return None;
+            }
+            let group = workspaces::sidebar_group(id).filter(|group| *group != id);
+            let label = root.sidebar_section_heading(id, root.section_open(id)).then_some(label.as_str()).unwrap_or("");
+            let rows = root.section_rows(id, keys, parents, children, &index.statuses)
+                .into_iter().map(|(_, key, _, _, _)| key.0).collect::<Vec<_>>();
+            Some(json!([id, group, label, rows]))
+        }).collect::<Vec<_>>())
+    }
+
+    fn server(root: &RootView, home: &Path) -> Server<OsIssuer, TestBackend> {
+        root.publish_phone_sidebar(&root.compute_sidebar_index());
+        Server::bind("127.0.0.1:0".parse().unwrap(), OsIssuer, TestBackend {
+            home: home.to_owned(), sidebar: root.settings.phone_sidebar.clone(),
+        }, Arc::new(|| SystemTime::UNIX_EPOCH + Duration::from_millis(NOW))).unwrap()
+    }
+
+    #[test]
+    fn web_api_matches_desktop_sidebar_and_reads_cached_history() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = fixture(home.path());
+        let server = server(&root, home.path());
+        let origin = format!("http://{}", server.local_addr());
+        let qr = server.relay_claimer().issue_phone_invite().url(&origin);
+        let client = reqwest::blocking::Client::new();
+        let reply = client.post(format!("{origin}/pair"))
+            .header("origin", &origin)
+            .header("x-hisyocode-token-scope", "phone")
+            .header("x-hisyocode-pairing-code", qr.split_once("#k=").unwrap().1)
+            .header("x-hisyocode-device-name", "Safari")
+            .header("content-length", "0")
+            .send().unwrap().error_for_status().unwrap();
+        let cookie = reply.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let rpc = |method: &str, body| -> Value {
+            let frame = json!({ "id": "test", "method": method, "body": body });
+            let response = client.post(format!("{origin}/phone")).header("origin", &origin)
+                .header("cookie", cookie).header("content-type", "application/json")
+                .body(frame.to_string()).send().unwrap().error_for_status().unwrap().text().unwrap();
+            serde_json::from_str(&response).unwrap()
+        };
+        for grouped in [true, false] {
+            root.workspaces.grouped = Some(grouped);
+            root.publish_phone_sidebar(&root.compute_sidebar_index());
+            let reply = rpc("phone.list", json!({}));
+            let sections = reply["body"]["sections"].as_array().unwrap();
+            let actual = json!(sections.iter().map(|section| json!([
+                section["id"], section["group"], section["name"],
+                section["threads"].as_array().unwrap().iter().map(|row| &row["key"]).collect::<Vec<_>>(),
+            ])).collect::<Vec<_>>());
+            assert_eq!(actual, desktop_rows(&root));
+            assert_eq!(sections.iter().any(|section| section["name"] == "アプリ開発"), grouped);
+            let keys = sections.iter().flat_map(|section| section["threads"].as_array().unwrap())
+                .map(|row| row["key"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(keys, root.visible_sidebar_keys().iter().map(|key| key.0.as_str()).collect::<Vec<_>>());
+        }
+        for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
+            assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つからない");
+        }
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut snapshot = root.phone_sidebar_snapshot(&root.compute_sidebar_index());
+        let history = snapshot.history.take().unwrap();
+        snapshot.history = Some(Arc::new({
+            let reads = reads.clone();
+            move |id, before| {
+                let page = history(id, before)?;
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(page)
+            }
+        }));
+        root.settings.phone_sidebar.publish(snapshot);
+        let detail = rpc("phone.detail", json!({"key": CHAT, "web": true}))["body"].clone();
+        assert_eq!(detail["thread"]["title"], "リリース手順");
+        assert_eq!(detail["totalTurns"], 27);
+        assert_eq!(detail["turns"].as_array().unwrap().len(), 25);
+        assert!(detail["turns"][0].to_string().contains("リリース手順を確認します（3）"));
+        let before = &detail["turns"][0]["index"];
+        let older = rpc("phone.detail", json!({"key": CHAT, "before": before, "web": true}))["body"].clone();
+        assert_eq!(older["turns"].as_array().unwrap().len(), 2);
+        assert!(older["turns"][0].to_string().contains("リリース手順を確認します（1）"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        root.list_mode = ListMode::Status;
+        root.publish_phone_sidebar(&root.compute_sidebar_index());
+        let pinned = rpc("phone.list", json!({}))["body"]["sections"].as_array().unwrap().iter()
+            .find(|section| section["id"].as_str().unwrap().ends_with("/pinned")).unwrap()["threads"].clone();
+        assert_eq!(pinned[0]["key"], "claude/h-pinned-first");
+        assert_eq!(pinned[1]["key"], "codex/h-pinned-second");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_sidebar_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut root = fixture(home.path());
+        let server = server(&root, home.path());
+        let origin = format!("http://{}", server.local_addr());
+        let grouped = desktop_rows(&root);
+        root.workspaces.grouped = Some(false);
+        let ungrouped = desktop_rows(&root);
+        let mut child = Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../server/tests/webkit-sidebar.cjs"))
+            .arg(server.relay_claimer().issue_phone_invite().url(&origin))
+            .arg(grouped.to_string()).arg(ungrouped.to_string())
+            .stdout(Stdio::piped()).spawn().unwrap();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if line == "ungroup" {
+                root.publish_phone_sidebar(&root.compute_sidebar_index());
+            } else {
+                println!("{line}");
+            }
+        }
+        assert!(child.wait().unwrap().success());
     }
 }

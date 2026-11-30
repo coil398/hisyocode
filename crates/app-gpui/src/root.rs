@@ -3863,19 +3863,14 @@ impl RootView {
                 let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
                 let group = workspaces::sidebar_group(name);
-                if let Some(group) = group {
-                    if workspace_section && self.workspaces.all_collapsed {
-                        continue;
-                    }
-                    if group == name {
-                        let summary = group_summaries[group];
-                        item_index += 1;
-                        list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.0, summary.1, unread.groups.get(group).copied().unwrap_or(0)), selected_workspace, theme, cx));
-                        continue;
-                    }
-                    if !self.sidebar_group_open(group) {
-                        continue;
-                    }
+                if !self.sidebar_section_visible(name) {
+                    continue;
+                }
+                if group == Some(name.as_str()) {
+                    let summary = group_summaries[name.as_str()];
+                    item_index += 1;
+                    list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.0, summary.1, unread.groups.get(name).copied().unwrap_or(0)), selected_workspace, theme, cx));
+                    continue;
                 }
                 let remote = self.remotes.iter().find(|remote| &remote.section() == name);
                 let is_remote = remote.is_some();
@@ -3888,7 +3883,7 @@ impl RootView {
                 let header_section = section_status.to_owned();
                 let toggle_section = name.clone();
                 let menu_section = name.clone();
-                if workspace_section || section_status != "working" || self.fill.prefs.show_working || !open_section {
+                if self.sidebar_section_heading(name, open_section) {
                     item_index += 1;
                     list = list.child(
                         workspaces::disclosure_header(
@@ -4022,6 +4017,46 @@ impl RootView {
         }).h(height).flex_shrink_0()
     }
 
+    fn sidebar_section_visible(&self, name: &str) -> bool {
+        !(name.starts_with("workspace:") && self.workspaces.all_collapsed)
+            && workspaces::sidebar_group(name).is_none_or(|group| group == name || self.sidebar_group_open(group))
+    }
+
+    fn sidebar_section_heading(&self, name: &str, open: bool) -> bool {
+        let status = name.rsplit_once('/').map_or(name, |(_, status)| status);
+        name.starts_with("workspace:") || status != "working" || self.fill.prefs.show_working || !open
+    }
+
+    fn sidebar_thread_subtitle(
+        &self, key: &ThreadKey, session: Option<&Session>, workspace_section: bool, depth: usize,
+    ) -> String {
+        session.map(|session| {
+            if let Some(activity) = session_list::session_activity(session) {
+                return activity.label(true);
+            }
+            let agent = session_list::agent_label(&session.agent);
+            let meta = if let Some(id) = session.model.model.as_deref() {
+                let provider = session_list::runtime_name(&session.agent);
+                let model = if let Some(remote) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
+                    .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote))
+                {
+                    remote.models.display_name(provider, &session.location.clone().unwrap_or_default(), id)
+                } else {
+                    self.models.display_name(provider, &self.live.session_location(session), id)
+                };
+                let model = session_list::model_text(session, model);
+                if model.is_empty() || model == agent { agent } else { format!("{agent} · {model}") }
+            } else {
+                agent
+            };
+            if workspace_section && depth == 0 {
+                let repo = session_list::repo_label(session);
+                if repo != "—" { return format!("{meta} · {repo}"); }
+            }
+            meta
+        }).unwrap_or_default()
+    }
+
     fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
             workspace_section, is_remote, status, section_status } = spec;
@@ -4088,31 +4123,7 @@ impl RootView {
                         let _ = this.drop_before(&drag.keys, &row_section, &drop_key);
                     }))
             });
-        let meta = session.map(|session| {
-            if let Some(activity) = session_list::session_activity(session) {
-                return activity.label(true);
-            }
-            let agent = session_list::agent_label(&session.agent);
-            let meta = if let Some(id) = session.model.model.as_deref() {
-                let provider = session_list::runtime_name(&session.agent);
-                let model = if let Some(remote) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
-                    .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote))
-                {
-                    remote.models.display_name(provider, &session.location.clone().unwrap_or_default(), id)
-                } else {
-                    self.models.display_name(provider, &self.live.session_location(session), id)
-                };
-                let model = session_list::model_text(session, model);
-                if model.is_empty() || model == agent { agent } else { format!("{agent} · {model}") }
-            } else {
-                agent
-            };
-            if workspace_section && *depth == 0 {
-                let repo = session_list::repo_label(session);
-                if repo != "—" { return format!("{meta} · {repo}"); }
-            }
-            meta
-        }).unwrap_or_default();
+        let meta = self.sidebar_thread_subtitle(key, session, workspace_section, *depth);
         let mut toggle = None;
         if *kid_count > 0 {
             let toggle_key = key.clone();
@@ -8591,7 +8602,7 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                 if root.settings.poll_server() {
                     cx.notify();
                 }
-                if root.settings.poll_phone(Instant::now()) | root.unread.phone_changed() {
+                if root.settings.poll_phone(Instant::now()) | root.unread.phone_changed() | root.apply_phone_sidebar_edits() {
                     cx.notify();
                 }
                 if root.apply_terminal_updates(cx) | root.poll_project_files() | root.poll_project_git() {
