@@ -565,12 +565,8 @@ impl LivePanel {
         options: &hisyocode_core::agent::TurnOptions, permission: PermissionMode,
     ) -> Result<ThreadId, String> {
         let id = ThreadId(session.id.0.clone());
-        let (params, seq) = hisyocode_core::event_replay::owned_start_params(
-            home, &id, session, permission, options, true,
-        )?;
-        let provider = ProviderId(crate::session_list::runtime_name(&session.agent).into());
         let supervisor = client.supervisor_handle().ok_or("スレッドを再開できない")?;
-        supervisor.resume_owned(&provider, params, id, seq).map_err(|err| err.to_string())
+        supervisor.resume_saved(home, id, session, permission, options)
     }
 
     pub(crate) fn restart_session(

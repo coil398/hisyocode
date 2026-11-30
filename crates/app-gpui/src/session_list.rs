@@ -1720,15 +1720,7 @@ fn error_class_label(class: &ErrorClass) -> &'static str {
 }
 
 pub(crate) fn runtime_name(agent: &AgentKind) -> &str {
-    match agent {
-        AgentKind::Codex => "codex",
-        AgentKind::Claude => "claude",
-        AgentKind::Cursor => "cursor",
-        AgentKind::Grok => "grok",
-        AgentKind::OpenCode => "opencode",
-        AgentKind::Devin => "devin",
-        AgentKind::Other(name) => name,
-    }
+    agent.runtime_name()
 }
 
 pub fn agent_label(kind: &AgentKind) -> String {
