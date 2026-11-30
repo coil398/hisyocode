@@ -37,8 +37,10 @@ macOS では `scripts/setup.sh` を実行する。実行ビットが無ければ
 Linux のビルド依存。root があれば:
 
 ```
-sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev
+sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libssl-dev pkg-config clang libzstd-dev libwebkit2gtk-4.1-dev
 ```
+
+Linux の配布版を起動するには WebKitGTK 4.1 が必要。Ubuntu / Debian のパッケージ名は `libwebkit2gtk-4.1-0`。
 
 Rust は `rustup` の stable。`gh` も入れる。古ければ `rustup update`。1.85 では足りない。
 

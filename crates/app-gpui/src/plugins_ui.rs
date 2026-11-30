@@ -479,7 +479,8 @@ impl RootView {
         self.open_plugin_url(&url)
     }
 
-    pub(super) fn open_plugin_web_app(&self, id: &str) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn open_plugin_web_app(&self, id: &str) -> Result<(), String> {
         let url = if self.plugins.selected.as_deref() == Some(id) {
             sidebar_plugins::validate_web_url(&self.plugins.page_url_draft)
                 .ok()
@@ -488,12 +489,9 @@ impl RootView {
             self.plugin_url(id)
         }
         .ok_or("URL がない")?;
-        let profile = self
-            .plugins_home()
-            .join(".hisyocode")
-            .join("linux-web-app")
-            .join(id);
-        hisyocode_core::sys::open_web_app(&url, &profile)
+        let title = &self.plugins.descriptor(id).ok_or("プラグインがない")?.name;
+        self.plugins.webview.borrow_mut().open_linux_window(id, title, url);
+        Ok(())
     }
 
     pub(crate) fn can_insert_webview(&self, id: &str, selection_revision: u64) -> bool {
@@ -517,12 +515,6 @@ impl RootView {
         if trimmed.is_empty() {
             return;
         }
-        if !crate::webview::WebViewHost::supports_embedded() && !cfg!(test) {
-            cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_owned()));
-            self.fill.note("コピーした（専用ウィンドウへ貼り付け）");
-            return;
-        }
-
         let drop_pos = drop_window_pos.and_then(|pos| {
             let bounds = self.plugins.webview.borrow().last_bounds(id)?;
             let rel_x = f32::from(pos.x) as f64 - bounds.x;
@@ -538,6 +530,7 @@ impl RootView {
             .webview
             .borrow_mut()
             .insert_text(id, trimmed, drop_pos, self.selection_revision);
+        cx.notify();
     }
 
     pub(crate) fn finish_web_insert(
@@ -1476,7 +1469,8 @@ impl RootView {
         let webview_error = self.plugins.webview.borrow().error(&id);
         let obstructed = self.web_plugin_obstructed();
 
-        let fallback = if let Some(err) = webview_error {
+        let embedded = crate::webview::WebViewHost::supports_embedded();
+        let fallback = if let Some(err) = webview_error.filter(|_| embedded) {
             let err_open_id = id.clone();
             div()
                 .flex()
@@ -1515,9 +1509,21 @@ impl RootView {
                         ),
                 )
                 .into_any_element()
-        } else if !crate::webview::WebViewHost::supports_embedded() {
-            let linux_app_id = id.clone();
+        } else if !embedded {
             let linux_browser_id = id.clone();
+            let actions = div().flex().items_center().gap_2();
+            #[cfg(all(target_os = "linux", not(test)))]
+            let actions = {
+                let linux_app_id = id.clone();
+                actions.child(
+                    control_button("plugin-linux-open-app", "専用ウィンドウで開く", true, theme)
+                        .debug_selector(|| "plugin-linux-open-app".into())
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_plugin_web_app(&linux_app_id).err();
+                            cx.notify();
+                        })),
+                )
+            };
             div()
                 .flex()
                 .flex_col()
@@ -1534,37 +1540,14 @@ impl RootView {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(desc.name.clone()),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            control_button(
-                                "plugin-linux-open-app",
-                                "専用ウィンドウで開く",
-                                true,
-                                theme,
-                            )
-                            .debug_selector(|| "plugin-linux-open-app".into())
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.open_plugin_web_app(&linux_app_id).err();
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            control_button(
-                                "plugin-linux-open-browser",
-                                "ブラウザで開く",
-                                false,
-                                theme,
-                            )
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.last_error = root.open_plugin_current_url(&linux_browser_id).err();
-                                cx.notify();
-                            })),
-                        ),
-                )
+                .when_some(webview_error, |card, error| card.child(hint(error, theme)))
+                .child(actions.child(
+                    control_button("plugin-linux-open-browser", "ブラウザで開く", false, theme)
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.open_plugin_current_url(&linux_browser_id).err();
+                            cx.notify();
+                        })),
+                ))
                 .into_any_element()
         } else {
             hint("読み込み中…", theme).into_any_element()
@@ -1588,7 +1571,11 @@ impl RootView {
                     .child(fallback),
             );
 
-        if !obstructed && webview_error.is_none() && !target_url.is_empty() {
+        if (embedded || cfg!(test))
+            && !obstructed
+            && webview_error.is_none()
+            && !target_url.is_empty()
+        {
             let webview = Rc::clone(&self.plugins.webview);
             let root = cx.weak_entity();
             let canvas_id = id.clone();
@@ -1634,7 +1621,6 @@ impl RootView {
             .can_drop(|value, _, _| value.downcast_ref::<crate::root::DragLink>().is_some())
             .on_drop(cx.listener(move |root, link: &crate::root::DragLink, window, cx| {
                 root.insert_link_to_web_plugin(&drop_id, &link.text, Some(window.mouse_position()), cx);
-                cx.notify();
             }))
             .child(inner);
 
@@ -2510,6 +2496,7 @@ mod tests {
     #[gpui::test]
     fn webview_reports_invalid_saved_url_and_recovers(cx: &mut gpui::TestAppContext) {
         let (_home, view, cx) = setup_root(cx, Vec::new());
+        const LINK: &str = "https://example.com/docs";
         view.update(cx, |root, cx| {
             root.dispatch("plugin.toggle:muse").unwrap();
             root.plugins.config.state_mut("muse").url = Some("https://[".into());
@@ -2521,6 +2508,15 @@ mod tests {
             let webview = root.plugins.webview.borrow();
             assert_eq!(webview.error("muse"), Some("URL が正しくない"));
             assert!(!webview.has_view("muse"));
+        });
+
+        view.update(cx, |root, cx| root.insert_link_to_web_plugin("muse", LINK, None, cx));
+        draw_webview_frame(cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some(LINK)
+            );
         });
 
         view.update(cx, |root, cx| {
