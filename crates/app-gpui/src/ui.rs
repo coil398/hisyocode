@@ -233,6 +233,35 @@ fn mix_u32(fg: u32, bg: u32, pct: u32) -> u32 {
     (blend(16) << 16) | (blend(8) << 8) | blend(0)
 }
 
+fn danger_button_backgrounds(theme: Theme) -> (u32, u32) {
+    (mix_u32(theme.danger, theme.card, 18), mix_u32(theme.danger, theme.card, 10))
+}
+
+#[cfg(test)]
+#[test]
+fn danger_button_text_meets_aa_in_normal_and_hover_states() {
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let srgb = f64::from((color >> shift) & 0xff) / 255.0;
+            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    for preset in theme::ThemePreset::ALL {
+        for light in [false, true] {
+            let theme = preset.theme(light);
+            let text = luminance(theme.danger);
+            let (normal, hover) = danger_button_backgrounds(theme);
+            for background in [normal, hover] {
+                let bg = luminance(background);
+                let ratio = (text.max(bg) + 0.05) / (text.min(bg) + 0.05);
+                assert!(ratio >= 4.5, "{preset:?} light={light} bg={background:06x} ratio={ratio:.2}");
+            }
+        }
+    }
+}
+
 /// 共通ボタン枠を返す。ホバーと無効状態を含めて一貫させる。
 pub fn button_shell(
     id: impl Into<ElementId>,
@@ -273,8 +302,7 @@ pub fn button_shell(
             if !enabled {
                 (rgb(theme.bg[0]), rgb(theme.line), theme.fg[2], rgb(theme.bg[0]), rgb(theme.line))
             } else {
-                let tint = mix_u32(theme.danger, theme.card, 18);
-                let hover = mix_u32(theme.danger, theme.card, 28);
+                let (tint, hover) = danger_button_backgrounds(theme);
                 (rgb(tint), rgb(theme.danger), theme.danger, rgb(hover), rgb(theme.danger))
             }
         }
