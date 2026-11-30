@@ -134,6 +134,10 @@ pub struct Settings {
         hisyocode_core::agent::location::Location,
         Option<hisyocode_core::provider_status::ProviderStatus>,
     )>,
+    pub(super) accounts: Vec<crate::root::provider_accounts::AccountList>,
+    pub(super) account_form: Option<crate::root::provider_accounts::AccountForm>,
+    pub(super) account_delete: Option<crate::root::provider_accounts::AccountId>,
+    pub(super) account_logins: BTreeMap<usize, crate::root::provider_accounts::AccountId>,
     pub provider_status_loading: usize,
     pub(crate) provider_updates: BTreeMap<String, crate::root::provider_updates::UpdateRow>,
     pub(crate) provider_update_batch: Option<crate::root::provider_updates::UpdateBatch>,
@@ -231,6 +235,10 @@ impl Settings {
             light,
             theme_preset,
             provider_status: Vec::new(),
+            accounts: Vec::new(),
+            account_form: None,
+            account_delete: None,
+            account_logins: BTreeMap::new(),
             provider_status_loading: 0,
             provider_updates: BTreeMap::new(),
             provider_update_batch: None,
@@ -1652,6 +1660,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             let updating = settings.provider_updates.values().any(UpdateRow::pending);
             let checking = settings.provider_status_loading > 0;
             details = details.children(settings.provider_status.iter().map(|(name, location, status)| {
+                let accounts = root.render_provider_accounts(name, location, theme, cx);
                 let location = location.clone();
                 let location_text = crate::live::location_label(&location);
                 let provider = name.to_ascii_lowercase();
@@ -1706,6 +1715,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                             )),
                         theme,
                     ))
+                    .children(accounts)
                     .when_some(update.and_then(|row| row.error.as_deref()), |row, error| {
                         row.child(div().pb_2().text_color(rgb(theme.danger)).child(error.to_owned()))
                     })

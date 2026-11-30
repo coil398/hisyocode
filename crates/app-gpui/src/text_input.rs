@@ -354,6 +354,7 @@ pub(crate) enum InputField {
     Palette,
     SettingsSearch,
     SettingsFilter,
+    ProviderAccountName,
     HermesHost,
     HermesProfile,
     PluginSettingsUrl,
@@ -1326,6 +1327,8 @@ impl RootView {
                 Some(InputField::SettingsFilter)
             } else if self.settings.search_focused {
                 Some(InputField::SettingsSearch)
+            } else if self.settings.account_form.is_some() {
+                Some(InputField::ProviderAccountName)
             } else if let Some((field, _)) = self.plugins.settings_editing {
                 Some(field)
             } else {
@@ -1557,6 +1560,7 @@ impl RootView {
             InputField::Palette => &self.palette.query,
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
+            InputField::ProviderAccountName => self.settings.account_form.as_ref().map_or("", |form| &form.name),
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
             InputField::PluginSettingsUrl => self.plugins.editing_url_text(),
@@ -1787,6 +1791,11 @@ impl RootView {
             }
             InputField::SettingsSearch => self.settings.set_query(text),
             InputField::SettingsFilter => self.settings.set_filter_text(text),
+            InputField::ProviderAccountName => {
+                if let Some(form) = &mut self.settings.account_form {
+                    form.name = text;
+                }
+            }
             InputField::HermesHost => self.hermes.host = text,
             InputField::HermesProfile => self.hermes.profile = text,
             InputField::PluginSettingsUrl => self.plugins.set_editing_url_text(text),
@@ -1857,6 +1866,11 @@ impl RootView {
             InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {
                 self.focus_composer();
                 self.plugins.page_editing = Some(field);
+            }
+            InputField::ProviderAccountName => {
+                self.focus = Focus::Settings;
+                self.settings.search_focused = false;
+                self.settings.focused_filter = None;
             }
             InputField::SettingsSearch | InputField::SettingsFilter => {
                 self.focus = Focus::Settings;

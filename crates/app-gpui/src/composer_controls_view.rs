@@ -761,7 +761,8 @@ impl RootView {
                                 .child(div().id("picker-provider-scroll").flex().flex_col()
                                 .flex_1().min_h_0().gap_1().overflow_y_scroll()
                                 .when(self.new_composer() && self.new_thread.remote.is_none()
-                                    && location == Location::Native && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
+                                    && self.picker.account_location.as_ref() == Some(&location)
+                                    && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
                                     let Some(provider) = tab.as_ref() else { return pane; };
                                     let Some(names) = self.picker.account_profiles.get(provider.as_str()) else { return pane; };
                                     if names.is_empty() && self.new_thread.account_profile.is_none() { return pane; }

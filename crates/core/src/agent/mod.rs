@@ -9,7 +9,7 @@ pub mod location;
 pub mod proc;
 mod session_lease;
 #[cfg(windows)]
-mod windows_job;
+pub(crate) mod windows_job;
 pub mod rpc;
 mod prompt;
 mod supervisor;

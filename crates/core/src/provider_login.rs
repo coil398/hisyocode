@@ -1,6 +1,7 @@
 //! 公式 CLI のログインを対話端末で起動する。認証ファイルは読まない。
 
-use crate::agent::location;
+use crate::account_profiles::{self, ProfilePaths};
+use crate::agent::location::{self, CommandSpec, HostOs, LaunchSpec, Location};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,58 @@ pub fn login_cmd(kind: ProviderLogin) -> LoginCmd {
         official_name: program,
         label,
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum AccountAction {
+    Login,
+    Status,
+    Logout,
+}
+
+pub struct AccountCommand {
+    pub launch: LaunchSpec,
+    pub remove_env: &'static [&'static str],
+}
+
+pub fn account_launch(
+    provider: &str,
+    place: &Location,
+    profile: &ProfilePaths,
+    action: AccountAction,
+) -> Result<AccountCommand, String> {
+    let kind = from_name(provider).filter(|_| account_profiles::supported(provider))
+        .ok_or("このプロバイダーではアカウントを選べない")?;
+    let cli = login_cmd(kind);
+    let args: &[&str] = match (kind, action) {
+        (ProviderLogin::Codex, AccountAction::Login) => &["-c", account_profiles::CODEX_FILE_AUTH, "login"],
+        (ProviderLogin::Codex, AccountAction::Status) => &["-c", account_profiles::CODEX_FILE_AUTH, "login", "status"],
+        (ProviderLogin::Codex, AccountAction::Logout) => &["-c", account_profiles::CODEX_FILE_AUTH, "logout"],
+        (ProviderLogin::Claude, AccountAction::Login) => &["auth", "login", "--claudeai"],
+        (ProviderLogin::Claude, AccountAction::Status) => &["--setting-sources", "user", "auth", "status", "--json"],
+        (ProviderLogin::Claude, AccountAction::Logout) => &["auth", "logout"],
+        _ => unreachable!("profile provider"),
+    };
+    let (program, cwd, env) = match place {
+        Location::Native => (cli.program, Some(profile.host.to_string_lossy().into_owned()), Vec::new()),
+        Location::Wsl { distro } => (
+            cli.official_name.into(),
+            Some(profile.cli_path().into()),
+            location::wsl_login_path(distro).map(|path| vec![("PATH".into(), path)]).unwrap_or_default(),
+        ),
+    };
+    let mut spec = CommandSpec { program, args: args.iter().map(|arg| (*arg).into()).collect(), cwd, env };
+    #[cfg(windows)]
+    if *place == Location::Native {
+        let (program, mut args) = native_cli(&spec.program)
+            .ok_or_else(|| format!("{} がない", cli.official_name))?;
+        args.append(&mut spec.args);
+        spec.program = program.to_string_lossy().into_owned();
+        spec.args = args;
+    }
+    profile.configure(provider, place, &mut spec);
+    let launch = location::build_launch(place, &spec, HostOs::current()).map_err(|err| err.to_string())?;
+    Ok(AccountCommand { launch, remove_env: account_profiles::native_env_remove(provider) })
 }
 
 pub fn available(cmd: &LoginCmd) -> bool {
@@ -156,6 +209,26 @@ pub(crate) fn program_path(program: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn named_login_commands_use_the_dedicated_cli_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = account_profiles::AccountHome::for_location(dir.path(), &Location::Native).unwrap();
+        for (provider, env, expected) in [
+            ("codex", "CODEX_HOME", vec!["-c", account_profiles::CODEX_FILE_AUTH, "login"]),
+            ("claude", "CLAUDE_CONFIG_DIR", vec!["auth", "login", "--claudeai"]),
+        ] {
+            let profile = home.create(provider, "work").unwrap();
+            let command = account_launch(provider, &Location::Native, &profile, AccountAction::Login).unwrap();
+            assert_eq!(command.launch.args, expected);
+            assert_eq!(command.launch.cwd.as_deref(), Some(profile.host.as_path()));
+            assert!(command.launch.env.contains(&(env.into(), profile.host.to_string_lossy().into_owned())));
+            if provider == "claude" {
+                assert!(command.remove_env.contains(&"ANTHROPIC_API_KEY"));
+            }
+        }
+    }
 
     #[test]
     fn every_provider_uses_its_official_login_command() {

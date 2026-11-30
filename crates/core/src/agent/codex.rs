@@ -386,6 +386,7 @@ fn app_server_launch(
     cwd: Option<String>,
     host: HostOs,
     overrides: Vec<String>,
+    profile: Option<&crate::account_profiles::ProfilePaths>,
 ) -> Result<LaunchSpec, AgentError> {
     let env = match location {
         Location::Wsl { distro } => super::location::wsl_login_path(distro)
@@ -400,17 +401,11 @@ fn app_server_launch(
     } else {
         ("codex".into(), args)
     };
-    build_launch(
-        location,
-        &CommandSpec {
-            program,
-            args,
-            cwd,
-            env,
-        },
-        host,
-    )
-    .map_err(|err| AgentError::Io {
+    let mut spec = CommandSpec { program, args, cwd, env };
+    if let Some(profile) = profile {
+        profile.configure("codex", location, &mut spec);
+    }
+    build_launch(location, &spec, host).map_err(|err| AgentError::Io {
         message: err.to_string(),
     })
 }
@@ -421,7 +416,7 @@ pub(super) fn probe_rate_limits(location: &Location) -> Result<Option<RateLimitS
         Location::Native => None,
         Location::Wsl { .. } => Some("/".into()),
     };
-    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new())?;
+    let launch = app_server_launch(location, cwd, HostOs::current(), Vec::new(), None)?;
     let rpc = RpcClient::spawn(&launch, WireStyle::Lite)?;
     handshake(&rpc)?;
     request_rate_limits(&rpc)
@@ -441,25 +436,16 @@ fn start_live(
             message: err.to_string(),
         })?;
     let home = crate::sys::home_dir();
-    let profile_home = match &params.account_profile {
-        None => None,
-        Some(name) if params.location == Location::Native => Some(
-            crate::account_profiles::resolve(&home, "codex", name).ok_or_else(|| AgentError::Rejected {
-                message: format!("Codex プロファイル「{name}」が見つかりません"),
-            })?,
-        ),
-        Some(_) => return Err(AgentError::Rejected {
-            message: "この場所ではアカウントを選べません".into(),
-        }),
-    };
-    let mut overrides = crate::mcp_selection::codex_args(&home, &params.location, &params.cwd, profile_home.as_deref())?;
-    if profile_home.is_some() {
-        overrides.extend(["-c", r#"cli_auth_credentials_store="file""#, "-c", r#"model_provider="openai""#].map(String::from));
+    let profile = crate::account_profiles::selected(&home, &params.location, "codex", params.account_profile.as_deref())?;
+    let mut overrides = crate::mcp_selection::codex_args(
+        &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
+    )?;
+    if profile.is_some() {
+        overrides.extend(["-c", crate::account_profiles::CODEX_FILE_AUTH, "-c", r#"model_provider="openai""#].map(String::from));
     }
-    let mut launch = app_server_launch(&params.location, Some(cwd.clone()), HostOs::current(), overrides)?;
-    if let Some(home) = profile_home {
-        launch.env.push(("CODEX_HOME".into(), home.to_string_lossy().into_owned()));
-    }
+    let launch = app_server_launch(
+        &params.location, Some(cwd.clone()), HostOs::current(), overrides, profile.as_ref(),
+    )?;
     let rpc = Arc::new(RpcClient::spawn_for(&launch, WireStyle::Lite, "codex", &params)?);
     let incoming = match rpc.take_incoming() {
         Some(rx) => rx,
@@ -1766,7 +1752,7 @@ mod tests {
     fn rate_limit_probe_uses_the_selected_wsl_launch() {
         for distro in ["Ubuntu", "Debian"] {
             let location = Location::Wsl { distro: distro.into() };
-            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new()).unwrap();
+            let launch = app_server_launch(&location, Some("/".into()), HostOs::Windows, Vec::new(), None).unwrap();
             assert_eq!(launch.program, "wsl.exe");
             assert_eq!(&launch.args[..4], ["-d", distro, "--cd", "/"]);
             assert!(launch.args.ends_with(&["codex".into(), "app-server".into()]));

@@ -116,6 +116,8 @@ enum PickerFocus {
 #[derive(Default)]
 pub(super) struct Picker {
     account_profiles: BTreeMap<String, Vec<String>>,
+    account_location: Option<Location>,
+    account_job: Option<gpui::Task<()>>,
     tab: Option<ProviderId>,
     favorites: bool,
     location_open: bool,
@@ -701,7 +703,7 @@ impl RootView {
         });
         let named_account = self.new_thread.account_profile.is_some()
             && self.new_thread.provider.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str()))
-            && self.new_thread.remote.is_none() && self.composer_location() == Location::Native;
+            && self.new_thread.remote.is_none();
         if named_account || (self.new_thread.provider.is_some() && self.composer.model.is_some()) {
             return selected.map(|tab| tab.id.clone());
         }
@@ -999,6 +1001,40 @@ impl RootView {
         }
     }
 
+    pub(super) fn refresh_picker_accounts(&mut self, cx: &mut Context<Self>) {
+        let local = self.composer_menu == Some(ComposerMenu::Model)
+            && self.new_composer() && self.new_thread.remote.is_none();
+        let location = local.then(|| self.composer_location());
+        if self.picker.account_location == location {
+            return;
+        }
+        self.picker.account_job = None;
+        self.picker.account_profiles.clear();
+        self.picker.account_location = location.clone();
+        let Some(location) = location else { return; };
+        let place = location.clone();
+        let worker = cx.background_executor().spawn(async move {
+            use hisyocode_core::account_profiles::{AccountHome, PROVIDERS};
+            let home = AccountHome::for_location(&hisyocode_core::sys::home_dir(), &place)?;
+            PROVIDERS.into_iter().map(|provider| {
+                home.names(provider).map(|names| (provider.to_owned(), names))
+            }).collect::<Result<BTreeMap<_, _>, _>>()
+        });
+        self.picker.account_job = Some(cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            let _ = this.update(cx, |root, cx| {
+                if root.picker.account_location.as_ref() == Some(&location) {
+                    root.picker.account_job = None;
+                    match result {
+                        Ok(profiles) => root.picker.account_profiles = profiles,
+                        Err(error) => hisyocode_core::dlog::err("provider.accounts.picker", &error),
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub(super) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.model_rows_source() else {
             self.picker.model_job = None;
@@ -1087,12 +1123,6 @@ impl RootView {
         self.composer_menu = Some(menu);
         self.picker = Picker::default();
         if menu == ComposerMenu::Model {
-            if self.new_composer() && self.new_thread.remote.is_none() && self.composer_location() == Location::Native {
-                let home = hisyocode_core::sys::home_dir();
-                for provider in ["codex", "claude"] {
-                    self.picker.account_profiles.insert(provider.into(), hisyocode_core::account_profiles::names(&home, provider));
-                }
-            }
             self.picker.tab = self.composer_provider();
             self.settings.data_generation += 1;
             self.picker.auto_favorites = self.new_composer();
@@ -1544,7 +1574,9 @@ impl RootView {
             let usable = saved.provider.as_ref().is_some_and(|id| self.composer_provider_tabs().iter()
                 .any(|tab| &tab.id == id && tab.disabled.is_none()));
             if usable || saved.remote == self.new_thread.remote && saved.location == self.composer_location() {
-                self.new_thread.account_profile = saved.account_profile;
+                if saved.remote == self.new_thread.remote && saved.location == self.composer_location() {
+                    self.new_thread.account_profile = saved.account_profile;
+                }
                 self.new_thread.provider = saved.provider;
                 self.composer.set_model(saved.model.filter(|id| self.current_model_exists(id)));
                 self.composer.effort = saved.effort.map(parse_reasoning_effort);
@@ -1664,6 +1696,7 @@ impl RootView {
         {
             let provider = self.composer_provider().or_else(|| self.new_thread.provider.clone());
             self.new_thread.workspace = None;
+            self.new_thread.account_profile = None;
             self.new_thread.remote = remote;
             self.new_thread.location = location;
             self.new_thread.provider = provider;
@@ -1718,7 +1751,6 @@ impl RootView {
         let params = StartParams {
             account_profile: self.new_thread.account_profile.clone().filter(|_| {
                 hisyocode_core::account_profiles::supported(provider.as_str()) && self.new_thread.remote.is_none()
-                    && self.composer_location() == Location::Native
             }),
             cwd: PathBuf::from(cwd),
             additional_folders: self.composer_additional_folders(&provider, cwd),
@@ -2284,6 +2316,8 @@ mod tests {
                 root
             });
             cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
             view.read_with(cx, |root, _| assert!(root.fresh_start_params().unwrap().1.account_profile.is_none()));
             let work = cx.debug_bounds(selector).unwrap();
             cx.simulate_click(work.center(), gpui::Modifiers::default());
@@ -2304,6 +2338,34 @@ mod tests {
                 assert_eq!(restored.account_profile, params.account_profile);
             });
         }
+    }
+
+    #[test]
+    fn wsl_account_follows_the_selected_location_into_start_and_resume() {
+        let location = Location::Wsl { distro: "Ubuntu".into() };
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        root.open_new_thread().unwrap();
+        root.set_fresh_target(None, location.clone());
+        root.new_thread.cwd = "/home/me/work".into();
+        root.new_thread.provider = Some(ProviderId("codex".into()));
+        root.new_thread.account_profile = Some("work".into());
+        catalog(&mut root, "codex", location.clone(), vec![model("ready", "Ready", true)]);
+        let (provider, params) = root.fresh_start_params().unwrap();
+        assert_eq!(params.location, location);
+        assert_eq!(params.account_profile.as_deref(), Some("work"));
+        let thread = ThreadId("h-wsl-account".into());
+        let meta = RootView::fresh_thread_meta(&thread, &provider, &params);
+        let home = tempfile::tempdir().unwrap();
+        hisyocode_core::event_replay::save_meta(home.path(), &meta).unwrap();
+        let session = root.provisional_session(&meta);
+        let (restored, _, _) = hisyocode_core::event_replay::owned_restart_params(
+            home.path(), &thread, &session, PermissionMode::Supervised,
+        ).unwrap();
+        assert_eq!(restored.location, location);
+        assert_eq!(restored.account_profile, params.account_profile);
+        root.set_fresh_target(None, Location::Wsl { distro: "Debian".into() });
+        assert!(root.new_thread.account_profile.is_none());
     }
 
     #[gpui::test]

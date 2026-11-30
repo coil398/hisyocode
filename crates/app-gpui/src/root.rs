@@ -17,7 +17,7 @@ use hisyocode_core::agent::location::Location;
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
-use hisyocode_core::terminal::{ShellChoice, Terminal};
+use hisyocode_core::terminal::Terminal;
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -162,6 +162,8 @@ mod resources_view;
 mod composer_controls;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
 
+#[path = "provider_accounts.rs"]
+pub(crate) mod provider_accounts;
 #[path = "provider_updates.rs"]
 pub(crate) mod provider_updates;
 
@@ -571,6 +573,7 @@ impl RootView {
                 self.settings.provider_status_loading += 1;
                 let index = self.settings.provider_status.len();
                 self.settings.provider_status.push((name, location.clone(), None));
+                self.settings.request_accounts(name, &location);
                 let location = location.clone();
                 let result = cx.background_executor().spawn(async move {
                     provider_status::probe(kind, &location)
@@ -642,22 +645,24 @@ impl RootView {
         let cwd = self.active_cwd();
         self.start_login_worker(move || {
             let cmd = provider_login::login_cmd(kind);
-            let (program, args, cwd, loc) = match &location {
+            let (launch, loc) = match &location {
                 Location::Native => {
                     if !provider_login::available(&cmd) {
                         return Err(format!("{} がない", cmd.official_name));
                     }
                     let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    (cmd.program, cmd.args, Some(cwd), "native".to_string())
+                    (hisyocode_core::agent::location::LaunchSpec {
+                        program: cmd.program, args: cmd.args, cwd: Some(cwd), env: Vec::new(),
+                    }, "native".to_string())
                 }
                 Location::Wsl { distro } => {
                     let cwd = cwd.as_ref().map_or_else(|| "~".into(), |path| path.to_string_lossy());
                     let spec = provider_login::wsl_launch(distro, &cwd, &cmd)?;
-                    (spec.program, spec.args, spec.cwd, distro.clone())
+                    (spec, distro.clone())
                 }
             };
             Self::open_login_terminal(
-                format!("login:{name}:{loc}"), cmd.label, program, args, cwd, announce, false,
+                format!("login:{name}:{loc}"), cmd.label, launch, &[], announce, false,
             )
         })
     }
@@ -665,15 +670,13 @@ impl RootView {
     fn open_login_terminal(
         key: String,
         label: &str,
-        program: String,
-        args: Vec<String>,
-        cwd: Option<std::path::PathBuf>,
+        launch: hisyocode_core::agent::location::LaunchSpec,
+        remove_env: &[&str],
         announce: bool,
         git: bool,
     ) -> Result<(TerminalBackend, Option<TerminalStarted>), String> {
-        let choice = ShellChoice { id: key.clone(), label: label.into(), program, args, location: Location::Native };
-        let mut terminal = Terminal::new(key.clone(), cwd);
-        terminal.start(&choice, hisyocode_core::agent::location::HostOs::current())?;
+        let mut terminal = Terminal::new(key.clone(), launch.cwd.clone());
+        terminal.start_command(&key, &launch, remove_env)?;
         let note = announce.then(|| format!("{label} を起動した"));
         Ok((TerminalBackend::Login(terminal), Some(TerminalStarted::Login { key, note, git })))
     }
@@ -885,6 +888,9 @@ impl RootView {
             return Ok(());
         }
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
+            if self.settings.account_form.take().is_some() {
+                return Ok(());
+            }
             if self.settings.search_focused && !self.settings.query.is_empty() {
                 self.settings.set_query(String::new());
                 return Ok(());
@@ -1076,6 +1082,7 @@ impl RootView {
             }
         }
         match key {
+            "enter" if self.input_target() == Some(InputField::ProviderAccountName) => return self.add_provider_account(),
             "up" | "down" => {
                 let delta = if key == "up" { -1 } else { 1 };
                 if self.settings.query.trim().is_empty() {
@@ -1206,7 +1213,9 @@ impl RootView {
                     return Ok(());
                 }
                 if self.pending_confirm.take().is_some() {
-                    self.focus = Focus::Composer;
+                    self.settings.account_delete = None;
+                    self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+                    self.settings.focus_nav = self.settings.open;
                     return Ok(());
                 }
                 if self.palette.open {
@@ -1641,6 +1650,9 @@ impl RootView {
 
     pub(crate) fn remember_settings_page(&mut self) {
         self.hermes.editing = None;
+        if self.settings.page() != crate::settings::Page::Providers {
+            self.settings.account_form = None;
+        }
         self.plugins.settings_editing = None;
         let id = self.settings.page().id();
         if self.desktop_services && self.fill.prefs.settings_page != id {
@@ -1651,6 +1663,7 @@ impl RootView {
 
     fn close_settings(&mut self) {
         self.hermes.editing = None;
+        self.settings.account_form = None;
         self.plugins.settings_editing = None;
         self.settings.mcp.issued = None;
         if self.settings.open {
@@ -2098,7 +2111,7 @@ impl RootView {
         let mut location = self.live.selected_location();
         let account_profile = if self.composer_provider().as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())) {
             if self.new_composer() {
-                self.new_thread.account_profile.clone().filter(|_| self.new_thread.remote.is_none() && self.composer_location() == Location::Native)
+                self.new_thread.account_profile.clone().filter(|_| self.new_thread.remote.is_none())
             } else {
                 self.list.selected_session().and_then(|session| {
                     let home = hisyocode_core::sys::home_dir();
@@ -4948,7 +4961,10 @@ impl RootView {
                 return Err(format!("{name} がない"));
             }
             let key = format!("git-login:{}", githost::host_label(&host));
-            Self::open_login_terminal(key, &cmd.label, cmd.program, cmd.args, cwd, true, true)
+            let launch = hisyocode_core::agent::location::LaunchSpec {
+                program: cmd.program, args: cmd.args, cwd, env: Vec::new(),
+            };
+            Self::open_login_terminal(key, &cmd.label, launch, &[], true, true)
         })
     }
 
@@ -4994,6 +5010,11 @@ impl RootView {
         }
         if pending.command == "thread.rollback" {
             return self.rollback_thread();
+        }
+        if pending.command == "provider.account.delete" {
+            self.focus = Focus::Settings;
+            self.settings.focus_nav = true;
+            return self.confirm_account_delete();
         }
         if pending.command == "folder.remove" {
             self.sidebar.delete_many(&pending.thread_keys);
@@ -7905,6 +7926,10 @@ impl Render for RootView {
                 || self.settings.provider_checked.is_some_and(|checked| checked.elapsed() >= provider_updates::CHECK_INTERVAL)) {
             self.refresh_provider_status(cx);
         }
+        if self.settings.open && self.settings.page() == crate::settings::Page::Providers {
+            self.refresh_provider_accounts(cx);
+        }
+        self.refresh_picker_accounts(cx);
         self.sync_empty_composer();
         self.sync_webview_state(window, cx);
         self.sidebar.sync_clock();

@@ -224,6 +224,22 @@ impl Terminal {
         Ok(())
     }
 
+    pub fn start_command(
+        &mut self,
+        id: &str,
+        launch: &crate::agent::location::LaunchSpec,
+        remove_env: &[&str],
+    ) -> Result<(), String> {
+        self.close()?;
+        #[cfg(unix)]
+        let io = unix::UnixPty::spawn_launch(launch, remove_env)?;
+        #[cfg(windows)]
+        let io = windows::WinPty::spawn_launch(launch, remove_env)?;
+        self.shell_id = Some(id.to_owned());
+        self.attach(Box::new(io));
+        Ok(())
+    }
+
     pub fn exit_code(&mut self) -> Result<Option<i32>, String> {
         self.io.as_mut().map_or(Ok(None), |io| io.exit_code())
     }

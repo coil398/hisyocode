@@ -9,6 +9,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Stdio};
 
+use crate::agent::location::{self, LaunchSpec};
 use super::ShellIo;
 use super::shells::ShellChoice;
 
@@ -21,6 +22,16 @@ pub struct UnixPty {
 
 impl UnixPty {
     pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>) -> Result<Self, String> {
+        let launch = LaunchSpec {
+            program: choice.program.clone(),
+            args: choice.args.clone(),
+            cwd: cwd.map(Path::to_path_buf),
+            env: Vec::new(),
+        };
+        Self::spawn_launch(&launch, &[])
+    }
+
+    pub(super) fn spawn_launch(launch: &LaunchSpec, remove_env: &[&str]) -> Result<Self, String> {
         let (master_fd, slave_fd) = open_pty()?;
         let master = unsafe { File::from_raw_fd(master_fd) };
         let slave = unsafe { File::from_raw_fd(slave_fd) };
@@ -28,15 +39,15 @@ impl UnixPty {
         set_size(master_fd, 80, 24)?;
         let slave_in = slave.try_clone().map_err(|err| err.to_string())?;
         let slave_out = slave.try_clone().map_err(|err| err.to_string())?;
-        let mut command = crate::sys::cmd(&choice.program);
+        let mut command = crate::sys::cmd(&launch.program);
+        for key in remove_env {
+            command.env_remove(key);
+        }
+        location::apply_to_command(launch, &mut command);
         command
-            .args(&choice.args)
             .stdin(Stdio::from(slave_in))
             .stdout(Stdio::from(slave_out))
             .stderr(Stdio::from(slave));
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
         if std::env::var_os("TERM").is_none_or(|term| term == "dumb") {
             command.env("TERM", "xterm-256color");
         }

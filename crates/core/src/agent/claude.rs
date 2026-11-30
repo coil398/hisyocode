@@ -405,7 +405,7 @@ impl Drop for ClaudeLive {
 // Named profiles authenticate through their own Claude CLI login. Inherited
 // credentials, alternate API endpoints and credential-store overrides belong
 // to the launching environment and must not select the account.
-pub(super) const PROFILE_ENV_REMOVE: &[&str] = &[
+pub(crate) const PROFILE_ENV_REMOVE: &[&str] = &[
     "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
     "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
@@ -416,16 +416,6 @@ pub(super) const PROFILE_ENV_REMOVE: &[&str] = &[
     "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
 ];
 
-fn profile_dir(home: &std::path::Path, location: &Location, name: Option<&str>) -> Result<Option<PathBuf>, AgentError> {
-    let Some(name) = name else { return Ok(None); };
-    if *location != Location::Native {
-        return Err(AgentError::Rejected { message: "Claude アカウントはローカル PC で選んでください".into() });
-    }
-    crate::account_profiles::resolve(home, "claude", name).map(Some).ok_or_else(|| AgentError::Rejected {
-        message: format!("Claude プロファイル「{name}」が見つかりません"),
-    })
-}
-
 pub(super) fn start_claude(
     params: StartParams,
     events: Sender<AgentEvent>,
@@ -433,29 +423,16 @@ pub(super) fn start_claude(
     resume_at: Option<&str>,
 ) -> Result<Box<dyn Live>, AgentError> {
     let home = crate::sys::home_dir();
-    let profile = profile_dir(&home, &params.location, params.account_profile.as_deref())?;
-    let mcp = crate::mcp_selection::claude_launch(&home, &params.location, &params.cwd, profile.as_deref())?;
-    let mut spec = launch_spec(&params, resume_at, &mcp)?;
-    if let Some(dir) = profile {
-        let dir = dir.to_str().ok_or_else(|| AgentError::Rejected { message: "プロファイルのパスを確認してください".into() })?;
-        let settings = ["--setting-sources", "user"];
-        let mut args: Vec<_> = settings.into_iter().map(str::to_owned).collect();
-        args.extend(["auth", "status", "--json"].map(str::to_owned));
-        let (program, args) = native_claude_command(args);
-        spec.env.push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
-        spec.env.push(("ANTHROPIC_CONFIG_DIR".into(), format!("{dir}/anthropic")));
-        let mut status = crate::sys::cmd(program);
-        for key in PROFILE_ENV_REMOVE { status.env_remove(key); }
-        let output = status.args(args).current_dir(&params.cwd).envs(spec.env.iter().cloned())
-            .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .output().map_err(|error| AgentError::Io { message: error.to_string() })?;
-        let account: Option<Value> = serde_json::from_slice(&output.stdout).ok();
-        if !output.status.success() || !account.is_some_and(|a|
-            a["loggedIn"] == true && a["authMethod"] == "claude.ai" && a["apiProvider"] == "firstParty"
-        ) {
-            return Err(AgentError::Rejected { message: "選んだ Claude プロファイルでログインしてください".into() });
+    let profile = crate::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
+    let mcp = crate::mcp_selection::claude_launch(
+        &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
+    )?;
+    let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
+    if let Some(profile) = &profile {
+        use crate::provider_status::{account_status, AuthState};
+        if account_status("claude", &params.location, profile) != AuthState::Authenticated {
+            return Err(AgentError::Rejected { message: "選んだ Claude アカウントでログインしてください".into() });
         }
-        spec.args.extend(settings.map(str::to_owned));
     }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
     let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
@@ -480,8 +457,8 @@ pub(crate) fn native_turns(
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できない".into());
     }
-    let projects = match profile_dir(home, location, profile).map_err(|err| err.to_string())? {
-        Some(dir) => dir.join("projects"),
+    let projects = match crate::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
+        Some(profile) => profile.host.join("projects"),
         None => crate::provider_paths::ProviderPaths::resolve(home, location)
             .map_err(|err| err.to_string())?.claude().join("projects"),
     };
@@ -691,6 +668,8 @@ fn launch_spec(
     params: &StartParams,
     resume_at: Option<&str>,
     mcp: &crate::mcp_selection::ClaudeLaunch,
+    profile: Option<&crate::account_profiles::ProfilePaths>,
+    host: HostOs,
 ) -> Result<super::location::LaunchSpec, AgentError> {
     if let (Some(resume), Some(fork)) = (&params.resume_native_id, &params.fork_from_native_id) {
         if resume != fork {
@@ -708,7 +687,7 @@ fn launch_spec(
                 args[idx + 1] = super::location::location_cwd(
                     &args[idx + 1],
                     &params.location,
-                    HostOs::current(),
+                    host,
                 )
                 .unwrap_or_else(|_| args[idx + 1].clone());
                 idx += 2;
@@ -717,7 +696,7 @@ fn launch_spec(
             idx += 1;
         }
     }
-    let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, HostOs::current())
+    let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, host)
         .map_err(|err| AgentError::Io {
             message: err.to_string(),
         })?;
@@ -733,19 +712,13 @@ fn launch_spec(
     } else {
         ("claude".into(), args)
     };
-    build_launch(
-        &params.location,
-        &CommandSpec {
-            program,
-            args,
-            cwd: Some(cwd),
-            env,
-        },
-        HostOs::current(),
-    )
-    .map_err(|err| AgentError::Io {
-        message: err.to_string(),
-    })
+    let mut spec = CommandSpec { program, args, cwd: Some(cwd), env };
+    if let Some(profile) = profile {
+        spec.args.extend(["--setting-sources".into(), "user".into()]);
+        profile.configure("claude", &params.location, &mut spec);
+    }
+    build_launch(&params.location, &spec, host)
+        .map_err(|err| AgentError::Io { message: err.to_string() })
 }
 
 pub(crate) fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) {
@@ -2298,7 +2271,7 @@ mod tests {
     fn claude_rewind_command_resumes_and_forks_at_the_previous_assistant() {
         let mut params = sample_start("/tmp/example");
         params.fork_from_native_id = Some("source-session".into());
-        let spec = launch_spec(&params, Some("previous-assistant"), &Default::default()).unwrap();
+        let spec = launch_spec(&params, Some("previous-assistant"), &Default::default(), None, HostOs::current()).unwrap();
         assert!(spec.args.windows(2).any(|args| args == ["--resume", "source-session"]));
         assert!(spec.args.iter().any(|arg| arg == "--fork-session"));
         assert!(spec.args.windows(2).any(|args| args == ["--resume-session-at", "previous-assistant"]));
@@ -2349,7 +2322,7 @@ mod tests {
     fn launch_spec_passes_each_workspace_folder_as_its_own_argument() {
         let mut params = sample_start(if cfg!(windows) { r"C:\work" } else { "/work" });
         params.additional_folders = vec!["/shared one".into(), "/shared-two".into()];
-        let spec = launch_spec(&params, None, &Default::default()).unwrap();
+        let spec = launch_spec(&params, None, &Default::default(), None, HostOs::current()).unwrap();
         assert_eq!(spec.cwd.as_deref(), Some(params.cwd.as_path()));
         let folders: Vec<_> = spec.args.windows(2).filter(|pair| pair[0] == "--add-dir")
             .map(|pair| pair[1].as_str()).collect();
@@ -2358,7 +2331,7 @@ mod tests {
 
     #[test]
     fn launch_spec_invokes_claude_on_native() {
-        let spec = launch_spec(&sample_start("/tmp/example"), None, &Default::default()).unwrap();
+        let spec = launch_spec(&sample_start("/tmp/example"), None, &Default::default(), None, HostOs::current()).unwrap();
         assert_eq!(spec.program, "claude");
         assert_eq!(spec.args[0], "-p");
         assert_eq!(

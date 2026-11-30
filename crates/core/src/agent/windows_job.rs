@@ -251,7 +251,7 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn environment(overrides: &[(String, String)], remove: &[&str]) -> io::Result<Option<Vec<u16>>> {
+pub(crate) fn environment(overrides: &[(String, String)], remove: &[&str]) -> io::Result<Option<Vec<u16>>> {
     if overrides.is_empty() && remove.is_empty() {
         return Ok(None);
     }

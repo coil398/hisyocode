@@ -494,6 +494,8 @@ impl RootView {
             Target::Login(id) => {
                 let visible = self.active_login_terminal_ref().is_some_and(|terminal| terminal.id == id);
                 let pending = self.pending_login.as_ref().is_some_and(|pending| pending.terminal.id == id);
+                let account_finished = matches!(&message.event, Event::Exited | Event::Closed(_))
+                    && self.settings.account_login_finished(id);
                 match message.event {
                     Event::Started(Started::Login { key, note, git }) if pending => {
                         let pending = self.pending_login.take().expect("matching login");
@@ -552,7 +554,7 @@ impl RootView {
                     }
                     Event::Error(error) if visible => self.last_error = Some(error),
                     Event::Excerpt(result) if visible => return self.finish_terminal_excerpt(result),
-                    _ => return false,
+                    _ => return account_finished,
                 }
                 true
             }

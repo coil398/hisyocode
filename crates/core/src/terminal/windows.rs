@@ -23,6 +23,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
+use crate::agent::location::LaunchSpec;
 use super::ShellIo;
 use super::shells::ShellChoice;
 use super::shells::windows_launch_spec;
@@ -44,6 +45,12 @@ unsafe impl Send for WinPty {}
 impl WinPty {
     pub fn spawn(choice: &ShellChoice, cwd: Option<&Path>) -> Result<Self, String> {
         let launch = windows_launch_spec(choice, cwd)?;
+        Self::spawn_launch(&launch, &[])
+    }
+
+    pub(super) fn spawn_launch(launch: &LaunchSpec, remove_env: &[&str]) -> Result<Self, String> {
+        let environment = crate::agent::windows_job::environment(&launch.env, remove_env)
+            .map_err(|err| err.to_string())?;
         let mut sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: ptr::null_mut(),
@@ -130,7 +137,7 @@ impl WinPty {
                 0,
                 // The pseudoconsole attribute attaches the child to our windowless console.
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                ptr::null_mut(),
+                environment.as_ref().map_or(ptr::null(), |block| block.as_ptr().cast()),
                 cwd_wide
                     .as_mut()
                     .map(|s| s.as_mut_ptr())

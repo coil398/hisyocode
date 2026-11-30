@@ -1,7 +1,8 @@
 //! プロバイダーの状態は公式 CLI の出力だけで判定する。
 
+use crate::account_profiles::ProfilePaths;
 use crate::agent::location::{self, HostOs, Location};
-use crate::provider_login::{self, ProviderLogin};
+use crate::provider_login::{self, AccountAction, AccountCommand, ProviderLogin};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
 use std::thread;
@@ -203,13 +204,73 @@ fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
     (AuthState::Unknown, "ログイン状態は不明")
 }
 
+pub fn account_status(provider: &str, place: &Location, profile: &ProfilePaths) -> AuthState {
+    let started = Instant::now();
+    let auth = provider_login::account_launch(provider, place, profile, AccountAction::Status)
+        .ok().and_then(run_account)
+        .map_or(AuthState::Unknown, |result| match provider {
+            "claude" => match serde_json::from_str::<serde_json::Value>(&result.stdout) {
+                Ok(value) if result.success && value["loggedIn"] == true => {
+                    if value["authMethod"] == "claude.ai" && value["apiProvider"] == "firstParty" {
+                        AuthState::Authenticated
+                    } else {
+                        AuthState::Unauthenticated
+                    }
+                }
+                Ok(value) if value["loggedIn"] == false => AuthState::Unauthenticated,
+                _ => AuthState::Unknown,
+            },
+            "codex" => {
+                let raw = format!("{}{}", result.stdout, result.stderr);
+                match parse_auth(ProviderLogin::Codex, &raw, result.success) {
+                    AuthState::Authenticated if result.success && raw.to_ascii_lowercase().contains("chatgpt") => AuthState::Authenticated,
+                    AuthState::Authenticated => AuthState::Unauthenticated,
+                    auth => auth,
+                }
+            }
+            _ => AuthState::Unknown,
+        });
+    crate::dlog::kv("provider.account.status", &[
+        ("provider", provider),
+        ("location", &format!("{place:?}")),
+        ("auth", &format!("{auth:?}")),
+        ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    auth
+}
+
+pub fn account_logout(provider: &str, place: &Location, profile: &ProfilePaths) -> Result<(), String> {
+    let started = Instant::now();
+    let result = provider_login::account_launch(provider, place, profile, AccountAction::Logout)
+        .and_then(|cmd| match run_account(cmd) {
+            Some(result) if result.success => Ok(()),
+            _ => Err("ログアウトできませんでした".into()),
+        });
+    crate::dlog::kv("provider.account.logout", &[
+        ("provider", provider),
+        ("location", &format!("{place:?}")),
+        ("result", if result.is_ok() { "ok" } else { "error" }),
+        ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+    ]);
+    result
+}
+
+fn run_account(cmd: AccountCommand) -> Option<CapturedOutput> {
+    let mut command = crate::sys::cmd(&cmd.launch.program);
+    for key in cmd.remove_env {
+        command.env_remove(key);
+    }
+    location::apply_to_command(&cmd.launch, &mut command);
+    capture(command)
+}
+
 pub(crate) struct CommandOutput {
     pub success: bool,
     pub output: String,
 }
 
 pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<CommandOutput> {
-    let mut command = match location {
+    let command = match location {
         Location::Native => {
             #[cfg(windows)]
             let resolved = provider_login::native_cli(program)?;
@@ -246,6 +307,20 @@ pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<C
             cmd
         }
     };
+    let captured = capture(command)?;
+    Some(CommandOutput {
+        success: captured.success,
+        output: captured.stdout + &captured.stderr,
+    })
+}
+
+struct CapturedOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn capture(mut command: std::process::Command) -> Option<CapturedOutput> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -267,10 +342,10 @@ pub(crate) fn run(location: &Location, program: &str, args: &[&str]) -> Option<C
             }
         }
     }?;
-    let output = [out.join().ok()?, err.join().ok()?].concat();
-    Some(CommandOutput {
+    Some(CapturedOutput {
         success: status.success(),
-        output,
+        stdout: out.join().ok()?,
+        stderr: err.join().ok()?,
     })
 }
 

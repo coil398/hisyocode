@@ -33,6 +33,7 @@ pub(super) enum Event {
     Frame(Frame),
     Error(String),
     Closed(Result<(), String>),
+    Exited,
     Selection(Option<String>),
     Excerpt((CitationDestination, Result<String, String>)),
 }
@@ -187,6 +188,9 @@ impl Worker {
                 return;
             }
         };
+        let mut watch_account_login = matches!(
+            &started, Some(Started::Login { key, .. }) if key.starts_with("account-login:")
+        );
         if let Some(started) = started {
             self.post(Event::Started(started));
         }
@@ -262,6 +266,21 @@ impl Worker {
                                     Ok(()) => save_dirty = false,
                                     Err(error) => dlog::err("terminal.worker.save", &error),
                                 }
+                            }
+                        }
+                    }
+                    if watch_account_login {
+                        if let Backend::Login(terminal) = &mut backend {
+                            match terminal.exit_code() {
+                                Ok(Some(_)) => {
+                                    watch_account_login = false;
+                                    self.post(Event::Exited);
+                                }
+                                Err(error) => {
+                                    watch_account_login = false;
+                                    self.post(Event::Error(error));
+                                }
+                                Ok(None) => {}
                             }
                         }
                     }
