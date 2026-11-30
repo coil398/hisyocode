@@ -5,6 +5,7 @@
 //!
 //! 公式に書かれた能力:
 //! - `session/load` / `session/resume` / `session/close` / `session/list` / `session/delete`
+//! - 追加フォルダは `additionalDirectories` でセッションの作成・再開時に渡す。
 //! - プロンプトは同時に 1 つ。実行中の 2 つ目の `session/prompt` はエラーになるため
 //!   `steer` は未対応。
 //! - 承認の選択肢は `allow_once` / `allow_always` / `reject_once`。

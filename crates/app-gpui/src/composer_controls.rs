@@ -1678,6 +1678,20 @@ impl RootView {
             .unwrap_or_default()
     }
 
+    fn render_workspace_folder_notice(&self, theme: Theme) -> Option<impl IntoElement> {
+        let workspace = self.workspaces.get(self.new_thread.workspace?)?;
+        let provider = self.composer_provider()?;
+        if workspace.additional_folders.is_empty()
+            || hisyocode_core::workspaces::supports_additional_folders(provider.as_str())
+        {
+            return None;
+        }
+        Some(crate::ui::error_banner_shell(theme)
+            .id("workspace-folder-notice")
+            .debug_selector(|| "workspace-folder-notice".into())
+            .child(format!("{} は追加フォルダに未対応", crate::live::provider_label(provider.as_str()))))
+    }
+
     fn fresh_start_params(&self) -> Result<(ProviderId, StartParams), String> {
         let cwd = self.new_thread.cwd.trim();
         if cwd.is_empty() {
@@ -2683,6 +2697,43 @@ mod tests {
             assert_eq!(params.location, Location::Native);
             assert_eq!(params.additional_folders, ["/shared data"]);
         });
+    }
+
+    #[gpui::test]
+    fn workspace_folder_notice_tracks_the_selected_provider_before_send(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![]);
+            root.live = fake_live();
+            for id in ["grok", "devin", "opencode"] {
+                root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+                    id: ProviderId(id.into()), ..root.live.providers[0].clone()
+                });
+            }
+            root.workspaces.put(hisyocode_core::workspaces::Workspace {
+                name: "Work".into(),
+                folder: std::env::temp_dir().join("work").to_string_lossy().into_owned(),
+                additional_folders: vec!["/shared data".into()],
+                ..Default::default()
+            });
+            root.open_workspace_thread(1).unwrap();
+            root
+        });
+        // GPUI は描画済みの debug selector を保持するため、表示されるケースを最後に確認する。
+        for (id, notice_visible) in [("opencode", false), ("devin", false), ("grok", true)] {
+            view.update(cx, |root, cx| {
+                root.new_thread.provider = Some(ProviderId(id.into()));
+                let (provider, params) = root.fresh_start_params().unwrap();
+                assert_eq!(provider.as_str(), id);
+                if notice_visible {
+                    assert!(params.additional_folders.is_empty());
+                } else {
+                    assert_eq!(params.additional_folders, ["/shared data"]);
+                }
+                cx.notify();
+            });
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            assert_eq!(cx.debug_bounds("workspace-folder-notice").is_some(), notice_visible, "{id}");
+        }
     }
 
     #[gpui::test]
