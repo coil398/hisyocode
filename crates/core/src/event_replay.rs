@@ -593,7 +593,10 @@ impl ReplayState {
             AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
-                self.turn_index.get(id).copied()
+                self.turn_index.get(id).copied().or_else(|| {
+                    unmapped_output_turn(&self.session.turns, self.hook_preamble.as_ref(), id,
+                        self.session.agent == AgentKind::Claude)
+                })
             }
             AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Failed { .. } } => {
                 self.legacy_claude_turn.or_else(|| self.turn_index.get(turn_id).copied())
@@ -1119,18 +1122,27 @@ fn ensure_output_turn(
     turns: &mut Vec<Turn>, turn_index: &mut BTreeMap<String, usize>,
     hook_preamble: &mut Option<(String, usize)>, id: &str, event: &ThreadEvent, claude: bool,
 ) -> usize {
-    if claude && !id.is_empty() && !turn_index.contains_key(id)
-        && hook_preamble.as_ref().is_some_and(|(hook_id, pos)| {
-            hook_id.is_empty() && *pos + 1 == turns.len()
-        })
-    {
-        // Notification turns have no TurnStarted, so their first output claims the preamble.
-        let (_, pos) = hook_preamble.take().unwrap();
-        turn_index.insert(id.to_owned(), pos);
-        turns[pos].status = TurnStatus::Running;
+    if let Some(&pos) = turn_index.get(id) {
+        return pos;
+    }
+    if let Some(pos) = unmapped_output_turn(turns, hook_preamble.as_ref(), id, claude) {
+        if !id.is_empty() {
+            // Notification turns have no TurnStarted, so their first output claims the preamble.
+            *hook_preamble = None;
+            turn_index.insert(id.to_owned(), pos);
+            turns[pos].status = TurnStatus::Running;
+        }
         return pos;
     }
     ensure_turn(turns, turn_index, id, event)
+}
+
+fn unmapped_output_turn(
+    turns: &[Turn], hook_preamble: Option<&(String, usize)>, id: &str, claude: bool,
+) -> Option<usize> {
+    let last = turns.len().checked_sub(1)?;
+    (id.is_empty() || claude && hook_preamble.is_some_and(|(hook_id, pos)| hook_id.is_empty() && *pos == last))
+        .then_some(last)
 }
 
 fn ensure_turn(

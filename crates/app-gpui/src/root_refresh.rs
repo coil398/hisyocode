@@ -732,16 +732,29 @@ impl RootView {
                             }
                         }
                         let entry = cache.entries.get_mut(&thread)?;
-                        if let Err(error) = entry.history.refresh().and_then(|_| entry.history.set_window(window.clone())) {
-                            hisyocode_core::dlog::err("app.owned.window", &error);
-                            return None;
-                        }
-                        let query = hisyocode_core::search::Query::parse(&find_query);
-                        let archived_hits = entry.history.search_archived(query).unwrap_or_else(|error| {
-                            hisyocode_core::dlog::err("app.owned.find", &error);
-                            Vec::new()
-                        });
-                        let (session, stubs) = entry.history.snapshot(supervisor.as_ref());
+                        // Windows runs this task inside a WinRT callback that cannot unwind.
+                        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            entry.history.refresh()?;
+                            entry.history.set_window(window)?;
+                            let query = hisyocode_core::search::Query::parse(&find_query);
+                            let archived_hits = entry.history.search_archived(query).unwrap_or_else(|error| {
+                                hisyocode_core::dlog::err("app.owned.find", &error);
+                                Vec::new()
+                            });
+                            Ok::<_, String>((entry.history.snapshot(supervisor.as_ref()), archived_hits))
+                        }));
+                        let ((session, stubs), archived_hits) = match read {
+                            Ok(Ok(loaded)) => loaded,
+                            Ok(Err(error)) => {
+                                hisyocode_core::dlog::err("app.owned.window", &error);
+                                return None;
+                            }
+                            Err(_) => {
+                                entry.history = History::new(&home, &thread);
+                                hisyocode_core::dlog::err("app.owned.window", &format!("thread={thread} history read panicked"));
+                                return None;
+                            }
+                        };
                         let (session, _) = session_list::finish_owned_thread(&home, &thread, session);
                         let usage = (!is_agy && session.parent.is_none())
                             .then(|| entry.history.thread_usage());

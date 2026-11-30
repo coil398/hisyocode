@@ -283,6 +283,7 @@ impl History {
             self.keep = keep;
         } else {
             self.selected = was_selected;
+            self.version = None;
         }
         self.evict();
         result
@@ -958,6 +959,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn window_restores_subagent_after_untagged_output_on_evicted_turn() {
+        let (home, path, mut history) = fixture();
+        let error = |message: &str| AgentEvent::Error { message: message.into(), fatal: false };
+        let subagent = |started| AgentEvent::Subagent {
+            id: "child".into(),
+            title: None,
+            status: if started { Status::Running } else { Status::Completed },
+            summary: String::new(),
+            started,
+        };
+        let records: Vec<_> = [
+            AgentEvent::TurnStarted { turn_id: "first".into() },
+            error("one"),
+            error("two"),
+            error("three"),
+            AgentEvent::TurnCompleted { turn_id: "first".into(), outcome: TurnOutcome::Completed },
+            AgentEvent::Item {
+                turn_id: String::new(),
+                item_id: String::new(),
+                phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage,
+                text: "late output".into(),
+                exit_code: None,
+                outcome: None,
+            },
+            subagent(true),
+            subagent(false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, event)| {
+            let seq = index as u64 + 1;
+            ThreadEvent { thread_id: ThreadId(ID.into()), seq, at_ms: seq, event }
+        })
+        .collect();
+
+        append(&path, &records[..5]);
+        history.refresh().unwrap();
+        assert_eq!(history.stubs[&0].items, 3);
+        append(&path, &records[5..]);
+        history.refresh().unwrap();
+        history.set_window(0..1).unwrap();
+
+        let (restored, _) = history.snapshot(None);
+        assert_eq!(restored, replay(home.path(), ID).unwrap());
+        assert!(matches!(&restored.turns[0].items[4], TurnItem::ProviderSubagent(report)
+            if report.status == Status::Completed));
+    }
+
+    #[test]
+    fn window_reports_invalid_update_slots_and_rebuilds_on_next_read() {
+        let (home, path, mut history) = fixture();
+        append(&path, &events());
+        history.refresh().unwrap();
+        let mut file = File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let records = read_records(&mut file, 0, len).unwrap();
+        let (_, source) = records.events.last().unwrap();
+        let keep = 0..1;
+        let expected = replay(home.path(), ID).unwrap();
+
+        for change in [
+            Change::Subagent(usize::MAX),
+            Change::Hook { slot: usize::MAX, started_at: None },
+            Change::Reject(usize::MAX),
+        ] {
+            history.deselect();
+            assert!(history.stubs.contains_key(&0));
+            history.body.record(0, *source, change);
+            assert_eq!(history.set_window(keep.clone()).unwrap_err(), "event log changed during history read");
+            history.set_window(keep.clone()).unwrap();
+            assert_eq!(history.snapshot(None).0.turns[0], expected.turns[0]);
         }
     }
 
