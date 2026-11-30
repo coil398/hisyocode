@@ -67,9 +67,15 @@ impl ProjectGit {
         self.list.0.reset(0);
     }
 
-    fn set_files(&mut self, files: Result<Vec<FileDiff>, String>) {
+    fn set_files(&mut self, files: Result<Vec<FileDiff>, String>, reload: &mut Vec<PathBuf>) {
         let old = self.files.as_ref().and_then(|files| files.as_ref().ok());
         let new = files.as_ref().ok();
+        if let Some(files) = new {
+            let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
+            self.patches.retain(|path, _| untracked.contains(path));
+            self.display.retain(|(path, was_untracked), _| !was_untracked || untracked.contains(path));
+            reload.retain(|path| untracked.contains(path));
+        }
         let len = new.map_or(0, Vec::len);
         let same_rows = old.zip(new).is_some_and(|(old, new)| {
             old.len() == new.len() && old.iter().zip(new)
@@ -189,12 +195,7 @@ impl RootView {
                                 PatchUpdate::Unchanged => {}
                             }
                         }
-                        if let Ok(files) = &files {
-                            let untracked: HashSet<_> = files.iter().filter(|file| file.untracked).map(|file| &file.path).collect();
-                            state.patches.retain(|path, _| untracked.contains(path));
-                            reload.retain(|path| untracked.contains(path));
-                        }
-                        state.set_files(files);
+                        state.set_files(files, &mut reload);
                     }
                     state.watcher = watcher;
                     for path in reload {
@@ -598,6 +599,24 @@ impl RootView {
 mod tests {
     use super::*;
     use hisyocode_core::session::TurnStatus;
+
+    #[test]
+    fn returning_untracked_file_starts_closed() {
+        let path = PathBuf::from("new.txt");
+        let file = || FileDiff {
+            path: path.clone(), deleted: false, untracked: true, added: 1, removed: 0,
+            hunks: Vec::new(), summary: Vec::new(),
+        };
+        let mut state = ProjectGit::default();
+        let mut reload = Vec::new();
+        state.set_files(Ok(vec![file()]), &mut reload);
+        state.display.insert((path.clone(), true), FileDisplay { open: true, page: 1 });
+        state.set_files(Ok(vec![file()]), &mut reload);
+        assert!(state.open(&file(), 1));
+        state.set_files(Ok(Vec::new()), &mut reload);
+        state.set_files(Ok(vec![file()]), &mut reload);
+        assert!(!state.open(&file(), 1));
+    }
 
     #[test]
     fn diff_visibility_is_shared_between_projects() {
