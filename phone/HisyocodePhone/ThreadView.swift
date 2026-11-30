@@ -489,7 +489,7 @@ private struct ApprovalView: View {
                 ForEach(approval.questions) { question in
                     let value = Binding(get: { answers[question.id, default: ""] }, set: { answers[question.id] = $0 })
                     Text(question.question).font(.callout)
-                    if !question.options.isEmpty {
+                    if !question.options.isEmpty && !question.isSecret {
                         Menu(value.wrappedValue.isEmpty ? "選ぶ" : value.wrappedValue) {
                             ForEach(Array(question.options.enumerated()), id: \.offset) { _, option in
                                 Button(option.label) { value.wrappedValue = option.label }
