@@ -1967,7 +1967,7 @@ impl RootView {
     }
 
     fn open_generic_folder_picker(&mut self) {
-        self.start_folder_picker(self.new_thread.cwd.clone(), self.new_thread.remote.is_some());
+        self.start_folder_picker(self.new_thread.cwd.clone());
     }
 
     fn workspace_folder_picker_key(&mut self, key: &str) -> bool {
@@ -1997,15 +1997,11 @@ impl RootView {
         true
     }
 
-    pub(super) fn start_folder_picker(&mut self, folder: String, remote: bool) {
+    pub(super) fn start_folder_picker(&mut self, folder: String) {
         self.toggle_composer_menu(ComposerMenu::Folder);
         if self.composer_menu == Some(ComposerMenu::Folder) {
-            if remote {
-                self.picker.query = folder;
-            } else {
-                self.picker.selected_all = false;
-                self.picker.folder.start(folder);
-            }
+            self.picker.selected_all = false;
+            self.picker.folder.start(folder);
         }
     }
 

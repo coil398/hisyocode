@@ -20,7 +20,9 @@ use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage_history::ThreadUsage;
-use hisyocode_server::agent_rpc::{AgentEventCursor, AgentEventsResult, SessionHooks, WorkerResult};
+use hisyocode_server::agent_rpc::{
+    AgentEventCursor, AgentEventsResult, FolderListing, ProjectFile, ProjectFileListing, SessionHooks, WorkerResult,
+};
 use hisyocode_server::port_tunnel;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -28,7 +30,7 @@ use serde_json::{json, Value};
 use crate::live::{AgentClient, LivePanel};
 use crate::root::TurnProgress;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_IMAGE: u64 = 10 * 1024 * 1024;
 
@@ -618,6 +620,20 @@ impl RemoteAgent {
 
     pub(super) fn session_hooks(&self, thread: &ThreadId) -> Result<SessionHooks, String> {
         self.call("agent.sessionHooks", json!({"threadId": thread}))
+    }
+
+    pub(super) fn folders(&self, location: &Location, path: Option<&str>) -> Result<Option<FolderListing>, String> {
+        self.call("agent.folders", json!({"location": location, "path": path}))
+    }
+
+    pub(super) fn project_files(
+        &self, thread: &ThreadId, directories: &[String], search: bool,
+    ) -> Result<ProjectFileListing, String> {
+        self.call("agent.projectFiles", json!({"threadId": thread, "directories": directories, "search": search}))
+    }
+
+    pub(super) fn project_file(&self, thread: &ThreadId, path: &str) -> Result<ProjectFile, String> {
+        self.call("agent.projectFile", json!({"threadId": thread, "path": path}))
     }
 
     pub(super) fn session_prompts(&self, thread: &ThreadId) -> Result<hisyocode_core::session_prompts::Prompts, String> {

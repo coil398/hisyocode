@@ -415,12 +415,12 @@ impl RootView {
         }
     }
 
-    fn panel_remote_thread(&self) -> Option<RemoteThread> {
+    pub(super) fn panel_remote_thread(&self) -> Option<RemoteThread> {
         let (remote, thread) = self.panel_remote()?;
         Some(remote.thread_source(thread))
     }
 
-    fn panel_remote_agent(&self, source: &RemoteThread) -> Option<RemoteAgent> {
+    pub(super) fn panel_remote_agent(&self, source: &RemoteThread) -> Option<RemoteAgent> {
         self.remotes.iter().find(|remote| remote.owns(source)).map(|remote| remote.agent())
     }
 

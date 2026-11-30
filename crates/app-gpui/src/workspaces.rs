@@ -590,11 +590,10 @@ impl RootView {
         let switched = editor.picking_extra != extra;
         editor.picking_extra = extra;
         let folder = editor.draft.folder.clone();
-        let remote = editor.draft.remote.is_some();
         if switched && self.composer_menu == Some(ComposerMenu::Folder) {
             self.focus_composer();
         }
-        self.start_folder_picker(folder, remote);
+        self.start_folder_picker(folder);
     }
 
     pub(super) fn apply_workspace_folder(&mut self, path: String) {

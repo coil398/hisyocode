@@ -4,7 +4,8 @@
 //! こちらは `Supervisor` が起動した子プロセスを操作する。
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,13 +13,13 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 
-use hisyocode_core::agent::location::{list_location_choices, HostOs, Location};
+use hisyocode_core::agent::location::{self, list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{
     AgentError, ApprovalDecision, EventWindow, PromptPart, ProviderId, StartParams, Supervisor, ThreadId,
     UsageState,
 };
 use hisyocode_core::session::PermissionMode;
-use hisyocode_core::{project_ports, session_hooks, session_prompts, subagents::agy};
+use hisyocode_core::{dlog, file_view, project_files, project_ports, session_hooks, session_prompts, subagents::agy};
 use hisyocode_core::terminal::ProjectDirectory;
 
 use crate::{fail, json_ok, RpcResponse};
@@ -169,6 +170,236 @@ pub(crate) fn project_listeners(project: &ProjectDirectory) -> Result<BTreeMap<u
     #[cfg(not(windows))]
     let pids = [];
     project_ports::listeners(project, &pids)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FolderRow {
+    pub name: String,
+    pub path: String,
+    pub git: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FolderListing {
+    pub path: String,
+    pub breadcrumbs: Vec<(String, String)>,
+    pub rows: Vec<FolderRow>,
+}
+
+#[derive(Deserialize)]
+struct FoldersBody {
+    location: Location,
+    path: Option<String>,
+}
+
+fn location_home(location: &Location) -> Result<PathBuf, String> {
+    match location {
+        Location::Native => Ok(hisyocode_core::sys::home_dir()),
+        Location::Wsl { distro } => hisyocode_core::agent::location::wsl_home(distro)
+            .map(PathBuf::from)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+fn list_folders(req: FoldersBody) -> Result<Option<FolderListing>, String> {
+    location::validate_location(&req.location, HostOs::current()).map_err(|error| error.to_string())?;
+    let cwd = match req.path {
+        Some(path) => PathBuf::from(path),
+        None => location_home(&req.location)?,
+    };
+    let (cwd, host) = match &req.location {
+        Location::Native => (cwd.clone(), cwd),
+        Location::Wsl { distro } => {
+            let path = location::location_cwd(&cwd.to_string_lossy(), &req.location, HostOs::Windows)
+                .map_err(|error| error.to_string())?;
+            let host = location::windows_view(&path, distro).map_err(|error| error.to_string())?;
+            (PathBuf::from(path), PathBuf::from(host))
+        }
+    };
+    if !host.is_absolute() {
+        return Ok(None);
+    }
+    let entries = match fs::read_dir(host) {
+        Ok(entries) => entries,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let path = display_path(&cwd);
+    let mut rows = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        let entry_path = entry.path();
+        if kind.is_dir() || (kind.is_symlink() && entry_path.is_dir()) {
+            rows.push(FolderRow {
+                path: display_path(&cwd.join(&name)),
+                name,
+                git: entry_path.join(".git").exists(),
+            });
+        }
+    }
+    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.name.clone()));
+    let mut breadcrumbs: Vec<_> = cwd.ancestors().map(|part| {
+        let path = display_path(part);
+        let name = part.file_name().and_then(|name| name.to_str()).unwrap_or(&path).to_owned();
+        (name, path)
+    }).collect();
+    breadcrumbs.reverse();
+    if let Some((_, parent)) = breadcrumbs.iter().rev().nth(1) {
+        rows.insert(0, FolderRow { name: "..".into(), path: parent.clone(), git: false });
+    }
+    Ok(Some(FolderListing { path, rows, breadcrumbs }))
+}
+
+fn display_path(path: &Path) -> String {
+    #[cfg(windows)]
+    return hisyocode_core::checkpoint::strip_verbatim(path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/");
+    #[cfg(not(windows))]
+    path.to_string_lossy().into_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectFilesBody {
+    thread_id: String,
+    directories: Vec<PathBuf>,
+    search: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFileEntry {
+    pub path: String,
+    pub directory: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFileIndex {
+    pub files: Vec<String>,
+    pub capped: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFileListing {
+    pub root: String,
+    pub listings: Vec<Result<Vec<ProjectFileEntry>, String>>,
+    pub index: Option<ProjectFileIndex>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectFileBody {
+    thread_id: String,
+    path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub path: PathBuf,
+    pub text: String,
+    pub html: bool,
+}
+
+fn thread_project(supervisor: &Supervisor, thread: String) -> Result<ProjectDirectory, String> {
+    let (_, params, _) = supervisor.start_meta(&ThreadId(thread)).ok_or("スレッドが見つからない")?;
+    ProjectDirectory::new(&params.cwd, params.location)
+}
+
+fn project_target(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let target = path.canonicalize().map_err(|_| "パスが見つからない")?;
+    if !target.starts_with(root) {
+        return Err("作業フォルダの外は開けない".into());
+    }
+    Ok(target)
+}
+
+fn list_project_files(supervisor: &Supervisor, req: ProjectFilesBody) -> Result<ProjectFileListing, String> {
+    let project = thread_project(supervisor, req.thread_id)?;
+    let root = project_root(&project)?;
+    let listings = req.directories.into_iter().map(|directory| {
+        if directory.has_root() || directory.components().any(|part| matches!(part, std::path::Component::Prefix(_))) {
+            return Err("相対パスを指定".into());
+        }
+        let target = project_target(&root, &root.join(&directory))?;
+        let rows = project_files::list(&target, Path::new("")).map_err(|_| "フォルダが読めない")?;
+        Ok(rows.into_iter().filter_map(|entry| {
+            let path = directory.join(entry.path);
+            Some(ProjectFileEntry {
+                path: display_path(Path::new(path.to_str()?)),
+                directory: entry.directory,
+            })
+        }).collect())
+    }).collect();
+    let index = req.search.then(|| {
+        let index = project_files::index(&root);
+        ProjectFileIndex {
+            files: index.files.iter().filter(|path| path.to_str().is_some()).map(|path| display_path(path)).collect(),
+            capped: index.capped,
+        }
+    });
+    Ok(ProjectFileListing { root: display_path(&project.cwd), listings, index })
+}
+
+fn project_root(project: &ProjectDirectory) -> Result<PathBuf, String> {
+    project_files::filesystem_root(project)?.canonicalize().map_err(|_| "作業フォルダが見つからない".into())
+}
+
+fn read_project_file(supervisor: &Supervisor, req: ProjectFileBody) -> Result<ProjectFile, String> {
+    let project = thread_project(supervisor, req.thread_id)?;
+    let root = project_root(&project)?;
+    let path = if let Some(relative) = req.path.strip_prefix("~/") {
+        location_home(&project.location)?.join(relative)
+    } else {
+        PathBuf::from(req.path)
+    };
+    let logical = ProjectDirectory::new(&project.cwd.join(path), project.location.clone())?;
+    let host = project_files::filesystem_root(&logical)?;
+    let target = project_target(&root, &host)?;
+    let file = file_view::load(&target)?;
+    match file.kind {
+        file_view::Kind::Text | file_view::Kind::Html => Ok(ProjectFile {
+            path: PathBuf::from(display_path(&project.cwd.join(target.strip_prefix(&root).expect("project target")))),
+            text: file.text,
+            html: file.kind == file_view::Kind::Html,
+        }),
+        _ => Err("テキストとして開けない".into()),
+    }
+}
+
+fn project_read(
+    supervisor: &Supervisor, id: String, method: &str, body: serde_json::Value,
+) -> RpcResponse {
+    let _span = dlog::slow("agent.projectRead");
+    let result = match method {
+        "agent.folders" => serde_json::from_value(body).map_err(|_| "invalid request".to_owned())
+            .and_then(list_folders).and_then(|listing| {
+                let rows = listing.as_ref().map_or(0, |listing| listing.rows.len());
+                Ok((encode(listing)?, rows))
+            }),
+        "agent.projectFiles" => serde_json::from_value(body).map_err(|_| "invalid request".to_owned())
+            .and_then(|req| list_project_files(supervisor, req)).and_then(|listing| {
+                let rows = listing.listings.iter().filter_map(|rows| rows.as_ref().ok()).map(Vec::len).sum::<usize>()
+                    + listing.index.as_ref().map_or(0, |index| index.files.len());
+                Ok((encode(listing)?, rows))
+            }),
+        _ => serde_json::from_value(body).map_err(|_| "invalid request".to_owned())
+            .and_then(|req| read_project_file(supervisor, req)).and_then(|file| {
+                let bytes = file.text.len();
+                Ok((encode(file)?, bytes))
+            }),
+    };
+    match result {
+        Ok((body, count)) => {
+            dlog::kv("agent.projectRead", &[("method", method), ("count", &count.to_string())]);
+            json_ok(id, body)
+        }
+        Err(error) => {
+            dlog::kv("agent.projectRead", &[("method", method), ("error", &error)]);
+            fail(id, error)
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -327,6 +558,7 @@ pub fn dispatch(
         "agent.providers" => json_ok(id, supervisor.providers()),
         "agent.models" => models(id, body, &CatalogDiscovery),
         "agent.locations" => locations(id),
+        "agent.folders" | "agent.projectFiles" | "agent.projectFile" => project_read(supervisor, id, method, body),
         "agent.start" => start(supervisor, id, body, false),
         "agent.delegate" => delegate(supervisor, id, body),
         "agent.resume" => resume(supervisor, id, body),
@@ -692,7 +924,7 @@ fn agent_error(err: &AgentError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agy, session_hooks, session_prompts, Location, SessionHooks, WorkerResult};
+    use super::{agy, session_hooks, session_prompts, FolderListing, Location, ProjectFile, ProjectFileListing, SessionHooks, WorkerResult};
     use crate::backend::MemoryBackend;
     use crate::{Loopback, RpcRequest};
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -762,6 +994,85 @@ mod tests {
         let thread = started.body.unwrap()["threadId"].as_str().unwrap().to_owned();
         assert_eq!(wait_native(&mut rpc, &thread)["nativeSessionId"], native);
         (rpc, thread)
+    }
+
+    #[test]
+    fn remote_folders_browse_the_host_tree() {
+        let root = std::env::temp_dir().join(format!("hisyocode-folders-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(root.join("file.txt"), "not a folder").unwrap();
+        let mut rpc = loopback();
+        let mut browse = |path: &Path| -> Option<FolderListing> {
+            let response = rpc.call(request("folders", "agent.folders", json!({
+                "path": path, "location": Location::Native,
+            })));
+            assert_eq!(response.error, None);
+            serde_json::from_value(response.body.unwrap()).unwrap()
+        };
+        let listing = browse(&root).unwrap();
+        let child = &listing.rows[1];
+        assert_eq!(child.name, "project");
+        assert!(child.git);
+        assert_eq!(listing.rows.len(), 2);
+        let listing = browse(Path::new(&child.path)).unwrap();
+        assert_eq!(listing.rows[0].name, "..");
+        assert_eq!(Path::new(&listing.rows[0].path).canonicalize().unwrap(), root.canonicalize().unwrap());
+        assert_eq!(listing.breadcrumbs.last().unwrap().1, listing.path);
+        assert!(browse(&root.join("file.txt")).is_none());
+        assert!(browse(Path::new("relative")).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_project_files_are_scoped_to_the_thread_cwd() {
+        let base = std::env::temp_dir().join(format!("hisyocode-files-{}", uuid::Uuid::new_v4()));
+        let project = base.join("project");
+        let sibling = base.join("project-backup");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let file = project.join("src/hello.rs");
+        let contents = "fn main() {\n    println!(\"こんにちは\");\n}\n";
+        fs::write(&file, contents).unwrap();
+        fs::write(sibling.join("other.rs"), "outside").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, project.join("escape")).unwrap();
+            std::os::unix::fs::symlink(sibling.join("other.rs"), project.join("other.rs")).unwrap();
+        }
+        let (mut rpc, thread) = remote_panel_thread("fake", &project, "remote-project-files");
+        let listed = rpc.call(request("list", "agent.projectFiles", json!({
+            "threadId": thread, "directories": ["", "src", "../project-backup", "escape"], "search": true,
+        })));
+        assert_eq!(listed.error, None);
+        let listed: ProjectFileListing = serde_json::from_value(listed.body.unwrap()).unwrap();
+        assert_eq!(Path::new(&listed.root).canonicalize().unwrap(), project.canonicalize().unwrap());
+        assert!(listed.listings[0].as_ref().unwrap().iter().any(|row| row.path == "src" && row.directory));
+        assert_eq!(listed.listings[1].as_ref().unwrap()[0].path, "src/hello.rs");
+        assert!(listed.listings[2..].iter().all(Result::is_err));
+        let index = listed.index.unwrap();
+        assert!(index.files.iter().any(|path| path == "src/hello.rs"));
+        assert!(!index.files.iter().any(|path| path.starts_with("escape/")));
+
+        let mut read = |path: &Path| rpc.call(request("read", "agent.projectFile", json!({
+            "threadId": thread, "path": path,
+        })));
+        for path in [Path::new("src/hello.rs"), &file] {
+            let response = read(path);
+            assert_eq!(response.error, None);
+            let opened: ProjectFile = serde_json::from_value(response.body.unwrap()).unwrap();
+            assert_eq!(opened.path.canonicalize().unwrap(), file.canonicalize().unwrap());
+            assert_eq!(opened.text, contents);
+        }
+        for path in [Path::new("../project-backup/other.rs"), &sibling.join("other.rs")] {
+            assert_eq!(read(path).error.as_deref(), Some("作業フォルダの外は開けない"));
+        }
+        #[cfg(unix)]
+        for path in ["other.rs", "escape/other.rs"] {
+            assert_eq!(read(Path::new(path)).error.as_deref(), Some("作業フォルダの外は開けない"));
+        }
+        drop(rpc);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

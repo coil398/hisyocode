@@ -13,6 +13,7 @@ use gpui::{
 use hisyocode_core::file_view::{self, Kind};
 use hisyocode_core::threads::ThreadKey;
 
+use crate::remote::RemoteThread;
 use crate::theme;
 use crate::ui::{self, ButtonVariant, Icon};
 
@@ -62,6 +63,7 @@ impl FileTabs {
 }
 
 struct FilePreview {
+    remote: bool,
     file: file_view::TextFile,
     text: Arc<str>,
     lines: PreviewLines,
@@ -134,9 +136,14 @@ pub(super) struct PreviewLoading {
 }
 
 struct PreviewRequest {
-    path: PathBuf,
+    source: PreviewSource,
     line: Option<usize>,
     palette: Option<u64>,
+}
+
+enum PreviewSource {
+    Local(PathBuf),
+    Remote(RemoteThread, String),
 }
 
 struct LoadedPreview {
@@ -182,6 +189,10 @@ impl RootView {
         self.active_file_preview().map(|preview| &preview.file)
     }
 
+    pub(crate) fn remote_file_preview(&self) -> bool {
+        self.active_file_preview().is_some_and(|preview| preview.remote)
+    }
+
     pub(crate) fn load_file_view(&mut self, path: &Path) -> Result<(), String> {
         self.load_file_view_at(path, None)
     }
@@ -194,7 +205,8 @@ impl RootView {
         location: &super::Location,
     ) -> Result<(), String> {
         if self.remote_selected.is_some() {
-            return Err("つないだ PC のファイルは開けない".into());
+            let (remote, thread) = self.selected_remote().ok_or("つないだ PC が見つからない")?;
+            return self.load_remote_file(remote.thread_source(thread), path, line);
         }
         let path = crate::transcript_link::resolve_file(
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
@@ -205,15 +217,26 @@ impl RootView {
     }
 
     fn load_file_view_at(&mut self, path: &Path, line: Option<usize>) -> Result<(), String> {
-        self.queue_file_preview(path, line, None)
+        let path = std::path::absolute(path).map_err(|err| err.to_string())?;
+        self.queue_file_preview(PreviewSource::Local(path), line, None);
+        Ok(())
     }
 
     pub(super) fn load_file_view_from_palette(&mut self, path: &Path) -> Result<(), String> {
-        self.queue_file_preview(path, None, Some(self.palette.generation))
+        let path = std::path::absolute(path).map_err(|err| err.to_string())?;
+        self.queue_file_preview(PreviewSource::Local(path), None, Some(self.palette.generation));
+        Ok(())
     }
 
-    fn queue_file_preview(&mut self, path: &Path, line: Option<usize>, palette: Option<u64>) -> Result<(), String> {
-        let path = std::path::absolute(path).map_err(|err| err.to_string())?;
+    pub(super) fn load_remote_file(&mut self, source: RemoteThread, path: &str, line: Option<usize>) -> Result<(), String> {
+        if self.panel_remote_thread().as_ref() != Some(&source) {
+            return Err("つないだ PC が見つからない".into());
+        }
+        self.queue_file_preview(PreviewSource::Remote(source, path.into()), line, None);
+        Ok(())
+    }
+
+    fn queue_file_preview(&mut self, source: PreviewSource, line: Option<usize>, palette: Option<u64>) {
         let scope = self.file_tab_scope();
         if self.preview_loading.scope.as_ref() != Some(&scope) {
             self.cancel_file_preview();
@@ -223,10 +246,9 @@ impl RootView {
         if palette.is_some() && (pending.in_flight_palette == palette
             || pending.requests.iter().any(|request| request.palette == palette))
         {
-            return Ok(());
+            return;
         }
-        pending.requests.push_back(PreviewRequest { path, line, palette });
-        Ok(())
+        pending.requests.push_back(PreviewRequest { source, line, palette });
     }
 
     fn preview_palette_current(&self, palette: Option<u64>) -> bool {
@@ -270,12 +292,29 @@ impl RootView {
                 break request;
             }
         };
-        let PreviewRequest { path, line, palette } = request;
+        let PreviewRequest { source, line, palette } = request;
+        let remote = match &source {
+            PreviewSource::Remote(source, _) => Some(source.clone()),
+            PreviewSource::Local(_) => None,
+        };
+        let agent = remote.as_ref().and_then(|source| self.panel_remote_agent(source));
         let generation = self.preview_loading.generation;
         self.preview_loading.in_flight_palette = palette;
         self.preview_loading.job = Some(cx.spawn(async move |root, cx| {
             let worker = cx.background_executor().clone();
-            let mut result = worker.spawn(async move { LoadedPreview::load(&path) }).await;
+            let mut result = worker.spawn(async move {
+                match source {
+                    PreviewSource::Local(path) => LoadedPreview::load(&path),
+                    PreviewSource::Remote(source, path) => {
+                        let file = agent.ok_or("つないだ PC が見つからない")?.project_file(&source.thread, &path)?;
+                        Ok(LoadedPreview::prepare(file_view::TextFile {
+                            path: file.path,
+                            text: file.text,
+                            kind: if file.html { Kind::Html } else { Kind::Text },
+                        }))
+                    }
+                }
+            }).await;
             let current = |root: &RootView| {
                 root.preview_loading.generation == generation && root.file_tab_scope() == scope
             };
@@ -293,8 +332,12 @@ impl RootView {
                 if current(root) {
                     root.preview_loading.job = None;
                     root.preview_loading.in_flight_palette = None;
-                    if root.preview_palette_current(palette) {
-                        root.last_error = result.map(|preview| root.apply_file_preview(scope.clone(), preview, line)).err();
+                    if root.preview_palette_current(palette)
+                        && remote.as_ref().is_none_or(|source| root.panel_remote_thread().as_ref() == Some(source))
+                    {
+                        root.last_error = result.map(|preview| {
+                            root.apply_file_preview(scope.clone(), preview, line, remote.is_some());
+                        }).err();
                         if palette.is_some() && root.last_error.is_none() {
                             root.palette.close();
                             root.clear_diff_comment_target();
@@ -309,7 +352,7 @@ impl RootView {
         }));
     }
 
-    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>) {
+    fn apply_file_preview(&mut self, scope: FileTabScope, loaded: LoadedPreview, line: Option<usize>, remote: bool) {
         let LoadedPreview { file, text, index } = loaded;
         let target = line.map(|line| line.saturating_sub(1).min(index.ranges.len() - 1));
         let prose = is_prose(&file).then(|| ListState::new(index.ranges.len(), ListAlignment::Top, px(200.)));
@@ -322,8 +365,8 @@ impl RootView {
             }
         }
         let tabs = self.file_tabs.entry(scope).or_default();
-        let existing = tabs.files.iter().position(|preview| preview.file.path == file.path);
-        let preview = Rc::new(FilePreview { text, file, lines });
+        let existing = tabs.files.iter().position(|preview| preview.remote == remote && preview.file.path == file.path);
+        let preview = Rc::new(FilePreview { remote, text, file, lines });
         let index = existing.unwrap_or(tabs.files.len());
         if existing.is_some() {
             tabs.files[index] = preview;
@@ -464,7 +507,7 @@ impl RootView {
         let Some(preview) = self.active_file_preview() else {
             return div().into_any_element();
         };
-        let FilePreview { file, text, lines } = preview.as_ref();
+        let FilePreview { remote, file, text, lines } = preview.as_ref();
         let theme = Theme::current();
         let path = file.path.display().to_string();
         let name = file_name(&file.path);
@@ -596,7 +639,7 @@ impl RootView {
                     .border_color(rgb(theme.line))
                     .child(preview_name)
                     .child(super::command_button(cx, "composer.citePreview", "プレビュー注釈を入れる", theme))
-                    .child(super::command_button(cx, "file.openEditor", "エディタで開く", theme))
+                    .when(!remote, |header| header.child(super::command_button(cx, "file.openEditor", "エディタで開く", theme)))
             )
             .child(content)
             .into_any_element()
@@ -883,6 +926,86 @@ mod tests {
             assert_eq!(root.last_error.as_deref(), Some("ファイルがない"));
             assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 2);
         });
+    }
+
+    #[gpui::test]
+    fn remote_files_browse_and_jump_to_the_linked_line(cx: &mut gpui::TestAppContext) {
+        use super::super::right_panel::PanelTab;
+        use hisyocode_core::agent::{location::Location, FakeAdapter, FakeScript, ProviderId, StartParams, Supervisor};
+        use hisyocode_core::links::{self, Remote};
+        use hisyocode_server::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
+
+        let base = tempfile::tempdir().unwrap();
+        let project = base.path().join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let file = project.join("src/hello.rs");
+        let contents = "fn main() {\n    println!(\"remote\");\n}\n";
+        std::fs::write(&file, contents).unwrap();
+        let supervisor = Supervisor::new(vec![Arc::new(FakeAdapter::new(FakeScript::new("remote-files-ui")))]);
+        let thread = supervisor.start(&ProviderId("fake".into()), StartParams {
+            cwd: project.clone(), additional_folders: Vec::new(), model: None,
+            permission_mode: hisyocode_core::session::PermissionMode::Supervised, initial_prompt: None,
+            resume_native_id: None, fork_from_native_id: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let mut server = Server::bind(
+            ([127, 0, 0, 1], 0).into(), OsIssuer, MemoryBackend::with_supervisor(supervisor),
+            Arc::new(std::time::SystemTime::now),
+        ).unwrap();
+        let (id, token) = links::issue("remote files UI").unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.set_remotes(vec![Remote {
+                id: id.clone(), name: "remote".into(), token, origin: format!("http://{}", server.local_addr()),
+            }]);
+            root.new_thread.open = true;
+            root.new_thread.remote = Some(id.clone());
+            root.start_folder_picker(base.path().display().to_string());
+            root
+        });
+        view.update(cx, |root, cx| root.sync_folder_browser(cx));
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            for key in ["down", "down", "right"] {
+                assert!(root.composer_menu_key(key));
+            }
+            root.sync_folder_browser(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert!(root.composer_menu_key("enter"));
+            assert_eq!(Path::new(&root.new_thread.cwd).canonicalize().unwrap(), project.canonicalize().unwrap());
+            root.select_remote(id.clone(), thread);
+            root.show_panel_tab(PanelTab::Files);
+            root.sync_project_files(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            root.project_files_key("right").unwrap().unwrap();
+            root.sync_project_files(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            root.project_files_key("down").unwrap().unwrap();
+            root.project_files_key("enter").unwrap().unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, cx| {
+            assert!(root.remote_file_preview());
+            assert_eq!(root.file_view().unwrap().text, contents);
+            root.show_conversation();
+            root.open_transcript_file("src/hello.rs", Some(2), None, &Location::Native).unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| {
+            let preview = root.active_file_preview().unwrap();
+            assert_eq!(preview.file.path.canonicalize().unwrap(), file.canonicalize().unwrap());
+            assert_eq!(preview.lines.target, Some(1));
+            assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 1);
+        });
+        server.shutdown();
+        links::revoke(&id).unwrap();
     }
 
     #[test]

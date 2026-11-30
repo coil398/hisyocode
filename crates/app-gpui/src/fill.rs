@@ -703,6 +703,9 @@ impl RootView {
     fn open_in_editor(&mut self) -> Result<(), String> {
         let raw = query(self);
         let path = if raw.trim().is_empty() {
+            if self.remote_file_preview() {
+                return Err("つないだ PC のファイルは読み取り専用".into());
+            }
             self.file_view()
                 .map(|file| file.path.clone())
                 .ok_or("ファイルがない")?

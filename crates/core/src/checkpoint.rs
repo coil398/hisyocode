@@ -277,8 +277,8 @@ impl Drop for TempIndex {
 }
 
 
-/// Git に渡すパスから Windows の verbatim 接頭辞（`\\?\`）を外す。
-pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+/// パスから Windows の verbatim 接頭辞（`\\?\`）を外す。
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};

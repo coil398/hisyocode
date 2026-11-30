@@ -12,11 +12,12 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 use hisyocode_core::project_files::{self, Entry, GitFiles, GitStatus, SearchIndex};
+use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
+use crate::remote::RemoteThread;
 use super::{input_field, right_panel::PanelTab, Focus, InputField, RootView, Theme};
 
-const REMOTE: &str = "つないだ PC のファイルは未対応";
 pub(super) const MIN_WIDTH: f32 = 248.;
 
 #[derive(Default)]
@@ -28,9 +29,15 @@ pub(super) struct ProjectFiles {
 
 type Listings = BTreeMap<PathBuf, Result<Vec<Entry>, String>>;
 
+#[derive(PartialEq, Eq)]
+enum FileProject {
+    Local(ProjectDirectory),
+    Remote(RemoteThread),
+}
+
 struct Tree {
-    key: String,
-    root: Result<PathBuf, String>,
+    project: FileProject,
+    root: Result<Option<PathBuf>, String>,
     id: u64,
     expanded: BTreeSet<PathBuf>,
     listings: Arc<Listings>,
@@ -38,7 +45,7 @@ struct Tree {
     watcher: Option<ProjectWatcher>,
     watch_initialized: bool,
     query: String,
-    index: Option<Arc<SearchIndex>>,
+    index: Option<Result<Arc<SearchIndex>, String>>,
     rows: Arc<Vec<Entry>>,
     rank_generation: u64,
     rank_dirty: bool,
@@ -52,9 +59,13 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(key: String, root: Result<PathBuf, String>, id: u64) -> Self {
+    fn new(project: FileProject, id: u64) -> Self {
+        let root = match &project {
+            FileProject::Local(project) => project_files::filesystem_root(project).map(Some),
+            FileProject::Remote(_) => Ok(None),
+        };
         Self {
-            key,
+            project,
             root,
             id,
             expanded: BTreeSet::from([PathBuf::new()]),
@@ -154,6 +165,14 @@ fn max_width(chat_width: f32) -> f32 {
 }
 
 impl RootView {
+    fn file_project(&self) -> Option<FileProject> {
+        if self.terminal_remote() && !self.new_thread.open {
+            self.panel_remote_thread().map(FileProject::Remote)
+        } else {
+            self.terminal_project().ok().map(FileProject::Local)
+        }
+    }
+
     pub(super) fn panel_tab(&self) -> Option<PanelTab> {
         let prefs = &self.fill.prefs.right_panel;
         if !prefs.open {
@@ -188,7 +207,7 @@ impl RootView {
             self.fill.prefs.right_panel.tab = tab;
             self.save_right_panel();
         }
-        if tab == PanelTab::Files && self.terminal_project().is_ok() {
+        if tab == PanelTab::Files && self.file_project().is_some() {
             self.composer_menu = None;
             self.focus = Focus::Files;
         } else {
@@ -234,10 +253,8 @@ impl RootView {
     }
 
     pub(super) fn sync_project_files(&mut self, cx: &mut Context<Self>) {
-        let project = self.terminal_project().ok();
-        let key = project.as_ref().map(|project| project.key());
-        let open_project = project.zip(key).filter(|_| self.panel_tab() == Some(PanelTab::Files));
-        let Some((project, key)) = open_project else {
+        let project = (self.panel_tab() == Some(PanelTab::Files)).then(|| self.file_project()).flatten();
+        let Some(project) = project else {
             self.project_files.active = None;
             if matches!(self.focus, Focus::Files | Focus::FileFilter) {
                 self.focus_composer();
@@ -245,15 +262,18 @@ impl RootView {
             return;
         };
 
+        let remote = match &project {
+            FileProject::Remote(source) => self.panel_remote_agent(source).map(|agent| (agent, source.thread.clone())),
+            FileProject::Local(_) => None,
+        };
         let changed = self
             .project_files
             .active
             .as_ref()
-            .is_none_or(|tree| tree.key != key);
+            .is_none_or(|tree| tree.project != project);
         if changed {
             self.project_files.revision += 1;
-            let root = project_files::filesystem_root(&project);
-            self.project_files.active = Some(Tree::new(key, root, self.project_files.revision));
+            self.project_files.active = Some(Tree::new(project, self.project_files.revision));
             if self.focus == Focus::FileFilter {
                 self.focus = Focus::Files;
             }
@@ -280,20 +300,50 @@ impl RootView {
         tree.refresh = false;
         tree.sync_watches = false;
         let id = tree.id;
+        let local = match &tree.project {
+            FileProject::Local(project) => Some(project.clone()),
+            FileProject::Remote(_) => None,
+        };
         let mut watcher = tree.watcher.take();
         let init_watcher = !std::mem::replace(&mut tree.watch_initialized, true);
-        let expanded: HashSet<_> = tree.expanded.iter().map(|path| root.join(path)).collect();
+        let expanded: HashSet<_> = root.iter().flat_map(|root| tree.expanded.iter().map(|path| root.join(path))).collect();
         let mut watched = expanded.clone();
         let git_dir = tree.git.directory.clone();
         watched.extend(git_dir.clone());
-        if let Some(index) = &tree.index {
+        if let (Some(Ok(index)), Some(root)) = (&tree.index, &root) {
             watched.extend(index.directories.iter().map(|path| root.join(path)));
         }
         cx.spawn(async move |this, cx| {
-            let (listings, git, index, watcher) = cx
+            let (remote_root, listings, git, index, watcher) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
+                    let Some(project) = local else {
+                        let paths: Vec<_> = needed.iter().map(|path| project_files::relative_label(path)).collect();
+                        let result = remote.ok_or_else(|| "つないだ PC が見つからない".to_owned())
+                            .and_then(|(agent, thread)| agent.project_files(&thread, &paths, search));
+                        return match result {
+                            Ok(listing) => {
+                                let listings = needed.into_iter().zip(listing.listings).map(|(path, rows)| {
+                                    (path, rows.map(|rows| rows.into_iter().map(|row| Entry {
+                                        path: PathBuf::from(row.path), directory: row.directory,
+                                    }).collect()))
+                                }).collect();
+                                let index = listing.index.map(|index| Ok(Arc::new(SearchIndex {
+                                    files: index.files.into_iter().map(PathBuf::from).collect(),
+                                    capped: index.capped,
+                                    ..SearchIndex::default()
+                                })));
+                                (Some(PathBuf::from(listing.root)), listings, None, index, None)
+                            }
+                            Err(error) => {
+                                let index = search.then(|| Err(error.clone()));
+                                let listings = needed.into_iter().map(|path| (path, Err(error.clone()))).collect();
+                                (None, listings, None, index, None)
+                            }
+                        };
+                    };
+                    let root = root.expect("local project root");
                     if init_watcher {
                         watcher = match ProjectWatcher::new() {
                             Ok(watcher) => Some(watcher),
@@ -369,7 +419,7 @@ impl RootView {
                             ("ms", &started.elapsed().as_millis().to_string()),
                         ],
                     );
-                    (listings, git, index, watcher)
+                    (None, listings, git, index.map(Ok), watcher)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -382,6 +432,9 @@ impl RootView {
                     return;
                 };
                 tree.busy = false;
+                if let Some(path) = remote_root {
+                    tree.root = Ok(Some(path));
+                }
                 tree.watcher = watcher;
                 if let Some(git) = git {
                     tree.git = git;
@@ -435,7 +488,7 @@ impl RootView {
             let worker = cx.background_executor().clone();
             worker.timer(Duration::from_millis(40)).await;
             let rows = worker.spawn(async move {
-                rank_rows(&listings, index.as_deref(), &query)
+                rank_rows(&listings, index.as_ref().and_then(|index| index.as_ref().ok()).map(Arc::as_ref), &query)
             }).await;
             let _ = root.update(cx, |root, cx| {
                 if !root.current_project_file_rows(id, generation) {
@@ -526,7 +579,7 @@ impl RootView {
         let Some(tree) = &self.project_files.active else {
             return Some(Ok(()));
         };
-        if self.terminal_project().ok().is_none_or(|project| project.key() != tree.key)
+        if self.file_project().as_ref() != Some(&tree.project)
             || self.panel_tab() != Some(PanelTab::Files)
         {
             return Some(Ok(()));
@@ -579,7 +632,7 @@ impl RootView {
         self.panel_tab() == Some(PanelTab::Files)
             && self.project_files.active.as_ref().is_some_and(|tree| {
                 tree.id == id && tree.rank_generation == generation
-                    && self.terminal_project().ok().is_some_and(|project| project.key() == tree.key)
+                    && self.file_project().as_ref() == Some(&tree.project)
             })
     }
 
@@ -597,8 +650,16 @@ impl RootView {
                 tree.expand(entry.path);
             }
         } else {
-            let path = tree.root.as_ref().map_err(Clone::clone)?.join(&entry.path);
-            self.load_file_view(&path)?;
+            match &tree.project {
+                FileProject::Remote(source) => {
+                    let source = source.clone();
+                    self.load_remote_file(source, &project_files::relative_label(&entry.path), None)?;
+                }
+                FileProject::Local(_) => {
+                    let path = tree.root.as_ref().map_err(Clone::clone)?.as_ref().expect("local root").join(&entry.path);
+                    self.load_file_view(&path)?;
+                }
+            }
         }
         Ok(())
     }
@@ -644,9 +705,7 @@ impl RootView {
     pub(super) fn render_project_files(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current();
         let mut contents = div().flex().flex_col().flex_1().min_w_0().min_h_0();
-        if self.terminal_remote() {
-            contents = contents.child(div().p_3().text_color(rgb(theme.fg[1])).child(REMOTE));
-        } else if let Some(tree) = &self.project_files.active {
+        if let Some(tree) = &self.project_files.active {
             let rows = tree.rows.clone();
             let id = tree.id;
             let generation = tree.rank_generation;
@@ -660,6 +719,7 @@ impl RootView {
                         .get(Path::new(""))
                         .and_then(|result| result.as_ref().err().map(String::as_str))
                 })
+                .or_else(|| tree.index.as_ref().and_then(|index| index.as_ref().err().map(String::as_str)))
                 .or_else(|| {
                     tree.selected
                         .as_ref()
@@ -733,7 +793,7 @@ impl RootView {
                     .min_h_0(),
                 )
                 .when(
-                    tree.filtering() && tree.index.as_ref().is_some_and(|index| index.capped),
+                    tree.filtering() && tree.index.as_ref().is_some_and(|index| index.as_ref().is_ok_and(|index| index.capped)),
                     |contents| {
                         contents.child(
                             div()
@@ -893,7 +953,7 @@ impl RootView {
                         .border_1()
                         .border_color(rgb(theme.line_strong))
                         .rounded(crate::theme::R_SM)
-                        .when(!directory, |menu| menu.child(
+                        .when(!directory && !self.terminal_remote(), |menu| menu.child(
                             super::toolbar_button("project-file-seen", if mark { "既読にする" } else { "既読を外す" }, "ファイルの既読", theme)
                                 .justify_start().on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                     cx.stop_propagation();
@@ -923,7 +983,7 @@ impl RootView {
                                                 if let Some(tree) = &mut this.project_files.active {
                                                     tree.menu = None;
                                                     let copied = match index {
-                                                        0 => tree.root.as_ref().ok().map(|root| {
+                                                        0 => tree.root.as_ref().ok().and_then(Option::as_ref).map(|root| {
                                                             root.join(&path).display().to_string()
                                                         }),
                                                         1 => Some(project_files::relative_label(
@@ -1033,11 +1093,11 @@ mod tests {
             root.list.select(0);
             root.show_panel_tab(PanelTab::Files);
             root.focus_file_filter();
-            let mut tree = Tree::new(root.terminal_project().unwrap().key(), Ok(home.path().to_path_buf()), 1);
-            tree.index = Some(Arc::new(SearchIndex {
+            let mut tree = Tree::new(root.file_project().unwrap(), 1);
+            tree.index = Some(Ok(Arc::new(SearchIndex {
                 files: vec!["a-first.rs".into(), "src/second.rs".into(), "second.rs".into(), "a-second.rs".into()],
                 ..Default::default()
-            }));
+            })));
             root.project_files.active = Some(tree);
             root
         });

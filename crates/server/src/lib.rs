@@ -78,6 +78,9 @@ pub(crate) const RPC_METHODS: &[&str] = &[
     "agent.sessionPrompts",
     "agent.agyWorker",
     "agent.projectPorts",
+    "agent.folders",
+    "agent.projectFiles",
+    "agent.projectFile",
     "threads.events",
     "threads.handoff",
     "search",
@@ -160,6 +163,9 @@ impl<B: Backend> Loopback<B> {
             "agent.providers"
             | "agent.models"
             | "agent.locations"
+            | "agent.folders"
+            | "agent.projectFiles"
+            | "agent.projectFile"
             | "agent.start"
             | "agent.delegate"
             | "agent.resume"
@@ -1020,6 +1026,9 @@ mod tests {
                 "agent.sessionPrompts",
                 "agent.agyWorker",
                 "agent.projectPorts",
+                "agent.folders",
+                "agent.projectFiles",
+                "agent.projectFile",
                 "threads.events",
                 "threads.handoff",
                 "search",
