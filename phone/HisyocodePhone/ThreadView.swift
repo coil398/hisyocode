@@ -13,6 +13,7 @@ struct ThreadView: View {
     @State private var marked: [UInt64]?
     @State private var error: String?
     @State private var draft = ""
+    @State private var sendAttempt: (id: UUID, text: String, selection: [PhotosPickerItem])?
     @State private var sending = false
     @State private var loadingEarlier = false
     @State private var following = true
@@ -197,7 +198,15 @@ struct ThreadView: View {
         parts += photos.map { photo in
             .object(["type": .string("image"), "name": .string("photo.jpg"), "dataBase64": .string(photo.data.base64EncodedString())])
         }
+        let sendId: UUID
+        if let attempt = sendAttempt, attempt.text == text, attempt.selection == selection {
+            sendId = attempt.id
+        } else {
+            sendId = UUID()
+            sendAttempt = (sendId, text, selection)
+        }
         var body = currentTarget.fields
+        body["sendId"] = .string(sendId.uuidString)
         body["parts"] = .array(parts)
         body["now"] = .bool(now)
         body["options"] = .object(turnOptions(model: model, effort: effort))
@@ -206,6 +215,7 @@ struct ThreadView: View {
             defer { sending = false }
             do {
                 _ = try await computer.remote().call(RPCRequest("phone.send", body), as: SendResult.self)
+                sendAttempt = nil
                 if draft == text { draft = "" }
                 if picked == selection {
                     picked = []

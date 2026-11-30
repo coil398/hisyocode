@@ -18,7 +18,7 @@ const listLoading = new Error("スレッド一覧を読み込み中");
 const target = thread => ({ key: thread.key, threadId: thread.threadId });
 const state = {
   connected: false, sidebar: null, detail: null, earlier: [], route: "", target: null,
-  marked: null, timer: null, revision: 0, drafts: new Map(), collapsed: new Set(),
+  marked: null, timer: null, revision: 0, drafts: new Map(), pendingSends: new Map(), collapsed: new Set(),
   online: false, following: true, activitySince: null, renderedQuery: null,
   connectionTimer: null, connectionSince: 0, connectionNotice: 0,
 };
@@ -221,6 +221,7 @@ function showPair() {
   state.target = null;
   state.marked = null;
   state.drafts.clear();
+  state.pendingSends.clear();
   state.collapsed.clear();
   turnOptions.clear();
   state.revision += 1;
@@ -901,7 +902,16 @@ async function send(now) {
   $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
   try {
     const parts = await promptParts(text, files);
-    await rpc("phone.send", { ...fields, parts, options, now });
+    let attempt = state.pendingSends.get(route);
+    if (!attempt || attempt.text !== text || attempt.files.length !== files.length ||
+        !files.every((file, index) => file === attempt.files[index])) {
+      // getRandomValues also works on the LAN HTTP origin used for phone pairing.
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+      attempt = { id, text, files };
+      state.pendingSends.set(route, attempt);
+    }
+    await rpc("phone.send", { ...fields, parts, options, now, sendId: attempt.id });
+    state.pendingSends.delete(route);
     if (state.route === route) {
       if ($("prompt").value === text) $("prompt").value = "";
       if (files.every((file, index) => $("photos").files[index] === file) &&

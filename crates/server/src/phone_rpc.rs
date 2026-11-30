@@ -48,6 +48,7 @@ pub(crate) struct Phone {
     titles: GeneratedTitles,
     queue: VecDeque<Queued>,
     queue_load_failed: bool,
+    recent_sends: VecDeque<(String, Value)>,
     notices: Option<HashMap<String, NoticeState>>,
     snapshots: HashMap<SessionId, TurnSnapshot>,
     web_started: std::collections::HashSet<String>,
@@ -870,6 +871,12 @@ impl Phone {
         live: Option<&ThreadInfo>,
         mut body: Value,
     ) -> Result<Value, String> {
+        let send_id = body.get("sendId").and_then(Value::as_str).map(str::to_owned);
+        if let Some(id) = &send_id {
+            if let Some((_, reply)) = self.recent_sends.iter().find(|(recent, _)| recent == id) {
+                return Ok(reply.clone());
+            }
+        }
         let steer = body.get("now").and_then(Value::as_bool).unwrap_or(false);
         let thread_id = live
             .filter(|row| !row.status.is_exited())
@@ -911,7 +918,7 @@ impl Phone {
             .queue
             .iter()
             .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)));
-        if (steer && !prepare_send_now(backend, live)?) || (!steer && (waiting || earlier)) {
+        let reply = if (steer && !prepare_send_now(backend, live)?) || (!steer && (waiting || earlier)) {
             let id = item.id.clone();
             let pos = if steer { 0 } else { self.queue.len() };
             self.queue.insert(pos, item);
@@ -919,14 +926,22 @@ impl Phone {
                 self.queue.remove(pos);
                 return Err(error);
             }
-            return Ok(json!({ "queued": true, "id": id }));
+            json!({ "queued": true, "id": id })
+        } else {
+            let snapshot = self.snapshot_for_delivery(backend, session, live, steer);
+            let result = deliver(backend, session, live, item, steer);
+            self.record_snapshot(session.id.clone(), snapshot, result.is_ok());
+            result.map_err(|error| error.message)?;
+            self.scanned = None;
+            json!({ "queued": false })
+        };
+        if let Some(id) = send_id {
+            if self.recent_sends.len() == 32 {
+                self.recent_sends.pop_front();
+            }
+            self.recent_sends.push_back((id, reply.clone()));
         }
-        let snapshot = self.snapshot_for_delivery(backend, session, live, steer);
-        let result = deliver(backend, session, live, item, steer);
-        self.record_snapshot(session.id.clone(), snapshot, result.is_ok());
-        result.map_err(|error| error.message)?;
-        self.scanned = None;
-        Ok(json!({ "queued": false }))
+        Ok(reply)
     }
 
     fn edit_queue(
@@ -2238,6 +2253,32 @@ mod tests {
         assert!(saved.0[&second].unread());
         ThreadReads::mark_from_phone(home.path(), second.clone(), Some((704, 9))).unwrap();
         assert!(ThreadReads::load(home.path()).0[&second].unread());
+    }
+
+    #[test]
+    fn retried_send_returns_original_reply_and_delivers_or_enqueues_once() {
+        let home = tempfile::tempdir().unwrap();
+        for queued in [false, true] {
+            let mut row = session();
+            if !queued {
+                row.pending_approvals.clear();
+                row.turns[0].status = TurnStatus::Completed;
+            }
+            let body = json!({
+                "key": ThreadKey::of(&row), "sendId": "same-draft",
+                "parts": [{"type": "text", "text": "次のタスク"}]
+            });
+            let mut backend = MemoryBackend::new();
+            backend.insert_session(row);
+            let mut backend = Loopback::new(backend);
+            let mut phone = Phone::default();
+            let first = call(&mut phone, &mut backend, home.path(), "phone.send", body.clone()).body.unwrap();
+            let retry = call(&mut phone, &mut backend, home.path(), "phone.send", body).body.unwrap();
+            assert_eq!(first["queued"], queued);
+            assert_eq!(retry, first);
+            assert_eq!(phone.queue.len(), usize::from(queued));
+            assert_eq!(backend.backend.recorded_sends().len(), usize::from(!queued));
+        }
     }
 
     #[test]
