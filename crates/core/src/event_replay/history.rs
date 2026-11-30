@@ -522,7 +522,10 @@ impl History {
                 .flatten()
             {
                 if let Some(update) = turn.tool_updates.get(&index) {
-                    tool_updates.insert(items.len(), *update);
+                    tool_updates.insert(items.len(), crate::session::ToolUpdate {
+                        order: update.order, finished: update.finished, operation: update.operation,
+                        outcome: update.outcome, output: None,
+                    });
                 }
                 items.push(tool_preview(&turn.items[index]));
             }

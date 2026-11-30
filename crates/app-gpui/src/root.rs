@@ -1390,7 +1390,8 @@ impl RootView {
                 self.save_compact_threshold(self.refresh.frame.features.auto_compact_threshold.saturating_add(1))
             }
             "thread.rollback" => self.rollback_thread(),
-            "thread.export" => self.export_thread(),
+            "thread.export" => self.export_thread(false),
+            "thread.exportMessages" => self.export_thread(true),
             "thread.fork" => self.fork_thread(),
             "thread.compact" => self.compact_thread(),
             "pr.review" => self.review_pull_request(),

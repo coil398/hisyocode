@@ -1107,7 +1107,7 @@ fn command_status_in_turn(item: &TurnItem, turn_status: &TurnStatus) -> Option<C
     })
 }
 
-fn tool_status_in_turn(turn: &Turn, index: usize) -> Option<CommandStatus> {
+pub(super) fn tool_status_in_turn(turn: &Turn, index: usize) -> Option<CommandStatus> {
     use hisyocode_core::agent::ItemOutcome;
     command_status_in_turn(&turn.items[index], &turn.status).or_else(|| {
         match turn.tool_updates.get(&index)?.outcome? {
@@ -1440,7 +1440,7 @@ fn command_text(command: &str, exit_code: Option<i32>, output: &Option<String>, 
 }
 
 
-fn file_change_text(path: &Path, additions: Option<u32>, deletions: Option<u32>) -> String {
+pub(super) fn file_change_text(path: &Path, additions: Option<u32>, deletions: Option<u32>) -> String {
     let mut text = path.display().to_string();
     if let Some(additions) = additions {
         text.push_str(&format!(" +{additions}"));

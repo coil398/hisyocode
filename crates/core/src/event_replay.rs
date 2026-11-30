@@ -16,7 +16,7 @@ use crate::agent::{
 use crate::events::{self, events_dir, log_path};
 use crate::session::{CommandEnd, 
     AgentKind, ApprovalKind, ApprovalRequest, ModelSelection, Session, SessionId,
-    Timestamp, TokenUsage, ToolOperation, ToolUpdate, Turn, TurnItem, TurnStatus,
+    Timestamp, TokenUsage, ToolOperation, Turn, TurnItem, TurnStatus,
 };
 
 /// 1 ファイルの上限。超えたら古い行から落とす。
@@ -1204,17 +1204,20 @@ fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
         turn.items.push(new_item(kind, text, phase, exit_code, outcome));
     }
     if crate::tool_view::is_tool(&turn.items[slot]) {
-        let operation = match kind {
+        let update = turn.tool_updates.entry(slot).or_default();
+        update.operation = match kind {
             ItemKind::FileRead => Some(ToolOperation::Read),
             ItemKind::Command | ItemKind::FileChange => None,
-            _ => turn.tool_updates.get(&slot).and_then(|update| update.operation),
+            _ => update.operation,
         };
-        turn.tool_updates.insert(slot, ToolUpdate {
-            order: index,
-            finished: phase == ItemPhase::Completed || outcome.is_some(),
-            operation,
-            outcome,
-        });
+        update.order = index;
+        update.finished = phase == ItemPhase::Completed || outcome.is_some();
+        update.outcome = outcome;
+        if !matches!(&turn.items[slot], TurnItem::Command { .. }) && !text.is_empty()
+            && matches!(kind, ItemKind::Other { name } if name == "tool_result")
+        {
+            update.output = Some(text.to_owned());
+        }
     }
 }
 
@@ -1458,9 +1461,7 @@ fn apply_delta_content(turn: &mut Turn, slot: usize, stream: DeltaStream, text: 
         turn.items.push(item);
     }
     if stream == DeltaStream::CommandOutput {
-        let update = turn.tool_updates.entry(slot).or_insert(ToolUpdate {
-            order: index, finished: false, operation: None, outcome: None,
-        });
+        let update = turn.tool_updates.entry(slot).or_default();
         if !update.finished {
             update.order = index;
         }
