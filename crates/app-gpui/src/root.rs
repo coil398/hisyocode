@@ -13,11 +13,12 @@ use gpui::{ExternalPaths,
 use hisyocode_core::queue::{QueueItem, QueueStore, ThreadState};
 use hisyocode_core::session::{AgentKind, ErrorClass, Session, TurnItem, TurnStatus};
 use hisyocode_core::agent::{parse_slash, ApprovalDecision, ApprovalKind, ApprovalRequest, Capabilities, ProviderId, SessionStatus, SlashCommand, SlashOp, StartParams, ThreadId, ThreadInfo, TurnOptions};
+use hisyocode_core::agent::delegate;
 use hisyocode_core::agent::location::Location;
 use hisyocode_core::links::{self, Remote};
 use hisyocode_core::model_catalog::{self, ModelCatalog};
 use hisyocode_core::model_prefs::{self, ModelPrefs};
-use hisyocode_core::terminal::{ShellChoice, Terminal};
+use hisyocode_core::terminal::{ProjectDirectory, ShellChoice, Terminal};
 use hisyocode_core::threads::{self, ThreadKey};
 use hisyocode_core::usage_history::{ThreadBreakdown, Totals};
 use hisyocode_core::ui_prefs::ThreadInfoItem;
@@ -428,6 +429,7 @@ pub struct RootView {
     manual_job_busy: bool,
     selection_revision: u64,
     pending_merge_cwd: Option<std::path::PathBuf>,
+    pending_child_worktree: Option<ProjectDirectory>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
     recent_sent_prompts: BTreeMap<ThreadKey, AcceptedPrompt>,
     pending_prompts: BTreeMap<ThreadKey, Vec<PendingPrompt>>,
@@ -732,6 +734,7 @@ impl RootView {
             manual_job_busy: false,
             selection_revision: 0,
             pending_merge_cwd: None,
+            pending_child_worktree: None,
             sending_threads: BTreeMap::new(),
             recent_sent_prompts: BTreeMap::new(),
             pending_prompts: BTreeMap::new(),
@@ -1199,6 +1202,7 @@ impl RootView {
                     self.composer_menu = None;
                     self.fill.cards_for = None;
                     self.pending_confirm = None;
+                    self.pending_child_worktree = None;
                 }
                 self.palette.begin(command == "palette.searchThreads");
                 self.last_error = None;
@@ -1214,6 +1218,7 @@ impl RootView {
                     return Ok(());
                 }
                 if self.pending_confirm.take().is_some() {
+                    self.pending_child_worktree = None;
                     self.focus = Focus::Composer;
                     return Ok(());
                 }
@@ -1622,6 +1627,7 @@ impl RootView {
         self.palette.close();
         self.composer_menu = None;
         self.pending_confirm = None;
+        self.pending_child_worktree = None;
         self.settings.refresh_ips();
         self.settings.data_generation += 1;
         self.settings.open = true;
@@ -1705,6 +1711,7 @@ impl RootView {
         self.palette.close();
         self.settings.open = false;
         self.pending_confirm = None;
+        self.pending_child_worktree = None;
     }
 
     fn close_thread_info(&mut self) {
@@ -2189,6 +2196,62 @@ impl RootView {
         }, |root, text| {
             if !root.desktop_services { root.live.refresh(); }
             root.fill.note(text);
+            Ok(())
+        })
+    }
+
+    fn child_worktree_project(&self, session: &Session) -> Option<ProjectDirectory> {
+        let parent_id = session.parent.as_ref()?;
+        let project = ProjectDirectory::new(session.cwd.as_ref()?, self.live.session_location(session)).ok()?;
+        if !delegate::is_child_worktree_path(&project.cwd) {
+            return None;
+        }
+        let inherits_parent_cwd = self.list.sessions.iter().find(|parent| parent.id == *parent_id)
+            .and_then(|parent| ProjectDirectory::new(parent.cwd.as_ref()?, self.live.session_location(parent)).ok())
+            .is_some_and(|parent| project == parent);
+        (!inherits_parent_cwd).then_some(project)
+    }
+
+    fn child_worktree_in_use(supervisor: &hisyocode_core::agent::Supervisor, project: &ProjectDirectory) -> bool {
+        supervisor.list().into_iter().any(|thread| {
+            matches!(thread.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+                && supervisor.start_meta(&thread.thread_id).is_some_and(|(_, params, _)| {
+                    ProjectDirectory::new(&params.cwd, params.location).is_ok_and(|working| {
+                        working.location == project.location && working.cwd.starts_with(&project.cwd)
+                    })
+                })
+        })
+    }
+
+    fn inspect_child_worktree(&mut self, project: ProjectDirectory) -> Result<(), String> {
+        let supervisor = self.live.supervisor_handle().ok_or("worktree の状態を確認できない")?;
+        self.manual_command("worktree.inspect", move || {
+            let status = delegate::child_worktree_status(&project).map_err(|error| {
+                hisyocode_core::dlog::err("delegate.worktree.inspect", &format!("{} {error}", project.cwd.display()));
+            });
+            let path = project.cwd.display();
+            let (detail, can_remove) = match status {
+                Ok(Some(status)) => {
+                    let branch = status.branch.as_deref().unwrap_or("detached HEAD");
+                    let changed = if status.dirty { "未コミットのファイルあり" } else { "変更なし" };
+                    let in_use = Self::child_worktree_in_use(&supervisor, &project);
+                    let busy = if in_use { "\nエージェントが作業中" } else { "" };
+                    (format!("{path}\nブランチ {branch}\n{changed}{busy}"), !status.dirty && !in_use)
+                }
+                Ok(None) => (format!("{path}\nフォルダが見つからない"), false),
+                Err(()) => (format!("{path}\n状態を確認できない"), false),
+            };
+            Ok((can_remove.then_some(project), detail))
+        }, |root, (target, detail)| {
+            root.pending_confirm = Some(PendingConfirm {
+                command: if target.is_some() { "worktree.remove" } else { "worktree.inspect" }.into(),
+                title: "worktree".into(),
+                detail,
+                thread_keys: Vec::new(),
+            });
+            root.pending_child_worktree = target;
+            root.project_git.picker = false;
+            root.palette.close();
             Ok(())
         })
     }
@@ -4938,6 +5001,24 @@ impl RootView {
         let Some(pending) = self.pending_confirm.take() else {
             return Err("確認するものがない".into());
         };
+        let worktree = self.pending_child_worktree.take();
+        if pending.command == "worktree.inspect" {
+            return Ok(());
+        }
+        if pending.command == "worktree.remove" {
+            let project = worktree.ok_or("worktree が見つからない")?;
+            let supervisor = self.live.supervisor_handle().ok_or("worktree を削除できない")?;
+            return self.serial_command("worktree.remove", move || {
+                if Self::child_worktree_in_use(&supervisor, &project) {
+                    return Err("エージェントが作業中".into());
+                }
+                delegate::remove_child_worktree(&project)
+            }, |root, result| {
+                result?;
+                root.fill.note("worktree を削除した");
+                Ok(())
+            });
+        }
         if pending.command == "github.rerun" {
             return self.confirm_github_rerun();
         }
@@ -6350,6 +6431,7 @@ impl RootView {
         let can_interrupt = (self.file_view().is_some() || self.progress_turn().is_none())
             && live.is_some_and(|info| info.status == hisyocode_core::agent::SessionStatus::Running);
         let can_stop = live.is_some_and(|info| !info.status.is_exited());
+        let worktree = if remote.is_none() { session.and_then(|session| self.child_worktree_project(session)) } else { None };
         div()
             .id("detail-header")
             .debug_selector(|| "detail-header".into())
@@ -6388,6 +6470,13 @@ impl RootView {
                     .child(div().id("thread-header-controls").flex().items_center().gap_1().min_w_0()
                         .overflow_x_scroll()
                         .when(session.is_some(), |controls| controls.child(self.render_find_button(cx)))
+                        .when_some(worktree, |controls, project| controls.child(
+                            icon_button("child-worktree", Icon::Folder, "worktree", ButtonVariant::Ghost, false, true, theme)
+                                .debug_selector(|| "child-worktree".into())
+                                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.last_error = root.inspect_child_worktree(project.clone()).err();
+                                    cx.notify();
+                                }))))
                         .child(self.render_terminal_toggle(cx))
                         .child(self.render_right_panel_toggle(cx))
                         .when(can_interrupt || can_stop, |controls| controls.child(
@@ -8255,13 +8344,13 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-no".into())
-                                    .child(SharedString::from("キャンセル"))
+                                    .child(if pending.command == "worktree.inspect" { "閉じる" } else { "キャンセル" })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("palette.close");
                                         cx.notify();
                                     })),
                                 )
-                                .child(
+                                .when(pending.command != "worktree.inspect", |row| row.child(
                                     crate::ui::button_shell(
                                         "confirm-yes",
                                         yes_variant,
@@ -8270,12 +8359,12 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-yes".into())
-                                    .child(SharedString::from("実行"))
+                                    .child(if pending.command == "worktree.remove" { "削除" } else { "実行" })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
                                         cx.notify();
                                     })),
-                                )
+                                ))
                         }),
                 )
         } else {
@@ -11563,6 +11652,44 @@ mod tests {
         root.select_key(&child);
         assert_eq!(root.visible_sidebar_keys(), [parent, child]);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn child_worktree_header_shows_missing_path_without_delete(cx: &mut gpui::TestAppContext) {
+        let unique = temp_home("child-worktree");
+        let path = hisyocode_core::sys::home_dir().join(".hisyocode").join("worktrees")
+            .join(unique.file_name().unwrap()).join("child");
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut child = session("h-child", "子の作業", TurnStatus::Completed);
+            child.parent = Some(hisyocode_core::session::SessionId("h-parent".into()));
+            child.cwd = Some(path.clone());
+            let mut inherited = child.clone();
+            inherited.id.0 = "h-inherited".into();
+            inherited.parent = Some(child.id.clone());
+            let mut root = RootView::with_sessions(vec![child, inherited]);
+            root.fill.prefs.thread_info.visible = false;
+            root.list.select(0);
+            root
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let button = cx.debug_bounds("child-worktree").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| {
+            let pending = root.pending_confirm.as_ref().unwrap();
+            assert_eq!(pending.detail, format!("{}\nフォルダが見つからない", path.display()));
+            assert!(root.pending_child_worktree.is_none());
+        });
+        assert!(cx.debug_bounds("confirm-yes").is_none());
+        let close = cx.debug_bounds("confirm-no").unwrap().center();
+        cx.simulate_click(close, gpui::Modifiers::default());
+        view.update(cx, |root, _| {
+            assert!(root.pending_confirm.is_none());
+            root.select_key(&ThreadKey("codex/h-inherited".into()));
+            let selected = root.transcript_session().unwrap();
+            assert_eq!(selected.id.0, "h-inherited");
+            assert!(root.child_worktree_project(selected).is_none());
+        });
     }
 
     pub(super) fn temp_home(name: &str) -> std::path::PathBuf {
