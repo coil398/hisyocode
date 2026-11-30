@@ -1282,6 +1282,7 @@ mod tests {
             ],
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             usage: None,
             reported_usage: Vec::new(),
             checkpoint: None,
