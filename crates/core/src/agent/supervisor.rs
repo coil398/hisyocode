@@ -417,6 +417,26 @@ impl Supervisor {
         self.running(thread_id)?.compact()
     }
 
+    pub fn compact_automatically(
+        &self, thread_id: &ThreadId, used_percent: f64, threshold_percent: u8,
+    ) -> Result<bool, AgentError> {
+        let (provider, live) = {
+            let guard = self.lock();
+            let session = find(&guard.sessions, thread_id).ok_or_else(|| AgentError::NotFound {
+                what: thread_id.0.clone(),
+            })?;
+            if session.status != SessionStatus::Idle {
+                return Ok(false);
+            }
+            (session.provider.clone(), Arc::clone(&session.live))
+        };
+        live.compact()?;
+        deliver(&self.inner, thread_id, &provider, AgentEvent::AutoCompactionStarted {
+            used_percent, threshold_percent,
+        });
+        Ok(true)
+    }
+
     /// Returns the event cursor when compaction started. Start errors appear in the transcript.
     pub fn compact_after_cache_expiry(
         &self, thread_id: &ThreadId, idle_cutoff_ms: u64,

@@ -4267,7 +4267,13 @@ impl RootView {
 
     fn toggle_feature(&mut self, which: &str) -> Result<(), String> {
         let home = hisyocode_core::sys::home_dir();
-        hisyocode_core::settings_layers::toggle(&home, self.active_cwd().as_deref(), which)?;
+        let cwd = self.active_cwd();
+        let cwd = if which == "compact" {
+            self.settings_project_path().or(cwd)
+        } else {
+            cwd
+        };
+        hisyocode_core::settings_layers::toggle(&home, cwd.as_deref(), which)?;
         Ok(())
     }
 
@@ -4288,11 +4294,15 @@ impl RootView {
         if self.composer_remote().is_some() {
             return None;
         }
+        Self::local_settings_path(path, &self.composer_location())
+    }
+
+    fn local_settings_path(path: &std::path::Path, location: &Location) -> Option<std::path::PathBuf> {
         if cfg!(windows) {
-            if let Location::Wsl { distro } = self.composer_location() {
+            if let Location::Wsl { distro } = location {
                 let raw = path.to_string_lossy();
                 if raw.starts_with('/') && !raw.starts_with("//") {
-                    return hisyocode_core::agent::location::windows_view(&raw, &distro)
+                    return hisyocode_core::agent::location::windows_view(&raw, distro)
                         .ok().map(Into::into);
                 }
             }
@@ -5074,46 +5084,39 @@ impl RootView {
         })
     }
 
-    fn auto_compact_targets(&mut self, features: hisyocode_core::extra::Features) -> Vec<(String, ThreadId)> {
-        if !features.auto_compact {
-            self.auto_compacted.clear();
-            return Vec::new();
-        }
-        let threshold = features.auto_compact_threshold;
+    fn auto_compact_project(session: &Session, thread: &ThreadInfo) -> Option<std::path::PathBuf> {
+        session.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty())
+            .and_then(|cwd| Self::local_settings_path(cwd, &thread.location))
+    }
+
+    fn auto_compact_targets(
+        &mut self,
+        projects: &BTreeMap<Option<std::path::PathBuf>, bool>,
+        threshold: u8,
+    ) -> Vec<(ThreadId, f64)> {
         let mut targets = Vec::new();
         for session in &self.list.sessions {
-            let already = self.auto_compacted.contains(&session.id.0);
-            let (used, max) = match &session.context {
-                Some(ctx) => (ctx.used, ctx.max),
-                None => continue,
-            };
-            if hisyocode_core::extra::should_auto_compact(true, threshold, used, max, already) {
-                if let Some(thread) = self.live.thread_info(&session.id.0).filter(|thread| {
-                    thread.status == hisyocode_core::agent::SessionStatus::Idle
-                        && !self.thread_send_pending(&ThreadKey::of(session))
-                }) {
-                    targets.push((session.id.0.clone(), thread.thread_id.clone()));
-                }
-            } else if !already {
+            let Some(context) = &session.context else { continue };
+            let Some(thread) = self.live.thread_info(&session.id.0) else { continue };
+            let Some(&enabled) = projects.get(&Self::auto_compact_project(session, thread)) else {
                 continue;
-            } else if !hisyocode_core::extra::should_auto_compact(true, threshold, used, max, false) {
-                self.auto_compacted.remove(&session.id.0);
+            };
+            if !hisyocode_core::extra::should_auto_compact(enabled, threshold, context.used, context.max, false) {
+                self.auto_compacted.remove(&thread.thread_id.0);
+            } else if thread.status == SessionStatus::Idle
+                && !self.auto_compacted.contains(&thread.thread_id.0)
+                && !self.thread_send_pending(&ThreadKey::of(session))
+            {
+                if let Some(percent) = hisyocode_core::usage::used_percentage(context.used, context.max) {
+                    targets.push((thread.thread_id.clone(), percent));
+                }
             }
         }
         targets
     }
 
-    pub fn maybe_auto_compact(&mut self) {
-        for (session_id, thread_id) in self.auto_compact_targets(self.resolved_features()) {
-            if self.live.compact_thread(&thread_id).is_ok() {
-                self.did_auto_compact(session_id);
-            }
-        }
-    }
-
-    fn did_auto_compact(&mut self, session_id: String) {
-        self.auto_compacted.insert(session_id);
-        let text = "自動で圧縮した".to_string();
+    fn did_auto_compact(&mut self) {
+        let text = "自動圧縮を開始".to_string();
         self.last_compact = Some(text.clone());
         self.fill.note(text);
     }

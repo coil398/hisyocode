@@ -867,6 +867,14 @@ impl RootView {
             .clone()
             .unwrap_or_else(hisyocode_core::sys::home_dir);
         let cwd = self.active_cwd();
+        let compact_cwd = self.settings_project_path();
+        let compact_projects: BTreeSet<_> = self.list.sessions.iter()
+            .filter(|session| session.context.is_some())
+            .filter_map(|session| {
+                let thread = self.live.thread_info(&session.id.0)?;
+                (!thread.status.is_exited()).then(|| Self::auto_compact_project(session, thread))
+            })
+            .collect();
         let comment_cwd = self
             .list
             .selected_session()
@@ -883,14 +891,27 @@ impl RootView {
         let writes = self.state_writer.as_ref().map(StateWriter::file_revision);
         let saved = self.state_writer.as_ref().and_then(StateWriter::after_pending_files);
         cx.spawn(async move |this, cx| {
-            let mut frame = cx
+            let (mut frame, compact_projects) = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(saved) = saved {
                         let _ = saved.recv();
                     }
                     let _span = hisyocode_core::dlog::slow("settings.refresh");
-                    let resolved = settings_layers::resolve_in(&home, cwd.as_deref());
+                    let mut resolved = settings_layers::resolve_in(&home, cwd.as_deref());
+                    let compact_projects: BTreeMap<_, _> = compact_projects.into_iter()
+                        .map(|project| {
+                            let enabled = if project == cwd {
+                                resolved.auto_compact.value
+                            } else {
+                                settings_layers::resolve_in(&home, project.as_deref()).auto_compact.value
+                            };
+                            (project, enabled)
+                        })
+                        .collect();
+                    if let Some(path) = compact_cwd.as_deref().filter(|path| Some(*path) != cwd.as_deref()) {
+                        resolved.auto_compact = settings_layers::resolve_in(&home, Some(path)).auto_compact;
+                    }
                     let mut features = extra::get_in(&home);
                     resolved.apply_to(&mut features);
                     let projects = project_meta::load(&home);
@@ -910,7 +931,7 @@ impl RootView {
                         });
                         crate::settings::PanelData::load(&home, request, prefs.clone(), summary, qr, history_files)
                     });
-                    FrameData {
+                    (FrameData {
                         features,
                         resolved: Some(resolved),
                         projects,
@@ -920,13 +941,16 @@ impl RootView {
                         settings,
                         model_prefs,
                         default_permission: Some(default_permission),
-                    }
+                    }, compact_projects)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
                 root.refresh.frame_busy = false;
-                if root.selection_revision != selection_revision
-                    || root.state_writer.as_ref().map(StateWriter::file_revision) != writes {
+                if root.state_writer.as_ref().map(StateWriter::file_revision) != writes {
+                    return;
+                }
+                root.auto_compact_background(&compact_projects, frame.features.auto_compact_threshold, cx);
+                if root.selection_revision != selection_revision {
                     return;
                 }
                 if root.refresh.project_revision != project_revision {
@@ -951,7 +975,6 @@ impl RootView {
                 root.live
                     .enable_os_notify(features.notify && root.term_base.is_some());
                 root.refresh_suggestions();
-                root.auto_compact_background(cx);
                 cx.notify();
             });
         })
@@ -1498,34 +1521,36 @@ impl RootView {
         .detach();
     }
 
-    fn auto_compact_background(&mut self, cx: &mut Context<Self>) {
-        if !self.refresh.frame.features.auto_compact {
-            self.auto_compacted.clear();
-            return;
-        }
-        let targets = self.auto_compact_targets(self.refresh.frame.features.clone());
+    fn auto_compact_background(
+        &mut self, projects: &BTreeMap<Option<PathBuf>, bool>, threshold: u8, cx: &mut Context<Self>,
+    ) {
+        let Some(supervisor) = self.live.supervisor_handle() else { return };
+        let threshold = extra::clamp_compact_threshold(threshold);
+        let targets = self.auto_compact_targets(projects, threshold);
         if targets.is_empty() {
             return;
         }
         self.auto_compacted
-            .extend(targets.iter().map(|(id, _)| id.clone()));
-        let client = self.live.client();
+            .extend(targets.iter().map(|(id, _)| id.0.clone()));
         cx.spawn(async move |this, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move {
                     targets
                         .into_iter()
-                        .map(|(id, thread)| (id, client.compact(&thread)))
+                        .map(|(id, percent)| (supervisor.compact_automatically(&id, percent, threshold), id))
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                for (id, result) in results {
-                    if result.is_ok() {
-                        root.did_auto_compact(id);
+                for (result, id) in results {
+                    if matches!(result, Ok(true)) {
+                        root.did_auto_compact();
                     } else {
-                        root.auto_compacted.remove(&id);
+                        root.auto_compacted.remove(&id.0);
+                        if let Err(error) = result {
+                            hisyocode_core::dlog::err("thread.auto_compact", &format!("thread={} {error}", id.0));
+                        }
                     }
                 }
                 cx.notify();
@@ -2364,6 +2389,100 @@ mod owned_watch_tests {
     use hisyocode_core::event_replay::{self, MetaHint};
     use std::io::Write;
     use std::time::Duration;
+
+    #[gpui::test]
+    fn auto_compact_uses_each_project_and_reopens_at_the_same_position(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::{FakeRule, FakeScript, StartParams, TurnOutcome};
+        use hisyocode_core::session::{ContextWindow, PermissionMode, TurnItem};
+
+        let home = tempfile::tempdir().unwrap();
+        let on = home.path().join("on");
+        let off = home.path().join("off");
+        for (cwd, enabled) in [(&on, true), (&off, false)] {
+            settings_layers::save_patch(&settings_layers::project_path(cwd), &settings_layers::LayerPatch {
+                auto_compact: Some(enabled),
+                ..Default::default()
+            }).unwrap();
+        }
+        let mut script = FakeScript::new("native-auto-compact");
+        script.after_start = vec![
+            AgentEvent::TurnStarted { turn_id: "before".into() },
+            AgentEvent::Item {
+                turn_id: "before".into(), item_id: "answer".into(), phase: ItemPhase::Completed,
+                kind: ItemKind::AgentMessage, text: "圧縮前の返事".into(), exit_code: None, outcome: None,
+            },
+            AgentEvent::ContextWindow { context: ContextWindow {
+                used: 90_500, max: Some(100_000), auto_compact_threshold: None,
+            }},
+            AgentEvent::TurnCompleted { turn_id: "before".into(), outcome: TurnOutcome::Completed },
+        ];
+        script.rules.push(FakeRule {
+            text: "次のターン".into(),
+            events: vec![AgentEvent::TurnCompleted { turn_id: "send".into(), outcome: TurnOutcome::Completed }],
+        });
+        let mut root = RootView::new();
+        root.refresh.home = Some(home.path().to_owned());
+        root.live = LivePanel::fake(script);
+        let supervisor = root.live.supervisor_handle().unwrap();
+        event_replay::persist_supervised(home.path().to_owned(), &supervisor);
+        let start = |cwd| supervisor.start(&ProviderId("fake".into()), StartParams {
+            cwd, additional_folders: Vec::new(), model: None,
+            permission_mode: PermissionMode::Supervised, initial_prompt: None, resume_native_id: None,
+            fork_from_native_id: None, effort: None, location: Location::Native,
+        }).unwrap();
+        let enabled = start(on);
+        let disabled = start(off);
+        root.live.refresh();
+        root.list = SessionList::new([&enabled, &disabled].into_iter().map(|thread| {
+            session_list::load_thread(home.path(), &thread.0, None).unwrap()
+        }).collect());
+        let view = cx.new(|_| root);
+        view.update(cx, |root, cx| {
+            let on = ThreadKey::of(&root.list.sessions[0]);
+            let off = ThreadKey::of(&root.list.sessions[1]);
+            root.select_key(&on);
+            root.refresh_frame(cx);
+            root.select_key(&off);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |root, _| assert!(root.auto_compacted.contains(&enabled.0)));
+
+        for (index, selected_setting) in [(1, false), (0, true)] {
+            view.update(cx, |root, cx| {
+                let key = ThreadKey::of(&root.list.sessions[index]);
+                root.select_key(&key);
+                root.refresh_frame(cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |root, _| {
+                assert_eq!(root.refresh.frame.features.auto_compact, selected_setting);
+                assert!(root.auto_compacted.contains(&enabled.0));
+                assert!(!root.auto_compacted.contains(&disabled.0));
+            });
+        }
+        let (tx, rx) = mpsc::channel();
+        supervisor.subscribe(Arc::new(move |record| {
+            if matches!(&record.event, AgentEvent::TurnCompleted { turn_id, .. } if turn_id == "send") {
+                let _ = tx.send(());
+            }
+        }));
+        supervisor.send(&enabled, "次のターン").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let reopened = session_list::load_thread(home.path(), &enabled.0, None).unwrap();
+        assert_eq!(reopened.turns.len(), 2);
+        assert!(matches!(&reopened.turns[0].items[..],
+            [TurnItem::AssistantMessage { text: before }, TurnItem::Notice { text }]
+                if before == "圧縮前の返事" && text == "自動圧縮を開始（使用率 90.5%・設定 80%）"));
+        let rows = session_list::transcript_rows(&reopened, false, None, None);
+        assert_eq!(rows, [
+            session_list::TranscriptRow::Item(0, 0),
+            session_list::TranscriptRow::Item(0, 1),
+            session_list::TranscriptRow::Item(1, 0),
+        ]);
+        let off = session_list::load_thread(home.path(), &disabled.0, None).unwrap();
+        assert!(matches!(&off.turns[0].items[..], [TurnItem::AssistantMessage { .. }]));
+    }
 
     #[gpui::test]
     fn composer_send_to_first_bubble(cx: &mut gpui::TestAppContext) {

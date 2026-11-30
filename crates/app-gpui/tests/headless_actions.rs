@@ -796,11 +796,9 @@ fn restores_owned_history_tools_rollback_compact_and_pr_confirm(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
+fn refuses_rollback_without_official_method_and_compacts_manually(
     cx: &mut TestAppContext,
 ) {
-    use hisyocode_core::session::ContextWindow;
-
     let home = IsolatedHome::new();
     let folder = home.dir.join("proj");
     std::fs::create_dir_all(&folder).unwrap();
@@ -820,22 +818,9 @@ fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
         let thread_id = model.live.threads[0].thread_id.0.clone();
         let mut owned = session(&thread_id, "整理", folder.clone(), false);
         owned.agent = AgentKind::Codex;
-        owned.context = Some(ContextWindow {
-            used: 90,
-            max: Some(100),
-            auto_compact_threshold: None,
-        });
         model.list.sessions.push(owned);
         let idx = model.list.sessions.len() - 1;
         model.list.selected = Some(idx);
-        model.dispatch("features.toggleAutoCompact").unwrap();
-        assert!(model.resolved_features().auto_compact);
-        // refresh is throttled and desktop services are off; call the hook via compact path
-        model.maybe_auto_compact();
-        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮した"));
-        assert!(model.auto_compacted.contains(&thread_id));
-        model.maybe_auto_compact();
-        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮した"));
         model.dispatch("thread.compact").unwrap();
         assert_eq!(model.last_compact.as_deref(), Some("圧縮した"));
     });

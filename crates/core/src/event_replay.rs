@@ -570,7 +570,7 @@ impl ReplayState {
             }
             AgentEvent::Item { turn_id, kind: ItemKind::HookContext { event }, .. } =>
                 self.hook_target(turn_id, event),
-            AgentEvent::CacheCompactionStarted => last(),
+            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => last(),
             AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
                 self.turn_index.get(id).copied()
@@ -1017,10 +1017,15 @@ impl ReplayState {
                     *context = compacted.clone();
                 }
             }
-            AgentEvent::CacheCompactionStarted => {
-                *cache_compacting = true;
+            AgentEvent::AutoCompactionStarted { .. } | AgentEvent::CacheCompactionStarted => {
+                let kind = if matches!(ev.event, AgentEvent::CacheCompactionStarted) {
+                    *cache_compacting = true;
+                    "cache-compact"
+                } else {
+                    "auto-compact"
+                };
                 let pos = turns.len().checked_sub(1).unwrap_or_else(|| {
-                    let id = format!("cache-compact-{}", ev.seq);
+                    let id = format!("{kind}-{}", ev.seq);
                     let pos = ensure_turn(turns, turn_index, &id, ev.at_ms);
                     turns[pos].status = TurnStatus::Completed;
                     pos
@@ -1235,6 +1240,9 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
         }
         AgentEvent::Item { kind: ItemKind::HookContext { event }, text, .. } =>
             TurnItem::HookContext(crate::session::HookContext { event: event.clone(), text: text.clone() }),
+        AgentEvent::AutoCompactionStarted { used_percent, threshold_percent } => TurnItem::Notice {
+            text: format!("自動圧縮を開始（使用率 {used_percent:.1}%・設定 {threshold_percent}%）"),
+        },
         AgentEvent::CacheCompactionStarted => TurnItem::Notice { text: "送信前に圧縮".into() },
         AgentEvent::Subagent { id, title, status, summary, .. } => TurnItem::ProviderSubagent(Report {
             id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),
