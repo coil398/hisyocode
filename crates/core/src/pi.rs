@@ -1,7 +1,6 @@
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -199,38 +198,39 @@ fn spawn(home: &Path, path: &OsStr, args: &[String]) -> Result<String, String> {
         .env("PATH", path)
         .env("HISYOCODE_HOME", home)
         .env("PI_NO_UPDATE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        .stdin(Stdio::null());
+    run_pi(&mut cmd, Duration::from_secs(180))
+}
+
+fn run_pi(cmd: &mut std::process::Command, timeout: Duration) -> Result<String, String> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let out = std::thread::spawn(move || std::io::read_to_string(stdout));
+    let err = std::thread::spawn(move || std::io::read_to_string(stderr));
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(st)) => {
-                let mut out = String::new();
-                if let Some(mut o) = child.stdout.take() {
-                    let _ = o.read_to_string(&mut out);
-                }
-                let mut err = String::new();
-                if let Some(mut e) = child.stderr.take() {
-                    let _ = e.read_to_string(&mut err);
-                }
-                let text = out.trim().to_string();
-                if !text.is_empty() {
-                    return Ok(text);
-                }
-                if st.success() {
-                    return Err("pi が空を返した".into());
-                }
-                return Err(err.trim().to_string());
-            }
-            Ok(None) if start.elapsed() > Duration::from_secs(180) => {
-                let _ = child.kill();
-                return Err("pi が長い".into());
-            }
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() >= timeout => break Err("pi が長い".into()),
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e.to_string()),
+            Err(error) => break Err(error.to_string()),
         }
+    };
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let stdout = out.join().expect("pi stdout reader");
+    let stderr = err.join().expect("pi stderr reader");
+    let status = status?;
+    let stdout = stdout.map_err(|e| e.to_string())?;
+    if !stdout.trim().is_empty() {
+        Ok(stdout.trim().to_owned())
+    } else if status.success() {
+        Err("pi が空を返した".into())
+    } else {
+        Err(stderr.map_err(|e| e.to_string())?.trim().to_owned())
     }
 }
 
@@ -320,6 +320,14 @@ fn which(bin: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_both_full_pipes_before_pi_exits() {
+        let mut pi = crate::sys::cmd("python3");
+        pi.args(["-c", "import sys; sys.stderr.write('e' * 1048576); sys.stdout.write('a' * 1048576)"]);
+        assert_eq!(run_pi(&mut pi, Duration::from_secs(10)).unwrap(), "a".repeat(1048576));
+    }
 
     #[test]
     fn secretary_pi_passes_explicit_skill_file_arguments() {
