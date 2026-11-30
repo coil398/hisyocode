@@ -336,15 +336,26 @@ pub fn install_kind(home: &Path, spec: &Spec, kind: Kind) -> Result<Status, Stri
 
 /// ホスト登録を外し、書いたファイルを消す。
 pub fn remove(home: &Path) -> Result<Status, String> {
+    remove_with(home, apply_enabled(), disable)
+}
+
+fn remove_with(home: &Path, apply: bool, disable: impl FnOnce(Kind, &Path) -> Result<(), String>) -> Result<Status, String> {
     let state = load_state(home);
-    if let (Some(kind), Some(path)) = (state.kind, state.path.clone()) {
-        if apply_enabled() && state.applied {
-            let _ = disable(kind, &path);
+    if let (Some(kind), Some(path)) = (state.kind, state.path) {
+        if apply && state.applied && path.try_exists().map_err(|e| e.to_string())? {
+            disable(kind, &path)?;
         }
-        let _ = fs::remove_file(&path);
+        remove_if_present(&path)?;
     }
-    let _ = fs::remove_file(state_path(home));
+    remove_if_present(&state_path(home))?;
     Ok(Status::unregistered())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.map_err(|e| e.to_string()),
+    }
 }
 
 fn enable(kind: Kind, path: &Path) -> Result<(), String> {
@@ -502,6 +513,24 @@ mod tests {
         assert_eq!(detect_with(Os::Linux, false, true), Some(Kind::SystemdUser));
         assert_eq!(detect_with(Os::Linux, true, true), Some(Kind::WslSystemd));
         assert_eq!(detect_with(Os::Linux, true, false), None);
+    }
+
+    #[test]
+    fn failed_disable_preserves_registration_and_missing_unit_allows_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let unit = home.path().join(SERVICE_NAME);
+        fs::write(&unit, "unit").unwrap();
+        save_state(home.path(), &State {
+            kind: Some(Kind::WslSystemd), path: Some(unit.clone()), applied: true,
+        }).unwrap();
+        let result = remove_with(home.path(), true, |_, _| Err("bus unavailable".into()));
+        assert_eq!(result.unwrap_err(), "bus unavailable");
+        assert!(status(home.path()).registered);
+        assert!(unit.is_file());
+        fs::remove_file(&unit).unwrap();
+        let result = remove_with(home.path(), true, |_, _| panic!("unit is absent"));
+        assert!(!result.unwrap().registered);
+        assert!(!state_path(home.path()).exists());
     }
 
     #[test]
