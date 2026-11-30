@@ -121,6 +121,36 @@ pub fn builtins() -> Vec<PluginDescriptor> {
             mcp_client: Some("grok".into()),
             builtin: true,
         },
+        PluginDescriptor {
+            id: "chatgpt".into(),
+            name: "ChatGPT".into(),
+            description: "ChatGPT のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://chatgpt.com".into()),
+            icon: Some("openai".into()),
+            mcp_client: None,
+            builtin: true,
+        },
+        PluginDescriptor {
+            id: "claude".into(),
+            name: "Claude".into(),
+            description: "Claude のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://claude.ai".into()),
+            icon: Some("claude".into()),
+            mcp_client: None,
+            builtin: true,
+        },
+        PluginDescriptor {
+            id: "gemini".into(),
+            name: "Gemini".into(),
+            description: "Gemini のブラウザページへ接続".into(),
+            kind: PluginKind::WebPage,
+            default_url: Some("https://gemini.google.com".into()),
+            icon: Some("gemini".into()),
+            mcp_client: None,
+            builtin: true,
+        },
     ]
 }
 
@@ -399,13 +429,17 @@ mod tests {
     }
 
     #[test]
-    fn builtins_include_muse_and_grok_bot() {
+    fn builtins_include_web_pages() {
         let list = builtins();
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["muse", "grok-bot"]);
+        assert_eq!(ids, ["muse", "grok-bot", "chatgpt", "claude", "gemini"]);
         assert!(list.iter().all(|desc| desc.kind == PluginKind::WebPage));
         assert_eq!(list[0].default_url.as_deref(), Some("https://muse.ai"));
         assert_eq!(list[1].default_url.as_deref(), Some("https://grok.com"));
+        assert_eq!(list[2].default_url.as_deref(), Some("https://chatgpt.com"));
+        assert_eq!(list[3].default_url.as_deref(), Some("https://claude.ai"));
+        assert_eq!(list[4].default_url.as_deref(), Some("https://gemini.google.com"));
+        assert!(list[2..].iter().all(|desc| desc.mcp_client.is_none()));
     }
 
     #[test]
@@ -496,14 +530,37 @@ mod tests {
         let descs = load_descriptors(&home.0, &builtins);
         assert_eq!(descs[0].kind, PluginKind::Native);
         let ids: Vec<&str> = descs.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["native-demo", "muse", "grok-bot", "my-tool", "my-tool-2"]);
+        assert_eq!(
+            ids,
+            [
+                "native-demo",
+                "muse",
+                "grok-bot",
+                "chatgpt",
+                "claude",
+                "gemini",
+                "my-tool",
+                "my-tool-2"
+            ]
+        );
         let muse = descs.iter().find(|d| d.id == "muse").unwrap();
         assert_eq!(muse.default_url.as_deref(), Some("https://muse.ai"));
 
         assert!(remove_custom_manifest(&home.0, "native-demo", &builtins).is_err());
         remove_custom_manifest(&home.0, "my-tool", &builtins).unwrap();
         let after: Vec<String> = load_descriptors(&home.0, &builtins).into_iter().map(|d| d.id).collect();
-        assert_eq!(after, ["native-demo", "muse", "grok-bot", "my-tool-2"]);
+        assert_eq!(
+            after,
+            [
+                "native-demo",
+                "muse",
+                "grok-bot",
+                "chatgpt",
+                "claude",
+                "gemini",
+                "my-tool-2"
+            ]
+        );
     }
 
     #[test]

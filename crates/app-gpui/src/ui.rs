@@ -109,6 +109,8 @@ provider_assets! {
     "devin" => "devin", false;
     "opencode" => "opencode", false;
     "muse" => "muse", false;
+    "openai" => "openai", false;
+    "gemini" => "gemini-color", true;
 }
 
 fn provider_assets() -> impl Iterator<Item = &'static ProviderAsset> {
@@ -177,6 +179,8 @@ fn provider_logos_resolve_to_embedded_assets() {
         ("opencode", "opencode"),
         ("hermes", "nousresearch"),
         ("muse", "muse"),
+        ("openai", "openai"),
+        ("gemini", "gemini-color"),
     ] {
         let path = provider_asset(id).expect(id).path;
         assert_eq!(path, format!("providers/{name}.svg"));
