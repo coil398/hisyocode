@@ -1,6 +1,7 @@
 //! One project panel for files, diffs and thread details.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak};
@@ -141,7 +142,7 @@ struct AgySubagents {
     tab: Option<PanelTab>,
     checked_at: Option<Instant>,
     reading: bool,
-    error: Option<String>,
+    error: Option<io::Error>,
 }
 
 fn load_artifacts(
@@ -660,7 +661,7 @@ impl RootView {
         let want_worker = tab == Some(PanelTab::Worker);
         state.reading = true;
         let reader = state.reader.take();
-        let previous_error = state.error.clone();
+        let previous_error = state.error.as_ref().map(ToString::to_string);
         cx.spawn(async move |view, cx| {
             let queried = source.clone();
             let (reader, result) = cx.background_executor().spawn(async move {
@@ -688,8 +689,7 @@ impl RootView {
                             reader.read_worker().map(AgyRead::Worker)
                         } else {
                             reader.read().map(AgyRead::Subagents)
-                        }
-                        .map_err(|error| error.to_string());
+                        };
                         (Some(reader), payload)
                     }
                     Ok(None) => (
@@ -700,10 +700,10 @@ impl RootView {
                             AgyRead::Subagents(Vec::new())
                         }),
                     ),
-                    Err(error) => (None, Err(error)),
+                    Err(error) => (None, Err(io::Error::other(error))),
                 };
                 if let Err(error) = &result {
-                    if previous_error.as_ref() != Some(error) {
+                    if previous_error.as_deref() != Some(error.to_string().as_str()) {
                         hisyocode_core::dlog::err("agy.subagents.read", &format!("thread={} {error}", queried.thread_id));
                     }
                 }
@@ -738,7 +738,8 @@ impl RootView {
                         }
                     }
                     Err(error) => {
-                        let changed = first_read || state.error.as_ref() != Some(&error);
+                        let changed = first_read
+                            || state.error.as_ref().map(ToString::to_string) != Some(error.to_string());
                         state.error = Some(error);
                         if changed {
                             root.notify_right_panel(cx);
@@ -1224,6 +1225,15 @@ impl RootView {
                 .into_any_element();
         }
         let agy = &self.right_panel.agy;
+        if let Some(link_error) = agy.error.as_ref().and_then(io::Error::get_ref)
+            .and_then(|error| error.downcast_ref::<agy::WorkerLogLinkError>())
+        {
+            let message = match link_error {
+                agy::WorkerLogLinkError::OutsideBrain => "記録のリンク先が範囲外",
+                agy::WorkerLogLinkError::Broken => "記録のリンク切れ",
+            };
+            return rows.child(panel_message(message, theme)).into_any_element();
+        }
         let Some(worker) = agy.worker.as_ref() else {
             let message = if agy.reading && agy.checked_at.is_none() {
                 "読み込み中…"

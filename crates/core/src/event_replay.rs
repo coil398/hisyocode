@@ -414,6 +414,7 @@ struct PendingHook {
 mod body;
 mod history;
 use body::{Change, Index as BodyIndex, Record};
+pub(crate) use history::file_identity;
 pub use history::{History, TurnStub, RECENT_TURNS};
 
 struct ReplayState {

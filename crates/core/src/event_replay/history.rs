@@ -38,13 +38,13 @@ impl LogVersion {
 }
 
 #[cfg(unix)]
-fn file_identity(_: &File, meta: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(_: &File, meta: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File, _: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn file_identity(file: &File, _: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
