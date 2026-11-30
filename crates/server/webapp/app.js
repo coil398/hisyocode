@@ -578,7 +578,7 @@ function applyDetail(detail, fresh = true) {
   drawTurns();
   renderValue("approvals", detail.approvals, drawApprovals);
   renderValue("pending", detail.approvals, container => drawApprovals(container, true));
-  renderValue("queue", [detail.queue, detail.canSendNow], drawQueue);
+  renderValue("queue", [detail.queue, detail.canSendNow, detail.thread.status], drawQueue);
   followTranscript();
   if (!fresh) return;
   if (JSON.stringify(previous) !== JSON.stringify(detail)) cacheDetail(detail);
@@ -798,7 +798,7 @@ function drawQueue(container) {
     card.append(element("strong", "順番待ち"), element("p", item.text || ("写真 " + item.images + " 枚")));
     if (item.error) card.append(element("p", item.error, "status-error"));
     const actions = element("div", null, "actions");
-    if (state.detail.canSendNow) actions.append(button("今すぐ送る", event => act(event.currentTarget, "phone.queueNow", { id: item.id })));
+    if (!isActive(state.detail.thread.status) || state.detail.canSendNow) actions.append(button("今すぐ送る", event => act(event.currentTarget, "phone.queueNow", { id: item.id })));
     actions.append(button("取り消す", event => act(event.currentTarget, "phone.queueRemove", { id: item.id })));
     card.append(actions);
     return card;

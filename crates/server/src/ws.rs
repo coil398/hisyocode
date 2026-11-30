@@ -2168,6 +2168,92 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_queue_retry_webkit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut row = fixture_session("web", "送信の確認", AgentKind::Codex);
+        row.cwd = Some(home.path().into());
+        let dir = home.path().join(".hisyocode");
+        std::fs::create_dir(&dir).unwrap();
+        let queue = serde_json::json!([{
+            "id": "queued", "key": "codex/web", "parts": [{"type": "text", "text": "写真を確認して"}],
+            "options": {}, "error": "送信できませんでした"
+        }]);
+        std::fs::write(dir.join("phone-queue.json"), queue.to_string()).unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().into());
+        backend.insert_session(row);
+        let (server, _) = started_with(backend);
+        let origin = format!("http://{}", server.local_addr());
+        let qr = server.relay_claimer().issue_phone_invite().url(&origin);
+        let script = r##"
+            const { devices, webkit } = require("playwright");
+            const assert = require("node:assert/strict");
+            async function run() {
+                const shot = process.env.HISYOCODE_QUEUE_SCREENSHOT;
+                const browser = await webkit.launch({ headless: !shot });
+                try {
+                    const page = await browser.newPage({
+                        ...devices["iPhone 13"], viewport: { width: 390, height: 844 },
+                        serviceWorkers: "block", colorScheme: "dark"
+                    });
+                    page.setDefaultTimeout(8000);
+                    await page.routeWebSocket("**/phone", socket => socket.close());
+                    let busy = true;
+                    const sends = [];
+                    await page.route("**/phone", async route => {
+                        const { method, id, body } = route.request().postDataJSON();
+                        if (method === "phone.detail" && busy) {
+                            const reply = await (await route.fetch()).json();
+                            reply.body.thread.status = "running";
+                            return route.fulfill({ json: reply });
+                        }
+                        if (method === "phone.send") {
+                            sends.push(body.sendId);
+                            if (sends.length === 1) {
+                                const reply = await (await route.fetch()).json();
+                                assert.equal(reply.body.queued, false);
+                                return route.fulfill({ json: { id, error: "応答待ちがタイムアウト" } });
+                            }
+                        }
+                        return route.continue();
+                    });
+                    await page.goto(process.argv[1]);
+                    await page.getByText("送信の確認", { exact: true }).click();
+                    const queue = page.locator("#queue");
+                    const retry = queue.getByRole("button", { name: "今すぐ送る" });
+                    await queue.getByText("送信できませんでした").waitFor();
+                    assert.equal(await retry.count(), 0);
+                    busy = false;
+                    await retry.waitFor();
+                    if (shot) await page.screenshot({ path: shot, scale: "css" });
+                    await retry.click();
+                    await queue.getByText("順番待ち").waitFor({ state: "detached" });
+
+                    const prompt = page.locator("#prompt");
+                    const send = page.locator("#send");
+                    await prompt.fill("もう一件");
+                    await send.click();
+                    await page.getByText("応答待ちがタイムアウト").waitFor();
+                    assert.equal(await prompt.inputValue(), "もう一件");
+                    await send.click();
+                    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+                    await prompt.fill("もう一件");
+                    await send.click();
+                    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+                    assert.equal(sends.length, 3);
+                    assert.ok(sends[0]);
+                    assert.equal(sends[0], sends[1]);
+                    assert.notEqual(sends[1], sends[2]);
+                } finally { await browser.close(); }
+            }
+            run().catch(error => { console.error(error); process.exitCode = 1; });
+        "##;
+        let result = std::process::Command::new("node").args(["-e", script, &qr]).status().unwrap();
+        assert!(result.success(), "WebKit queue retry failed");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
     fn phone_webkit_smoke() {
         let home = tempfile::tempdir().unwrap();
         let slow_home = tempfile::tempdir().unwrap();
