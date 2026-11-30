@@ -158,7 +158,7 @@ impl Adapter for AcpAdapter {
         })?;
         let spec = self.launch(&params, &cwd)?;
         let rpc = RpcClient::spawn_for(&spec, WireStyle::JsonRpc2, self.profile.id, &params)?;
-        start_live(spec, rpc, params, cwd, self.profile.clone(), events)
+        Ok(start_live(spec, rpc, params, cwd, self.profile.clone(), events)?)
     }
 }
 
@@ -443,18 +443,13 @@ impl Live for AcpLive {
 
     fn respond(&self, approval_id: &str, decision: ApprovalDecision) -> Result<(), AgentError> {
         let connection = self.connection();
-        let pending = {
-            let mut state = lock(&connection.state);
-            state
-                .pending
-                .remove(approval_id)
-                .ok_or_else(|| AgentError::NotFound {
-                    what: approval_id.to_string(),
-                })?
-        };
+        let mut state = lock(&connection.state);
+        let pending = state.pending.get(approval_id).ok_or_else(|| AgentError::NotFound {
+            what: approval_id.to_string(),
+        })?;
         let result = permission_result(&pending.options, decision)?;
         connection.rpc.respond(&pending.id, result).map_err(map_rpc)?;
-        let state = lock(&connection.state);
+        state.pending.remove(approval_id);
         if state.stopped || state.status == ConnectionStatus::Closed {
             return Err(AgentError::NotRunning);
         }
@@ -507,7 +502,7 @@ fn start_live(
     cwd: String,
     profile: AcpProfile,
     events: Sender<AgentEvent>,
-) -> Result<Box<dyn Live>, AgentError> {
+) -> Result<Box<AcpLive>, AgentError> {
     let connection = AcpConnection::open(rpc, &params, &cwd, &profile, &events)?;
     let live = AcpLive {
         connection: Mutex::new(Arc::new(connection)),
@@ -1639,7 +1634,7 @@ fn start_live_for_test(
     cwd: String,
     profile: AcpProfile,
     events: Sender<AgentEvent>,
-) -> Result<Box<dyn Live>, AgentError> {
+) -> Result<Box<AcpLive>, AgentError> {
     let rpc = RpcClient::spawn(&spec, WireStyle::JsonRpc2)?;
     start_live(spec, rpc, params, cwd, profile, events)
 }
@@ -2035,6 +2030,11 @@ mod tests {
                     ApprovalKind::Command { command, .. } => assert_eq!(command, "ls"),
                     other => panic!("{other:?}"),
                 }
+                let connection = live.connection();
+                lock(&connection.state).pending.get_mut(&request.id).unwrap().options
+                    .retain(|option| option["kind"] == "allow_once");
+                assert!(matches!(live.respond(&request.id, ApprovalDecision::Decline),
+                    Err(AgentError::Protocol { .. })));
                 live.respond(&request.id, ApprovalDecision::Accept).unwrap();
             }
             other => panic!("{other:?}"),
