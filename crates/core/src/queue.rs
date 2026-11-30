@@ -70,7 +70,7 @@ impl QueueStore {
     ) -> Result<QueueItem, &'static str> {
         let text = normalize_text(text, !images.is_empty())?;
         if self.threads.get(&thread).is_some_and(|queue| queue.items.len() >= MAX_ITEMS) {
-            return Err("queue full");
+            return Err("キューは50件まで");
         }
         let id = format!("q{}", self.next_id);
         self.next_id = self.next_id.saturating_add(1);
@@ -296,10 +296,10 @@ fn keep(queue: &ThreadQueue) -> bool {
 fn normalize_text(text: &str, has_images: bool) -> Result<String, &'static str> {
     let trimmed = text.trim();
     if trimmed.is_empty() && !has_images {
-        return Err("empty");
+        return Err("内容が空");
     }
     if trimmed.chars().count() > MAX_CHARS {
-        return Err("too long");
+        return Err("長すぎる（2万字まで）");
     }
     Ok(trimmed.to_string())
 }
@@ -418,13 +418,13 @@ mod tests {
         let thread = key("codex/a");
         assert_eq!(store.next_id, 0);
 
-        assert_eq!(store.enqueue(thread.clone(), "", 1).unwrap_err(), "empty");
-        assert_eq!(store.enqueue(thread.clone(), " \n\t ", 1).unwrap_err(), "empty");
+        assert_eq!(store.enqueue(thread.clone(), "", 1).unwrap_err(), "内容が空");
+        assert_eq!(store.enqueue(thread.clone(), " \n\t ", 1).unwrap_err(), "内容が空");
         assert_eq!(store.next_id, 0);
         assert!(store.list(&thread).is_empty());
 
         let wide = "あ".repeat(20_001);
-        assert_eq!(store.enqueue(thread.clone(), &wide, 1).unwrap_err(), "too long");
+        assert_eq!(store.enqueue(thread.clone(), &wide, 1).unwrap_err(), "長すぎる（2万字まで）");
         assert_eq!(store.next_id, 0);
 
         let exact = "あ".repeat(20_000);
@@ -446,7 +446,7 @@ mod tests {
         }
         let before = store.next_id;
         assert_eq!(store.list(&thread).len(), 50);
-        assert_eq!(store.enqueue(thread.clone(), "overflow", 9).unwrap_err(), "queue full");
+        assert_eq!(store.enqueue(thread.clone(), "overflow", 9).unwrap_err(), "キューは50件まで");
         assert_eq!(store.list(&thread).len(), 50);
         assert_eq!(store.next_id, before);
 
@@ -480,8 +480,8 @@ mod tests {
         let second = store.enqueue(thread.clone(), "two", 2).unwrap();
         let third = store.enqueue(thread.clone(), "three", 3).unwrap();
 
-        assert_eq!(store.edit(&second.id, "  ").unwrap_err(), "empty");
-        assert_eq!(store.edit(&second.id, &"x".repeat(20_001)).unwrap_err(), "too long");
+        assert_eq!(store.edit(&second.id, "  ").unwrap_err(), "内容が空");
+        assert_eq!(store.edit(&second.id, &"x".repeat(20_001)).unwrap_err(), "長すぎる（2万字まで）");
         assert_eq!(store.list(&thread)[1].text, "two");
         assert_eq!(store.edit("q9", "nope").unwrap_err(), "unknown item");
 
