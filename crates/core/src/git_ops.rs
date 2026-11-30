@@ -81,22 +81,10 @@ pub fn publish(path: &Path, url: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    fn temp() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "hisyocode-gitops-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
     #[test]
     fn init_and_clone_local_repo() {
-        let root = temp();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let src = root.join("src");
         init(&src).unwrap();
         git(Some(&src), &["config", "user.email", "dev@example.com"]).unwrap();
@@ -108,14 +96,13 @@ mod tests {
         clone(&src.to_string_lossy(), &dest).unwrap();
         assert!(dest.join("README.md").exists());
         assert_eq!(init(&src).unwrap_err(), "既にリポジトリがある");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn publish_without_remote_is_refused() {
-        let root = temp();
-        init(&root).unwrap();
-        assert_eq!(publish(&root, "").unwrap_err(), "remote がない");
-        let _ = fs::remove_dir_all(&root);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init(root).unwrap();
+        assert_eq!(publish(root, "").unwrap_err(), "remote がない");
     }
 }
