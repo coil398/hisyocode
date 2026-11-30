@@ -47,6 +47,7 @@ pub(crate) struct Phone {
     scanned: Option<Instant>,
     titles: GeneratedTitles,
     queue: VecDeque<Queued>,
+    queue_load_failed: bool,
     notices: Option<HashMap<String, NoticeState>>,
     snapshots: HashMap<SessionId, TurnSnapshot>,
     web_started: std::collections::HashSet<String>,
@@ -63,6 +64,8 @@ struct NoticeState {
     unread: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Queued {
     id: String,
     key: String,
@@ -187,6 +190,41 @@ struct TurnDiffFile {
 }
 
 impl Phone {
+    pub(crate) fn load(home: Option<&Path>) -> Self {
+        let mut phone = Self::default();
+        let Some(home) = home else { return phone };
+        let path = home.join(".hisyocode/phone-queue.json");
+        let result = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::from),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return phone,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(queue) => phone.queue = queue,
+            Err(error) => {
+                hisyocode_core::dlog::err("phone.queue.load", &error.to_string());
+                phone.queue_load_failed = true;
+            }
+        }
+        phone
+    }
+
+    fn save_queue(&self, home: &Path) -> Result<(), String> {
+        use hisyocode_core::events::{ensure_dir, save_atomic};
+        let error = "キューを保存できない";
+        if self.queue_load_failed {
+            return Err(error.into());
+        }
+        let dir = home.join(".hisyocode");
+        let bytes = serde_json::to_vec(&self.queue).map_err(|_| error)?;
+        ensure_dir(&dir)
+            .and_then(|()| save_atomic(&dir, &dir.join("phone-queue.json"), &bytes))
+            .map_err(|reason| {
+                hisyocode_core::dlog::err("phone.queue.save", reason);
+                error.into()
+            })
+    }
+
     fn begin_snapshot(
         &self,
         cwd: &Path,
@@ -368,7 +406,7 @@ impl Phone {
                 if sidebar.is_none() { self.refresh(backend); }
                 self.settings(home, sidebar.as_deref(), &method, body)
             }
-            "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, &method, &body),
+            "phone.queueRemove" | "phone.queueNow" => self.edit_queue(backend, home, &method, &body),
             "phone.detail" | "phone.diff" | "phone.read" | "phone.send" | "phone.approve"
             | "phone.interrupt" | "phone.rename" | "phone.archive" | "phone.turnDiff" => {
                 if method == "phone.approve" {
@@ -809,7 +847,7 @@ impl Phone {
                 ThreadReads::mark_from_phone(home, key, observed)?;
                 Ok(ok())
             }
-            "phone.send" => self.send(backend, &session, live, body),
+            "phone.send" => self.send(backend, home, &session, live, body),
             "phone.approve" => approve(backend, &session, live, &body),
             "phone.interrupt" => {
                 let id = thread_id.ok_or("停止できない")?;
@@ -827,6 +865,7 @@ impl Phone {
     fn send(
         &mut self,
         backend: &mut impl Backend,
+        home: &Path,
         session: &Session,
         live: Option<&ThreadInfo>,
         mut body: Value,
@@ -872,14 +911,14 @@ impl Phone {
             .queue
             .iter()
             .any(|queued| matches_target(queued, &item.key, live.map(|row| &row.thread_id)));
-        if steer && !prepare_send_now(backend, live)? {
+        if (steer && !prepare_send_now(backend, live)?) || (!steer && (waiting || earlier)) {
             let id = item.id.clone();
-            self.queue.push_front(item);
-            return Ok(json!({ "queued": true, "id": id }));
-        }
-        if !steer && (waiting || earlier) {
-            let id = item.id.clone();
-            self.queue.push_back(item);
+            let pos = if steer { 0 } else { self.queue.len() };
+            self.queue.insert(pos, item);
+            if let Err(error) = self.save_queue(home) {
+                self.queue.remove(pos);
+                return Err(error);
+            }
             return Ok(json!({ "queued": true, "id": id }));
         }
         let snapshot = self.snapshot_for_delivery(backend, session, live, steer);
@@ -893,6 +932,7 @@ impl Phone {
     fn edit_queue(
         &mut self,
         backend: &mut impl Backend,
+        home: &Path,
         method: &str,
         body: &Value,
     ) -> Result<Value, String> {
@@ -906,7 +946,11 @@ impl Phone {
             .position(|item| item.id == id)
             .ok_or("キュー項目が見つからない")?;
         if method == "phone.queueRemove" {
-            self.queue.remove(pos);
+            let item = self.queue.remove(pos).expect("queue position");
+            if let Err(error) = self.save_queue(home) {
+                self.queue.insert(pos, item);
+                return Err(error);
+            }
             return Ok(ok());
         }
         self.refresh(backend);
@@ -928,8 +972,14 @@ impl Phone {
         }
         if status == "running" && !prepare_send_now(backend, info)? {
             let mut item = self.queue.remove(pos).expect("queue position");
-            item.error = None;
+            let old_error = item.error.take();
             self.queue.push_front(item);
+            if let Err(error) = self.save_queue(home) {
+                let mut item = self.queue.pop_front().expect("moved queue item");
+                item.error = old_error;
+                self.queue.insert(pos, item);
+                return Err(error);
+            }
             return Ok(ok());
         }
         let item = self.queue.remove(pos).expect("queue position");
@@ -937,22 +987,25 @@ impl Phone {
         let id = session.id.clone();
         let result = deliver(backend, session, info, item, status == "running");
         self.record_snapshot(id, snapshot, result.is_ok());
-        self.finish_delivery(pos, result)
+        self.finish_delivery(home, pos, result)
     }
 
     fn finish_delivery(
         &mut self,
+        home: &Path,
         pos: usize,
         result: Result<(), DeliveryError>,
     ) -> Result<Value, String> {
         match result {
             Ok(()) => {
                 self.scanned = None;
+                self.save_queue(home)?;
                 Ok(ok())
             }
             Err(DeliveryError { mut item, message }) => {
                 item.error = Some(message.clone());
                 self.queue.insert(pos, *item);
+                self.save_queue(home)?;
                 Err(message)
             }
         }
@@ -1009,7 +1062,7 @@ impl Phone {
             let id = session.id.clone();
             let result = deliver(backend, session, info, item, false);
             self.record_snapshot(id, snapshot, result.is_ok());
-            if self.finish_delivery(pos, result).is_err() {
+            if self.finish_delivery(&home, pos, result).is_err() {
                 hisyocode_core::dlog::err("phone.queue", "delivery failed");
             }
         }
@@ -2188,6 +2241,67 @@ mod tests {
     }
 
     #[test]
+    fn queued_prompt_restores_photos_and_options_until_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        let live = ThreadInfo {
+            thread_id: ThreadId("thread-1".into()),
+            provider: hisyocode_core::agent::ProviderId("codex".into()),
+            native_session_id: None,
+            status: SessionStatus::WaitingApproval,
+            pending_approvals_count: 1,
+            started_at_ms: 10,
+            location: Location::Native,
+            supports_images: true,
+            prompt_title: None,
+            available_commands: None,
+        };
+        let mut phone = Phone::load(Some(home.path()));
+        let parts = json!([
+            {"type": "text", "text": "写真を確認"},
+            {"type": "image", "name": "photo.jpg", "dataBase64": "YWJj"}
+        ]);
+        let result = phone.send(&mut backend, home.path(), &session(), Some(&live), json!({
+            "parts": parts, "options": {"model": "selected", "effort": "high"}
+        })).unwrap();
+        drop(phone);
+
+        let mut restored = Phone::load(Some(home.path()));
+        let item = &restored.queue[0];
+        assert_eq!(restored.queue.len(), 1);
+        assert_eq!(item.id, result["id"]);
+        assert_eq!(item.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(item.key, ThreadKey::of(&session()).0);
+        assert_eq!(json!(item.parts), parts);
+        assert_eq!(item.options.model.as_deref(), Some("selected"));
+        assert_eq!(item.options.effort.as_deref(), Some("high"));
+        restored.edit_queue(&mut backend, home.path(), "phone.queueRemove", &result).unwrap();
+        assert!(Phone::load(Some(home.path())).queue.is_empty());
+    }
+
+    #[test]
+    fn queue_save_failure_leaves_draft_unaccepted_and_corrupt_file_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".hisyocode");
+        std::fs::write(&dir, "blocked").unwrap();
+        let mut backend = MemoryBackend::new();
+        let row = session();
+        let body = json!({"parts": [{"type": "text", "text": "次のタスク"}]});
+        let mut phone = Phone::default();
+        assert_eq!(phone.send(&mut backend, home.path(), &row, None, body.clone()).unwrap_err(), "キューを保存できない");
+        assert!(phone.queue.is_empty());
+
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("phone-queue.json");
+        std::fs::write(&path, "[").unwrap();
+        let mut phone = Phone::load(Some(home.path()));
+        assert!(phone.send(&mut backend, home.path(), &row, None, body).is_err());
+        assert!(phone.queue.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[");
+    }
+
+    #[test]
     fn phone_queue_delivers_after_approval_and_stops_after_send_failure() {
         let home = tempfile::tempdir().unwrap();
         let mut session = session();
@@ -2218,6 +2332,7 @@ mod tests {
         assert_eq!(backend.backend.recorded_sends().len(), 1);
         let item = &phone.queue[0];
         assert_eq!(item.error.as_deref(), Some("busy"));
+        assert_eq!(Phone::load(Some(home.path())).queue[0].error.as_deref(), Some("busy"));
         let id = item.id.clone();
         backend.backend.set_send_result(Ok("sent".into()));
         let result = call(
@@ -2230,5 +2345,6 @@ mod tests {
         assert!(result.error.is_none());
         assert_eq!(backend.backend.recorded_sends()[1].text, "次のタスク");
         assert!(phone.queue.is_empty());
+        assert!(Phone::load(Some(home.path())).queue.is_empty());
     }
 }

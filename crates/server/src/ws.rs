@@ -270,8 +270,8 @@ where
         let worker = thread::spawn({
             let stop = stop.clone();
             move || {
+                let mut phone = Phone::load(backend.phone_home().as_deref());
                 let mut loopback = Loopback::new(backend);
-                let mut phone = Phone::default();
                 while !stop.load(Ordering::Relaxed) {
                     match jobs.recv_timeout(ACCEPT_WAIT) {
                         Ok(job) => job(&mut loopback, &mut phone),

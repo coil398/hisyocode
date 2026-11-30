@@ -94,7 +94,7 @@ pub(crate) struct AgentPromptBody {
     pub(crate) options: hisyocode_core::agent::TurnOptions,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub(crate) enum AgentPromptPart {
     Text {
