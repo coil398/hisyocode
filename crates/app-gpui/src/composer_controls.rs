@@ -1815,7 +1815,7 @@ impl RootView {
         launch.state = FreshLaunchState::Starting;
         self.list.upsert_provisional(&key, launch.preview.clone());
         self.select_key(&key);
-        let pending = self.show_pending_prompt(&key, &text, &images);
+        let pending = self.show_pending_prompt(&key, &text, &images, false);
         let options = TurnOptions { send_id: self.track_pending_send(&key, pending), ..TurnOptions::default() };
         let client = self.live.client();
         let job = move || -> Result<RemoteCompletion, String> {

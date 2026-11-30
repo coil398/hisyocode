@@ -210,6 +210,7 @@ mod tests {
                 usage: None,
                 user_message_sends: Default::default(),
                 tool_updates: Default::default(),
+                event_ids: Default::default(),
                 reported_usage: Vec::new(),
                 checkpoint: None,
             });

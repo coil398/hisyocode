@@ -25,6 +25,7 @@ impl RootView {
         key: &ThreadKey,
         text: &str,
         images: &[PathBuf],
+        reveal: bool,
     ) -> Option<usize> {
         if parse_slash(text).is_some() {
             return None;
@@ -60,8 +61,8 @@ impl RootView {
                 item: TurnItem::UserMessage { text },
                 images: images.to_vec(),
             });
-        if selected {
-            self.scroll_to_sent_prompt = Some((key.clone(), id));
+        if selected && reveal {
+            self.reveal_pending_prompt = Some((key.clone(), id));
         }
         Some(id)
     }
@@ -74,12 +75,8 @@ impl RootView {
 
     pub(super) fn remove_pending_prompt(&mut self, key: &ThreadKey, id: Option<usize>) {
         let Some(id) = id else { return };
-        if self
-            .scroll_to_sent_prompt
-            .as_ref()
-            .is_some_and(|(scheduled, prompt)| scheduled == key && *prompt == id)
-        {
-            self.scroll_to_sent_prompt = None;
+        if self.reveal_pending_prompt.as_ref().is_some_and(|(thread, prompt)| thread == key && *prompt == id) {
+            self.reveal_pending_prompt = None;
         }
         if let Some(prompts) = self.pending_prompts.get_mut(key) {
             prompts.retain(|prompt| prompt.id != id);
@@ -272,7 +269,7 @@ mod tests {
         let before = history.snapshot(None).0;
         let key = ThreadKey::of(&before);
         let mut root = RootView::with_sessions(vec![before.clone()]);
-        root.show_pending_prompt(&key, TEXT, &[]).unwrap();
+        root.show_pending_prompt(&key, TEXT, &[], false).unwrap();
         let project = |session: &Session, root: &mut RootView| {
             let mut rows = crate::session_list::transcript_rows(session, false, None, None);
             if let Some(prompts) = root.pending_prompts.get_mut(&key) {
@@ -356,7 +353,7 @@ mod tests {
         // Apply the current send token to the captured echo. Identical text from a
         // different send cannot consume the pending bubble.
         let mut tracked = RootView::with_sessions(vec![before]);
-        let tracked_id = tracked.show_pending_prompt(&key, TEXT, &[]);
+        let tracked_id = tracked.show_pending_prompt(&key, TEXT, &[], false);
         let send_id = tracked.track_pending_send(&key, tracked_id).unwrap();
         assert!(project(&complete, &mut tracked).contains(&TranscriptRow::Pending(tracked_id.unwrap())));
         let mut tagged = records;
@@ -384,9 +381,9 @@ mod tests {
         let mut root = RootView::with_sessions(vec![session.clone()]);
         let image = PathBuf::from("/tmp/image.png");
         let first = root
-            .show_pending_prompt(&key, "same prompt", std::slice::from_ref(&image))
+            .show_pending_prompt(&key, "same prompt", std::slice::from_ref(&image), false)
             .unwrap();
-        let second = root.show_pending_prompt(&key, "same prompt", &[]).unwrap();
+        let second = root.show_pending_prompt(&key, "same prompt", &[], false).unwrap();
         let prompts = root.pending_prompts.get_mut(&key).unwrap();
         let project = |session: &Session, prompts: &mut Vec<PendingPrompt>| {
             let mut rows =

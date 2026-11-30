@@ -16,7 +16,7 @@ use crate::agent::{
 use crate::events::{self, events_dir, log_path};
 use crate::session::{CommandEnd, 
     AgentKind, ApprovalKind, ApprovalRequest, ModelSelection, Session, SessionId,
-    Timestamp, TokenUsage, ToolOperation, ToolUpdate, Turn, TurnItem, TurnStatus,
+    Timestamp, TokenUsage, ToolOperation, ToolUpdate, Turn, TurnEventIds, TurnItem, TurnStatus,
 };
 
 /// 1 ファイルの上限。超えたら古い行から落とす。
@@ -683,7 +683,7 @@ impl ReplayState {
                 if pos < turns.len() {
                     turns[pos].status = TurnStatus::Running;
                 } else {
-                    turns.push(new_turn(pos, ev.at_ms, TurnStatus::Running));
+                    turns.push(new_turn(pos, ev, TurnStatus::Running));
                 }
             }
             AgentEvent::TurnCompleted { turn_id, outcome } => {
@@ -697,19 +697,7 @@ impl ReplayState {
                     items.retain(|id, _| claude_provider_item(id));
                     pos
                 } else { *turn_index.entry(turn_id.clone()).or_insert_with(|| {
-                    let index = turns.len() as u32;
-                    turns.push(Turn {
-                        index,
-                        status: TurnStatus::Running,
-                        started_at: Some(ev.at_ms),
-                        completed_at: None,
-                        items: Vec::new(),
-                        usage: None,
-                        user_message_sends: Default::default(),
-                        tool_updates: Default::default(),
-                        reported_usage: Vec::new(),
-                        checkpoint: None,
-                    });
+                    turns.push(new_turn(turns.len(), ev, TurnStatus::Running));
                     turns.len() - 1
                 }) };
                 revert_index.insert(turn_id.clone(), pos);
@@ -776,7 +764,7 @@ impl ReplayState {
                 } else {
                     let pos = hook_target.unwrap_or_else(|| {
                         let pos = turns.len();
-                        turns.push(new_turn(pos, ev.at_ms, TurnStatus::Completed));
+                        turns.push(new_turn(pos, ev, TurnStatus::Completed));
                         *hook_preamble = Some((turn_id.clone(), pos));
                         pos
                     });
@@ -801,7 +789,7 @@ impl ReplayState {
             AgentEvent::Item { turn_id, kind: ItemKind::HookContext { .. }, .. } => {
                 let pos = hook_target.unwrap_or_else(|| {
                     let pos = turns.len();
-                    turns.push(new_turn(pos, ev.at_ms, TurnStatus::Completed));
+                    turns.push(new_turn(pos, ev, TurnStatus::Completed));
                     *hook_preamble = Some((turn_id.clone(), pos));
                     pos
                 });
@@ -831,7 +819,7 @@ impl ReplayState {
                 if is_claude && replayed_claude_item(items, turns, turn_index, item_id, turn_id) {
                     return;
                 }
-                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev.at_ms, is_claude);
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
                 if is_claude && last_started.is_none() {
                     *legacy_claude_turn = Some(pos);
                 }
@@ -868,6 +856,7 @@ impl ReplayState {
                     let text = strip_reasoning_prefix(turn, text, prefix);
                     let slot = item_slot(turn, items, item_id, pos);
                     apply_item_content(turn, slot, kind, text, (*phase, *exit_code, *outcome), (index, ev.at_ms));
+                    record_work_item_id(turn, slot, ev.seq, part);
                     if matches!(kind, ItemKind::UserMessage) {
                         if let Some(id) = item_id.strip_prefix(crate::agent::SEND_ITEM_PREFIX) {
                             turn.user_message_sends.insert(slot, id.to_owned());
@@ -918,7 +907,7 @@ impl ReplayState {
                 if is_claude && replayed_claude_item(items, turns, turn_index, item_id, turn_id) {
                     return;
                 }
-                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev.at_ms, is_claude);
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
                 if is_claude && last_started.is_none() {
                     *legacy_claude_turn = Some(pos);
                 }
@@ -949,6 +938,7 @@ impl ReplayState {
                 }
                 let slot = item_slot(turn, items, item_id, pos);
                 apply_delta_content(turn, slot, *stream, text, index);
+                record_work_item_id(turn, slot, ev.seq, 0);
                 record(pos, Change::Delta(slot));
             }
             AgentEvent::Approval { request } => {
@@ -957,7 +947,7 @@ impl ReplayState {
                     approval_items.insert(request.id.clone(), item_id.clone());
                 }
                 if let Some(pos) = turns.len().checked_sub(1) {
-                    turns[pos].items.push(pushed_item(ev).unwrap());
+                    push_event_item(&mut turns[pos], ev, pushed_item(ev).unwrap());
                     record(pos, Change::Push);
                     if !matches!(turns[pos].status, TurnStatus::Completed | TurnStatus::Failed(_)) {
                         turns[pos].status = TurnStatus::WaitingApproval;
@@ -975,7 +965,7 @@ impl ReplayState {
                     }
                 }
                 if let Some(pos) = turns.len().checked_sub(1) {
-                    turns[pos].items.push(pushed_item(ev).unwrap());
+                    push_event_item(&mut turns[pos], ev, pushed_item(ev).unwrap());
                     record(pos, Change::Push);
                     if pending.is_empty() && matches!(turns[pos].status, TurnStatus::WaitingApproval) {
                         turns[pos].status = TurnStatus::Running;
@@ -1000,7 +990,7 @@ impl ReplayState {
                 }
             }
             AgentEvent::ReportedUsage { records } => {
-                let pos = ensure_turn(turns, turn_index, "", ev.at_ms);
+                let pos = ensure_turn(turns, turn_index, "", ev);
                 turns[pos].reported_usage = records.clone();
                 if let Some(stamps) = &mut usage_stamps {
                     stamps.resize_with(turns.len(), || None);
@@ -1021,7 +1011,7 @@ impl ReplayState {
                 *cache_compacting = true;
                 let pos = turns.len().checked_sub(1).unwrap_or_else(|| {
                     let id = format!("cache-compact-{}", ev.seq);
-                    let pos = ensure_turn(turns, turn_index, &id, ev.at_ms);
+                    let pos = ensure_turn(turns, turn_index, &id, ev);
                     turns[pos].status = TurnStatus::Completed;
                     pos
                 });
@@ -1073,6 +1063,7 @@ impl ReplayState {
         }
         if !pending_attachments.is_empty() && turns.len() > prev_turns {
             let pos = turns.len() - 1;
+            turns[pos].event_ids.shift_work_items(pending_attachments.len());
             turns[pos].items.splice(0..0, pending_attachments.drain(..).enumerate().map(|(slot, (item, origin))| {
                 if let Some((source, journal)) = origin.zip(body_index.as_deref_mut()) {
                     journal.record(pos, source, Change::PrependAttachment(slot));
@@ -1098,7 +1089,7 @@ fn replace_usage(total: &mut TokenUsage, before: Option<&TokenUsage>, after: Opt
 
 fn ensure_output_turn(
     turns: &mut Vec<Turn>, turn_index: &mut BTreeMap<String, usize>,
-    hook_preamble: &mut Option<(String, usize)>, id: &str, at: Timestamp, claude: bool,
+    hook_preamble: &mut Option<(String, usize)>, id: &str, event: &ThreadEvent, claude: bool,
 ) -> usize {
     if claude && !id.is_empty() && !turn_index.contains_key(id)
         && hook_preamble.as_ref().is_some_and(|(hook_id, pos)| {
@@ -1111,14 +1102,14 @@ fn ensure_output_turn(
         turns[pos].status = TurnStatus::Running;
         return pos;
     }
-    ensure_turn(turns, turn_index, id, at)
+    ensure_turn(turns, turn_index, id, event)
 }
 
 fn ensure_turn(
     turns: &mut Vec<Turn>,
     turn_index: &mut BTreeMap<String, usize>,
     turn_id: &str,
-    at: Timestamp,
+    event: &ThreadEvent,
 ) -> usize {
     if let Some(pos) = turn_index.get(turn_id).copied() {
         return pos;
@@ -1132,20 +1123,21 @@ fn ensure_turn(
     if !turn_id.is_empty() {
         turn_index.insert(turn_id.to_string(), pos);
     }
-    turns.push(new_turn(pos, at, TurnStatus::Running));
+    turns.push(new_turn(pos, event, TurnStatus::Running));
     pos
 }
 
-fn new_turn(index: usize, at: Timestamp, status: TurnStatus) -> Turn {
+fn new_turn(index: usize, event: &ThreadEvent, status: TurnStatus) -> Turn {
     Turn {
         index: index as u32,
         status,
-        started_at: Some(at),
+        started_at: Some(event.at_ms),
         completed_at: None,
         items: Vec::new(),
         usage: None,
         user_message_sends: Default::default(),
         tool_updates: Default::default(),
+        event_ids: TurnEventIds { turn: Some(event.seq), ..Default::default() },
         reported_usage: Vec::new(),
         checkpoint: None,
     }
@@ -1224,6 +1216,19 @@ fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
             outcome,
         });
     }
+}
+
+fn record_work_item_id(turn: &mut Turn, slot: usize, seq: u64, part: usize) {
+    let item = &turn.items[slot];
+    if crate::tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. }) {
+        turn.event_ids.work_items.entry(slot).or_insert((seq, part));
+    }
+}
+
+fn push_event_item(turn: &mut Turn, event: &ThreadEvent, item: TurnItem) {
+    let slot = turn.items.len();
+    turn.items.push(item);
+    record_work_item_id(turn, slot, event.seq, 0);
 }
 
 fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
@@ -2690,6 +2695,7 @@ mod tests {
             usage: None,
             user_message_sends: Default::default(),
             tool_updates: Default::default(),
+            event_ids: Default::default(),
             reported_usage: Vec::new(),
             checkpoint: None,
         });

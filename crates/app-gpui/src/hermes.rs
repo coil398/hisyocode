@@ -111,7 +111,7 @@ pub(crate) struct HermesPanel {
     unread_badges: std::cell::Cell<Option<(u64, (u64, u64))>>,
     detail: Option<DetailDisplay>,
     progress: Option<TurnProgress>,
-    transcript_plan: Option<TranscriptPlan>,
+    pub(super) transcript_plan: Option<TranscriptPlan>,
     next_generation: u64,
     selection_generation: u64,
     loading_transcript: bool,

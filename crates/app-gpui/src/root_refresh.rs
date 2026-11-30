@@ -1699,7 +1699,7 @@ impl RootView {
                 let steer = supervisor.list().iter().find(|info| info.thread_id == thread)
                     .and_then(|info| supervisor.provider_capabilities(&info.provider))
                     .is_some_and(|caps| caps.steer);
-                let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images)).flatten();
+                let pending = steer.then(|| self.show_pending_prompt(key, &item.text, &item.images, item.front)).flatten();
                 (ThreadJob::spawn("queue.force", move || force_queued_prompt(&supervisor, &thread, &item)), pending)
             }
             QueueTarget::Idle(thread) => {
@@ -1707,7 +1707,7 @@ impl RootView {
                     Some(thread) => Ok(LocalSendTarget::Active(thread)),
                     None => self.local_send_target(&item.text),
                 };
-                let pending = self.show_pending_prompt(key, &item.text, &item.images);
+                let pending = self.show_pending_prompt(key, &item.text, &item.images, item.front);
                 let job = target.and_then(|target| {
                     let client = self.live.client();
                     let mut options = self.thread_turn_options(&item.thread);
