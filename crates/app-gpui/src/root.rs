@@ -10733,6 +10733,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let path = dir.join("markdown-link-target.rs");
         std::fs::write(&path, (1..=180).map(|i| format!("// line {i}\n")).collect::<String>()).unwrap();
+        let expected_path = path.canonicalize().unwrap();
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut session = session("file-link", "リンク", TurnStatus::Completed);
             session.cwd = Some(dir);
@@ -10758,7 +10759,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear());
         assert_eq!(view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone())),
-            Some(path.clone()));
+            Some(expected_path.clone()));
         view.update(cx, |root, cx| {
             root.close_active_file_tab();
             cx.notify();
@@ -10770,7 +10771,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert_eq!(view.read_with(cx, |root, _| root.file_view().map(|file| file.path.clone())),
-            Some(path.clone()));
+            Some(expected_path));
         assert!(cx.debug_bounds("file-preview-target").is_some());
         std::fs::remove_file(path).unwrap();
     }

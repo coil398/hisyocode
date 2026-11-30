@@ -2240,7 +2240,8 @@ mod queue_tests {
             .map(|row| (row["mock_pid"].as_u64().unwrap() as u32,
                 row["params"]["prompt"][0]["text"].as_str().unwrap())).collect();
         assert_eq!(prompts, [(pids[0], "ignore cancel"), (pids[1], "finish immediately")]);
-        supervisor.stop(&thread).unwrap();
+        // Join the event pump before removing the history it persists.
+        supervisor.forget(&thread).unwrap();
         std::fs::remove_dir_all(home).unwrap();
     }
 
