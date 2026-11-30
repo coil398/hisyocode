@@ -1254,7 +1254,8 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     &root.text_input, InputField::SettingsSearch, &settings.query, "設定を検索", cx,
                 )))
                 .when(!settings.query.is_empty(), |field| field.child(
-                    div().id("settings-search-clear").cursor_pointer().text_color(rgb(theme.fg[1])).child("×")
+                    crate::ui::icon_close_button("settings-search-clear", theme)
+                        .debug_selector(|| "settings-search-clear".into())
                         .on_click(cx.listener(|root, _: &gpui::ClickEvent, window, cx| {
                             root.settings.set_query(String::new());
                             root.settings.search_focused = true;
@@ -1817,6 +1818,17 @@ fn group_filter(id: &str, root: &RootView, theme: Theme, cx: &mut Context<RootVi
         .flex().items_center().cursor_text().border_1().rounded(crate::theme::R_SM)
         .border_color(rgb(if active { theme.ring } else { theme.line }))
         .child(settings_filter_field(&root.text_input, &id, query, cx))
+        .when(!query.is_empty(), |field| field.child(
+            crate::ui::icon_close_button(SharedString::from(format!("{id}-filter-clear")), theme)
+                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, window, cx| {
+                    root.settings.group_filters.insert(id.clone(), String::new());
+                    root.settings.focused_filter = Some(id.clone());
+                    root.settings.search_focused = false;
+                    root.focus = Focus::Settings;
+                    root.ensure_focus(cx).focus(window);
+                    cx.notify();
+                })),
+        ))
 }
 
 fn model_visibility_groups(
@@ -2050,6 +2062,29 @@ fn qr_grid(qr: &qr::Qr, _theme: Theme) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn settings_search_clear_button_clears_query(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.dispatch("settings.open").unwrap();
+            root
+        });
+        cx.simulate_resize(gpui::size(px(980.), px(760.)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        view.update(cx, |root, cx| {
+            root.settings.set_query("network".into());
+            root.settings.search_focused = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("settings-search-clear").is_some());
+        let bounds = cx.debug_bounds("settings-search-clear").unwrap();
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(view.read_with(cx, |root, _| root.settings.query.is_empty()));
+        assert!(view.read_with(cx, |root, _| root.settings.search_focused));
+    }
 
     #[gpui::test]
     fn switch_moves_its_knob_and_can_be_activated_with_space(cx: &mut gpui::TestAppContext) {

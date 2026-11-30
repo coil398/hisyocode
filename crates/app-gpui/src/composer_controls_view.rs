@@ -1088,6 +1088,15 @@ impl RootView {
                     InputField::Folder
                 }, query, placeholder, cx),
             )
+            .when(!query.is_empty(), |field| field.child(
+                crate::ui::icon_close_button("picker-search-clear", theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.set_picker_query(String::new());
+                        root.picker.focus = PickerFocus::Search;
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })),
+            ))
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 root.picker.focus = PickerFocus::Search;
                 cx.notify();

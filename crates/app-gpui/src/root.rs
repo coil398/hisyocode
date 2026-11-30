@@ -885,6 +885,14 @@ impl RootView {
             return Ok(());
         }
         if normalized == "escape" && self.settings.open && !self.palette.open && self.pending_confirm.is_none() {
+            if self.settings.search_focused && !self.settings.query.is_empty() {
+                self.settings.set_query(String::new());
+                return Ok(());
+            }
+            if self.settings.focused_filter.is_some() && !self.settings.filter_text().is_empty() {
+                self.settings.set_filter_text(String::new());
+                return Ok(());
+            }
             return self.dispatch("settings.close");
         }
         if self.usage_page.open && !self.settings.open && !self.palette.open {
@@ -954,6 +962,10 @@ impl RootView {
             && !self.palette.open
             && self.pending_confirm.is_none()
         {
+            if normalized == "escape" && !self.find.query.is_empty() {
+                self.set_find_query(String::new());
+                return Ok(());
+            }
             if normalized == "backspace" {
                 let mut query = self.find.query.clone();
                 query.pop();
@@ -978,6 +990,11 @@ impl RootView {
             }
         }
         if self.palette.open {
+            if normalized == "escape" && !self.palette.query.is_empty() {
+                self.palette.edit_query(String::new());
+                self.palette_scroll.scroll_to_item(0);
+                return Ok(());
+            }
             match normalized.as_str() {
                 "up" => self.palette.move_up(),
                 "down" => self.palette.move_down(),
@@ -6828,6 +6845,15 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
+                    .when(!self.find.query.is_empty(), |bar| bar.child(
+                        crate::ui::icon_close_button("find-query-clear", theme)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.set_find_query(String::new());
+                                this.focus = Focus::Find;
+                                this.ensure_focus(cx).focus(window);
+                                cx.notify();
+                            })),
+                    ))
                     .child(SharedString::from(self.find.status()))
                     .child(
                         div()
@@ -12374,6 +12400,9 @@ mod tests {
         view.update(cx, |root, _| {
             assert_eq!(root.find.hits.len(), 1);
             assert_eq!(root.find.status(), "1 / 1");
+            root.handle_key("escape").unwrap();
+            assert!(root.find.open);
+            assert!(root.find.query.is_empty());
             root.handle_key("escape").unwrap();
             assert!(!root.find.open);
 
