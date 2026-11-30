@@ -1285,6 +1285,54 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn project_terminal_drawer_sits_below_composer_and_spans_right_panel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.new_thread.open = true;
+            root.new_thread.cwd = std::env::temp_dir().display().to_string();
+            let key = root.terminal_project().unwrap().key();
+            let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+            push_test_tab(
+                &mut root.terminal_workers,
+                panel,
+                &key,
+                "sh",
+                MemoryShell::default(),
+            );
+            root.show_panel_tab(crate::root::right_panel::PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+
+        let terminal = cx.debug_bounds("project-terminal").expect("terminal drawer");
+        let composer = cx.debug_bounds("composer").expect("composer");
+        let sidebar_resize = cx.debug_bounds("sidebar-resize").expect("sidebar edge");
+        let right_panel = cx.debug_bounds("right-panel").expect("right panel");
+        assert!(terminal.top() > composer.bottom());
+        assert!(right_panel.bottom() <= terminal.top());
+        assert!((terminal.left() - sidebar_resize.right()).abs() <= px(1.));
+        assert_eq!(terminal.right(), px(1280.));
+        assert_eq!(
+            terminal.size.width,
+            right_panel.size.width + (right_panel.left() - terminal.left())
+        );
+
+        view.update(cx, |root, cx| {
+            root.fill.prefs.right_panel.open = false;
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let terminal = cx.debug_bounds("project-terminal").expect("terminal drawer without right panel");
+        let composer = cx.debug_bounds("composer").expect("composer without right panel");
+        assert!(terminal.top() > composer.bottom());
+        assert!((terminal.left() - sidebar_resize.right()).abs() <= px(1.));
+        assert_eq!(terminal.right(), px(1280.));
+    }
+
     #[test]
     fn legacy_open_terminal_loads_closed_and_saves_only_height() {
         let home = super::super::tests::temp_home("terminal-panel-prefs");

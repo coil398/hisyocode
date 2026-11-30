@@ -7958,8 +7958,10 @@ impl Render for RootView {
         let widths = self.window_widths(window);
         let content_width = widths.content;
         let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
-        self.resize_project_terminal(window, widths.conversation);
+        self.resize_project_terminal(window, widths.conversation + widths.panel);
         let file_open = self.file_preview_visible();
+        let terminal_visible = self.project_terminal_open()
+            && (!self.displaying_web_plugin() || file_open);
         let wide_info = widths.conversation >= THREAD_INFO_WIDE;
         let sidebar_layout = self.cached_sidebar_layout();
         let unread_count = sidebar_layout.unread(&self.unread).total
@@ -8131,6 +8133,9 @@ impl Render for RootView {
                 let header_data = self.thread_header_data();
                 let show_info = self.show_thread_info_card(header_data.limits.is_some());
                 view.child(
+                    div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
+                    .child(div().id("thread-work-row").flex().flex_row().flex_1().min_w_0().min_h_0()
+                    .child(
                     div()
                         .flex()
                         .flex_col()
@@ -8179,7 +8184,6 @@ impl Render for RootView {
                                                             .child(self.render_thread_info_card(&header_data, cx)),
                                                     ))))
                                         })
-                                        .when(!web_full, |chat| chat.child(self.render_project_terminal(window, cx)))
                                 })
                                 .when(!self.displaying_web_plugin() && !self.showing_external_thread(), |area| {
                                     area.child(composer_column().relative().min_h_0()
@@ -8208,11 +8212,14 @@ impl Render for RootView {
                             )
                         }))
                 )
-                .when(self.panel_tab().is_some(), |root| {
-                    root.child(gpui::AnyView::from(views.right_panel.clone()).cached(
+                    .when(self.panel_tab().is_some(), |row| {
+                    row.child(gpui::AnyView::from(views.right_panel.clone()).cached(
                         div().w(px(widths.panel)).h_full().flex_shrink_0().style().clone(),
                     ))
                 })
+                    )
+                    .when(terminal_visible, |area| area.child(self.render_project_terminal(window, cx)))
+                )
                 .when(self.project_git.picker && self.new_thread.open, |root| root.child(
                     div().id("branch-picker-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

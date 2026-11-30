@@ -1451,7 +1451,6 @@ impl RootView {
                         .child(super::command_button(cx, "repo.clone", "リポジトリを複製", theme))
                         .child(super::command_button(cx, "repo.init", "リポジトリを新規作成", theme)))),
             ))
-            .when(terminal_open, |chat| chat.child(self.render_project_terminal(window, cx)))
             .when_some(self.repo_message.as_ref(), |hero, message| {
                 hero.child(
                     div()
