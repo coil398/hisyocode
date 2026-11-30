@@ -133,6 +133,8 @@ mod root_regions;
 use root_regions::WindowRegions;
 #[path = "sidebar_index.rs"]
 mod sidebar_index;
+#[path = "unread.rs"]
+pub(crate) mod unread;
 use sidebar_index::{SidebarIndex, SidebarRequest, SidebarStatuses};
 #[path = "hermes.rs"]
 mod hermes;
@@ -282,6 +284,7 @@ struct SidebarThreadRow {
     key: ThreadKey,
     depth: usize,
     kid_count: usize,
+    unread_children: u64,
     open: bool,
     selected: bool,
     archived: bool,
@@ -294,6 +297,7 @@ struct SidebarThreadRow {
 enum SidebarContext {
     Thread(ThreadKey),
     Folder(String),
+    Unread { keys: Vec<ThreadKey>, web: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -450,6 +454,7 @@ pub struct RootView {
     context_gauge_hovered: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     sidebar_context: Option<(SidebarContext, gpui::Point<gpui::Pixels>)>,
+    unread: unread::Unread,
     context_menu: Option<link_menu::ContextMenu>,
     pub palette: Palette,
     palette_scroll: gpui::ScrollHandle,
@@ -729,6 +734,7 @@ impl RootView {
             context_gauge_hovered: false,
             thread_submenu: None,
             sidebar_context: None,
+            unread: unread::Unread::default(),
             context_menu: None,
             palette: Palette::new(),
             palette_scroll: gpui::ScrollHandle::new(),
@@ -1827,6 +1833,7 @@ impl RootView {
             return;
         }
         if let Some(index) = self.list.index_of(key) {
+            self.reopen_unread_item();
             self.leave_hermes();
             self.leave_plugin();
             self.reveal_sidebar_selection.set(true);
@@ -2990,6 +2997,7 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.reopen_unread_item();
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
@@ -3023,7 +3031,7 @@ impl RootView {
             return None;
         }
         if let Some(id) = &self.hermes.selected {
-            return Some(ThreadKey(format!("hermes:{id}")));
+            return Some(hermes::hermes_key(id));
         }
         self.selected_remote().map(|(remote, thread)| remote.key(thread)).or_else(|| self.selected_key())
     }
@@ -3286,11 +3294,13 @@ impl RootView {
                     let now = cx.background_executor().now().duration_since(started).as_millis() as u64;
                     let _ = this.update(cx, |root, cx| {
                         let notify = root.refresh.frame.features.notify;
-                        let changed = root.remotes.iter_mut()
-                            .find(|panel| panel.remote.id == id)
-                            .is_some_and(|panel| panel.finish_poll(generation, result, now, notify));
-                        if changed {
-                            cx.notify();
+                        if let Some(panel) = root.remotes.iter_mut().find(|panel| panel.remote.id == id) {
+                            let initial = !panel.has_history;
+                            let activity = result.as_ref().map(|snapshot| panel.unread_activity(snapshot)).unwrap_or_default();
+                            if panel.finish_poll(generation, result, now, notify) {
+                                root.observe_thread_activity(activity, initial, cx);
+                                cx.notify();
+                            }
                         }
                     });
                 }).detach();
@@ -3646,6 +3656,7 @@ impl RootView {
             return self.render_rail(index, cx).into_any_element();
         }
         let (section_list, parents, children) = &index.layout;
+        let unread = index.unread(&self.unread);
         let statuses = &index.statuses;
         let sidebar = div()
             .id("sidebar")
@@ -3773,7 +3784,7 @@ impl RootView {
                     (count + next_count, attention || (self.workspaces.all_collapsed && *next_attention))
                 })
         }).filter(|_| !self.workspaces.workspaces.is_empty());
-        list = list.child(self.workspace_sidebar_heading(workspace_summary, theme, cx));
+        list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
         let reveal_archive = self.reveal_sidebar_archive.replace(false);
         let mut item_index = 1 + usize::from(plugins_top);
@@ -3808,7 +3819,7 @@ impl RootView {
                     if group == name {
                         let summary = group_summaries[group];
                         item_index += 1;
-                        list = list.child(self.sidebar_group_header(name.clone(), label.clone(), summary, selected_workspace, theme, cx));
+                        list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.0, summary.1, unread.groups.get(group).copied().unwrap_or(0)), selected_workspace, theme, cx));
                         continue;
                     }
                     if !self.sidebar_group_open(group) {
@@ -3825,6 +3836,7 @@ impl RootView {
                 }
                 let header_section = section_status.to_owned();
                 let toggle_section = name.clone();
+                let menu_section = name.clone();
                 if workspace_section || section_status != "working" || self.fill.prefs.show_working || !open_section {
                     item_index += 1;
                     list = list.child(
@@ -3852,6 +3864,14 @@ impl RootView {
                             .when(!open_section && Self::section_has_pending(keys, parents, statuses), |header| {
                                 header.child(workspaces::attention_dot(name, theme))
                             })
+                            .when(!open_section, |header| header.children(
+                                crate::ui::unread_badge(unread.sections.get(name).copied().unwrap_or(0), theme)
+                            ))
+                            .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                root.open_section_read_menu(Some(&menu_section), event.position);
+                                cx.notify();
+                            }))
                             .child(
                                 div().flex_shrink_0().px_2().rounded_full()
                                     .debug_selector(|| format!("section-count-{name}-{count}"))
@@ -3877,6 +3897,7 @@ impl RootView {
                     item_index += 1;
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
+                        unread_children: unread.children.get(key).copied().unwrap_or(0),
                         selected, archived, workspace_section, is_remote, status: statuses.get(key),
                         section_status: section_status.to_owned(),
                     };
@@ -3951,11 +3972,12 @@ impl RootView {
     }
 
     fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let SidebarThreadRow { key, depth, kid_count, open, selected, archived,
+        let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
             workspace_section, is_remote, status, section_status } = spec;
         let (selected, archived, workspace_section, is_remote, status) =
             (*selected, *archived, *workspace_section, *is_remote, *status);
         let session = self.sidebar_session(key);
+        let unread = self.unread.thread(key);
         let drag_keys = if self.marked.contains(key) {
             self.marked.clone()
         } else {
@@ -4053,6 +4075,7 @@ impl RootView {
                     .cursor_pointer().text_color(rgb(theme.fg[1]))
                     .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0])))
                     .child(disclosure_icon(*open, theme))
+                    .when(!*open, |toggle| toggle.children(crate::ui::unread_badge(*unread_children, theme)))
                     .child(div().px_1().rounded_full().bg(rgb(theme.bg[2]))
                         .text_size(crate::theme::TEXT_MICRO).child(kid_count.to_string()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -4069,9 +4092,14 @@ impl RootView {
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.))
-                .child(crate::theme::single_line(title)
-                    .debug_selector(|| format!("thread-title-{}", key.0))
-                    .font_weight(if selected { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::MEDIUM }))
+                .child(div().flex().items_center().gap_1().min_w_0()
+                    .when(unread, |title| title.child(crate::theme::dot(theme.accent)
+                        .debug_selector(|| format!("thread-unread-{}", key.0))))
+                    .child(crate::theme::single_line(title)
+                        .debug_selector(|| format!("thread-title-{}", key.0))
+                        .font_weight(if unread { gpui::FontWeight::BOLD }
+                            else if selected { gpui::FontWeight::SEMIBOLD }
+                            else { gpui::FontWeight::MEDIUM })))
                 .child(
                     div().flex().items_center().gap_1()
                         .children(session.and_then(|session| crate::ui::provider_logo(
@@ -4143,7 +4171,10 @@ impl RootView {
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
             .py(crate::theme::SP_2)
-            .child(dispatch_icon_button(cx, "sidebar.toggle", Icon::ChevronRight, "サイドバーを開く", "sidebar.toggle", theme))
+            .child(div().flex().flex_col().items_center()
+                .child(dispatch_icon_button(cx, "sidebar.toggle", Icon::ChevronRight, "サイドバーを開く", "sidebar.toggle", theme))
+                .children(crate::ui::unread_badge(index.unread(&self.unread).total
+                    + self.unread.hermes_total + self.unread.web_total, theme)))
             .child(
                 dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
                     .size(crate::theme::CONTROL_H)
@@ -4197,9 +4228,11 @@ impl RootView {
                             this.select_key(&row_key);
                             cx.notify();
                         }));
-                    tile = tile.relative().child(
-                        crate::theme::dot(theme.status_bar(tone)).absolute().top(px(3.)).right(px(3.)),
-                    );
+                    tile = tile.relative()
+                        .child(crate::theme::dot(theme.status_bar(tone)).absolute().top(px(3.)).right(px(3.)))
+                        .when(root.unread.thread(&key), |tile| tile
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(crate::theme::dot(theme.accent).absolute().top(px(3.)).left(px(3.))));
                     tile.into_any_element()
                 }).w(crate::theme::SP_8));
 
@@ -7838,10 +7871,7 @@ impl Render for RootView {
             self.hermes.selected.as_deref().map(|id| self.hermes.title(id))
         } else if self.new_thread.open { None } else { session.map(|session| self.presented_title(session)) })
             .map(str::to_owned);
-        let title = window_title(pane_title.as_deref());
-        if window.window_title() != title {
-            window.set_window_title(&title);
-        }
+        self.sync_unread_visibility(window);
         let theme = Theme::current();
         let focus = self.ensure_focus(cx).tab_stop(self.settings.open);
         if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
@@ -7859,6 +7889,12 @@ impl Render for RootView {
         let file_open = self.file_preview_visible();
         let wide_info = widths.conversation >= THREAD_INFO_WIDE;
         let sidebar_layout = self.cached_sidebar_layout();
+        let unread_count = sidebar_layout.unread(&self.unread).total
+            + self.unread.hermes_total + self.unread.web_total;
+        let title = self.apply_unread_app_badge(window_title(pane_title.as_deref()), unread_count);
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
         let views = self.window_regions.as_ref().unwrap().clone();
         let detail = (!self.settings.open && !self.usage_page.open && !self.new_thread.open && !file_open && !self.displaying_web_plugin())
             .then(|| views.transcript.clone());
@@ -8249,6 +8285,7 @@ pub fn open(cx: &mut App) {
     hisyocode_core::dlog::start_background_writer();
     let monitor = ui_diagnostics::Monitor::start();
     let started = std::time::Instant::now();
+    let started_at = unread::now_ms();
     let load = cx.background_executor().spawn(async move {
         let _span = hisyocode_core::dlog::slow("startup.settings");
         use hisyocode_core::{hermes::Config, project_meta, project_providers::ProjectProviders, sidebar_plugins};
@@ -8263,7 +8300,9 @@ pub fn open(cx: &mut App) {
             recent_folders: RecentFolders::load(&home), hermes: Config::load(&home),
             plugins: sidebar_plugins::load_descriptors(&home, plugin_host::builtins()), plugin_config: sidebar_plugins::load_config(&home),
             projects: project_meta::load(&home), queue: QueueStore::load(&home),
-            providers: ProjectProviders::load(&home), live: LivePanel::desktop(), home,
+            providers: ProjectProviders::load(&home), live: LivePanel::desktop(),
+            unread: unread::Unread::new(unread::ThreadReads::load(&home), started_at),
+            features: hisyocode_core::extra::get_in(&home), home,
         }
     });
     cx.spawn(async move |cx| {
@@ -8290,6 +8329,8 @@ struct StartupData {
     queue: Result<QueueStore, &'static str>,
     providers: hisyocode_core::project_providers::ProjectProviders,
     live: LivePanel,
+    unread: unread::Unread,
+    features: hisyocode_core::extra::Features,
 }
 
 fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::Monitor>, started: Instant) {
@@ -8323,6 +8364,12 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 let home = startup.home;
                 root.project_terminals = startup.project_terminals;
                 root.term_base = Some(home.clone());
+                root.unread = startup.unread;
+                root.unread.focused = window.is_window_active();
+                cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
+                    root.sync_unread_visibility(window);
+                    cx.notify();
+                }).detach();
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
                 root.start_hermes(startup.hermes, cx);
                 root.apply_plugins(&home, startup.plugins, startup.plugin_config);
@@ -8342,6 +8389,7 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 })
                 .detach();
                 root.refresh.frame.projects = startup.projects;
+                root.refresh.frame.features = startup.features;
                 root.start_loaded_state_writer(home.clone(), startup.queue);
                 root.providers = startup.providers;
                 root.providers_dir = Some(home.clone());
@@ -8375,6 +8423,8 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
 /// バックグラウンドの更新結果を受け取る。
 fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
     let started = cx.background_executor().now();
+    #[cfg(windows)]
+    let handle = window.window_handle();
     cx.spawn_in(window, async move |this, cx| {
         let mut ticks: u64 = 0;
         loop {
@@ -8387,6 +8437,8 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if !root.desktop_services {
                     return;
                 }
+                #[cfg(windows)]
+                root.open_unread_notification(handle, cx);
                 let models = {
                     let _span = ui_diagnostics::span("model_catalog.snapshot");
                     model_catalog::snapshot(Some(root.models.revision))
@@ -8424,7 +8476,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     }
                 }
                 root.drive_hermes(cx);
-                if root.sync_webview_nav_updates() {
+                if root.sync_webview_nav_updates() | root.sync_web_unread(cx) {
                     cx.notify();
                 }
                 if !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()

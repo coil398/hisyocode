@@ -78,6 +78,7 @@ pub struct SessionList {
     detail: Option<(usize, Arc<Session>)>,
     pub(crate) detail_revision: u64,
     pub(super) sidebar_revision: u64,
+    pub(crate) unread_activity: Vec<(ThreadKey, Option<hisyocode_core::notify::Activity>, String)>,
 }
 
 impl SessionList {
@@ -86,7 +87,7 @@ impl SessionList {
         for (index, session) in sessions.iter().enumerate() {
             indices.entry(ThreadKey::of(session)).or_insert(index);
         }
-        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None, detail_revision: 0, sidebar_revision: 0 }
+        Self { sessions, selected: None, indices, reconnectable: BTreeSet::new(), detail: None, detail_revision: 0, sidebar_revision: 0, unread_activity: Vec::new() }
     }
 
     pub fn select(&mut self, index: usize) {

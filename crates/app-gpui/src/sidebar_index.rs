@@ -11,6 +11,58 @@ pub(super) struct SidebarIndex {
     pub layout: SidebarLayout,
     pub statuses: SidebarStatuses,
     pub owned_revision: (u64, u64),
+    unread: std::cell::RefCell<Option<(u64, SidebarUnread)>>,
+}
+
+#[derive(Default)]
+pub(super) struct SidebarUnread {
+    pub total: u64,
+    pub workspaces: u64,
+    pub sections: BTreeMap<String, u64>,
+    pub groups: BTreeMap<String, u64>,
+    pub children: BTreeMap<ThreadKey, u64>,
+}
+
+impl SidebarUnread {
+    fn count(layout: &SidebarLayout, unread: &BTreeSet<ThreadKey>) -> Self {
+        let (sections, parents, _) = layout;
+        let mut counts = Self::default();
+        if unread.is_empty() {
+            return counts;
+        }
+        let section_of: BTreeMap<_, _> = sections.iter().flat_map(|(name, _, keys)| {
+            keys.iter().map(move |key| (key, name))
+        }).collect();
+        for key in unread {
+            let Some(mut section) = section_of.get(key) else { continue };
+            let mut child = key;
+            while let Some(parent) = parents.get(child) {
+                *counts.children.entry(parent.clone()).or_default() += 1;
+                child = parent;
+            }
+            if let Some(parent_section) = section_of.get(child) {
+                section = parent_section;
+            }
+            counts.total += 1;
+            *counts.sections.entry((*section).clone()).or_default() += 1;
+            if let Some(group) = super::workspaces::sidebar_group(section) {
+                *counts.groups.entry(group.to_owned()).or_default() += 1;
+                if group.starts_with("workspace:") {
+                    counts.workspaces += 1;
+                }
+            }
+        }
+        counts
+    }
+}
+
+impl SidebarIndex {
+    pub(super) fn unread(&self, state: &super::unread::Unread) -> std::cell::Ref<'_, SidebarUnread> {
+        if self.unread.borrow().as_ref().is_none_or(|(revision, _)| *revision != state.revision) {
+            *self.unread.borrow_mut() = Some((state.revision, SidebarUnread::count(&self.layout, state.threads())));
+        }
+        std::cell::Ref::map(self.unread.borrow(), |cached| &cached.as_ref().unwrap().1)
+    }
 }
 
 #[derive(Default)]
@@ -312,6 +364,7 @@ impl SidebarIndex {
             layout: (sections, parents, children),
             statuses,
             owned_revision: request.owned_revision,
+            unread: Default::default(),
         }
     }
 }

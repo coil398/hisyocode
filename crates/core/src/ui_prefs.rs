@@ -1,7 +1,7 @@
 //! 箱で足す UI の小さな既定。Features の構造体リテラルは増やさない。
 
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs};
+use std::{collections::{BTreeMap, BTreeSet}, fs};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +226,56 @@ pub fn save(home: &Path, prefs: &UiPrefs) -> Result<(), String> {
     crate::events::ensure_dir(dir).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     crate::events::save_atomic(dir, &dest, &bytes).map_err(|e| e.to_string())
+}
+
+type Marker = (u64, u64);
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ThreadRead {
+    pub observed: Option<Marker>,
+    seen: Option<Marker>,
+    manual: bool,
+}
+
+impl ThreadRead {
+    pub fn unread(&self) -> bool {
+        self.manual || self.observed > self.seen
+    }
+
+    pub fn mark(&mut self, unread: bool) {
+        self.seen = self.observed;
+        self.manual = unread;
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ThreadReads(pub BTreeMap<crate::threads::ThreadKey, ThreadRead>);
+
+impl ThreadReads {
+    pub fn load(home: &Path) -> Self {
+        match std::fs::read(home.join(".hisyocode/unread.json")) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(reads) => reads,
+                Err(error) => {
+                    crate::dlog::err("unread.load", &error.to_string());
+                    Self::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => {
+                crate::dlog::err("unread.load", &error.to_string());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self, home: &Path) -> Result<(), String> {
+        let dir = home.join(".hisyocode");
+        let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+        crate::events::ensure_dir(&dir).map_err(|error| error.to_string())?;
+        crate::events::save_atomic(&dir, &dir.join("unread.json"), &bytes)
+            .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]

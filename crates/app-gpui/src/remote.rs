@@ -254,6 +254,9 @@ mod tests {
         );
         assert_eq!(initial.changed[&b].latest_turn_id.as_deref(), Some("turn"));
         assert_eq!(initial.changed[&b].session.id.0, "@pc:b");
+        let activity = initial.changed[&b].activity.unwrap();
+        assert_eq!(activity.seq, 3);
+        assert_eq!(activity.kind, hisyocode_core::notify::Kind::Approval);
         assert_eq!(worker.cursor(&b), 3);
 
         let unchanged = worker.apply(
@@ -657,6 +660,7 @@ pub(crate) struct RemotePanel {
     refresh_models: bool,
     pub state: RemoteState,
     pub(super) sidebar_revision: u64,
+    pub(super) has_history: bool,
     displays: HashMap<ThreadId, RemoteThreadDisplay>,
     // 履歴を読むのはバックグラウンドの RemotePoll だけ。
     history_worker: Arc<Mutex<RemoteHistoryWorker>>,
@@ -683,6 +687,7 @@ struct RemoteThreadDisplay {
     latest_turn_id: Option<String>,
     progress: Option<TurnProgress>,
     plan: crate::session_list::TranscriptPlan,
+    activity: Option<hisyocode_core::notify::Activity>,
 }
 
 struct RemoteHistoryDiff {
@@ -782,6 +787,8 @@ impl RemoteHistory {
             latest_turn_id,
             progress,
             plan,
+            activity: self.events.iter().rev()
+                .find_map(hisyocode_core::notify::Activity::from_event),
         }
     }
 }
@@ -844,6 +851,7 @@ impl RemotePanel {
             refresh_models: false,
             state: RemoteState::Unreachable { backoff: Backoff::default(), next_try_ms: 0 },
             sidebar_revision: 0,
+            has_history: false,
             displays: HashMap::new(),
             history_worker: Arc::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -953,6 +961,14 @@ impl RemotePanel {
         })
     }
 
+    pub(super) fn unread_activity(&self, snapshot: &RemoteSnapshot) -> Vec<(ThreadKey, Option<hisyocode_core::notify::Activity>, String)> {
+        snapshot.history.changed.iter().map(|(id, display)| (
+            self.key(id),
+            display.activity,
+            format!("{} · {}", self.remote.name, crate::session_list::display_title(&display.session)),
+        )).collect()
+    }
+
     pub fn finish_poll(
         &mut self,
         generation: u64,
@@ -988,6 +1004,7 @@ impl RemotePanel {
             }
         };
         self.state = RemoteState::Connected;
+        self.has_history = true;
         self.panel.last_error = None;
         match snapshot.models {
             Some(Ok(Some(models))) => self.models = models,
@@ -1007,7 +1024,7 @@ impl RemotePanel {
         self.displays.extend(snapshot.history.changed);
         self.panel.threads = snapshot.history.threads;
         self.panel.pending = snapshot.history.pending;
-        self.panel.enable_os_notify(notify);
+        self.panel.enable_notify(notify);
         self.panel.emit_notices(&format!("{}: ", self.remote.name));
         true
     }
