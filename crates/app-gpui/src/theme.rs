@@ -792,6 +792,68 @@ mod tests {
     }
 
     #[test]
+    fn web_design_tokens_match_desktop() {
+        let design: serde_json::Value =
+            serde_json::from_str(include_str!("../../../design-system.config.json")).unwrap();
+        let colors = &design["tokens"]["colors"];
+        for (mode, light) in [("dark", false), ("light", true)] {
+            let theme = ThemePreset::Default.theme(light);
+            for (name, color) in [
+                ("bg_rail", theme.bg[0]),
+                ("bg_canvas", theme.bg[1]),
+                ("bg_elevated", theme.bg[2]),
+                ("fg_primary", theme.fg[0]),
+                ("fg_secondary", theme.fg[1]),
+                ("fg_muted", theme.fg[2]),
+                ("card", theme.card),
+                ("log", theme.log),
+                ("line", theme.line),
+                ("line_strong", theme.line_strong),
+                ("ring", theme.ring),
+                ("accent", theme.accent),
+                ("on_accent", theme.on_accent),
+                ("success", theme.success),
+                ("warn", theme.warn),
+                ("danger", theme.danger),
+                ("info", theme.info),
+                ("idle", theme.idle),
+                ("done", theme.done),
+            ] {
+                assert_eq!(colors[mode][name], format!("#{color:06X}"), "{mode} {name}");
+            }
+        }
+
+        for (name, radius) in [
+            ("R_XS", R_XS),
+            ("R_SM", R_SM),
+            ("R_MD", R_MD),
+            ("R_LG", R_LG),
+            ("R_XL", R_XL),
+        ] {
+            assert_eq!(design["tokens"]["radii"][name], format!("{radius}"));
+        }
+        let system = &design["system"];
+        let scale = &system["typography"]["scale"];
+        let heights = &system["spacing_and_radii"]["control_heights"];
+        for (tokens, name, size) in [
+            (scale, "TEXT_MICRO", TEXT_MICRO),
+            (scale, "TEXT_XS", TEXT_XS),
+            (scale, "TEXT_SM", TEXT_SM),
+            (scale, "TEXT_BASE", TEXT_BASE),
+            (scale, "TEXT_LG", TEXT_LG),
+            (scale, "TEXT_XL", TEXT_XL),
+            (scale, "TEXT_TITLE", TEXT_TITLE),
+            (heights, "CONTROL_SM_H", CONTROL_SM_H),
+            (heights, "CONTROL_H", CONTROL_H),
+            (heights, "TOPBAR_H", TOPBAR_H),
+            (heights, "ROW_MIN_H", ROW_MIN_H),
+        ] {
+            let css = tokens[name].as_str().unwrap().split(" (").next().unwrap();
+            assert_eq!(css, format!("{}", size.to_pixels(px(STANDARD_REM_PX))), "{name}");
+        }
+    }
+
+    #[test]
     fn no_colored_side_bars_or_gradients_on_screens() {
         // 状態は小さな点か文字で示す。左端の色帯・グラデーションは使わない（利用者の指示）。
         for (name, src) in [

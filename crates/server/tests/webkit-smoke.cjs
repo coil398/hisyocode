@@ -5,6 +5,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const { devices, webkit } = require("playwright");
+const { tokens: { colors } } = require("../../../design-system.config.json");
 
 const [normalQr, slowQr] = process.argv.slice(2);
 const screenshots = process.env.HISYOCODE_WEBKIT_SCREENSHOTS;
@@ -37,23 +38,38 @@ function screenshot(page, name) {
 }
 
 async function screenshotBoth(page, name) {
-  if (name === "connected") assert.match(await page.locator("#connection").evaluate(node => getComputedStyle(node).color), /rgb\(158, 225, 196\)/);
-  await screenshot(page, `dark-${name}`);
-  await page.emulateMedia({ colorScheme: "light" });
-  if (name === "connected") assert.match(await page.locator("#connection").evaluate(node => getComputedStyle(node).color), /rgb\(33, 98, 77\)/);
-  await screenshot(page, `light-${name}`);
+  for (const colorScheme of ["dark", "light"]) {
+    await page.emulateMedia({ colorScheme });
+    if (name === "connected") {
+      const rgb = colors[colorScheme].success.slice(1).match(/../g).map(channel => parseInt(channel, 16));
+      assert.equal(await page.locator("#connection").evaluate(node => getComputedStyle(node).color),
+        `rgb(${rgb.join(", ")})`);
+    }
+    await screenshot(page, `${colorScheme}-${name}`);
+  }
   await page.emulateMedia({ colorScheme: "dark" });
 }
 
 async function main() {
   const browser = await webkit.launch();
   try {
-    const options = { ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, colorScheme: "dark" };
+    // Route failures at the browser boundary while testing the live connection.
+    const options = {
+      ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, colorScheme: "dark",
+      serviceWorkers: "block",
+    };
     const context = await browser.newContext(options);
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     await observe(page, "first pair and reload", async () => {
       let pairRequests = 0;
+      let serverAvailable = true;
+      let pageSocket;
+      await page.routeWebSocket("**/phone", socket => {
+        if (!serverAvailable) return socket.close();
+        pageSocket = socket;
+        socket.connectToServer();
+      });
       page.on("request", request => { if (new URL(request.url()).pathname === "/pair") pairRequests++; });
       const paired = page.waitForResponse(response => new URL(response.url()).pathname === "/pair");
       await page.goto(normalQr);
@@ -64,8 +80,9 @@ async function main() {
       await screenshotBoth(page, "connected");
       await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
       await screenshotBoth(page, "hidden");
-      let serverAvailable = false;
+      serverAvailable = false;
       await page.route("**/phone", route => serverAvailable ? route.continue() : route.abort());
+      await pageSocket?.close();
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.getByText("接続中…", { exact: true }).waitFor();
       await screenshotBoth(page, "reconnecting");

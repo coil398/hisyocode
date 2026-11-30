@@ -8,7 +8,7 @@ const labels = {
 };
 const providers = {
   codex: "Codex", claude: "Claude", opencode: "OpenCode",
-  cursor: "Cursor", grok: "Grok", devin: "Devin",
+  cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity",
 };
 const providerName = id => providers[id] || id;
 const revoked = new Error("接続が解除されました");
@@ -40,6 +40,18 @@ function button(text, action, className) {
   node.type = "button";
   node.addEventListener("click", action);
   return node;
+}
+
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#icon-" + name);
+  svg.append(use);
+  return svg;
 }
 
 function errorMessage(error, id = "error") {
@@ -224,7 +236,7 @@ function showPair() {
   $("prompt").value = "";
   $("photos").value = "";
   heading("hisyocode");
-  for (const id of ["back", "thread-list", "conversation", "alerts", "show-diff", "thread-menu", "new-thread"]) show(id, false);
+  for (const id of ["back", "thread-list", "thread-status", "conversation", "alerts", "show-diff", "thread-menu", "new-thread"]) show(id, false);
   show("startup-progress", false);
   show("logo", true);
   show("pair", true);
@@ -359,7 +371,6 @@ function drawSidebar(sections, query) {
     old.delete(section.id);
   }
   for (const node of old.values()) node.remove();
-  if (!visible.length && !query) list.append(element("p", "スレッドがありません", "muted"));
 }
 
 function sidebarSection(section, hasChildren, expanded) {
@@ -377,14 +388,15 @@ function sidebarSection(section, hasChildren, expanded) {
         else state.collapsed.add(section.id);
         drawSidebar(state.sidebar.sections, state.renderedQuery);
         $("list").querySelector(`[data-section="${CSS.escape(section.id)}"] button`)?.focus({ preventScroll: true });
-      }, "project-toggle");
-      const chevron = element("span", "›", "chevron");
-      chevron.setAttribute("aria-hidden", "true");
+      }, "project-toggle quiet");
+      const chevron = icon("chevron-right");
+      chevron.classList.add("chevron");
       toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.append(chevron, section.name);
+      toggle.append(chevron, element("span", section.name, "section-name"));
       if (!expanded && section.unreadCount) toggle.append(element("span", section.unreadCount, "unread-count"));
       heading.append(toggle);
     } else heading.textContent = section.name;
+    if (!hasChildren) header.dataset.count = section.threads.filter(thread => !thread.depth).length;
     header.append(heading);
     node.append(header);
   }
@@ -401,19 +413,27 @@ function sidebarSection(section, hasChildren, expanded) {
         event.preventDefault();
         openThread(link.hash);
       });
-      const info = element("div");
-      const subtitle = thread.subtitle.startsWith(thread.agent) ? thread.subtitle :
-        [thread.agent, thread.subtitle].filter(Boolean).join(" · ");
-      info.append(element("span", thread.title, "thread-title"),
-        element("span", subtitle, "muted"));
+      const title = element("div", null, "thread-heading");
+      if (thread.unread) {
+        const dot = element("span", null, "unread-badge");
+        dot.append(element("span", "未読", "sr-only"));
+        title.append(dot);
+      }
+      title.append(element("span", thread.title, "thread-title"));
       const meta = element("div", null, "thread-meta");
+      if (Object.hasOwn(providers, thread.provider)) meta.append(icon("provider-" + thread.provider));
+      const subtitle = thread.subtitle || thread.agent;
+      const description = element("span", subtitle, "thread-subtitle");
+      description.title = subtitle;
+      meta.append(description);
       if (thread.elapsed) meta.append(element("span", thread.elapsed, "elapsed"));
-      const status = element("span", thread.statusLabel, "state");
-      status.dataset.status = thread.status;
-      meta.append(status);
       if (thread.statusHint) meta.append(element("span", thread.statusHint, "status-hint"));
-      if (thread.unread) meta.append(element("span", "未読", "unread-badge"));
-      link.append(info, meta);
+      if (thread.statusLabel) {
+        const status = element("span", thread.statusLabel, "state");
+        status.dataset.status = thread.status;
+        meta.append(status);
+      }
+      link.append(title, meta);
       item.append(link);
       group.append(item);
     }
@@ -444,7 +464,7 @@ function routeToLocation() {
   state.activitySince = null;
   $("prompt").value = state.drafts.get(state.route) || "";
   $("photos").value = "";
-  $("photo-button").textContent = "写真";
+  photosChanged();
   resizePrompt();
   for (const id of ["turns", "approvals", "pending", "queue"]) {
     $(id).replaceChildren();
@@ -455,6 +475,7 @@ function routeToLocation() {
   show("conversation", Boolean(state.target));
   show("back", Boolean(state.target));
   show("logo", !state.target);
+  show("thread-status", false);
   show("show-diff", false);
   show("thread-menu", false);
   show("activity", false);
@@ -531,8 +552,12 @@ function applyDetail(detail, fresh = true) {
   }
   state.detail = detail;
   state.target = target(detail.thread);
-  heading(detail.thread.title,
-    [providerName(detail.thread.provider), detail.model].filter(Boolean).join(" · "));
+  heading(detail.thread.title, [providerName(detail.thread.provider), !detail.canSend && detail.model]
+    .filter(Boolean).join(" · "));
+  const status = $("thread-status");
+  status.textContent = detail.thread.status === "waitingApproval" ? "要対応" : labels[detail.thread.status] || "";
+  status.dataset.status = detail.thread.status;
+  show("thread-status", Boolean(status.textContent));
   show("show-diff", true);
   show("thread-menu", !detail.archived);
   show("compose", !detail.archived && (detail.canSend || detail.canInterrupt));
@@ -541,7 +566,7 @@ function applyDetail(detail, fresh = true) {
   show("choose-model", detail.canSend);
   updateComposer();
   resizePrompt();
-  const active = isActive(detail.thread.status);
+  const active = ["starting", "running"].includes(detail.thread.status);
   if (active) state.activitySince = detail.turns.at(-1)?.startedAt ?? state.activitySince ?? Date.now();
   else state.activitySince = null;
   show("activity", active);
@@ -588,10 +613,22 @@ function updateComposer() {
   const detail = state.detail;
   if (!detail) return;
   const hasDraft = Boolean($("prompt").value.trim() || $("photos").files.length);
+  $("compose").classList.toggle("has-draft", hasDraft);
   show("send", detail.canSend && !detail.canInterrupt);
   show("interrupt", detail.canInterrupt);
   show("queue-send", detail.canSend && detail.canInterrupt && hasDraft);
   show("send-now", detail.canSend && detail.canSendNow && hasDraft);
+  const provider = detail.thread.provider;
+  const options = turnOptions.get(state.route);
+  const model = options?.label || detail.model;
+  const label = [providerName(provider), model].filter(Boolean).join(" · ");
+  const control = $("choose-model");
+  if (control.title !== label) {
+    const description = element("span", label);
+    control.replaceChildren(...(Object.hasOwn(providers, provider) ? [icon("provider-" + provider)] : []),
+      description, icon("chevron-right"));
+    control.title = label;
+  }
 }
 
 function resizePrompt() {
@@ -621,15 +658,20 @@ function drawTurns() {
     block.dataset.content = serialized;
     const opened = Array.from(prior?.querySelectorAll(".work") || [], work => work.open);
     let group;
-    let count = 0;
+    let tools = 0;
+    let thoughts = 0;
     let number = 0;
     for (const item of turn.items) {
       if (!item.text && !item.detail) continue;
       if (["user", "assistant", "notice", "error"].includes(item.kind)) group = null;
       if (item.kind === "user") {
-        block.append(element("p", item.text, "message user"));
+        const message = element("div", null, "message user");
+        message.append(element("div", "あなた", "speaker"), element("p", item.text));
+        block.append(message);
       } else if (item.kind === "assistant") {
-        block.append(markdownMessage(item.text));
+        const message = markdownMessage(item.text);
+        message.prepend(element("div", "アシスタント", "speaker"));
+        block.append(message);
       } else if (item.kind === "notice" || item.kind === "error") {
         block.append(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
       } else {
@@ -637,10 +679,13 @@ function drawTurns() {
           group = element("details", null, "work");
           group.append(element("summary"));
           group.open = opened[number++] || false;
-          count = 0;
+          tools = thoughts = 0;
           block.append(group);
         }
-        group.firstChild.textContent = "作業ログ " + ++count + " 件";
+        if (item.kind === "work") thoughts++;
+        else tools++;
+        group.firstChild.textContent = ["作業", tools && `ツール ${tools} 件`, thoughts && `思考 ${thoughts} 件`]
+          .filter(Boolean).join(" · ");
         const entry = element("div", null, "work-entry");
         const title = { command: "コマンド", file: "変更ファイル", attachment: "添付" }[item.kind];
         if (title) entry.append(element("strong", title));
@@ -668,18 +713,18 @@ function drawTurns() {
 function drawApprovals(container, docked = false) {
   const fields = state.target;
   const rows = state.detail.approvals;
-  container.replaceChildren(...(docked ? rows.slice(0, 1) : rows).map(approval => {
+  container.replaceChildren(...(docked ? rows.slice(0, 1) : rows.slice(1)).map(approval => {
     const card = element("div", null, "approval");
     card.dataset.approval = approval.id;
-    const label = approval.kind === "input" ? "質問" : "承認待ち";
-    card.append(element("strong", docked && rows.length > 1 ? label + " · " + rows.length + " 件" : label));
+    const label = approval.kind === "input" ? "質問" : "承認";
+    card.append(element("strong", docked && rows.length > 1 ? `${label} · あと ${rows.length - 1} 件` : label, "approval-title"));
     if (approval.detail) card.append(element("pre", approval.detail, "approval-detail"));
     const approvalFields = { ...fields, id: approval.id };
     if (approval.buttons) {
       const actions = element("fieldset", null, "actions");
-      for (const [label, allow] of [["許可", true], ["拒否", false]]) {
+      for (const [label, allow] of [["拒否", false], ["許可", true]]) {
         actions.append(button(label, () => answerApproval({ ...approvalFields, allow }),
-          allow ? "primary" : ""));
+          allow ? "primary" : "quiet deny"));
       }
       card.append(actions);
     }
@@ -825,7 +870,10 @@ async function imagePart(file) {
 
 function photosChanged(input = "photos", control = "photo-button") {
   const count = $(input).files.length;
-  $(control).textContent = count ? "写真 " + count + " 枚" : "写真";
+  const label = count ? "写真 " + count + " 枚" : "写真";
+  $(control).querySelector(".photo-count").textContent = count || "";
+  $(control).setAttribute("aria-label", label);
+  $(control).title = label;
   updateComposer();
 }
 
@@ -846,7 +894,8 @@ async function send(now) {
   if (!text.trim() && files.length === 0) return;
   const fields = state.target;
   const route = state.route;
-  const options = turnOptions.get(route) || {};
+  const { model, effort } = turnOptions.get(route) || {};
+  const options = { model, effort };
   $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
   try {
     const parts = await promptParts(text, files);
@@ -887,13 +936,15 @@ function drawPatch(patch, text) {
       next = Number(range[2]);
       hunk = true;
     }
-    const mark = hunk && !range ? line[0] : "";
+    const mark = hunk && !range && /^[ +\-]/.test(line) ? line[0] : "";
     const row = element("span", null, "diff-line");
+    if (range) row.classList.add("hunk");
     if (mark === "+") row.classList.add("added");
     if (mark === "-") row.classList.add("removed");
     row.append(element("span", [" ", "-"].includes(mark) ? old++ : "", "line-no"),
       element("span", [" ", "+"].includes(mark) ? next++ : "", "line-no"),
-      element("span", line, "line-code"));
+      element("span", mark, "line-mark"),
+      element("span", mark ? line.slice(1) : line, "line-code"));
     fragment.append(row);
   }
   patch.replaceChildren(fragment);
@@ -1000,8 +1051,11 @@ async function openModel(fresh) {
     catalog: null, models: [], route: state.route, projects, agents: [], starting: false,
   };
   picker = next;
-  $("model-title").textContent = project ? "新しいスレッド" : "モデル";
-  $("model-submit").textContent = project ? "始める" : "選ぶ";
+  $("model").classList.toggle("new-thread", Boolean(project));
+  $("model-title").textContent = project ? "新規スレッド" : "モデル";
+  const action = project ? "送信" : "選ぶ";
+  $("model-submit").setAttribute("aria-label", action);
+  $("model-submit").title = action;
   $("model-submit").disabled = true;
   $("initial-prompt").value = "";
   $("initial-photos").value = "";
@@ -1011,7 +1065,8 @@ async function openModel(fresh) {
   $("project").replaceChildren(...projects.map(row => new Option(row.name, row.id)));
   show("project-label", Boolean(project));
   show("provider-label", Boolean(project));
-  show("initial-label", Boolean(project));
+  show("launch-context", Boolean(project));
+  show("initial-prompt", Boolean(project));
   show("account-label", false);
   show("permission-label", false);
   errorMessage(null, "model-error");
@@ -1056,7 +1111,9 @@ $("model-form").addEventListener("submit", async event => {
   const current = picker;
   const { project, route } = current;
   if (!project) {
-    turnOptions.set(route, options);
+    const label = options.model ? $("model-name").selectedOptions[0].textContent : "";
+    turnOptions.set(route, { ...options, label });
+    updateComposer();
     $("model").close();
     return;
   }

@@ -6,7 +6,7 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
     let (content_type, body): (&str, &[u8]) = match path {
         "/" => (
             "text/html; charset=utf-8",
-            include_bytes!("../webapp/index.html"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/index.html")),
         ),
         "/webapp/startup.js" => (
             "text/javascript; charset=utf-8",
@@ -22,11 +22,11 @@ pub(crate) fn serve(stream: &mut TcpStream, path: &str) -> bool {
         ),
         "/webapp/app.css" => (
             "text/css; charset=utf-8",
-            include_bytes!("../webapp/app.css"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/app.css")),
         ),
         "/webapp/manifest.webmanifest" => (
             "application/manifest+json",
-            include_bytes!("../webapp/manifest.webmanifest"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/manifest.webmanifest")),
         ),
         "/webapp/icon-192.png" => ("image/png", include_bytes!("../webapp/icon-192.png")),
         "/webapp/icon-512.png" => ("image/png", include_bytes!("../webapp/icon-512.png")),
