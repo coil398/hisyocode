@@ -1,15 +1,12 @@
-# hisyocode
+# macOS 版 hisyocode
 
-Claude Code / Codex / OpenCode / Cursor / Grok のセッションを一覧するアプリ。起動はリポジトリのルート。画面は GPUI の最小の窓。セッション一覧などは後のマイルストーン。
+GPUI のデスクトップアプリ。プロジェクトごとのスレッド、エージェントとの会話・承認、Git 差分、端末、PC や iPhone との接続を使える。
 
-```
-cd ../..
+Command Line Tools を用意し、リポジトリのルートで実行する。
+
+```sh
 zsh scripts/setup.sh
-cargo run -p hisyocode
+cargo run -p hisyocode --release
 ```
 
-Command Line Tools が必要。Xcode 本体は不要。
-
-窓は 960x600。タイトルは hisyocode。中はタイトルとバージョンだけ。
-
-手順の全体は [../../AI.md](../../AI.md)。実装の約束は [../../AGENTS.md](../../AGENTS.md)。機能を変えたら [使い方](../../crates/core/secretary-agent/skills/guide/docs/usage.md) も同じターンで直す。
+設定と操作は [使い方](../../crates/core/secretary-agent/skills/guide/docs/usage.md)。iPhone 版のビルドと接続は [iPhone 版 README](../../phone/README.md)。

@@ -2,29 +2,26 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>NSCameraUsageDescription</key>
-	<string>MacのQRを読む</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>秘書に話す</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>秘書に話す</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>席に写真を送る</string>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
-	<key>UILaunchScreen</key>
-	<dict>
-		<key>UIColorName</key>
-		<string></string>
-	</dict>
-	<key>UISupportedInterfaceOrientations</key>
-	<array>
-		<string>UIInterfaceOrientationPortrait</string>
-	</array>
+    <key>NSCameraUsageDescription</key>
+    <string>hisyocode の接続用 QR を読み取ります。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>同じネットワークの hisyocode に接続します。</string>
+    <key>NSUserNotificationsUsageDescription</key>
+    <string>スレッドの完了、失敗、承認待ちを通知します。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).refresh</string>
+    </array>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+    </array>
+    <key>HisyocodePushEntitlements</key>
+    <string>$(HISYOCODE_PUSH_ENTITLEMENTS)</string>
 </dict>
 </plist>
