@@ -341,8 +341,7 @@ impl Supervisor {
             for record in history {
                 // The inherited Started records delimit processes during replay. The
                 // provider's new Started record follows the snapshot.
-                if !matches!(record.event, AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }
-                    | AgentEvent::AvailableCommands { .. }) {
+                if crate::usage_history::inherited_by_fork(&record.event) {
                     deliver_at(&self.inner, &id, provider, record.event, record.at_ms);
                 }
             }
@@ -1887,7 +1886,7 @@ mod tests {
         let provider = fake.id();
         event_replay::persist_supervised(home.clone(), &sup);
         let source = ThreadId("h-source".into());
-        let history = [
+        let history: Vec<_> = [
             AgentEvent::Started { native_session_id: "source-native".into(), model: "source-model".into() },
             AgentEvent::Title { title: "出発点".into() },
             AgentEvent::TurnStarted { turn_id: "turn-1".into() },
@@ -1899,13 +1898,21 @@ mod tests {
                 id: "source-child".into(), title: None, status: crate::subagents::Status::Running,
                 summary: String::new(), started: true,
             },
+            AgentEvent::AvailableCommands { commands: Vec::new() },
+            AgentEvent::Usage { usage: crate::session::TokenUsage { input: 42, ..Default::default() } },
             AgentEvent::TurnCompleted { turn_id: "turn-1".into(), outcome: TurnOutcome::Completed },
             AgentEvent::Exited { code: Some(0) },
         ].into_iter().enumerate().map(|(index, event)| ThreadEvent {
             thread_id: source.clone(), seq: index as u64 + 1, at_ms: 100 + index as u64, event,
         }).collect();
         let params = StartParams { fork_from_native_id: Some("source-native".into()), ..params() };
-        let thread = sup.fork_owned(&provider, params, source.clone(), "出発点（分岐）".into(), history).unwrap();
+        let thread = sup.fork_owned(&provider, params, source.clone(), "出発点（分岐）".into(), history.clone()).unwrap();
+        let fork = sup.events_since(&thread, 0).unwrap().events;
+        let inherited = crate::usage_history::inherited_prefix(&fork, &history);
+        let (_, parent_usage) = crate::usage_history::from_events(&source.0, None, &history, 0);
+        let (_, fork_usage) = crate::usage_history::from_events(&thread.0, None, &fork, inherited);
+        assert_eq!(parent_usage.tokens().input, 42);
+        assert_eq!(fork_usage.tokens().input, 0);
         let reopened = event_replay::replay(&home, &thread.0).unwrap();
         assert_eq!(reopened.id.0, "fork-native");
         assert_eq!(reopened.title.as_deref(), Some("出発点（分岐）"));

@@ -275,16 +275,16 @@ pub fn from_events(
     (session, usage)
 }
 
+pub(crate) fn inherited_by_fork(event: &AgentEvent) -> bool {
+    !matches!(event, AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }
+        | AgentEvent::AvailableCommands { .. })
+}
+
 /// フォークにコピーされた履歴は、元のログと一致する先頭部分で判別する。
 pub fn inherited_prefix(events: &[ThreadEvent], parent: &[ThreadEvent]) -> usize {
     events
         .iter()
-        .zip(parent.iter().filter(|record| {
-            !matches!(
-                record.event,
-                AgentEvent::RateLimits { .. } | AgentEvent::Subagent { .. }
-            )
-        }))
+        .zip(parent.iter().filter(|record| inherited_by_fork(&record.event)))
         .take_while(|(copy, source)| copy.at_ms == source.at_ms && copy.event == source.event)
         .count()
 }
