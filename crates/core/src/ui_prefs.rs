@@ -136,6 +136,7 @@ pub enum ThreadInfoItem {
     Changes,
     Editor,
     Model,
+    Usage,
     Cost,
 }
 

@@ -426,7 +426,7 @@ impl RootView {
         .debug_selector(|| "github-thread-pr".into())
         .text_color(rgb(color))
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-            root.thread_info_open = false;
+            root.close_thread_info();
             root.show_panel_tab(PanelTab::Pull);
             root.show_github_detail(Query::Pull(number), cx);
         }));

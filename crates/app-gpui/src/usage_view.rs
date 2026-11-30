@@ -10,7 +10,7 @@ use gpui::{
 };
 use hisyocode_core::agent::{
     location::Location, probe_limit_at, Availability, LimitEvent, LocatedLimit, ProviderId,
-    RateWindow, UsageState,
+    RateLimitSnapshot, RateWindow, UsageState,
 };
 use hisyocode_core::session::{AgentKind, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
@@ -73,10 +73,7 @@ impl LimitProbe {
     }
 
     fn matches(&self, location: &Location, provider: &ProviderId) -> bool {
-        self.provider == *provider && match (&self.location, location) {
-            (Location::Wsl { distro: left }, Location::Wsl { distro: right }) => left.eq_ignore_ascii_case(right),
-            (left, right) => left == right,
-        }
+        self.provider == *provider && same_limit_location(&self.location, location)
     }
 
     fn start(
@@ -529,6 +526,7 @@ impl RootView {
             return;
         };
         self.refresh_limit_cache(home, cx);
+        let show_thread_info = self.thread_info_open || self.show_thread_info_card(true);
         let page = &mut self.usage_page;
         if !page.limit_cache_loaded {
             return;
@@ -540,10 +538,12 @@ impl RootView {
                 }
             }
         }
+        let mut cache_changed = false;
+        let mut fetching_changed = false;
         for event in page.limit_events.iter().flat_map(mpsc::Receiver::try_iter) {
             match event {
                 LimitEvent::Observed(limit) => {
-                    page.limit_cache_dirty |= page.limits.merge(
+                    cache_changed |= page.limits.merge(
                         None, &limit.location, limit.provider.as_str(), &limit.state,
                     );
                 }
@@ -565,12 +565,15 @@ impl RootView {
         let visible = page.open && !self.settings.open && page.tab == Tab::Limits;
         let interval = if visible { LIMIT_VISIBLE_INTERVAL } else { LIMIT_BACKGROUND_INTERVAL };
         for probe in &mut page.limit_probes {
+            let fetching = probe.result.is_some();
             if let Some(state) = probe.finish(now) {
-                page.limit_cache_dirty |= page.limits.merge(
+                cache_changed |= page.limits.merge(
                     None, &probe.location, probe.provider.as_str(), &state,
                 );
             }
+            fetching_changed |= fetching && probe.result.is_none();
         }
+        page.limit_cache_dirty |= cache_changed;
         start_stale_limit_probes(
             &mut page.limit_probes,
             &page.limits.local,
@@ -578,6 +581,7 @@ impl RootView {
             self.sidebar.now_ms,
             interval,
             |location, provider| {
+                fetching_changed = true;
                 let (tx, rx) = mpsc::channel();
                 let (location, provider) = (location.clone(), provider.clone());
                 std::thread::spawn(move || {
@@ -586,6 +590,9 @@ impl RootView {
                 rx
             },
         );
+        if cache_changed || show_thread_info && (fetching_changed || page.limit_probes.iter().any(|probe| probe.result.is_some())) {
+            cx.notify();
+        }
     }
 
     pub(super) fn usage_footer(
@@ -768,6 +775,36 @@ impl RootView {
 }
 
 impl UsagePage {
+    pub(super) fn thread_limit<'a>(
+        &'a self,
+        host: Option<&str>,
+        live: &'a LivePanel,
+        location: &Location,
+        provider: &str,
+    ) -> Option<ThreadLimit<'a>> {
+        let provider = if usage_history::is_agy(provider) { "agy" } else { provider };
+        let cached = match host {
+            Some(host) => self.limits.remotes.get(host).map_or(&[][..], Vec::as_slice),
+            None => &self.limits.local,
+        };
+        let cached = cached.iter().find(|limit| {
+            limit.provider.as_str() == provider && same_limit_location(&limit.location, location)
+        }).map(|limit| &limit.state);
+        // The live aggregate has no location.
+        let latest = (location == &Location::Native && native_limits_only(live)).then(|| {
+            live.usage.iter().find(|(id, _)| provider_label(id.as_str()) == provider_label(provider))
+                .map(|(_, state)| state)
+        }).flatten();
+        let (snapshot, at_ms) = cached.into_iter().chain(latest).filter_map(|state| match state {
+            UsageState::Known { snapshot, at_ms } if !snapshot.windows.is_empty() => Some((snapshot, *at_ms)),
+            _ => None,
+        }).max_by_key(|(_, at_ms)| *at_ms)?;
+        let fetching = host.is_none() && self.limit_probes.iter().any(|probe| {
+            probe.result.is_some() && probe.provider.as_str() == provider && same_limit_location(&probe.location, location)
+        });
+        Some(ThreadLimit { snapshot, at_ms, fetching })
+    }
+
     fn merge_history_limits(&mut self, sources: &[Source]) {
         for source in sources {
             if let Some(state) = source.usage.limits.as_ref() {
@@ -1772,8 +1809,7 @@ fn limit_place(host: Option<&str>, location: &Location) -> String {
 }
 
 fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
-    let native_only = live.locations.iter().all(|place| *place == Location::Native)
-        && live.threads.iter().all(|thread| thread.location == Location::Native);
+    let native_only = native_limits_only(live);
     live.providers
         .iter()
         .filter_map(|provider| {
@@ -1793,6 +1829,40 @@ fn remote_limit_probes(live: &LivePanel) -> Vec<LocatedLimit> {
             Some(LocatedLimit { location, provider: provider.id.clone(), state })
         })
         .collect()
+}
+
+fn native_limits_only(live: &LivePanel) -> bool {
+    live.locations.iter().all(|place| *place == Location::Native)
+        && live.threads.iter().all(|thread| thread.location == Location::Native)
+}
+
+fn same_limit_location(left: &Location, right: &Location) -> bool {
+    match (left, right) {
+        (Location::Wsl { distro: left }, Location::Wsl { distro: right }) => left.eq_ignore_ascii_case(right),
+        (left, right) => left == right,
+    }
+}
+
+pub(super) struct ThreadLimit<'a> {
+    pub snapshot: &'a RateLimitSnapshot,
+    at_ms: u64,
+    fetching: bool,
+}
+
+impl ThreadLimit<'_> {
+    pub(super) fn render(&self, now_ms: u64, theme: Theme) -> Div {
+        div().debug_selector(|| "thread-info-usage".into()).flex().flex_col().gap_2()
+            .border_t_1().border_color(rgb(theme.line)).pt_2()
+            .child(div().flex().flex_wrap().items_center().justify_between().gap_x_2()
+                .child(div().flex().items_center().gap_2()
+                    .child("使用量")
+                    .children(self.snapshot.plan.as_deref().filter(|plan| !plan.is_empty()).map(|plan| {
+                        div().text_color(rgb(theme.fg[1])).child(plan.to_owned())
+                    })))
+                .child(limit_timestamp(self.at_ms, now_ms, self.fetching, theme)))
+            .children(self.snapshot.windows.iter().enumerate()
+                .map(|(index, window)| limit_window(index, window, now_ms, theme)))
+    }
 }
 
 fn limit_card(
@@ -1833,18 +1903,7 @@ fn limit_card(
                                     .child(provider_label(provider).to_owned()),
                             ),
                     )
-                    .child(
-                        div().flex().items_center().gap_1()
-                            .text_color(rgb(theme.fg[1])).text_size(theme::TEXT_MICRO)
-                            .child(limit_age(*at_ms, now_ms))
-                            .when(probe.is_some_and(|probe| probe.result.is_some()), |header| {
-                                let step = now_ms / super::REFRESH_TICK_MS % 6;
-                                let angle = gpui::radians(step as f32 * std::f32::consts::TAU / 6.);
-                                header.child(div().id("limit-spinner").debug_selector(|| "limit-spinner".into())
-                                    .child(crate::ui::icon(crate::ui::Icon::LoaderCircle, px(12.), theme.fg[1])
-                                        .with_transformation(gpui::Transformation::rotate(angle))))
-                            }),
-                    ),
+                    .child(limit_timestamp(*at_ms, now_ms, probe.is_some_and(|probe| probe.result.is_some()), theme)),
             )
             .child(div().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_XS).child(caption)),
         )
@@ -1854,6 +1913,21 @@ fn limit_card(
             card.child(div().id("limit-error").debug_selector(|| "limit-error".into())
                 .text_color(rgb(theme.danger)).text_size(theme::TEXT_XS).child("取得失敗"))
         }))
+}
+
+fn limit_timestamp(at_ms: u64, now_ms: u64, fetching: bool, theme: Theme) -> Div {
+    let age = limit_age(at_ms, now_ms);
+    let selector = format!("limit-age-{age}");
+    div().flex().items_center().gap_1().text_color(rgb(theme.fg[1])).text_size(theme::TEXT_MICRO)
+        .debug_selector(move || selector.clone())
+        .child(age)
+        .when(fetching, |header| {
+            let step = now_ms / super::REFRESH_TICK_MS % 6;
+            let angle = gpui::radians(step as f32 * std::f32::consts::TAU / 6.);
+            header.child(div().id("limit-spinner").debug_selector(|| "limit-spinner".into())
+                .child(crate::ui::icon(crate::ui::Icon::LoaderCircle, px(12.), theme.fg[1])
+                    .with_transformation(gpui::Transformation::rotate(angle))))
+        })
 }
 
 fn limit_age(at_ms: u64, now: u64) -> String {
@@ -1911,7 +1985,9 @@ fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Di
     } else {
         theme.accent
     };
+    let selector = format!("limit-window-{label}-{}", display.percent);
     div()
+        .debug_selector(move || selector.clone())
         .flex()
         .flex_col()
         .gap_1()
@@ -1957,6 +2033,87 @@ mod limit_tests {
     use super::*;
     use hisyocode_core::agent::{RateLimitSnapshot, ThreadEvent};
     use hisyocode_core::event_replay::ThreadMeta;
+
+    #[gpui::test]
+    fn thread_info_usage_uses_the_selected_provider_and_location(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::TurnStatus;
+
+        let (_tx, rx) = mpsc::channel();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let location = Location::Wsl { distro: "Ubuntu".into() };
+            let mut row = super::super::tests::session("info-usage", "会話", TurnStatus::Completed);
+            row.agent = AgentKind::Claude;
+            row.location = Some(location.clone());
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.fill.prefs.thread_info.visible = false;
+            let now = 1_800_000_000_000;
+            root.sidebar.now_ms = now;
+            root.usage_page.limits.merge(None, &Location::Native, "claude", &known_limit(now, 98.));
+            let mut probe = LimitProbe::new(location, ProviderId("claude".into()));
+            probe.result = Some(rx);
+            root.usage_page.limit_probes.push(probe);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(point, gpui::Modifiers::default());
+            draw(cx);
+        };
+        cx.simulate_resize(size(px(1380.), px(760.)));
+        draw(cx);
+        click(cx, "thread-info");
+        assert!(cx.debug_bounds("thread-info-popover").is_some());
+        assert!(cx.debug_bounds("thread-info-usage").is_none());
+        assert!(cx.debug_bounds("limit-spinner").is_none());
+
+        view.update(cx, |root, cx| {
+            let now = root.sidebar.now_ms;
+            let cached = UsageState::Known {
+                snapshot: RateLimitSnapshot {
+                    plan: Some("Max".into()),
+                    windows: vec![
+                        RateWindow {
+                            label: "5h".into(), used_percent: 32., window_minutes: Some(300),
+                            resets_at_ms: Some(now + 22 * 60_000),
+                        },
+                        RateWindow {
+                            label: "7d".into(), used_percent: 13., window_minutes: Some(10_080),
+                            resets_at_ms: Some(now + 3 * 24 * 60 * 60_000),
+                        },
+                    ],
+                },
+                at_ms: now - 4 * 60_000,
+            };
+            let location = Location::Wsl { distro: "ubuntu".into() };
+            root.usage_page.limits.merge(None, &location, "claude", &cached);
+            cx.notify();
+        });
+        draw(cx);
+        let panel = cx.debug_bounds("thread-info-popover").unwrap();
+        for selector in ["thread-info-usage", "limit-window-5時間-32.0%", "limit-window-週間-13.0%",
+            "limit-age-4分前", "limit-reset", "limit-spinner"]
+        {
+            assert!(panel.contains(&cx.debug_bounds(selector).unwrap().center()), "{selector}");
+        }
+        assert!(cx.debug_bounds("limit-window-週間-98.0%").is_none());
+        click(cx, "thread-info-toggle-visible");
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        let float = cx.debug_bounds("thread-info-card").unwrap();
+        assert!(float.contains(&cx.debug_bounds("thread-info-usage").unwrap().center()));
+
+        click(cx, "thread-info");
+        click(cx, "thread-info-items");
+        click(cx, "thread-info-toggle-usage");
+        assert!(cx.debug_bounds("thread-info-card").unwrap().size.height < float.size.height);
+        view.read_with(cx, |root, _| {
+            assert!(root.fill.prefs.thread_info.hidden.contains(&super::super::ThreadInfoItem::Usage));
+        });
+        let panel = cx.debug_bounds("thread-info-popover").unwrap();
+        assert!(panel.contains(&cx.debug_bounds("thread-info-usage").unwrap().center()));
+    }
 
     #[gpui::test]
     fn settings_usage_renders_antigravity_counts_and_omits_empty_models(cx: &mut gpui::TestAppContext) {

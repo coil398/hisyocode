@@ -25,6 +25,7 @@ use gpui::{div, px, rgb, Context, SharedString};
 use crate::qr;
 use crate::root::{input_field, plugin_host, settings_filter_field, Focus, InputField, RootView};
 use crate::theme::{Theme, ThemePreset};
+pub(crate) use crate::ui::toggle_switch;
 
 const DEFAULT_PORT: u16 = 17_475;
 const PAIR_PATH: &str = "/pair";
@@ -1932,28 +1933,6 @@ fn lan_ip_row(settings: &Settings, theme: Theme, cx: &mut Context<crate::root::R
                     cx.notify();
                 }))
         }))
-}
-
-pub(crate) fn toggle_switch(
-    id: impl Into<SharedString>,
-    label: &str,
-    on: bool,
-    theme: Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
-    let knob = format!("{id}-knob");
-    let state = if on { "オン" } else { "オフ" };
-    div().id(id.clone()).debug_selector(move || id.to_string())
-        .w(px(36.)).h(px(20.)).px(px(3.))
-        .flex().items_center().flex_shrink_0()
-        .when(on, |track| track.justify_end())
-        .tab_index(1).cursor_pointer()
-        .rounded(px(10.)).border_1().border_color(rgb(if on { theme.accent } else { theme.line_strong }))
-        .focus(move |style| style.border_color(rgb(theme.ring)))
-        .bg(rgb(if on { theme.accent } else { theme.bg[2] }))
-        .tooltip(crate::theme::tooltip(format!("{label} · {state}")))
-        .child(div().id(SharedString::from(knob.clone())).debug_selector(move || knob.clone())
-            .size(px(12.)).rounded(px(6.)).bg(rgb(if on { theme.on_accent } else { theme.fg[1] })))
 }
 
 pub(crate) fn control_button(
