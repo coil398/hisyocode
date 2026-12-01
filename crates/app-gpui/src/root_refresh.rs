@@ -1639,7 +1639,7 @@ impl RootView {
     }
 
     fn start_storage_maintenance(&self, cx: &mut Context<Self>) {
-        let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let home = hisyocode_core::sys::home_dir();
         cx.spawn(async move |this, cx| loop {
             let state = this.update(cx, |root, _| {
                 (root.fill.prefs.storage_auto_cleanup, root.fill.prefs.storage_cleanup_at)
@@ -1649,8 +1649,9 @@ impl RootView {
             if enabled && hisyocode_core::storage::cleanup_due(last, now) {
                 let target_home = home.clone();
                 let _ = cx.background_executor().spawn(async move {
-                    let plan = hisyocode_core::storage::cleanup_plan(&target_home, now);
-                    hisyocode_core::storage::execute_cleanup(&target_home, &plan)
+                    if let Err(err) = hisyocode_core::storage::cleanup_local(&target_home, now) {
+                        hisyocode_core::dlog::err("storage.cleanup", &err);
+                    }
                 }).await;
                 if this.update(cx, |root, _| {
                     root.fill.prefs.storage_cleanup_at = Some(now);

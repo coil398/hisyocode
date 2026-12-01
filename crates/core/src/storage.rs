@@ -7,8 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY_MS: u64 = 86_400_000;
 const LOG_DAYS: u64 = 14;
-const ORPHAN_DAYS: u64 = 14;
-const ARCHIVE_DAYS: u64 = 90;
 const TEMP_DAYS: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,12 +50,40 @@ pub struct Inventory {
 pub struct CleanupItem {
     pub label: String,
     pub bytes: u64,
-    path: PathBuf,
-    root: PathBuf,
+    relative: PathBuf,
+    reason: &'static str,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageLocation {
+    home: PathBuf,
+    label: String,
+}
+
+impl StorageLocation {
+    fn local(home: &Path) -> Self {
+        Self {
+            home: home.to_owned(),
+            label: "この PC".into(),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn inventory(&self) -> Inventory {
+        inventory_one(&self.home)
+    }
+
+    pub fn cleanup_plan(&self, now_ms: u64) -> CleanupPlan {
+        cleanup_plan_one(self, now_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupPlan {
+    location: StorageLocation,
     pub items: Vec<CleanupItem>,
     pub bytes: u64,
 }
@@ -72,8 +98,9 @@ fn root(home: &Path) -> PathBuf {
     home.join(".hisyocode")
 }
 
-fn data_roots(home: &Path) -> Vec<(PathBuf, String)> {
-    let mut roots = vec![(home.to_owned(), "この PC".to_owned())];
+pub fn locations(home: &Path) -> Vec<StorageLocation> {
+    #[allow(unused_mut)]
+    let mut roots = vec![StorageLocation::local(home)];
     // Test homes must not expand into the real Windows or WSL profiles.
     let isolated_test_home = home.ancestors().any(|path| {
         path.file_name()
@@ -85,14 +112,19 @@ fn data_roots(home: &Path) -> Vec<(PathBuf, String)> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WSL_INTEROP").is_some() {
         if let Some(path) = windows_profile_home() {
-            roots.push((path, "Windows".into()));
+            roots.push(StorageLocation {
+                home: path,
+                label: "Windows 側".into(),
+            });
         }
     }
     #[cfg(windows)]
     for (distro, path) in wsl_homes() {
-        roots.push((path, format!("WSL {distro}")));
+        roots.push(StorageLocation {
+            home: path,
+            label: format!("WSL（{distro}）側"),
+        });
     }
-    roots.retain(|(path, _)| path == home || root(path).is_dir());
     roots
 }
 
@@ -105,12 +137,32 @@ fn windows_profile_home() -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
-    let profile = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .replace('\\', "/");
+    windows_home_at(Path::new("/mnt"), &String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn windows_home_at(mount: &Path, profile: &str) -> Option<PathBuf> {
+    let profile = profile.trim().replace('\\', "/");
     let (drive, rest) = profile.split_once(":/")?;
-    let path = PathBuf::from(format!("/mnt/{}/{}", drive.to_ascii_lowercase(), rest));
-    root(&path).is_dir().then_some(path)
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let path = mount.join(drive.to_ascii_lowercase()).join(rest);
+    directory_exists(&root(&path)).then_some(path)
+}
+
+#[cfg(any(windows, test))]
+fn wsl_home_at(distro_share: &Path, user_home: &str) -> Option<PathBuf> {
+    let user_home = user_home.trim().strip_prefix('/')?;
+    let relative = Path::new(user_home);
+    if !relative
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let path = distro_share.join(relative);
+    directory_exists(&root(&path)).then_some(path)
 }
 
 #[cfg(windows)]
@@ -124,44 +176,45 @@ fn wsl_homes() -> Vec<(String, PathBuf)> {
     if !output.status.success() {
         return Vec::new();
     }
-    let bytes = &output.stdout;
-    let names = if bytes.starts_with(&[0xFF, 0xFE]) {
-        String::from_utf16_lossy(
-            &bytes[2..]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    names
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
+    use crate::agent::location::{decode_wsl_text, is_user_distro, parse_quiet_distros};
+    parse_quiet_distros(&output.stdout)
+        .into_iter()
+        .filter(|name| is_user_distro(name))
         .filter_map(|name| {
             let output = crate::sys::cmd("wsl.exe")
-                .args(["-d", name, "--exec", "sh", "-lc", "printf %s \"$HOME\""])
+                .args(["-d", &name, "--exec", "sh", "-lc", "printf %s \"$HOME\""])
                 .output()
                 .ok()?;
             if !output.status.success() {
                 return None;
             }
-            let user_home = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .replace('/', "\\");
-            let share = PathBuf::from(format!("\\\\wsl.localhost\\{name}{user_home}\\.hisyocode"));
-            share.is_dir().then(|| {
-                (
-                    name.to_owned(),
-                    PathBuf::from(format!("\\\\wsl.localhost\\{name}{user_home}")),
-                )
-            })
+            let user_home = decode_wsl_text(&output.stdout);
+            let share = PathBuf::from(format!(r"\\wsl.localhost\{name}"));
+            let path = wsl_home_at(&share, &user_home)?;
+            Some((name, path))
         })
         .collect()
 }
 
+pub(crate) fn is_redirect(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+fn directory_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_redirect(&meta))
+}
+
 fn walk_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if !directory_exists(path) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
@@ -170,7 +223,7 @@ fn walk_files(path: &Path, out: &mut Vec<PathBuf>) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_redirect(&meta) {
             continue;
         }
         if meta.is_dir() {
@@ -181,19 +234,31 @@ fn walk_files(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn webview_cache_path(path: &Path, base: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(base) else {
+fn webview_cache_path(relative: &Path) -> bool {
+    let Ok(relative) = relative.strip_prefix("webview") else {
         return false;
     };
-    let mut components = relative
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase());
-    if components.next().as_deref() != Some("webview") {
-        return false;
+    let relative = relative.strip_prefix("EBWebView").unwrap_or(relative);
+    let mut components = relative.components().peekable();
+    if components.peek().is_some_and(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        name == "Default"
+            || name
+                .strip_prefix("Profile ")
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+    }) {
+        components.next();
     }
-    components.any(|name| {
-        matches!(
-            name.as_str(),
+    let Some(cache) = components.next() else {
+        return false;
+    };
+    components.next().is_some()
+        && matches!(
+            cache
+                .as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .as_str(),
             "cache"
                 | "code cache"
                 | "gpucache"
@@ -204,7 +269,6 @@ fn webview_cache_path(path: &Path, base: &Path) -> bool {
                 | "component_crx_cache"
                 | "extensions_crx_cache"
         )
-    })
 }
 
 fn category(path: &Path, base: &Path, archived_events: &BTreeSet<PathBuf>) -> Category {
@@ -233,7 +297,7 @@ fn category(path: &Path, base: &Path, archived_events: &BTreeSet<PathBuf>) -> Ca
     {
         Category::Logs
     } else if matches!(name.as_ref(), "list-cache.json" | "models-cache.json")
-        || webview_cache_path(path, base)
+        || webview_cache_path(rel)
         || text.starts_with("cache/")
     {
         Category::Caches
@@ -242,24 +306,17 @@ fn category(path: &Path, base: &Path, archived_events: &BTreeSet<PathBuf>) -> Ca
     }
 }
 
-fn placement_map(home: &Path) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+fn archived_keys(home: &Path) -> BTreeSet<String> {
     let Ok(store) = crate::threads::MetaStore::load(home) else {
-        return (BTreeMap::new(), BTreeMap::new());
+        return BTreeSet::new();
     };
-    let mut archived = BTreeMap::new();
-    let mut deleted = BTreeMap::new();
-    for (key, meta) in store.threads {
-        match meta.placement {
-            crate::threads::Placement::Archived { at } => {
-                archived.insert(key.0, at);
-            }
-            crate::threads::Placement::Deleted { at } => {
-                deleted.insert(key.0, at);
-            }
-            _ => {}
-        }
-    }
-    (archived, deleted)
+    store
+        .threads
+        .into_iter()
+        .filter_map(|(key, meta)| {
+            matches!(meta.placement, crate::threads::Placement::Archived { .. }).then_some(key.0)
+        })
+        .collect()
 }
 
 fn event_key(path: &Path, root: &Path) -> Option<String> {
@@ -269,7 +326,7 @@ fn event_key(path: &Path, root: &Path) -> Option<String> {
     Some(id.to_string_lossy().replace('\\', "/"))
 }
 
-fn archived_paths(home: &Path, archived: &BTreeMap<String, u64>) -> BTreeSet<PathBuf> {
+fn archived_paths(home: &Path, archived: &BTreeSet<String>) -> BTreeSet<PathBuf> {
     let mut files = Vec::new();
     walk_files(&root(home).join("events"), &mut files);
     files
@@ -280,14 +337,16 @@ fn archived_paths(home: &Path, archived: &BTreeMap<String, u64>) -> BTreeSet<Pat
             };
             archived
                 .iter()
-                .any(|(key, _)| key.ends_with(&format!("/{id}")) || key == &id)
+                .any(|key| key.ends_with(&format!("/{id}")) || key == &id)
         })
         .collect()
 }
 
 fn inventory_one(home: &Path) -> Inventory {
-    let (archived, _) = placement_map(home);
-    let archived = archived_paths(home, &archived);
+    if !directory_exists(&root(home)) {
+        return Inventory::default();
+    }
+    let archived = archived_paths(home, &archived_keys(home));
     let mut files = Vec::new();
     walk_files(&root(home), &mut files);
     let mut inventory = Inventory::default();
@@ -307,268 +366,144 @@ fn inventory_one(home: &Path) -> Inventory {
     inventory
 }
 
-pub fn inventory(home: &Path) -> Inventory {
-    let mut total = Inventory::default();
-    for (home, _) in data_roots(home) {
-        let inventory = inventory_one(&home);
-        for (category, usage) in inventory.categories {
-            let row = total.categories.entry(category).or_default();
-            row.bytes = row.bytes.saturating_add(usage.bytes);
-            row.files += usage.files;
-        }
-        total.total.bytes = total.total.bytes.saturating_add(inventory.total.bytes);
-        total.total.files += inventory.total.files;
-    }
-    total
-}
-
-fn modified_ms(path: &Path) -> Option<u64> {
-    fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis() as u64)
-}
-
-fn contains_path(
-    value: &serde_json::Value,
-    attachment_root: &Path,
-    refs: &mut BTreeSet<PathBuf>,
-    unknown: &mut bool,
-) {
-    match value {
-        serde_json::Value::String(text) => {
-            let path = Path::new(text);
-            if path.is_absolute() && path.starts_with(attachment_root) {
-                refs.insert(path.to_path_buf());
-            } else if text
-                .to_ascii_lowercase()
-                .contains(".hisyocode/attachments/")
-                || text
-                    .to_ascii_lowercase()
-                    .contains(".hisyocode\\attachments\\")
-            {
-                *unknown = true;
-            }
-        }
-        serde_json::Value::Array(values) => values
-            .iter()
-            .for_each(|v| contains_path(v, attachment_root, refs, unknown)),
-        serde_json::Value::Object(values) => values
-            .values()
-            .for_each(|v| contains_path(v, attachment_root, refs, unknown)),
-        _ => {}
-    }
-}
-
-fn matches_thread_key(key: &str, id: &str) -> bool {
-    key.ends_with(&format!("/{id}")) || key == id
-}
-
-fn attachment_refs(
-    home: &Path,
-    deleted: &BTreeMap<String, u64>,
-    archived: &BTreeMap<String, u64>,
-    old_cutoff: u64,
-) -> (BTreeSet<PathBuf>, bool) {
-    let mut refs = BTreeSet::new();
-    let mut unknown = false;
+fn cleanup_plan_one(location: &StorageLocation, now_ms: u64) -> CleanupPlan {
+    let base = root(&location.home);
+    let mut plan = CleanupPlan {
+        location: location.clone(),
+        items: Vec::new(),
+        bytes: 0,
+    };
     let mut files = Vec::new();
-    let event_root = root(home).join("events");
-    walk_files(&event_root, &mut files);
-    let attachment_root = root(home).join("attachments");
+    for name in [
+        "list-cache.json",
+        "models-cache.json",
+        "usage-model-rates.json.tmp",
+    ] {
+        files.push(base.join(name));
+    }
+    if !directory_exists(&base) {
+        return plan;
+    }
+    if let Ok(entries) = fs::read_dir(&base) {
+        files.extend(entries.flatten().filter_map(|entry| {
+            is_model_cache_tmp(&entry.file_name().to_string_lossy()).then(|| entry.path())
+        }));
+    }
+    walk_files(&base.join("webview"), &mut files);
+    walk_files(&base.join("debug"), &mut files);
+
     for path in files {
-        let id = event_key(&path, &root(home)).unwrap_or_default();
-        let removed = deleted
-            .iter()
-            .any(|(key, at)| *at <= old_cutoff && matches_thread_key(key, &id));
-        let old_archive = archived
-            .iter()
-            .any(|(key, at)| *at <= old_cutoff && matches_thread_key(key, &id));
-        if removed || old_archive {
-            continue;
-        }
-        let Ok(body) = fs::read_to_string(path) else {
+        let relative = path.strip_prefix(&base).expect("file under storage root");
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        for line in body.lines() {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                contains_path(&value, &attachment_root, &mut refs, &mut unknown);
-            }
+        if !meta.is_file() || is_redirect(&meta) {
+            continue;
         }
-    }
-    (refs, unknown)
-}
-
-fn archived_attachment_refs(
-    home: &Path,
-    archived: &BTreeMap<String, u64>,
-    archived_cutoff: u64,
-) -> (BTreeSet<PathBuf>, bool) {
-    let mut refs = BTreeSet::new();
-    let mut unknown = false;
-    let mut files = Vec::new();
-    let base = root(home);
-    walk_files(&base.join("events"), &mut files);
-    let attachment_root = base.join("attachments");
-    for event in files {
-        let Some(id) = event_key(&event, &base) else {
+        let Some(reason) = cleanup_reason(relative, &meta, now_ms) else {
             continue;
         };
-        let is_old_archive = archived
-            .iter()
-            .any(|(key, at)| *at <= archived_cutoff && matches_thread_key(key, &id));
-        if !is_old_archive {
-            continue;
-        }
-        let Ok(body) = fs::read_to_string(event) else {
-            continue;
-        };
-        for line in body.lines() {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                contains_path(&value, &attachment_root, &mut refs, &mut unknown);
-            }
-        }
-    }
-    (refs, unknown)
-}
-
-fn candidate(plan: &mut CleanupPlan, base: &Path, path: PathBuf, label: &str) {
-    let Ok(relative) = path.strip_prefix(base) else {
-        return;
-    };
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return;
-    };
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return;
-    }
-    let bytes = meta.len();
-    plan.bytes = plan.bytes.saturating_add(bytes);
-    let relative = relative.to_string_lossy();
-    let label = if label.is_empty() {
-        relative.into_owned()
-    } else {
-        format!("{label} · {relative}")
-    };
-    plan.items.push(CleanupItem {
-        label,
-        bytes,
-        path,
-        root: base.to_owned(),
-    });
-}
-
-fn cleanup_plan_one(home: &Path, label: &str, now_ms: u64) -> CleanupPlan {
-    let base = root(home);
-    let mut plan = CleanupPlan::default();
-    let cutoff = |days: u64| now_ms.saturating_sub(days * DAY_MS);
-    for name in ["list-cache.json", "models-cache.json"] {
-        candidate(&mut plan, &base, base.join(name), label);
-    }
-
-    let mut all = Vec::new();
-    walk_files(&base, &mut all);
-    let (archived, deleted) = placement_map(home);
-    let archived_cutoff = cutoff(ARCHIVE_DAYS);
-    let deleted_cutoff = cutoff(ARCHIVE_DAYS);
-    for path in &all {
-        let relative = path
-            .strip_prefix(&base)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let modified = modified_ms(path).unwrap_or(now_ms);
-        if webview_cache_path(path, &base) {
-            candidate(&mut plan, &base, path.clone(), label);
-        } else if (relative.starts_with("debug/")
-            || name.starts_with("audit.") && name.ends_with(".jsonl")
-            || matches!(
-                name.as_ref(),
-                "audit.jsonl" | "send-err" | "sends.jsonl" | "send-results.json"
-            ))
-            && modified < cutoff(LOG_DAYS)
-        {
-            candidate(&mut plan, &base, path.clone(), label);
-        } else if relative.starts_with("events/")
-            && modified < deleted_cutoff
-            && event_key(path, &base).is_some_and(|id| {
-                deleted
-                    .iter()
-                    .any(|(key, at)| *at <= deleted_cutoff && matches_thread_key(key, &id))
-            })
-        {
-            candidate(&mut plan, &base, path.clone(), label);
-        } else if name.ends_with(".tmp") && modified < cutoff(TEMP_DAYS) {
-            candidate(&mut plan, &base, path.clone(), label);
-        }
-    }
-
-    let (refs, unknown_refs) = attachment_refs(home, &deleted, &archived, deleted_cutoff);
-    let (archived_refs, unknown_archived_refs) =
-        archived_attachment_refs(home, &archived, archived_cutoff);
-    let mut attachments = Vec::new();
-    walk_files(&base.join("attachments"), &mut attachments);
-    for path in attachments {
-        let modified = modified_ms(&path).unwrap_or(now_ms);
-        if !unknown_refs
-            && !unknown_archived_refs
-            && archived_refs.contains(&path)
-            && !refs.contains(&path)
-        {
-            if modified < archived_cutoff
-                && fs::metadata(&path).is_ok_and(|meta| meta.len() >= 1024 * 1024)
-            {
-                candidate(&mut plan, &base, path, label);
-            }
-        } else if !unknown_refs
-            && !unknown_archived_refs
-            && !refs.contains(&path)
-            && modified < cutoff(ORPHAN_DAYS)
-        {
-            candidate(&mut plan, &base, path, label);
-        }
+        plan.bytes = plan.bytes.saturating_add(meta.len());
+        plan.items.push(CleanupItem {
+            label: relative.to_string_lossy().into_owned(),
+            bytes: meta.len(),
+            relative: relative.to_owned(),
+            reason,
+        });
     }
     plan.items.sort_by(|a, b| a.label.cmp(&b.label));
     plan
+}
+
+fn is_model_cache_tmp(name: &str) -> bool {
+    name.strip_prefix("model-catalog.json.")
+        .and_then(|suffix| suffix.strip_suffix(".tmp"))
+        .and_then(|stamp| stamp.split_once('-'))
+        .is_some_and(|(pid, millis)| pid.parse::<u32>().is_ok() && millis.parse::<u64>().is_ok())
+}
+
+fn cleanup_reason(relative: &Path, meta: &fs::Metadata, now_ms: u64) -> Option<&'static str> {
+    let older_than = |days| {
+        meta.modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|age| age.as_millis() < u128::from(now_ms.saturating_sub(days * DAY_MS)))
+    };
+    if relative.parent() == Some(Path::new("")) {
+        let name = relative.to_str()?;
+        if matches!(name, "list-cache.json" | "models-cache.json") {
+            return Some("regenerable_cache");
+        }
+        if (name == "usage-model-rates.json.tmp" || is_model_cache_tmp(name))
+            && older_than(TEMP_DAYS)
+        {
+            return Some("stale_cache_temp");
+        }
+    } else if webview_cache_path(relative) {
+        return Some("webview_cache");
+    } else if relative.parent() == Some(Path::new("debug")) && older_than(LOG_DAYS) {
+        let name = relative.file_name()?.to_str()?;
+        if crate::dlog::is_old_log_name(name)
+            || name.starts_with("crash-") && name.ends_with(".txt")
+        {
+            return Some("old_debug_log");
+        }
+    }
+    None
+}
+
+impl CleanupPlan {
+    pub fn location_label(&self) -> &str {
+        self.location.label()
+    }
+
+    pub fn execute(&self, log_home: &Path) -> Result<CleanupResult, String> {
+        let base = root(&self.location.home);
+        let mut result = CleanupResult::default();
+        let now = now_ms();
+        for item in &self.items {
+            let path = base.join(&item.relative);
+            if path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != self.location.home)
+                .any(|dir| !directory_exists(dir))
+            {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file()
+                || is_redirect(&meta)
+                || cleanup_reason(&item.relative, &meta, now) != Some(item.reason)
+            {
+                continue;
+            }
+            if crate::dlog::remove_storage_file(
+                log_home,
+                &path,
+                &item.relative,
+                meta.len(),
+                self.location.label(),
+                item.reason,
+            )
+            .map_err(|err| format!("整理の記録を書けない: {err}"))?
+            {
+                result.bytes = result.bytes.saturating_add(meta.len());
+                result.files += 1;
+            }
+        }
+        Ok(result)
+    }
 }
 
 pub fn cleanup_plan(home: &Path, now_ms: u64) -> CleanupPlan {
-    let mut plan = CleanupPlan::default();
-    for (home, label) in data_roots(home) {
-        let next = cleanup_plan_one(&home, &label, now_ms);
-        plan.bytes = plan.bytes.saturating_add(next.bytes);
-        plan.items.extend(next.items);
-    }
-    plan.items.sort_by(|a, b| a.label.cmp(&b.label));
-    plan
+    StorageLocation::local(home).cleanup_plan(now_ms)
 }
 
-pub fn execute_cleanup(home: &Path, plan: &CleanupPlan) -> CleanupResult {
-    let mut result = CleanupResult::default();
-    let allowed = data_roots(home)
-        .into_iter()
-        .map(|(home, _)| root(&home))
-        .collect::<BTreeSet<_>>();
-    for item in &plan.items {
-        if !allowed.contains(&item.root) || !item.path.starts_with(&item.root) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&item.path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            continue;
-        }
-        if fs::remove_file(&item.path).is_ok() {
-            result.bytes = result.bytes.saturating_add(meta.len());
-            result.files += 1;
-        }
-    }
-    result
+pub fn cleanup_local(home: &Path, now_ms: u64) -> Result<CleanupResult, String> {
+    cleanup_plan(home, now_ms).execute(home)
 }
 
 pub fn now_ms() -> u64 {
@@ -608,7 +543,7 @@ mod tests {
         write(home.path(), "attachments/a.png", 20, 0, DAY_MS * 200);
         write(home.path(), "debug/a.jsonl", 30, 0, DAY_MS * 200);
         write(home.path(), "terminals/a.json", 40, 0, DAY_MS * 200);
-        let inventory = inventory(home.path());
+        let inventory = StorageLocation::local(home.path()).inventory();
         assert_eq!(inventory.total.bytes, 100);
         assert_eq!(
             inventory
@@ -627,153 +562,249 @@ mod tests {
     #[test]
     fn webview_cache_files_are_pruned_without_touching_profile_data() {
         let home = tempdir().unwrap();
-        let now = DAY_MS * 200;
-        write(
+        let now = now_ms();
+        let cache = write(
             home.path(),
             "webview/EBWebView/Default/Cache/data_0",
             10,
             100,
             now,
         );
-        write(
+        let state = write(
             home.path(),
-            "webview/EBWebView/Default/IndexedDB/state",
+            "webview/EBWebView/Default/IndexedDB/Cache/state",
             20,
             100,
             now,
         );
-        let inventory = inventory(home.path());
+        let inventory = StorageLocation::local(home.path()).inventory();
         assert_eq!(inventory.categories[&Category::Caches].bytes, 10);
         assert_eq!(inventory.categories[&Category::Other].bytes, 20);
-        let plan = cleanup_plan(home.path(), now);
-        assert!(plan.items.iter().any(|item| item
-            .label
-            .ends_with("webview/EBWebView/Default/Cache/data_0")));
-        assert!(!plan.items.iter().any(|item| item
-            .label
-            .ends_with("webview/EBWebView/Default/IndexedDB/state")));
+        assert_eq!(
+            cleanup_local(home.path(), now).unwrap(),
+            CleanupResult {
+                bytes: 10,
+                files: 1
+            }
+        );
+        assert!(!cache.exists());
+        assert_eq!(fs::read(state).unwrap(), vec![b'x'; 20]);
     }
 
     #[test]
-    fn archived_thread_usage_is_separate_and_large_old_attachments_are_candidates() {
+    fn cleanup_only_removes_regenerable_caches_and_old_debug_logs() {
         let home = tempdir().unwrap();
-        let now = DAY_MS * 200;
-        let archived_at = now - 100 * DAY_MS;
-        let event = write(home.path(), "events/archive.jsonl", 1, 100, now);
-        let attachment = write(
-            home.path(),
-            "attachments/archive.bin",
-            1024 * 1024 + 1,
-            100,
+        let now = now_ms();
+        let remove = [
+            ("list-cache.json", 0, "regenerable_cache"),
+            ("models-cache.json", 0, "regenerable_cache"),
+            ("debug/2020-01-01.jsonl", 20, "old_debug_log"),
+            ("debug/crash-123-456.txt", 20, "old_debug_log"),
+            ("model-catalog.json.123-456.tmp", 2, "stale_cache_temp"),
+            ("usage-model-rates.json.tmp", 2, "stale_cache_temp"),
+        ];
+        for (name, age, _) in remove {
+            write(home.path(), name, 3, age, now);
+        }
+        let keep = [
+            "audit.jsonl",
+            "audit.previous.jsonl",
+            "sends.jsonl",
+            "send-results.json",
+            "send-err/job.log",
+            "queue.json",
+            ".queue.json.1.2.tmp",
+            "config.json",
+            "events/codex/live.jsonl",
+            "events/codex/deleted.jsonl",
+            "events/codex/archive.jsonl",
+            "events/codex/malformed.jsonl",
+            "events/codex/sole-copy.tmp",
+            "attachments/referenced.png",
+            "attachments/unknown.tmp",
+            "attachments/archive.png",
+            "terminals/snapshot.tmp",
+            "home/sessions/conversation.tmp",
+            "debug/audit.jsonl",
+        ];
+        for name in keep {
+            write(home.path(), name, 7, 100, now);
+        }
+        for (id, attachment) in [("live", "referenced.png"), ("archive", "archive.png")] {
+            let base = root(home.path());
+            fs::write(
+                base.join(format!("events/codex/{id}.jsonl")),
+                serde_json::json!({"path": base.join("attachments").join(attachment)}).to_string(),
+            )
+            .unwrap();
+        }
+        let mut store = crate::threads::MetaStore::default();
+        let at = now - 100 * DAY_MS;
+        for (id, placement) in [
+            ("archive", crate::threads::Placement::Archived { at }),
+            ("deleted", crate::threads::Placement::Deleted { at }),
+        ] {
+            store.threads.insert(
+                crate::threads::ThreadKey(format!("codex/{id}")),
+                crate::threads::ThreadMeta {
+                    placement,
+                    ..Default::default()
+                },
+            );
+        }
+        store.save(home.path()).unwrap();
+        let new_log = write(home.path(), "debug/2020-01-02.jsonl", 4, 1, now);
+        let new_temp = write(home.path(), "model-catalog.json.123-789.tmp", 4, 0, now);
+        let before: Vec<_> = keep
+            .iter()
+            .map(|name| {
+                let path = root(home.path()).join(name);
+                let contents = fs::read(&path).unwrap();
+                (path, contents)
+            })
+            .collect();
+
+        let inventory = StorageLocation::local(home.path()).inventory();
+        assert!(inventory.categories[&Category::Archived].bytes > 0);
+        assert_eq!(
+            cleanup_local(home.path(), now).unwrap(),
+            CleanupResult {
+                bytes: 18,
+                files: 6
+            }
+        );
+        for (path, contents) in before {
+            assert_eq!(fs::read(&path).unwrap(), contents, "{path:?}");
+        }
+        assert!(new_log.exists());
+        assert!(new_temp.exists());
+
+        let records = removal_records(home.path());
+        assert_eq!(records.len(), remove.len());
+        for (name, _, reason) in remove {
+            let path = root(home.path()).join(name);
+            assert!(!path.exists());
+            assert!(
+                records.iter().any(|entry| {
+                    entry["path"] == name
+                        && entry["bytes"] == 3
+                        && entry["reason"] == reason
+                        && entry["location"] == "この PC"
+                }),
+                "missing deletion log for {name}"
+            );
+        }
+    }
+
+    fn removal_records(home: &Path) -> Vec<serde_json::Value> {
+        fs::read_dir(root(home).join("debug"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .flat_map(|path| {
+                fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .filter(|entry| entry["kind"] == "storage.removed")
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn automatic_cleanup_preserves_detected_windows_and_wsl_homes() {
+        let sandbox = tempdir().unwrap();
+        let now = now_ms();
+        let local = sandbox.path().join("local");
+        let mount = sandbox.path().join("mnt");
+        let windows = mount.join("c/Users/fixture");
+        let distro_share = sandbox.path().join("wsl.localhost/Fixture");
+        let wsl = distro_share.join("home/fixture");
+        let local_cache = write(&local, "list-cache.json", 3, 0, now);
+        let windows_cache = write(&windows, "list-cache.json", 7, 0, now);
+        let wsl_cache = write(&wsl, "models-cache.json", 8, 0, now);
+        let windows = windows_home_at(&mount, r"C:\Users\fixture").unwrap();
+        let wsl = wsl_home_at(&distro_share, "/home/fixture").unwrap();
+        let remote = StorageLocation {
+            home: windows,
+            label: "Windows 側".into(),
+        };
+        assert_eq!(remote.inventory().total.bytes, 7);
+        assert_eq!(
+            StorageLocation {
+                home: wsl,
+                label: "WSL（Fixture）側".into()
+            }
+            .inventory()
+            .total
+            .bytes,
+            8
+        );
+
+        assert_eq!(
+            cleanup_local(&local, now).unwrap(),
+            CleanupResult { bytes: 3, files: 1 }
+        );
+        assert!(!local_cache.exists());
+        assert_eq!(fs::read(&windows_cache).unwrap(), vec![b'x'; 7]);
+        assert_eq!(fs::read(&wsl_cache).unwrap(), vec![b'x'; 8]);
+
+        let plan = remote.cleanup_plan(now);
+        assert_eq!(plan.location_label(), "Windows 側");
+        assert_eq!(plan.items.len(), 1);
+        assert!(windows_cache.exists());
+        assert_eq!(
+            plan.execute(&local).unwrap(),
+            CleanupResult { bytes: 7, files: 1 }
+        );
+        assert!(!windows_cache.exists());
+        assert!(wsl_cache.exists());
+        assert!(removal_records(&local)
+            .iter()
+            .any(|entry| entry["location"] == "Windows 側"));
+    }
+
+    #[test]
+    fn cleanup_leaves_files_if_the_removal_cannot_be_logged() {
+        let home = tempdir().unwrap();
+        let now = now_ms();
+        let cache = write(home.path(), "list-cache.json", 3, 0, now);
+        fs::write(root(home.path()).join("debug"), "blocked").unwrap();
+        assert!(cleanup_local(home.path(), now).is_err());
+        assert_eq!(fs::read(cache).unwrap(), vec![b'x'; 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_redirected_storage_or_cache_directories() {
+        use std::os::unix::fs::symlink;
+
+        let local = tempdir().unwrap();
+        let remote = tempdir().unwrap();
+        let now = now_ms();
+        let cache = write(remote.path(), "list-cache.json", 3, 0, now);
+        symlink(root(remote.path()), root(local.path())).unwrap();
+        assert_eq!(cleanup_local(local.path(), now).unwrap().files, 0);
+        assert!(cache.exists());
+
+        fs::remove_file(root(local.path())).unwrap();
+        let cache = write(
+            remote.path(),
+            "webview/EBWebView/Default/Cache/data",
+            3,
+            0,
             now,
         );
-        fs::write(&event, format!(r#"{{"path":"{}"}}"#, attachment.display())).unwrap();
-        let mut store = crate::threads::MetaStore::default();
-        store.threads.insert(
-            crate::threads::ThreadKey("codex/archive".into()),
-            crate::threads::ThreadMeta {
-                placement: crate::threads::Placement::Archived { at: archived_at },
-                ..Default::default()
-            },
-        );
-        store.save(home.path()).unwrap();
-        let inventory = inventory(home.path());
-        assert!(inventory.categories[&Category::Archived].bytes > 0);
-        let plan = cleanup_plan(home.path(), now);
-        assert!(plan
-            .items
-            .iter()
-            .any(|item| item.label.ends_with("attachments/archive.bin")));
-        assert!(!plan
-            .items
-            .iter()
-            .any(|item| item.label.ends_with("events/archive.jsonl")));
-    }
-
-    #[test]
-    fn plan_only_selects_recreatable_or_explicitly_stale_files() {
-        let home = tempdir().unwrap();
-        let now = DAY_MS * 200;
-        write(home.path(), "list-cache.json", 1, 0, now);
-        write(home.path(), "config.json", 2, 100, now);
-        write(home.path(), "debug/old.jsonl", 3, 20, now);
-        write(home.path(), "debug/new.jsonl", 4, 1, now);
-        write(home.path(), "attachments/orphan.png", 5, 30, now);
-        write(home.path(), "attachments/referenced.png", 6, 30, now);
-        write(home.path(), "events/codex/live.jsonl", 7, 0, now);
-        write(home.path(), "events/codex/gone.jsonl", 8, 100, now);
-        let event = root(home.path()).join("events/codex/live.jsonl");
-        fs::write(
-            event,
-            format!(
-                r#"{{"seq":1,"path":"{}"}}"#,
-                root(home.path())
-                    .join("attachments/referenced.png")
-                    .display()
-            ),
-        )
-        .unwrap();
-        let mut store = crate::threads::MetaStore::default();
-        store.threads.insert(
-            crate::threads::ThreadKey("codex/gone".into()),
-            crate::threads::ThreadMeta {
-                placement: crate::threads::Placement::Deleted {
-                    at: now - 100 * DAY_MS,
-                },
-                ..Default::default()
-            },
-        );
-        store.save(home.path()).unwrap();
-        let plan = cleanup_plan(home.path(), now);
-        let selected = plan
-            .items
-            .iter()
-            .map(|item| item.label.as_str())
-            .collect::<Vec<_>>();
-        assert!(selected
-            .iter()
-            .any(|label| label.ends_with("list-cache.json")));
-        assert!(selected
-            .iter()
-            .any(|label| label.ends_with("debug/old.jsonl")));
-        assert!(selected
-            .iter()
-            .any(|label| label.ends_with("attachments/orphan.png")));
-        assert!(selected
-            .iter()
-            .any(|label| label.ends_with("events/codex/gone.jsonl")));
-        assert!(!selected.iter().any(|label| label.ends_with("config.json")));
-        assert!(!selected
-            .iter()
-            .any(|label| label.ends_with("debug/new.jsonl")));
-        assert!(!selected
-            .iter()
-            .any(|label| label.ends_with("attachments/referenced.png")));
-        assert!(!selected
-            .iter()
-            .any(|label| label.ends_with("events/codex/live.jsonl")));
-        assert_eq!(
-            plan.bytes,
-            plan.items.iter().map(|item| item.bytes).sum::<u64>()
-        );
-    }
-
-    #[test]
-    fn unknown_windows_attachment_paths_prevent_orphan_deletion() {
-        let home = tempdir().unwrap();
-        let now = DAY_MS * 200;
-        write(home.path(), "attachments/used.png", 8, 100, now);
-        write(home.path(), "events/codex/session.jsonl", 8, 0, now);
-        fs::write(
-            root(home.path()).join("events/codex/session.jsonl"),
-            r#"{"path":"C:\\Users\\me\\.hisyocode\\attachments\\used.png"}"#,
-        )
-        .unwrap();
-        let plan = cleanup_plan(home.path(), now);
-        assert!(!plan
-            .items
-            .iter()
-            .any(|item| item.label.ends_with("attachments/used.png")));
+        let relative = cache.strip_prefix(root(remote.path())).unwrap().to_owned();
+        let local_cache = write(local.path(), relative.to_str().unwrap(), 1, 0, now);
+        let plan = cleanup_plan(local.path(), now);
+        assert_eq!(plan.items.len(), 1);
+        fs::remove_file(&local_cache).unwrap();
+        fs::remove_dir(local_cache.parent().unwrap()).unwrap();
+        symlink(cache.parent().unwrap(), local_cache.parent().unwrap()).unwrap();
+        assert_eq!(plan.execute(local.path()).unwrap().files, 0);
+        assert_eq!(fs::read(cache).unwrap(), vec![b'x'; 3]);
     }
 
     #[test]

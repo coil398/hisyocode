@@ -934,8 +934,7 @@ pub(crate) struct PanelData {
     preferences: Arc<ModelPrefs>,
     key_groups: BTreeMap<&'static str, Vec<String>>,
     history_files: Option<u32>,
-    storage: Option<hisyocode_core::storage::Inventory>,
-    storage_plan: Option<hisyocode_core::storage::CleanupPlan>,
+    storage: Vec<(hisyocode_core::storage::Inventory, Arc<hisyocode_core::storage::CleanupPlan>)>,
     usage_summary: String,
     qr: Option<Arc<qr::Qr>>,
     phone_devices: Result<Vec<Device>, String>,
@@ -954,7 +953,7 @@ impl Default for PanelData {
     fn default() -> Self {
         Self {
             request: None, preferences: Arc::default(),
-            key_groups: BTreeMap::new(), history_files: None, storage: None, storage_plan: None, usage_summary: String::new(), qr: None,
+            key_groups: BTreeMap::new(), history_files: None, storage: Vec::new(), usage_summary: String::new(), qr: None,
             phone_devices: Ok(Vec::new()),
             service_supported: false, project_cwd: None, repo_lines: Vec::new(), comment_lines: Vec::new(),
             action_lines: Vec::new(), actions_allowed: false, schedule_lines: String::new(),
@@ -995,8 +994,10 @@ impl PanelData {
             data.phone_devices = phone_auth::list(home);
         }
         if request.page == Page::Data {
-            data.storage = Some(hisyocode_core::storage::inventory(home));
-            data.storage_plan = Some(hisyocode_core::storage::cleanup_plan(home, hisyocode_core::storage::now_ms()));
+            let now = hisyocode_core::storage::now_ms();
+            data.storage = hisyocode_core::storage::locations(home).into_iter()
+                .map(|location| (location.inventory(), Arc::new(location.cleanup_plan(now))))
+                .collect();
         }
         if let Some(cwd) = cwd {
             data.project_cwd = Some(cwd.to_path_buf());
@@ -1357,10 +1358,27 @@ fn storage_size(bytes: u64) -> String {
 
 fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView>) -> gpui::AnyElement {
     let data = root.frame_data();
-    let inventory = data.settings.storage.as_ref();
-    let plan = data.settings.storage_plan.clone().unwrap_or_default();
-    let mut lines = div().flex().flex_col().gap_1().mt_2();
-    if let Some(inventory) = inventory {
+    let storage = &data.settings.storage;
+    let mut lines = div().flex().flex_col().gap_2().mt_2()
+        .when(storage.is_empty(), |lines| lines.child(hint("使用量を読み込み中…", theme)));
+    for (index, (inventory, plan)) in storage.iter().enumerate() {
+        let selector = if index == 0 { "storage-organize".into() } else { format!("storage-organize-{index}") };
+        let button = crate::ui::compact_button(
+            SharedString::from(selector.clone()), "整理", crate::ui::ButtonVariant::Secondary,
+            false, !plan.items.is_empty(), theme,
+        )
+        .debug_selector(move || selector.clone())
+        .when(!plan.items.is_empty(), |button| {
+            let plan = plan.clone();
+            button.on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
+                root.request_storage_cleanup(plan.clone());
+                cx.notify();
+            }))
+        });
+        let mut section = div().flex().flex_col().gap_1().pt_2()
+            .child(div().flex().items_center().justify_between()
+                .child(div().font_weight(gpui::FontWeight::MEDIUM).child(plan.location_label().to_owned()))
+                .child(button));
         for category in [
             hisyocode_core::storage::Category::Events,
             hisyocode_core::storage::Category::Attachments,
@@ -1371,20 +1389,18 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
             hisyocode_core::storage::Category::Other,
         ] {
             let usage = inventory.categories.get(&category).cloned().unwrap_or_default();
-            lines = lines.child(div().flex().justify_between().text_size(crate::theme::TEXT_XS)
+            section = section.child(div().flex().justify_between().text_size(crate::theme::TEXT_SM)
                 .text_color(rgb(theme.fg[1])).child(category.label())
                 .child(format!("{} · {} 件", storage_size(usage.bytes), usage.files)));
         }
-        lines = lines.child(div().flex().justify_between().mt_1().font_weight(gpui::FontWeight::MEDIUM)
-            .child("合計").child(storage_size(inventory.total.bytes)));
-    } else {
-        lines = lines.child(hint("使用量を読み込み中…", theme));
+        lines = lines.child(section.child(div().flex().justify_between().mt_1()
+            .font_weight(gpui::FontWeight::MEDIUM).child("合計").child(storage_size(inventory.total.bytes))));
     }
     if let Some(bytes) = root.storage_freed {
         lines = lines.child(div().text_color(rgb(theme.accent)).child(format!("前回の整理で {} 解放", storage_size(bytes))));
     }
     let auto = root.fill.prefs.storage_auto_cleanup;
-    let auto_switch = crate::ui::toggle_switch("storage-auto-cleanup", "自動で整理", auto, theme)
+    let auto_switch = crate::ui::toggle_switch("storage-auto-cleanup", "この PC を自動で整理", auto, theme)
         .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
             root.fill.prefs.storage_auto_cleanup = !root.fill.prefs.storage_auto_cleanup;
             root.last_error = root.save_ui_preferences().err();
@@ -1396,14 +1412,6 @@ fn storage_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootVie
             .child(div().flex().flex_col().child(row.1).child(hint(row.2, theme)))
             .child(auto_switch))
         .child(lines)
-        .child(div().flex().items_center().justify_between().mt_2()
-            .child(hint("キャッシュ・古いログ・削除済みスレッド・一時ファイル・孤立した添付を整理", theme))
-            .child(crate::ui::compact_button("storage-organize", "整理", crate::ui::ButtonVariant::Secondary, false, true, theme)
-                .debug_selector(|| "storage-organize".into())
-                .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
-                    root.request_storage_cleanup(plan.clone());
-                    cx.notify();
-                }))))
         .into_any_element()
 }
 

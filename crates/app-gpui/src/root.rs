@@ -595,7 +595,7 @@ pub struct RootView {
     expanded_reasoning: BTreeSet<(u32, usize, bool)>,
     tool_expansion_thread: Option<ThreadKey>,
     pub pending_confirm: Option<PendingConfirm>,
-    pending_storage_plan: Option<hisyocode_core::storage::CleanupPlan>,
+    pending_storage_plan: Option<Arc<hisyocode_core::storage::CleanupPlan>>,
     pub(crate) storage_freed: Option<u64>,
     pub auto_compacted: BTreeSet<String>,
     pub last_rollback: Option<String>,
@@ -1293,6 +1293,7 @@ impl RootView {
                 self.clear_diff_comment_target();
                 if let Some(pending) = self.pending_confirm.take() {
                     if pending.command == "action.trust" { self.record_action_permission(false)?; }
+                    if pending.command == "storage.cleanup" { self.pending_storage_plan = None; }
                     self.settings.account_delete = None;
                     self.focus = if self.fullscreen_terminal() { Focus::Terminal }
                         else if self.settings.open { Focus::Settings } else { Focus::Composer };
@@ -5159,7 +5160,7 @@ impl RootView {
             let plan = self.pending_storage_plan.take().ok_or("整理対象がない")?;
             let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
             return self.manual_command("storage.cleanup", move || {
-                Ok(hisyocode_core::storage::execute_cleanup(&home, &plan))
+                plan.execute(&home)
             }, |root, result| {
                 root.storage_freed = Some(result.bytes);
                 root.settings.data_generation = root.settings.data_generation.wrapping_add(1);
@@ -5184,20 +5185,20 @@ impl RootView {
         Err("確認するものがない".into())
     }
 
-    pub(crate) fn request_storage_cleanup(&mut self, plan: hisyocode_core::storage::CleanupPlan) {
+    pub(crate) fn request_storage_cleanup(&mut self, plan: Arc<hisyocode_core::storage::CleanupPlan>) {
         if plan.items.is_empty() {
             self.fill.announce("整理するデータはありません");
             return;
         }
         let mut detail = plan.items.iter().map(|item| format!("{} · {}", item.label, format_storage_bytes(item.bytes))).collect::<Vec<_>>().join("\n");
         detail.push_str(&format!("\n\n合計 {} · {} 件", format_storage_bytes(plan.bytes), plan.items.len()));
-        self.pending_storage_plan = Some(plan);
         self.pending_confirm = Some(PendingConfirm {
             command: "storage.cleanup".into(),
-            title: "ストレージを整理".into(),
+            title: format!("{}のストレージを整理", plan.location_label()),
             detail,
             thread_keys: Vec::new(),
         });
+        self.pending_storage_plan = Some(plan);
     }
 
     fn reset_tool_expansion_for_thread(&mut self) {
@@ -8758,7 +8759,12 @@ impl RootView {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .child(SharedString::from(pending.title.clone())),
                         )
-                        .child(SharedString::from(pending.detail.clone()))
+                        .child(if pending.command == "storage.cleanup" {
+                            div().id("storage-cleanup-detail").max_h(px(280.)).overflow_y_scroll()
+                                .child(SharedString::from(pending.detail.clone())).into_any_element()
+                        } else {
+                            SharedString::from(pending.detail.clone()).into_any_element()
+                        })
                         .child({
                             let destructive = pending.command.contains("storage.cleanup")
                                 || pending.command.contains("delete")
@@ -10190,13 +10196,19 @@ mod tests {
 
         let mut root = RootView::with_sessions(Vec::new());
         root.term_base = Some(home.path().to_owned());
-        root.request_storage_cleanup(plan);
+        let plan = Arc::new(plan);
+        root.request_storage_cleanup(plan.clone());
         let pending = root.pending_confirm.as_ref().unwrap();
         assert_eq!(pending.command, "storage.cleanup");
+        assert!(pending.title.contains("この PC"));
         assert!(pending.detail.contains("list-cache.json"));
         assert!(pending.detail.contains("合計"));
         assert!(data.join("list-cache.json").exists());
+        root.dispatch("palette.close").unwrap();
+        assert!(root.pending_storage_plan.is_none());
+        assert!(data.join("list-cache.json").exists());
 
+        root.request_storage_cleanup(plan);
         root.confirm_pending().unwrap();
         assert!(!data.join("list-cache.json").exists());
         assert_eq!(std::fs::read_to_string(data.join("config.json")).unwrap(), "user setting");

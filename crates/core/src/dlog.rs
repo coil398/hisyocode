@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -274,8 +274,11 @@ fn tail_where(n: usize, include: impl Fn(&str) -> bool) -> String {
             }
         }
     }
-    files.sort();
-    let Some(last) = files.last() else {
+    let last = files.iter()
+        .filter(|path| path.file_name().is_some_and(|name| name != "log.jsonl"))
+        .max()
+        .or_else(|| files.last());
+    let Some(last) = last else {
         return String::new();
     };
     let raw = fs::read_to_string(last).unwrap_or_default();
@@ -368,37 +371,122 @@ pub fn maybe_sweep() {
 }
 
 pub fn sweep() {
-    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = dir();
+    let home = home();
+    sweep_at(&home);
+}
+
+fn sweep_at(home: &Path) {
+    let base = home.join(".hisyocode");
+    let dir = base.join("debug");
+    if [&base, &dir].into_iter().any(|path| {
+        !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !crate::storage::is_redirect(&meta))
+    }) {
+        return;
+    }
     let Ok(rd) = fs::read_dir(&dir) else {
         return;
     };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     let now = SystemTime::now();
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+    let current = format!("{}.jsonl", day(now.duration_since(UNIX_EPOCH).unwrap_or_default()));
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_debug_log_name) {
             continue;
         }
-        let Ok(meta) = fs::metadata(&p) else {
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.is_file() || crate::storage::is_redirect(&meta) {
             continue;
-        };
+        }
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-        if now.duration_since(modified).unwrap_or_default() > KEEP {
-            let _ = fs::remove_file(&p);
-            continue;
+        if name == current.as_str() {
+            total = total.saturating_add(meta.len());
+        } else if now.duration_since(modified).unwrap_or_default() > KEEP {
+            remove_old_log(home, &base, &path, meta.len(), "debug_log_age");
+        } else {
+            total = total.saturating_add(meta.len());
+            files.push((modified, meta.len(), path));
         }
-        files.push((modified, meta.len(), p));
     }
     files.sort_by_key(|(t, _, _)| *t);
-    let mut total: u64 = files.iter().map(|(_, n, _)| *n).sum();
-    let mut i = 0;
-    while total > MAX_BYTES && i < files.len() {
-        let (_, n, p) = &files[i];
-        let _ = fs::remove_file(p);
-        total = total.saturating_sub(*n);
-        i += 1;
+    for (_, bytes, path) in files {
+        if total <= MAX_BYTES {
+            break;
+        }
+        if remove_old_log(home, &base, &path, bytes, "debug_log_size_limit") {
+            total = total.saturating_sub(bytes);
+        }
     }
+}
+
+pub(crate) fn is_old_log_name(name: &str) -> bool {
+    let current = day(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default());
+    is_debug_log_name(name) && name.strip_suffix(".jsonl") != Some(current.as_str())
+}
+
+fn is_debug_log_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jsonl") else { return false };
+    if stem == "log" {
+        return true;
+    }
+    let date = stem.as_bytes();
+    date.len() == 10 && date.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 4 | 7) { *byte == b'-' } else { byte.is_ascii_digit() }
+    })
+}
+
+fn remove_old_log(home: &Path, base: &Path, path: &Path, bytes: u64, reason: &str) -> bool {
+    let relative = path.strip_prefix(base).expect("log file under storage root");
+    match remove_storage_file(home, path, relative, bytes, "この PC", reason) {
+        Ok(removed) => removed,
+        Err(err) => {
+            eprintln!("storage.remove_log_error path={relative:?} error={err}");
+            false
+        }
+    }
+}
+
+pub(crate) fn remove_storage_file(
+    home: &Path,
+    path: &Path,
+    relative: &Path,
+    bytes: u64,
+    location: &str,
+    reason: &str,
+) -> io::Result<bool> {
+    let _guard = WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let base = home.join(".hisyocode");
+    let dir = base.join("debug");
+    for directory in [&base, &dir] {
+        match fs::symlink_metadata(directory) {
+            Ok(meta) if meta.is_dir() && !crate::storage::is_redirect(&meta) => {}
+            Ok(_) => return Err(io::Error::other("debug log directory is redirected or not a directory")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(directory)?,
+            Err(err) => return Err(err),
+        }
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let log_path = dir.join(format!("{}.jsonl", day(now)));
+    if fs::symlink_metadata(&log_path).is_ok_and(|meta| crate::storage::is_redirect(&meta)) {
+        return Err(io::Error::other("debug log file is redirected"));
+    }
+    let mut log = fs::OpenOptions::new().create(true).append(true).open(log_path)?;
+    let mut entry = json!({
+        "at": now.as_millis(), "kind": "storage.remove_attempt",
+        "location": location, "path": relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
+        "bytes": bytes, "reason": reason,
+    });
+    // Record the path before removing it. If the log cannot be written, leave the file in place.
+    writeln!(log, "{entry}")?;
+    let removed = fs::remove_file(path);
+    entry["kind"] = json!(if removed.is_ok() { "storage.removed" } else { "storage.remove_failed" });
+    if let Err(err) = &removed {
+        entry["error"] = json!(err.to_string());
+    }
+    writeln!(log, "{entry}")?;
+    Ok(removed.is_ok())
 }
 
 fn write_line(v: &Value) {
@@ -434,21 +522,8 @@ fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-#[cfg(windows)]
-fn day(_: Duration) -> String {
-    "log".into()
-}
-
-#[cfg(unix)]
 fn day(now: Duration) -> String {
-    let seconds = now.as_secs() as libc::time_t;
-    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // gmtime_r initializes the caller-owned result on success.
-    if unsafe { libc::gmtime_r(&seconds, utc.as_mut_ptr()) }.is_null() {
-        return "log".into();
-    }
-    let utc = unsafe { utc.assume_init() };
-    format!("{:04}-{:02}-{:02}", utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday)
+    crate::sys::utc_timestamp(now.as_millis() as u64)[..10].to_owned()
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -472,6 +547,33 @@ fn skip_key(k: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_logs_deletions_and_keeps_the_active_and_audit_logs() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().join(".hisyocode");
+        let debug = base.join("debug");
+        fs::create_dir_all(&debug).unwrap();
+        let old_time = SystemTime::now() - KEEP - Duration::from_secs(600);
+        let active = debug.join(format!("{}.jsonl", day(SystemTime::now().duration_since(UNIX_EPOCH).unwrap())));
+        let stale = debug.join("2020-01-01.jsonl");
+        let audit = base.join("audit.jsonl");
+        for path in [&active, &stale, &audit] {
+            let mut file = fs::File::create(path).unwrap();
+            writeln!(file, "{{}}").unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(old_time)).unwrap();
+        }
+        sweep_at(home.path());
+        assert!(!stale.exists());
+        assert_eq!(fs::read_to_string(audit).unwrap(), "{}\n");
+        let log = fs::read_to_string(active).unwrap();
+        assert!(log.starts_with("{}\n"));
+        let record: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(record["kind"], "storage.removed");
+        assert_eq!(record["path"], "debug/2020-01-01.jsonl");
+        assert_eq!(record["bytes"], 3);
+        assert_eq!(record["reason"], "debug_log_age");
+    }
 
     #[test]
     fn redacts_secrets() {
