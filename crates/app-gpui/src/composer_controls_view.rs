@@ -1450,7 +1450,8 @@ impl RootView {
                     .child(self.render_fresh_git_controls(cx))
                     .child(self.render_fresh_context(window, cx))
                     .child(self.render_composer_notices(cx))
-                    .child(div().relative().children(composer_popups).child(composer)),
+                    // 折り返す下書きでも操作の行を入力欄の幅に合わせる。会話画面と同じく flex の列にする。
+                    .child(div().relative().flex().flex_col().children(composer_popups).child(composer)),
             )
     }
 

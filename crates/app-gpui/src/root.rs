@@ -10077,6 +10077,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn fresh_composer_keeps_send_at_the_right_edge_with_a_wrapping_draft(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| RootView::with_sessions(Vec::new()));
+        cx.simulate_resize(gpui::size(px(1400.), px(900.)));
+        for draft in ["short".to_owned(), format!("https://example.com/{}", "a".repeat(300)), "word ".repeat(200)] {
+            view.update(cx, |root, cx| {
+                root.open_new_thread().unwrap();
+                root.composer.set_draft(&draft);
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear());
+            let composer = cx.debug_bounds("composer").unwrap();
+            let send = cx.debug_bounds("composer-send").unwrap();
+            assert!(composer.right() - send.right() < px(32.),
+                "draft len {}: send {:?} composer {:?}", draft.len(), send, composer);
+        }
+    }
+
+    #[gpui::test]
     fn short_user_message_bubble_wraps_in_virtual_list(cx: &mut gpui::TestAppContext) {
         check_short_user_message_bubble(cx, true);
     }
