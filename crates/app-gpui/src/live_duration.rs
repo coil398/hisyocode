@@ -5,6 +5,7 @@ use gpui::{
     Task, TextStyle, Window,
 };
 use hisyocode_core::{session::Timestamp, tool_view::elapsed_text};
+use super::turn_spinner::{paint_shimmer_bands, shape_shimmer_bands, shimmer_phase};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Format {
@@ -39,6 +40,12 @@ impl Format {
 }
 
 pub(crate) fn label(durations: Option<&LiveDurations>, start: Timestamp, format: Format) -> Div {
+    label_with_highlight(durations, start, format, None)
+}
+
+pub(super) fn label_with_highlight(
+    durations: Option<&LiveDurations>, start: Timestamp, format: Format, highlight: Option<(u32, u32)>,
+) -> Div {
     let now = durations.map_or_else(crate::sidebar::now_ms, LiveDurations::now_ms);
     let seconds = now.saturating_sub(start) / 1000;
     let slot = div()
@@ -48,7 +55,8 @@ pub(crate) fn label(durations: Option<&LiveDurations>, start: Timestamp, format:
         .font_family(crate::theme::font_mono())
         .child(div().invisible().child(format.sizing_text(seconds)));
     let Some(durations) = durations.cloned() else {
-        return slot.child(div().absolute().inset_0().child(format.text(seconds)));
+        return slot.child(div().absolute().inset_0().when(highlight.is_some(), |label| label.text_right())
+            .child(format.text(seconds)));
     };
     slot.child(
         canvas(
@@ -69,6 +77,8 @@ pub(crate) fn label(durations: Option<&LiveDurations>, start: Timestamp, format:
                         style,
                         font_size,
                         line_height: window.line_height(),
+                        highlight,
+                        bands: None,
                         line: None,
                     });
                 }
@@ -88,6 +98,8 @@ struct Label {
     style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
+    highlight: Option<(u32, u32)>,
+    bands: Option<[(ShapedLine, Pixels); 3]>,
     line: Option<(u64, ShapedLine)>,
 }
 
@@ -146,12 +158,15 @@ impl LiveDurations {
         &self,
         window: &mut Window,
         cx: &mut App,
-        animate: bool,
+        active: bool,
+        shimmer: bool,
         notify: impl FnOnce(&mut App) + 'static,
     ) {
         let now_ms = self.now_ms();
         let mut state = self.state.borrow_mut();
         let mut next = None::<Timestamp>;
+        let mut animating = false;
+        let phase = shimmer.then(shimmer_phase);
         for label in &mut state.labels {
             let seconds = now_ms.saturating_sub(label.start) / 1000;
             if label
@@ -160,15 +175,31 @@ impl LiveDurations {
                 .is_none_or(|(shown, _)| *shown != seconds)
             {
                 label.line = Some((seconds, shape(label, seconds, window)));
+                label.bands = None;
             }
             let (_, line) = label.line.as_ref().unwrap();
+            let mut bounds = label.bounds;
+            if label.highlight.is_some() {
+                let width = line.width.min(bounds.size.width);
+                bounds.origin.x = bounds.right() - width;
+                bounds.size.width = width;
+            }
             window.with_content_mask(Some(label.mask.clone()), |window| {
-                let _ = line.paint(label.bounds.origin, label.line_height, window, cx);
+                let _ = line.paint(bounds.origin, label.line_height, window, cx);
             });
+            if let (Some(phase), Some(colors)) = (phase, label.highlight) {
+                let bands = label.bands.get_or_insert_with(|| {
+                    shape_shimmer_bands(&line.text, &label.style, colors, bounds.size.width, window)
+                });
+                animating |= paint_shimmer_bands(bands, bounds, label.mask.bounds, label.line_height, phase, window, cx);
+            }
             let boundary = label.start + (seconds + 1) * 1000;
             next = Some(next.map_or(boundary, |best| best.min(boundary)));
         }
-        let Some(next) = next.filter(|_| animate) else {
+        if animating {
+            window.request_animation_frame();
+        }
+        let Some(next) = next.filter(|_| active) else {
             state.timer = None;
             return;
         };

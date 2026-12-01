@@ -1222,6 +1222,10 @@ pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
     session.turns.last().filter(|turn| turn.status.is_active())?.started_at
 }
 
+pub(crate) fn sidebar_completed_at(session: &Session) -> Option<u64> {
+    session.turns.last().and_then(|turn| turn.completed_at).or(session.updated_at)
+}
+
 fn tool_icon(item: &TurnItem) -> Option<crate::ui::Icon> {
     use crate::ui::Icon;
     match item {
@@ -1934,8 +1938,6 @@ pub(crate) fn rollup_status(
         .unwrap_or(own)
 }
 
-pub(crate) const STATUS_SLOT: gpui::Rems = crate::theme::text_units(54.);
-
 pub(crate) fn status_badge(status: RowStatus, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
     status_badge_label(status, status.label(), theme)
 }
@@ -1956,25 +1958,18 @@ pub(crate) fn status_badge_label(status: RowStatus, label: &'static str, theme: 
         .when_some(status.reason(), |badge, reason| badge.tooltip(crate::theme::tooltip(reason)))
 }
 
-pub(super) fn sidebar_status(status: RowStatus, show_label: bool, theme: crate::theme::Theme,
-    pulse: Option<gpui::AnyElement>,
-) -> gpui::Stateful<gpui::Div> {
+pub(super) fn sidebar_attention(status: RowStatus, theme: crate::theme::Theme) -> gpui::Stateful<gpui::Div> {
     let color = theme.status_bar(status.tone());
-    let static_dot = pulse.is_none();
-    let badge = div().id("status-badge").flex().items_center().justify_end().flex_shrink_0()
+    div().id("status-badge").flex().items_center().justify_end().flex_shrink_0()
         .debug_selector(|| "status-badge".into())
         .gap(crate::theme::SP_1).text_size(crate::theme::TEXT_MICRO)
         .text_color(rgb(theme.fg[1]))
-        .transition_colors(crate::theme::MOTION_DELIBERATE, crate::theme::ease_out,
-            |cx| !crate::theme::reduce_motion(cx))
-        .children(pulse)
-        .when(static_dot, |badge| badge.child(crate::theme::dot(color).id("status-dot")
+        .child(crate::theme::dot(color).id("status-dot")
             .transition_colors(crate::theme::MOTION_DELIBERATE, crate::theme::ease_out,
-                |cx| !crate::theme::reduce_motion(cx))))
-        .tooltip(crate::theme::tooltip(status.text()));
-    badge.when(show_label, |badge| badge.w(STATUS_SLOT)
+                |cx| !crate::theme::reduce_motion(cx)))
         .child(crate::theme::single_line(status.label()).id("status-label")
-            .debug_selector(|| "status-label".into())))
+            .debug_selector(|| "status-label".into()))
+        .tooltip(crate::theme::tooltip(status.text()))
 }
 
 pub fn display_title(session: &Session) -> &str {

@@ -103,6 +103,9 @@ impl SidebarSnapshot {
             row.elapsed = row
                 .started_at
                 .map(|start| hisyocode_core::tool_view::elapsed_text(start, now));
+            row.completed_ago = row
+                .completed_at
+                .map(|at| hisyocode_core::session::relative_time(at, now));
         }
         serde_json::json!({ "sections": sections, "projects": self.projects })
     }
@@ -135,6 +138,9 @@ pub struct SidebarThread {
     #[serde(skip)]
     pub started_at: Option<u64>,
     pub elapsed: Option<String>,
+    #[serde(skip)]
+    pub completed_at: Option<u64>,
+    pub completed_ago: Option<String>,
 }
 
 #[derive(Serialize)]

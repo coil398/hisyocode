@@ -239,14 +239,8 @@ fn copy_row(
 }
 
 pub(crate) fn relative_age(time: u64) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let age = now.saturating_sub(time);
-    match age {
-        0..60 => "たった今".into(),
-        60..3600 => format!("{} 分前", age / 60),
-        3600..86400 => format!("{} 時間前", age / 3600),
-        _ => format!("{} 日前", age / 86400),
-    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    hisyocode_core::session::relative_time(time.saturating_mul(1000), now)
 }
 
 fn token_row(grant: Grant, theme: Theme, cx: &mut Context<RootView>) -> gpui::Div {

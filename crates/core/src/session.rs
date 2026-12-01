@@ -10,6 +10,16 @@ use crate::scan::{
 /// ミリ秒。scan の `started_at` / `Turn.at` と同じ。
 pub type Timestamp = u64;
 
+pub fn relative_time(at: Timestamp, now: Timestamp) -> String {
+    let age = now.saturating_sub(at) / 1000;
+    match age {
+        0..60 => "たった今".into(),
+        60..3600 => format!("{} 分前", age / 60),
+        3600..86400 => format!("{} 時間前", age / 3600),
+        _ => format!("{} 日前", age / 86400),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionId(pub String);

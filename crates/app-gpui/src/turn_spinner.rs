@@ -8,7 +8,7 @@ use std::{
 use gpui::{
     canvas, div, percentage, prelude::*, px, rgb, size, Animation, AnimationElement, AnimationExt,
     AnyElement, AnyView, App, Bounds, ContentMask, Context, Entity, Pixels, ShapedLine, Svg,
-    Transformation, Window,
+    SharedString, TextStyle, Transformation, Window,
 };
 
 use super::{live_duration::LiveDurations, RootView};
@@ -24,7 +24,7 @@ struct Placement {
 }
 
 #[derive(Clone, Default)]
-struct ShimmerPlacement {
+pub(super) struct ShimmerPlacement {
     bounds: Bounds<Pixels>,
     clip: Bounds<Pixels>,
     bands: [(ShapedLine, Pixels); 3],
@@ -38,7 +38,6 @@ pub(super) struct TurnSpinner {
     placement: Rc<Cell<Option<Placement>>>,
     shimmers: ShimmerSlots,
     sidebar_shimmers: ShimmerSlots,
-    sidebar_pulses: Rc<RefCell<Vec<Placement>>>,
 }
 
 impl Default for TurnSpinner {
@@ -47,7 +46,6 @@ impl Default for TurnSpinner {
             placement: Rc::new(Cell::new(None)),
             shimmers: Rc::default(),
             sidebar_shimmers: Rc::default(),
-            sidebar_pulses: Rc::default(),
         }
     }
 }
@@ -58,19 +56,8 @@ impl TurnSpinner {
         self.shimmers.borrow_mut().clear();
     }
 
-    pub(super) fn clear_sidebar_pulses(&self) {
-        self.sidebar_pulses.borrow_mut().clear();
+    pub(super) fn clear_sidebar_shimmers(&self) {
         self.sidebar_shimmers.borrow_mut().clear();
-    }
-
-    pub(super) fn pulse_dot(&self, color: u32) -> impl IntoElement {
-        let pulses = self.sidebar_pulses.clone();
-        canvas(move |bounds, window, _| {
-            let clip = window.content_mask().bounds.intersect(&bounds);
-            if !clip.is_empty() {
-                pulses.borrow_mut().push(Placement { bounds, clip, color });
-            }
-        }, |_, (), _, _| {}).size(crate::theme::SP_1_5).flex_shrink_0()
     }
 
     fn slot(&self, color: u32) -> impl IntoElement {
@@ -122,22 +109,12 @@ impl TurnSpinner {
                         *placement.borrow_mut() = None;
                         return;
                     }
-                    let style = window.text_style();
-                    let font_size = style.font_size.to_pixels(window.rem_size());
-                    let shape = |color| {
-                        let mut style = style.clone();
-                        style.color = rgb(color).into();
-                        let run = style.to_run(text.len());
-                        window.text_system().shape_line(text.clone(), font_size, &[run], None)
-                    };
                     *placement.borrow_mut() = Some(ShimmerPlacement {
                         bounds,
                         clip,
-                        bands: [
-                            (shape(mix_color(base, highlight, 0.28)), px(42.)),
-                            (shape(mix_color(base, highlight, 0.62)), px(24.)),
-                            (shape(highlight), px(10.)),
-                        ],
+                        bands: shape_shimmer_bands(
+                            &text, &window.text_style(), (base, highlight), bounds.size.width, window,
+                        ),
                         line_height: window.line_height(),
                     });
                 },
@@ -158,33 +135,56 @@ fn mix_color(base: u32, highlight: u32, amount: f32) -> u32 {
     (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
-fn paint_shimmers(slots: &ShimmerSlots, window: &mut Window, cx: &mut App, allowed: bool) {
-    if !allowed || !window.is_window_active() {
-        return;
-    }
-    let slots = slots.borrow();
-    if slots.is_empty() {
-        return;
-    }
+pub(super) fn shimmer_phase() -> f32 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let period = crate::theme::MOTION_SHIMMER;
-    let phase = (now.as_millis() % period.as_millis()) as f32 / period.as_millis() as f32;
+    (now.as_millis() % period.as_millis()) as f32 / period.as_millis() as f32
+}
+
+pub(super) fn shape_shimmer_bands(
+    text: &SharedString, style: &TextStyle, (base, highlight): (u32, u32), width: Pixels, window: &Window,
+) -> [(ShapedLine, Pixels); 3] {
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let shape = |color| {
+        let mut style = style.clone();
+        style.color = rgb(color).into();
+        let run = style.to_run(text.len());
+        window.text_system().shape_line(text.clone(), font_size, &[run], None)
+    };
+    [
+        (shape(mix_color(base, highlight, 0.28)), px(42.).min(width * 0.8)),
+        (shape(mix_color(base, highlight, 0.62)), px(24.).min(width * 0.5)),
+        (shape(highlight), px(10.).min(width * 0.25)),
+    ]
+}
+
+pub(super) fn paint_shimmer_bands(
+    bands: &[(ShapedLine, Pixels); 3], bounds: Bounds<Pixels>, clip: Bounds<Pixels>,
+    line_height: Pixels, phase: f32, window: &mut Window, cx: &mut App,
+) -> bool {
     let visible = window.content_mask().bounds;
+    let Some(clip) = visible_shimmer_clip(bounds, clip, visible) else { return false };
+    for (line, band) in bands {
+        let left = bounds.left() - *band + (bounds.size.width + *band * 2.) * phase;
+        let stripe = Bounds::new(gpui::point(left, bounds.top()), size(*band, bounds.size.height));
+        let stripe = clip.intersect(&stripe);
+        if stripe.is_empty() { continue; }
+        window.with_content_mask(Some(ContentMask { bounds: stripe }), |window| {
+            let _ = line.paint(bounds.origin, line_height, window, cx);
+        });
+    }
+    true
+}
+
+fn paint_shimmers(slots: &ShimmerSlots, window: &mut Window, cx: &mut App, allowed: bool) {
+    if !allowed || !window.is_window_active() || slots.borrow().is_empty() {
+        return;
+    }
+    let phase = shimmer_phase();
     let mut animated = false;
-    for placement in slots.values().filter_map(|slot| slot.borrow().as_ref().map(|row| {
-        (row.bounds, row.clip, row.bands.clone(), row.line_height)
-    })) {
-        let (bounds, clip, bands, line_height) = placement;
-        let Some(clip) = visible_shimmer_clip(bounds, clip, visible) else { continue };
-        animated = true;
-        for (line, band) in bands {
-            let left = bounds.left() - band + (bounds.size.width + band * 2.) * phase;
-            let stripe = Bounds::new(gpui::point(left, bounds.top()), size(band, bounds.size.height));
-            let stripe = clip.intersect(&stripe);
-            if stripe.is_empty() { continue; }
-            window.with_content_mask(Some(ContentMask { bounds: stripe }), |window| {
-                let _ = line.paint(bounds.origin, line_height, window, cx);
-            });
+    for slot in slots.borrow().values() {
+        if let Some(row) = slot.borrow().as_ref() {
+            animated |= paint_shimmer_bands(&row.bands, row.bounds, row.clip, row.line_height, phase, window, cx);
         }
     }
     if animated {
@@ -257,12 +257,12 @@ impl Render for TurnSpinnerWindow {
         let root = AnyView::from(self.root.clone());
         let placement = self.spinner.placement.clone();
         let shimmers = self.spinner.shimmers.clone();
-        let pulses = self.spinner.sidebar_pulses.clone();
         let sidebar_shimmers = self.spinner.sidebar_shimmers.clone();
-        let show_pulses = !self.root.read(cx).settings.open && !self.root.read(cx).sidebar.collapsed;
+        let show_sidebar = !self.root.read(cx).settings.open && !self.root.read(cx).sidebar.collapsed;
         let durations = self.durations.clone();
         let handle = cx.weak_entity();
-        let animate = (!self.root.read(cx).desktop_services || window.is_window_active())
+        let active = !self.root.read(cx).desktop_services || window.is_window_active();
+        let animate = active
             && (cx.try_global::<crate::theme::MotionPreference>().is_none() || !crate::theme::reduce_motion(cx));
         let shimmer_allowed = self.root.read(cx).can_paint_over_main_view();
         let layer = canvas(
@@ -288,27 +288,11 @@ impl Render for TurnSpinnerWindow {
                         icon.paint(window, cx);
                     });
                 }
-                durations.paint(window, cx, animate, move |cx| {
+                durations.paint(window, cx, active, show_sidebar && shimmer_allowed && animate, move |cx| {
                     let _ = handle.update(cx, |_, cx| cx.notify());
                 });
                 paint_shimmers(&shimmers, window, cx, shimmer_allowed && animate);
-                paint_shimmers(&sidebar_shimmers, window, cx, show_pulses && shimmer_allowed && animate);
-                let pulses = pulses.borrow();
-                if show_pulses && !pulses.is_empty() {
-                    let opacity = if animate && shimmer_allowed {
-                        let period = crate::theme::MOTION_PULSE;
-                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                        let phase = (now.as_millis() % period.as_millis()) as f32 / period.as_millis() as f32;
-                        window.request_animation_frame();
-                        0.75 + 0.25 * (phase * std::f32::consts::TAU).cos()
-                    } else { 1. };
-                    for &Placement { bounds, clip, color } in pulses.iter() {
-                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| window.paint_quad(
-                            gpui::quad(bounds, crate::theme::R_FULL, gpui::Hsla::from(rgb(color)).opacity(opacity), gpui::Edges::default(),
-                                gpui::transparent_black(), gpui::BorderStyle::default())
-                        ));
-                    }
-                }
+                paint_shimmers(&sidebar_shimmers, window, cx, show_sidebar && shimmer_allowed && animate);
             },
         )
         .absolute();

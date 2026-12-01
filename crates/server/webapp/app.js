@@ -583,37 +583,21 @@ function sidebarSection(section, hasChildren, previousRows) {
         mark.append(icon("provider-" + thread.provider));
       }
       link.append(mark);
-      const summary = element("div", null, "thread-summary");
-      const title = element("div", null, "thread-heading");
-      title.append(element("span", thread.title, "thread-title"));
-      const meta = element("div", null, "thread-meta");
-      const subtitle = thread.subtitle || thread.agent;
-      const description = element("span", subtitle, "thread-subtitle");
-      description.title = subtitle;
-      meta.append(description);
-      if (thread.statusHint) {
-        const hint = element("span", thread.statusHint, "status-hint");
-        hint.classList.toggle("shimmer", thread.status === "running");
-        meta.append(hint);
-      }
-      const trailing = element("div", null, "thread-trailing");
-      if (thread.elapsed) trailing.append(element("span", thread.elapsed, "elapsed"));
-      else if (thread.updatedAt) {
-        const date = new Date(thread.updatedAt);
-        const time = element("time", date.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }));
-        time.dateTime = date.toISOString();
-        trailing.append(time);
-      }
-      const text = threadStatusName(thread);
-      if (text) {
+      link.append(element("span", thread.title, "thread-title"));
+      if (thread.status === "running") {
+        const label = element("span", thread.elapsed || threadStatusName(thread), "thread-trailing elapsed shimmer");
+        if (thread.elapsed) label.setAttribute("aria-label", `${threadStatusName(thread)} ${thread.elapsed}`);
+        link.append(label);
+      } else if (thread.status === "completed") {
+        if (thread.completedAgo) link.append(element("span", thread.completedAgo, "thread-trailing"));
+      } else if (threadStatusName(thread)) {
         const status = previous?.querySelector(".state") || element("span", null, "state");
-        const groupedRunning = /(?:^|\/)working$/.test(section.id) && thread.status === "running";
-        const visibleText = groupedRunning ? "" : text;
-        setThreadStatus(status, thread.status, visibleText);
-        trailing.append(status);
+        status.classList.add("thread-trailing");
+        setThreadStatus(status, thread.status, threadStatusName(thread));
+        status.title = [threadStatusName(thread), thread.statusHint].filter(Boolean).join(" · ");
+        link.append(status);
       }
-      summary.append(title, meta);
-      link.append(summary, trailing);
+      if (thread.subtitle) link.append(element("span", thread.subtitle, "thread-subtitle"));
       row.append(link);
       item.append(row);
       group.append(item);

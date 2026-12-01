@@ -20,6 +20,7 @@ pub(super) struct SidebarIndex {
 struct PhoneView {
     unread: u64,
     models: u64,
+    defaults: hisyocode_core::defaults::Defaults,
     rail: bool,
     show_working: bool,
     open_children: BTreeMap<ThreadKey, bool>,
@@ -565,18 +566,20 @@ impl RootView {
                         title: self.presented_title(session).to_owned(),
                         provider: session_list::runtime_name(&session.agent).to_owned(),
                         agent: session_list::agent_label(&session.agent),
-                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), name.starts_with("workspace:"), depth, false),
+                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), status),
                         status: match status {
                             RowStatus::Running => "running",
                             RowStatus::Completed => "completed",
                             RowStatus::Attention(AttentionReason::Pending { .. }) => "waitingApproval",
-                            RowStatus::Attention(AttentionReason::Failure) => "failed",
+                            RowStatus::Attention(AttentionReason::Failure | AttentionReason::Disconnected) => "failed",
                             RowStatus::Attention(_) => "attention",
                         },
                         status_label: status.label(), status_hint: status.reason(),
                         unread: self.unread.thread(&key),
                         started_at: (status == RowStatus::Running).then(|| session_list::active_turn_start(session)).flatten(),
+                        completed_at: (status == RowStatus::Completed).then(|| session_list::sidebar_completed_at(session)).flatten(),
                         elapsed: None,
+                        completed_ago: None,
                         depth, key,
                     })
                 }).collect();
@@ -620,6 +623,7 @@ impl RootView {
         let mut last = index.phone_view.borrow_mut();
         if last.as_ref().is_some_and(|view| {
             view.unread == self.unread.revision && view.models == self.models.revision
+                && view.defaults == self.frame_data().defaults
                 && view.rail == self.sidebar.collapsed && view.show_working == self.fill.prefs.show_working
                 && view.open_children == self.open_children
         }) {
@@ -631,7 +635,8 @@ impl RootView {
         let _span = hisyocode_core::dlog::slow("phone.sidebar.publish");
         self.settings.phone_sidebar.publish(self.phone_sidebar_snapshot(index));
         *last = Some(PhoneView {
-            unread: self.unread.revision, models: self.models.revision, rail: self.sidebar.collapsed,
+            unread: self.unread.revision, models: self.models.revision,
+            defaults: self.frame_data().defaults.clone(), rail: self.sidebar.collapsed,
             show_working: self.fill.prefs.show_working, open_children: self.open_children.clone(),
         });
     }
@@ -833,7 +838,7 @@ mod phone_tests {
         meta.set_title(ThreadKey("claude/h-running".into()), "ビルドを確認", NOW);
         meta.set_title(ThreadKey("codex/h-approval".into()), "公開前の確認", NOW);
         meta.set_title(ThreadKey("claude/h-pinned-first".into()), "運用メモ", NOW);
-        meta.set_title(ThreadKey("codex/h-pinned-second".into()), "更新履歴", NOW);
+        meta.set_title(ThreadKey("codex/h-pinned-second".into()), "更新履歴とリリース前のチェック項目をまとめて、次の作業で見直す", NOW);
         meta.set_pins(&[ThreadKey("claude/h-pinned-first".into()), ThreadKey("codex/h-pinned-second".into())], NOW);
         meta.archive(ThreadKey("codex/h-archive".into()), NOW);
         meta.delete(ThreadKey("codex/h-deleted".into()), NOW);
@@ -842,6 +847,9 @@ mod phone_tests {
         let running = root.list.index_of(&ThreadKey("claude/h-running".into())).unwrap();
         root.list.sessions[running].turns[0].status = TurnStatus::Running;
         root.list.sessions[running].turns[0].started_at = Some(NOW - 12_000);
+        root.list.sessions[running].turns[0].items.push(hisyocode_core::session::TurnItem::FileChange {
+            path: "README.md".into(), additions: None, deletions: None,
+        });
         let approval = root.list.index_of(&ThreadKey("codex/h-approval".into())).unwrap();
         root.list.sessions[approval].turns[0].status = TurnStatus::WaitingApproval;
         root

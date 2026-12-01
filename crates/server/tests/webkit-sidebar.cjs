@@ -71,7 +71,18 @@ async function main() {
       assert.equal(await page.locator(chat + " .unread-badge").textContent(), "未読");
       assert.equal(await page.locator('[data-thread="claude/h-running"] .elapsed').textContent(), "0:12");
       assert.equal(await page.locator('[data-thread="codex/h-approval"] .state').textContent(), "要対応");
-      assert.equal(await page.locator('[data-thread="codex/h-approval"] .status-hint').textContent(), "承認 1");
+      assert.match(await page.locator('[data-thread="claude/h-running"] .thread-subtitle').textContent(), /README\.md/);
+      assert.equal(await page.locator('[data-thread="codex/h-approval"] .thread-subtitle').textContent(), "承認 1");
+      const long = page.locator('[data-thread="codex/h-pinned-second"]');
+      assert.equal(await long.locator(".thread-subtitle").count(), 0);
+      assert.match(await long.locator(".thread-trailing").textContent(), /前|たった今/);
+      assert.ok(await long.locator(".thread-title").evaluate(label =>
+        label.scrollWidth > label.clientWidth &&
+        label.getBoundingClientRect().right <= label.nextElementSibling.getBoundingClientRect().left));
+      assert.deepEqual(await long.evaluate(row => [".provider-mark", ".thread-title"].map(selector =>
+        row.querySelector(selector).getBoundingClientRect().left)),
+        await page.locator('[data-thread="claude/h-pinned-first"]').evaluate(row => [".provider-mark", ".thread-title"].map(selector =>
+          row.querySelector(selector).getBoundingClientRect().left)));
       assert.equal(await page.getByText("外部の生ログ").count(), 0);
       await screenshot(page, `${theme}-list`);
 

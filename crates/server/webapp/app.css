@@ -229,9 +229,11 @@ input, textarea, select {
   border-radius: var(--r-md);
 }
 .thread {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto var(--icon-empty) minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--sp-2);
+  align-content: center;
+  gap: var(--sp-half) var(--sp-1-5);
   min-height: var(--touch-target);
   margin-inline-start: calc(var(--depth, 0) * var(--sp-3));
   padding: var(--sp-2) var(--sp-3);
@@ -239,18 +241,16 @@ input, textarea, select {
   color: var(--fg-primary);
   text-decoration: none;
 }
-.thread[aria-current="true"] { background: var(--bg-elevated); font-weight: 500; }
-.provider-mark { flex: none; width: var(--icon-empty); color: var(--fg-primary); }
+.thread[aria-current="true"] { background: var(--bg-elevated); }
+.provider-mark { display: flex; color: var(--fg-primary); }
 .provider-mark .icon { width: var(--icon-empty); height: var(--icon-empty); }
-.thread-summary { flex: 1; min-width: 0; }
-.thread-heading, .thread-meta { display: flex; align-items: center; gap: var(--sp-1-5); min-width: 0; }
-.thread-title, .thread-subtitle, .status-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-title, .thread-subtitle { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-title { font-size: var(--text-sm); font-weight: 400; }
+.thread[aria-current="true"] .thread-title { font-weight: 500; }
 .unread .thread-title { font-weight: 600; }
-.thread-meta { margin-top: var(--sp-half); font-size: var(--text-xs); color: var(--fg-secondary); }
-.status-hint { color: var(--warn); flex-shrink: 0; max-width: 40%; }
-.thread-trailing { display: grid; justify-items: end; gap: var(--sp-half); color: var(--fg-muted); font-size: var(--text-xs); }
-.thread-trailing:empty { display: none; }
+.thread-subtitle { grid-area: 2 / 3 / 3 / -1; font-size: var(--text-micro); color: var(--fg-secondary); }
+.thread-trailing { grid-area: 1 / 4; justify-self: end; color: var(--fg-muted); font-size: var(--text-micro); white-space: nowrap; }
+.thread-trailing.elapsed { font-variant-numeric: tabular-nums; color: var(--fg-secondary); }
 .state {
   display: inline-flex;
   align-items: center;

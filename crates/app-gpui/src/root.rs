@@ -319,10 +319,8 @@ struct SidebarThreadRow {
     open: bool,
     selected: bool,
     archived: bool,
-    workspace_section: bool,
     status: RowStatus,
-    show_status_label: bool,
-    hide_model: bool,
+    subtitle: String,
 }
 
 enum SidebarContext {
@@ -3875,7 +3873,7 @@ impl RootView {
     fn render_list(
         &self,
         width: f32,
-        row_height: gpui::Pixels,
+        row_heights: [gpui::Pixels; 2],
         animate: bool,
         index: &SidebarIndex,
         cx: &mut Context<Self>,
@@ -4021,7 +4019,6 @@ impl RootView {
                         self.sidebar_scroll.scroll_to_top_of_item(item_index);
                     }
                 }
-                let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
                 let group = workspaces::sidebar_group(name);
                 let visible = self.sidebar_section_visible(name);
                 let open_section = visible && self.section_open(name);
@@ -4093,26 +4090,19 @@ impl RootView {
                     );
                 }
                 let rows = self.expanded_section_rows(keys, parents, children, statuses, open_section || moving);
-                let shared_model = keys.first().and_then(|key| self.sidebar_session(key))
-                    .and_then(|session| session.model.model.as_deref())
-                    .filter(|model| keys.len() > 1 && keys.iter().all(|key|
-                        self.sidebar_session(key).and_then(|session| session.model.model.as_deref()) == Some(*model)));
                 for (_, key, depth, kid_count, open) in &rows {
                     let selected = selected_key.as_ref() == Some(key);
                     if selected && reveal && !reveal_archive {
                         self.sidebar_scroll.scroll_to_item(item_index);
                     }
                     item_index += 1;
+                    let status = statuses.get(key);
+                    let subtitle = self.sidebar_thread_subtitle(key, self.sidebar_session(key), status);
+                    let row_height = row_heights[usize::from(!subtitle.is_empty())];
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
                         unread_children: unread.children.get(key).copied().unwrap_or(0),
-                        selected, archived, workspace_section: group.is_some_and(|group| group.starts_with("workspace:")),
-                        status: statuses.get(key),
-                        hide_model: shared_model.is_some() && *depth == 0,
-                        show_status_label: !matches!((section_status, statuses.get(key)),
-                            ("settled", RowStatus::Completed) | ("active", RowStatus::Attention(_)))
-                            && (section_status != "working" || !self.sidebar_section_heading(name, open_section)
-                                || statuses.get(key) != RowStatus::Running),
+                        selected, archived, status, subtitle,
                     };
                     let indent = crate::theme::SP_3 * (1 + (*depth).min(3)) as f32;
                     let started = previous_rows.as_ref().map_or(now - crate::theme::MOTION_BASE, |rows| {
@@ -4128,7 +4118,7 @@ impl RootView {
                     } else { portion };
                     list = list.child(Self::visible_sidebar_row(
                         cx, row_height, portion, moving || row_entrance, move |root, cx| {
-                            root.render_sidebar_thread(&spec, theme, portion, cx)
+                            root.render_sidebar_thread(&spec, theme, row_height, portion, cx)
                         },
                     ).ml(indent));
 
@@ -4222,38 +4212,45 @@ impl RootView {
     }
 
     fn sidebar_thread_subtitle(
-        &self, key: &ThreadKey, session: Option<&Session>, workspace_section: bool, depth: usize, hide_model: bool,
+        &self, key: &ThreadKey, session: Option<&Session>, status: RowStatus,
     ) -> String {
-        session.map(|session| {
+        if let Some(reason) = status.reason() {
+            return reason;
+        }
+        let Some(session) = session else { return String::new() };
+        if status == RowStatus::Running {
+            if let Some(text) = session.turns.last().and_then(hisyocode_core::tool_view::turn_activity_status) {
+                return text.to_owned();
+            }
             if let Some(activity) = session_list::session_activity(session) {
                 return activity.text;
             }
-                let meta = if let Some(id) = session.model.model.as_deref().filter(|_| !hide_model) {
-                let provider = session_list::runtime_name(&session.agent);
-                let model = if let Some(remote) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
-                    .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote))
-                {
-                    remote.models.display_name(provider, &session.location.clone().unwrap_or_default(), id)
-                } else {
-                    self.models.display_name(provider, &self.live.session_location(session), id)
-                };
-                session_list::model_text(session, model)
-            } else {
-                String::new()
-            };
-            if workspace_section && depth == 0 {
-                let repo = session_list::repo_label(session);
-                if repo != "—" { return session_list::join_meta([meta, repo]); }
-            }
-            meta
-        }).unwrap_or_default()
+        }
+        let Some(id) = session.model.model.as_deref().filter(|id| !id.trim().is_empty()) else {
+            return String::new();
+        };
+        let provider = session_list::runtime_name(&session.agent);
+        let remote = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
+            .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote));
+        let (catalog, location, configured) = if let Some(remote) = remote {
+            (&remote.models, session.location.clone().unwrap_or_default(), None)
+        } else {
+            (&self.models, self.live.session_location(session), self.frame_data().defaults.provider(provider, &self.models).model)
+        };
+        let models = catalog.get(provider, &location).map(|list| list.models.as_slice()).unwrap_or_default();
+        let current = models.iter().find(|model| model.matches_id(id));
+        let differs = if let Some(default) = configured.as_deref().filter(|id| !id.trim().is_empty()) {
+            id != default && !current.is_some_and(|model| model.matches_id(default))
+        } else {
+            models.iter().find(|model| model.is_default).is_some_and(|model| !model.matches_id(id))
+        };
+        if differs { catalog.display_name(provider, &location, id).to_owned() } else { String::new() }
     }
 
-    fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, height: gpui::Pixels, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
-            workspace_section, status, show_status_label, hide_model } = spec;
-        let (selected, archived, workspace_section, status) =
-            (*selected, *archived, *workspace_section, *status);
+            status, subtitle } = spec;
+        let (selected, archived, status) = (*selected, *archived, *status);
         let session = self.sidebar_session(key);
         let unread = self.unread.thread(key);
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
@@ -4269,10 +4266,10 @@ impl RootView {
             .flex()
             .items_center()
             .gap_2()
-            .min_h(crate::theme::SIDEBAR_ROW_MIN_H)
+            .h(height)
             .relative()
             .px(crate::theme::SP_2)
-            .py(crate::theme::SP_1_5)
+            .py(if subtitle.is_empty() { crate::theme::SP_HALF } else { crate::theme::SP_1 })
             .rounded(crate::theme::R_SM)
             .cursor_pointer()
             .border_1()
@@ -4299,23 +4296,35 @@ impl RootView {
                 this.show_thread_context(menu_key.clone(), event.position);
                 cx.notify();
             }));
-        let meta = self.sidebar_thread_subtitle(key, session, workspace_section, *depth, *hide_model);
-        let subtitle = if status == RowStatus::Running && opacity == 1. && self.can_paint_over_main_view()
-            && session.and_then(session_list::session_activity).is_some()
-            && !crate::theme::reduce_motion(cx)
-        {
-            self.turn_spinner.as_ref().map(|spinner| spinner.sidebar_shimmer(
-                key.0.clone(), meta.clone(), theme.fg[1], theme.fg[0],
-            ))
-        } else {
-            None
-        }.unwrap_or_else(|| crate::theme::single_line(meta));
-        let mut toggle = None;
-        if *kid_count > 0 {
+        let trailing = match status {
+            RowStatus::Running => {
+                let shimmer = opacity == 1. && self.can_paint_over_main_view() && !crate::theme::reduce_motion(cx);
+                let elapsed = session.and_then(session_list::active_turn_start).map(|at| {
+                    live_duration::label_with_highlight(
+                        self.visible_live_durations().filter(|_| opacity == 1.), at, live_duration::Format::Clock,
+                        Some((theme.fg[1], theme.fg[0])),
+                    )
+                });
+                let label = elapsed.unwrap_or_else(|| {
+                    self.turn_spinner.as_ref().filter(|_| shimmer).map_or_else(
+                        || crate::theme::single_line(status.label()),
+                        |spinner| spinner.sidebar_shimmer(key.0.clone(), status.label(), theme.fg[1], theme.fg[0]),
+                    )
+                });
+                Some(div().id("status-badge").tooltip(crate::theme::tooltip(status.label()))
+                    .child(label).into_any_element())
+            }
+            RowStatus::Attention(_) => Some(session_list::sidebar_attention(status, theme).into_any_element()),
+            RowStatus::Completed => session.and_then(session_list::sidebar_completed_at).map(|at|
+                crate::theme::single_line(hisyocode_core::session::relative_time(at, self.sidebar.now_ms))
+                    .text_color(rgb(theme.fg[2]))
+                    .debug_selector(|| format!("thread-completed-{}", key.0))
+                    .into_any_element()),
+        };
+        let toggle = (*kid_count > 0).then(|| {
             let toggle_key = key.clone();
             let next = !*open;
-            toggle = Some(
-                div()
+            div()
                     .id(SharedString::from(format!("children-{}", key.0)))
                     .tooltip(crate::theme::tooltip(if *open { "子スレッドを閉じる" } else { "子スレッドを開く" }))
                     .flex().items_center().flex_shrink_0().gap_1().px_1()
@@ -4331,9 +4340,7 @@ impl RootView {
                         this.open_children.insert(toggle_key.clone(), next);
                         cx.notify();
                     }))
-                    .into_any_element(),
-            );
-        }
+        });
         let mut row = row.child(
             div()
                 .flex()
@@ -4344,32 +4351,26 @@ impl RootView {
                     .child(div().size(crate::theme::SP_1_5).flex_shrink_0()
                         .when(unread, |slot| slot.child(crate::theme::dot(theme.accent)
                             .debug_selector(|| format!("thread-unread-{}", key.0)))))
+                    .child(div().size(px(14.)).flex_shrink_0()
+                        .debug_selector(|| format!("thread-provider-logo-{}", key.0))
+                        .children(session.and_then(|session| crate::ui::provider_logo(
+                            session_list::runtime_name(&session.agent), px(14.),
+                        ))))
                     .child(crate::theme::single_line(title).flex_1()
                         .debug_selector(|| format!("thread-title-{}", key.0))
+                        .text_size(crate::theme::TEXT_SM)
                         .font_weight(if unread { gpui::FontWeight::SEMIBOLD }
                             else if selected { gpui::FontWeight::MEDIUM }
                             else { gpui::FontWeight::NORMAL }))
-                    .child(session_list::sidebar_status(status, *show_status_label, theme,
-                        self.turn_spinner.as_ref().filter(|_| opacity == 1. && status == RowStatus::Running)
-                            .map(|spinner| spinner.pulse_dot(theme.status_bar(status.tone())).into_any_element()))))
-                .child(
-                    div().flex().items_center().gap_1()
-                        .children(session.and_then(|session| crate::ui::provider_logo(
-                            session_list::runtime_name(&session.agent), px(14.),
-                        )).map(|logo| logo.debug_selector(|| format!("thread-provider-logo-{}", key.0))))
-                        .child(subtitle.flex_1().min_w_0().overflow_hidden()
-                            .text_size(crate::theme::TEXT_MICRO)
-                            .text_color(rgb(theme.fg[1])))
-                        .children(session.filter(|_| status == RowStatus::Running)
-                            .and_then(session_list::active_turn_start)
-                            .map(|at| self.elapsed_label(at, live_duration::Format::Clock)
-                                .text_size(crate::theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[1])))),
-                ),
+                    .children(toggle)
+                    .when_some(trailing, |line, trailing| line.child(div().flex_shrink_0().whitespace_nowrap()
+                        .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child(trailing))))
+                .when(!subtitle.is_empty(), |column| column.child(crate::theme::single_line(subtitle.clone())
+                    .ml(px(14.) + crate::theme::SP_1_5 + crate::theme::SP_1 * 2.)
+                    .debug_selector(|| format!("thread-subtitle-{}", key.0))
+                    .text_size(crate::theme::TEXT_MICRO)
+                    .text_color(rgb(theme.fg[1])))),
         );
-        if let Some(toggle) = toggle {
-            row = row.child(toggle);
-        }
         if archived {
             row = row.child(
                 div().flex().items_center().gap_1().flex_shrink_0().invisible()
@@ -12800,7 +12801,14 @@ mod tests {
                 call_id: index.to_string(),
             }).collect();
             let key = ThreadKey::of(&row);
-            let mut root = RootView::with_sessions(vec![row]);
+            let mut finished = session("finished", "ファイルと差分を確認", TurnStatus::Completed);
+            finished.cwd = row.cwd.clone();
+            finished.model.model = Some("default-model".into());
+            let mut root = RootView::with_sessions(vec![row, finished]);
+            root.refresh.frame.defaults.providers.insert("codex".into(), hisyocode_core::defaults::ProviderDefaults {
+                model: Some("default-model".into()), ..Default::default()
+            });
+            root.mark_thread_unread(&ThreadKey("codex/finished".into()), true);
             root.sidebar.store.pin(key, 1);
             root.fill.sidebar.width = 180;
             root
@@ -12810,10 +12818,24 @@ mod tests {
         let row = cx.debug_bounds("thread-codex/narrow").unwrap();
         let slot = cx.debug_bounds("status-badge").unwrap();
         let label = cx.debug_bounds("status-label").unwrap();
-        assert_eq!(slot.size.width, session_list::STATUS_SLOT.to_pixels(crate::theme::text_rem_size(TextSize::Standard)));
+        let title = cx.debug_bounds("thread-title-codex/narrow").unwrap();
+        let logo = cx.debug_bounds("thread-provider-logo-codex/narrow").unwrap();
+        let subtitle = cx.debug_bounds("thread-subtitle-codex/narrow").unwrap();
+        let finished = cx.debug_bounds("thread-codex/finished").unwrap();
+        let finished_title = cx.debug_bounds("thread-title-codex/finished").unwrap();
+        let finished_logo = cx.debug_bounds("thread-provider-logo-codex/finished").unwrap();
         assert!(slot.right() < row.right());
         assert!(label.right() <= slot.right() && label.left() >= slot.left());
-        assert!(label.size.width <= slot.size.width - px(6.) - crate::theme::SP_1_5);
+        assert!(title.right() <= slot.left());
+        assert_eq!(logo.center().y, title.center().y);
+        assert_eq!(logo.left(), finished_logo.left());
+        assert_eq!(title.left(), finished_title.left());
+        assert_eq!(subtitle.left(), title.left());
+        assert!(subtitle.top() >= title.bottom());
+        assert!(row.size.height > finished.size.height);
+        assert!(cx.debug_bounds("thread-completed-codex/finished").is_some());
+        assert!(cx.debug_bounds("thread-unread-codex/finished").is_some());
+        assert!(cx.debug_bounds("thread-subtitle-codex/finished").is_none());
     }
 
     #[gpui::test]

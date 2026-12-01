@@ -58,18 +58,22 @@ impl Render for WindowRegion {
                 RegionKind::Sidebar => {
                     let _span = ui_diagnostics::span("render.sidebar");
                     if let Some(spinner) = &root.turn_spinner {
-                        spinner.clear_sidebar_pulses();
+                        spinner.clear_sidebar_shimmers();
                     }
                     let layout = root.cached_sidebar_layout();
                     let rem = window.rem_size();
-                    let status_font = crate::theme::TEXT_XS.to_pixels(rem);
-                    let status_line = window.text_style().line_height.to_pixels(status_font.into(), rem);
-                    let content_height = (window.line_height() + status_line.max(px(14.))).max(px(24.));
-                    let row_height = crate::theme::SIDEBAR_ROW_MIN_H.to_pixels(rem)
-                        .max(content_height + crate::theme::SP_1_5 * 2. + px(2.));
+                    let line_height = |font: gpui::Rems| window.text_style().line_height
+                        .to_pixels(font.to_pixels(rem).into(), rem);
+                    let content_height = line_height(crate::theme::TEXT_SM).max(px(14.));
+                    let row_heights = [
+                        crate::theme::CONTROL_H.to_pixels(rem)
+                            .max(content_height.max(px(24.)) + crate::theme::SP_HALF * 2. + px(2.)),
+                        crate::theme::SIDEBAR_ROW_MIN_H.to_pixels(rem)
+                            .max(content_height + line_height(crate::theme::TEXT_MICRO) + crate::theme::SP_1 * 2. + px(2.)),
+                    ];
                     root.render_list(
                         root.window_widths(window).sidebar,
-                        row_height,
+                        row_heights,
                         window.is_window_active() && !crate::theme::reduce_motion(cx),
                         layout.as_ref(),
                         cx,
