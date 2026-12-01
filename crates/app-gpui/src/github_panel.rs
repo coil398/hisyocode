@@ -13,7 +13,7 @@ use hisyocode_core::terminal::ProjectDirectory;
 use super::link_menu::{with_link_actions, LinkItem};
 use super::right_panel::{panel_scroll, PanelTab};
 use super::{input_field, toolbar_button, Focus, InputField, PendingConfirm, RootView, Theme};
-use crate::{session_list, theme::single_line, ui::Icon};
+use crate::{session_list, theme::{self, single_line}, ui::{self, ButtonVariant, Icon}};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const HEADER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
@@ -497,6 +497,21 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &self.github;
+        let Some(repo) = state.repo() else {
+            let status = match &state.repository {
+                Some(Err(error)) if error == github::NOT_GITHUB => Some(github::NOT_GITHUB),
+                Some(Err(_)) => Some("リポジトリを確認できない"),
+                _ if state.discovery.busy => Some("リポジトリを確認中"),
+                _ => None,
+            };
+            let message = ui::empty_message(status.map(Into::into), theme);
+            return match &state.repository {
+                Some(Err(error)) if error != github::NOT_GITHUB => {
+                    message.id("github-repository-error").tooltip(theme::tooltip(error.clone())).into_any_element()
+                }
+                _ => message.into_any_element(),
+            };
+        };
         let mut panel = div()
             .flex()
             .flex_col()
@@ -514,15 +529,16 @@ impl RootView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_1()
-                .px_2()
-                .py_1()
+                .gap(theme::SP_1)
+                .px(theme::SP_3)
+                .py(theme::SP_1)
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(rgb(theme.line))
                 .when(detail.is_some(), |bar| {
                     bar.child(
-                        toolbar_button("github-back", "← 一覧", "一覧に戻る", theme).on_click(
+                        ui::icon_button("github-back", Icon::ArrowLeft, "一覧に戻る",
+                            ButtonVariant::Ghost, false, true, theme).on_click(
                             cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.github.detail = None;
                                 cx.notify();
@@ -530,21 +546,12 @@ impl RootView {
                         ),
                     )
                 })
-                .when_some(state.repo(), |bar, repo| {
-                    let slug = repo
-                        .slug
-                        .split_once('/')
-                        .map_or(repo.slug.as_str(), |(_, slug)| slug);
-                    bar.child(
-                        single_line(slug.to_owned())
-                            .flex_1()
-                            .text_color(rgb(theme.fg[1])),
-                    )
-                })
+                .child(single_line(repo.slug.rsplit('/').next().unwrap_or(&repo.slug).to_owned())
+                    .flex_1().text_color(rgb(theme.fg[1])))
                 .child(
                     toolbar_button(
                         "github-refresh",
-                        if busy { "更新中…" } else { "更新" },
+                        if busy { "更新中" } else { "更新" },
                         "GitHub を更新",
                         theme,
                     )
@@ -554,16 +561,6 @@ impl RootView {
                     })),
                 ),
         );
-        let Some(repo) = state.repo() else {
-            let status = match &state.repository {
-                Some(Err(error)) => Some(error.as_str()),
-                _ if state.discovery.busy => Some("リポジトリを確認中…"),
-                _ => None,
-            };
-            return panel
-                .child(crate::ui::empty_message(status.map(|text| text.to_owned().into()), theme))
-                .into_any_element();
-        };
         if detail.is_none() {
             match tab {
                 PanelTab::Issue => panel = panel.child(self.render_issue_filters(theme, cx)),
@@ -581,7 +578,8 @@ impl RootView {
         };
         let mut scroll = panel_scroll(scroll_id);
         if let Some(error) = cached.and_then(|cached| cached.error.as_deref()) {
-            scroll = scroll.child(message(error, theme).text_color(rgb(theme.danger)));
+            scroll = scroll.child(ui::error_banner_shell(theme).id("github-error")
+                .tooltip(theme::tooltip(error.to_owned())).child("GitHub を読み込めない。接続を確かめる"));
         }
         if let Some(data) = cached.and_then(|cached| cached.data.as_ref()) {
             scroll = scroll.child(
@@ -597,57 +595,36 @@ impl RootView {
     fn render_issue_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let selected = self.github.issue_filter;
         let focused = self.focus == Focus::IssueSearch;
+        let filters = ui::segment_control("github-issue-filters", theme);
         div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py_2()
-            .flex_shrink_0()
+            .flex().flex_col().items_start().gap(theme::SP_2)
+            .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
+            .child(filters.row([
+                (IssueFilter::Open, "オープン"),
+                (IssueFilter::Closed, "クローズ"),
+                (IssueFilter::Assigned, "自分に割り当て"),
+            ].map(|(filter, label)| {
+                filters.item(label, label, selected == filter, true)
+                    .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                        root.github.issue_filter = filter;
+                        root.submit_issue_search();
+                        cx.notify();
+                    }))
+            })).max_w_full())
             .child(
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        (IssueFilter::Open, "Open"),
-                        (IssueFilter::Closed, "Closed"),
-                        (IssueFilter::Assigned, "自分に割り当て"),
-                    ]
-                    .into_iter()
-                    .map(|(filter, label)| {
-                        toolbar_button(label, label, label, theme)
-                            .when(filter == selected, |b| {
-                                b.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
-                            })
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.github.issue_filter = filter;
-                                root.submit_issue_search();
-                                cx.notify();
-                            }))
-                    }),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                div().flex().w_full().items_center().gap(theme::SP_2)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded(crate::theme::R_SM)
-                            .cursor_text()
-                            .bg(rgb(theme.card))
-                            .border_1()
-                            .border_color(rgb(if focused { theme.ring } else { theme.line_strong }))
+                        ui::input_shell("github-issue-search-field", focused, false, theme)
+                            .flex().items_center().flex_1().min_w_0().h(theme::CONTROL_H)
+                            .px(theme::SP_2).gap(theme::SP_1_5)
+                            .child(ui::icon(Icon::Search, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
                             .child(input_field(
                                 &self.text_input,
                                 InputField::IssueSearch,
                                 &self.github.search,
                                 "Issue を検索",
                                 cx,
-                            ))
+                            ).flex_1().min_w_0())
                             .when(!self.github.search.is_empty(), |field| field.child(
                                 crate::ui::icon_close_button("github-issue-search-clear", "検索をクリア", theme)
                                     .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
@@ -668,7 +645,7 @@ impl RootView {
                             ),
                     )
                     .child(
-                        toolbar_button("github-issue-search", "検索", "Issue を検索", theme)
+                        ui::compact_button("github-issue-search", "検索", ButtonVariant::Secondary, false, true, theme)
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.submit_issue_search();
                                 cx.notify();
@@ -678,25 +655,17 @@ impl RootView {
     }
 
     fn render_run_filters(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .px_2()
-            .py_2()
-            .flex_shrink_0()
-            .children([(false, "すべてのブランチ"), (true, "現在のブランチ")].map(
+        let filters = ui::segment_control("github-run-filters", theme);
+        div().px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
+            .child(filters.row([(false, "すべてのブランチ"), (true, "現在のブランチ")].map(
                 |(current, label)| {
-                    toolbar_button(label, label, label, theme)
-                        .when(self.github.runs_on_branch == current, |b| {
-                            b.bg(rgb(theme.bg[2])).text_color(rgb(theme.accent))
-                        })
+                    filters.item(label, label, self.github.runs_on_branch == current, true)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.github.runs_on_branch = current;
                             cx.notify();
                         }))
                 },
-            ))
+            )).max_w_full())
     }
 
     fn render_github_data(
@@ -716,11 +685,9 @@ impl RootView {
                         .map(|label| label.name.as_str())
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    let meta = format!(
-                        "{} · {}",
-                        user(issue.author.as_ref()),
-                        time(&issue.updated_at)
-                    );
+                    let at = (!issue.updated_at.is_empty()).then(|| time(&issue.updated_at));
+                    let meta = user(issue.author.as_ref()).into_iter()
+                        .chain(at.as_deref()).collect::<Vec<_>>().join(" · ");
                     let item = LinkItem::github(
                         "Issue",
                         issue.number,
@@ -742,7 +709,7 @@ impl RootView {
                     .when(!labels.is_empty(), |row| {
                         row.child(
                             session_list::prose_line(&labels, theme, None)
-                                .text_color(rgb(theme.accent)),
+                                .text_color(rgb(theme.fg[1])),
                         )
                     })
                 })),
@@ -1121,10 +1088,8 @@ fn pull_row(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> gpui::Stateful<Div> {
-    let mut meta = format!("{} · {}", pr.head_ref_name, user(pr.author.as_ref()));
-    if let Some(state) = review_state(pr) {
-        meta.push_str(&format!(" · {state}"));
-    }
+    let meta = Some(pr.head_ref_name.as_str()).filter(|branch| !branch.is_empty()).into_iter()
+        .chain(user(pr.author.as_ref())).chain(review_state(pr)).collect::<Vec<_>>().join(" · ");
     let (_, color, _) = check_style(pr.checks_state(), theme);
     let item = LinkItem::github("PR", pr.number, &pr.title, pull_url(repo, pr));
     with_link_actions(
@@ -1139,7 +1104,7 @@ fn pull_row(
         false,
         cx,
     )
-    .when(pinned, |row| row.border_1().border_color(rgb(theme.accent)))
+    .when(pinned, |row| row.bg(rgb(theme.bg[2])))
     .child(
         div()
             .flex()
@@ -1147,7 +1112,7 @@ fn pull_row(
             .gap_2()
             .child(div().text_color(rgb(color)).child(pr.checks_summary()))
             .when(pinned, |row| {
-                row.child(div().text_color(rgb(theme.accent)).child("現在のブランチ"))
+                row.child(div().text_color(rgb(theme.fg[1])).child("現在のブランチ"))
             }),
     )
 }
@@ -1172,13 +1137,12 @@ fn review_state(pr: &Pull) -> Option<&str> {
     match pr.review_decision.as_deref()? {
         "APPROVED" => Some("承認"),
         "CHANGES_REQUESTED" => Some("修正依頼"),
-        "REVIEW_REQUIRED" => Some("レビュー待ち"),
-        "" => None,
-        other => Some(other),
+        "REVIEW_REQUIRED" => Some("レビュー依頼"),
+        _ => None,
     }
 }
 
-fn run_state<'a>(status: &'a str, conclusion: &'a str) -> (&'a str, CheckState) {
+fn run_state(status: &str, conclusion: &str) -> (&'static str, CheckState) {
     match status {
         "completed" => match conclusion {
             "success" => ("成功", CheckState::Passed),
@@ -1188,11 +1152,11 @@ fn run_state<'a>(status: &'a str, conclusion: &'a str) -> (&'a str, CheckState) 
             "skipped" => ("スキップ", CheckState::Skipped),
             "neutral" => ("判定なし", CheckState::Skipped),
             "" => ("完了", CheckState::Skipped),
-            other => (other, CheckState::Skipped),
+            _ => ("完了", CheckState::Skipped),
         },
         "in_progress" => ("実行中", CheckState::Pending),
         "queued" | "pending" | "waiting" | "requested" => ("待機中", CheckState::Pending),
-        other => (other, CheckState::Pending),
+        _ => ("", CheckState::Pending),
     }
 }
 
@@ -1202,20 +1166,25 @@ fn run_summary(run: &Run, root: &RootView, theme: Theme) -> Div {
     if let Some(start) = run.started_at_ms().filter(|_| run.status == "in_progress") {
         return div().flex().items_center().gap_1().text_color(rgb(color))
             .child(check_glyph(symbol, color))
-            .child(format!("{label} ·"))
-            .child(root.elapsed_label(start, super::live_duration::Format::Minutes));
+            .child(div().flex().items_center().child(format!("{label} · "))
+                .child(root.elapsed_label(start, super::live_duration::Format::Minutes)));
     }
-    let elapsed = run
-        .elapsed_seconds(root.sidebar.now_ms)
-        .map_or("—".into(), |s| format!("{}分{:02}秒", s / 60, s % 60));
-    div().flex().items_center().gap_1()
+    let elapsed = run.elapsed_seconds(root.sidebar.now_ms).filter(|&seconds| seconds > 0)
+        .map(|seconds| match (seconds / 60, seconds % 60) {
+            (0, seconds) => format!("{seconds}秒"),
+            (minutes, 0) => format!("{minutes}分"),
+            (minutes, seconds) => format!("{minutes}分{seconds}秒"),
+        });
+    let summary = Some(label).filter(|label| !label.is_empty()).into_iter()
+        .chain(elapsed.as_deref()).collect::<Vec<_>>().join(" · ");
+    div().flex().items_center().gap(theme::SP_1)
         .text_color(rgb(color))
         .child(check_glyph(symbol, color))
-        .child(format!("{label} · {elapsed}"))
+        .when(!summary.is_empty(), |row| row.child(summary))
 }
 
-fn user(author: Option<&github::User>) -> &str {
-    author.map_or("不明", |user| user.login.as_str())
+fn user(author: Option<&github::User>) -> Option<&str> {
+    author.map(|user| user.login.as_str()).filter(|login| !login.is_empty())
 }
 
 fn time(iso: &str) -> String {
@@ -1306,19 +1275,12 @@ fn visible_markdown(text: &str) -> String {
 }
 
 fn comment_heading(comment: &Comment) -> String {
-    let mut label = user(comment.author.as_ref()).to_owned();
-    if let Some(path) = &comment.path {
-        label.push_str(" · ");
-        label.push_str(path);
-        if let Some(line) = comment.line {
-            label.push_str(&format!(":{line}"));
-        }
-    }
-    if let Some(at) = &comment.created_at {
-        label.push_str(" · ");
-        label.push_str(&time(at));
-    }
-    label
+    let path = comment.path.as_ref().map(|path| {
+        comment.line.map_or_else(|| path.clone(), |line| format!("{path}:{line}"))
+    });
+    let at = comment.created_at.as_deref().filter(|at| !at.is_empty()).map(time);
+    user(comment.author.as_ref()).into_iter().chain(path.as_deref()).chain(at.as_deref())
+        .collect::<Vec<_>>().join(" · ")
 }
 
 fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
@@ -1336,7 +1298,8 @@ fn comments(label: &str, comments: &[Comment], theme: Theme) -> Div {
                 .p_2()
                 .rounded(crate::theme::R_SM)
                 .bg(rgb(theme.bg[0]))
-                .child(heading(comment_heading(comment)))
+                .when_some(Some(comment_heading(comment)).filter(|heading| !heading.is_empty()),
+                |row, label| row.child(heading(label)))
                 .children(body(&comment.body, theme))
         }))
 }

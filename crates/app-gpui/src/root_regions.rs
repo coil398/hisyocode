@@ -74,9 +74,12 @@ impl Render for WindowRegion {
                 }
                 RegionKind::RightPanel => {
                     let _span = ui_diagnostics::span("render.right_panel");
-                    root.panel_tab().map_or_else(
+                    root.rendered_right_panel_tab().map_or_else(
                         || gpui::Empty.into_any_element(),
-                        |tab| root.render_right_panel(tab, root.window_widths(window).panel, cx),
+                        |tab| {
+                            let widths = root.window_widths(window);
+                            root.render_right_panel(tab, widths.full_panel, window, cx)
+                        },
                     )
                 }
             }
@@ -88,6 +91,7 @@ pub(super) struct WindowWidths {
     pub(super) available: f32,
     pub(super) sidebar: f32,
     pub(super) panel: f32,
+    pub(super) full_panel: f32,
     pub(super) conversation: f32,
     pub(super) content: f32,
 }
@@ -126,6 +130,7 @@ impl RootView {
             available,
             sidebar,
             panel,
+            full_panel: self.right_panel_full_width(chat),
             conversation,
             content,
         }

@@ -8338,18 +8338,11 @@ impl Render for RootView {
         self.sync_composer_attachments();
         self.sync_file_preview(cx);
         self.sync_image_lightbox(window, cx);
-        self.sync_project_files(cx);
-        self.sync_artifacts(cx);
-        self.sync_session_hooks(cx);
-        self.sync_session_prompts(cx);
-        if !self.desktop_services || window.is_window_active() {
-            if !self.settings.open && !self.usage_page.open {
-                self.sync_project_git(cx);
-                self.sync_browser_ports(cx);
-                self.sync_agy_subagents(cx);
-                self.sync_shell_subagents(cx);
-            }
-            self.sync_github(cx);
+        self.sync_right_panel_reveal(window, cx);
+        let closing_right_panel = self.panel_tab().is_none() && self.rendered_right_panel_tab().is_some();
+        self.sync_right_panel_content(window, cx);
+        if (!self.desktop_services || window.is_window_active()) && !self.settings.open && !self.usage_page.open {
+            self.sync_project_git(cx);
         }
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
@@ -8520,6 +8513,12 @@ impl Render for RootView {
                         return;
                     }
                 }
+                if event.keystroke.key == "escape" && this.right_panel.overflow_open {
+                    this.right_panel.overflow_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.context_menu.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
@@ -8604,13 +8603,14 @@ impl Render for RootView {
                         .min_w(px(0.))
                         .h_full()
                         .bg(rgb(theme.bg[1]))
-                        .child(self.render_file_tabs(pane_title.as_deref(), cx))
-                        .when(self.new_thread.open, |chat| chat.child(
+                        .when(self.new_thread.open, |chat| chat
+                            .children(self.render_file_tabs(pane_title.as_deref(), cx)).child(
                             self.render_fresh_chat(
                                 views.composer.clone(), composer_popups.take(), &readonly_focus, window, cx,
                             )))
                         .when(!self.new_thread.open, |chat| chat
                         .child(self.render_thread_header(&sidebar_layout.statuses, px(content_width), &header_data, window, cx))
+                        .children(self.render_file_tabs(pane_title.as_deref(), cx))
                         .child(
                             div().flex().flex_col().flex_1().min_h_0()
                                 .child({
@@ -8683,14 +8683,30 @@ impl Render for RootView {
                             )
                         }))
                 )
-                    .when(self.panel_tab().is_some(), |row| {
-                    row.child(gpui::AnyView::from(views.right_panel.clone()).cached(
-                        div().w(px(widths.panel)).h_full().flex_shrink_0().style().clone(),
-                    ))
+                    .when(widths.panel > 0., |row| {
+                    let panel = gpui::AnyView::from(views.right_panel.clone()).cached(
+                        div().w(px(widths.full_panel)).h_full().flex_shrink_0().style().clone(),
+                    );
+                    if widths.panel < widths.full_panel {
+                        row.child(div().relative().w(px(widths.panel)).h_full().flex_shrink_0()
+                            .overflow_hidden().child(panel)
+                            .when(closing_right_panel, |panel| {
+                                panel.child(div().absolute().inset_0().occlude())
+                            }))
+                    } else {
+                        row.child(panel)
+                    }
                 })
                     )
                     .when(terminal_visible, |area| area.child(self.render_project_terminal(window, cx)))
                 )
+                .when(self.right_panel.overflow_open, |root| root.child(
+                    div().id("right-panel-more-backdrop").absolute().inset_0().occlude()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.right_panel.overflow_open = false;
+                            cx.notify();
+                        })),
+                ))
                 .when(self.project_git.picker && self.new_thread.open, |root| root.child(
                     div().id("branch-picker-backdrop").absolute().inset_0().occlude()
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

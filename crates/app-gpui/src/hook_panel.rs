@@ -20,8 +20,8 @@ use hisyocode_core::{
 
 use super::{expandable_panel_row, panel_row_text, panel_scroll, prompt_heading, RootView};
 use crate::{
-    theme::{font_mono, single_line, tooltip, Theme, R_SM, TEXT_MICRO, TEXT_XS},
-    ui::{self, ButtonVariant, Icon},
+    theme::{self, font_mono, single_line, tooltip, Theme, R_SM, TEXT_MICRO, TEXT_XS},
+    ui::{self, ButtonVariant},
 };
 
 pub(super) struct HookRow {
@@ -391,7 +391,6 @@ impl RootView {
             firings
         });
         let (stats, unmatched) = attribute_firings(rows, provider, firings);
-        let has_records = matches!(provider, Some(Provider::Claude | Provider::Codex));
         let mut body = panel_scroll("session-hooks").pt_2().gap_2();
         let provider_groups = groups(rows);
         let multiple_providers = provider_groups.len() > 1;
@@ -454,7 +453,6 @@ impl RootView {
                                     index,
                                     row,
                                     &stats[index],
-                                    has_records,
                                     theme,
                                     cx,
                                 )
@@ -490,19 +488,18 @@ impl RootView {
         index: usize,
         row: &HookRow,
         stats: &HookStats,
-        has_records: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let hook = &row.hook;
         let (scope, plugin_id) = match &hook.scope {
-            Scope::User => ("ユーザー", None),
-            Scope::Project => ("プロジェクト", None),
+            Scope::User => (None, None),
+            Scope::Project => (Some("このプロジェクトだけ"), None),
             Scope::Plugin(name) => {
                 let display = name.split_once('@').map_or(name.as_str(), |(name, _)| name);
-                (display, Some(name.clone()))
+                (Some(display), Some(name.clone()))
             }
-            Scope::Managed => ("管理", None),
+            Scope::Managed => (Some("管理"), None),
         };
         let key = Disclosure::Details(index);
         let open = self.right_panel.hooks.toggled.contains(&key);
@@ -519,19 +516,11 @@ impl RootView {
                     .flat_map(matcher_chips)
                     .map(|matcher| ui::kbd_badge(matcher.to_owned(), theme)),
             )
-            .child(
+            .when_some(scope, |badges, scope| badges.child(
                 ui::kbd_badge(scope.to_owned(), theme)
                     .id("hook-scope")
                     .when_some(plugin_id, |badge, id| badge.tooltip(tooltip(id))),
-            )
-            .when(
-                hook.event != event_key(&hook.event).1
-                    && !hook.event.eq_ignore_ascii_case(event_key(&hook.event).1),
-                |badges| badges.child(ui::kbd_badge(hook.event.clone(), theme)),
-            )
-            .when(hook.kind != "command", |badges| {
-                badges.child(ui::kbd_badge(hook.kind.clone(), theme))
-            })
+            ))
             .when(row.count > 1, |badges| {
                 badges.child(ui::kbd_badge(format!("×{}", row.count), theme))
             });
@@ -558,8 +547,9 @@ impl RootView {
                     .min_w_0()
                     .flex_1()
                     .child(action)
-                    .child(badges)
-                    .child(source),
+                    .when(hook.matcher.as_deref().is_some_and(|matcher| !matcher.trim().is_empty())
+                        || scope.is_some() || row.count > 1 || hook.timeout.is_some(),
+                        |header| header.child(badges)),
             );
         let mut element = div()
             .id(("hook-row", index))
@@ -571,9 +561,15 @@ impl RootView {
             .mb_1()
             .child(header);
         if open {
-            element = element.child(
-                panel_row_text("hook-detail", theme)
-                    .ml_4()
+            element = element.child(ui::surface_motion(
+                "hook-details-motion", panel_row_text("hook-detail", theme)
+                    .ml(theme::SP_4).child(source)
+                    .when(!hook.event.eq_ignore_ascii_case(event_key(&hook.event).1), |details| {
+                        details.child(ui::kbd_badge(hook.event.clone(), theme))
+                    })
+                    .when(hook.kind != "command", |details| {
+                        details.child(ui::kbd_badge(hook.kind.clone(), theme))
+                    })
                     .child(code_block("hook-full-command", hook.action.clone(), theme))
                     .when_some(row.inline_json.as_ref(), |details, json| {
                         details.child(code_block("hook-json", json.clone(), theme))
@@ -586,10 +582,11 @@ impl RootView {
                                 .child(description.clone()),
                         )
                     }),
-            );
+                theme::MOTION_BASE, px(0.),
+            ));
         }
-        if let Some(count) = stats.count().filter(|count| has_records || *count > 0) {
-            let count = format!("実行 {count}回");
+        if let Some(count) = stats.count().filter(|count| *count > 0) {
+            let count = format!("実行 {count} 回");
             if let Some(last) = stats.last() {
                 let key = Disclosure::Firings(index);
                 let open = self.right_panel.hooks.toggled.contains(&key);
@@ -640,11 +637,6 @@ fn disclosure(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    let icon = if open {
-        Icon::ChevronDown
-    } else {
-        Icon::ChevronRight
-    };
     ui::button_shell(id, ButtonVariant::Ghost, false, true, theme)
         .debug_selector(move || id.into())
         .h_auto()
@@ -654,7 +646,7 @@ fn disclosure(
         .text_size(TEXT_XS)
         .justify_start()
         .gap_1p5()
-        .child(ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
+        .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
             let toggled = &mut root.right_panel.hooks.toggled;
             if !toggled.remove(&key) {
@@ -763,11 +755,6 @@ fn run_row(
         format!("hook-run:{}:{}", firing.turn, firing.index),
     );
     let open = root.right_panel.expanded.contains(&key);
-    let icon = if open {
-        Icon::ChevronDown
-    } else {
-        Icon::ChevronRight
-    };
     let label_is_path = run.label.starts_with('/')
         || Path::new(&run.label).is_absolute()
         || unc_linux(&run.label).is_some();
@@ -829,7 +816,7 @@ fn run_row(
     .gap_1()
     .px_1()
     .py_1()
-    .child(ui::icon(icon, px(12.), theme.fg[1]).flex_shrink_0())
+    .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
     .child(detail);
     row.child(expandable_panel_row(button, key, cx))
         .when(open, |row| {

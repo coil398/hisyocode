@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::{theme, ui::{self, ButtonVariant, Icon}};
 use gpui::{AnyElement, ClickEvent, Context, ListAlignment, ListState, StyledText, div, list, px, rgb};
 use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchUpdate, UntrackedPatch};
 use hisyocode_core::terminal::ProjectDirectory;
@@ -390,21 +391,20 @@ impl RootView {
         crate::ui::popover_surface(theme)
             .id("branch-picker")
             .debug_selector(|| "branch-picker".into())
-            .w(px(248.))
-            .p_1()
+            .w(theme::MENU_W_MIN)
+            .p(theme::SP_1)
             .child(div().id("branch-options").max_h(px(210.)).overflow_y_scroll()
                 .children(branches.local.iter().enumerate().map(|(i, name)| {
                     let name = name.clone();
-                    toolbar_button(("local-branch", i), &name, &name, theme)
-                        .justify_start().max_w_full().my_1()
-                        .when(name == current, |row| row.text_color(rgb(theme.accent)))
+                    ui::menu_row(("local-branch", i), None, name.clone(), name == current, true, theme)
+                        .tooltip(theme::tooltip(name.clone()))
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.change_branch(name.clone(), false).err();
                             cx.notify();
                         }))
                 })))
-            .child(toolbar_button("create-branch", "新しいブランチ", "新しいブランチ", theme)
-                .justify_start().on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+            .child(ui::menu_row("create-branch", Some(Icon::Plus), "新しいブランチ", false, true, theme)
+                .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
                     root.project_git.picker = false;
                     root.close_thread_info();
                     root.edit_settings_key("git.createBranch");
@@ -433,7 +433,9 @@ impl RootView {
                 };
                 crate::ui::empty_message(label.map(Into::into), theme).into_any_element()
             }
-            Some(Err(error)) => div().p_3().text_color(rgb(theme.danger)).child(error.clone()).into_any_element(),
+            Some(Err(error)) => div().p(theme::SP_3).child(ui::error_banner_shell(theme)
+                .id("diff-error").tooltip(theme::tooltip(error.clone()))
+                .child("差分を読み込めない。作業フォルダを確かめる")).into_any_element(),
             Some(Ok(files)) if files.is_empty() => crate::ui::empty_message(Some("変更なし".into()), theme).into_any_element(),
             Some(Ok(_)) => list(self.project_git.list.0.clone(), cx.processor(|root, index, _, cx| {
                 let file = root.project_git.files.as_ref().and_then(|files| files.as_ref().ok())
@@ -444,7 +446,8 @@ impl RootView {
         let tabs = crate::ui::tabs("diff-tabs", theme);
         let summary = self.project_git.summary.as_ref();
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(div().flex().flex_wrap().items_center().gap_1().px_2().py_1().flex_shrink_0()
+            .child(div().flex().flex_wrap().items_center().gap(theme::SP_1)
+                .px(theme::SP_3).py(theme::SP_2).flex_shrink_0()
                 .child(tabs.row([
                     (DiffTab::Turn, "ターンの差分"),
                     (DiffTab::Branch, "ブランチを比較"),
@@ -468,10 +471,11 @@ impl RootView {
                 })))
                 .child(super::command_button(cx, "review.guide", "レビュー案内", theme)))
             .when_some(summary, |panel, (_, text)| panel.child(
-                div().id("diff-summary").max_h(px(144.)).overflow_y_scroll()
-                    .px_3().py_2().border_b_1().border_color(rgb(theme.line))
-                    .text_size(crate::theme::TEXT_SM).text_color(rgb(theme.fg[1]))
-                    .child(text.clone()),
+                ui::surface_motion(("diff-summary-motion", summary.map_or(0, |(tab, _)| *tab as usize)),
+                    div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()
+                        .px(theme::SP_3).py(theme::SP_2).border_b_1().border_color(rgb(theme.line))
+                        .text_size(theme::TEXT_SM).text_color(rgb(theme.fg[1])).child(text.clone()),
+                    theme::MOTION_FAST, px(0.)),
             ))
             .child(body)
             .into_any_element()
@@ -489,8 +493,10 @@ impl RootView {
         let page = state.display.get(&(path.clone(), untracked)).map_or(0, |display| display.page);
         div().id(("diff-file", index)).border_b_1().border_color(rgb(theme.line))
             .child(div().flex().items_center().gap_1().p_1().bg(rgb(theme.bg[1]))
-                .child(super::toolbar_button_shell(("diff-collapse", index), &name, &name, theme)
-                    .child(crate::ui::animated_disclosure_icon(open, px(14.), theme.fg[1]))
+                .child(ui::button_shell(("diff-collapse", index), ButtonVariant::Ghost, false, true, theme)
+                    .tooltip(theme::tooltip(name.clone()))
+                    .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
+                    .child(ui::icon(Icon::FileDiff, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
                     .child(crate::theme::single_line(name.clone()))
                     .justify_start().flex_1().flex_shrink().min_w_0()
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -509,8 +515,12 @@ impl RootView {
                 .when(untracked, |header| header.child(
                     div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[1])).child("新規")))
                 .when_some(patch.and_then(Result::ok), |header, patch| header
-                    .child(div().text_color(rgb(theme.success)).text_size(crate::theme::TEXT_MICRO).child(format!("+{}", patch.added)))
-                    .child(div().text_color(rgb(theme.danger)).text_size(crate::theme::TEXT_MICRO).child(format!("−{}", patch.removed))))
+                    .when(patch.added > 0, |header| header.child(
+                        div().text_color(rgb(theme.success)).text_size(theme::TEXT_MICRO)
+                            .font_family(theme::font_mono()).child(format!("+{}", patch.added))))
+                    .when(patch.removed > 0, |header| header.child(
+                        div().text_color(rgb(theme.danger)).text_size(theme::TEXT_MICRO)
+                            .font_family(theme::font_mono()).child(format!("−{}", patch.removed)))))
                 .when(!file.deleted, |header| header.child(
                     toolbar_button(("diff-view-file", index), "ファイルを開く", "ファイルを開く", theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {

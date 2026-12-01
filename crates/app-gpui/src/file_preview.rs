@@ -14,7 +14,7 @@ use hisyocode_core::file_view::{self, Kind};
 use hisyocode_core::threads::ThreadKey;
 
 use crate::theme;
-use crate::ui::{self, ButtonVariant, Icon};
+use crate::ui;
 
 use super::{RootView, SelectableText, TextRegion, Theme};
 
@@ -391,80 +391,66 @@ impl RootView {
         }
     }
 
-    pub(super) fn render_file_tabs(&self, title: Option<&str>, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_file_tabs(&self, title: Option<&str>, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let theme = Theme::current();
-        let tabs = self.file_tabs.get(&self.file_tab_scope());
-        let active = tabs.and_then(|tabs| tabs.active);
-        div()
-            .id("main-pane-tabs")
-            .flex().items_center().flex_shrink_0().w_full().min_w_0().gap_1().px_2().py_1()
-            .border_b_1().border_color(rgb(theme.line))
-            .child(
-                ui::button_shell("conversation-tab", ButtonVariant::Ghost, active.is_none(), true, theme)
-                    .debug_selector(|| "conversation-tab".into())
-                    .h(theme::CONTROL_SM_H).px_2().text_size(theme::TEXT_XS).flex_shrink_0()
-                    .max_w(gpui::relative(0.5))
-                    .child(ui::icon(Icon::MessageSquare, px(14.), theme.fg[1]))
-                    .child("会話")
-                    .when_some(title, |tab, title| {
-                        tab.tooltip(theme::tooltip(title.to_owned()))
-                            .child(theme::single_line(title.to_owned()).text_color(rgb(theme.fg[2])))
+        let tabs = self.file_tabs.get(&self.file_tab_scope()).filter(|tabs| !tabs.files.is_empty())?;
+        let active = tabs.active;
+        let strip = ui::tabs("main-pane-tabs", theme);
+        let conversation = strip.item("conversation-tab", "会話", active.is_none(), true)
+            .debug_selector(|| "conversation-tab".into())
+            .flex_shrink_0()
+            .when_some(title, |tab, title| tab.tooltip(theme::tooltip(title.to_owned())))
+            .on_click(cx.listener(|root, _, window, cx| {
+                root.show_conversation();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            }));
+        let files = div().id("open-file-tabs").flex().flex_1().min_w_0().gap(theme::SP_1).overflow_x_scroll()
+            .track_scroll(&tabs.scroll)
+            .children(tabs.files.iter().enumerate().map(|(index, preview)| {
+                let path = &preview.file.path;
+                let group: SharedString = format!("file-tab-{index}").into();
+                strip.item(("file-tab", index), file_name(path), active == Some(index), true)
+                    .debug_selector({
+                        let group = group.clone();
+                        move || group.to_string()
                     })
-                    .on_click(cx.listener(|root, _, window, cx| {
-                        root.show_conversation();
+                    .group(group.clone())
+                    .max_w(theme::MENU_W_MIN).flex_shrink_0()
+                    .tooltip(theme::tooltip(path.display().to_string()))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.cancel_file_preview();
+                        let scope = root.file_tab_scope();
+                        if let Some(tabs) = root.file_tabs.get_mut(&scope) {
+                            tabs.select(Some(index));
+                        }
+                        root.clear_readonly_selection();
+                        root.context_menu = None;
+                        root.focus_composer();
                         root.ensure_focus(cx).focus(window);
                         cx.notify();
-                    })),
-            )
-            .when_some(tabs, |strip, tabs| {
-                strip.child(
-                    div().id("open-file-tabs").flex().flex_1().min_w_0().gap_1().overflow_x_scroll()
-                        .track_scroll(&tabs.scroll)
-                        .children(tabs.files.iter().enumerate().map(|(index, preview)| {
-                            let path = &preview.file.path;
-                            let group: SharedString = format!("file-tab-{index}").into();
-                            ui::button_shell(("file-tab", index), ButtonVariant::Ghost, active == Some(index), true, theme)
-                                .debug_selector({
-                                    let group = group.clone();
-                                    move || group.to_string()
-                                })
-                                .group(group.clone())
-                                .h(theme::CONTROL_SM_H).min_w_0().max_w(px(180.)).px_2()
-                                .text_size(theme::TEXT_XS).flex_shrink_0()
-                                .tooltip(theme::tooltip(path.display().to_string()))
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.cancel_file_preview();
-                                    let scope = root.file_tab_scope();
-                                    if let Some(tabs) = root.file_tabs.get_mut(&scope) {
-                                        tabs.select(Some(index));
-                                    }
-                                    root.clear_readonly_selection();
-                                    root.context_menu = None;
-                                    root.focus_composer();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }))
-                                .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
-                                    root.close_file_tab(index);
-                                    cx.stop_propagation();
-                                    root.ensure_focus(cx).focus(window);
-                                    cx.notify();
-                                }))
-                                .child(ui::icon(Icon::File, px(14.), theme.fg[1]))
-                                .child(theme::single_line(file_name(path)))
-                                .child(ui::icon_close_button(("file-tab-close", index), "閉じる", theme)
-                                    .size(px(20.))
-                                    .invisible().group_hover(group, |style| style.visible())
-                                    .debug_selector(move || format!("file-tab-close-{index}"))
-                                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                                        root.close_file_tab(index);
-                                        cx.stop_propagation();
-                                        root.ensure_focus(cx).focus(window);
-                                        cx.notify();
-                                    })))
-                        })),
-                )
-            })
+                    }))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
+                        root.close_file_tab(index);
+                        cx.stop_propagation();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+                    .child(ui::icon_close_button(("file-tab-close", index), "閉じる", theme)
+                        .when(active != Some(index), |close| {
+                            close.invisible().group_hover(group, |style| style.visible())
+                        })
+                        .debug_selector(move || format!("file-tab-close-{index}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.close_file_tab(index);
+                            cx.stop_propagation();
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })))
+            }));
+        Some(strip.row([conversation.into_any_element(), files.into_any_element()])
+            .flex_shrink_0().w_full().min_w_0().px(theme::SP_2).py(theme::SP_1)
+            .border_b_1().border_color(rgb(theme.line)))
     }
 
     pub(super) fn render_file_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -506,7 +492,7 @@ impl RootView {
                     let span = selection.span(range.clone());
                     div().flex().items_start().w_full().min_w_0().gap_3().pr_3()
                         .when(lines.target == Some(index), |row| row
-                            .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
+                            .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
                         .child(div().text_right().text_color(rgb(theme.fg[2]))
                             .w(crate::theme::text_units((digits as f32 + 1.5) * 8.)).flex_shrink_0()
                             .child((index + 1).to_string()))
@@ -551,7 +537,7 @@ impl RootView {
                                         .pr_3()
                                         .h(crate::theme::text_units(19.))
                                         .when(lines.target == Some(index), |row| row
-                                            .debug_selector(|| "file-preview-target".into()).bg(Theme::tint(theme.accent)))
+                                            .debug_selector(|| "file-preview-target".into()).bg(rgb(theme.bg[2])))
                                         .child(
                                             div()
                                                 .text_right()
@@ -601,7 +587,7 @@ impl RootView {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .h(px(36.))
+                    .h(theme::TOPBAR_H)
                     .flex_shrink_0()
                     .bg(rgb(theme.card))
                     .border_b_1()
@@ -785,7 +771,7 @@ mod tests {
         };
 
         let initial_detail = cx.debug_bounds("detail").unwrap();
-        assert!(cx.debug_bounds("conversation-tab").is_some());
+        assert!(cx.debug_bounds("conversation-tab").is_none());
         assert_eq!(open_tabs(cx), 0);
         click(cx, "project-file-0");
         assert_eq!(active(cx).as_ref(), Some(&first));
@@ -817,6 +803,7 @@ mod tests {
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(active(cx).is_none());
         assert_eq!(open_tabs(cx), 0);
+        assert_eq!(cx.debug_bounds("detail").unwrap().top(), initial_detail.top());
 
         click(cx, "project-file-0");
         click(cx, "project-file-1");
