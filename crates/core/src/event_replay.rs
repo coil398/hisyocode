@@ -183,7 +183,20 @@ pub fn replay_with_supervisor(
         .map(|event| event.seq);
     finish_replay(base, thread_id, supervisor, &mut session, process_started_seq, legacy_end, |_| true);
     apply_native_title(base, thread_id, &mut session);
+    apply_native_effort(base, thread_id, meta.as_ref(), &mut session);
     Ok(session)
+}
+
+fn apply_native_effort(base: &Path, thread_id: &str, meta: Option<&ThreadMeta>, session: &mut Session) {
+    if session.agent != AgentKind::Claude || session.id.0 == thread_id || session.model.effort.is_some() {
+        return;
+    }
+    let Some(cwd) = session.cwd.as_ref() else { return };
+    let effort = crate::agent::claude::native_effort(
+        base, &session.location.clone().unwrap_or_default(), cwd, &session.id.0,
+        meta.and_then(|m| m.account_profile.as_deref()),
+    );
+    session.model.effort = effort.as_deref().map(crate::scan::parse_effort);
 }
 
 fn apply_native_title(base: &Path, thread_id: &str, session: &mut Session) {

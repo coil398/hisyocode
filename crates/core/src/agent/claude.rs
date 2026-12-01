@@ -456,6 +456,18 @@ pub(crate) fn native_turns(
 ) -> Result<Vec<NativeTurn>, String> {
     use std::io::BufReader;
 
+    let path = native_transcript(home, location, cwd, native_id, profile)?;
+    let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
+    read_native_turns(BufReader::new(file))
+}
+
+fn native_transcript(
+    home: &std::path::Path,
+    location: &Location,
+    cwd: &std::path::Path,
+    native_id: &str,
+    profile: Option<&str>,
+) -> Result<PathBuf, String> {
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Claude の会話 ID を確認できない".into());
     }
@@ -466,10 +478,63 @@ pub(crate) fn native_turns(
     };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
-    let path = transcript_path(&projects, Some(&normalized), native_id)
-        .ok_or_else(|| "Claude の会話ファイルが見つからない".to_owned())?;
-    let file = std::fs::File::open(path).map_err(|err| format!("Claude の会話を読めない ({err})"))?;
-    read_native_turns(BufReader::new(file))
+    transcript_path(&projects, Some(&normalized), native_id)
+        .ok_or_else(|| "Claude の会話ファイルが見つからない".to_owned())
+}
+
+/// Claude はストリームに思考量を出さず、会話ファイルの返信ごとに記録する。
+/// 既定のまま起動した会話でも、実際に使われた思考量はここから分かる。
+pub(crate) fn native_effort(
+    home: &std::path::Path,
+    location: &Location,
+    cwd: &std::path::Path,
+    native_id: &str,
+    profile: Option<&str>,
+) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(native_transcript(home, location, cwd, native_id, profile).ok()?).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut tail = Vec::new();
+    // 返信の行は数十 KB に収まる。末尾だけ読み、最後の返信から取る。
+    let mut window = 256 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        tail.clear();
+        file.by_ref().take(window).read_to_end(&mut tail).ok()?;
+        if let Some(effort) = last_effort(&tail, start > 0) {
+            return Some(effort);
+        }
+        if start == 0 || window >= 8 * 1024 * 1024 {
+            return None;
+        }
+        window *= 4;
+    }
+}
+
+fn last_effort(bytes: &[u8], partial_head: bool) -> Option<String> {
+    // 途中から読んだときは、先頭の欠けた行を捨てる。
+    let bytes = if partial_head {
+        bytes.iter().position(|&b| b == b'\n').map_or(&[][..], |at| &bytes[at + 1..])
+    } else {
+        bytes
+    };
+    for line in bytes.split(|&b| b == b'\n').rev() {
+        if !line.windows(6).any(|w| w == b"ffort\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+        if record["type"] != "assistant" || record["isSidechain"] == true {
+            continue;
+        }
+        let effort = ["perTurnEffort", "effort"].iter()
+            .find_map(|key| record[key].as_str().map(str::trim).filter(|value| !value.is_empty()));
+        if let Some(effort) = effort {
+            return Some(effort.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 pub(crate) fn transcript_path(projects: &std::path::Path, cwd: Option<&str>, id: &str) -> Option<PathBuf> {
@@ -2105,6 +2170,24 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn last_effort_reads_the_latest_main_reply() {
+        let rows = [
+            r#"{"type":"assistant","effort":"high","perTurnEffort":"high"}"#,
+            r#"{"type":"assistant","isSidechain":true,"effort":"low"}"#,
+            r#"{"type":"user","effort":"max"}"#,
+            r#"{"type":"assistant","effort":"Medium"}"#,
+            r#"{"type":"assistant","isSidechain":true,"effort":"low"}"#,
+            "",
+        ].join("\n");
+        assert_eq!(last_effort(rows.as_bytes(), false).as_deref(), Some("medium"));
+        // 途中から読んだ先頭行は使わない。
+        let cut = r#""effort":"xhigh"}
+{"type":"assistant"}"#;
+        assert_eq!(last_effort(cut.as_bytes(), true), None);
+        assert_eq!(last_effort(br#"{"type":"assistant","effort":"low","perTurnEffort":"high"}"#, false).as_deref(), Some("high"));
+    }
 
     fn sample_start(cwd: &str) -> StartParams {
         StartParams {

@@ -5024,7 +5024,7 @@ fn effort_raw(payload: &Value) -> Option<&str> {
         .filter(|raw| !raw.is_empty())
 }
 
-fn parse_effort(raw: &str) -> ReasoningEffort {
+pub(crate) fn parse_effort(raw: &str) -> ReasoningEffort {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" => ReasoningEffort::Minimal,
         "low" => ReasoningEffort::Low,
