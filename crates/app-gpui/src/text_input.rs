@@ -18,6 +18,10 @@ use crate::webview::FocusReason;
 use hisyocode_core::threads::ThreadKey;
 
 const CARET_INTERVAL: Duration = Duration::from_millis(530);
+/// macOS は確定の押下を IME が処理して返すか、同じイベントの中ですぐアプリへ渡す。
+/// あとから届く Enter は送信のための押下なので、ガードはこの間だけ効かせる。
+#[cfg(target_os = "macos")]
+const MAC_IME_KEY_WINDOW: Duration = Duration::from_millis(50);
 const TEXT_HISTORY_LIMIT: usize = 64;
 
 #[cfg(any(windows, test))]
@@ -1478,7 +1482,7 @@ impl RootView {
 
     pub(super) fn ime_commit_key(&mut self, key: &str, cx: &Context<Self>) -> bool {
         let ended = self.text_input.composition_ended;
-        let swallowed = self.ime_commit_key_inner(key);
+        let swallowed = self.ime_commit_key_inner(key, cx.background_executor().now());
         if key == "enter" && self.input_target() == Some(InputField::Composer) {
             let since = ended.map_or_else(|| "none".to_string(), |end| format!(
                 "{:?}:{}ms", end.kind,
@@ -1492,8 +1496,8 @@ impl RootView {
         swallowed
     }
 
-    fn ime_commit_key_inner(&mut self, key: &str) -> bool {
-        // 確定の Enter は押下が解放よりあとに届くことがある。
+    fn ime_commit_key_inner(&mut self, key: &str, _now: std::time::Instant) -> bool {
+        // Windows では確定の Enter の押下が解放よりあとに届くことがある。
         // 遅延時間にかかわらず、次の非修飾キー押下でガードを使い切る。
         if matches!(key, "shift" | "control" | "alt" | "super" | "meta") {
             return false;
@@ -1501,6 +1505,10 @@ impl RootView {
         let Some(end) = self.text_input.composition_ended.take() else {
             return false;
         };
+        #[cfg(target_os = "macos")]
+        if _now.saturating_duration_since(end.at) > MAC_IME_KEY_WINDOW {
+            return false;
+        }
         if self.input_target() != Some(end.field) || self.focus != end.focus {
             return false;
         }
@@ -3438,6 +3446,7 @@ mod tests {
         assert_eq!(hl[2].1.underline.as_ref().unwrap().thickness, px(1.));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[gpui::test]
     fn ime_question_mark_commit_swallows_a_keydown_delayed_past_keyup(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -3479,6 +3488,44 @@ mod tests {
             assert!(root.composer.draft.is_empty());
             assert_eq!(root.queue_items().len(), 1);
             assert_eq!(root.queue_items()[0].text, "？");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn mac_ime_commit_guards_only_the_keydown_of_the_commit(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let session = super::super::tests::session("ime-mac", "IME", hisyocode_core::session::TurnStatus::Running);
+            let mut root = RootView::with_sessions(vec![session]);
+            root.list.select(0);
+            root
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let mut input = ElementInputHandler::new(Bounds::default(), view.clone());
+        // IME が確定の押下をアプリへ渡す場合は、同じイベントで届く押下だけを止める。
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+            input.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+            input.replace_text_in_range(None, "日本", window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.composer.draft, "日本");
+            assert!(root.queue_items().is_empty());
+        });
+        // 確定の押下を IME が処理した場合、あとから押した Enter はそのまま送る。
+        cx.update(|window, cx| {
+            window.draw(cx).clear();
+            input.replace_and_mark_text_in_range(None, "ご", None, window, cx);
+            input.replace_text_in_range(None, "語", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |root, _| {
+            assert!(root.composer.draft.is_empty());
+            assert_eq!(root.queue_items().len(), 1);
+            assert_eq!(root.queue_items()[0].text, "日本語");
         });
     }
 
