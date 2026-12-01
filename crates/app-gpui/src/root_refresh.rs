@@ -2839,14 +2839,6 @@ mod queue_tests {
         root.select_key(&key);
         root.project_git.switching = false;
 
-        // A global error still shows on every thread.
-        root.last_error = Some("全体のエラー".into());
-        root.thread_errors.remove(&key);
-        root.select_key(&other_key);
-        assert_eq!(root.shown_error().map(String::as_str), Some("全体のエラー"));
-        root.select_key(&key);
-        root.last_error = None;
-
         // A send that succeeds later clears the thread's earlier failure.
         root.turn_options.remove(&key);
         root.composer.set_draft(MESSAGE);
@@ -2855,6 +2847,33 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(root.shown_error().is_none());
         assert!(root.thread_errors.is_empty());
+    }
+
+    #[test]
+    fn switching_threads_dismisses_old_banners_and_ignores_background_announcements() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        let other = super::super::test_session("h-other", "other", TurnStatus::Completed);
+        let other_key = ThreadKey::of(&other);
+        root.list.push(other);
+        root.last_error = Some("ファイルではありません".into());
+        root.expanded_error = root.last_error.clone();
+        root.fill.note("前の操作結果");
+        root.fill.announce(hisyocode_core::announce::sent());
+
+        root.select_key(&key);
+        assert!(root.shown_error().is_some());
+        assert!(root.fill.status.is_some());
+        root.select_key(&other_key);
+        assert!(root.shown_error().is_none());
+        assert!(root.expanded_error.is_none());
+        assert!(root.fill.status.is_none());
+        assert!(root.fill.announcement.is_none());
+
+        root.thread_failed(Some(key.clone()), "前のスレッドで失敗".into()).unwrap();
+        assert!(root.shown_error().is_none());
+        assert!(root.fill.announcement.is_none());
+        root.select_key(&key);
+        assert_eq!(root.shown_error().map(String::as_str), Some("前のスレッドで失敗"));
     }
 
     #[test]

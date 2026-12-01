@@ -451,6 +451,7 @@ impl RootView {
         if self.hermes.selected.as_ref() != Some(&id) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
+            self.dismiss_selection_notices();
             self.hermes.clear_detail();
         }
         self.cancel_queue_edit();

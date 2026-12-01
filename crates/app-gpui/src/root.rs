@@ -2017,13 +2017,23 @@ impl RootView {
         self.refresh_provisional_owned();
     }
 
+    /// The previous operation's transient notices do not follow the user to another conversation.
+    fn dismiss_selection_notices(&mut self) {
+        self.sidebar.dismiss_toast();
+        self.fill.status = None;
+        self.fill.announcement = None;
+        self.last_error = None;
+        self.live.last_error = None;
+        self.expanded_error = None;
+    }
+
     pub fn select_key(&mut self, key: &ThreadKey) {
         self.claim_thread_draft();
         self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
-            self.sidebar.dismiss_toast();
+            self.dismiss_selection_notices();
         }
         self.clear_readonly_selection();
         self.usage_page.open = false;
@@ -2727,7 +2737,7 @@ impl RootView {
         // 送れたので、このスレッドの前の失敗は消す。
         self.thread_errors.remove(&key);
         self.recent_sent_prompts.insert(key, accepted);
-        if let Some(error) = compact_error {
+        if let Some(error) = compact_error.filter(|_| selected) {
             self.fill.note(error);
         }
         if selected && send.open_new && self.composer.draft.is_empty() && self.composer.attachments.is_empty() {
@@ -2737,7 +2747,9 @@ impl RootView {
                 return;
             }
         }
-        self.fill.announce(hisyocode_core::announce::sent());
+        if selected {
+            self.fill.announce(hisyocode_core::announce::sent());
+        }
     }
 
     fn send_local_prompt(
@@ -3360,7 +3372,7 @@ impl RootView {
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
-            self.sidebar.dismiss_toast();
+            self.dismiss_selection_notices();
         }
         self.cancel_queue_edit();
         self.leave_hermes();
@@ -3401,7 +3413,9 @@ impl RootView {
     /// スレッドの操作の失敗を、そのスレッドを開いている間だけ出す。対象がなければ全体のエラーとして返す。
     pub(crate) fn thread_failed(&mut self, key: Option<ThreadKey>, error: String) -> Result<(), String> {
         let Some(key) = key else { return Err(error) };
-        self.fill.announce(hisyocode_core::announce::error(&error));
+        if self.displayed_key().as_ref() == Some(&key) {
+            self.fill.announce(hisyocode_core::announce::error(&error));
+        }
         self.thread_errors.insert(key, error);
         Ok(())
     }
@@ -3447,12 +3461,15 @@ impl RootView {
                 if let Some(key) = &selected {
                     root.thread_errors.remove(key);
                 }
+                let still_selected = root.displayed_key() == selected;
                 root.finish_remote_composer(selected, &draft, &attachments, open_new)?;
-                if compact { root.last_compact = Some("圧縮しました".into()); }
-                if let Some(error) = compact_error {
-                    root.fill.note(error);
+                if still_selected {
+                    if compact { root.last_compact = Some("圧縮しました".into()); }
+                    if let Some(error) = compact_error {
+                        root.fill.note(error);
+                    }
+                    root.fill.announce(hisyocode_core::announce::sent());
                 }
-                root.fill.announce(hisyocode_core::announce::sent());
                 Ok(())
             }))
         })
@@ -9715,7 +9732,7 @@ mod tests {
             root.select_key(&second);
         });
         cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |root, _| root.fill.status.clone()).as_deref(), Some("12"));
+        assert!(view.read_with(cx, |root, _| root.fill.status.is_none()));
     }
 
     #[gpui::test]
