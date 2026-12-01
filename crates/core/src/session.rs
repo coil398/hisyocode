@@ -125,12 +125,14 @@ impl TurnEventIds {
 }
 
 /// The last lifecycle event per tool, indexed by its position in `Turn::items`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolUpdate {
     pub(crate) order: usize,
     pub(crate) finished: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operation: Option<ToolOperation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) arguments: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<crate::agent::ItemOutcome>,
 }
@@ -140,6 +142,7 @@ pub(crate) enum ToolOperation {
     Command,
     Edit,
     Read,
+    Write,
     Tool,
 }
 

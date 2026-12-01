@@ -1506,20 +1506,18 @@ fn tool_item(name: &str, input: &Value) -> (ItemKind, String) {
             .unwrap_or(name);
         return (ItemKind::Command, cmd.to_string());
     }
-    if name == "Read" {
-        let path = input["file_path"].as_str().unwrap_or(name);
-        return (ItemKind::FileRead, path.to_string());
-    }
-    if matches!(
-        name,
-        "Edit" | "Write" | "NotebookEdit" | "MultiEdit" | "StrReplace"
-    ) {
-        let path = input
-            .get("file_path")
-            .or_else(|| input.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or(name);
-        return (ItemKind::FileChange, path.to_string());
+    use super::FileToolAction;
+    let action = match name {
+        "Read" => Some(FileToolAction::Read),
+        "Write" => Some(FileToolAction::Write),
+        "Edit" | "NotebookEdit" | "MultiEdit" | "StrReplace" => Some(FileToolAction::Edit),
+        _ => None,
+    };
+    if let Some(action) = action {
+        let path = ["file_path", "path", "notebook_path"].into_iter()
+            .find_map(|key| input[key].as_str()).unwrap_or(name);
+        let arguments = bound(&input.to_string(), ITEM_TEXT_MAX_BYTES);
+        return (ItemKind::FileTool { action, arguments }, path.to_owned());
     }
     let text = match serde_json::to_string(input) {
         Ok(s) if s != "null" => format!("{name} {s}"),

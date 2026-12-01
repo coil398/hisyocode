@@ -7,6 +7,7 @@ use hisyocode_core::agent::{
 };
 use hisyocode_core::session::{Session, SessionId, TurnItem, TurnStatus};
 use hisyocode_core::terminal::ProjectDirectory;
+use hisyocode_core::tool_view;
 use hisyocode_core::threads::{MetaStore, Placement, ThreadKey};
 use hisyocode_core::ui_prefs::ThreadReads;
 use hisyocode_core::{
@@ -147,6 +148,14 @@ struct PhoneTurn {
     items: Vec<Item>,
     #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
     started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<tool_view::Activity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    work_logs: BTreeMap<usize, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commands: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -154,6 +163,10 @@ struct Item {
     kind: &'static str,
     text: String,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<tool_view::Activity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1378,68 +1391,93 @@ fn summary(
 }
 
 fn turn(turn: &hisyocode_core::session::Turn, web: bool) -> PhoneTurn {
+    let items: Vec<_> = turn.items.iter().enumerate().map(|(index, item)| {
+        let (kind, text, detail) = match item {
+            TurnItem::UserMessage { text } => ("user", text.clone(), None),
+            TurnItem::AssistantMessage { text } => ("assistant", text.clone(), None),
+            TurnItem::Notice { text } => ("notice", text.clone(), None),
+            TurnItem::Error { message, .. } => ("error", message.clone(), None),
+            TurnItem::Reasoning { text }
+            | TurnItem::HookContext(hisyocode_core::session::HookContext {
+                text, ..
+            }) => ("work", text.clone(), None),
+            TurnItem::Command {
+                command, output, ..
+            } => ("command", command.clone(), output.clone()),
+            TurnItem::FileChange {
+                path,
+                additions,
+                deletions,
+            } => (
+                "file",
+                path.display().to_string(),
+                additions
+                    .zip(*deletions)
+                    .map(|(added, removed)| format!("+{added} −{removed}")),
+            ),
+            TurnItem::Attachment { path } => (
+                "attachment",
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                None,
+            ),
+            TurnItem::McpCall { server, tool } => {
+                ("work", format!("{server} · {tool}"), None)
+            }
+            TurnItem::OtherTool { name } => ("work", name.clone(), None),
+            TurnItem::Hook(hook) => ("work", hook.heading(), Some(hook.output.clone())),
+            TurnItem::Subagent { child } => ("work", child.0.clone(), None),
+            TurnItem::ProviderSubagent(report) => (
+                "work",
+                report.title.clone().unwrap_or_else(|| report.id.clone()),
+                Some(report.summary.clone()),
+            ),
+            TurnItem::Plan { steps } => (
+                "work",
+                steps
+                    .iter()
+                    .map(|step| step.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None,
+            ),
+        };
+        let tool = web.then(|| tool_view::tool_activity(turn, index)).flatten();
+        let (text, arguments) = if tool.is_some() {
+            (String::new(), tool_view::tool_arguments(turn, index))
+        } else {
+            (text, None)
+        };
+        Item { kind, text, detail, tool, arguments }
+    }).collect();
+    let mut work_logs = BTreeMap::new();
+    if web {
+        let boundaries = items.iter().enumerate().filter_map(|(index, item)| {
+            matches!(item.kind, "user" | "assistant" | "notice" | "error").then_some(index)
+        });
+        let mut start = 0;
+        for end in boundaries.chain(std::iter::once(items.len())) {
+            let group = &items[start..end];
+            let tools = group.iter().filter(|item| item.tool.is_some()).count();
+            let thoughts = group.iter().filter(|item| item.kind == "work" && !item.text.trim().is_empty()).count();
+            if tools > 0 || thoughts > 0 || group.iter().any(|item| !item.text.is_empty() || item.detail.is_some()) {
+                work_logs.insert(start, tool_view::work_log_label(tools, thoughts));
+            }
+            start = end + 1;
+        }
+    }
+    let active = web && turn.status.is_active();
     PhoneTurn {
         index: turn.index,
         started_at: turn.started_at.filter(|_| web),
-        items: turn
-            .items
-            .iter()
-            .map(|item| {
-                let (kind, text, detail) = match item {
-                    TurnItem::UserMessage { text } => ("user", text.clone(), None),
-                    TurnItem::AssistantMessage { text } => ("assistant", text.clone(), None),
-                    TurnItem::Notice { text } => ("notice", text.clone(), None),
-                    TurnItem::Error { message, .. } => ("error", message.clone(), None),
-                    TurnItem::Reasoning { text }
-                    | TurnItem::HookContext(hisyocode_core::session::HookContext {
-                        text, ..
-                    }) => ("work", text.clone(), None),
-                    TurnItem::Command {
-                        command, output, ..
-                    } => ("command", command.clone(), output.clone()),
-                    TurnItem::FileChange {
-                        path,
-                        additions,
-                        deletions,
-                    } => (
-                        "file",
-                        path.display().to_string(),
-                        additions
-                            .zip(*deletions)
-                            .map(|(added, removed)| format!("+{added} −{removed}")),
-                    ),
-                    TurnItem::Attachment { path } => (
-                        "attachment",
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        None,
-                    ),
-                    TurnItem::McpCall { server, tool } => {
-                        ("work", format!("{server} · {tool}"), None)
-                    }
-                    TurnItem::OtherTool { name } => ("work", name.clone(), None),
-                    TurnItem::Hook(hook) => ("work", hook.heading(), Some(hook.output.clone())),
-                    TurnItem::Subagent { child } => ("work", child.0.clone(), None),
-                    TurnItem::ProviderSubagent(report) => (
-                        "work",
-                        report.title.clone().unwrap_or_else(|| report.id.clone()),
-                        Some(report.summary.clone()),
-                    ),
-                    TurnItem::Plan { steps } => (
-                        "work",
-                        steps
-                            .iter()
-                            .map(|step| step.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                        None,
-                    ),
-                };
-                Item { kind, text, detail }
-            })
-            .collect(),
+        activity: active.then(|| tool_view::turn_activity(turn)),
+        elapsed: turn.started_at.zip(turn.completed_at).filter(|_| web)
+            .map(|(start, end)| tool_view::elapsed_text(start, end)),
+        work_logs,
+        commands: active.then(|| tool_view::activity_counts(turn).1).filter(|&count| count > 0),
+        items,
     }
 }
 

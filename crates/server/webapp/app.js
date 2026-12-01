@@ -583,10 +583,9 @@ function applyDetail(detail, fresh = true) {
   const active = ["starting", "running"].includes(detail.thread.status);
   if (active) state.activitySince = detail.turns.at(-1)?.startedAt ?? state.activitySince ?? Date.now();
   else state.activitySince = null;
-  show("activity", active);
-  statusLabel($("activity-label"), labels[detail.thread.status] || "実行中…", active);
-  updateElapsed();
+  drawActivity(detail, active);
   drawTurns();
+  updateElapsed();
   renderValue("approvals", detail.approvals, drawApprovals);
   renderValue("pending", detail.approvals, container => drawApprovals(container, true));
   renderValue("queue", [detail.queue, detail.canSendNow, detail.thread.status], drawQueue);
@@ -611,10 +610,31 @@ function applyDetail(detail, fresh = true) {
 
 const isActive = status => ["starting", "running", "waitingApproval"].includes(status);
 
+function drawActivity(detail, active) {
+  const turn = detail.turns.at(-1);
+  const label = $("activity-label");
+  const activity = detail.thread.status === "running" ? turn?.activity : null;
+  statusLabel(label, activity?.text || labels[detail.thread.status] || "実行中…", active);
+  label.classList.toggle("mono", Boolean(activity?.monospace));
+  const commands = activity && turn.commands;
+  $("activity-commands").textContent = commands ? `>_ ${commands}` : "";
+  show("activity-commands", Boolean(commands));
+  show("activity", active);
+}
+
+function clock(start) {
+  const seconds = Math.max(0, Math.floor((Date.now() - start) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const remainder = String(seconds % 60).padStart(2, "0");
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${remainder}` : `${minutes}:${remainder}`;
+}
+
 function updateElapsed() {
-  if (state.activitySince == null) return;
-  const seconds = Math.max(0, Math.floor((Date.now() - state.activitySince) / 1000));
-  $("elapsed").textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  $("elapsed").textContent = state.activitySince == null ? "" : clock(state.activitySince);
+  for (const time of $("turns").querySelectorAll("time[data-started]")) {
+    time.textContent = clock(Number(time.dataset.started));
+  }
 }
 
 function followTranscript() {
@@ -661,7 +681,8 @@ function drawTurns() {
   for (const turn of turns) {
     const index = String(turn.index);
     const canDiff = turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file");
-    const serialized = JSON.stringify([turn.items, canDiff]);
+    const runningSince = turn.activity && !turn.elapsed ? turn.startedAt : undefined;
+    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.elapsed, runningSince, canDiff]);
     const prior = old.get(index);
     if (prior?.dataset.content === serialized) {
       result.push(prior);
@@ -670,14 +691,16 @@ function drawTurns() {
     const block = element("div", null, "turn");
     block.dataset.index = index;
     block.dataset.content = serialized;
-    const opened = Array.from(prior?.querySelectorAll(".work") || [], work => work.open);
+    const opened = new Set(Array.from(prior?.querySelectorAll("details[data-work][open]") || [],
+      entry => entry.dataset.work));
     let group;
-    let tools = 0;
-    let thoughts = 0;
-    let number = 0;
-    for (const item of turn.items) {
-      if (!item.text && !item.detail) continue;
-      if (["user", "assistant", "notice", "error"].includes(item.kind)) group = null;
+    let groupStart = 0;
+    for (const [index, item] of turn.items.entries()) {
+      if (["user", "assistant", "notice", "error"].includes(item.kind)) {
+        group = null;
+        groupStart = index + 1;
+      }
+      if (!item.text && !item.detail && !item.tool) continue;
       if (item.kind === "user") {
         const message = element("div", null, "message user");
         message.append(element("div", "あなた", "speaker"), element("p", item.text));
@@ -691,19 +714,30 @@ function drawTurns() {
       } else {
         if (!group) {
           group = element("details", null, "work");
-          group.append(element("summary"));
-          group.open = opened[number++] || false;
-          tools = thoughts = 0;
+          group.dataset.work = `group-${groupStart}`;
+          const header = element("summary", turn.work_logs?.[groupStart] || "作業");
+          if (turn.elapsed || runningSince != null) {
+            const time = element("time", turn.elapsed || clock(runningSince));
+            if (runningSince != null) time.dataset.started = String(runningSince);
+            header.append(" · ", time);
+          }
+          group.append(header);
+          group.open = opened.has(group.dataset.work);
           block.append(group);
         }
-        if (item.kind === "work") thoughts++;
-        else tools++;
-        group.firstChild.textContent = ["作業", tools && `ツール ${tools} 件`, thoughts && `思考 ${thoughts} 件`]
-          .filter(Boolean).join(" · ");
-        const entry = element("div", null, "work-entry");
-        const title = { command: "コマンド", file: "変更ファイル", attachment: "添付" }[item.kind];
-        if (title) entry.append(element("strong", title));
-        if (item.text) entry.append(element("pre", item.text));
+        const entry = element(item.tool ? "details" : "div", null, "work-entry");
+        if (item.tool) {
+          entry.dataset.work = `tool-${index}`;
+          entry.open = opened.has(entry.dataset.work);
+          const summary = element("summary");
+          summary.append(element(item.tool.monospace ? "code" : "span", item.tool.text));
+          entry.append(summary);
+          if (item.arguments) entry.append(element("pre", item.arguments));
+        } else {
+          const title = { attachment: "添付" }[item.kind];
+          if (title) entry.append(element("strong", title));
+          if (item.text) entry.append(element("pre", item.text));
+        }
         if (item.detail) entry.append(element("pre", item.detail, "work-output"));
         group.append(entry);
       }
@@ -912,6 +946,8 @@ async function send(now) {
   const options = { model, effort };
   $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
   show("activity", true);
+  $("activity-label").classList.remove("mono");
+  show("activity-commands", false);
   statusLabel($("activity-label"), "送信中…", true);
   try {
     const parts = await promptParts(text, files);
@@ -946,8 +982,8 @@ async function send(now) {
   } finally {
     $("send").disabled = $("send-now").disabled = $("queue-send").disabled = false;
     const active = state.detail && ["starting", "running"].includes(state.detail.thread.status);
-    show("activity", Boolean(active));
-    if (state.detail) statusLabel($("activity-label"), labels[state.detail.thread.status] || "実行中…", Boolean(active));
+    if (state.detail) drawActivity(state.detail, Boolean(active));
+    else show("activity", false);
   }
 }
 

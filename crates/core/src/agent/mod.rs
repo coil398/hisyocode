@@ -209,6 +209,7 @@ pub enum ItemKind {
     CommandIn { cwd: std::path::PathBuf },
     FileChange,
     FileRead,
+    FileTool { action: FileToolAction, arguments: String },
     ToolCall,
     Hook {
         event: String,
@@ -222,6 +223,14 @@ pub enum ItemKind {
     HookContext { event: String },
     Plan,
     Other { name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileToolAction {
+    Read,
+    Edit,
+    Write,
 }
 
 impl ItemKind {

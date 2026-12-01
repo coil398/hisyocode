@@ -1244,15 +1244,27 @@ fn apply_item_content(turn: &mut Turn, slot: usize, kind: &ItemKind, text: &str,
         }
     }
     if crate::tool_view::is_tool(&turn.items[slot]) {
+        use crate::agent::FileToolAction;
+        let previous = turn.tool_updates.get(&slot);
         let operation = match kind {
+            ItemKind::FileTool { action, .. } => Some(match action {
+                FileToolAction::Read => ToolOperation::Read,
+                FileToolAction::Edit => ToolOperation::Edit,
+                FileToolAction::Write => ToolOperation::Write,
+            }),
             ItemKind::FileRead => Some(ToolOperation::Read),
             ItemKind::Command | ItemKind::CommandIn { .. } | ItemKind::FileChange => None,
-            _ => turn.tool_updates.get(&slot).and_then(|update| update.operation),
+            _ => previous.and_then(|update| update.operation),
+        };
+        let arguments = match kind {
+            ItemKind::FileTool { arguments, .. } => Some(arguments.clone()),
+            _ => previous.and_then(|update| update.arguments.clone()),
         };
         turn.tool_updates.insert(slot, ToolUpdate {
             order: index,
             finished: phase == ItemPhase::Completed || outcome.is_some(),
             operation,
+            arguments,
             outcome,
         });
     }
@@ -1378,12 +1390,16 @@ fn new_item(
             output: None,
             end: command_end(phase, exit_code, outcome),
         },
-        ItemKind::FileChange => TurnItem::FileChange {
+        ItemKind::FileChange | ItemKind::FileTool {
+            action: crate::agent::FileToolAction::Edit | crate::agent::FileToolAction::Write, ..
+        } => TurnItem::FileChange {
             path: PathBuf::from(text.lines().next().unwrap_or(text)),
             additions: None,
             deletions: None,
         },
-        ItemKind::ToolCall | ItemKind::FileRead => TurnItem::OtherTool { name: text.to_string() },
+        ItemKind::ToolCall | ItemKind::FileRead | ItemKind::FileTool {
+            action: crate::agent::FileToolAction::Read, ..
+        } => TurnItem::OtherTool { name: text.to_string() },
         ItemKind::Hook { .. } | ItemKind::HookContext { .. } =>
             unreachable!("hooks are replayed with their own lifecycle"),
         ItemKind::Plan => TurnItem::Plan { steps: parse_plan_steps(text) },
@@ -1473,7 +1489,7 @@ fn update_item(
             }
         }
         TurnItem::FileChange { path, .. } => {
-            if matches!(kind, ItemKind::FileChange) && !text.is_empty() {
+            if matches!(kind, ItemKind::FileChange | ItemKind::FileTool { .. }) && !text.is_empty() {
                 *path = PathBuf::from(text.lines().next().unwrap_or(text));
             }
         }
@@ -1483,7 +1499,8 @@ fn update_item(
             }
         }
         TurnItem::OtherTool { name } => {
-            if matches!(kind, ItemKind::Command | ItemKind::CommandIn { .. } | ItemKind::FileChange) {
+            if matches!(kind, ItemKind::Command | ItemKind::CommandIn { .. } | ItemKind::FileChange
+                | ItemKind::FileTool { action: crate::agent::FileToolAction::Edit | crate::agent::FileToolAction::Write, .. }) {
                 *item = new_item(kind, text, phase, next_exit, outcome);
             } else if !text.is_empty() && !matches!(kind, ItemKind::Other { name } if name == "tool_result") {
                 *name = text.to_string();
@@ -1514,7 +1531,7 @@ fn apply_delta_content(turn: &mut Turn, slot: usize, stream: DeltaStream, text: 
     }
     if stream == DeltaStream::CommandOutput {
         let update = turn.tool_updates.entry(slot).or_insert(ToolUpdate {
-            order: index, finished: false, operation: None, outcome: None,
+            order: index, finished: false, operation: None, arguments: None, outcome: None,
         });
         if !update.finished {
             update.order = index;
@@ -1912,7 +1929,7 @@ mod tests {
             TurnItem::Reasoning { text: first }, TurnItem::Command { .. },
             TurnItem::Reasoning { text: second }, TurnItem::OtherTool { .. },
         ] if first == "まず調べる。" && second == "続けて読む。"));
-        assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().label(false), "読み込み中: package.json");
+        assert_eq!(crate::tool_view::current_activity(turn, 0..4).unwrap().text, "package.json を読んでいる");
     }
 
     #[test]
@@ -1941,7 +1958,7 @@ mod tests {
         }).collect::<String>();
         assert_eq!(reasoning.concat(), expected);
         assert_eq!(crate::tool_view::activity_counts(turn), (73, 106));
-        assert_eq!(crate::tool_view::current_activity(turn, 0..turn.items.len()).unwrap().label(true), "編集中 oauth.rs");
+        assert_eq!(crate::tool_view::current_activity(turn, 0..turn.items.len()).unwrap().text, "oauth.rs を編集中");
 
         let completed = replay(base.path(), id).unwrap();
         assert_eq!(completed.turns.len(), 1);

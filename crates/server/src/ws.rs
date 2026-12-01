@@ -2254,6 +2254,56 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node.js and Playwright WebKit"]
+    fn phone_tool_labels_webkit() {
+        use hisyocode_core::session::{CommandEnd, Turn, TurnItem, TurnStatus};
+
+        let home = tempfile::tempdir().unwrap();
+        let mut backend = MemoryBackend::new();
+        backend.phone_home = Some(home.path().to_owned());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for (id, title, complete) in [
+            ("tools-running", "進行中のツール", false),
+            ("tools-done", "完了したツール", true),
+        ] {
+            let mut session = fixture_session(id, title, AgentKind::Codex);
+            session.updated_at = Some(now);
+            session.turns.push(Turn {
+                index: 0,
+                status: if complete { TurnStatus::Completed } else { TurnStatus::Running },
+                started_at: Some(now - 26_000),
+                completed_at: complete.then_some(now),
+                items: vec![
+                    TurnItem::UserMessage { text: "テストの結果を見てください".into() },
+                    TurnItem::OtherTool { name: r#"Monitor {"description":"テストの完了","timeout_ms":1800000}"#.into() },
+                    TurnItem::Command {
+                        command: r#"R=/home/operator/runs; cd "$R"; cargo test --workspace && cat result"#.into(),
+                        context: Default::default(),
+                        exit_code: complete.then_some(0),
+                        output: None,
+                        end: if complete { CommandEnd::Succeeded } else { CommandEnd::Unspecified },
+                    },
+                ],
+                user_message_sends: Default::default(),
+                tool_updates: Default::default(),
+                event_ids: Default::default(),
+                usage: None,
+                reported_usage: Vec::new(),
+                checkpoint: None,
+            });
+            backend.insert_session(session);
+        }
+        let (server, _) = started_with(backend);
+        let qr = server.relay_claimer().issue_phone_invite().url(&format!("http://{}", server.local_addr()));
+        let status = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/webkit-tools.cjs"))
+            .arg(qr)
+            .status()
+            .unwrap();
+        assert!(status.success(), "WebKit tool labels failed");
+    }
+
+    #[test]
+    #[ignore = "requires Node.js and Playwright WebKit"]
     fn phone_webkit_smoke() {
         let home = tempfile::tempdir().unwrap();
         let slow_home = tempfile::tempdir().unwrap();

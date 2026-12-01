@@ -1049,7 +1049,7 @@ impl RootView {
         let transcript = self.hermes.transcript().filter(|session| session.id.0 == id);
         let activity = transcript
             .and_then(crate::session_list::session_activity)
-            .map(|activity| activity.label(true))
+            .map(|activity| activity.text)
             .or_else(|| row.tool_activity.clone());
         let subtitle = activity.unwrap_or_else(|| {
             if show_model {

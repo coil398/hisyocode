@@ -65,7 +65,12 @@
         <div id="turns"></div>
         <div id="approvals"></div>
         <div id="queue"></div>
-        <div id="activity" class="activity" hidden><span class="spinner" aria-hidden="true"></span><span id="activity-label">実行中</span> <time id="elapsed"></time></div>
+        <div id="activity" class="activity" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <time id="elapsed"></time>
+          <span id="activity-label">実行中</span>
+          <span id="activity-commands" class="activity-count" title="コマンド" hidden></span>
+        </div>
       </div>
       <div class="jump"><button id="latest" type="button" hidden>↓ 最新へ</button></div>
       <div id="pending" aria-label="返信待ち"></div>

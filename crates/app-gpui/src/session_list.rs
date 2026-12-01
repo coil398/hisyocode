@@ -341,9 +341,9 @@ impl TranscriptPlan {
         let mut work_items = HashMap::new();
         let mut active_work_logs = BTreeSet::new();
         transcript_parts(session, stubs, |part| {
-            if let TranscriptPart::Work { key, turn, range, entries } = &part {
+            if let TranscriptPart::Work { key, turn, entries, .. } = &part {
                 let turn_data = &session.turns[*turn];
-                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, range.clone(), entries.iter().map(|&(item, _)| item)));
+                work_logs.insert(*key, WorkLogPresentation::from_turn(turn_data, entries.iter().map(|&(item, _)| item)));
                 work_items.extend(entries.iter().map(|&(item, _)| ((*turn, item), WorkPresentation::new(turn_data, item))));
                 if turn_data.status.is_active() {
                     active_work_logs.insert(*key);
@@ -525,7 +525,7 @@ pub(crate) fn render_rows(
                 } else {
                     let turn = &session.turns[*turn];
                     let entries = range.clone().filter(|&index| shows_in_detail(&turn.items[index]));
-                    on_demand = WorkLogPresentation::from_turn(turn, range.clone(), entries);
+                    on_demand = WorkLogPresentation::from_turn(turn, entries);
                     &on_demand
                 };
                 div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
@@ -1068,63 +1068,30 @@ pub(super) fn unobserved_work_logs(
 
 const RECENT_WORK_ENTRIES: usize = 4;
 
-fn work_log_header_label(tools: usize, thoughts: usize) -> String {
-    let mut parts = vec!["作業".to_owned()];
-    if tools > 0 {
-        parts.push(format!("ツール {tools} 件"));
-    }
-    if thoughts > 0 {
-        parts.push(format!("思考 {thoughts} 件"));
-    }
-    parts.join(" · ")
-}
-
 struct WorkLogPresentation {
     title: String,
-    summary: String,
-    failed: bool,
+    elapsed: String,
     running_since: Option<u64>,
 }
 
 impl WorkLogPresentation {
-    fn from_turn(turn: &Turn, range: Range<usize>, entries: impl IntoIterator<Item = usize>) -> Self {
-        let active = turn.status.is_active();
-        let mut tools = 0;
-        let mut failed = 0;
-        let mut thoughts = 0;
-        let mut last = None;
+    fn from_turn(turn: &Turn, entries: impl IntoIterator<Item = usize>) -> Self {
+        let (mut tools, mut thoughts) = (0, 0);
         for index in entries {
-            last = Some(index);
             if tool_view::is_tool(&turn.items[index]) {
                 tools += 1;
-                failed += usize::from(matches!(tool_status_in_turn(turn, index),
-                    Some(CommandStatus::Failed(_) | CommandStatus::Rejected)));
             } else {
                 thoughts += 1;
             }
         }
-        let mut title = work_log_header_label(tools, thoughts);
-        if active {
-            let activity = match &turn.items[last.expect("visible work entry")] {
-                TurnItem::Reasoning { .. } => Some("考え中".to_owned()),
-                _ => tool_view::current_activity(turn, range).map(|activity| activity.label(true)),
-            };
-            if let Some(activity) = activity {
-                title.push_str(" · ");
-                title.push_str(&activity);
-            }
+        let mut title = tool_view::work_log_label(tools, thoughts);
+        let elapsed = turn.started_at.zip(turn.completed_at)
+            .map_or_else(String::new, |(start, end)| tool_view::elapsed_text(start, end));
+        let running_since = turn.started_at.filter(|_| turn.status.is_active() && turn.completed_at.is_none());
+        if running_since.is_some() || !elapsed.is_empty() {
+            title.push_str(" ·");
         }
-        let mut summary = Vec::new();
-        if failed > 0 {
-            summary.push(format!("失敗 {failed} 件"));
-        }
-        if let Some((start, end)) = turn.started_at.zip(turn.completed_at) {
-            summary.push(tool_view::elapsed_text(start, end));
-        }
-        Self {
-            title, summary: summary.join(" · "), failed: failed > 0,
-            running_since: turn.started_at.filter(|_| active && turn.completed_at.is_none()),
-        }
+        Self { title, elapsed, running_since }
     }
 }
 
@@ -1136,16 +1103,18 @@ fn work_log_header(
     live_durations: Option<&LiveDurations>,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Stateful<gpui::Div> {
-    let color = if presentation.failed { theme.danger } else { theme.fg[1] };
+    let header = if presentation.elapsed.is_empty() {
+        presentation.title.clone()
+    } else {
+        format!("{} {}", presentation.title, presentation.elapsed)
+    };
     disclosure(
-        format!("work-log-{}", key.element_id()), open, "", presentation.title.clone(), presentation.summary.clone(),
-        color, theme, cx,
+        format!("work-log-{}", key.element_id()), open, "", header, String::new(),
+        theme.fg[1], theme, cx,
         move |root| root.toggle_work_log(key, open),
     )
     .when_some(presentation.running_since, |row, start| {
-        row.child(div().flex().items_center().gap_1().flex_shrink_0().text_color(rgb(color))
-            .when(presentation.failed, |summary| summary.child("·"))
-            .child(live_duration::label(live_durations, start, live_duration::Format::Clock)))
+        row.child(live_duration::label(live_durations, start, live_duration::Format::Clock))
     })
 }
 
@@ -1188,7 +1157,7 @@ fn reasoning_block(
         ))
 }
 
-pub(crate) fn session_activity(session: &Session) -> Option<tool_view::Activity<'_>> {
+pub(crate) fn session_activity(session: &Session) -> Option<tool_view::Activity> {
     let turn = session.turns.last().filter(|turn| turn.status.is_active())?;
     tool_view::current_activity(turn, 0..turn.items.len())
 }
@@ -1197,12 +1166,12 @@ pub(crate) fn active_turn_start(session: &Session) -> Option<u64> {
     session.turns.last().filter(|turn| turn.status.is_active())?.started_at
 }
 
-fn tool_kind(item: &TurnItem) -> Option<(&'static str, &'static str)> {
+fn tool_icon(item: &TurnItem) -> Option<&'static str> {
     match item {
-        TurnItem::Command { .. } => Some((">_", "コマンド")),
-        TurnItem::FileChange { .. } => Some(("±", "ファイル")),
-        TurnItem::McpCall { .. } => Some(("◇", "MCP")),
-        TurnItem::OtherTool { .. } => Some(("·", "ツール")),
+        TurnItem::Command { .. } => Some(">_"),
+        TurnItem::FileChange { .. } => Some("±"),
+        TurnItem::McpCall { .. } => Some("◇"),
+        TurnItem::OtherTool { .. } => Some("·"),
         _ => None,
     }
 }
@@ -1244,8 +1213,7 @@ impl WorkPresentation {
 
 struct ToolPresentation {
     icon: &'static str,
-    title: String,
-    preview: String,
+    activity: tool_view::Activity,
     summary: String,
     tone: crate::theme::StatusTone,
 }
@@ -1255,27 +1223,22 @@ impl ToolPresentation {
         use crate::theme::StatusTone;
         let item = &turn.items[index];
         let status = tool_status_in_turn(turn, index);
-        let (icon, kind) = tool_kind(item).expect("tool row");
+        let icon = tool_icon(item).expect("tool row");
+        let activity = tool_view::tool_activity(turn, index).expect("tool activity");
         let (label, tone) = match status.as_ref() {
-            Some(CommandStatus::Running) => ("実行中".into(), StatusTone::Running),
+            Some(CommandStatus::Running) => (String::new(), StatusTone::Running),
             Some(CommandStatus::Exited(_) | CommandStatus::Succeeded) => ("成功".into(), StatusTone::Idle),
             Some(CommandStatus::Failed(Some(code))) => (format!("失敗（{code}）"), StatusTone::Error),
             Some(CommandStatus::Failed(None)) => ("失敗".into(), StatusTone::Error),
             Some(CommandStatus::Rejected) => ("拒否".into(), StatusTone::Error),
             Some(CommandStatus::Unknown) | None => (String::new(), StatusTone::Idle),
         };
-        let title = match item {
-            TurnItem::Command { command, .. } => command.clone(),
-            _ => item_text(item).unwrap_or_default(),
-        };
         let summary = match tool_output(item) {
             Some(text) if label.is_empty() => format!("{} 行", text.lines().count()),
             Some(text) => format!("{label} · {} 行", text.lines().count()),
             None => label,
         };
-        let first_line = title.lines().next().filter(|line| !line.is_empty()).unwrap_or(kind);
-        let preview = if title.lines().nth(1).is_some() { format!("{first_line}…") } else { first_line.to_owned() };
-        Self { icon, title, preview, summary, tone }
+        Self { icon, activity, summary, tone }
     }
 }
 
@@ -1297,7 +1260,7 @@ fn tool_row(
 ) -> gpui::Div {
     use crate::theme::StatusTone;
     let item = &turn.items[index];
-    let turn = turn.index;
+    let turn_index = turn.index;
     let color = match tool.tone {
         StatusTone::Running => theme.info,
         StatusTone::Error => theme.danger,
@@ -1306,13 +1269,15 @@ fn tool_row(
     let mut row = div().flex().flex_col().gap_1().w_full().min_w_0().rounded(crate::theme::R_SM)
         .bg(rgb(theme.log))
         .child(disclosure(
-            format!("tool-toggle-{turn}-{index}"), open, tool.icon, tool.preview.clone(), tool.summary.clone(), color, theme, cx,
-            move |root| root.toggle_tool(turn, index),
-        ));
+            format!("tool-toggle-{turn_index}-{index}"), open, tool.icon, tool.activity.text.clone(),
+            tool.summary.clone(), color, theme, cx, move |root| root.toggle_tool(turn_index, index),
+        ).when(tool.activity.monospace, |label| label.font_family(crate::theme::font_mono())));
     if open {
-        row = row.child(code_block(format!("tool-command-{turn}-{index}"), None, &tool.title, theme, find_query));
+        if let Some(arguments) = tool_view::tool_arguments(turn, index) {
+            row = row.child(code_block(format!("tool-command-{turn_index}-{index}"), None, &arguments, theme, find_query));
+        }
         if let Some(output) = tool_output(item).filter(|output| !output.is_empty()) {
-            row = row.child(code_block(format!("tool-output-{turn}-{index}"), None, output, theme, find_query));
+            row = row.child(code_block(format!("tool-output-{turn_index}-{index}"), None, output, theme, find_query));
         }
     }
     mark_hit(row, hit, theme)
@@ -1349,7 +1314,7 @@ fn disclosure(
         })
         .child(div().flex_shrink_0().child(if open { "▾" } else { "▸" }))
         .when(!icon.is_empty(), |row| row.child(div().flex_shrink_0().child(icon)))
-        .child(crate::theme::single_line(title).flex_1())
+        .child(crate::theme::single_line(title).when(selector != "work-log", |label| label.flex_1()))
         .when(!summary.is_empty(), |row| row.child(div().flex_shrink_0().whitespace_nowrap()
             .text_color(rgb(color)).child(SharedString::from(summary))))
         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
@@ -2332,11 +2297,30 @@ mod tool_filter_tests {
     }
 
     #[test]
-    fn work_log_header_and_reasoning_heading_omit_zero_counts() {
-        assert_eq!(work_log_header_label(2, 0), "作業 · ツール 2 件");
-        assert_eq!(work_log_header_label(0, 3), "作業 · 思考 3 件");
-        assert_eq!(work_log_header_label(2, 3), "作業 · ツール 2 件 · 思考 3 件");
-        assert_eq!(work_log_header_label(0, 0), "作業");
+    fn work_log_header_has_only_count_and_time_when_running_or_done() {
+        let mut turn = crate::root::test_session("tools", "ツール", TurnStatus::Running).turns.remove(0);
+        turn.items = vec![
+            TurnItem::Reasoning { text: "考えている".into() },
+            TurnItem::OtherTool { name: r#"Monitor {"description":"テスト"}"#.into() },
+            TurnItem::Command {
+                command: "cargo test --workspace".into(),
+                context: Default::default(), exit_code: None, output: None, end: Default::default(),
+            },
+        ];
+        turn.started_at = Some(1000);
+        let active = WorkLogPresentation::from_turn(&turn, 0..3);
+        assert_eq!(active.title, "ツール 2 件 ·");
+        assert_eq!(active.running_since, Some(1000));
+        assert_eq!(tool_view::turn_activity(&turn).text, "cargo test --workspace を実行中");
+        turn.status = TurnStatus::Completed;
+        turn.completed_at = Some(27000);
+        let done = WorkLogPresentation::from_turn(&turn, 0..3);
+        assert_eq!(format!("{} {}", done.title, done.elapsed), "ツール 2 件 · 0:26");
+        assert_eq!(done.running_since, None);
+    }
+
+    #[test]
+    fn reasoning_heading_uses_the_turn_status() {
         assert_eq!(reasoning_block_heading(true), "考え中");
         assert_eq!(reasoning_block_heading(false), "思考");
     }

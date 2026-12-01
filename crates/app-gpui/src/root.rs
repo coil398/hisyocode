@@ -391,23 +391,16 @@ pub(crate) struct TurnProgress {
     files: usize,
     commands: usize,
     activity: SharedString,
+    activity_monospace: bool,
 }
 
 impl TurnProgress {
     pub(crate) fn from_turn(turn: &hisyocode_core::session::Turn) -> Self {
-        use hisyocode_core::tool_view::{activity_counts, current_activity};
+        use hisyocode_core::tool_view::{activity_counts, turn_activity};
         let _span = hisyocode_core::dlog::slow("transcript.progress");
         let (files, commands) = activity_counts(turn);
-        let activity = if turn.status.is_active() && matches!(turn.items.last(),
-            Some(TurnItem::Notice { text }) if text == "送信前に圧縮") {
-            "圧縮中…".into()
-        } else if turn.status.is_active() && matches!(turn.items.last(), Some(TurnItem::Reasoning { .. })) {
-            "考え中…".into()
-        } else {
-            current_activity(turn, 0..turn.items.len())
-                .map_or_else(|| "作業中".into(), |activity| activity.label(true).into())
-        };
-        Self { files, commands, activity }
+        let activity = turn_activity(turn);
+        Self { files, commands, activity: activity.text.into(), activity_monospace: activity.monospace }
     }
 }
 
@@ -4091,7 +4084,7 @@ impl RootView {
     ) -> String {
         session.map(|session| {
             if let Some(activity) = session_list::session_activity(session) {
-                return activity.label(true);
+                return activity.text;
             }
             let agent = session_list::agent_label(&session.agent);
             let meta = if let Some(id) = session.model.model.as_deref() {
@@ -7025,27 +7018,20 @@ impl RootView {
             return None;
         };
         let theme = Theme::current();
-        let TurnProgress { files, commands, activity } = self.displaying_hermes().then(|| self.hermes.progress()).flatten()
+        let TurnProgress { files, commands, activity, activity_monospace } = self.displaying_hermes().then(|| self.hermes.progress()).flatten()
             .or_else(|| self.selected_remote()
                 .and_then(|(remote, thread)| remote.progress(thread)))
             .or_else(|| self.displayed_key().and_then(|key| self.refresh.progress_for(&key)))
             .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
-        let activity = if turn.status.is_active() && matches!(turn.items.last(),
-            Some(TurnItem::Notice { text }) if text == "送信前に圧縮") {
-            "圧縮中…".into()
-        } else if turn.status.is_active() && matches!(turn.items.last(), Some(TurnItem::Reasoning { .. })) {
-            "考え中…".into()
-        } else {
-            activity.clone()
-        };
+        let status = hisyocode_core::tool_view::turn_activity_status(turn);
         Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
             .child(self.turn_spinner_icon(theme.accent))
             .when_some(turn.started_at, |row, at| row.child(self.elapsed_label(at, live_duration::Format::Clock)))
-            .child(div().flex_1().min_w_0().child(self.shimmer_label(
-                "turn-progress-activity", activity, theme,
-            )))
+            .child(div().flex_1().min_w_0().overflow_hidden()
+                .when(*activity_monospace && status.is_none(), |label| label.font_family(crate::theme::font_mono()))
+                .child(self.shimmer_label("turn-progress-activity", status.map_or_else(|| activity.clone(), Into::into), theme)))
             .when(*files > 0, |row| row.child(progress_count("turn-files", Icon::FileDiff, *files, "編集ファイル", theme)))
             .when(*commands > 0, |row| row.child(progress_count("turn-commands", Icon::Terminal, *commands, "コマンド", theme))))
     }

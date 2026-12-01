@@ -243,7 +243,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
   cursor: pointer;
   font-size: var(--text-xs);
 }
-.work-entry { display: grid; gap: 4px; padding: 0 0 8px 16px; font-size: var(--text-xs); color: var(--fg-secondary); }
+.work-entry { padding-inline-start: 16px; font-size: var(--text-xs); color: var(--fg-secondary); }
+.work-entry:not(details) { display: grid; gap: 4px; padding-bottom: 8px; }
+.work-entry > summary > :is(code, span) { overflow-wrap: anywhere; }
+.work-entry pre + pre { margin-top: 4px; }
 .work-entry pre { padding: 8px 12px; border-radius: var(--r-sm); color: var(--fg-primary); }
 .work-entry .work-output { color: var(--fg-secondary); }
 
@@ -310,7 +313,11 @@ fieldset.actions { border: 0; padding: 0; margin: 0; min-inline-size: 0; justify
 .queued { background: var(--bg-elevated); }
 .queued p { white-space: pre-wrap; }
 .activity { display: flex; align-items: center; gap: 6px; min-height: var(--control-h); color: var(--fg-secondary); font-size: var(--text-xs); }
-.activity time { font-variant-numeric: tabular-nums; }
+.activity time, .work time { font-variant-numeric: tabular-nums; }
+.activity .spinner, .activity time, .activity-count { flex: none; }
+#activity-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#activity-label.mono, .activity-count { font-family: var(--mono); }
+.activity-count { margin-inline-start: auto; padding: 2px 6px; border-radius: var(--r-sm); background: var(--bg-elevated); }
 .spinner { width: 14px; height: 14px; border: 1px solid var(--line-strong); border-top-color: var(--accent); border-radius: 50%; }
 @media (prefers-reduced-motion: no-preference) { .spinner { animation: spin .9s linear infinite; } }
 .startup-progress { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 16px; color: var(--fg-secondary); }
