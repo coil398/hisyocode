@@ -4010,7 +4010,7 @@ impl RootView {
                         .children(after.iter().map(|&block| self.render_sidebar_plugin_block(block, theme, cx))),
                 )
             })
-            .child(self.sidebar_terminal_footer(self.usage_footer(false, theme, cx), false, theme, cx))
+            .child(self.sidebar_footer(false, theme, cx))
             .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
                 .absolute().top_0().bottom_0().right_0().w(px(5.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -4330,7 +4330,7 @@ impl RootView {
                         .children(bottom_rail_plugins),
                 )
             })
-            .child(self.sidebar_terminal_footer(self.usage_footer(true, theme, cx), true, theme, cx))
+            .child(self.sidebar_footer(true, theme, cx))
     }
 
 

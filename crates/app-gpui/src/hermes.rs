@@ -1,5 +1,5 @@
 use super::plugin_host::NativePlugin;
-use super::sidebar_reorder::{reorder_handle, SidebarItem};
+use super::sidebar_reorder::{drag_handle, reorder_target, SidebarItem};
 use super::{button, disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme, TurnProgress};
 use crate::session_list::TranscriptPlan;
 use crate::ui::{icon_button, provider_logo, ButtonVariant, Icon, ProviderAsset};
@@ -302,6 +302,26 @@ pub(super) fn hermes_key(id: &str) -> hisyocode_core::threads::ThreadKey {
 }
 
 impl RootView {
+    #[cfg(test)]
+    pub(super) fn connect_collapsed_hermes_for_sidebar_test(&mut self) {
+        self.hermes.config.enabled = true;
+        self.hermes.status = Some(Status::Connected("v0.23.2".into()));
+        self.hermes.caps.create = true;
+        self.hermes.rows = (1..=8).map(|id| SessionRow {
+            id: id.to_string(),
+            title: format!("Hermes {id}"),
+            source: "gui".into(),
+            activity: id,
+            running: false,
+            waiting: false,
+            tool_activity: None,
+            model: None,
+        }).collect();
+        self.plugins.config.state_mut(ID).collapsed = true;
+        self.unread.set_hermes_keys(self.hermes.keys().collect());
+        self.mark_thread_unread(&hermes_key("1"), true);
+    }
+
     pub(super) fn start_hermes(&mut self, config: Config, cx: &mut Context<Self>) {
         self.configure_hermes(config);
         cx.on_app_quit(|root, cx| {
@@ -849,13 +869,15 @@ impl RootView {
         let open = !self.plugins.config.state(ID).is_some_and(|state| state.collapsed);
         let expanded = self.plugins.native_state.get::<HermesSidebar>().is_some_and(|state| state.expanded);
         let panel_open = self.panel_tab() == Some(super::PanelTab::Hermes);
+        let item = SidebarItem::Block(SidebarBlock::Hermes);
         div()
             .id("hermes-group")
             .debug_selector(|| "hermes-group".into())
             .flex().flex_col().w_full().flex_shrink_0()
-            .child(div().id("hermes-group-header").group("hermes-header")
+            .child(reorder_target(div().id("hermes-group-header").group("hermes-header")
+                .debug_selector(|| "hermes-group-header".into())
                 .flex().items_center().gap_1().min_w_0().px_1()
-                .child(reorder_handle(div().id("hermes-group-name")
+                .child(drag_handle(div().id("hermes-group-name")
                     .debug_selector(|| "hermes-group-name".into())
                     .flex().flex_1().min_w_0()
                     .items_center().gap_1().px_1().py_1().cursor_pointer()
@@ -871,7 +893,7 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.toggle_hermes_collapsed().err();
                         cx.notify();
-                    })), SidebarItem::Block(SidebarBlock::Hermes), theme, cx))
+                    })), item.clone()))
                 .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |row| {
                     row.child(icon_button("hermes-new", Icon::Plus, "Hermes で新規スレッド",
                             ButtonVariant::Ghost, false, true, theme)
@@ -899,8 +921,11 @@ impl RootView {
                         cx.notify();
                     })),
                 )
-                .child(div().px_1().text_size(crate::theme::TEXT_MICRO)
-                    .text_color(rgb(theme.fg[1])).child(filtered.len().to_string())))
+                .child(div().id("hermes-count").debug_selector(|| "hermes-count".into())
+                    .px_1().text_size(crate::theme::TEXT_MICRO)
+                    .text_color(rgb(theme.fg[1])).child(filtered.len().to_string())),
+                item, theme, cx,
+            ))
             .when(open, |group| group
             .when(
                 !matches!(self.hermes.status, Some(Status::Connected(_))),

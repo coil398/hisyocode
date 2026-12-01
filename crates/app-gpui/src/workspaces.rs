@@ -11,7 +11,7 @@ use hisyocode_core::{
 };
 
 use super::{disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
-use super::sidebar_reorder::{reorder_handle, SidebarItem};
+use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
 use crate::{
     root::text_input::{input_field, InputField},
     root::toolbar_button,
@@ -330,8 +330,10 @@ impl RootView {
                 .debug_selector(|| "workspace-heading".into())
                 .flex_1().child("ワークスペース")
         };
-        let heading = reorder_handle(heading, SidebarItem::Block(SidebarBlock::Workspaces), theme, cx);
-        div().id("workspace-read-menu")
+        let item = SidebarItem::Block(SidebarBlock::Workspaces);
+        let heading = drag_handle(heading, item.clone());
+        let header = div().id("workspace-read-menu")
+            .debug_selector(|| "workspace-read-menu".into())
             .flex()
             .justify_between()
             .items_center()
@@ -369,7 +371,8 @@ impl RootView {
                         root.ensure_focus(cx).focus(window);
                         cx.notify();
                     })),
-            )
+            );
+        reorder_target(header, item, theme, cx)
     }
 
     pub(super) fn sidebar_group_header(

@@ -9,28 +9,6 @@ use hisyocode_core::threads::{
     self, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
 };
 
-impl crate::root::RootView {
-    pub(crate) fn sidebar_terminal_footer(
-        &self, footer: impl gpui::IntoElement, collapsed: bool, theme: crate::theme::Theme, cx: &mut gpui::Context<Self>,
-    ) -> impl gpui::IntoElement {
-        use gpui::{div, prelude::*};
-        let terminal = crate::ui::icon_button(
-            "sidebar-terminal", crate::ui::Icon::Terminal,
-            format!("ターミナル（全画面）  {}", crate::keys::plus_shift("T")),
-            crate::ui::ButtonVariant::Ghost, self.fullscreen_terminal(), true, theme,
-        ).debug_selector(|| "sidebar-terminal".into())
-            .on_click(cx.listener(|root, _, window, cx| {
-                let _ = root.dispatch("terminal.fullscreen");
-                root.ensure_focus(cx).focus(window);
-                cx.notify();
-            }));
-        div().flex().flex_shrink_0().items_center()
-            .when(collapsed, |row| row.flex_col())
-            .child(div().flex_1().min_w_0().child(footer))
-            .child(terminal)
-    }
-}
-
 const DAY_MS: u64 = 86_400_000;
 const TOAST_MS: u64 = 5_000;
 pub(crate) const ARCHIVE_SECTION: &str = "archive";

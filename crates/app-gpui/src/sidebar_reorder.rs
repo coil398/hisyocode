@@ -33,6 +33,21 @@ pub(super) fn reorder_handle(
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
+    reorder_target(drag_handle(handle, item.clone()), item, theme, cx)
+}
+
+pub(super) fn drag_handle(handle: Stateful<Div>, item: SidebarItem) -> Stateful<Div> {
+    handle
+        .on_drag(item, |_, _, _, cx| cx.new(|_| DragPreview))
+        .cursor(gpui::CursorStyle::OpenHand)
+}
+
+pub(super) fn reorder_target(
+    row: Stateful<Div>,
+    item: SidebarItem,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
     let target = |after| {
         let accepts = item.clone();
         let target = item.clone();
@@ -57,14 +72,7 @@ pub(super) fn reorder_handle(
                 cx.notify();
             }))
     };
-    let before = target(false);
-    let after = target(true);
-    handle
-        .relative()
-        .on_drag(item, |_, _, _, cx| cx.new(|_| DragPreview))
-        .cursor(gpui::CursorStyle::OpenHand)
-        .child(before)
-        .child(after)
+    row.relative().child(target(false)).child(target(true))
 }
 
 struct DragPreview;
@@ -238,6 +246,11 @@ mod tests {
                 bounds.top() + px(3.)
             },
         );
+        start_drag(cx, start, end);
+        end
+    }
+
+    fn start_drag(cx: &mut VisualTestContext, start: Point<Pixels>, end: Point<Pixels>) {
         let modifiers = Modifiers::default();
         cx.simulate_mouse_move(start, None, modifiers);
         cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
@@ -249,13 +262,94 @@ mod tests {
         draw(cx);
         cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
         draw(cx);
-        end
     }
 
     fn release(cx: &mut VisualTestContext, end: Point<Pixels>) {
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
         draw(cx);
+    }
+
+    #[gpui::test]
+    fn connected_hermes_and_other_blocks_reorder_across_full_headers(cx: &mut gpui::TestAppContext) {
+        use SidebarBlock::{Hermes, Plugins, Workspaces};
+
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(home.path().into());
+            root.start_plugins(home.path());
+            root.list_mode = ListMode::Project;
+            root.workspaces.put(Workspace {
+                name: "Workspace".into(),
+                folder: home.path().display().to_string(),
+                ..Workspace::default()
+            });
+            root.connect_collapsed_hermes_for_sidebar_test();
+            for id in ["gemini", "grok-bot", "muse"] {
+                root.plugins.config.state_mut(id).enabled = true;
+            }
+            root.save_plugins_config().unwrap();
+            root
+        });
+        cx.simulate_resize(size(px(1100.), px(880.)));
+        draw(cx);
+        assert_above(cx, "plugins-group-header", "hermes-group-header");
+        assert_above(cx, "hermes-group-header", "workspace-read-menu");
+        assert!(cx.debug_bounds("unread-count-1").is_some());
+        assert!(cx.debug_bounds("hermes-row-1").is_none());
+
+        let heading = |block| match block {
+            Plugins => ("plugins-group-toggle", "plugins-group-header"),
+            Hermes => ("hermes-group-name", "hermes-group-header"),
+            Workspaces => ("workspace-heading", "workspace-read-menu"),
+        };
+        for (source, target, after, expected) in [
+            (Hermes, Plugins, false, [Hermes, Plugins, Workspaces]),
+            (Workspaces, Hermes, false, [Workspaces, Hermes, Plugins]),
+            (Plugins, Hermes, false, [Workspaces, Plugins, Hermes]),
+            (Plugins, Hermes, true, [Workspaces, Hermes, Plugins]),
+            (Plugins, Workspaces, false, [Plugins, Workspaces, Hermes]),
+            (Plugins, Workspaces, true, [Workspaces, Plugins, Hermes]),
+            (Hermes, Workspaces, false, [Hermes, Workspaces, Plugins]),
+            (Hermes, Workspaces, true, [Workspaces, Hermes, Plugins]),
+            (Hermes, Plugins, true, [Workspaces, Plugins, Hermes]),
+            (Workspaces, Plugins, true, [Plugins, Workspaces, Hermes]),
+            (Workspaces, Plugins, false, [Workspaces, Plugins, Hermes]),
+            (Workspaces, Hermes, true, [Plugins, Hermes, Workspaces]),
+        ] {
+            let handle = cx.debug_bounds(heading(source).0).unwrap();
+            let start = point(handle.left() + px(40.), handle.center().y);
+            let bounds = cx.debug_bounds(heading(target).1).unwrap();
+            let end = point(bounds.right() - px(10.), if after {
+                bounds.bottom() - px(3.)
+            } else {
+                bounds.top() + px(3.)
+            });
+            start_drag(cx, start, end);
+            assert!(cx.update(|_, app| app.has_active_drag()), "{source:?}");
+            release(cx, end);
+            assert_eq!(sidebar_plugins::load_config(home.path()).blocks(), expected,
+                "{source:?} relative to {target:?}, after={after}");
+            for pair in expected.windows(2) {
+                assert_above(cx, heading(pair[0]).1, heading(pair[1]).1);
+            }
+        }
+
+        let bounds = cx.debug_bounds("plugins-group-header").unwrap();
+        let end = point(bounds.right() - px(10.), bounds.top() + px(3.));
+        for selector in ["hermes-new", "hermes-open-panel", "hermes-count"] {
+            let start = cx.debug_bounds(selector).unwrap().center();
+            start_drag(cx, start, end);
+            assert!(!cx.update(|_, app| app.has_active_drag()), "{selector}");
+            release(cx, end);
+        }
+        assert_eq!(sidebar_plugins::load_config(home.path()).blocks(), [Plugins, Hermes, Workspaces]);
+        assert!(cx.debug_bounds("hermes-row-1").is_none());
+
+        let panel = cx.debug_bounds("hermes-open-panel").unwrap().center();
+        cx.simulate_click(panel, Modifiers::default());
+        view.read_with(cx, |root, _| assert_eq!(root.panel_tab(), Some(crate::root::PanelTab::Hermes)));
     }
 
     fn assert_above(cx: &mut VisualTestContext, top: &'static str, bottom: &'static str) {

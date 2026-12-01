@@ -14,7 +14,7 @@ use super::{
     RootView, Theme,
 };
 use super::plugin_host::{self, native_plugin, NativeState, NATIVE_PLUGINS};
-use super::sidebar_reorder::{reorder_handle, SidebarItem};
+use super::sidebar_reorder::{drag_handle, reorder_handle, reorder_target, SidebarItem};
 use crate::settings::{control_button, hint, setting_row, toggle_switch, Page};
 use crate::theme::single_line;
 use crate::ui::{icon, icon_button, icon_close_button, provider_logo, ButtonVariant, Icon};
@@ -943,6 +943,7 @@ impl RootView {
             SidebarPosition::Top => (Icon::ArrowDown, "プラグインを下へ移動"),
             SidebarPosition::Bottom => (Icon::ArrowUp, "プラグインを上へ移動"),
         };
+        let item = SidebarItem::Block(SidebarBlock::Plugins);
         let header = div()
             .id("plugins-group-header")
             .debug_selector(|| "plugins-group-header".into())
@@ -953,11 +954,11 @@ impl RootView {
             .min_w_0()
             .px_1()
             .child(
-                reorder_handle(
+                drag_handle(
                     workspaces::disclosure_header("plugins-group-toggle", theme, cx, |root| {
                         root.toggle_plugins_collapsed()
                     }),
-                    SidebarItem::Block(SidebarBlock::Plugins), theme, cx,
+                    item.clone(),
                 )
                 .debug_selector(|| "plugins-group-toggle".into())
                 .flex()
@@ -1037,7 +1038,7 @@ impl RootView {
             .flex_col()
             .w_full()
             .flex_shrink_0()
-            .child(header);
+            .child(reorder_target(header, item, theme, cx));
 
         if open {
             let children = visible

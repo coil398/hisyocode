@@ -774,6 +774,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = RootView::new();
             root.fill.prefs.show_resources = true;
+            root.fill.sidebar.width = 320;
             root.sidebar.collapsed = false;
             root.resources.receive(fake_sample(Instant::now()));
             root
@@ -789,6 +790,17 @@ mod tests {
             .debug_bounds("resources-text-CPU 3% · 420 MiB · GPU 4%")
             .is_some());
         assert!(cx.debug_bounds("resources-hover").is_none());
+
+        let footer = cx.debug_bounds("sidebar-footer").unwrap();
+        let terminal = cx.debug_bounds("sidebar-terminal").unwrap();
+        assert_eq!(footer.right() - terminal.right(), SP_2);
+        assert_eq!(terminal.size.height, terminal.size.width);
+        for selector in ["settings.open", "usage.open", "resources-footer"] {
+            let button = cx.debug_bounds(selector).unwrap();
+            assert_eq!(button.top(), terminal.top(), "{selector}");
+            assert_eq!(button.bottom(), terminal.bottom(), "{selector}");
+            assert!(button.right() < terminal.left(), "{selector}");
+        }
 
         let trigger = cx.debug_bounds("resources-footer").unwrap().center();
         move_to(cx, trigger);

@@ -595,7 +595,7 @@ impl RootView {
         }
     }
 
-    pub(super) fn usage_footer(
+    pub(super) fn sidebar_footer(
         &self,
         collapsed: bool,
         theme: Theme,
@@ -612,7 +612,8 @@ impl RootView {
             if collapsed { "⚙" } else { "設定" },
             &settings_tip,
             theme,
-        );
+        )
+        .h(theme::CONTROL_SM_H);
         let usage = super::command_button_with_tooltip(
             cx,
             "usage.open",
@@ -620,11 +621,27 @@ impl RootView {
             if collapsed { "使用量" } else { "" },
             theme,
         )
+        .h(theme::CONTROL_SM_H)
         .when(self.usage_page.open, |button| {
             button
                 .bg(Theme::tint(theme.accent))
                 .text_color(rgb(theme.accent))
         });
+        let terminal = crate::ui::icon_button(
+            "sidebar-terminal",
+            crate::ui::Icon::Terminal,
+            format!("ターミナル（全画面）  {}", crate::keys::plus_shift("T")),
+            crate::ui::ButtonVariant::Ghost,
+            self.fullscreen_terminal(),
+            true,
+            theme,
+        )
+        .debug_selector(|| "sidebar-terminal".into())
+        .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+            let _ = root.dispatch("terminal.fullscreen");
+            root.ensure_focus(cx).focus(window);
+            cx.notify();
+        }));
         div()
             .id("sidebar-footer")
             .debug_selector(|| "sidebar-footer".into())
@@ -637,12 +654,17 @@ impl RootView {
             .border_t_1()
             .border_color(rgb(theme.line))
             .when(collapsed, |row| row.flex_col())
-            .when(!collapsed, |row| row.flex_wrap())
-            .child(settings)
-            .child(usage)
-            .when(self.fill.prefs.show_resources && hisyocode_core::resources::Sampler::SUPPORTED, |row| {
-                row.child(self.resource_footer(collapsed, theme, cx))
-            })
+            .child(
+                div().flex().items_center().gap_1()
+                    .when(collapsed, |controls| controls.flex_col())
+                    .when(!collapsed, |controls| controls.flex_1().min_w_0())
+                    .child(settings)
+                    .child(usage)
+                    .when(self.fill.prefs.show_resources && hisyocode_core::resources::Sampler::SUPPORTED, |controls| {
+                        controls.child(self.resource_footer(collapsed, theme, cx))
+                    }),
+            )
+            .child(terminal)
     }
 
     pub(super) fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement {
