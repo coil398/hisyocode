@@ -13361,11 +13361,13 @@ mod tests {
         fn steer(&self, _: &str) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
         fn interrupt(&self) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
         fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
-        fn stop(&self) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn stop(&self) -> Result<(), hisyocode_core::agent::AgentError> {
+            let _ = self.1.send(hisyocode_core::agent::AgentEvent::Exited { code: Some(0) });
+            Ok(())
+        }
         fn answer_input(
             &self, approval_id: &str, answers: &BTreeMap<String, Vec<String>>,
         ) -> Result<(), hisyocode_core::agent::AgentError> {
-            let _ = &self.1;
             self.0.lock().unwrap().push((approval_id.into(), answers.clone()));
             Ok(())
         }
