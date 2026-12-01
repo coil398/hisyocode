@@ -49,6 +49,24 @@ pub(crate) fn serve(
         .and_then(|addr| origin(request, addr, peer, https.as_deref()))
     {
         Some(origin) => route(request, &origin, auth, supervisor, remotes, clock, running),
+        None if matches!(
+            request.path.as_str(),
+            "/oauth/authorize" | "/oauth/consent" | "/oauth/continue"
+        ) =>
+        {
+            Reply {
+                status: 403,
+                content_type: "text/html; charset=utf-8",
+                body: concat!(
+                    r#"<!doctype html><html lang="ja"><meta charset="utf-8">"#,
+                    "<title>接続を許可できない</title>",
+                    "<p>このページからは許可できない。hisyocode から開き直す</p></html>"
+                )
+                .as_bytes()
+                .to_vec(),
+                headers: Vec::new(),
+            }
+        }
         None => Reply::json(403, json!({"error":"invalid_origin"})),
     };
     response.write(stream);
@@ -770,7 +788,12 @@ mod tests {
                     )
                 };
                 for origin in ["https://foreign.example", "null"] {
-                    assert_eq!(post(origin).ok(403).json()["error"], "invalid_origin");
+                    let response = post(origin);
+                    response.ok(403);
+                    assert_eq!(response.headers["content-type"], "text/html; charset=utf-8");
+                    assert!(response
+                        .body
+                        .contains("このページからは許可できない。hisyocode から開き直す"));
                 }
                 // A form navigation under no-referrer sends an opaque Origin.
                 let policy = page.headers["referrer-policy"].as_str();
