@@ -1762,6 +1762,10 @@ impl RootView {
                 self.cycle_focus()
             }
             "focus.prev" => {
+                // 入力欄では他のエージェント UI と同じく Shift+Tab で承認方法を切り替える。
+                if self.focus == Focus::Composer {
+                    return self.cycle_allowed_permission();
+                }
                 self.focus = match self.focus {
                     Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side => Focus::List,
                     Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch | Focus::HermesPanel => Focus::Composer,
@@ -9807,6 +9811,27 @@ mod tests {
         cx.simulate_mouse_move(gpui::point(px(5.), px(300.)), None, gpui::Modifiers::default());
         draw(cx);
         assert!(!view.read_with(cx, |root, _| root.context_gauge_hovered));
+    }
+
+    #[gpui::test]
+    fn shift_tab_in_composer_cycles_permission(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::PermissionMode;
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("perm", "会話", TurnStatus::Completed);
+            row.agent = AgentKind::Claude;
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.focus = Focus::Composer;
+            root
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(view.read_with(cx, |root, _| root.current_permission()), PermissionMode::Supervised);
+        for expected in [PermissionMode::AutoEdits, PermissionMode::Auto, PermissionMode::FullAccess, PermissionMode::Supervised] {
+            cx.simulate_keystrokes("shift-tab");
+            let (mode, focus) = view.read_with(cx, |root, _| (root.current_permission(), root.focus));
+            assert_eq!(mode, expected);
+            assert_eq!(focus, Focus::Composer);
+        }
     }
 
     #[gpui::test]
