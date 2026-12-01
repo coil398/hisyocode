@@ -1225,6 +1225,14 @@ impl RootView {
                 root.refresh.frame = frame;
                 let features = &root.refresh.frame.features;
                 root.sidebar.auto_settle_enabled = features.auto_settle;
+                root.sidebar.auto_archive = hisyocode_core::threads::AutoArchivePolicy {
+                    enabled: features.auto_archive,
+                    idle_hours: features.auto_archive_hours,
+                };
+                if features.auto_archive {
+                    root.sidebar.sync_clock();
+                    root.sidebar.auto_archive(&root.list.sessions);
+                }
                 root.auto_compact_background(cx);
                 if changed {
                     root.refresh_suggestions();
@@ -1854,7 +1862,7 @@ impl RootView {
         let sessions = self.list.sessions.clone();
         let cwd = self.active_cwd();
         cx.spawn(async move |this, cx| {
-            let (before, after, auto_settle) = cx
+            let (before, after, features) = cx
                 .background_executor()
                 .spawn(async move {
                     let features = settings_layers::resolve_in(&home, cwd.as_deref());
@@ -1871,7 +1879,9 @@ impl RootView {
                         now,
                         hisyocode_core::events::Retention::default(),
                     );
-                    (before, after, features.auto_settle.value)
+                    let mut resolved = hisyocode_core::extra::get_in(&home);
+                    features.apply_to(&mut resolved);
+                    (before, after, resolved)
                 })
                 .await;
             let _ = this.update(cx, |root, cx| {
@@ -1887,8 +1897,13 @@ impl RootView {
                 if changed {
                     root.sidebar.persist_now();
                 }
-                root.sidebar.auto_settle_enabled = auto_settle;
+                root.sidebar.auto_settle_enabled = features.auto_settle;
                 root.sidebar.auto_settle(&root.list.sessions);
+                root.sidebar.auto_archive = hisyocode_core::threads::AutoArchivePolicy {
+                    enabled: features.auto_archive,
+                    idle_hours: features.auto_archive_hours,
+                };
+                root.sidebar.auto_archive(&root.list.sessions);
                 cx.notify();
             });
         })

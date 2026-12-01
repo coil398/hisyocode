@@ -1343,6 +1343,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         .debug_selector(|| "settings-scroll".into())
         .flex()
         .flex_col()
+        .items_center()
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
@@ -1364,7 +1365,6 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             let divider = rows.peek().is_some();
             content = content.child(
                 div()
-        .items_center()
                     .w(content_width)
                     .min_w_0()
                     .flex_shrink_0()
@@ -1833,6 +1833,11 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
             .child(chip(cx, "compact-decrease", "−", theme, "features.decreaseCompactThreshold"))
             .child(div().min_w(px(36.)).text_center().child(format!("{}%", features.auto_compact_threshold)))
             .child(chip(cx, "compact-increase", "＋", theme, "features.increaseCompactThreshold"))
+            .into_any_element(),
+        "auto-archive-after" => div().id("settings-auto-archive-after").flex().items_center().gap_2()
+            .child(chip(cx, "archive-after-decrease", "−", theme, "features.decreaseArchiveAfter"))
+            .child(div().min_w(px(72.)).text_center().child(hisyocode_core::extra::archive_after_label(features.auto_archive_hours)))
+            .child(chip(cx, "archive-after-increase", "＋", theme, "features.increaseArchiveAfter"))
             .into_any_element(),
         "provider-status" => {
             use crate::root::provider_updates::{terminal_key, UpdateProgress, UpdateRow};
@@ -3678,6 +3683,8 @@ mod tests {
                     "features.toggleAutoPrLink",
                     "features.toggleSuggest",
                     "features.toggleAutoSettle",
+                    "features.toggleAutoArchive",
+                    "auto-archive-after",
                     "features.toggleAutoCompact",
                     "compact-threshold",
                     "cache-compact-tokens",

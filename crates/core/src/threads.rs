@@ -89,6 +89,9 @@ pub struct ThreadMeta {
     /// 手動または自動で付けた PR。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<crate::prlink::PrLink>,
+    /// 手でアーカイブを解除した時刻。自動アーカイブはここから数え直す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<Timestamp>,
 }
 
 impl Default for ThreadMeta {
@@ -107,6 +110,7 @@ impl Default for ThreadMeta {
             changed_at: 0,
             parent: None,
             pr: None,
+            kept_at: None,
         }
     }
 }
@@ -277,6 +281,7 @@ impl MetaStore {
                 return false;
             }
             meta.placement = Placement::Active;
+            meta.kept_at = Some(now);
             true
         })
     }
@@ -486,6 +491,7 @@ fn blank(meta: &ThreadMeta) -> bool {
         && meta.auto_settle == AutoSettle::Follow
         && meta.parent.is_none()
         && meta.pr.is_none()
+        && meta.kept_at.is_none()
 }
 
 fn normalize_title(title: &str) -> Option<String> {
@@ -756,6 +762,58 @@ fn idle_done(session: &Session, policy: AutoSettlePolicy, now: Timestamp) -> boo
     now - at >= limit
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoArchivePolicy {
+    pub enabled: bool,
+    pub idle_hours: u32,
+}
+
+/// 最後の動きから `idle_hours` 経ったスレッド。ピン留め・スヌーズ・実行中・承認待ちは外す。
+pub fn due_for_archive(
+    sessions: &[Session],
+    store: &MetaStore,
+    policy: AutoArchivePolicy,
+    now: Timestamp,
+) -> Vec<ThreadKey> {
+    if !policy.enabled || policy.idle_hours == 0 {
+        return Vec::new();
+    }
+    let limit = u64::from(policy.idle_hours).saturating_mul(3_600_000);
+    sessions
+        .iter()
+        .filter(|session| {
+            let meta = store.threads.get(&ThreadKey::of(session));
+            let Some(last) = session
+                .updated_at
+                .or(session.started_at)
+                .max(meta.and_then(|item| item.kept_at))
+            else {
+                return false;
+            };
+            if now < last || now - last < limit {
+                return false;
+            }
+            if !matches!(resolved(session, meta, now), Placement::Active | Placement::Settled { .. }) {
+                return false;
+            }
+            if meta.is_some_and(|item| item.pin.is_some()) {
+                return false;
+            }
+            if !session.pending_approvals.is_empty()
+                || matches!(
+                    session.turns.last().map(|turn| &turn.status),
+                    Some(TurnStatus::Running | TurnStatus::WaitingApproval)
+                )
+                || child_running(session, sessions)
+            {
+                return false;
+            }
+            true
+        })
+        .map(ThreadKey::of)
+        .collect()
+}
+
 fn ensure_dir(dir: &Path) -> Result<(), &'static str> {
     if dir.exists() && !dir.is_dir() {
         return Err(IO);
@@ -989,6 +1047,7 @@ mod tests {
         store.archive(key.clone(), 18);
         let undo = store.unarchive(key.clone(), 19);
         assert_eq!(store.threads[&key].placement, Placement::Active);
+        assert_eq!(store.threads[&key].kept_at, Some(19));
         store.restore(&undo);
         assert_eq!(store.threads[&key].placement, Placement::Archived { at: 18 });
 
@@ -1036,6 +1095,51 @@ mod tests {
         store.pin(c.clone(), 6);
         assert_eq!(store.threads[&c].pin, Some(2));
         assert_eq!(store.threads[&b].pin, Some(1));
+    }
+
+    #[test]
+    fn due_for_archive_skips_kept_threads() {
+        let now = 10 * DAY_MS;
+        let old = now - 2 * DAY_MS;
+        let mut sessions = Vec::new();
+        for (id, updated_at) in [
+            ("normal", old),
+            ("settled", old),
+            ("recent", now - 3_600_000),
+            ("pinned", old),
+            ("snoozed", old),
+            ("running", old),
+            ("kept", old),
+        ] {
+            let mut session = bare(AgentKind::Codex, id);
+            session.updated_at = Some(updated_at);
+            sessions.push(session);
+        }
+
+        let mut store = MetaStore::default();
+        store.settle(key_of(AgentKind::Codex, "settled"), old + 1);
+        store.pin(key_of(AgentKind::Codex, "pinned"), now);
+        store.snooze(key_of(AgentKind::Codex, "snoozed"), now + 1, now);
+        store.threads.entry(key_of(AgentKind::Codex, "kept")).or_default().kept_at =
+            Some(now - 3_600_000);
+        sessions[5] = with_status(sessions[5].clone(), TurnStatus::Running);
+
+        let policy = AutoArchivePolicy { enabled: true, idle_hours: 24 };
+        let due = due_for_archive(&sessions, &store, policy, now);
+        assert_eq!(
+            due,
+            vec![
+                key_of(AgentKind::Codex, "normal"),
+                key_of(AgentKind::Codex, "settled"),
+            ]
+        );
+        assert!(due_for_archive(
+            &sessions,
+            &store,
+            AutoArchivePolicy { enabled: false, idle_hours: 24 },
+            now,
+        )
+        .is_empty());
     }
 
     #[test]

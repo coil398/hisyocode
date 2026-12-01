@@ -109,6 +109,17 @@ impl Page {
                     ],
                 ),
                 Group::Settings(
+                    "自動アーカイブ",
+                    &[
+                        Row(
+                            "features.toggleAutoArchive",
+                            "動きのないスレッドをアーカイブ",
+                            "ピン留めとスヌーズ中、実行中のスレッドはそのまま",
+                        ),
+                        Row("auto-archive-after", "アーカイブするまでの時間", "最後のやり取りからの時間"),
+                    ],
+                ),
+                Group::Settings(
                     "会話の圧縮",
                     &[
                         Row(
@@ -325,6 +336,7 @@ impl Row {
             "features.toggleSuggest" => Some("suggest"),
             "features.toggleAutoSettle" => Some("settle"),
             "features.toggleAutoCompact" => Some("compact"),
+            "features.toggleAutoArchive" => Some("archive"),
             _ => None,
         }
     }
@@ -666,6 +678,13 @@ impl Snapshot<'_> {
                                     extra::compact_threshold(),
                                     CONFIG,
                                 )],
+                                "auto-archive-after" => vec![Field::new(
+                                    row,
+                                    "text",
+                                    extra::archive_after_label(config.features.auto_archive_hours),
+                                    extra::archive_after_label(extra::archive_after_hours()),
+                                    CONFIG,
+                                )],
                                 "provider-defaults" => self
                                     .providers
                                     .iter()
@@ -869,6 +888,17 @@ impl Snapshot<'_> {
                         .ok_or(invalid)? as u8;
                     let mut features = extra::get_in(self.home);
                     features.auto_compact_threshold = threshold;
+                    extra::save_in(self.home, features).map(|_| ())
+                }
+                "auto-archive-after" => {
+                    let hours = value
+                        .as_u64()
+                        .and_then(|hours| u32::try_from(hours).ok())
+                        .filter(|hours| (1..=extra::ARCHIVE_AFTER_MAX_HOURS).contains(hours))
+                        .or_else(|| value.as_str().and_then(extra::parse_archive_after))
+                        .ok_or(invalid)?;
+                    let mut features = extra::get_in(self.home);
+                    features.auto_archive_hours = hours;
                     extra::save_in(self.home, features).map(|_| ())
                 }
                 "default-permission" => {

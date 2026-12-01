@@ -1593,6 +1593,14 @@ impl RootView {
             "features.increaseCompactThreshold" => {
                 self.save_compact_threshold(self.refresh.frame.features.auto_compact_threshold.saturating_add(1))
             }
+            "features.toggleAutoArchive" => self.toggle_feature("archive"),
+            "features.setArchiveAfter" => self.set_archive_after(),
+            "features.decreaseArchiveAfter" => self.save_archive_after(
+                hisyocode_core::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, false),
+            ),
+            "features.increaseArchiveAfter" => self.save_archive_after(
+                hisyocode_core::extra::step_archive_hours(self.refresh.frame.features.auto_archive_hours, true),
+            ),
             "thread.rollback" => self.rollback_thread(),
             "thread.export" => self.export_thread(),
             "thread.fork" => self.fork_thread(),
@@ -4783,6 +4791,7 @@ impl RootView {
             resolved.suggest_prompts.label("次の提案"),
             resolved.auto_settle.label("自動完了"),
             resolved.auto_compact.label("自動圧縮"),
+            resolved.auto_archive.label("自動アーカイブ"),
         ]
     }
 
@@ -5689,6 +5698,27 @@ impl RootView {
             hisyocode_core::extra::save_in(&home, features).map(|_| ())
         }))?;
         self.refresh.frame.features.auto_compact_threshold = threshold;
+        Ok(())
+    }
+
+    fn set_archive_after(&mut self) -> Result<(), String> {
+        let hours = hisyocode_core::extra::parse_archive_after(&self.palette_query())
+            .ok_or_else(|| "「3日」「12時間」のように入力".to_string())?;
+        self.save_archive_after(hours)?;
+        self.palette.close();
+        Ok(())
+    }
+
+    fn save_archive_after(&mut self, hours: u32) -> Result<(), String> {
+        let home = hisyocode_core::sys::home_dir();
+        let hours = hisyocode_core::extra::clamp_archive_hours(hours);
+        self.save_state_file("preferences.archive.save", move || hisyocode_core::settings_catalog::update(|| {
+            let mut features = hisyocode_core::extra::get_in(&home);
+            features.auto_archive_hours = hours;
+            hisyocode_core::extra::save_in(&home, features).map(|_| ())
+        }))?;
+        self.refresh.frame.features.auto_archive_hours = hours;
+        self.sidebar.auto_archive.idle_hours = hours;
         Ok(())
     }
 

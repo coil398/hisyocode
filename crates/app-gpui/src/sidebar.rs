@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use hisyocode_core::pending::{PendingOp, PendingQueue};
 use hisyocode_core::session::Session;
 use hisyocode_core::threads::{
-    self, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
+    self, AutoArchivePolicy, AutoSettle, AutoSettlePolicy, MetaStore, Sections, ThreadKey, ThreadMeta, Undo,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -88,7 +88,12 @@ pub struct Sidebar {
     sent: u64,
     disk_stamp: Option<std::time::SystemTime>,
     pub auto_settle_enabled: bool,
+    pub auto_archive: AutoArchivePolicy,
     pub collapsed: bool,
+}
+
+fn archive_off() -> AutoArchivePolicy {
+    AutoArchivePolicy { enabled: false, idle_hours: hisyocode_core::extra::archive_after_hours() }
 }
 
 impl Default for Sidebar {
@@ -107,6 +112,7 @@ impl Default for Sidebar {
             sent: 0,
             disk_stamp: None,
             auto_settle_enabled: true,
+            auto_archive: archive_off(),
             collapsed: false,
         }
     }
@@ -157,6 +163,7 @@ impl Sidebar {
             sent: 0,
             disk_stamp: None,
             auto_settle_enabled: true,
+            auto_archive: archive_off(),
             collapsed: false,
         }
     }
@@ -224,6 +231,17 @@ impl Sidebar {
         for key in due {
             ops.push(PendingOp::Settle { key: key.clone() });
             undos.push(self.store.settle(key, self.now_ms));
+        }
+        self.persist_undos(undos, ops);
+    }
+
+    pub fn auto_archive(&mut self, sessions: &[Session]) {
+        let due = threads::due_for_archive(sessions, &self.store, self.auto_archive, self.now_ms);
+        let mut undos = Vec::new();
+        let mut ops = Vec::new();
+        for key in due {
+            ops.push(PendingOp::Archive { key: key.clone() });
+            undos.push(self.store.archive(key, self.now_ms));
         }
         self.persist_undos(undos, ops);
     }

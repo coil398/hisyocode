@@ -42,6 +42,8 @@ pub struct LayerPatch {
     pub auto_settle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_archive: Option<bool>,
 }
 
 impl From<&Features> for LayerPatch {
@@ -53,6 +55,7 @@ impl From<&Features> for LayerPatch {
             suggest_prompts: Some(features.suggest_prompts),
             auto_settle: Some(features.auto_settle),
             auto_compact: Some(features.auto_compact),
+            auto_archive: Some(features.auto_archive),
         }
     }
 }
@@ -66,6 +69,7 @@ impl LayerPatch {
             "suggest" | "suggest_prompts" => self.suggest_prompts,
             "settle" | "auto_settle" => self.auto_settle,
             "compact" | "auto_compact" => self.auto_compact,
+            "archive" | "auto_archive" => self.auto_archive,
             _ => None,
         }
     }
@@ -78,6 +82,7 @@ impl LayerPatch {
             "suggest" | "suggest_prompts" => self.suggest_prompts = value,
             "settle" | "auto_settle" => self.auto_settle = value,
             "compact" | "auto_compact" => self.auto_compact = value,
+            "archive" | "auto_archive" => self.auto_archive = value,
             _ => return Err("不明な機能".into()),
         }
         Ok(())
@@ -90,6 +95,7 @@ impl LayerPatch {
             && self.suggest_prompts.is_none()
             && self.auto_settle.is_none()
             && self.auto_compact.is_none()
+            && self.auto_archive.is_none()
     }
 }
 
@@ -128,6 +134,7 @@ pub struct Resolved {
     pub suggest_prompts: ResolvedFlag,
     pub auto_settle: ResolvedFlag,
     pub auto_compact: ResolvedFlag,
+    pub auto_archive: ResolvedFlag,
 }
 
 impl Resolved {
@@ -138,6 +145,7 @@ impl Resolved {
         features.suggest_prompts = self.suggest_prompts.value;
         features.auto_settle = self.auto_settle.value;
         features.auto_compact = self.auto_compact.value;
+        features.auto_archive = self.auto_archive.value;
     }
 
     pub fn get(&self, key: &str) -> Option<&ResolvedFlag> {
@@ -148,6 +156,7 @@ impl Resolved {
             "suggest" | "suggest_prompts" => Some(&self.suggest_prompts),
             "settle" | "auto_settle" => Some(&self.auto_settle),
             "compact" | "auto_compact" => Some(&self.auto_compact),
+            "archive" | "auto_archive" => Some(&self.auto_archive),
             _ => None,
         }
     }
@@ -193,6 +202,7 @@ fn user_patch(home: &Path) -> LayerPatch {
             suggest_prompts: feat.get("suggestPrompts").and_then(|item| item.as_bool()),
             auto_settle: feat.get("autoSettle").and_then(|item| item.as_bool()),
             auto_compact: feat.get("autoCompact").and_then(|item| item.as_bool()),
+            auto_archive: feat.get("autoArchive").and_then(|item| item.as_bool()),
         }
     } else {
         LayerPatch::default()
@@ -233,6 +243,10 @@ fn env_var_patch() -> LayerPatch {
             .ok()
             .as_deref()
             .and_then(parse_bool),
+        auto_archive: std::env::var("HISYOCODE_AUTO_ARCHIVE")
+            .ok()
+            .as_deref()
+            .and_then(parse_bool),
     }
 }
 
@@ -244,6 +258,7 @@ fn merge_env(file: LayerPatch, vars: LayerPatch) -> LayerPatch {
         suggest_prompts: vars.suggest_prompts.or(file.suggest_prompts),
         auto_settle: vars.auto_settle.or(file.auto_settle),
         auto_compact: vars.auto_compact.or(file.auto_compact),
+        auto_archive: vars.auto_archive.or(file.auto_archive),
     }
 }
 
@@ -313,6 +328,12 @@ pub fn resolve_in(home: &Path, cwd: Option<&Path>) -> Resolved {
             env.auto_compact,
             project.auto_compact,
         ),
+        auto_archive: resolve_key(
+            defaults.auto_archive,
+            user.auto_archive,
+            env.auto_archive,
+            project.auto_archive,
+        ),
     }
 }
 
@@ -336,6 +357,7 @@ pub fn write_layer(
                 "suggest" | "suggest_prompts" => features.suggest_prompts = value.unwrap_or(false),
                 "settle" | "auto_settle" => features.auto_settle = value.unwrap_or(true),
                 "compact" | "auto_compact" => features.auto_compact = value.unwrap_or(false),
+                "archive" | "auto_archive" => features.auto_archive = value.unwrap_or(false),
                 _ => return Err("不明な機能".into()),
             }
             crate::extra::save_in(home, features)?;

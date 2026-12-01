@@ -68,6 +68,12 @@ pub struct Features {
     /// 使用量が上限の何パーセントか。既定 80。
     #[serde(default = "compact_threshold")]
     pub auto_compact_threshold: u8,
+    /// 既定オフ。しばらく動きのないスレッドをアーカイブする。
+    #[serde(default)]
+    pub auto_archive: bool,
+    /// 何時間動きがなければアーカイブするか。既定 14 日。
+    #[serde(default = "archive_after_hours")]
+    pub auto_archive_hours: u32,
 }
 
 fn on() -> bool {
@@ -82,6 +88,51 @@ pub fn compact_threshold() -> u8 {
 
 pub fn clamp_compact_threshold(value: u8) -> u8 {
     value.clamp(1, 100)
+}
+
+pub fn archive_after_hours() -> u32 {
+    14 * 24
+}
+
+pub const ARCHIVE_AFTER_MAX_HOURS: u32 = 365 * 24;
+
+pub fn clamp_archive_hours(hours: u32) -> u32 {
+    hours.clamp(1, ARCHIVE_AFTER_MAX_HOURS)
+}
+
+/// 1 日未満は 1 時間ずつ、それより上は 1 日ずつ動かす。
+pub fn step_archive_hours(hours: u32, up: bool) -> u32 {
+    let hours = clamp_archive_hours(hours);
+    let next = match (up, hours) {
+        (true, hours) if hours < 24 => hours + 1,
+        (true, hours) => (hours / 24 + 1) * 24,
+        (false, hours) if hours <= 24 => hours.saturating_sub(1),
+        (false, hours) if hours % 24 != 0 => hours / 24 * 24,
+        (false, hours) => hours - 24,
+    };
+    clamp_archive_hours(next)
+}
+
+pub fn archive_after_label(hours: u32) -> String {
+    match (hours / 24, hours % 24) {
+        (0, hours) => format!("{hours} 時間"),
+        (days, 0) => format!("{days} 日"),
+        (days, hours) => format!("{days} 日 {hours} 時間"),
+    }
+}
+
+/// 「3」「3日」「3d」は日、「12時間」「12h」は時間。
+pub fn parse_archive_after(raw: &str) -> Option<u32> {
+    let text = raw.trim().to_lowercase().replace(' ', "");
+    let (number, per) = if let Some(number) = text.strip_suffix("時間").or_else(|| text.strip_suffix('h')) {
+        (number, 1)
+    } else if let Some(number) = text.strip_suffix('日').or_else(|| text.strip_suffix('d')) {
+        (number, 24)
+    } else {
+        (text.as_str(), 24)
+    };
+    let hours = number.parse::<u32>().ok()?.checked_mul(per)?;
+    (1..=ARCHIVE_AFTER_MAX_HOURS).contains(&hours).then_some(hours)
 }
 
 
@@ -113,6 +164,34 @@ mod tests {
         assert!(f.auto_settle);
         assert!(!f.auto_compact);
         assert_eq!(f.auto_compact_threshold, 80);
+        assert!(!f.auto_archive);
+        assert_eq!(f.auto_archive_hours, 14 * 24);
+    }
+
+    #[test]
+    fn archive_after_reads_days_and_hours() {
+        assert_eq!(parse_archive_after("3"), Some(72));
+        assert_eq!(parse_archive_after("3日"), Some(72));
+        assert_eq!(parse_archive_after(" 2 d "), Some(48));
+        assert_eq!(parse_archive_after("12時間"), Some(12));
+        assert_eq!(parse_archive_after("36h"), Some(36));
+        assert_eq!(parse_archive_after("0"), None);
+        assert_eq!(parse_archive_after("abc"), None);
+        assert_eq!(parse_archive_after("1000日"), None);
+        assert_eq!(archive_after_label(12), "12 時間");
+        assert_eq!(archive_after_label(72), "3 日");
+        assert_eq!(archive_after_label(36), "1 日 12 時間");
+    }
+
+    #[test]
+    fn archive_after_steps_by_hour_then_day() {
+        assert_eq!(step_archive_hours(23, true), 24);
+        assert_eq!(step_archive_hours(24, true), 48);
+        assert_eq!(step_archive_hours(24, false), 23);
+        assert_eq!(step_archive_hours(1, false), 1);
+        assert_eq!(step_archive_hours(36, false), 24);
+        assert_eq!(step_archive_hours(36, true), 48);
+        assert_eq!(step_archive_hours(48, false), 24);
     }
 
     #[test]
@@ -189,6 +268,8 @@ impl Default for Features {
             auto_settle: true,
             auto_compact: false,
             auto_compact_threshold: 80,
+            auto_archive: false,
+            auto_archive_hours: archive_after_hours(),
         })
     }
 }
