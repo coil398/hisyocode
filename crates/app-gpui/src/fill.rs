@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hisyocode_core::agent::{ProviderId, UsageState};
+use hisyocode_core::agent::{ProviderId, RateLimitSnapshot, UsageState};
 use hisyocode_core::session::{PlanStep, Session};
 use hisyocode_core::threads::ThreadKey;
 
@@ -181,18 +181,19 @@ impl RootView {
         Some(result)
     }
 
+    fn selected_limit_snapshots(&self) -> impl Iterator<Item = &RateLimitSnapshot> {
+        let provider = self.list.selected_session().map(|s| crate::session_list::runtime_name(&s.agent));
+        self.live.usage.iter().filter_map(move |(id, state)| match state {
+            UsageState::Known { snapshot, .. } if Some(id.0.as_str()) == provider => Some(snapshot),
+            _ => None,
+        })
+    }
+
     fn snooze_until_reset(&mut self) -> Result<(), String> {
         let now = self.sidebar.now_ms;
-        let mut until = None;
-        for (_, state) in &self.live.usage {
-            if let UsageState::Known { snapshot, .. } = state {
-                if let Ok(ms) = hisyocode_core::limit_actions::snooze_until_reset(&snapshot.windows, now)
-                {
-                    until = Some(until.map_or(ms, |cur: u64| cur.min(ms)));
-                }
-            }
-        }
-        let until = until.ok_or("リセット時刻がない")?;
+        let until = self.selected_limit_snapshots()
+            .filter_map(|snapshot| hisyocode_core::limit_actions::snooze_until_reset(&snapshot.windows, now).ok())
+            .min().ok_or("リセット時刻がない")?;
         let key = self.selected_key().ok_or("未選択")?;
         self.sidebar.snooze_until(&self.list.sessions, &key, until)?;
         self.fill.note(format!("リセットまでスヌーズ（{}）", until_label(until, now)));
@@ -469,16 +470,13 @@ impl RootView {
         let mut ready = false;
         let mut missing = true;
         let mut next: Option<u64> = None;
-        for (_, state) in &self.live.usage {
-            if let UsageState::Known { snapshot, .. } = state {
-                missing = false;
-                if let Some(reset) = hisyocode_core::limit_actions::earliest_reset_ms(&snapshot.windows, 0)
-                {
-                    if hisyocode_core::limit_actions::resume_at_reset_ready(reset, now) {
-                        ready = true;
-                    } else {
-                        next = Some(next.map_or(reset, |cur| cur.min(reset)));
-                    }
+        for snapshot in self.selected_limit_snapshots() {
+            missing = false;
+            if let Some(reset) = hisyocode_core::limit_actions::earliest_reset_ms(&snapshot.windows, 0) {
+                if hisyocode_core::limit_actions::resume_at_reset_ready(reset, now) {
+                    ready = true;
+                } else {
+                    next = Some(next.map_or(reset, |cur| cur.min(reset)));
                 }
             }
         }
@@ -915,4 +913,40 @@ pub(crate) fn selected_plan_steps(session: &Session) -> Vec<PlanStep> {
             })
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hisyocode_core::agent::RateWindow;
+    use hisyocode_core::session::AgentKind;
+    use hisyocode_core::threads::Placement;
+
+    #[test]
+    fn reset_commands_only_use_the_selected_provider() {
+        let mut session = hisyocode_core::event_replay::session_from_events("thread", None, &[]);
+        session.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session]);
+        root.list.select(0);
+        root.sidebar.now_ms = 100;
+        let usage = |id: &str, reset| (ProviderId(id.into()), UsageState::Known {
+            snapshot: RateLimitSnapshot {
+                windows: vec![RateWindow {
+                    label: "5h".into(), used_percent: 100.0, window_minutes: Some(300),
+                    resets_at_ms: Some(reset),
+                }],
+                plan: None,
+            },
+            at_ms: 1,
+        });
+        root.live.usage = vec![usage("codex", 110), usage("claude", 150)];
+        root.snooze_until_reset().unwrap();
+        assert_eq!(root.sidebar.store.threads[&key].placement, Placement::Snoozed { until: 150 });
+        root.sidebar.now_ms = 120;
+        assert!(root.resume_at_reset().unwrap_err().starts_with("まだリセット前"));
+        root.live.usage.pop();
+        assert_eq!(root.snooze_until_reset().unwrap_err(), "リセット時刻がない");
+        assert_eq!(root.resume_at_reset().unwrap_err(), "リセット時刻がない");
+    }
 }
