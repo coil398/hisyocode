@@ -52,6 +52,20 @@ button.primary:disabled { color: var(--fg-muted); border-color: var(--line); bac
 h1:focus { outline: none; }
 a { color: var(--accent); }
 .muted { color: var(--fg-secondary); }
+.shimmer {
+  color: transparent;
+  background-image: linear-gradient(105deg, var(--fg-secondary) 34%, var(--fg-primary) 50%, var(--fg-secondary) 66%);
+  background-size: 240% 100%;
+  background-position: 100% 0;
+  background-clip: text;
+  -webkit-background-clip: text;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .shimmer { animation: text-shimmer 1.8s ease-in-out infinite; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shimmer { color: var(--fg-secondary); background: none; }
+}
 
 .topbar {
   display: flex;
@@ -304,6 +318,7 @@ fieldset.actions { border: 0; padding: 0; margin: 0; min-inline-size: 0; justify
   .spinner { forced-color-adjust: none; border-color: Canvas; border-top-color: CanvasText; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+@keyframes text-shimmer { to { background-position: -140% 0; } }
 .jump { position: relative; }
 #latest { position: absolute; z-index: 1; right: 16px; bottom: 8px; }
 .connection {

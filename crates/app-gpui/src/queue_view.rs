@@ -21,6 +21,10 @@ impl RootView {
             return div().into_any_element();
         };
         let items = self.queue_items();
+        let sending = self.refresh.queue_sending_id();
+        if sending.is_none_or(|sending| !items.iter().any(|item| item.id == sending)) {
+            self.clear_shimmer_label("queue-send");
+        }
         let held = self.queue_is_held();
         if items.is_empty() && !held {
             return div().into_any_element();
@@ -205,7 +209,7 @@ impl RootView {
                 )
             });
         selection.with_context_menu(row, None)
-            .when(sending, |row| row.child("送信中…"))
+            .when(sending, |row| row.child(self.shimmer_label("queue-send", "送信中…", theme)))
             .child(
                 div()
                     .flex()

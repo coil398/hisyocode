@@ -479,7 +479,7 @@ pub(crate) fn render_rows(
                 };
                 append_turn_item(div(), turn.index, index, item, attachments.as_deref().unwrap_or_default(),
                     theme, find_hit == Some(key), find_query, expanded, interrupted_message_index(turn) == Some(index),
-                    session, &markdown, document.as_deref(), false, cx)
+                    session, &markdown, document.as_deref(), false, turn.status.is_active(), cx)
             }
             TranscriptRow::Pending(id) => {
                 let prompt = pending.iter().find(|prompt| prompt.id == *id).expect("pending transcript row");
@@ -493,7 +493,7 @@ pub(crate) fn render_rows(
                     }).collect());
                 div().debug_selector(|| "pending-user-message".into()).child(append_turn_item(
                     div(), u32::MAX, *id, &prompt.item, &attachments, theme, false, None,
-                    expanded, false, session, &markdown, document.as_deref(), true, cx,
+                    expanded, false, session, &markdown, document.as_deref(), true, false, cx,
                 ))
             }
             TranscriptRow::Attachments { turn, range } => {
@@ -590,6 +590,7 @@ fn append_turn_item<E: ParentElement>(
     markdown: &crate::transcript_view::MarkdownView<'_>,
     message: Option<&crate::transcript_cache::Message>,
     pending: bool,
+    turn_active: bool,
     cx: &mut Context<crate::root::RootView>,
 ) -> E {
     match item {
@@ -646,6 +647,15 @@ fn append_turn_item<E: ParentElement>(
                 pending,
             );
             body.child(selection.with_context_menu(bubble, None))
+        }
+        TurnItem::Notice { text } if text == "送信前に圧縮" => {
+            if turn_active {
+                body
+            } else {
+                body.child(div().w_full().min_w(px(0.))
+                    .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
+                    .child("圧縮を開始した"))
+            }
         }
         other => match item_text(other) {
             Some(text) => body.child(mark_hit(

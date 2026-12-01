@@ -244,6 +244,7 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       if (category) view.append(heading);
       if (!snapshot && page === "general") {
         const loading = element("p", "設定を読み込み中…", "settings-description");
+        loading.classList.add("shimmer");
         loading.setAttribute("role", "status");
         view.append(loading);
       }

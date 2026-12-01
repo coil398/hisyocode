@@ -398,8 +398,15 @@ impl TurnProgress {
         use hisyocode_core::tool_view::{activity_counts, current_activity};
         let _span = hisyocode_core::dlog::slow("transcript.progress");
         let (files, commands) = activity_counts(turn);
-        let activity = current_activity(turn, 0..turn.items.len())
-            .map_or_else(|| "作業中".into(), |activity| activity.label(true).into());
+        let activity = if turn.status.is_active() && matches!(turn.items.last(),
+            Some(TurnItem::Notice { text }) if text == "送信前に圧縮") {
+            "圧縮中…".into()
+        } else if turn.status.is_active() && matches!(turn.items.last(), Some(TurnItem::Reasoning { .. })) {
+            "考え中…".into()
+        } else {
+            current_activity(turn, 0..turn.items.len())
+                .map_or_else(|| "作業中".into(), |activity| activity.label(true).into())
+        };
         Self { files, commands, activity }
     }
 }
@@ -6992,24 +6999,53 @@ impl RootView {
         self.live_durations.as_ref().filter(|_| self.can_paint_over_main_view())
     }
 
+    pub(super) fn shimmer_label(&self, id: &str, text: impl Into<SharedString>, theme: Theme) -> gpui::AnyElement {
+        if self.can_paint_over_main_view() {
+            if let Some(spinner) = &self.turn_spinner {
+                return spinner.shimmer_text(id, text, theme.fg[1], theme.fg[0]).into_any_element();
+            }
+        }
+        self.clear_shimmer_label(id);
+        div().whitespace_nowrap().text_color(rgb(theme.fg[1])).child(text.into()).into_any_element()
+    }
+
+    pub(super) fn clear_shimmer_label(&self, id: &str) {
+        if let Some(spinner) = &self.turn_spinner {
+            spinner.clear_shimmer(id);
+        }
+    }
+
     fn elapsed_label(&self, start: u64, format: live_duration::Format) -> gpui::Div {
         live_duration::label(self.visible_live_durations(), start, format)
     }
 
     fn render_turn_progress(&self) -> Option<gpui::Stateful<gpui::Div>> {
-        let turn = self.progress_turn()?;
+        let Some(turn) = self.progress_turn() else {
+            self.clear_shimmer_label("turn-progress-activity");
+            return None;
+        };
         let theme = Theme::current();
         let TurnProgress { files, commands, activity } = self.displaying_hermes().then(|| self.hermes.progress()).flatten()
             .or_else(|| self.selected_remote()
                 .and_then(|(remote, thread)| remote.progress(thread)))
             .or_else(|| self.displayed_key().and_then(|key| self.refresh.progress_for(&key)))
             .unwrap_or_else(|| self.turn_progress_cache.get_or_init(|| TurnProgress::from_turn(turn)));
+        let activity = if turn.status.is_active() && matches!(turn.items.last(),
+            Some(TurnItem::Notice { text }) if text == "送信前に圧縮") {
+            "圧縮中…".into()
+        } else if turn.status.is_active() && matches!(turn.items.last(), Some(TurnItem::Reasoning { .. })) {
+            "考え中…".into()
+        } else {
+            activity.clone()
+        };
         Some(div().id("turn-progress").debug_selector(|| "turn-progress".into())
             .flex().items_center().gap_2().w_full().min_w_0().flex_shrink_0().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
             .child(self.turn_spinner_icon(theme.accent))
             .when_some(turn.started_at, |row, at| row.child(self.elapsed_label(at, live_duration::Format::Clock)))
-            .child(crate::theme::single_line(activity.clone()).flex_1())
+            .child(div().flex_1().min_w_0().child(self.shimmer_label(
+                "turn-progress-activity", activity, theme,
+            )))
             .when(*files > 0, |row| row.child(progress_count("turn-files", Icon::FileDiff, *files, "編集ファイル", theme)))
             .when(*commands > 0, |row| row.child(progress_count("turn-commands", Icon::Terminal, *commands, "コマンド", theme))))
     }
@@ -7026,7 +7062,12 @@ impl RootView {
         let theme = Theme::current();
         let row = div().id("acp-reconnect-row").flex().items_center().py_1()
             .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]));
-        reconnecting.then(|| row.child("接続中…"))
+        if reconnecting {
+            Some(row.child(self.shimmer_label("acp-reconnect", "再接続中…", theme)))
+        } else {
+            self.clear_shimmer_label("acp-reconnect");
+            None
+        }
     }
 
     fn render_transcript_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8892,6 +8933,18 @@ pub(super) use tests::session as test_session;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_compaction_progress_is_active_only() {
+        let mut session = session("compact-status", "圧縮", TurnStatus::Running);
+        session.turns[0].items.push(TurnItem::Notice { text: "送信前に圧縮".into() });
+        assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "圧縮中…");
+        session.turns[0].status = TurnStatus::Completed;
+        assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "作業中");
+        session.turns[0].status = TurnStatus::Running;
+        session.turns[0].items = vec![TurnItem::Reasoning { text: "確認する".into() }];
+        assert_eq!(TurnProgress::from_turn(&session.turns[0]).activity.as_ref(), "考え中…");
+    }
+
     #[gpui::test]
     fn manual_operations_apply_in_order_and_drop_results_for_previous_selection(cx: &mut gpui::TestAppContext) {
         use std::sync::Mutex;

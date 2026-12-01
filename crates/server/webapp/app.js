@@ -3,7 +3,7 @@ import { markdownMessage } from "./markdown.js";
 
 const show = (id, visible) => { $(id).hidden = !visible; };
 const labels = {
-  starting: "起動中", running: "実行中", waitingApproval: "承認待ち",
+  starting: "起動中…", running: "実行中…", waitingApproval: "承認待ち",
   completed: "完了", failed: "失敗", interrupted: "停止", exited: "終了",
 };
 const providers = {
@@ -59,12 +59,18 @@ function errorMessage(error, id = "error") {
   show(id, Boolean(error));
 }
 
+function statusLabel(node, text, active) {
+  node.textContent = text;
+  node.classList.toggle("shimmer", active);
+}
+
 function setOnline(online) {
   const wasOnline = state.online;
   state.online = online;
   clearTimeout(state.connectionTimer);
   if (online) {
     $("connection").classList.remove("connection-waiting");
+    $("connection").classList.remove("shimmer");
     if (!wasOnline) {
       const notice = $("connection");
       notice.textContent = "接続しました";
@@ -82,7 +88,7 @@ function setOnline(online) {
     if (!state.connectionSince) state.connectionSince = Date.now();
     const updateConnectionLabel = () => {
       const waiting = Date.now() - state.connectionSince < 4000;
-      $("connection").textContent = waiting ? "接続中…" : "PC と切断中";
+      statusLabel($("connection"), waiting ? "接続中…" : "PC と切断中", waiting);
       $("connection").classList.toggle("connection-waiting", waiting);
       show("connection", true);
       if (waiting) state.connectionTimer = setTimeout(updateConnectionLabel, 4000 - (Date.now() - state.connectionSince));
@@ -249,7 +255,7 @@ async function pair(code) {
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(code)) throw new Error("共有 URL を確認");
   const name = /iPhone|iPod/.test(navigator.userAgent) ? "iPhone" : "ブラウザー";
   errorMessage(null);
-  $("startup-label").textContent = "PC に接続中";
+  statusLabel($("startup-label"), "PC に接続中…", true);
   show("startup-progress", true);
   const { status, data } = await request("/pair", {
     headers: {
@@ -269,7 +275,7 @@ async function connect() {
   errorMessage(null);
   state.connectionSince = Date.now();
   setOnline(false);
-  $("startup-label").textContent = "PC に接続中";
+  statusLabel($("startup-label"), "PC に接続中…", true);
   show("startup-progress", true);
   show("pair", false);
   for (;;) {
@@ -285,7 +291,7 @@ async function connect() {
     } catch (error) {
       if (error !== listLoading) throw error;
     }
-    $("startup-label").textContent = listLoading.message;
+    statusLabel($("startup-label"), `${listLoading.message}…`, true);
     await new Promise(resolve => setTimeout(resolve, 200));
   }
 }
@@ -429,10 +435,15 @@ function sidebarSection(section, hasChildren, expanded) {
       description.title = subtitle;
       meta.append(description);
       if (thread.elapsed) meta.append(element("span", thread.elapsed, "elapsed"));
-      if (thread.statusHint) meta.append(element("span", thread.statusHint, "status-hint"));
+      if (thread.statusHint) {
+        const hint = element("span", thread.statusHint, "status-hint");
+        hint.classList.toggle("shimmer", isActive(thread.status));
+        meta.append(hint);
+      }
       if (thread.statusLabel) {
         const status = element("span", thread.statusLabel, "state");
         status.dataset.status = thread.status;
+        status.classList.toggle("shimmer", isActive(thread.status));
         meta.append(status);
       }
       link.append(title, meta);
@@ -573,7 +584,7 @@ function applyDetail(detail, fresh = true) {
   if (active) state.activitySince = detail.turns.at(-1)?.startedAt ?? state.activitySince ?? Date.now();
   else state.activitySince = null;
   show("activity", active);
-  $("activity-label").textContent = labels[detail.thread.status] || "実行中";
+  statusLabel($("activity-label"), labels[detail.thread.status] || "実行中…", active);
   updateElapsed();
   drawTurns();
   renderValue("approvals", detail.approvals, drawApprovals);
@@ -900,6 +911,8 @@ async function send(now) {
   const { model, effort } = turnOptions.get(route) || {};
   const options = { model, effort };
   $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
+  show("activity", true);
+  statusLabel($("activity-label"), "送信中…", true);
   try {
     const parts = await promptParts(text, files);
     let attempt = state.pendingSends.get(route);
@@ -932,6 +945,9 @@ async function send(now) {
     handleError(error);
   } finally {
     $("send").disabled = $("send-now").disabled = $("queue-send").disabled = false;
+    const active = state.detail && ["starting", "running"].includes(state.detail.thread.status);
+    show("activity", Boolean(active));
+    if (state.detail) statusLabel($("activity-label"), labels[state.detail.thread.status] || "実行中…", Boolean(active));
   }
 }
 
@@ -991,6 +1007,7 @@ async function showDiff(turn) {
         if (!file.open || patch.dataset.loaded || loading) return;
         loading = true;
         patch.textContent = "読み込み中";
+        patch.classList.add("shimmer");
         try {
           const response = await rpc(method, { ...fields, path: change.path });
           const [row] = turn == null ? response : response.files;
@@ -1002,6 +1019,7 @@ async function showDiff(turn) {
           else patch.textContent = error.message;
         } finally {
           loading = false;
+          patch.classList.remove("shimmer");
         }
       });
       return file;

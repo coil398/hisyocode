@@ -9,6 +9,7 @@ const { tokens: { colors } } = require("../../../design-system.config.json");
 
 const [normalQr, slowQr] = process.argv.slice(2);
 const screenshots = process.env.HISYOCODE_WEBKIT_SCREENSHOTS;
+const shimmerScreenshots = process.env.HISYOCODE_SHIMMER_SCREENSHOTS;
 
 async function observe(page, name, run) {
   const errors = [];
@@ -121,8 +122,24 @@ async function main() {
       await slow.goto(slowQr);
       assert.equal((await (await firstList).json()).error, "スレッド一覧を読み込み中");
       await slow.locator("#startup-progress").waitFor();
-      await slow.getByText("スレッド一覧を読み込み中", { exact: true }).waitFor();
+      const loading = slow.getByText("スレッド一覧を読み込み中…", { exact: true });
+      await loading.waitFor();
+      assert.equal(await loading.evaluate(node => getComputedStyle(node).animationName), "text-shimmer");
+      assert.equal(await loading.evaluate(node => getComputedStyle(node).backgroundClip), "text");
       await screenshot(slow, "slow-loading");
+      if (shimmerScreenshots) {
+        const positions = [];
+        for (let frame = 1; frame <= 3; frame++) {
+          await slow.waitForTimeout(300);
+          await loading.waitFor();
+          positions.push(await loading.evaluate(node => getComputedStyle(node).backgroundPosition));
+          await slow.screenshot({ path: path.join(shimmerScreenshots, `shimmer-mobile-loading-${frame}.png`), scale: "css" });
+        }
+        assert.equal(new Set(positions).size, 3, `shimmer stopped moving: ${positions.join(", ")}`);
+      }
+      await slow.emulateMedia({ reducedMotion: "reduce" });
+      assert.equal(await loading.evaluate(node => getComputedStyle(node).animationName), "none");
+      await slow.emulateMedia({ reducedMotion: "no-preference" });
       await slow.getByText("Scanned thread", { exact: true }).waitFor();
       await slow.locator("#startup-progress").waitFor({ state: "hidden" });
       await screenshot(slow, "slow-list");
