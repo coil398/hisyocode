@@ -175,6 +175,8 @@ impl RootView {
             Some("確認できない")
         } else if state.available.is_some() {
             None
+        } else if state.installed_source {
+            Some("更新した")
         } else if state.checked.is_some() {
             Some("最新")
         } else {
