@@ -63,7 +63,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptStash {
     pub draft: String,
     pub attachments: Vec<Attachment>,
@@ -352,6 +352,18 @@ impl Composer {
         self.attachment_epoch += 1;
         self.history_index = None;
         Ok(())
+    }
+
+    /// 下書きと添付を入れ替え、前の分を返す。スレッドを切り替えるときに使う。
+    pub fn swap_draft(&mut self, next: PromptStash) -> PromptStash {
+        let previous = PromptStash {
+            draft: std::mem::take(&mut self.draft),
+            attachments: std::mem::take(&mut self.attachments),
+        };
+        self.set_draft(next.draft);
+        self.attachments = next.attachments;
+        self.attachment_epoch += 1;
+        previous
     }
 
     pub fn restore_stash(&mut self) -> Result<(), String> {

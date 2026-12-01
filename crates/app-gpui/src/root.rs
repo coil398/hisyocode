@@ -39,6 +39,8 @@ use hisyocode_core::ui_prefs::TextSize;
 #[path = "pending_prompt.rs"]
 mod pending_prompt;
 pub(crate) use pending_prompt::PendingPrompt;
+#[path = "thread_drafts.rs"]
+mod thread_drafts;
 
 struct ComposerSend {
     job: refresh::ThreadJob<(AcceptedPrompt, Option<String>)>,
@@ -465,6 +467,7 @@ pub struct RootView {
     manual_jobs: VecDeque<(&'static str, RemoteJob)>,
     manual_job_busy: bool,
     selection_revision: u64,
+    thread_drafts: thread_drafts::ThreadDrafts,
     pending_action_project: Option<(ProjectDirectory, Option<String>)>,
     pending_merge_cwd: Option<std::path::PathBuf>,
     sending_threads: BTreeMap<ThreadKey, ComposerSend>,
@@ -759,6 +762,7 @@ impl RootView {
             manual_jobs: VecDeque::new(),
             manual_job_busy: false,
             selection_revision: 0,
+            thread_drafts: Default::default(),
             pending_action_project: None,
             pending_merge_cwd: None,
             sending_threads: BTreeMap::new(),
@@ -1963,6 +1967,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        self.claim_thread_draft();
         self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
             self.selection_revision += 1;
@@ -1993,6 +1998,7 @@ impl RootView {
             self.reveal_thread_in_sidebar(key, self.list.sessions[index].parent.is_some());
             self.live.selected_thread = self.live.threads.iter()
                 .position(|thread| thread.thread_id.0 == self.list.sessions[index].id.0);
+            self.sync_thread_draft();
             self.restore_failed_fresh_draft(key);
         }
         if self.focus == Focus::Terminal && !self.project_terminal_open() {
@@ -3241,6 +3247,7 @@ impl RootView {
     }
 
     fn select_remote(&mut self, remote_id: String, thread: ThreadId) {
+        self.claim_thread_draft();
         self.reopen_unread_item();
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
             self.selection_revision += 1;
@@ -3262,6 +3269,7 @@ impl RootView {
         self.marked.clear();
         self.find.close();
         self.reset_tool_expansion_for_thread();
+        self.sync_thread_draft();
     }
 
     fn selected_remote(&self) -> Option<(&RemotePanel, &ThreadId)> {
@@ -8537,6 +8545,7 @@ impl Render for RootView {
         if self.queue_editing.as_ref().is_some_and(|edit| self.queue_key().as_ref() != Some(&edit.key)) {
             self.cancel_queue_edit();
         }
+        self.sync_thread_draft();
         self.restore_failed_send_draft();
         self.log_first_list_paint(window);
         self.drive_app_update(cx);

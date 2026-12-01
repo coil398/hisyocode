@@ -1536,6 +1536,7 @@ impl RootView {
     }
 
     pub(crate) fn open_new_thread(&mut self) -> Result<(), String> {
+        self.claim_thread_draft();
         self.usage_page.open = false;
         // 開始中はその画面のまま待つ。エラーではない。
         if self.fresh_starting {
@@ -1560,6 +1561,7 @@ impl RootView {
         } else {
             self.prepare_fresh_context(true);
         }
+        self.sync_thread_draft();
         self.repo_message = None;
         self.focus_composer();
         Ok(())
@@ -1607,10 +1609,6 @@ impl RootView {
             (old_model, old_effort, default_permission.unwrap_or(PermissionMode::Supervised))
         };
         let account_profile = saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone());
-        if open {
-            self.composer.set_draft("");
-            self.composer.attachments.clear();
-        }
         self.new_thread = FreshThread {
             account_profile,
             open, cwd, provider: provider.clone(), location, remote: remote_id,
@@ -1676,15 +1674,20 @@ impl RootView {
     }
 
     pub(crate) fn close_new_thread(&mut self) {
+        self.claim_thread_draft();
         self.attachment_jobs.reset();
         if self.new_thread.open {
             self.selection_revision += 1;
         }
-        if let Some(previous) = self.new_thread.previous_composer.take() {
+        if let Some(mut previous) = self.new_thread.previous_composer.take() {
+            // 下書きはスレッドごとに入れ替えるので、ここでは設定だけを戻す。
+            previous.set_draft(std::mem::take(&mut self.composer.draft));
+            previous.attachments = std::mem::take(&mut self.composer.attachments);
             self.composer = previous;
         }
         self.new_thread.open = false;
         self.new_thread.waiting_default_permission = false;
+        self.sync_thread_draft();
         if let Some(key) = self.displayed_key() {
             self.restore_failed_fresh_draft(&key);
         }
@@ -1888,7 +1891,7 @@ impl RootView {
                     if let Some(effort) = params.effort.as_ref() {
                         root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
                     }
-                    let workspace_result = root.record_workspace(workspace, key);
+                    let workspace_result = root.record_workspace(workspace, key.clone());
                     if let Some(effort) = params.effort {
                         root.launched_efforts.insert(thread.0.clone(), effort);
                     }
@@ -1896,6 +1899,7 @@ impl RootView {
                         let same_draft = root.composer.draft == draft
                             && root.composer.attachments == attachments;
                         root.finish_fresh_thread();
+                        root.adopt_thread_draft(key);
                         root.select_remote(remote_id, thread);
                         if sent.is_ok() && same_draft {
                             root.composer.take_sent()?;
@@ -1903,6 +1907,8 @@ impl RootView {
                                 root.open_new_thread()?;
                             }
                         }
+                    } else if sent.is_ok() {
+                        root.discard_sent_fresh_draft(&PromptStash { draft, attachments });
                     }
                     sent.and(workspace_result)
                 }))
@@ -2903,6 +2909,46 @@ mod tests {
         root.handle_key("escape").unwrap();
         assert_eq!(root.displayed_key(), previous);
         assert_eq!(root.composer.draft, "前の下書き");
+    }
+
+    #[test]
+    fn composer_draft_stays_with_each_thread() {
+        use hisyocode_core::session::TurnStatus;
+        let mut root = RootView::with_sessions(vec![
+            super::super::tests::session("a", "A", TurnStatus::Completed),
+            super::super::tests::session("b", "B", TurnStatus::Completed),
+        ]);
+        let a = ThreadKey::of(&root.list.sessions[0]);
+        let b = ThreadKey::of(&root.list.sessions[1]);
+        let image = Attachment { path: PathBuf::from("/tmp/a.png"), bytes: 1 };
+        root.select_key(&a);
+        root.type_text("Aの下書き");
+        root.composer.attachments.push(image.clone());
+
+        root.select_key(&b);
+        assert_eq!(root.displayed_key(), Some(b.clone()));
+        assert!(root.composer.draft.is_empty());
+        assert!(root.composer.attachments.is_empty());
+        root.type_text("Bの下書き");
+
+        root.select_key(&a);
+        assert_eq!(root.composer.draft, "Aの下書き");
+        assert_eq!(root.composer.attachments, vec![image]);
+
+        root.handle_key("ctrl-n").unwrap();
+        assert!(root.composer.draft.is_empty());
+        assert!(root.composer.attachments.is_empty());
+        root.type_text("新規の下書き");
+        root.select_key(&b);
+        assert_eq!(root.composer.draft, "Bの下書き");
+        root.composer.take_sent().unwrap();
+
+        root.handle_key("ctrl-n").unwrap();
+        assert_eq!(root.composer.draft, "新規の下書き");
+        root.select_key(&b);
+        assert!(root.composer.draft.is_empty());
+        root.select_key(&a);
+        assert_eq!(root.composer.draft, "Aの下書き");
     }
 
     #[test]

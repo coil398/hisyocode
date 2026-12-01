@@ -435,6 +435,7 @@ impl RootView {
     }
 
     pub(super) fn select_hermes(&mut self, id: String, created: Option<u64>) -> Result<(), String> {
+        self.claim_thread_draft();
         let generation = if let Some(generation) = created {
             generation
         } else {
@@ -471,6 +472,7 @@ impl RootView {
         if !self.hermes.panel_dismissed {
             self.show_panel_tab(super::PanelTab::Hermes);
         }
+        self.sync_thread_draft();
         self.focus_composer();
         self.reset_tool_expansion_for_thread();
         Ok(())

@@ -1473,6 +1473,19 @@ impl RootView {
         }
     }
 
+    /// 送信欄の下書きを差し替えたあと、前の文の選択・変換中の文字・取り消し履歴を持ち越さない。
+    pub(super) fn reset_composer_input(&mut self) {
+        let input = &mut self.text_input;
+        if input.selection.as_ref().is_some_and(|state| state.field == InputField::Composer) {
+            input.selection = None;
+        }
+        if input.composition.as_ref().is_some_and(|value| value.field == InputField::Composer) {
+            input.end_composition(CompositionEndKind::Cancel, "draft_switched");
+        }
+        input.history.remove(&(InputField::Composer, None));
+        input.composer_scroll.set_offset(Point::default());
+    }
+
     pub(super) fn reset_text_caret(&mut self) {
         self.text_input.caret.reset();
         self.text_input.caret_timer = None;
