@@ -21,6 +21,10 @@ mod folder_browser;
 
 use folder_browser::FolderBrowser;
 
+pub(super) fn live_model_options(provider: &str) -> bool {
+    matches!(provider, "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComposerMenu {
     Model,
@@ -774,12 +778,7 @@ impl RootView {
     }
 
     fn live_model_options_supported(&self) -> bool {
-        self.thread_provider_location().is_some_and(|(id, _)| {
-            matches!(
-                id.as_str(),
-                "codex" | "claude" | "opencode" | "agy" | "grok" | "cursor" | "devin"
-            )
-        })
+        self.thread_provider_location().is_some_and(|(id, _)| live_model_options(id.as_str()))
     }
 
     pub(super) fn composer_turn_options(&self) -> TurnOptions {
@@ -1035,7 +1034,7 @@ impl RootView {
         }
     }
 
-    fn save_thread_model_effort(&mut self, key: ThreadKey, model: Option<String>, effort: Option<String>) {
+    pub(super) fn save_thread_model_effort(&mut self, key: ThreadKey, model: Option<String>, effort: Option<String>) {
         let meta = self.sidebar.store.threads.entry(key).or_default();
         if meta.model_override != model || meta.effort != effort {
             meta.model_override = model;

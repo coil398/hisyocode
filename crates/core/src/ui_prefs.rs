@@ -25,6 +25,24 @@ pub struct NewThreadChoice {
     pub permission: crate::session::PermissionMode,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::agent::ProviderId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, SideProviderChoice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideProviderChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<crate::session::PermissionMode>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelTab {
@@ -229,6 +247,8 @@ pub struct UiPrefs {
     pub last_folder: Option<FolderChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread: Option<NewThreadChoice>,
+    #[serde(default)]
+    pub side: SideChoice,
     /// プロバイダーごとに最後に選んだ承認方法。選べる方法がプロバイダーで違うので分ける。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
@@ -257,6 +277,7 @@ impl Default for UiPrefs {
             storage_cleanup_at: None,
             last_folder: None,
             new_thread: None,
+            side: SideChoice::default(),
             last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
             thread_info: ThreadInfoCard::default(),
@@ -561,6 +582,21 @@ mod tests {
         prefs.remember_permission("opencode", PermissionMode::Auto);
         assert_eq!(prefs.last_permission("opencode"), None);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn side_choice_is_saved_and_loaded() {
+        let home = tmp();
+        let mut prefs = UiPrefs::default();
+        prefs.side.provider = Some(crate::agent::ProviderId("claude".into()));
+        prefs.side.providers.insert("claude".into(), SideProviderChoice {
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            permission: Some(crate::session::PermissionMode::Auto),
+        });
+        save(&home, &prefs).unwrap();
+        assert_eq!(load(&home).side, prefs.side);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]
