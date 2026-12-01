@@ -550,15 +550,16 @@ impl RootView {
         if supervisor.pending_ids(&id).is_some() {
             return;
         }
-        // アプリを起動し直すと前回の起動情報が無いので、スレッドに保存した承認方法で再開する。
+        // アプリを起動し直しても、スレッドに保存した設定で再開する。
         let permission = self.session_permission(&session);
+        let options = self.thread_turn_options(key);
         let job = ThreadJob::spawn("agent.acp.reconnect", move || {
             let started = std::time::Instant::now();
             let provider = ProviderId(session_list::runtime_name(&session.agent).into());
             let previous = supervisor.start_meta(&id);
             let result = (|| {
                 let (mut params, seq) = hisyocode_core::event_replay::owned_start_params(
-                    &home, &id, &session, permission, &TurnOptions::default(), true,
+                    &home, &id, &session, permission, &options, true,
                 )?;
                 if let Some((_, previous, _)) = previous {
                     params.additional_folders = previous.additional_folders;

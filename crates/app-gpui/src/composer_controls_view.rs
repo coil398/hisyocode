@@ -324,7 +324,10 @@ impl RootView {
                         .when_some(effort, |button, effort| {
                             button
                                 .gap_2()
-                                .child(effort_glyph(&effort, self.effort_levels(), theme))
+                                .when(effort.is_empty(), |button| button.child(subdued("既定", theme)))
+                                .when(!effort.is_empty(), |button| {
+                                    button.child(effort_glyph(&effort, self.effort_levels(), theme))
+                                })
                                 .when(
                                     matches!(effort.as_str(), "max" | "ultra" | "ultracode"),
                                     |button| {

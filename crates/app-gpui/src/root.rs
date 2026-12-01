@@ -2086,6 +2086,15 @@ impl RootView {
                     .and_then(|supervisor| supervisor.start_meta(&id))
                     .map(|(_, params, _)| params.permission_mode)
             })
+            .or_else(|| {
+                let previous = self.fill.prefs.new_thread.as_ref()?;
+                (provider == "claude"
+                    && previous.provider.as_ref().is_some_and(|id| id.as_str() == provider)
+                    && previous.remote.is_none()
+                    && session.location.as_ref().unwrap_or(&Location::Native) == &previous.location
+                    && previous.permission == PermissionMode::Auto)
+                    .then_some(PermissionMode::Auto)
+            })
             .unwrap_or(PermissionMode::Supervised);
         allowed
             .into_iter()
@@ -2696,7 +2705,8 @@ impl RootView {
     pub(crate) fn resume_owned_session(&mut self, session: &Session) -> Result<ThreadId, String> {
         let home = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let permission = self.session_permission(session);
-        self.live.resume_session_with_options(&home, session, &Default::default(), permission)
+        let options = self.thread_turn_options(&ThreadKey::of(session));
+        self.live.resume_session_with_options(&home, session, &options, permission)
     }
 
     fn local_thread_state(&self, session: Option<&Session>) -> Option<(ThreadId, SessionStatus)> {

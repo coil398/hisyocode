@@ -766,8 +766,20 @@ impl RootView {
     /// スレッドに送るときのオプション。承認方法はスレッドに保存した値を使う。
     pub(super) fn thread_turn_options(&self, key: &ThreadKey) -> TurnOptions {
         let mut options = self.turn_options.get(key).cloned().unwrap_or_default();
+        if let Some(meta) = self.sidebar.store.threads.get(key) {
+            if !self.turn_options.contains_key(key) {
+                options.model = meta.model_override.clone();
+                options.effort = meta.effort.clone();
+            }
+        }
         if let Some(mode) = self.saved_thread_permission(key) {
             options.permission_mode = Some(mode);
+        } else if options.permission_mode.is_none() {
+            if self.list.index_of(key).and_then(|index| self.list.sessions.get(index))
+                .is_some_and(|session| self.session_permission(session) == PermissionMode::Auto)
+            {
+                options.permission_mode = Some(PermissionMode::Auto);
+            }
         }
         options
     }
@@ -846,7 +858,7 @@ impl RootView {
         model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned)
     }
 
-    /// 送信欄に出す思考量。選んでおらず既定も分からないモデルは空文字（目盛りを全部空で出す）。
+    /// 送信欄に出す思考量。未指定でプロバイダーの既定が不明なら空文字（「既定」と表示）。
     pub(super) fn displayed_effort(&self) -> Option<String> {
         self.current_effort().or_else(|| (!self.effort_levels().is_empty()).then(String::new))
     }
@@ -855,19 +867,14 @@ impl RootView {
         if self.new_composer() || self.displayed_key().is_none() {
             return self.composer.permission.clone();
         }
-        self.composer_turn_options()
-            .permission_mode
-            .or_else(|| {
-                if self.remote_selected.is_some() {
-                    return None;
-                }
-                let id = ThreadId(self.list.selected_session()?.id.0.clone());
-                self.live
-                    .supervisor_handle()
-                    .and_then(|supervisor| supervisor.start_meta(&id))
-                    .map(|(_, params, _)| params.permission_mode)
-            })
-            .unwrap_or(PermissionMode::Supervised)
+        if self.remote_selected.is_none() {
+            if let Some(session) = self.list.selected_session()
+                .filter(|session| self.displayed_key().as_ref() == Some(&ThreadKey::of(session)))
+            {
+                return self.session_permission(session);
+            }
+        }
+        self.composer_turn_options().permission_mode.unwrap_or(PermissionMode::Supervised)
     }
 
     pub(crate) fn composer_permissions(&self) -> Vec<PermissionMode> {
@@ -904,16 +911,13 @@ impl RootView {
                 .filter(|thread| !thread.status.is_exited())
                 .map(|thread| (self.live.client(), thread.thread_id.clone()))
         };
+        // Save the user's choice even if the current connection drops before it applies.
+        self.save_thread_permission(key, mode.clone());
         if let Some((agent, thread)) = active {
             self.last_error = self.queue_remote(move || {
                 agent.set_permission_mode(&thread, &mode)?;
-                Ok(Box::new(move |root| {
-                    root.save_thread_permission(key, mode);
-                    Ok(())
-                }))
+                Ok(Box::new(|_| Ok(())))
             }).err();
-        } else {
-            self.save_thread_permission(key, mode);
         }
     }
 
@@ -929,6 +933,15 @@ impl RootView {
         }
     }
 
+    fn save_thread_model_effort(&mut self, key: ThreadKey, model: Option<String>, effort: Option<String>) {
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.model_override != model || meta.effort != effort {
+            meta.model_override = model;
+            meta.effort = effort;
+            self.sidebar.persist_now();
+        }
+    }
+
     fn set_effort(&mut self, effort: String) {
         if !self.new_composer() && !self.live_model_options_supported() {
             return;
@@ -937,7 +950,11 @@ impl RootView {
             self.composer.effort = Some(parse_reasoning_effort(effort));
             self.remember_fresh_choice();
         } else if let Some(key) = self.displayed_key() {
-            self.turn_options.entry(key).or_default().effort = Some(effort);
+            let model = self.thread_turn_options(&key).model;
+            self.save_thread_model_effort(key.clone(), model.clone(), Some(effort.clone()));
+            let options = self.turn_options.entry(key).or_default();
+            options.model = model;
+            options.effort = Some(effort);
         }
     }
 
@@ -1220,6 +1237,7 @@ impl RootView {
                         return false;
                     }
                     if let Some(key) = self.displayed_key() {
+                        self.save_thread_model_effort(key.clone(), Some(model_id.clone()), effort.clone());
                         let options = self.turn_options.entry(key).or_default();
                         options.model = Some(model_id);
                         options.effort = effort;
@@ -1836,6 +1854,9 @@ impl RootView {
                     root.fresh_starting = false;
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
                     root.save_thread_permission(key.clone(), params.permission_mode);
+                    if let Some(effort) = params.effort.as_ref() {
+                        root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
+                    }
                     let workspace_result = root.record_workspace(workspace, key);
                     if let Some(effort) = params.effort {
                         root.launched_efforts.insert(thread.0.clone(), effort);
@@ -2035,6 +2056,9 @@ impl RootView {
         }
         let meta = Self::fresh_thread_meta(id, &provider, &params);
         self.save_thread_permission(key.clone(), params.permission_mode);
+        if let Some(effort) = params.effort {
+            self.save_thread_model_effort(key.clone(), None, Some(effort));
+        }
         self.provisional_owned.insert(id.0.clone(), meta);
         self.record_workspace(workspace, key)
     }
@@ -2271,6 +2295,35 @@ mod tests {
         root.save_thread_permission(key.clone(), PermissionMode::FullAccess);
         assert_eq!(root.thread_turn_options(&key).permission_mode, Some(PermissionMode::FullAccess));
         assert_eq!(root.session_permission(&session), PermissionMode::FullAccess);
+    }
+
+    #[test]
+    fn reopened_claude_session_restores_effort_and_keeps_explicit_permission() {
+        use hisyocode_core::{session::{AgentKind, SessionId}, ui_prefs::NewThreadChoice};
+        let mut session = hisyocode_core::event_replay::session_from_events("h-claude", None, &[]);
+        session.id = SessionId("h-claude".into());
+        session.agent = AgentKind::Claude;
+        let key = ThreadKey::of(&session);
+        let mut before = RootView::with_sessions(vec![session.clone()]);
+        before.save_thread_model_effort(key.clone(), Some("opus".into()), Some("high".into()));
+        before.save_thread_permission(key.clone(), PermissionMode::Supervised);
+        let saved = serde_json::to_string(&before.sidebar.store).unwrap();
+
+        let mut after = RootView::with_sessions(vec![session]);
+        after.list.select(0);
+        after.fill.prefs.new_thread = Some(NewThreadChoice {
+            account_profile: None, location: Location::Native, remote: None,
+            provider: Some(ProviderId("claude".into())), model: None, effort: None,
+            permission: PermissionMode::Auto,
+        });
+        assert_eq!(after.current_permission(), PermissionMode::Auto);
+        assert_eq!(after.thread_turn_options(&key).permission_mode, Some(PermissionMode::Auto));
+
+        after.sidebar.store = serde_json::from_str(&saved).unwrap();
+        assert_eq!(after.current_permission(), PermissionMode::Supervised);
+        assert_eq!(after.current_model_id().as_deref(), Some("opus"));
+        assert_eq!(after.chosen_effort().as_deref(), Some("high"));
+        assert_eq!(after.thread_turn_options(&key).effort.as_deref(), Some("high"));
     }
 
     #[test]

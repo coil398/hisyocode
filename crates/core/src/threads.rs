@@ -60,6 +60,10 @@ pub enum AutoSettle {
 pub struct ThreadMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::session::PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "is_default_title")]
@@ -88,6 +92,8 @@ impl Default for ThreadMeta {
     fn default() -> Self {
         Self {
             permission_mode: None,
+            model_override: None,
+            effort: None,
             title: None,
             generated_title: Default::default(),
             pin: None,
@@ -428,6 +434,8 @@ fn is_default_title(title: &crate::titles::Cached) -> bool {
 /// 表示する状態が Default と同じ記録は `changed_at` だけ残さない。
 fn blank(meta: &ThreadMeta) -> bool {
     meta.permission_mode.is_none()
+        && meta.model_override.is_none()
+        && meta.effort.is_none()
         && meta.title.is_none()
         && is_default_title(&meta.generated_title)
         && meta.pin.is_none()
