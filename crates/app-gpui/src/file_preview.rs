@@ -21,7 +21,7 @@ use super::{RootView, SelectableText, TextRegion, Theme};
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum FileTabScope {
     Thread(ThreadKey),
-    Draft(String),
+    Draft { remote: Option<String>, distro: Option<String>, cwd: String },
     Plugin(String),
     Unselected,
 }
@@ -148,7 +148,11 @@ struct LoadedPreview {
 impl LoadedPreview {
     fn load(path: &Path) -> Result<Self, String> {
         let _span = hisyocode_core::dlog::slow("file_preview.load");
-        let file = file_view::load(path)?;
+        let path = path.canonicalize().map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => "ファイルがない",
+            _ => "ファイルを開けない",
+        })?;
+        let file = file_view::load(&path)?;
         Ok(Self::prepare(file))
     }
 
@@ -162,7 +166,15 @@ impl LoadedPreview {
 impl RootView {
     pub(super) fn file_tab_scope(&self) -> FileTabScope {
         if self.new_thread.open {
-            FileTabScope::Draft(self.new_thread.cwd.clone())
+            let distro = match &self.new_thread.location {
+                super::Location::Native => None,
+                super::Location::Wsl { distro } => Some(distro.clone()),
+            };
+            FileTabScope::Draft {
+                remote: self.new_thread.remote.clone(),
+                distro,
+                cwd: self.new_thread.cwd.clone(),
+            }
         } else if let Some(key) = self.displayed_key() {
             FileTabScope::Thread(key)
         } else if let Some(id) = self.plugins.selected.as_ref() {
@@ -200,7 +212,6 @@ impl RootView {
             path, cwd, location, hisyocode_core::agent::location::HostOs::current(),
             Some(&hisyocode_core::sys::home_dir()), std::env::var("WSL_DISTRO_NAME").ok().as_deref(),
         )?;
-        let path = path.canonicalize().map_err(|_| "ファイルがない".to_owned())?;
         self.load_file_view_at(&path, line)
     }
 
@@ -882,6 +893,34 @@ mod tests {
         view.update(cx, |root, _| {
             assert_eq!(root.last_error.as_deref(), Some("ファイルがない"));
             assert_eq!(root.file_tabs[&root.file_tab_scope()].files.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn draft_preview_resolves_on_load_and_stays_with_its_pc_and_distro(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        let view = cx.new(|_| RootView::new());
+        view.update(cx, |root, cx| {
+            root.new_thread.open = true;
+            root.new_thread.cwd = dir.path().to_string_lossy().into_owned();
+            root.open_transcript_file("notes.txt", None, Some(dir.path()), &super::super::Location::Native).unwrap();
+            std::fs::write(&path, "local").unwrap();
+            root.sync_file_preview(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |root, _| {
+            assert_eq!(root.file_view().unwrap().text, "local");
+            root.new_thread.remote = Some("other".into());
+            assert!(root.file_view().is_none());
+            root.new_thread.remote = None;
+            root.new_thread.location = super::super::Location::Wsl { distro: "Ubuntu".into() };
+            assert!(root.file_view().is_none());
+            let ubuntu = root.file_tab_scope();
+            root.new_thread.location = super::super::Location::Wsl { distro: "Debian".into() };
+            assert!(root.file_tab_scope() != ubuntu);
+            root.new_thread.location = super::super::Location::Native;
+            assert_eq!(root.file_view().unwrap().path, path.canonicalize().unwrap());
         });
     }
 
