@@ -10785,6 +10785,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn virtual_transcript_japanese_reply_has_no_viewport_sized_gap(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("gap-regression", "会話", TurnStatus::Completed);
+            row.agent = AgentKind::Claude;
+            row.turns[0].items.extend((0..40).map(|i| TurnItem::AssistantMessage { text: format!("履歴 {i}") }));
+            row.turns[0].items.push(TurnItem::AssistantMessage {
+                text: format!("確認できたことをまとめます。\n\n{}\n\n次の作業に進みます。",
+                    "日本語の長い段落を画面の幅に合わせて折り返します。".repeat(8)),
+            });
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        for width in [860., 1052., 1220.] {
+            cx.simulate_resize(size(px(width), px(980.)));
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            let message = cx.debug_bounds("assistant-message").expect("reply rendered");
+            assert!(message.size.height >= px(64.) && message.size.height < px(380.),
+                "unexpected reply height {:?} for width {width}", message.size.height);
+        }
+    }
+
+    #[gpui::test]
     fn virtual_transcript_reaches_the_header_after_resize(cx: &mut gpui::TestAppContext) {
         let mut row = session("resize-virtual", "会話", TurnStatus::Running);
         row.turns[0].items.extend((0..160).map(|index| TurnItem::AssistantMessage {

@@ -296,8 +296,27 @@ impl IntoElement for Prose {
 }
 
 pub(crate) struct ProseLayoutState {
-    lines: Rc<RefCell<Vec<ShapedLine>>>,
+    /// 最後に測ったときの折り返し幅と行。
+    lines: Rc<RefCell<(Option<Pixels>, Vec<ShapedLine>)>>,
     line_height: Pixels,
+    font_size: Pixels,
+    runs: Vec<TextRun>,
+    wraps: bool,
+}
+
+impl ProseLayoutState {
+    /// 配置の測定は幅の違う試し測りを何度も呼び、最後の結果が確定した幅のものとは限らない。
+    /// 確定した幅と違う幅で割った行なら、描く前にその幅で割り直す。
+    fn fit(&self, text: &SharedString, width: Pixels, window: &Window) {
+        let wanted = self.wraps.then_some(width);
+        let stale = match (self.lines.borrow().0, wanted) {
+            (Some(measured), Some(wanted)) => (measured - wanted).abs() > px(0.5),
+            (measured, wanted) => measured.is_some() != wanted.is_some(),
+        };
+        if stale {
+            *self.lines.borrow_mut() = (wanted, shape(window, text, self.font_size, &self.runs, wanted));
+        }
+    }
 }
 
 impl Element for Prose {
@@ -325,31 +344,35 @@ impl Element for Prose {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
         let runs = self.runs(&style);
+        let measured_runs = runs.clone();
         let text = self.text.clone();
-        let lines = Rc::new(RefCell::new(Vec::new()));
+        let lines = Rc::new(RefCell::new((None, Vec::new())));
         let measured_lines = lines.clone();
         let white_space = style.white_space;
         let id =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
+                let min_content = known.width.is_none() && available.width == AvailableSpace::MinContent;
                 let width = if white_space == WhiteSpace::Normal {
                     known.width.or(match available.width {
                         AvailableSpace::Definite(width) => Some(width),
-                        _ => None,
+                        // 最小幅は折り返せる単位ごとに割ったときの最大幅。
+                        AvailableSpace::MinContent => Some(px(0.)),
+                        AvailableSpace::MaxContent => None,
                     })
                 } else {
                     None
                 };
-                let shaped = shape(window, &text, font_size, &runs, width);
+                let shaped = shape(window, &text, font_size, &measured_runs, width);
                 let widest = shaped
                     .iter()
                     .map(|line| line.width)
                     .fold(px(0.), Pixels::max)
                     .ceil();
                 let dimensions = size(
-                    width.map_or(widest, |width| width.min(widest)),
+                    if min_content { widest } else { width.map_or(widest, |width| width.min(widest)) },
                     height * shaped.len() as f32,
                 );
-                *measured_lines.borrow_mut() = shaped;
+                *measured_lines.borrow_mut() = (width, shaped);
                 dimensions
             });
         (
@@ -357,6 +380,9 @@ impl Element for Prose {
             ProseLayoutState {
                 lines,
                 line_height: height,
+                font_size,
+                runs,
+                wraps: white_space == WhiteSpace::Normal,
             },
         )
     }
@@ -370,6 +396,7 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        state.fit(&self.text, bounds.size.width, window);
         let rich = self.rich.as_ref()?;
         let clip = window.content_mask().bounds;
         if rich.line.text.is_empty() || !clip.intersects(&bounds) {
@@ -382,7 +409,7 @@ impl Element for Prose {
         let span = self.span.as_ref()?;
         let (turn, item) = span.id_key()?;
         let line_offset = rich.line.offset;
-        for (index, line) in state.lines.borrow().iter().enumerate() {
+        for (index, line) in state.lines.borrow().1.iter().enumerate() {
             let end = start + line.len();
             let y = bounds.origin.y + height * index as f32;
             while let Some((link_index, (range, target))) = link_ranges.peek() {
@@ -447,7 +474,9 @@ impl Element for Prose {
         window: &mut Window,
         cx: &mut App,
     ) {
+        state.fit(&self.text, bounds.size.width, window);
         let lines = state.lines.borrow();
+        let lines = &lines.1;
         let height = state.line_height;
         let mut code = self.rich.as_ref().map(|rich| {
             (rich.line.styles.iter().filter(|(_, style)| style.code).peekable(), rich.theme.bg[2])
@@ -501,6 +530,25 @@ mod tests {
             .into_iter()
             .map(|range| &text[range])
             .collect()
+    }
+
+    #[gpui::test]
+    fn min_content_width_is_the_widest_unbreakable_piece(cx: &mut gpui::TestAppContext) {
+        // 最小幅を一行の全幅で答えると、欄とほぼ同じ幅の段落が幅 0 で割った高さのまま置かれ、
+        // 下に大きな空白ができた。最小幅は割れる単位ごとの最大幅で答え、描く行も確定した幅で割る。
+        let cx = cx.add_empty_window();
+        let (state, _) = cx.draw(
+            point(px(0.), px(0.)),
+            size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+            |_, _| Prose::new("あいうえお", Vec::new()),
+        );
+        assert_eq!(state.lines.borrow().1.len(), 5);
+        let (state, _) = cx.draw(
+            point(px(0.), px(0.)),
+            size(AvailableSpace::Definite(px(1000.)), AvailableSpace::MinContent),
+            |_, _| Prose::new("あいうえお", Vec::new()),
+        );
+        assert_eq!(state.lines.borrow().1.len(), 1);
     }
 
     #[test]
