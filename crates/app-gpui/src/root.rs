@@ -8736,7 +8736,7 @@ impl Render for RootView {
                         .child(crate::ui::surface_motion("palette-motion", div().id("palette-hit").occlude().max_w_full()
                             .child(self.palette.element(&self.text_input, &self.palette_scroll, &self.palette_shortcuts,
                                 (viewport_height - crate::theme::PALETTE_TOP - px(64.)).clamp(px(120.), px(680.)),
-                                self.last_error.as_deref(), cx)), crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT)),
+                                window.rem_size(), self.last_error.as_deref(), cx)), crate::theme::MOTION_BASE, -crate::theme::MOTION_SHIFT)),
                 )
             })
             .child(crate::mcp_settings::approval(self, theme, cx))

@@ -690,6 +690,7 @@ impl RootView {
             }).await;
             let applied = this.update(cx, |root, cx| {
                 if root.refresh.revision == revision && root.palette.apply(generation, items) {
+                    root.palette.search_complete = !archived;
                     if let Some(shortcuts) = shortcuts {
                         root.palette_shortcuts = shortcuts;
                         root.palette.shortcut_focus = None;
