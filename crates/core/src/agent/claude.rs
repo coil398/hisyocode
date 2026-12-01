@@ -167,30 +167,40 @@ struct LiveState {
     permission: &'static str,
     /// Set after putting the mode back once; cleared by the next submit or mode change.
     permission_restored: bool,
+    /// Claude reported `command_lifecycle` for our prompts, so it says when each one is taken in.
+    lifecycle: bool,
 }
 
 struct SubmittedTurn {
     id: String,
     text: String,
     send_id: Option<String>,
+    /// The `uuid` sent with the prompt. Claude echoes it in `command_lifecycle`.
+    uuid: String,
+}
+
+impl SubmittedTurn {
+    fn user_item(&self, turn_id: &str) -> AgentEvent {
+        AgentEvent::Item {
+            turn_id: turn_id.to_owned(),
+            item_id: self.send_id.as_ref().map_or_else(
+                || format!("{}-user", self.id),
+                |send_id| format!("{}{send_id}", super::SEND_ITEM_PREFIX),
+            ),
+            phase: ItemPhase::Completed,
+            kind: ItemKind::UserMessage,
+            text: bound(&self.text, ITEM_TEXT_MAX_BYTES),
+            exit_code: None,
+            outcome: None,
+        }
+    }
 }
 
 impl LiveState {
     fn publish_turn(&self, events: &Sender<AgentEvent>) {
-        if let Some(SubmittedTurn { id, text, send_id }) = &self.turn {
-            let _ = events.send(AgentEvent::TurnStarted { turn_id: id.clone() });
-            let _ = events.send(AgentEvent::Item {
-                turn_id: id.clone(),
-                item_id: send_id.as_ref().map_or_else(
-                    || format!("{id}-user"),
-                    |send_id| format!("{}{send_id}", super::SEND_ITEM_PREFIX),
-                ),
-                phase: ItemPhase::Completed,
-                kind: ItemKind::UserMessage,
-                text: bound(text, ITEM_TEXT_MAX_BYTES),
-                exit_code: None,
-                outcome: None,
-            });
+        if let Some(turn) = &self.turn {
+            let _ = events.send(AgentEvent::TurnStarted { turn_id: turn.id.clone() });
+            let _ = events.send(turn.user_item(&turn.id));
         }
     }
 }
@@ -302,6 +312,14 @@ impl ClaudeLive {
         if state.stopped {
             return Err(AgentError::NotRunning);
         }
+        // Claude reports `command_lifecycle` for prompts with a uuid: when a prompt sent during a
+        // turn is taken into that turn, and when it waits for the next one.
+        let uuid = send_id.as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_else(uuid::Uuid::new_v4)
+            .to_string();
+        let mut message = message;
+        message["uuid"] = json!(uuid);
         // UserPromptSubmit can arrive before the session init or the first model output.
         write_json(&self.proc, &message)?;
         state.permission_restored = false;
@@ -310,6 +328,7 @@ impl ClaudeLive {
             id: format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()),
             text: text.into(),
             send_id,
+            uuid,
         };
         if state.turn.is_some() {
             state.queued_turns.push_back(turn);
@@ -463,9 +482,14 @@ impl Live for ClaudeLive {
                 return Err(AgentError::NotRunning);
             }
         }
-        write_json(&self.proc, &interrupt_request(&id))?;
         let mut state = lock(&self.state);
-        state.queued_turns.clear();
+        // With lifecycle reports, prompts waiting behind this turn stay queued and run next
+        // (interrupt, then send). Without them we cannot tell what Claude kept, so cancel them.
+        let keep_queued = state.lifecycle;
+        write_json(&self.proc, &interrupt_request(&id, !keep_queued))?;
+        if !keep_queued {
+            state.queued_turns.clear();
+        }
         state.interrupt_requested = true;
         Ok(())
     }
@@ -834,6 +858,7 @@ fn start_live(
         agent_tools: HashMap::new(),
         permission: permission_wire(&params.permission_mode),
         permission_restored: false,
+        lifecycle: false,
     }));
     if let Some(title) = branch_title {
         match materialize_branch(&proc, &incoming, title, &state, &events) {
@@ -1054,12 +1079,42 @@ fn user_prompt(parts: &[super::PromptPart]) -> Result<(Value, String), AgentErro
     Ok((message, text))
 }
 
-fn interrupt_request(request_id: &str) -> Value {
+fn interrupt_request(request_id: &str, cancel_queued: bool) -> Value {
     json!({
         "type": "control_request",
         "request_id": request_id,
-        "request": {"subtype": "interrupt", "cancel_queued": true}
+        "request": {"subtype": "interrupt", "cancel_queued": cancel_queued}
     })
+}
+
+/// A prompt sent while Claude works waits in Claude's queue. When Claude takes it in during the
+/// running turn (after a tool result), it reports `started` before that turn's result: show the
+/// prompt there, in order, instead of holding it until a result that answers it too.
+/// When it starts after the result, `handle_result` has already made it the current turn.
+fn handle_command_lifecycle(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<AgentEvent>) {
+    let (Some(uuid), Some(phase)) = (value["command_uuid"].as_str(), value["state"].as_str()) else {
+        return;
+    };
+    let mut st = lock(state);
+    st.lifecycle = true;
+    if phase != "started" || st.turn.as_ref().is_some_and(|turn| turn.uuid == uuid) {
+        return;
+    }
+    let Some(position) = st.queued_turns.iter().position(|turn| turn.uuid == uuid) else {
+        return;
+    };
+    let Some(taken) = st.queued_turns.remove(position) else { return };
+    match &st.turn {
+        Some(current) if st.started => {
+            let _ = events.send(taken.user_item(&current.id));
+        }
+        _ => {
+            st.turn = Some(taken);
+            if st.started {
+                st.publish_turn(events);
+            }
+        }
+    }
 }
 
 fn write_json(proc: &ChildProc, value: &Value) -> Result<(), AgentError> {
@@ -1151,6 +1206,7 @@ fn handle_line(
         "stream_event" => handle_stream(value, state, events),
         "result" => handle_result(value, state, events),
         "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_request" => handle_control_request(value, proc, state, events),
         "control_cancel_request" => {
             if let Some(id) = control_cancel_id(value) {
@@ -2385,6 +2441,7 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         agent_tools: HashMap::new(),
         permission: "default",
         permission_restored: false,
+        lifecycle: false,
     }));
     for line in lines.lines().filter(|l| !l.is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -2409,6 +2466,7 @@ fn replay_line(value: &Value, state: &Arc<Mutex<LiveState>>, events: &Sender<Age
         "stream_event" => handle_stream(value, state, events),
         "result" => handle_result(value, state, events),
         "rate_limit_event" => emit_mapped(map_rate_limits(value), state, events),
+        "command_lifecycle" => handle_command_lifecycle(value, state, events),
         "control_cancel_request" => {
             if let Some(id) = control_cancel_id(value) {
                 lock(state).pending.remove(&id);
@@ -2627,7 +2685,7 @@ mod tests {
     #[test]
     fn repeated_claude_init_does_not_start_the_active_turn_again() {
         let (_, state) = replay(r#"{"type":"system","subtype":"init","session_id":"session"}"#);
-        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None });
+        lock(&state).turn = Some(SubmittedTurn { id: "existing-turn".into(), text: "question".into(), send_id: None, uuid: "existing-uuid".into() });
         let (tx, rx) = mpsc::channel();
         handle_system(&json!({"type":"system","subtype":"init","session_id":"session"}), &state, &tx);
         assert!(rx.try_recv().is_err());
@@ -3205,6 +3263,139 @@ mod tests {
         }
     }
 
+    /// 作業中の追送を Claude 2.1.331 と同じ順で返す偽物（実物の stream-json で確かめた順）。
+    /// 1 通目で道具を 1 回使い、その途中で届いた 2 通目を同じターンに取り込む
+    /// （`command_lifecycle` started が result より前に来る）。止められたら、まだ取り込んでいない分は
+    /// `cancel_queued` に従って残すか捨てる。
+    #[cfg(unix)]
+    fn follow_up_claude(log: &std::path::Path, mode: &str) -> super::super::location::LaunchSpec {
+        let script = r#"
+import json, sys, time
+log = open(sys.argv[1], "a"); mode = sys.argv[2]
+def out(o): print(json.dumps(o), flush=True)
+def life(u, st): out({"type": "command_lifecycle", "command_uuid": u, "state": st})
+def read():
+    line = sys.stdin.readline(); log.write(line); log.flush(); return json.loads(line)
+first = read(); life(first["uuid"], "queued"); life(first["uuid"], "started")
+out({"type": "system", "subtype": "init", "session_id": "s-1", "model": "m", "permissionMode": "default", "cwd": "/tmp"})
+if mode == "absorb":
+    out({"type": "assistant", "session_id": "s-1", "message": {"id": "a1", "role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/tmp/x"}}]}})
+    second = read(); life(second["uuid"], "queued")
+    out({"type": "user", "session_id": "s-1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}})
+    life(second["uuid"], "started")
+    out({"type": "assistant", "session_id": "s-1", "message": {"id": "a2", "role": "assistant", "content": [{"type": "text", "text": "both answered"}]}})
+    life(second["uuid"], "completed")
+    out({"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False, "user_message_uuids": [first["uuid"], second["uuid"]]})
+    life(first["uuid"], "completed")
+else:
+    out({"type": "stream_event", "session_id": "s-1", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "long"}}})
+    second = read(); life(second["uuid"], "queued")
+    interrupt = read()
+    keep = not interrupt["request"].get("cancel_queued", True)
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": interrupt["request_id"], "response": {"still_queued": [second["uuid"]] if keep else [], "cancelled": [] if keep else [second["uuid"]]}}})
+    if not keep: life(second["uuid"], "cancelled")
+    out({"type": "result", "subtype": "error_during_execution", "session_id": "s-1", "is_error": True, "terminal_reason": "aborted_streaming"})
+    life(first["uuid"], "cancelled")
+    if keep:
+        life(second["uuid"], "started")
+        out({"type": "assistant", "session_id": "s-1", "message": {"id": "a3", "role": "assistant", "content": [{"type": "text", "text": "second answered"}]}})
+        out({"type": "result", "subtype": "success", "session_id": "s-1", "is_error": False})
+time.sleep(30)
+"#;
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned(), mode.into()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// 届いたイベントを、次の Idle まで集める。
+    #[cfg(unix)]
+    fn until_idle(rx: &mpsc::Receiver<AgentEvent>, turns: usize) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        let mut completed = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            if matches!(event, AgentEvent::TurnCompleted { .. }) {
+                completed += 1;
+            }
+            let idle = matches!(event, AgentEvent::Status { status: RunStatus::Idle });
+            seen.push(event);
+            if idle && completed >= turns {
+                break;
+            }
+        }
+        seen
+    }
+
+    #[cfg(unix)]
+    fn user_texts(events: &[AgentEvent]) -> Vec<(usize, String)> {
+        events.iter().enumerate().filter_map(|(at, event)| match event {
+            AgentEvent::Item { kind: ItemKind::UserMessage, text, .. } => Some((at, text.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    /// 作業中に送った文は、Claude が取り込んだ所（返信より前）に出て、ターンが終われば止まる。
+    /// 修正前は result まで出さず返信の下に出たうえ、来ない result を待って実行中のまま残った。
+    #[cfg(unix)]
+    #[test]
+    fn a_follow_up_taken_into_the_running_turn_shows_before_its_answer_and_does_not_stick() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(follow_up_claude(&log, "absorb"), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Item { kind: ItemKind::UserMessage, .. }));
+        let send_id = uuid::Uuid::new_v4().to_string();
+        live.send_prompt_with_options(
+            &[super::super::PromptPart::Text("follow-up".into())],
+            &super::super::TurnOptions { send_id: Some(send_id.clone()), ..Default::default() },
+        ).unwrap();
+        let events = until_idle(&rx, 1);
+        let users = user_texts(&events);
+        let follow = users.iter().find(|(_, text)| text == "follow-up").expect("follow-up shown");
+        let answer = events.iter().position(|e| matches!(e, AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if text.contains("both answered"))).expect("answer");
+        let completed = events.iter().position(|e| matches!(e, AgentEvent::TurnCompleted { .. })).unwrap();
+        assert!(follow.0 < answer && answer < completed, "{events:?}");
+        assert!(matches!(&events[follow.0], AgentEvent::Item { item_id, .. } if item_id.ends_with(&send_id)));
+        assert!(!events[completed..].iter().any(|e| matches!(e, AgentEvent::TurnStarted { .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wire[1]["uuid"], json!(send_id));
+        let _ = live.stop();
+    }
+
+    /// 取り込まれる前に止めても、追送は捨てずに次のターンで送る（中断してから送る）。
+    #[cfg(unix)]
+    #[test]
+    fn interrupting_keeps_a_waiting_follow_up_and_runs_it_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(follow_up_claude(&log, "interrupt"), sample_start("/tmp/example"), tx).unwrap();
+        live.send("first").unwrap();
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::Delta { .. }));
+        live.send("follow-up").unwrap();
+        // queued の報告が届いてから止める。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&log).unwrap().lines().count() < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        live.interrupt().unwrap();
+        let events = until_idle(&rx, 2);
+        let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(wire[2]["request"]["cancel_queued"], json!(false), "{wire:?}");
+        let users = user_texts(&events);
+        assert!(users.iter().any(|(_, text)| text == "follow-up"), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Item { kind: ItemKind::AgentMessage, text, .. } if text.contains("second answered"))), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::Status { status: RunStatus::Idle })), "{events:?}");
+        let _ = live.stop();
+    }
+
     /// SessionStart フックが終わるまで stdin を読まない Claude の代わり。読んだ行は記録する。
     #[cfg(unix)]
     fn slow_startup_claude(log: &std::path::Path) -> super::super::location::LaunchSpec {
@@ -3422,7 +3613,10 @@ for line in sys.stdin:
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
         assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true}}));
         assert_eq!(wire[5]["request"], json!({"subtype":"apply_flag_settings","settings":{"autoCompactEnabled":false}}));
-        assert_eq!(wire[6], user_message("next message"));
+        assert!(uuid::Uuid::parse_str(wire[6]["uuid"].as_str().unwrap()).is_ok(), "{}", wire[6]);
+        let mut sent = wire[6].clone();
+        sent.as_object_mut().unwrap().remove("uuid");
+        assert_eq!(sent, user_message("next message"));
 
         // 同じ値は送り直さない。オンに戻すと flag settings から消す。
         let send = |text: &str, auto_compact| live.send_prompt_with_options(
@@ -3434,8 +3628,15 @@ for line in sys.stdin:
         send("unchanged", None);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let wire: Vec<Value> = loop {
+            // 送信ごとに付ける uuid は比べない。
             let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
-                .map(|line| serde_json::from_str(line).unwrap()).collect();
+                .map(|line| {
+                    let mut value: Value = serde_json::from_str(line).unwrap();
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("uuid");
+                    }
+                    value
+                }).collect();
             if wire.iter().any(|line| *line == user_message("unchanged")) || std::time::Instant::now() >= deadline {
                 break wire;
             }

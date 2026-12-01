@@ -371,6 +371,32 @@ mod tests {
         assert!(tracked.pending_prompts[&key].is_empty());
     }
 
+    /// 「すぐ送る」で作業中の Claude に送った文は、Claude が取り込んだ所の項目で置き換わり、
+    /// 返信の下に送信中の行として残らない。
+    #[test]
+    fn a_follow_up_taken_into_the_running_claude_turn_replaces_its_pending_row_in_place() {
+        let mut session = super::super::test_session("follow", "follow", TurnStatus::Running);
+        session.agent = hisyocode_core::session::AgentKind::Claude;
+        session.turns[0].items = vec![
+            TurnItem::UserMessage { text: "first".into() },
+            TurnItem::AssistantMessage { text: "working".into() },
+        ];
+        let key = ThreadKey::of(&session);
+        let mut root = RootView::with_sessions(vec![session.clone()]);
+        let pending = root.show_pending_prompt(&key, "follow-up", &[], false);
+        let send_id = root.track_pending_send(&key, pending).expect("Claude send id");
+        session.turns[0].items.push(TurnItem::UserMessage { text: "follow-up".into() });
+        session.turns[0].user_message_sends.insert(2, send_id);
+        session.turns[0].items.push(TurnItem::AssistantMessage { text: "answer".into() });
+        let prompts = root.pending_prompts.get_mut(&key).unwrap();
+        let mut rows = crate::session_list::transcript_rows(&session, false, None, None);
+        reconcile_prompts(&session, prompts, &mut rows);
+        assert!(prompts.is_empty());
+        assert!(!rows.iter().any(|row| matches!(row, TranscriptRow::Pending(_))), "{rows:?}");
+        let at = |item| rows.iter().position(|row| *row == TranscriptRow::Item(0, item)).unwrap();
+        assert!(at(2) < at(3), "{rows:?}");
+    }
+
     #[test]
     fn repeated_text_matches_once_and_keeps_images_while_replay_catches_up() {
         let mut session = super::super::test_session("repeat", "repeat", TurnStatus::Running);
