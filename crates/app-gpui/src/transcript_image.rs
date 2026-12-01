@@ -2,11 +2,11 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, rgb, size, Animation, AnimationExt, AnyElement,
+    canvas, div, img, point, prelude::*, px, rgb, size, AnyElement,
     Bounds, ClickEvent, ClipboardItem, Context, Corners, Div, Global, ObjectFit, Pixels,
     RenderImage, StyledImage, WeakEntity, Window,
 };
@@ -21,6 +21,7 @@ use crate::{
 
 const THUMBNAIL_BYTES: usize = 24 * 1024 * 1024;
 const DECODE_JOBS: usize = 2;
+const LIGHTBOX_VIEWPORT_RATIO: f32 = 0.9;
 
 #[derive(Clone)]
 struct Request {
@@ -51,14 +52,14 @@ fn same_source(left: &ImageSource, right: &ImageSource) -> bool {
 #[derive(Clone)]
 enum State {
     Pending,
-    Ready(Arc<RenderImage>),
+    Ready(Arc<RenderImage>, Instant),
     Failed,
 }
 
 impl State {
     fn bytes(&self) -> usize {
         match self {
-            Self::Ready(image) => image.as_bytes(0).map_or(0, |bytes| bytes.len()),
+            Self::Ready(image, _) => image.as_bytes(0).map_or(0, |bytes| bytes.len()),
             _ => 0,
         }
     }
@@ -175,7 +176,7 @@ impl gpui::RenderOnce for Thumbnail {
                 .child(request.image.filename());
         }
         let height = match &state {
-            Some(State::Ready(image)) => {
+            Some(State::Ready(image, _)) => {
                 let original = image.size(0);
                 let width = u32::from(original.width).max(1) as f32;
                 let height = u32::from(original.height) as f32;
@@ -192,7 +193,7 @@ impl gpui::RenderOnce for Thumbnail {
                         return None;
                     }
                     match request_image(request, root, window, cx) {
-                        Some(State::Ready(image)) => Some(Some(image)),
+                        Some(State::Ready(image, _)) => Some(Some(image)),
                         Some(State::Failed) => None,
                         _ => Some(None),
                     }
@@ -298,8 +299,11 @@ fn request_image(
             }
         });
         cx.spawn(async move |cx| {
-            let state = job.await.map_or(State::Failed, State::Ready);
+            let image = job.await;
             let _ = handle.update(cx, |_, window, cx| {
+                let state = image.map_or(State::Failed, |image| {
+                    State::Ready(image, cx.background_executor().now())
+                });
                 let cache = cx.global_mut::<Cache>();
                 cache.pending -= 1;
                 if let Some(index) = cache.entries.iter().position(|(key, _)| key == &request) {
@@ -317,7 +321,7 @@ fn request_image(
                     };
                     if let Some((_, old)) = cache.entries.remove(index) {
                         cache.bytes -= old.bytes();
-                        if let State::Ready(image) = old {
+                        if let State::Ready(image, _) = old {
                             dropped.push(image);
                         }
                     }
@@ -337,8 +341,6 @@ fn request_image(
 pub(crate) struct Lightbox {
     gallery: Gallery,
     index: usize,
-    reduced_motion: bool,
-    animation: usize,
     focus: gpui::FocusHandle,
 }
 
@@ -366,21 +368,8 @@ impl RootView {
         self.lightbox = Some(Lightbox {
             gallery,
             index,
-            reduced_motion: true,
-            animation: 0,
             focus,
         });
-        let job = cx.background_executor().spawn(async { reduced_motion() });
-        cx.spawn(async move |root, cx| {
-            let reduced = job.await;
-            let _ = root.update(cx, |root, cx| {
-                if let Some(lightbox) = &mut root.lightbox {
-                    lightbox.reduced_motion = reduced;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
         cx.notify();
     }
 
@@ -403,7 +392,6 @@ impl RootView {
         if index != lightbox.index {
             release_full(&lightbox.gallery.request(lightbox.index, true), window, cx);
             lightbox.index = index;
-            lightbox.animation += 1;
             cx.notify();
         }
     }
@@ -446,34 +434,23 @@ impl RootView {
             return None;
         }
         let theme = Theme::DARK;
+        let toolbar_height = theme::TOPBAR_H.to_pixels(window.rem_size());
+        let vertical_margin = toolbar_height * 2.;
         let request = lightbox.gallery.request(lightbox.index, true);
-        let can_act = matches!(cached(&request, cx), Some(State::Ready(_)));
-        let content: AnyElement = match cached(&request, cx) {
-            Some(State::Ready(image)) => {
+        let cached = cached(&request, cx);
+        let can_act = matches!(cached, Some(State::Ready(..)));
+        let content: AnyElement = match cached {
+            Some(State::Ready(image, ready_at)) => {
                 let view = window.viewport_size();
                 let natural = image.size(0).map(|side| u32::from(side).max(1) as f32);
-                let scale = (f32::from(view.width - px(120.)) / natural.width)
-                    .min(f32::from(view.height - px(88.)) / natural.height)
-                    .max(0.01);
+                let available_width = view.width * LIGHTBOX_VIEWPORT_RATIO;
+                let available_height = (view.height - vertical_margin)
+                    .min(view.height * LIGHTBOX_VIEWPORT_RATIO).max(px(0.));
+                let scale = (f32::from(available_width) / natural.width)
+                    .min(f32::from(available_height) / natural.height);
                 let width = px(natural.width * scale);
                 let height = px(natural.height * scale);
                 let picture = img(image).w(width).h(height).object_fit(ObjectFit::Contain);
-                let picture = if lightbox.reduced_motion || !window.is_window_active() {
-                    picture.into_any_element()
-                } else {
-                    picture
-                        .with_animation(
-                            ("image-enter", lightbox.animation),
-                            Animation::new(Duration::from_millis(180)),
-                            move |picture, t| {
-                                picture
-                                    .opacity(t)
-                                    .w(width * (0.98 + 0.02 * t))
-                                    .h(height * (0.98 + 0.02 * t))
-                            },
-                        )
-                        .into_any_element()
-                };
                 div()
                     .id("image-content")
                     .debug_selector(|| "transcript-full-image".into())
@@ -483,7 +460,7 @@ impl RootView {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child(picture)
+                    .child(ui::timed_appearance(picture, ready_at, theme::MOTION_POP, theme::MOTION_SHIFT))
                     .into_any_element()
             }
             Some(State::Failed) => div()
@@ -547,7 +524,7 @@ impl RootView {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(gpui::rgba((theme.bg[1] << 8) | 0xf2))
+                        .bg(theme.scrim())
                         .on_click(cx.listener(|root, _, window, cx| {
                             cx.stop_propagation();
                             root.close_image(window, cx);
@@ -556,10 +533,10 @@ impl RootView {
                 .child(
                     div()
                         .absolute()
-                        .top(px(52.))
-                        .bottom(px(36.))
-                        .left(px(60.))
-                        .right(px(60.))
+                        .top(toolbar_height)
+                        .bottom(toolbar_height)
+                        .left_0()
+                        .right_0()
                         .flex()
                         .justify_center()
                         .items_center()
@@ -710,7 +687,7 @@ impl RootView {
 fn release_full(request: &Request, window: &mut Window, cx: &mut gpui::App) {
     let cache = cx.default_global::<Cache>();
     if let Some(index) = cache.entries.iter().position(|(key, _)| key == request) {
-        if let Some((_, State::Ready(image))) = cache.entries.remove(index) {
+        if let Some((_, State::Ready(image, _))) = cache.entries.remove(index) {
             let _ = window.drop_image(image);
         }
     }
@@ -742,34 +719,4 @@ fn save_temporary(bytes: &[u8], format: Format) -> Option<PathBuf> {
     let path = dir.join(format!("{}.{}", uuid::Uuid::new_v4(), format.extension()));
     std::fs::write(&path, bytes).ok()?;
     Some(path)
-}
-
-fn reduced_motion() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        hisyocode_core::sys::cmd("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-            .output()
-            .is_ok_and(|result| result.stdout.starts_with(b"false"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
-        };
-        let mut enabled: i32 = 1;
-        unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                (&mut enabled as *mut i32).cast(),
-                0,
-            )
-        };
-        enabled == 0
-    }
-    #[cfg(target_os = "macos")]
-    {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-    }
 }

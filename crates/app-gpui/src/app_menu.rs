@@ -75,10 +75,10 @@ mod tests {
             let keymap = cx.key_bindings();
             let keymap = keymap.borrow();
             let keys = |action: &dyn gpui::Action| keymap.bindings_for_action(action)
-                .map(|binding| binding.keystrokes()[0].unparse()).collect::<Vec<_>>();
-            assert_eq!(keys(&Quit), ["cmd-q"]);
-            assert_eq!(keys(&Hide), ["cmd-h"]);
-            assert_eq!(keys(&HideOthers), ["alt-cmd-h"]);
+                .map(|binding| binding.keystrokes()[0].inner().clone()).collect::<Vec<_>>();
+            assert_eq!(keys(&Quit), [gpui::Keystroke::parse("cmd-q").unwrap()]);
+            assert_eq!(keys(&Hide), [gpui::Keystroke::parse("cmd-h").unwrap()]);
+            assert_eq!(keys(&HideOthers), [gpui::Keystroke::parse("alt-cmd-h").unwrap()]);
             assert!(keys(&OpenSettings).is_empty());
         });
     }
