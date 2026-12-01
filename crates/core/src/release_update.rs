@@ -10,23 +10,37 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const LATEST: &str = "https://api.github.com/repos/coil398/hisyocode/releases/latest";
+/// OS ごとに配布物がそろわない版もあるので、最新の 1 件ではなく一覧から選ぶ。
+const RELEASES: &str = "https://api.github.com/repos/coil398/hisyocode/releases?per_page=30";
 #[cfg(target_os = "macos")]
-pub const UNSUPPORTED: &str = "macOS はアプリ内で更新できません";
+pub const UNSUPPORTED: &str = "この Mac ではアプリ内で更新できません";
 #[cfg(not(target_os = "macos"))]
 pub const UNSUPPORTED: &str = "この環境はアプリ内で更新できません";
 /// 古い配布は `.txt` 付き、新しい配布は拡張子なしで公開している。
 const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
 
-/// 配布版を入れ替えられる OS と CPU か。
+/// 配布版を入れ替えられる OS と CPU か。macOS は .app から起動したときだけ。
 pub fn supported() -> bool {
-    Platform::current().is_some()
+    Platform::current().is_some_and(|platform| {
+        platform != Platform::MacOs
+            || std::env::current_exe().ok().and_then(|exe| mac_bundle(&exe)).is_some()
+    })
+}
+
+/// `…/hisyocode.app/Contents/MacOS/hisyocode` からバンドルの場所を返す。
+fn mac_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && bundle.extension()? == "app")
+        .then(|| bundle.to_path_buf())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
     Windows,
     Linux,
+    MacOs,
 }
 
 impl Platform {
@@ -34,6 +48,7 @@ impl Platform {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("windows", "x86_64") => Some(Self::Windows),
             ("linux", "x86_64") => Some(Self::Linux),
+            ("macos", "aarch64") => Some(Self::MacOs),
             _ => None,
         }
     }
@@ -42,13 +57,14 @@ impl Platform {
         match self {
             Self::Windows => "hisyocode-windows-x86_64.zip",
             Self::Linux => "hisyocode-linux-x86_64.tar.gz",
+            Self::MacOs => "hisyocode-macos-arm64.zip",
         }
     }
 
     fn binaries(self) -> [&'static str; 2] {
         match self {
             Self::Windows => ["hisyocode-server.exe", "hisyocode.exe"],
-            Self::Linux => ["hisyocode-server", "hisyocode"],
+            Self::Linux | Self::MacOs => ["hisyocode-server", "hisyocode"],
         }
     }
 }
@@ -58,6 +74,10 @@ pub struct Release {
     tag_name: String,
     pub html_url: String,
     assets: Vec<Asset>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -84,6 +104,17 @@ impl Release {
             .find_map(|name| self.asset_url(name).ok())
             .ok_or_else(|| format!("配布ファイルが見つからない（{}）", SUMS[0]))
     }
+}
+
+/// この OS の配布物と SHA-256 がそろった、いちばん新しい正式版。
+fn pick(releases: Vec<Release>, asset: &str) -> Option<Release> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter(|release| release.asset_url(asset).is_ok() && release.sums_url().is_ok())
+        .filter_map(|release| Some((Version::parse(release.tag_name.strip_prefix('v')?).ok()?, release)))
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, release)| release)
 }
 
 fn newer(current: &str, tag: &str) -> Result<bool, String> {
@@ -135,9 +166,13 @@ fn get(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String>
 
 pub fn check() -> Result<Option<Release>, String> {
     let platform = Platform::current().ok_or(UNSUPPORTED)?;
-    let release: Release =
-        serde_json::from_slice(&get(&client()?, LATEST)?).map_err(|e| e.to_string())?;
+    let releases: Vec<Release> =
+        serde_json::from_slice(&get(&client()?, RELEASES)?).map_err(|e| e.to_string())?;
     let current = env!("CARGO_PKG_VERSION");
+    let Some(release) = pick(releases, platform.asset()) else {
+        crate::dlog::kv("release_update.check", &[("current", current), ("latest", "none"), ("available", "no")]);
+        return Ok(None);
+    };
     let available = newer(current, &release.tag_name)?;
     crate::dlog::kv(
         "release_update.check",
@@ -210,6 +245,10 @@ fn apply(
 ) -> Result<(), String> {
     progress(Progress::Verifying);
     verify(&bytes, sums, platform.asset())?;
+    #[cfg(target_os = "macos")]
+    if platform == Platform::MacOs {
+        return apply_bundle(exe, bytes, progress, restart);
+    }
     let install_dir = exe.parent().ok_or("インストール先が見つからない")?;
     // 同じファイルシステム上で rename できるよう、入れ替え先の隣に展開する。
     let staged = tempfile::Builder::new()
@@ -226,6 +265,60 @@ fn apply(
             .map_err(|e| io::Error::other(format!("展開先を削除できない（{e}）")))?;
         restart(exe)
     })
+}
+
+/// macOS は .app をまるごと入れ替える。展開は ditto に任せ、実行権限と属性を保つ。
+#[cfg(target_os = "macos")]
+fn apply_bundle(
+    exe: &Path,
+    bytes: Vec<u8>,
+    mut progress: impl FnMut(Progress),
+    restart: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let bundle = mac_bundle(exe).ok_or("アプリ（.app）から起動していない")?;
+    let parent = bundle.parent().ok_or("インストール先が見つからない")?;
+    let staged = tempfile::Builder::new()
+        .prefix(".hisyocode-update-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("インストール先に書き込めない（{e}）"))?;
+    progress(Progress::Extracting);
+    let archive = staged.path().join("update.zip");
+    let unpacked = staged.path().join("app");
+    fs::write(&archive, bytes).map_err(|e| format!("展開できない（{e}）"))?;
+    let status = crate::sys::cmd("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&archive)
+        .arg(&unpacked)
+        .status()
+        .map_err(|e| format!("展開できない（{e}）"))?;
+    if !status.success() {
+        return Err(format!("展開できない（ditto {status}）"));
+    }
+    let app = unpacked.join("hisyocode.app");
+    for name in Platform::MacOs.binaries() {
+        let path = app.join("Contents/MacOS").join(name);
+        if path.metadata().is_ok_and(|meta| meta.len() == 0) || !path.is_file() {
+            return Err(format!("配布ファイルが見つからない（{name}）"));
+        }
+    }
+    progress(Progress::Installing);
+    let backup = backup_path(&bundle);
+    if backup.exists() && fs::remove_dir_all(&backup).is_err() {
+        return Err(format!("前の更新のバックアップを確認（{}）", backup.display()));
+    }
+    fs::rename(&bundle, &backup).map_err(|e| format!("更新に失敗（{e}）"))?;
+    let result = fs::rename(&app, &bundle)
+        .and_then(|()| staged.close().map_err(|e| io::Error::other(format!("展開先を削除できない（{e}）"))))
+        .and_then(|()| restart(exe));
+    if let Err(error) = result {
+        let restored = (!bundle.exists() || fs::remove_dir_all(&bundle).is_ok()) && fs::rename(&backup, &bundle).is_ok();
+        return Err(if restored {
+            format!("更新に失敗（{error}）")
+        } else {
+            format!("更新に失敗（{error}）。復元できないファイル {}", backup.display())
+        });
+    }
+    Ok(())
 }
 
 fn extract(platform: Platform, bytes: Vec<u8>, dir: &Path) -> io::Result<()> {
@@ -346,7 +439,7 @@ fn replace(
             if dest.try_exists()? {
                 match platform {
                     Platform::Windows => fs::rename(dest, &backup)?,
-                    Platform::Linux => fs::hard_link(dest, &backup)?,
+                    Platform::Linux | Platform::MacOs => fs::hard_link(dest, &backup)?,
                 }
                 backups.push((dest, Some(backup), false));
             } else {
@@ -455,6 +548,13 @@ pub fn cleanup_backups() {
     let (Some(platform), Ok(exe)) = (Platform::current(), std::env::current_exe()) else {
         return;
     };
+    if let Some(backup) = (platform == Platform::MacOs).then(|| mac_bundle(&exe)).flatten().map(|bundle| backup_path(&bundle)) {
+        if let Err(error) = fs::remove_dir_all(backup) {
+            if error.kind() != io::ErrorKind::NotFound {
+                crate::dlog::err("release_update.cleanup", &error.to_string());
+            }
+        }
+    }
     let Some(dir) = exe.parent() else { return };
     let [server, _] = platform.binaries();
     for dest in [dir.join(server), exe] {
@@ -479,11 +579,104 @@ mod tests {
             tag_name: "v1.0.0".into(),
             html_url: String::new(),
             assets: vec![Asset { name: name.into(), browser_download_url: format!("https://example.com/{name}") }],
+            draft: false,
+            prerelease: false,
         };
         for name in SUMS {
             assert_eq!(release(name).sums_url().unwrap(), format!("https://example.com/{name}"));
         }
         assert!(release("other").sums_url().is_err());
+    }
+
+    #[test]
+    fn picks_the_newest_release_with_this_platforms_files() {
+        let release = |tag: &str, names: &[&str], prerelease| Release {
+            tag_name: tag.into(),
+            html_url: String::new(),
+            assets: names.iter().map(|name| Asset { name: (*name).into(), browser_download_url: String::new() }).collect(),
+            draft: false,
+            prerelease,
+        };
+        let all = [Platform::Windows.asset(), Platform::Linux.asset(), "SHA256SUMS"];
+        let releases = vec![
+            release("v0.9.12", &[Platform::MacOs.asset(), "SHA256SUMS"], true),
+            release("v0.9.11", &[Platform::MacOs.asset(), "SHA256SUMS"], false),
+            release("v0.9.10", &[Platform::MacOs.asset()], false),
+            release("v0.9.9", &all, false),
+        ];
+        assert_eq!(pick(releases.clone(), Platform::MacOs.asset()).unwrap().version(), "0.9.11");
+        assert_eq!(pick(releases.clone(), Platform::Linux.asset()).unwrap().version(), "0.9.9");
+        assert!(pick(releases[..3].to_vec(), Platform::Windows.asset()).is_none());
+    }
+
+    #[test]
+    fn finds_the_app_bundle_from_its_executable() {
+        assert_eq!(
+            mac_bundle(Path::new("/Applications/hisyocode.app/Contents/MacOS/hisyocode")),
+            Some(PathBuf::from("/Applications/hisyocode.app"))
+        );
+        assert_eq!(mac_bundle(Path::new("/repo/target/release/hisyocode")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_fixture(contents: &[u8]) -> (tempfile::TempDir, PathBuf, Vec<u8>, String) {
+        let root = tempfile::tempdir().unwrap();
+        let write_bundle = |bundle: &Path, body: &[u8]| {
+            let macos = bundle.join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            for name in Platform::MacOs.binaries() {
+                fs::write(macos.join(name), body).unwrap();
+            }
+        };
+        let install = root.path().join("Applications/hisyocode.app");
+        write_bundle(&install, b"old executable");
+        let built = root.path().join("dist/hisyocode.app");
+        write_bundle(&built, contents);
+        let zip = root.path().join("dist").join(Platform::MacOs.asset());
+        assert!(crate::sys::cmd("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"]).arg(&built).arg(&zip)
+            .status().unwrap().success());
+        let bytes = fs::read(zip).unwrap();
+        let sums = format!("{:x}  {}\n", Sha256::digest(&bytes), Platform::MacOs.asset());
+        (root, install.join("Contents/MacOS/hisyocode"), bytes, sums)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_update_replaces_the_bundle_and_restarts_the_same_path() {
+        let (_root, exe, bytes, sums) = mac_fixture(b"new executable");
+        let mut phases = Vec::new();
+        let mut restarted = None;
+        apply(Platform::MacOs, &exe, bytes, &sums, |phase| phases.push(phase), |path| {
+            restarted = Some(path.to_owned());
+            Ok(())
+        }).unwrap();
+        assert_eq!(restarted.as_deref(), Some(exe.as_path()));
+        assert_eq!(phases, [Progress::Verifying, Progress::Extracting, Progress::Installing]);
+        let bundle = mac_bundle(&exe).unwrap();
+        for name in Platform::MacOs.binaries() {
+            assert_eq!(fs::read(bundle.join("Contents/MacOS").join(name)).unwrap(), b"new executable");
+        }
+        assert!(backup_path(&bundle).is_dir());
+        let leftovers = fs::read_dir(bundle.parent().unwrap()).unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".hisyocode-update-"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_update_restores_the_old_bundle_when_restart_fails() {
+        let (_root, exe, bytes, sums) = mac_fixture(b"new executable");
+        let error = apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| Err(io::Error::other("no exec"))).unwrap_err();
+        assert!(error.contains("no exec"), "{error}");
+        assert_eq!(fs::read(&exe).unwrap(), b"old executable");
+        assert!(!backup_path(&mac_bundle(&exe).unwrap()).exists());
+
+        let (_root, exe, bytes, sums) = mac_fixture(b"");
+        assert!(apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"old executable");
     }
 
     #[test]
@@ -499,6 +692,7 @@ mod tests {
     fn selects_the_platform_asset() {
         assert_eq!(Platform::Linux.asset(), "hisyocode-linux-x86_64.tar.gz");
         assert_eq!(Platform::Windows.asset(), "hisyocode-windows-x86_64.zip");
+        assert_eq!(Platform::MacOs.asset(), "hisyocode-macos-arm64.zip");
     }
 
     #[test]

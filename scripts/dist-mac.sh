@@ -38,6 +38,9 @@ out="$dist/hisyocode.app"
 version=$(cargo pkgid -p hisyocode)
 version=${version##*[@#]}
 printf 'dist_mac.start version=%s arch=%s output=%s\n' "$version" "$(uname -m)" "$out" >&2
+# 手元のパスを実行ファイルに残さない。
+root=$PWD
+export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$HOME/.cargo/registry/src=cargo --remap-path-prefix=$HOME/.rustup=rustup --remap-path-prefix=$root=hisyocode"
 cargo build --release -p hisyocode -p hisyocode-server --target-dir "$dist"
 
 stage=$(mktemp -d "$dist/mac.XXXXXXXX")
@@ -74,4 +77,8 @@ EOF
 
 rm -rf "$out"
 mv "$stage/hisyocode.app" "$out"
-printf 'dist_mac.done output=%s elapsed_s=%s\n' "$out" "$SECONDS" >&2
+# アプリ内更新が落とす配布物。.app ごと固め、実行権限と属性を保つ。
+zip="$dist/hisyocode-macos-arm64.zip"
+rm -f "$zip"
+ditto -c -k --keepParent "$out" "$zip"
+printf 'dist_mac.done output=%s zip=%s elapsed_s=%s\n' "$out" "$zip" "$SECONDS" >&2
