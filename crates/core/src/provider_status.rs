@@ -204,22 +204,27 @@ fn parse_agy_models(output: &str, success: bool) -> (AuthState, &'static str) {
     (AuthState::Unknown, "ログイン状態は不明")
 }
 
+fn claude_account_auth(success: bool, stdout: &str, uses_token: bool) -> AuthState {
+    match serde_json::from_str::<serde_json::Value>(stdout) {
+        Ok(value) if success && value["loggedIn"] == true => {
+            let expected = if uses_token { "oauth_token" } else { "claude.ai" };
+            if value["authMethod"] == expected && value["apiProvider"] == "firstParty" {
+                AuthState::Authenticated
+            } else {
+                AuthState::Unauthenticated
+            }
+        }
+        Ok(value) if value["loggedIn"] == false => AuthState::Unauthenticated,
+        _ => AuthState::Unknown,
+    }
+}
+
 pub fn account_status(provider: &str, place: &Location, profile: &ProfilePaths) -> AuthState {
     let started = Instant::now();
     let auth = provider_login::account_launch(provider, place, profile, AccountAction::Status)
         .ok().and_then(run_account)
         .map_or(AuthState::Unknown, |result| match provider {
-            "claude" => match serde_json::from_str::<serde_json::Value>(&result.stdout) {
-                Ok(value) if result.success && value["loggedIn"] == true => {
-                    if value["authMethod"] == "claude.ai" && value["apiProvider"] == "firstParty" {
-                        AuthState::Authenticated
-                    } else {
-                        AuthState::Unauthenticated
-                    }
-                }
-                Ok(value) if value["loggedIn"] == false => AuthState::Unauthenticated,
-                _ => AuthState::Unknown,
-            },
+            "claude" => claude_account_auth(result.success, &result.stdout, profile.uses_token()),
             "codex" => {
                 let raw = format!("{}{}", result.stdout, result.stderr);
                 match parse_auth(ProviderLogin::Codex, &raw, result.success) {
@@ -423,6 +428,23 @@ pub fn parse_auth(kind: ProviderLogin, raw: &str, success: bool) -> AuthState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_account_auth_requires_the_selected_first_party_auth_method() {
+        use super::{AuthState, claude_account_auth};
+        let status = |method, provider, logged_in| {
+            serde_json::json!({"authMethod": method, "apiProvider": provider, "loggedIn": logged_in}).to_string()
+        };
+        let token = status("oauth_token", "firstParty", true);
+        let browser = status("claude.ai", "firstParty", true);
+        assert_eq!(claude_account_auth(true, &token, true), AuthState::Authenticated);
+        assert_eq!(claude_account_auth(true, &browser, false), AuthState::Authenticated);
+        assert_eq!(claude_account_auth(true, &token, false), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &browser, true), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &status("oauth_token", "gateway", true), true), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(true, &status("oauth_token", "firstParty", false), true), AuthState::Unauthenticated);
+        assert_eq!(claude_account_auth(false, &token, true), AuthState::Unknown);
+    }
+
     use super::*;
 
     #[test]
