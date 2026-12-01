@@ -1314,7 +1314,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             }));
     }
 
-    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_8 - SP_6;
+    let available = px(viewport_width) - theme::SETTINGS_NAV_W - SP_6 - SP_6;
     let content_width = available.max(Pixels::ZERO).min(WIDE_W);
     let mut content = div()
         .id("settings-scroll")
@@ -1325,8 +1325,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(settings.scroll())
-        .pl(SP_8)
-        .pr(SP_6)
+        .px(SP_6)
         .pb(SP_6);
     let mut row_index = 0;
     for group in page.groups() {
@@ -1343,6 +1342,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
             let divider = rows.peek().is_some();
             content = content.child(
                 div()
+        .items_center()
                     .w(content_width)
                     .min_w_0()
                     .flex_shrink_0()
