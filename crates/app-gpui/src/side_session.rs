@@ -12,6 +12,10 @@ use super::*;
 const PANEL_W: f32 = 420.;
 const PANEL_MAX_H: f32 = 600.;
 const LAUNCHER: f32 = 44.;
+/// 一度に添える会話の上限。新しい発言から数える。
+const WATCH_BUDGET: usize = 24 * 1024;
+const CONTEXT_OPEN: &str = "<hisyocode-session-context";
+const CONTEXT_CLOSE: &str = "</hisyocode-session-context>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SideMenu {
@@ -41,6 +45,8 @@ pub(crate) struct SideSession {
     error: Option<String>,
     scroll: gpui::ScrollHandle,
     menu: Option<SideMenu>,
+    /// このサイドスレッドへ添え終えた会話。(会話, 終わったターンの発言数)
+    shared: Option<(ThreadKey, usize)>,
 }
 
 impl SideSession {
@@ -67,7 +73,72 @@ impl SideSession {
         self.starting = false;
         self.error = None;
         self.menu = None;
+        self.shared = None;
     }
+}
+
+/// 添えた会話を表示から外し、どの会話を添えたかだけ返す。
+fn split_context(text: &str) -> (Option<String>, &str) {
+    let Some(rest) = text.strip_prefix(CONTEXT_OPEN) else { return (None, text) };
+    let Some(end) = rest.find(CONTEXT_CLOSE) else { return (None, text) };
+    let title = rest.split_once('>').map(|(attrs, _)| attrs)
+        .and_then(|attrs| attrs.split_once("title=\"")).and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(title, _)| title.replace("&quot;", "\""))
+        .unwrap_or_default();
+    (Some(title), rest[end + CONTEXT_CLOSE.len()..].trim_start())
+}
+
+/// 発言だけを古い順に並べる。2 つ目は終わったターンに入っている発言の数。
+fn session_messages(session: &Session) -> (Vec<(&'static str, String)>, usize) {
+    let mut messages = Vec::new();
+    let mut settled = 0;
+    for turn in &session.turns {
+        for item in &turn.items {
+            match item {
+                TurnItem::UserMessage { text } if !text.trim().is_empty() => messages.push(("ユーザー", text.clone())),
+                TurnItem::AssistantMessage { text } if !text.trim().is_empty() => messages.push(("エージェント", text.clone())),
+                _ => {}
+            }
+        }
+        if !matches!(turn.status, TurnStatus::Running | TurnStatus::WaitingApproval) {
+            settled = messages.len();
+        }
+    }
+    (messages, settled)
+}
+
+/// まだ添えていない発言を、新しい方から予算に収まるだけ選んで文にする。
+fn context_block(title: &str, cwd: Option<&std::path::Path>, messages: &[(&'static str, String)], continued: bool) -> String {
+    let mut picked = Vec::new();
+    let mut bytes = 0;
+    for (role, text) in messages.iter().rev() {
+        let size = role.len() + text.len() + 4;
+        if bytes + size > WATCH_BUDGET && !picked.is_empty() { break; }
+        let text = if size > WATCH_BUDGET {
+            let mut start = text.len().saturating_sub(WATCH_BUDGET - role.len() - 8);
+            while !text.is_char_boundary(start) { start += 1; }
+            format!("…{}", &text[start..])
+        } else { text.clone() };
+        bytes += size.min(WATCH_BUDGET);
+        picked.push((role, text));
+    }
+    let skipped = picked.len() < messages.len();
+    picked.reverse();
+    let mut out = format!("{CONTEXT_OPEN} title=\"{}\">\n", title.replace('"', "&quot;"));
+    out.push_str(if continued {
+        "ユーザーが今開いているセッションの続きです。前に渡した会話のあとに増えた発言だけを載せています。\n"
+    } else {
+        "ユーザーが今開いているセッションの会話です。質問はこの会話を前提にしています。あなたはこのセッションの当事者ではなく、横から見ている立場で答えてください。\n"
+    });
+    out.push_str(&format!("セッション名: {title}\n"));
+    if let Some(cwd) = cwd { out.push_str(&format!("作業フォルダ: {}\n", cwd.display())); }
+    if skipped { out.push_str("（長いので古い発言は省いています）\n"); }
+    for (role, text) in picked {
+        out.push_str(&format!("\n{role}:\n{text}\n"));
+    }
+    out.push_str(CONTEXT_CLOSE);
+    out.push_str("\n\n");
+    out
 }
 
 fn quoted(text: &str) -> String {
@@ -119,6 +190,33 @@ impl RootView {
         self.fill.prefs.side.provider = self.side.provider.clone();
         self.save_side_prefs();
         self.focus = Focus::Side;
+    }
+
+    pub(crate) fn toggle_side_watch(&mut self) {
+        self.fill.prefs.side.watch = !self.fill.prefs.side.watch;
+        self.save_side_prefs();
+        self.focus = Focus::Side;
+    }
+
+    /// サイドに見せる、メインで開いている会話。サイド自身のスレッドは除く。
+    fn side_watched_key(&self) -> Option<ThreadKey> {
+        let key = self.displayed_key()?;
+        (self.side.key.as_ref() != Some(&key) && self.sidebar_session(&key).is_some()).then_some(key)
+    }
+
+    /// 送る文の頭に添える会話。添えた分は返り値の 2 つ目で覚える。
+    fn side_watch_context(&self) -> Option<(String, (ThreadKey, usize))> {
+        if !self.fill.prefs.side.watch { return None; }
+        let key = self.side_watched_key()?;
+        let summary = self.sidebar_session(&key)?;
+        let full = self.owned_history_for(summary);
+        let session = full.as_ref().unwrap_or(summary);
+        let (messages, settled) = session_messages(session);
+        let already = self.side.shared.as_ref().filter(|(shared, _)| shared == &key).map(|(_, count)| *count);
+        let fresh = &messages[already.unwrap_or(0).min(messages.len())..];
+        if fresh.is_empty() { return None; }
+        let block = context_block(self.presented_title(session), session.cwd.as_deref(), fresh, already.is_some());
+        Some((block, (key, settled)))
     }
 
     pub(crate) fn new_side_session(&mut self) {
@@ -291,6 +389,13 @@ impl RootView {
         if text.is_empty() {
             return Ok(());
         }
+        let context = self.side_watch_context();
+        let typed = text.clone();
+        let text = match &context {
+            Some((block, _)) => format!("{block}{text}"),
+            None => text,
+        };
+        if let Some((_, shared)) = context { self.side.shared = Some(shared); }
         let client = self.live.client();
         if let Some(thread) = self.side.thread.clone() {
             let options = self.side.key.as_ref().map(|key| self.thread_turn_options(key)).unwrap_or_default();
@@ -300,7 +405,8 @@ impl RootView {
                 let sent = LivePanel::send_input_with_options(client.as_ref(), &thread, &text, &[], &options);
                 Ok(Box::new(move |root| {
                     if let Err(error) = sent {
-                        if root.side.draft.is_empty() { root.side.draft = text; }
+                        root.side.shared = None;
+                        if root.side.draft.is_empty() { root.side.draft = typed; }
                         root.side.error = Some(error);
                     }
                     Ok(())
@@ -312,7 +418,7 @@ impl RootView {
         self.side.draft.clear();
         self.side.error = None;
         self.side.starting = true;
-        let pending = text.clone();
+        let pending = typed;
         let job = move || -> Result<RemoteCompletion, String> {
             let started = client.start(&provider, params.clone()).and_then(|thread| {
                 LivePanel::send_input(client.as_ref(), &thread, &text, &[]).map(|()| thread)
@@ -333,6 +439,7 @@ impl RootView {
                         root.refresh_provisional_owned();
                     }
                     Err(error) => {
+                        root.side.shared = None;
                         if root.side.draft.is_empty() { root.side.draft = pending; }
                         root.side.error = Some(error);
                     }
@@ -496,10 +603,34 @@ impl RootView {
             .child(header)
             .child(chips)
             .child(controls)
+            .child(self.render_side_watch(theme, cx))
             .child(div().id("side-session-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.side.scroll)
                 .px(crate::theme::SP_3).py(crate::theme::SP_2)
                 .child(self.render_side_transcript(theme, cx)))
             .child(input)
+    }
+
+    fn render_side_watch(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let on = self.fill.prefs.side.watch;
+        let title = self.side_watched_key().and_then(|key| self.sidebar_session(&key))
+            .map(|session| self.presented_title(session).to_owned());
+        let detail = match (&title, on) {
+            (Some(title), _) => title.clone(),
+            (None, true) => "開いているセッションがありません".into(),
+            (None, false) => String::new(),
+        };
+        div().id("side-session-watch").debug_selector(|| "side-session-watch".into())
+            .flex().items_center().gap(crate::theme::SP_2).px(crate::theme::SP_3).pb(crate::theme::SP_2)
+            .cursor_pointer()
+            .child(crate::ui::toggle_switch("side-watch-switch", "開いているセッションを見る", on, theme))
+            .child(crate::theme::single_line("開いているセッションを見る").flex_shrink_0().text_size(crate::theme::TEXT_XS))
+            .child(crate::theme::single_line(detail).flex_1().min_w_0()
+                .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1])))
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.toggle_side_watch();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+            }))
     }
 
     fn render_side_controls(&self, theme: Theme, cx: &mut Context<Self>) -> gpui::Div {
@@ -647,9 +778,15 @@ impl RootView {
             for item in &turn.items {
                 match item {
                     TurnItem::UserMessage { text } => {
+                        let (watched, text) = split_context(text);
+                        if let Some(title) = watched {
+                            let label = if title.is_empty() { "開いているセッションを添えました".to_owned() }
+                                else { format!("「{title}」を添えました") };
+                            column = column.child(div().flex().justify_end().child(note(label)));
+                        }
                         column = column.child(div().flex().justify_end().child(
                             div().max_w(px(PANEL_W * 0.8)).px(crate::theme::SP_2_5).py(crate::theme::SP_1_5)
-                                .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text.clone())));
+                                .rounded(crate::theme::R_MD).bg(rgb(theme.bg[2])).child(text.to_owned())));
                     }
                     TurnItem::AssistantMessage { text } => {
                         if tools > 0 {
@@ -815,6 +952,65 @@ mod tests {
         root.side.provider = None;
         root.open_side_session();
         assert_eq!(root.side.provider, Some(provider));
+    }
+
+    fn last_side_prompt(root: &mut RootView, needle: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            root.drive_side_session();
+            let found = root.side.session.as_ref().and_then(|session| session.turns.iter()
+                .flat_map(|turn| &turn.items)
+                .filter_map(|item| match item { TurnItem::UserMessage { text } if text.contains(needle) => Some(text.clone()), _ => None })
+                .last());
+            if let Some(text) = found { return text; }
+            assert!(std::time::Instant::now() < deadline, "side prompt never arrived: {needle}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn watching_attaches_the_open_session_once_and_then_only_new_messages() {
+        let mut row = super::super::tests::session("watched", "設定の相談", TurnStatus::Completed);
+        row.turns[0].items = vec![
+            TurnItem::UserMessage { text: "ポートを変えたい".into() },
+            TurnItem::AssistantMessage { text: "config.toml の port を 8080 にしてください".into() },
+        ];
+        let mut root = RootView::with_sessions(vec![row]);
+        root.live = LivePanel::fake(hisyocode_core::agent::FakeScript::new("side-native"));
+        root.live.refresh();
+        root.list.select(0);
+        root.open_side_session();
+        root.toggle_side_watch();
+        assert!(root.fill.prefs.side.watch);
+
+        root.side.draft = "これあってる？".into();
+        root.send_side_session().unwrap();
+        let first = last_side_prompt(&mut root, "これあってる？");
+        assert!(first.contains("port を 8080"), "{first}");
+        assert!(first.contains("設定の相談"), "{first}");
+        let (title, shown) = split_context(&first);
+        assert_eq!(title.as_deref(), Some("設定の相談"));
+        assert_eq!(shown, "これあってる？");
+
+        assert!(root.side_watch_context().is_none(), "nothing new to attach");
+
+        let key = root.displayed_key().unwrap();
+        let index = root.list.index_of(&key).unwrap();
+        root.list.sessions[index].turns[0].items.push(TurnItem::AssistantMessage { text: "再起動も必要です".into() });
+        let (block, _) = root.side_watch_context().expect("new message attached");
+        assert!(block.contains("再起動も必要です"), "{block}");
+        assert!(!block.contains("port を 8080"), "{block}");
+        assert!(block.contains("増えた発言だけ"), "{block}");
+    }
+
+    #[test]
+    fn context_block_keeps_the_newest_messages_within_budget() {
+        let big = "あ".repeat(WATCH_BUDGET);
+        let messages = vec![("ユーザー", "最初の質問".to_owned()), ("エージェント", big), ("ユーザー", "最新".to_owned())];
+        let block = context_block("t", None, &messages, false);
+        assert!(block.contains("最新"));
+        assert!(!block.contains("最初の質問"));
+        assert!(block.contains("古い発言は省いています"));
     }
 
     #[gpui::test]

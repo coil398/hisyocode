@@ -31,6 +31,9 @@ pub struct SideChoice {
     pub provider: Option<crate::agent::ProviderId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, SideProviderChoice>,
+    /// 開いているセッションの会話をサイドセッションへ添える。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +597,7 @@ mod tests {
             effort: Some("high".into()),
             permission: Some(crate::session::PermissionMode::Auto),
         });
+        prefs.side.watch = true;
         save(&home, &prefs).unwrap();
         assert_eq!(load(&home).side, prefs.side);
         let _ = fs::remove_dir_all(home);
