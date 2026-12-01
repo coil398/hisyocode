@@ -829,7 +829,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resume_guard_refuses_to_spawn_a_duplicate_for_a_discovered_session() {
+    fn resume_still_starts_when_another_owner_holds_the_session() {
         let dir = tempfile::tempdir().unwrap();
         let starts = dir.path().join("starts");
         let id = uuid::Uuid::new_v4().to_string();
@@ -852,16 +852,20 @@ mod tests {
             ProcLine::Line("ready".into()));
         first.bind_session(&id).unwrap();
         let resume = StartParams { resume_native_id: Some(id), ..params };
-        let duplicate = ChildProc::spawn_for(&spec, "lease-test", &resume);
-        assert!(matches!(duplicate, Err(AgentError::Rejected { .. })));
+        // 送信は止めない。先に持っていた側のプロセスにも触らない。
+        let second = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
+        assert_eq!(second.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
+            ProcLine::Line("ready".into()));
         assert!(first.is_alive());
-        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\n");
+        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "started\nstarted\n");
 
+        // 両方が抜けたら、次の起動はふつうに持ち主になる。
         first.stop(Duration::ZERO).unwrap();
+        drop(second);
         let next = ChildProc::spawn_for(&spec, "lease-test", &resume).unwrap();
         assert_eq!(next.take_lines().unwrap().recv_timeout(Duration::from_secs(5)).unwrap(),
             ProcLine::Line("ready".into()));
-        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\n");
+        assert_eq!(std::fs::read_to_string(starts).unwrap(), "started\nstarted\nstarted\n");
     }
 
     #[cfg(unix)]
