@@ -1458,7 +1458,7 @@ fn turn(
                 (if *tool { "toolImages" } else { "images" }, String::new(), None)
             }
             TurnItem::Notice { text } if web && text == "送信前に圧縮" => {
-                let label = if turn.status.is_active() { "" } else { "圧縮した" };
+                let label = if turn.status.is_active() { "" } else { "圧縮しました" };
                 ("notice", label.into(), None)
             }
             TurnItem::Notice { text } => ("notice", text.clone(), None),

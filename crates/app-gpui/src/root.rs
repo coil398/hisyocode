@@ -743,7 +743,7 @@ impl RootView {
     ) -> Result<(TerminalBackend, Option<TerminalStarted>), String> {
         let mut terminal = Terminal::new(key.clone(), launch.cwd.clone());
         terminal.start_command(&key, &launch, remove_env)?;
-        let note = announce.then(|| format!("{label} を起動した"));
+        let note = announce.then(|| format!("{label} を起動しました"));
         Ok((TerminalBackend::Login(terminal), Some(TerminalStarted::Login { key, note, git })))
     }
 
@@ -3199,7 +3199,7 @@ impl RootView {
         let mention = hisyocode_core::thread_ref::format_mention(&key.0);
         self.last_copied = Some(key.0.clone());
         self.fill.clipboard = Some(mention);
-        self.fill.note("スレッド参照をコピーした");
+        self.fill.note("スレッド参照をコピーしました");
         Ok(())
     }
 
@@ -3439,7 +3439,7 @@ impl RootView {
                     root.thread_errors.remove(key);
                 }
                 root.finish_remote_composer(selected, &draft, &attachments, open_new)?;
-                if compact { root.last_compact = Some("圧縮した".into()); }
+                if compact { root.last_compact = Some("圧縮しました".into()); }
                 if let Some(error) = compact_error {
                     root.fill.note(error);
                 }
@@ -4949,7 +4949,7 @@ impl RootView {
         let cwd = self.require_cwd()?;
         let url = self.palette_query();
         self.manual_command("git.publish", move || hisyocode_core::git_ops::publish(&cwd, &url), |root, out| {
-            root.report_repo(if out.is_empty() { "公開した".into() } else { out });
+            root.report_repo(if out.is_empty() { "公開しました".into() } else { out });
             root.palette.close();
             Ok(())
         })
@@ -5589,7 +5589,7 @@ impl RootView {
                 root.list.set_detail(detail);
             }
             restored.map_err(|error| format!("会話は巻き戻した。ファイルを戻せない: {error}"))?;
-            let message = if edit_turn.is_some() { "この発言から巻き戻した" } else { "最後のターンを巻き戻した" };
+            let message = if edit_turn.is_some() { "この発言から巻き戻しました" } else { "最後のターンを巻き戻しました" };
             root.last_rollback = Some(message.into());
             root.fill.note(message);
             root.palette.close();
@@ -5606,7 +5606,7 @@ impl RootView {
             let thread = thread.clone();
             return self.queue_thread_remote(self.displayed_key(), move || {
                 agent.compact(&thread)?;
-                Ok(Box::new(|root| { root.last_compact = Some("圧縮した".into()); root.palette.close(); Ok(()) }))
+                Ok(Box::new(|root| { root.last_compact = Some("圧縮しました".into()); root.palette.close(); Ok(()) }))
             });
         }
         let session = self.list.selected_session().ok_or_else(|| "未選択".to_string())?;
@@ -5619,8 +5619,8 @@ impl RootView {
             if !root.desktop_services {
                 root.live.refresh();
             }
-            root.last_compact = Some("圧縮した".into());
-            root.fill.note("圧縮した");
+            root.last_compact = Some("圧縮しました".into());
+            root.fill.note("圧縮しました");
             root.palette.close();
             Ok(())
         })
@@ -5665,7 +5665,7 @@ impl RootView {
 
     fn did_auto_compact(&mut self, session_id: String) {
         self.auto_compacted.insert(session_id);
-        let text = "自動で圧縮した".to_string();
+        let text = "自動で圧縮しました".to_string();
         self.last_compact = Some(text.clone());
         self.fill.note(text);
     }
@@ -6201,7 +6201,7 @@ impl RootView {
         )?;
         self.settings.key_edit = None;
         self.settings.data_generation += 1;
-        self.fill.note("キーを変更した");
+        self.fill.note("キーを変更しました");
         Ok(())
     }
 
@@ -6225,7 +6225,7 @@ impl RootView {
     fn reset_keys(&mut self) -> Result<(), String> {
         crate::keys::reset(&hisyocode_core::sys::home_dir())?;
         self.settings.data_generation += 1;
-        self.fill.note("キー割り当てを既定に戻した");
+        self.fill.note("キー割り当てを既定に戻しました");
         self.palette.close();
         Ok(())
     }

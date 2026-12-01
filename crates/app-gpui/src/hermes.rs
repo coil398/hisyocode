@@ -1567,7 +1567,7 @@ impl RootView {
                             )
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
-                                root.fill.note("ID をコピーした");
+                                root.fill.note("ID をコピーしました");
                                 cx.notify();
                             })),
                         )

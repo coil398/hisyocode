@@ -721,7 +721,7 @@ impl AcpLive {
         match result.recv_timeout(CANCEL_TIMEOUT.saturating_sub(started.elapsed())) {
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(AgentError::Io { message: "ACP の中断処理が停止した".into() });
+                return Err(AgentError::Io { message: "ACP の中断処理が停止しました".into() });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }

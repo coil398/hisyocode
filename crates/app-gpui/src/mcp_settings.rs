@@ -206,7 +206,7 @@ fn copy(
     control_button(id, "コピー", false, theme).on_click(cx.listener(
         move |root, _: &ClickEvent, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-            root.fill.note("コピーした");
+            root.fill.note("コピーしました");
             cx.notify();
         },
     ))

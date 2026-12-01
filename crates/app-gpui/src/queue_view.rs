@@ -161,7 +161,7 @@ impl RootView {
                     .find(|item| item.id == id.as_ref())
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(item.text.clone()));
-                    root.fill.note("コピーした");
+                    root.fill.note("コピーしました");
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -360,7 +360,7 @@ mod tests {
             );
         });
         view.read_with(cx, |root, _| {
-            assert_eq!(root.fill.status.as_deref(), Some("コピーした"));
+            assert_eq!(root.fill.status.as_deref(), Some("コピーしました"));
         });
     }
 

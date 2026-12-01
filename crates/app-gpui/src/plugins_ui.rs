@@ -466,7 +466,7 @@ impl RootView {
             self.plugins.page_editing = None;
         }
         self.plugins.settings_editing = None;
-        self.fill.note("保存した");
+        self.fill.note("保存しました");
         Ok(())
     }
 
@@ -490,7 +490,7 @@ impl RootView {
             self.plugins.page_editing = None;
         }
         self.plugins.settings_editing = None;
-        self.fill.note("既定に戻した");
+        self.fill.note("既定に戻しました");
         Ok(())
     }
 
@@ -633,12 +633,12 @@ impl RootView {
                     .descriptor(id)
                     .map(|desc| desc.name.as_str())
                     .unwrap_or("Web");
-                self.fill.note(format!("{plugin_name} の入力欄に追加した"));
+                self.fill.note(format!("{plugin_name} の入力欄に追加しました"));
                 return;
             }
-            WebInsertOutcome::NoInput => ("no_input", "入力欄が見つからないためコピーした"),
-            WebInsertOutcome::TimedOut => ("timeout", "リンクをコピーした"),
-            WebInsertOutcome::Failed => ("failed", "リンクをコピーした"),
+            WebInsertOutcome::NoInput => ("no_input", "入力欄が見つからないためコピーしました"),
+            WebInsertOutcome::TimedOut => ("timeout", "リンクをコピーしました"),
+            WebInsertOutcome::Failed => ("failed", "リンクをコピーしました"),
         };
         hisyocode_core::dlog::kv(
             "webview.insert_fallback",
@@ -723,7 +723,7 @@ impl RootView {
         self.plugins.bookmark_title.clear();
         self.plugins.bookmark_url.clear();
         self.plugins.page_editing = None;
-        self.fill.note("追加した");
+        self.fill.note("追加しました");
         Ok(())
     }
 
@@ -757,7 +757,7 @@ impl RootView {
                 root.plugins.custom_url.clear();
                 root.plugins.settings_editing = None;
             }
-            root.fill.note("追加した");
+            root.fill.note("追加しました");
             Ok(())
         })
     }
@@ -779,7 +779,7 @@ impl RootView {
             }
             root.plugins.descriptors = descriptors;
             root.save_plugins_config()?;
-            root.fill.note("削除した");
+            root.fill.note("削除しました");
             Ok(())
         })
     }
@@ -2343,10 +2343,10 @@ mod tests {
             drop(tx);
 
             let (status, clipboard) = match reply {
-                Some(WebInsertOutcome::Inserted) => ("Muse の入力欄に追加した", "previous"),
-                Some(WebInsertOutcome::NoInput) => ("入力欄が見つからないためコピーした", LINK),
+                Some(WebInsertOutcome::Inserted) => ("Muse の入力欄に追加しました", "previous"),
+                Some(WebInsertOutcome::NoInput) => ("入力欄が見つからないためコピーしました", LINK),
                 Some(WebInsertOutcome::TimedOut | WebInsertOutcome::Failed) | None => {
-                    ("リンクをコピーした", LINK)
+                    ("リンクをコピーしました", LINK)
                 }
             };
             view.read_with(cx, |root, _| {
@@ -3213,7 +3213,7 @@ mod tests {
                 Some("https://github.com/acme/demo/issues/42")
             );
             assert!(wv.last_drop_pos("muse").is_some());
-            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
+            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加しました"));
         });
 
         let issue_bounds = cx.debug_bounds("github-issue-42").unwrap();
@@ -3261,7 +3261,7 @@ mod tests {
                 Some("https://github.com/acme/demo/issues/42")
             );
             assert!(wv.last_drop_pos("muse").is_none());
-            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加した"));
+            assert_eq!(root.fill.status.as_deref(), Some("Muse の入力欄に追加しました"));
         });
 
         view.update(cx, |root, cx| {
@@ -3286,7 +3286,7 @@ mod tests {
         view.read_with(cx, |root, _| {
             assert_eq!(
                 root.fill.status.as_deref(),
-                Some("入力欄が見つからないためコピーした")
+                Some("入力欄が見つからないためコピーしました")
             );
         });
         cx.update(|_, cx| {

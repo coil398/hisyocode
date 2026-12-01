@@ -1988,7 +1988,7 @@ fn browser_link(
             toolbar_button("browser-copy", "コピー", "URL をコピー", theme).on_click(
                 cx.listener(move |root, _: &ClickEvent, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                    root.fill.note("URL をコピーした");
+                    root.fill.note("URL をコピーしました");
                     cx.notify();
                 }),
             ),

@@ -454,7 +454,7 @@ impl RootView {
                         }
                     }
                 }
-                root.fill.note("Actions の再実行を依頼した");
+                root.fill.note("Actions の再実行を依頼しました");
                 Ok(())
             }))
         })

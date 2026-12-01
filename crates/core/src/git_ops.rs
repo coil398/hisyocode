@@ -14,7 +14,7 @@ fn git(cwd: Option<&Path>, args: &[&str]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { "git が失敗した".into() } else { err })
+        Err(if err.is_empty() { "git が失敗しました".into() } else { err })
     }
 }
 

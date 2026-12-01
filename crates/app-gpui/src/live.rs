@@ -41,7 +41,7 @@ fn wait_for_cache_compaction(
                 }
                 AgentEvent::Error { .. } => error_reported = true,
                 AgentEvent::Exited { .. } if error_reported => return Ok("exited"),
-                AgentEvent::Exited { .. } => return Err("プロバイダーが終了した".into()),
+                AgentEvent::Exited { .. } => return Err("プロバイダーが終了しました".into()),
                 _ => {}
             }
         }

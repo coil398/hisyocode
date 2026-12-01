@@ -689,7 +689,7 @@ fn append_turn_item<E: ParentElement>(
             } else {
                 body.child(div().w_full().min_w(px(0.))
                     .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                    .child("圧縮した"))
+                    .child("圧縮しました"))
             }
         }
         TurnItem::Error { class, message } => {
@@ -1435,7 +1435,7 @@ fn message_footer(
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                         hisyocode_core::scan::decode_message_entities(&copied).into_owned(),
                     ));
-                    root.fill.note("コピーした");
+                    root.fill.note("コピーしました");
                     cx.notify();
                 })))
                 .child(button("サイドセッションに渡す", format!("side-from-{turn}-{item_index}").into(), crate::ui::Icon::MessageCircle)

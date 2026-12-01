@@ -301,7 +301,7 @@ impl<'a> MarkdownView<'a> {
                 .h(theme::CONTROL_SM_H).px(theme::SP_2).gap(theme::SP_1)
                 .text_size(theme::TEXT_XS)
                 .child(crate::ui::icon(if checked { crate::ui::Icon::Check } else { crate::ui::Icon::Copy }, theme::SP_3, theme.fg[1]))
-                .child(if checked { "コピーした" } else { "コピー" })
+                .child(if checked { "コピーしました" } else { "コピー" })
                 .on_click(move |_: &ClickEvent, _, cx| {
                     let _ = entity.update(cx, |root, cx| root.copy_markdown_block(region.clone(), id, &copied, cx));
                 }));

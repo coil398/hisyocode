@@ -589,7 +589,7 @@ fn run_llm(prompt: &str) -> Result<String, String> {
         };
         match zsh(&cmd) {
             Ok(s) if !s.trim().is_empty() => return Ok(s.trim().to_string()),
-            Ok(_) => last = format!("{bin} が空を返した"),
+            Ok(_) => last = format!("{bin} が空を返しました"),
             Err(e) => last = e,
         }
     }

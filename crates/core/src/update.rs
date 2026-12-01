@@ -65,7 +65,7 @@ pub fn install() -> Result<UpdateResult, String> {
         pulled,
         local: short_sha(&now),
         remote: short_sha(&now),
-        message: if pulled { "更新した".into() } else { "すでに最新".into() },
+        message: if pulled { "更新しました".into() } else { "すでに最新".into() },
     })
 }
 

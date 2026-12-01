@@ -1343,7 +1343,7 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
         AgentEvent::Attachment { path } => TurnItem::Attachment { path: path.clone() },
         AgentEvent::Approval { request } => TurnItem::OtherTool { name: format!("承認 {}", approval_label(request)) },
         AgentEvent::ApprovalResolved { decision, .. } => TurnItem::OtherTool {
-            name: if matches!(decision, Some(ApprovalDecision::Decline)) { "承認を拒否" } else { "承認した" }.into(),
+            name: if matches!(decision, Some(ApprovalDecision::Decline)) { "拒否しました" } else { "承認しました" }.into(),
         },
         AgentEvent::TurnCompleted { outcome: TurnOutcome::Failed { message }, .. } | AgentEvent::Error { message, .. } => {
             TurnItem::Error { class: crate::scan::classify_error(message), message: message.clone() }

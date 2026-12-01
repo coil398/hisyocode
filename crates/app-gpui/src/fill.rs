@@ -267,7 +267,7 @@ impl RootView {
         } else {
             self.fill.detail_cards = Some(lines.join("\n"));
             self.fill.cards_for = self.displayed_key().map(|key| key.0);
-            self.fill.note("詳細カードを出した");
+            self.fill.note("詳細カードを出しました");
         }
         Ok(())
     }
@@ -451,7 +451,7 @@ impl RootView {
             self.fill.note("割り込み送信に切り替えた");
         } else {
             self.composer.send_mode = "queue".into();
-            self.fill.note("キューに戻した");
+            self.fill.note("キューに戻しました");
         }
         Ok(())
     }
@@ -733,7 +733,7 @@ impl RootView {
                 return Err("インスタンスがない".into());
             }
             store.save(&home()).map_err(|e| e.to_string())
-        }, |root, ()| { root.fill.note("インスタンスを消した"); Ok(()) })
+        }, |root, ()| { root.fill.note("インスタンスを消しました"); Ok(()) })
     }
 
     fn open_in_editor(&mut self) -> Result<(), String> {
@@ -772,7 +772,7 @@ impl RootView {
     fn done_job(&mut self) -> Result<(), String> {
         let id = query(self);
         self.manual_command("work.done", move || hisyocode_core::work::done(id.trim()).map(|_| ()),
-            |root, ()| { root.fill.note("ジョブを完了にした"); Ok(()) })
+            |root, ()| { root.fill.note("ジョブを完了にしました"); Ok(()) })
     }
 
     fn list_jobs(&mut self) -> Result<(), String> {
@@ -839,7 +839,7 @@ impl RootView {
     fn start_pin_drag(&mut self) -> Result<(), String> {
         let key = self.selected_key().ok_or("未選択")?;
         self.fill.pin_drag = Some(key.0);
-        self.fill.note("ピンのドラッグを開始した");
+        self.fill.note("ピンのドラッグを開始しました");
         Ok(())
     }
 
@@ -857,7 +857,7 @@ impl RootView {
         )?;
         let _ = target;
         self.fill.pin_drag = None;
-        self.fill.note("ピンをドロップした");
+        self.fill.note("ピンをドロップしました");
         Ok(())
     }
 
@@ -872,7 +872,7 @@ impl RootView {
             .spawn()
             .map_err(|e| format!("起動できない: {e}"))?;
         self.running_actions.insert((None, "voice-input".into()), child);
-        self.fill.note("音声入力を起動した");
+        self.fill.note("音声入力を起動しました");
         Ok(())
     }
 

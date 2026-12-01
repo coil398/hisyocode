@@ -312,9 +312,9 @@ impl RootView {
         };
         if let Some(link) = link {
             let (open, copy, note) = if link.is_web() {
-                ("ブラウザで開く", "URL をコピー", "URL をコピーした")
+                ("ブラウザで開く", "URL をコピー", "URL をコピーしました")
             } else {
-                ("ファイルを開く", "パスをコピー", "パスをコピーした")
+                ("ファイルを開く", "パスをコピー", "パスをコピーしました")
             };
             add(
                 "link-menu-open",
@@ -334,7 +334,7 @@ impl RootView {
                     "link-menu-copy-ref",
                     format!("{reference} をコピー"),
                     true,
-                    MenuAction::CopyLink(reference.clone(), format!("{reference} をコピーした")),
+                    MenuAction::CopyLink(reference.clone(), format!("{reference} をコピーしました")),
                 );
             }
             add(

@@ -393,7 +393,7 @@ fn run(program: &str, args: &[&str]) -> Result<(), String> {
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() {
-            format!("{program} に失敗した")
+            format!("{program} に失敗しました")
         } else {
             err
         })

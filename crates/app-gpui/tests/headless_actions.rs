@@ -844,12 +844,12 @@ fn refuses_rollback_without_official_method_and_auto_compacts_when_enabled(
         assert!(model.resolved_features().auto_compact);
         // refresh is throttled and desktop services are off; call the hook via compact path
         model.maybe_auto_compact();
-        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮した"));
+        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮しました"));
         assert!(model.auto_compacted.contains(&thread_id));
         model.maybe_auto_compact();
-        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮した"));
+        assert_eq!(model.last_compact.as_deref(), Some("自動で圧縮しました"));
         model.dispatch("thread.compact").unwrap();
-        assert_eq!(model.last_compact.as_deref(), Some("圧縮した"));
+        assert_eq!(model.last_compact.as_deref(), Some("圧縮しました"));
     });
     let _ = home;
 }
@@ -1517,12 +1517,12 @@ esac"#,
 
         // 24 音声入力
         model.dispatch("voice.start").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("音声入力を起動した"));
+        assert_eq!(model.fill.status.as_deref(), Some("音声入力を起動しました"));
 
         // 42 Git ホストのログイン: 公式 CLI の引数だけ
         model.palette.query = "github".into();
         model.dispatch("git.login").unwrap();
-        assert_eq!(wait_for_login_outcome(model, cx).unwrap(), "gh auth login を起動した");
+        assert_eq!(wait_for_login_outcome(model, cx).unwrap(), "gh auth login を起動しました");
 
         // プロバイダーのログインは対話端末を開くため、コマンド構築だけを確認する。
         let claude = hisyocode_core::provider_login::login_cmd(hisyocode_core::provider_login::ProviderLogin::Claude);
@@ -1642,7 +1642,7 @@ fn gaps_live_rollback_resume_at_reset_and_restart_succeed(cx: &mut TestAppContex
         assert!(model.live.threads.is_empty());
         model.live.usage = usage(999_000);
         model.dispatch("thread.resumeAtReset").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("再開した"));
+        assert_eq!(model.fill.status.as_deref(), Some("再開しました"));
         assert_eq!(model.live.threads.len(), 1);
         // 入力欄側の設定（フォルダ・再開用の番号）は書き換えない。
         assert!(model.live.cwd.is_empty() && model.live.resume_native_id.is_empty());

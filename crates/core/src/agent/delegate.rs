@@ -90,7 +90,7 @@ fn delegate_with_wait(
                         result = Some(match code {
                             Some(0) if !text.is_empty() => format!("子スレッド（{provider} / {branch_name}）の結果:\n\n{text}"),
                             Some(code) => format!("子スレッドが終了した（終了コード {code}）"),
-                            None => "子スレッドが終了した".into(),
+                            None => "子スレッドが終了しました".into(),
                         });
                     }
                     _ => {}

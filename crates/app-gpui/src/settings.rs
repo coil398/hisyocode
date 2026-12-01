@@ -577,7 +577,7 @@ impl Settings {
                         Ok(started) => self.stop_server(started.server),
                         Err(error) => {
                             self.mcp.auth.clear_pending();
-                            if error != "接続サーバーを停止した" {
+                            if error != "接続サーバーを停止しました" {
                                 self.phone_requested = false;
                                 self.error = Some(error);
                             }
@@ -755,7 +755,7 @@ impl ServeProcess {
         let stdout = {
             let mut process = self.0.lock().unwrap();
             if stop.load(Ordering::SeqCst) {
-                return Err("接続サーバーを停止した".into());
+                return Err("接続サーバーを停止しました".into());
             }
             // フォアグラウンドの Serve は CLI のセッションが閉じると解除される。
             let mut child = hisyocode_core::sys::cmd(&cli)
@@ -823,7 +823,7 @@ fn start_server(
     phone_sidebar: hisyocode_server::phone_sidebar::PhoneSidebar,
 ) -> Result<StartedServer, String> {
     if stop.load(Ordering::SeqCst) {
-        return Err("接続サーバーを停止した".into());
+        return Err("接続サーバーを停止しました".into());
     }
     if let Some(parent) = pairing_file.parent() {
         fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れない".to_string())?;

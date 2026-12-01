@@ -179,7 +179,7 @@ pub fn review(cwd: &Path, action: ReviewAction, body: &str) -> Result<String, St
     } else if matches!(action, ReviewAction::Comment | ReviewAction::RequestChanges) {
         return Err("コメントが空".into());
     }
-    finish(run(cwd, &args), "レビューした", "レビューできない")
+    finish(run(cwd, &args), "レビューしました", "レビューできない")
 }
 
 /// 確認済みのときだけ呼ぶ。`--auto` は付けない。
@@ -189,7 +189,7 @@ pub fn merge(cwd: &Path, method: MergeMethod, expected_head: &str) -> Result<Str
     }
     finish(
         run(cwd, &["pr", "merge", method.flag(), "--match-head-commit", expected_head]),
-        "マージした",
+        "マージしました",
         "マージできない",
     )
 }
@@ -267,7 +267,7 @@ pub fn rerun_failed(cwd: &Path, number: Option<u64>) -> Result<String, String> {
     if ids.is_empty() { return Ok("やり直すチェックはない".into()); }
     let mut done = Vec::new();
     for id in ids { let id = id.to_string(); finish(run(cwd, &["run", "rerun", &id, "--failed"]), "", "チェックをやり直せない")?; done.push(id); }
-    Ok(format!("run {} をやり直した", done.join(", ")))
+    Ok(format!("run {} をやり直しました", done.join(", ")))
 }
 
 pub fn review_threads(cwd: &Path, number: u64) -> Result<Vec<ReviewThread>, String> {

@@ -116,8 +116,8 @@ fn spawn_from_keeper(command: Command) -> std::io::Result<std::process::Child> {
     let (reply_tx, reply_rx) = mpsc::channel();
     keeper.lock().unwrap_or_else(|err| err.into_inner())
         .send((command, reply_tx))
-        .map_err(|_| io::Error::other("起動処理が停止した"))?;
-    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止した"))?
+        .map_err(|_| io::Error::other("起動処理が停止しました"))?;
+    reply_rx.recv().map_err(|_| io::Error::other("起動処理が停止しました"))?
 }
 
 impl ChildProc {
