@@ -37,11 +37,11 @@ async function main() {
     await capture("running");
 
     await header.click();
-    await work.getByText("テストの完了 を待った", { exact: true }).waitFor();
+    await work.getByText("テストの完了を待った", { exact: true }).waitFor();
     const command = work.locator("summary").filter({ hasText: label });
     await command.waitFor();
     assert.equal(await disclosed.count(), 0);
-    const monitor = work.locator("summary").filter({ hasText: "テストの完了 を待った" });
+    const monitor = work.locator("summary").filter({ hasText: "テストの完了を待った" });
     await monitor.click();
     assert.equal(await disclosed.innerText(),
       '{\n  "description": "テストの完了",\n  "timeout_ms": 1800000\n}');

@@ -664,7 +664,7 @@ fn append_turn_item<E: ParentElement>(
             } else {
                 body.child(div().w_full().min_w(px(0.))
                     .text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[1]))
-                    .child("圧縮を開始した"))
+                    .child("圧縮した"))
             }
         }
         TurnItem::OutputImages { images, .. } => body.child(markdown.images(images, &format!("output-{turn}-{item_index}"))),

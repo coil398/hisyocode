@@ -196,10 +196,13 @@ async function run() {
       const connection = page.getByText("接続中…", { exact: true });
       await connection.waitFor();
       if (phase === "after") {
-        const animation = () => connection.evaluate(node => getComputedStyle(node, "::before").animationName);
+        const animation = () => connection.evaluate(node => getComputedStyle(node.parentElement, "::before").animationName);
+        const shimmer = () => connection.evaluate(node => getComputedStyle(node).animationName);
         assert.equal(await animation(), "none");
+        assert.equal(await shimmer(), "none");
         await page.emulateMedia({ reducedMotion: "no-preference" });
         assert.equal(await animation(), "spin");
+        assert.equal(await shimmer(), "text-shimmer");
         await page.emulateMedia({ reducedMotion: "reduce" });
       }
       await shot("connecting");
@@ -226,10 +229,10 @@ async function run() {
       const top = () => transcript.evaluate(node => { node.scrollTop = 0; });
       await top();
       await shot("work-closed");
-      await transcript.locator("summary").click();
+      await transcript.locator(".work > summary").click();
       await top();
       await shot("work-open");
-      await transcript.locator("summary").click();
+      await transcript.locator(".work > summary").click();
       await transcript.locator(".code-block").scrollIntoViewIfNeeded();
       await shot("code");
       if (phase === "after") {

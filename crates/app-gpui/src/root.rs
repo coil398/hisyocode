@@ -365,10 +365,11 @@ const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 8] = [
 const THREAD_INFO_WIDTH: f32 = 320.;
 const THREAD_INFO_WIDE: f32 = 840.;
 const THREAD_INFO_PILL_WIDTH: f32 = 272.;
+const THREAD_INFO_ANIMATION: Duration = Duration::from_millis(220);
+static REDUCED_MOTION: OnceLock<bool> = OnceLock::new();
 
 fn system_reduced_motion() -> bool {
-    static REDUCED: OnceLock<bool> = OnceLock::new();
-    *REDUCED.get_or_init(|| {
+    *REDUCED_MOTION.get_or_init(|| {
         if std::env::var("HISYOCODE_REDUCE_MOTION").is_ok_and(|value| value == "1" || value == "true") {
             return true;
         }
@@ -504,7 +505,7 @@ pub struct RootView {
     thread_info_items_open: bool,
     thread_info_chip_open: bool,
     thread_info_card_wide: bool,
-    thread_info_animation_ready: bool,
+    thread_info_animation_started: Option<Instant>,
     thread_info_animation_revision: u64,
     context_gauge_hovered: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
@@ -797,7 +798,7 @@ impl RootView {
             thread_info_items_open: false,
             thread_info_chip_open: false,
             thread_info_card_wide: false,
-            thread_info_animation_ready: false,
+            thread_info_animation_started: None,
             thread_info_animation_revision: 0,
             context_gauge_hovered: false,
             thread_submenu: None,
@@ -6804,7 +6805,6 @@ impl RootView {
         let collapsed = !self.fill.prefs.thread_info.expanded
             && (self.fill.prefs.thread_info.collapsed || auto_collapsed);
         let view_height = window.viewport_size().height;
-        let animation_id = ("thread-info-animation", self.thread_info_animation_revision);
         let shell = div().id("thread-info-card-shell")
             .debug_selector(|| "thread-info-card-shell".into())
             .flex().flex_col().min_w_0().overflow_hidden()
@@ -6822,7 +6822,7 @@ impl RootView {
                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                 root.fill.prefs.thread_info.collapsed = true;
                                 root.fill.prefs.thread_info.expanded = false;
-                                root.thread_info_animation_ready = true;
+                                root.thread_info_animation_started = Some(Instant::now());
                                 root.thread_info_animation_revision = root.thread_info_animation_revision.wrapping_add(1);
                                 if root.state_writer.is_some() || root.desktop_services {
                                     root.last_error = root.save_ui_preferences().err();
@@ -6832,14 +6832,13 @@ impl RootView {
                     .child(self.render_thread_info(data, false, cx))
                     .into_any_element()
             });
-        if !self.thread_info_animation_ready || system_reduced_motion() {
-            if collapsed {
-                shell.w(px(THREAD_INFO_PILL_WIDTH)).h(px(36.)).max_h(px(36.)).into_any_element()
-            } else {
-                shell.w(px(THREAD_INFO_WIDTH)).into_any_element()
-            }
-        } else {
-            shell.with_animation(animation_id, Animation::new(Duration::from_millis(220))
+        let animate = self.thread_info_animation_started.is_some_and(|started| {
+            started.elapsed() < THREAD_INFO_ANIMATION
+                && (!self.desktop_services || window.is_window_active())
+                && !REDUCED_MOTION.get().copied().unwrap_or(self.desktop_services)
+        });
+        if animate {
+            shell.with_animation(("thread-info-animation", self.thread_info_animation_revision), Animation::new(THREAD_INFO_ANIMATION)
                 .with_easing(gpui::ease_in_out), move |shell, progress| {
                 let from_width = if collapsed { THREAD_INFO_WIDTH } else { THREAD_INFO_PILL_WIDTH };
                 let to_width = if collapsed { THREAD_INFO_PILL_WIDTH } else { THREAD_INFO_WIDTH };
@@ -6850,6 +6849,12 @@ impl RootView {
                     .opacity(0.7 + progress * 0.3)
             })
             .into_any_element()
+        } else {
+            if collapsed {
+                shell.w(px(THREAD_INFO_PILL_WIDTH)).h(px(36.)).max_h(px(36.)).into_any_element()
+            } else {
+                shell.w(px(THREAD_INFO_WIDTH)).into_any_element()
+            }
         }
     }
 
@@ -6870,7 +6875,7 @@ impl RootView {
             limits.snapshot.windows.iter()
                 .find(|window| window.window_minutes == Some(300))
                 .or_else(|| limits.snapshot.windows.first())
-                .map(|window| format!("{} {:.0}%", window.label, window.used_percent))
+                .map(|window| format!("{} {:.0}%", usage_view::limit_window_label(window), window.used_percent))
         });
         let cost = data.usage.as_ref().and_then(|usage| {
             usage.breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total))
@@ -6884,7 +6889,7 @@ impl RootView {
             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                 root.fill.prefs.thread_info.collapsed = false;
                 root.fill.prefs.thread_info.expanded = true;
-                root.thread_info_animation_ready = true;
+                root.thread_info_animation_started = Some(Instant::now());
                 root.thread_info_animation_revision = root.thread_info_animation_revision.wrapping_add(1);
                 if root.state_writer.is_some() || root.desktop_services {
                     root.last_error = root.save_ui_preferences().err();
@@ -8812,6 +8817,7 @@ impl RootView {
 }
 
 pub fn open(cx: &mut App) {
+    cx.background_executor().spawn(async { system_reduced_motion(); }).detach();
     hisyocode_core::dlog::start_background_writer();
     let monitor = ui_diagnostics::Monitor::start();
     let started = std::time::Instant::now();

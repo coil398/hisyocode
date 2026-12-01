@@ -163,7 +163,7 @@ fn named_tool(name: &str, arguments: Option<&str>, running: bool) -> Activity {
     let file = || field(&["file_path", "path", "notebook_path"]);
     let action = |target: String, live: &str, done: &str| {
         let verb = if running { live } else { done };
-        format!("{target} を{verb}")
+        format!("{target}{verb}")
     };
     let lower = name.to_ascii_lowercase();
     let operation = match lower.as_str() {
@@ -177,18 +177,19 @@ fn named_tool(name: &str, arguments: Option<&str>, running: bool) -> Activity {
         return Activity::new(operation, target, running);
     }
     let text = match lower.as_str() {
-        "grep" | "glob" | "search" | "websearch" | "web_search" | "toolsearch" =>
-            field(&["pattern", "query", "q"]).map(|query| action(format!("\"{}\"", short(query)), "検索中", "検索")),
+        "toolsearch" => Some(if running { "ツールを準備中" } else { "ツールを準備" }.to_owned()),
+        "grep" | "glob" | "search" | "websearch" | "web_search" =>
+            field(&["pattern", "query", "q"]).map(|query| action(format!("\"{}\"", short(query)), " を検索中", " を検索")),
         "webfetch" | "web_fetch" | "fetch" | "open_url" => field(&["url"])
             .and_then(|url| reqwest::Url::parse(url).ok())
             .and_then(|url| url.host_str().map(short))
-            .map(|host| action(host, "開いている", "開いた")),
+            .map(|host| action(host, " を開いている", " を開いた")),
         "monitor" | "wait" | "wait_agent" | "wait_for" => Some(action(
-            field(&["description"]).map_or_else(|| "結果".to_owned(), short), "待っている", "待った",
+            field(&["description"]).map_or_else(|| "結果".to_owned(), short), "を待っている", "を待った",
         )),
         "task" | "agent" | "spawn_agent" | "followup_task" => Some(action(
             field(&["description", "task_name", "title", "message"]).map_or_else(|| "作業".to_owned(), short),
-            "任せている", "任せた",
+            "を任せている", "を任せた",
         )),
         _ => None,
     };
@@ -531,9 +532,10 @@ mod tests {
             ("Grep", r#"{"pattern":"tool_activity","path":"/tmp/src"}"#, "\"tool_activity\" を検索中", "\"tool_activity\" を検索"),
             ("Glob", r#"{"pattern":"**/*.rs"}"#, "\"**/*.rs\" を検索中", "\"**/*.rs\" を検索"),
             ("WebFetch", r#"{"url":"https://example.org/docs?q=hello","prompt":"読む"}"#, "example.org を開いている", "example.org を開いた"),
-            ("Monitor", r#"{"description":"テストの完了","command":"R=/home/long; wait"}"#, "テストの完了 を待っている", "テストの完了 を待った"),
-            ("Task", r#"{"description":"ログの確認","prompt":"詳細"}"#, "ログの確認 を任せている", "ログの確認 を任せた"),
-            ("Agent", r#"{"description":"翻訳"}"#, "翻訳 を任せている", "翻訳 を任せた"),
+            ("ToolSearch", r#"{"query":"select:Monitor"}"#, "ツールを準備中", "ツールを準備"),
+            ("Monitor", r#"{"description":"テストの完了","command":"R=/home/long; wait"}"#, "テストの完了を待っている", "テストの完了を待った"),
+            ("Task", r#"{"description":"ログの確認","prompt":"詳細"}"#, "ログの確認を任せている", "ログの確認を任せた"),
+            ("Agent", r#"{"description":"翻訳"}"#, "翻訳を任せている", "翻訳を任せた"),
             ("mcp__notion__search", r#"{"query":"docs"}"#, "notion / search", "notion / search"),
             ("Unknown", r#"{"command":"never shown"}"#, "Unknown", "Unknown"),
         ] {

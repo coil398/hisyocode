@@ -458,7 +458,7 @@ impl RootView {
                 let width = px(natural.width * scale);
                 let height = px(natural.height * scale);
                 let picture = img(image).w(width).h(height).object_fit(ObjectFit::Contain);
-                let picture = if lightbox.reduced_motion {
+                let picture = if lightbox.reduced_motion || !window.is_window_active() {
                     picture.into_any_element()
                 } else {
                     picture

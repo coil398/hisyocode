@@ -1450,6 +1450,10 @@ fn turn(
                 images = output.iter().cloned().map(&register).collect();
                 (if *tool { "toolImages" } else { "images" }, String::new(), None)
             }
+            TurnItem::Notice { text } if web && text == "送信前に圧縮" => {
+                let label = if turn.status.is_active() { "" } else { "圧縮した" };
+                ("notice", label.into(), None)
+            }
             TurnItem::Notice { text } => ("notice", text.clone(), None),
             TurnItem::Error { message, .. } => ("error", message.clone(), None),
             TurnItem::Reasoning { text }

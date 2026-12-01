@@ -965,7 +965,7 @@ fn choice(
         })
         .hover(|button| button.text_color(rgb(theme.fg[0])).text_size(theme::TEXT_XS))
         .child(label)
-        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             root.usage_page.hovered = None;
             let previous_tab = root.usage_page.tab;
             change(root);
@@ -978,7 +978,7 @@ fn choice(
                 root.last_error = root.save_ui_preferences().err();
             }
             if root.usage_page.tab == Tab::Limits {
-                root.refresh_limits(true, cx);
+                root.refresh_limits(window.is_window_active() || !root.desktop_services, cx);
             }
             cx.notify();
         }))
@@ -2103,16 +2103,20 @@ fn start_stale_limit_probes<'a>(
     }
 }
 
-fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Div {
-    let display = usage_history::limit_display(window, now);
-    let label = match (window.window_minutes, window.label.as_str()) {
+pub(super) fn limit_window_label(window: &RateWindow) -> &str {
+    match (window.window_minutes, window.label.as_str()) {
         (Some(300), "Session" | "5h") => "5時間",
-        (Some(10_080), "Weekly" | "7d") => "週間",
-        (Some(43_200), "Monthly") => "月間",
+        (_, "Session") => "セッション",
+        (_, "Weekly" | "weekly" | "7d") => "週間",
+        (_, "Monthly") => "月間",
         (_, "7d-overage") => "週間（超過込み）",
         (_, other) => other,
     }
-    .to_owned();
+}
+
+fn limit_window(index: usize, window: &RateWindow, now: u64, theme: Theme) -> Div {
+    let display = usage_history::limit_display(window, now);
+    let label = limit_window_label(window).to_owned();
     let fill = if display.used_percent >= 90. {
         theme.danger
     } else if display.used_percent >= 80. {

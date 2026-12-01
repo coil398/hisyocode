@@ -520,9 +520,6 @@ fieldset.actions { border: 0; padding: 0; margin: 0; min-inline-size: 0; justify
   border-radius: 50%;
   background: none;
 }
-@media (prefers-reduced-motion: no-preference) {
-  .spinner, .connection-waiting::before { animation: spin .9s linear infinite; }
-}
 @keyframes text-shimmer { to { background-position: -140% 0; } }
 .startup-progress {
   display: flex;
@@ -856,7 +853,7 @@ dialog::backdrop { background: color-mix(in srgb, black 42%, transparent); }
   :is(#thread-list.returning, #conversation):not([hidden]), #settings[open], .new-thread[open] {
     animation: enter-screen var(--motion-time) ease-out;
   }
-  dialog[open]:not(#settings, .new-thread), .work[open] .work-content {
+  dialog[open]:not(#settings, .new-thread, .image-dialog), .work[open] > .work-content {
     animation: reveal-content var(--motion-time) ease-out;
   }
   .spinner, .connection-waiting::before { animation: spin .9s linear infinite; }
@@ -924,6 +921,8 @@ dialog::backdrop { background: color-mix(in srgb, black 42%, transparent); }
   height: 100dvh;
   max-width: none;
   max-height: none;
+  inset: 0;
+  transform: none;
   background: transparent;
 }
 .image-dialog::backdrop { background: color-mix(in srgb, var(--image-overlay) 94%, transparent); }

@@ -71,10 +71,9 @@ function setOnline(online) {
   clearTimeout(state.connectionTimer);
   if (online) {
     $("connection").classList.remove("connection-waiting");
-    $("connection").classList.remove("shimmer");
     if (!wasOnline) {
       const notice = $("connection");
-      notice.textContent = "接続しました";
+      statusLabel($("connection-label"), "接続しました", false);
       notice.classList.add("connection-success");
       show("connection", true);
       clearTimeout(state.connectionNotice);
@@ -89,7 +88,7 @@ function setOnline(online) {
     if (!state.connectionSince) state.connectionSince = Date.now();
     const updateConnectionLabel = () => {
       const waiting = Date.now() - state.connectionSince < 4000;
-      statusLabel($("connection"), waiting ? "接続中…" : "PC と切断中", waiting);
+      statusLabel($("connection-label"), waiting ? "接続中…" : "PC と切断中", waiting);
       $("connection").classList.toggle("connection-waiting", waiting);
       show("connection", true);
       if (waiting) state.connectionTimer = setTimeout(updateConnectionLabel, 4000 - (Date.now() - state.connectionSince));
@@ -766,13 +765,13 @@ function drawTurns() {
           group = element("details", null, "work");
           group.dataset.work = `group-${groupStart}`;
           const header = element("summary");
-          header.append(icon("terminal"), element("span", turn.work_logs?.[groupStart] || "作業"));
+          const label = element("span", turn.work_logs?.[groupStart] || "作業");
           if (turn.elapsed || runningSince != null) {
             const time = element("time", turn.elapsed || clock(runningSince));
             if (runningSince != null) time.dataset.started = String(runningSince);
-            header.append(" · ", time);
+            label.append(" · ", time);
           }
-          header.append(icon("chevron-right"));
+          header.append(icon("terminal"), label, icon("chevron-right"));
           workDetails = element("div", null, "work-content");
           group.append(header, workDetails);
           group.open = opened.has(group.dataset.work);

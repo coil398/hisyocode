@@ -51,6 +51,7 @@ impl Default for TurnSpinner {
 impl TurnSpinner {
     pub(super) fn clear(&self) {
         self.placement.set(None);
+        self.shimmers.borrow_mut().clear();
     }
 
     fn slot(&self, color: u32) -> impl IntoElement {
@@ -132,17 +133,22 @@ fn mix_color(base: u32, highlight: u32, amount: f32) -> u32 {
 }
 
 fn paint_shimmers(slots: &ShimmerSlots, window: &mut Window, cx: &mut App, allowed: bool) {
-    let window_active = allowed && window.is_window_active();
+    if !allowed || !window.is_window_active() {
+        return;
+    }
+    let slots = slots.borrow();
+    if slots.is_empty() {
+        return;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let phase = (now.as_millis() % 1800) as f32 / 1800.;
     let visible = window.content_mask().bounds;
-    let slots = slots.borrow();
     let mut animated = false;
     for placement in slots.values().filter_map(|slot| slot.borrow().as_ref().map(|row| {
         (row.bounds, row.clip, row.bands.clone(), row.line_height)
     })) {
         let (bounds, clip, bands, line_height) = placement;
-        let Some(clip) = visible_shimmer_clip(window_active, bounds, clip, visible) else { continue };
+        let Some(clip) = visible_shimmer_clip(bounds, clip, visible) else { continue };
         animated = true;
         for (line, band) in bands {
             let left = bounds.left() - band + (bounds.size.width + band * 2.) * phase;
@@ -160,14 +166,10 @@ fn paint_shimmers(slots: &ShimmerSlots, window: &mut Window, cx: &mut App, allow
 }
 
 fn visible_shimmer_clip(
-    window_active: bool,
     bounds: Bounds<Pixels>,
     clip: Bounds<Pixels>,
     visible: Bounds<Pixels>,
 ) -> Option<Bounds<Pixels>> {
-    if !window_active {
-        return None;
-    }
     let clip = clip.intersect(&visible).intersect(&bounds);
     (!clip.is_empty()).then_some(clip)
 }
@@ -180,6 +182,7 @@ impl RootView {
             && self.sidebar_context.is_none()
             && self.pending_confirm.is_none()
             && self.settings.mcp.pending.is_none()
+            && self.lightbox.is_none()
     }
 
     pub(super) fn turn_spinner_icon(&self, color: u32) -> AnyElement {
@@ -285,10 +288,9 @@ fn spinner_uses_gpui_animation_element() {
 fn shimmer_does_not_schedule_frames_for_hidden_or_offscreen_text() {
     let bounds = Bounds::new(gpui::point(px(10.), px(10.)), size(px(80.), px(18.)));
     let visible = Bounds::new(gpui::point(px(0.), px(0.)), size(px(100.), px(100.)));
-    assert!(visible_shimmer_clip(false, bounds, bounds, visible).is_none());
     let offscreen = Bounds::new(gpui::point(px(120.), px(120.)), size(px(20.), px(20.)));
-    assert!(visible_shimmer_clip(true, bounds, bounds, offscreen).is_none());
-    assert!(visible_shimmer_clip(true, bounds, bounds, visible).is_some());
+    assert!(visible_shimmer_clip(bounds, bounds, offscreen).is_none());
+    assert!(visible_shimmer_clip(bounds, bounds, visible).is_some());
 }
 
 #[cfg(test)]
