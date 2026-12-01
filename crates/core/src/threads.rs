@@ -64,6 +64,9 @@ pub struct ThreadMeta {
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Claude の ultracode。思考量とは別に、スレッドで選んだオン・オフを覚える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultracode: Option<bool>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "is_default_title")]
@@ -94,6 +97,7 @@ impl Default for ThreadMeta {
             permission_mode: None,
             model_override: None,
             effort: None,
+            ultracode: None,
             title: None,
             generated_title: Default::default(),
             pin: None,
@@ -473,6 +477,7 @@ fn blank(meta: &ThreadMeta) -> bool {
     meta.permission_mode.is_none()
         && meta.model_override.is_none()
         && meta.effort.is_none()
+        && meta.ultracode.is_none()
         && meta.title.is_none()
         && is_default_title(&meta.generated_title)
         && meta.pin.is_none()

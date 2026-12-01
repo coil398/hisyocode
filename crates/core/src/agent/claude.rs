@@ -229,6 +229,8 @@ struct ClaudeLive {
     proc: Arc<ChildProc>,
     state: Arc<Mutex<LiveState>>,
     prompt_gate: Mutex<()>,
+    /// 最後に CLI に送った ultracode。思考量だけ変えると CLI は ultracode を外すので、毎回これも送る。
+    ultracode: Mutex<bool>,
     events: Sender<AgentEvent>,
     _mcp_config: Option<tempfile::TempPath>,
 }
@@ -315,10 +317,15 @@ impl Live for ClaudeLive {
         if let Some(model) = &options.model {
             self.apply_control(json!({"subtype": "set_model", "model": model}))?;
         }
-        if let Some(effort) = &options.effort {
-            // ultracode→xhigh のように実効レベルが同じだと CLI は ultracode を外さないので明示する。
-            let ultracode = effort == "ultracode";
-            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort, "ultracode": ultracode}}))?;
+        if options.effort.is_some() || options.ultracode.is_some() {
+            let mut ultracode = lock(&self.ultracode);
+            let next = options.ultracode.unwrap_or(*ultracode);
+            let mut settings = json!({"ultracode": next});
+            if let Some(effort) = &options.effort {
+                settings["effortLevel"] = json!(effort);
+            }
+            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": settings}))?;
+            *ultracode = next;
         }
         self.submit(message, &text, options.send_id.clone())
     }
@@ -722,7 +729,7 @@ fn start_live(
         .name("claude-pump".into())
         .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
 
-    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), events, _mcp_config: mcp_config };
+    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), ultracode: Mutex::new(false), events, _mcp_config: mcp_config };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
             let _ = live.stop();
@@ -2899,6 +2906,7 @@ mod tests {
             &crate::agent::TurnOptions {
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
+                ultracode: Some(true),
                 permission_mode: Some(PermissionMode::AutoEdits),
                 send_id: Some("composer-send".into()),
             },
@@ -2920,7 +2928,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
-        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":false}}));
+        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true}}));
         assert_eq!(wire[5], user_message("next message"));
         live.stop().unwrap();
         live.stop().unwrap();

@@ -160,6 +160,9 @@ pub enum RunStatus {
 pub struct TurnOptions {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Claude の ultracode。思考量とは別のオン・オフで、指定が無ければ今の状態を保つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultracode: Option<bool>,
     pub permission_mode: Option<PermissionMode>,
     #[serde(skip)]
     pub send_id: Option<String>,

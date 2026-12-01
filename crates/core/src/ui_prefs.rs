@@ -20,6 +20,8 @@ pub struct NewThreadChoice {
     pub provider: Option<crate::agent::ProviderId>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ultracode: bool,
     pub permission: crate::session::PermissionMode,
 }
 

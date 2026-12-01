@@ -774,6 +774,7 @@ impl RootView {
                 options.model = meta.model_override.clone();
                 options.effort = meta.effort.clone();
             }
+            options.ultracode = options.ultracode.or(meta.ultracode);
         }
         if let Some(mode) = self.saved_thread_permission(key) {
             options.permission_mode = Some(mode);
@@ -859,6 +860,49 @@ impl RootView {
     fn current_effort(&self) -> Option<String> {
         let model = self.current_model()?;
         model.effort_or_default(self.chosen_effort().as_deref()).map(str::to_owned)
+    }
+
+    /// 送信欄のモデルで ultracode を切り替えられるか。
+    pub(super) fn ultracode_available(&self) -> bool {
+        self.composer_provider()
+            .zip(self.current_model())
+            .is_some_and(|(provider, model)| supports_ultracode(provider.as_str(), model))
+    }
+
+    pub(crate) fn chosen_ultracode(&self) -> bool {
+        if self.new_composer() {
+            return self.composer.ultracode;
+        }
+        self.composer_turn_options().ultracode.unwrap_or(false)
+    }
+
+    /// 送信欄に出す ultracode。切り替えられないモデルでは出さない。
+    pub(super) fn displayed_ultracode(&self) -> bool {
+        self.ultracode_available() && self.chosen_ultracode()
+    }
+
+    fn set_ultracode(&mut self, on: bool) {
+        if self.new_composer() {
+            self.composer.ultracode = on;
+            self.remember_fresh_choice();
+        } else if self.live_model_options_supported() {
+            if let Some(key) = self.displayed_key() {
+                self.save_thread_ultracode(key, on);
+            }
+        }
+    }
+
+    fn save_thread_ultracode(&mut self, key: ThreadKey, on: bool) {
+        let meta = self.sidebar.store.threads.entry(key).or_default();
+        if meta.ultracode != Some(on) {
+            meta.ultracode = Some(on);
+            self.sidebar.persist_now();
+        }
+    }
+
+    /// 新しいスレッドの最初の送信で付ける ultracode。
+    fn fresh_ultracode(&self) -> Option<bool> {
+        (self.composer.ultracode && self.ultracode_available()).then_some(true)
     }
 
     /// 送信欄に出す思考量。未指定でプロバイダーの既定が不明なら空文字（「既定」と表示）。
@@ -1327,6 +1371,15 @@ impl RootView {
         }
     }
 
+    pub(super) fn toggle_model_ultracode(&mut self, row_index: usize, row: &ModelRow) {
+        if !self.new_composer() && !self.live_model_options_supported() {
+            return;
+        }
+        if self.activate_model_row(row_index, PickerRow::Model(row.clone())) {
+            self.set_ultracode(!self.chosen_ultracode());
+        }
+    }
+
     pub(super) fn focus_model_search(&mut self) {
         self.picker.focus = PickerFocus::Search;
     }
@@ -1614,6 +1667,7 @@ impl RootView {
             (old_model, old_effort, default_permission.unwrap_or(PermissionMode::Supervised))
         };
         let account_profile = saved.filter(|_| use_saved_model).and_then(|choice| choice.account_profile.clone());
+        let ultracode = saved.filter(|_| use_saved_model).map_or(self.composer.ultracode, |choice| choice.ultracode);
         self.new_thread = FreshThread {
             account_profile,
             open, cwd, provider: provider.clone(), location, remote: remote_id,
@@ -1623,6 +1677,7 @@ impl RootView {
         };
         self.composer.set_model(model);
         self.composer.effort = effort.map(parse_reasoning_effort);
+        self.composer.ultracode = ultracode;
         self.composer.permission = permission;
         self.apply_fresh_defaults();
     }
@@ -1669,6 +1724,7 @@ impl RootView {
                 self.new_thread.provider = saved.provider;
                 self.composer.set_model(saved.model.filter(|id| self.current_model_exists(id)));
                 self.composer.effort = saved.effort.map(parse_reasoning_effort);
+                self.composer.ultracode = saved.ultracode;
                 self.composer.permission = saved.permission;
             }
         }
@@ -1773,6 +1829,7 @@ impl RootView {
             provider: self.composer_provider().or_else(|| self.new_thread.provider.clone()),
             model: self.composer.model.clone(),
             effort: self.composer.effort.as_ref().map(reasoning_effort_id),
+            ultracode: self.composer.ultracode,
             permission: self.composer.permission.clone(),
         };
         if self.fill.prefs.new_thread.as_ref() == Some(&choice) { return; }
@@ -1883,18 +1940,23 @@ impl RootView {
         if parse_slash(&draft).is_some() {
             return Err("起動中のスレッドで使える".into());
         }
+        let ultracode = self.fresh_ultracode();
         if let Some(remote) = self.fresh_remote() {
             let agent = remote.agent();
             let remote_id = remote.remote.id.clone();
             self.queue_remote(move || {
                 let thread = agent.start(&provider, params.clone())?;
-                let sent = LivePanel::send_input(&agent, &thread, &text, &images);
+                let options = TurnOptions { ultracode, ..TurnOptions::default() };
+                let sent = LivePanel::send_input_with_options(&agent, &thread, &text, &images, &options);
                 Ok(Box::new(move |root| {
                     root.fresh_starting = false;
                     let key = ThreadKey(format!("@{remote_id}:{}", thread.0));
                     root.save_thread_permission(key.clone(), params.permission_mode);
                     if let Some(effort) = params.effort.as_ref() {
                         root.save_thread_model_effort(key.clone(), None, Some(effort.clone()));
+                    }
+                    if let Some(on) = ultracode {
+                        root.save_thread_ultracode(key.clone(), on);
                     }
                     let workspace_result = root.record_workspace(workspace, key.clone());
                     if let Some(effort) = params.effort {
@@ -1936,6 +1998,9 @@ impl RootView {
         let mut preview = hisyocode_core::event_replay::session_from_events(&id.0, Some(&meta), &[]);
         preview.started_at = Some(self.sidebar.now_ms);
         let key = ThreadKey::of(&preview);
+        if let Some(on) = ultracode {
+            self.save_thread_ultracode(key.clone(), on);
+        }
         self.fresh_launches.insert(key.clone(), FreshLaunch { preview, workspace, state: FreshLaunchState::Starting });
         self.remember_fresh_folder();
         self.finish_fresh_thread();
@@ -1972,7 +2037,11 @@ impl RootView {
         self.list.upsert_provisional(&key, launch.preview.clone());
         self.select_key(&key);
         let pending = self.show_pending_prompt(&key, &text, &images, false);
-        let options = TurnOptions { send_id: self.track_pending_send(&key, pending), ..TurnOptions::default() };
+        let options = TurnOptions {
+            send_id: self.track_pending_send(&key, pending),
+            ultracode: self.thread_turn_options(&key).ultracode,
+            ..TurnOptions::default()
+        };
         let client = self.live.client();
         let job = move || -> Result<RemoteCompletion, String> {
             let result = (|| {
@@ -2206,6 +2275,11 @@ pub(crate) fn parse_reasoning_effort(effort: String) -> hisyocode_core::session:
     }
 }
 
+/// Claude CLI の ultracode は xhigh + ワークフローなので、xhigh を使えるモデルだけで切り替えられる。
+pub(super) fn supports_ultracode(provider: &str, model: &Model) -> bool {
+    provider == "claude" && model.efforts.iter().any(|level| level == "xhigh")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2355,7 +2429,7 @@ mod tests {
         after.list.select(0);
         after.fill.prefs.new_thread = Some(NewThreadChoice {
             account_profile: None, location: Location::Native, remote: None,
-            provider: Some(ProviderId("claude".into())), model: None, effort: None,
+            provider: Some(ProviderId("claude".into())), model: None, effort: None, ultracode: false,
             permission: PermissionMode::Auto,
         });
         assert_eq!(after.current_permission(), PermissionMode::Auto);
@@ -2772,6 +2846,73 @@ mod tests {
         assert!(root.chosen_effort().is_none());
         root.handle_key("escape").unwrap();
         assert_eq!(root.composer_menu, None);
+    }
+
+    #[test]
+    fn ultracode_is_a_toggle_kept_across_effort_changes_on_claude_xhigh_models() {
+        let mut root = RootView::with_sessions(vec![]);
+        root.live = fake_live();
+        let claude = ProviderId("claude".into());
+        root.live.providers.push(hisyocode_core::agent::ProviderInfo {
+            id: claude.clone(),
+            ..root.live.providers[0].clone()
+        });
+        root.open_new_thread().unwrap();
+        let fixture = |id, levels: &[&str]| Model {
+            efforts: levels.iter().map(|level| (*level).into()).collect(),
+            default_effort: Some("high".into()),
+            ..model(id, id, false)
+        };
+        catalog(&mut root, "claude", Location::Native, vec![
+            fixture("opus", &["low", "medium", "high", "xhigh", "max"]),
+            fixture("sonnet", &["low", "medium", "high", "max"]),
+        ]);
+        root.open_model_picker();
+        root.browse_provider(Some(claude));
+        complete_model_picker_fixture(&mut root, ModelPrefs::default());
+        let rows = root.picker_rows(&root.composer_provider_tabs(), &ModelPrefs::default());
+        let (index, row) = rows.iter().enumerate().find_map(|(index, row)| match row {
+            PickerRow::Model(row) if row.model.id == "opus" => Some((index, row.clone())),
+            _ => None,
+        }).unwrap();
+        assert!(!row.model.efforts.contains(&"ultracode".into()));
+
+        root.toggle_model_ultracode(index, &row);
+        assert_eq!(root.current_model_id().as_deref(), Some("opus"));
+        assert!(root.displayed_ultracode());
+        root.pick_model_effort(index, &row, 4);
+        assert_eq!(root.chosen_effort().as_deref(), Some("max"));
+        assert!(root.displayed_ultracode(), "思考量を変えても ultracode は保つ");
+        assert_eq!(root.fresh_ultracode(), Some(true));
+        assert_eq!(root.fill.prefs.new_thread.as_ref().map(|choice| choice.ultracode), Some(true));
+
+        let sonnet = rows.iter().enumerate().find_map(|(index, row)| match row {
+            PickerRow::Model(row) if row.model.id == "sonnet" => Some((index, row.clone())),
+            _ => None,
+        }).unwrap();
+        root.activate_model_row(sonnet.0, PickerRow::Model(sonnet.1));
+        assert!(!root.ultracode_available());
+        assert!(!root.displayed_ultracode());
+        assert_eq!(root.fresh_ultracode(), None);
+
+        root.activate_model_row(index, PickerRow::Model(row.clone()));
+        root.toggle_model_ultracode(index, &row);
+        assert!(!root.displayed_ultracode());
+    }
+
+    #[test]
+    fn thread_ultracode_is_saved_and_sent_with_every_turn() {
+        let mut root = RootView::with_sessions(vec![]);
+        let key = ThreadKey("t".into());
+        root.save_thread_ultracode(key.clone(), true);
+        assert_eq!(root.thread_turn_options(&key).ultracode, Some(true));
+        root.turn_options.insert(key.clone(), TurnOptions { effort: Some("low".into()), ..TurnOptions::default() });
+        assert_eq!(root.thread_turn_options(&key).ultracode, Some(true), "思考量を変えても保つ");
+        assert_eq!(root.thread_turn_options(&key).effort.as_deref(), Some("low"));
+        let saved = serde_json::to_string(&root.sidebar.store).unwrap();
+        let mut after = RootView::with_sessions(vec![]);
+        after.sidebar.store = serde_json::from_str(&saved).unwrap();
+        assert_eq!(after.thread_turn_options(&key).ultracode, Some(true));
     }
 
     #[test]

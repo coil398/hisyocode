@@ -75,6 +75,8 @@ pub struct Composer {
     pub attachments: Vec<Attachment>,
     pub model: Option<String>,
     pub effort: Option<ReasoningEffort>,
+    /// Claude の ultracode。思考量とは別のオン・オフ。
+    pub ultracode: bool,
     pub permission: PermissionMode,
     pub send_mode: String,
     history: Vec<String>,
@@ -93,6 +95,7 @@ impl Default for Composer {
             attachments: Vec::new(),
             model: None,
             effort: None,
+            ultracode: false,
             permission: PermissionMode::Supervised,
             send_mode: "queue".into(),
             history: Vec::new(),

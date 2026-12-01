@@ -207,8 +207,9 @@ impl RootView {
             156.
         };
         let effort = self.displayed_effort();
+        let ultracode = self.displayed_ultracode();
         let model_width =
-            (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
+            (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. } + if ultracode { 56. } else { 0. })
                 .min(if compact { 174. } else { 252. });
         let control_scale = window.rem_size() / crate::theme::text_rem_size(Default::default());
         let label = permission_label(provider.as_ref().map(ProviderId::as_str), &permission);
@@ -308,10 +309,11 @@ impl RootView {
                         .tooltip(crate::theme::tooltip({
                             let label = provider_label
                                 .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
-                            match effort.as_deref() {
+                            let label = match effort.as_deref() {
                                 Some("") => format!("{label} · 思考量は既定"),
                                 _ => label,
-                            }
+                            };
+                            if ultracode { format!("{label} · ultracode") } else { label }
                         }))
                         .debug_selector(|| "composer-model".into())
                         .min_w_0()
@@ -329,7 +331,7 @@ impl RootView {
                                     button.child(effort_glyph(&effort, self.effort_levels(), theme))
                                 })
                                 .when(
-                                    matches!(effort.as_str(), "max" | "ultra" | "ultracode"),
+                                    matches!(effort.as_str(), "max" | "ultra"),
                                     |button| {
                                         button.child(subdued(
                                             effort,
@@ -338,6 +340,7 @@ impl RootView {
                                     },
                                 )
                         })
+                        .when(ultracode, |button| button.child(subdued("ultracode", theme)))
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.toggle_composer_menu(ComposerMenu::Model);
@@ -926,6 +929,7 @@ impl RootView {
     ) -> impl IntoElement {
         let chosen = self.chosen_effort();
         let selected = row.model.effort_or_default(chosen.as_deref());
+        let selected_ultracode = self.chosen_ultracode();
         let levels = &row.model.efforts;
         let can_edit = self.new_composer() || self.live_model_options_supported();
         div()
@@ -978,6 +982,31 @@ impl RootView {
                         ))
                     })
             }))
+            .when(supports_ultracode(row.provider.as_str(), &row.model), |column| {
+                let on = selected_ultracode;
+                let row = row.clone();
+                column
+                    .child(div().h(px(1.)).my_1().flex_shrink_0().bg(rgb(theme.line)))
+                    .child(
+                        menu_row("effort-ultracode", theme)
+                            .debug_selector(|| "effort-ultracode".into())
+                            .tooltip(crate::theme::tooltip("xhigh 以上の思考量で、ワークフローを積極的に使う"))
+                            .child(div().flex_1().child("ultracode"))
+                            .child(crate::ui::toggle_switch("effort-ultracode-switch", "ultracode", on, theme))
+                            .when(on, |row| row.text_color(rgb(theme.fg[0])))
+                            .when(!can_edit, |row| row.opacity(0.48))
+                            .when(can_edit, |button| {
+                                button.cursor_pointer().on_click(cx.listener(
+                                    move |root, _: &ClickEvent, _, cx| {
+                                        if root.model_rows_current(&current_rows) {
+                                            root.toggle_model_ultracode(row_index, &row);
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            }),
+                    )
+            })
     }
 
     fn render_picker_field(

@@ -629,7 +629,7 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
                 id: row.value,
                 resolved_id: row.resolved_model,
                 efforts: if row.supports_effort {
-                    with_ultracode(row.supported_effort_levels)
+                    row.supported_effort_levels
                 } else {
                     Vec::new()
                 },
@@ -638,15 +638,6 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
             }
         })
         .collect())
-}
-
-/// Claude CLI の `ultracode` は「xhigh + ワークフロー常用」の別名で、
-/// `supportedEffortLevels` には載らない。xhigh が使えるモデルには足しておく。
-fn with_ultracode(mut levels: Vec<String>) -> Vec<String> {
-    if levels.iter().any(|level| level == "xhigh") && !levels.iter().any(|level| level == "ultracode") {
-        levels.push("ultracode".into());
-    }
-    levels
 }
 
 #[derive(Deserialize)]
@@ -703,9 +694,7 @@ mod tests {
         assert_eq!(models[0].name, "Opus 5.5");
         assert!(models[0].is_default);
         assert!(models[0].efforts.contains(&"xhigh".into()));
-        assert_eq!(models[0].efforts.last().map(String::as_str), Some("ultracode"));
         assert_eq!(models[0].effort_or_default(Some("ultra")), None);
-        assert_eq!(with_ultracode(vec!["low".into(), "high".into(), "max".into()]), ["low", "high", "max"]);
         assert_eq!(models[1].id, "claude-fable-5-2[1m]");
         assert_eq!(models[1].name, "Fable 5.2 (1M)");
         assert!(!models[1].is_default);
