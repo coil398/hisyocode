@@ -221,6 +221,9 @@ pub struct UiPrefs {
     pub last_folder: Option<FolderChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread: Option<NewThreadChoice>,
+    /// プロバイダーごとに最後に選んだ承認方法。選べる方法がプロバイダーで違うので分ける。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_permissions: BTreeMap<String, crate::session::PermissionMode>,
     #[serde(default)]
     pub right_panel: RightPanel,
     #[serde(default)]
@@ -244,9 +247,24 @@ impl Default for UiPrefs {
             storage_cleanup_at: None,
             last_folder: None,
             new_thread: None,
+            last_permissions: BTreeMap::new(),
             right_panel: RightPanel::default(),
             thread_info: ThreadInfoCard::default(),
         }
+    }
+}
+
+impl UiPrefs {
+    /// そのプロバイダーで最後に選んだ承認方法。今は選べないものは返さない。
+    pub fn last_permission(&self, provider: &str) -> Option<crate::session::PermissionMode> {
+        let mode = self.last_permissions.get(provider)?;
+        let allowed = crate::mode_filter::allowed(crate::mode_filter::declared_for(provider).as_deref());
+        allowed.contains(mode).then(|| mode.clone())
+    }
+
+    /// 変わったら true。
+    pub fn remember_permission(&mut self, provider: &str, mode: crate::session::PermissionMode) -> bool {
+        self.last_permissions.insert(provider.to_owned(), mode.clone()) != Some(mode)
     }
 }
 
@@ -489,6 +507,26 @@ mod tests {
         prefs.cache_compact.min_tokens = 100_000;
         save(&home, &prefs).unwrap();
         assert_eq!(load(&home), prefs);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn last_permission_is_kept_per_provider_and_survives_reload() {
+        use crate::session::PermissionMode;
+        let home = tmp();
+        let mut prefs = load(&home);
+        assert_eq!(prefs.last_permission("claude"), None);
+        assert!(prefs.remember_permission("claude", PermissionMode::Auto));
+        assert!(!prefs.remember_permission("claude", PermissionMode::Auto));
+        assert!(prefs.remember_permission("codex", PermissionMode::FullAccess));
+        save(&home, &prefs).unwrap();
+        let loaded = load(&home);
+        assert_eq!(loaded.last_permission("claude"), Some(PermissionMode::Auto));
+        assert_eq!(loaded.last_permission("codex"), Some(PermissionMode::FullAccess));
+        // そのプロバイダーで選べないものは使わない。
+        let mut prefs = loaded;
+        prefs.remember_permission("opencode", PermissionMode::Auto);
+        assert_eq!(prefs.last_permission("opencode"), None);
         let _ = fs::remove_dir_all(&home);
     }
 

@@ -567,6 +567,9 @@ impl RootView {
             if let Some(permission) = &self.frame_data().default_permission {
                 self.composer.permission = permission.clone();
                 self.new_thread.waiting_default_permission = false;
+                if self.frame_data().defaults.permission.is_empty() {
+                    self.restore_last_permission();
+                }
             }
         }
     }
@@ -893,6 +896,7 @@ impl RootView {
 
     pub(crate) fn set_composer_permission(&mut self, mode: PermissionMode) {
         if self.new_composer() {
+            self.remember_permission(self.fresh_permission_provider(), &mode);
             self.composer.permission = mode;
             self.new_thread.waiting_default_permission = false;
             self.remember_fresh_choice();
@@ -902,6 +906,7 @@ impl RootView {
             return;
         }
         let Some(key) = self.displayed_key() else { return; };
+        let provider = self.composer_provider();
         let active = if let Some((remote, id)) = self.selected_remote() {
             remote.panel.thread_info(id.as_str())
                 .filter(|thread| !thread.status.is_exited())
@@ -912,12 +917,35 @@ impl RootView {
                 .map(|thread| (self.live.client(), thread.thread_id.clone()))
         };
         // Save the user's choice even if the current connection drops before it applies.
+        self.remember_permission(provider, &mode);
         self.save_thread_permission(key, mode.clone());
         if let Some((agent, thread)) = active {
             self.last_error = self.queue_remote(move || {
                 agent.set_permission_mode(&thread, &mode)?;
                 Ok(Box::new(|_| Ok(())))
             }).err();
+        }
+    }
+
+    fn fresh_permission_provider(&self) -> Option<ProviderId> {
+        self.composer_provider().or_else(|| self.new_thread.provider.clone())
+    }
+
+    /// 選んだ承認方法を、そのプロバイダーの新規スレッドの初期値として覚える。
+    fn remember_permission(&mut self, provider: Option<ProviderId>, mode: &PermissionMode) {
+        let Some(provider) = provider else { return; };
+        if self.fill.prefs.remember_permission(provider.as_str(), mode.clone()) && self.desktop_services {
+            if let Err(error) = self.save_ui_preferences() {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    /// 新規スレッドは、そのプロバイダーで最後に選んだ承認方法から始める。
+    fn restore_last_permission(&mut self) {
+        let provider = self.fresh_permission_provider();
+        if let Some(mode) = provider.and_then(|provider| self.fill.prefs.last_permission(provider.as_str())) {
+            self.composer.permission = mode;
         }
     }
 
@@ -1228,7 +1256,8 @@ impl RootView {
                     }
                     let permissions = self.composer_permissions();
                     if !permissions.contains(&self.composer.permission) {
-                        self.composer.permission = permissions.first().cloned()
+                        self.composer.permission = self.fill.prefs.last_permission(row.provider.as_str())
+                            .or_else(|| permissions.first().cloned())
                             .unwrap_or(PermissionMode::Supervised);
                     }
                     self.remember_fresh_choice();
@@ -1596,6 +1625,8 @@ impl RootView {
     }
 
     fn apply_fresh_defaults(&mut self) {
+        // 設定で既定の承認方法を決めていればそちらを優先する。
+        self.restore_last_permission();
         if self.new_thread.remote.is_some() { return; }
         let defaults = &self.frame_data().defaults;
         let permission = (!defaults.permission.is_empty()).then(|| defaults.permission_mode());
@@ -2823,6 +2854,38 @@ mod tests {
         assert_eq!(reopened.composer_location(), location);
         assert_eq!(reopened.new_thread.provider, Some(ProviderId("codex".into())));
         assert_eq!(reopened.current_model_id().as_deref(), Some("saved-model"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn new_thread_starts_with_the_last_picked_permission_after_restart() {
+        let home = hisyocode_core::sys::home_dir().join(format!("last-permission-{}", std::process::id()));
+        let thread = super::super::tests::session("picked", "既存", hisyocode_core::session::TurnStatus::Completed);
+        let mut root = RootView::with_sessions(vec![thread.clone()]);
+        root.list.select(0);
+        assert_eq!(root.current_permission(), PermissionMode::Supervised);
+        // 既存スレッドで選んでも、新規スレッドの初期値として覚える。
+        root.set_composer_permission(PermissionMode::Auto);
+        assert_eq!(root.fill.prefs.last_permission("codex"), Some(PermissionMode::Auto));
+        root.open_new_thread().unwrap();
+        assert_eq!(root.current_permission(), PermissionMode::Auto);
+        root.set_composer_permission(PermissionMode::FullAccess);
+        root.close_new_thread();
+        // 既存スレッドは自分の権限のまま。
+        assert_eq!(root.current_permission(), PermissionMode::Auto);
+        hisyocode_core::ui_prefs::save(&home, &root.fill.prefs).unwrap();
+
+        let mut reopened = RootView::with_sessions(vec![thread]);
+        reopened.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+        reopened.list.select(0);
+        reopened.open_new_thread().unwrap();
+        assert_eq!(reopened.current_permission(), PermissionMode::FullAccess);
+        reopened.close_new_thread();
+
+        // 設定で既定を決めていればそちらが勝つ。
+        reopened.refresh.frame.defaults.set_permission_mode(PermissionMode::AutoEdits);
+        reopened.open_new_thread().unwrap();
+        assert_eq!(reopened.current_permission(), PermissionMode::AutoEdits);
         std::fs::remove_dir_all(home).unwrap();
     }
 
