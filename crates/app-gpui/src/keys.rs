@@ -35,6 +35,8 @@ pub fn default_bindings() -> &'static [Binding] {
         Binding { keys: "cmd-shift-z", command: "thread.snooze" },
         Binding { keys: "ctrl-shift-a", command: "thread.archive" },
         Binding { keys: "cmd-shift-a", command: "thread.archive" },
+        Binding { keys: "ctrl-j", command: "side.toggle" },
+        Binding { keys: "cmd-j", command: "side.toggle" },
         Binding { keys: "ctrl-f", command: "find.open" },
         Binding { keys: "cmd-f", command: "find.open" },
         Binding { keys: "ctrl-s", command: "composer.stash" },

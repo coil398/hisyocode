@@ -375,6 +375,7 @@ pub(crate) enum InputField {
     FileFilter,
     BrowserAddress,
     IssueSearch,
+    Side,
     Terminal,
 }
 
@@ -1224,7 +1225,7 @@ fn input_field_with_id(
     let left_filter = filter.map(str::to_owned);
     let right_filter = left_filter.clone();
     let entity = cx.entity();
-    let single_line = field != InputField::Composer;
+    let single_line = !matches!(field, InputField::Composer | InputField::Side);
     let input_scroll = input.single_scroll.clone();
     let elem_id: SharedString = match filter.or(id_tag) {
         Some(tag) => format!("text-input-{field:?}-{tag}").into(),
@@ -1346,6 +1347,8 @@ impl RootView {
             self.picker_input_field()
         } else if self.workspace_editor.is_some() {
             Some(InputField::WorkspaceName)
+        } else if self.side.open && self.focus == Focus::Side {
+            Some(InputField::Side)
         } else if self.find.open && self.focus == Focus::Find && !self.new_thread.open {
             Some(InputField::Find)
         } else if self.focus == Focus::IssueSearch && self.panel_tab() == Some(super::PanelTab::Issue) {
@@ -1597,6 +1600,7 @@ impl RootView {
             InputField::Find => &self.find.query,
             InputField::FileFilter => self.project_file_query(),
             InputField::IssueSearch => &self.github.search,
+            InputField::Side => &self.side.draft,
             InputField::BrowserAddress => &self.right_panel.address,
             InputField::Folder | InputField::Model => &self.picker.query,
             InputField::WorkspaceName => self.workspace_editor.as_ref().map_or("", |editor| editor.draft.name.as_str()),
@@ -1836,6 +1840,7 @@ impl RootView {
             InputField::FileFilter => self.set_project_file_query(text),
             InputField::BrowserAddress => self.right_panel.address = text,
             InputField::IssueSearch => self.github.search = text,
+            InputField::Side => self.side.draft = text,
             InputField::Folder | InputField::Model => self.set_picker_query(text),
             InputField::WorkspaceName => {
                 if let Some(editor) = &mut self.workspace_editor {
@@ -1884,6 +1889,7 @@ impl RootView {
             InputField::Find => self.focus = Focus::Find,
             InputField::FileFilter => self.focus_file_filter(),
             InputField::IssueSearch => self.focus = Focus::IssueSearch,
+            InputField::Side => self.focus = Focus::Side,
             InputField::BrowserAddress => self.focus = Focus::BrowserAddress,
             InputField::Model => self.focus_model_search(),
             InputField::PluginPageUrl | InputField::PluginBookmarkTitle | InputField::PluginBookmarkUrl => {

@@ -75,6 +75,7 @@ lucide_icons! {
     Info => "info",
     ListOrdered => "list-ordered",
     LoaderCircle => "loader-circle",
+    MessageCircle => "message-circle",
     MessageSquare => "message-square",
     Maximize2 => "maximize-2",
     Minimize2 => "minimize-2",

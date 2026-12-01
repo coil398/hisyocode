@@ -1000,7 +1000,7 @@ impl RootView {
         self.sidebar.store.threads.get(key)?.permission_mode.clone()
     }
 
-    fn save_thread_permission(&mut self, key: ThreadKey, mode: PermissionMode) {
+    pub(super) fn save_thread_permission(&mut self, key: ThreadKey, mode: PermissionMode) {
         let now = self.sidebar.now_ms;
         let meta = self.sidebar.store.threads.entry(key).or_default();
         if meta.permission_mode.as_ref() != Some(&mode) {
@@ -2130,7 +2130,7 @@ impl RootView {
         }
     }
 
-    fn fresh_thread_meta(
+    pub(super) fn fresh_thread_meta(
         id: &ThreadId, provider: &ProviderId, params: &StartParams,
     ) -> hisyocode_core::event_replay::ThreadMeta {
         hisyocode_core::event_replay::ThreadMeta {

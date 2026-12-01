@@ -173,6 +173,10 @@ pub(crate) mod live_duration;
 #[path = "resources_view.rs"]
 mod resources_view;
 
+#[path = "side_session.rs"]
+mod side_session;
+use side_session::SideSession;
+
 #[path = "composer_controls.rs"]
 mod composer_controls;
 use composer_controls::{ComposerMenu, FreshLaunch, FreshThread, Picker};
@@ -246,6 +250,7 @@ pub enum Focus {
     LoginTerminal,
     Settings,
     Find,
+    Side,
 }
 
 impl Focus {
@@ -259,6 +264,7 @@ impl Focus {
             Self::HermesPanel => "hermes",
             Self::Settings => "settings",
             Self::Find => "find",
+            Self::Side => "side",
         }
     }
 }
@@ -552,6 +558,7 @@ pub struct RootView {
     refresh: RefreshState,
     focus_handle: Option<FocusHandle>,
     pub(crate) text_input: TextInput,
+    pub(crate) side: SideSession,
     pub find: FindBar,
     pub list_mode: ListMode,
     expand_all_tools: bool,
@@ -874,6 +881,7 @@ impl RootView {
             refresh: RefreshState::default(),
             focus_handle: None,
             text_input: TextInput::default(),
+            side: SideSession::default(),
             find: FindBar::default(),
             list_mode: ListMode::Status,
             expand_all_tools: false,
@@ -1079,6 +1087,9 @@ impl RootView {
         {
             self.close_new_thread();
             return Ok(());
+        }
+        if let Some(result) = self.side_session_key(&normalized) {
+            return result;
         }
         if self.find.open
             && self.focus == Focus::Find
@@ -1479,6 +1490,11 @@ impl RootView {
                 Ok(())
             }
             "composer.sendAndNew" => self.send_and_new(),
+            "side.toggle" => {
+                self.toggle_side_session();
+                Ok(())
+            }
+            "side.sendDraft" => self.send_draft_to_side_session(),
             "find.open" => {
                 if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() || self.new_thread.open {
                     return Err("この画面では検索できない".into());
@@ -1747,7 +1763,7 @@ impl RootView {
             }
             "focus.prev" => {
                 self.focus = match self.focus {
-                    Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find => Focus::List,
+                    Focus::Composer | Focus::Terminal | Focus::LoginTerminal | Focus::Settings | Focus::Find | Focus::Side => Focus::List,
                     Focus::List | Focus::Palette | Focus::Files | Focus::FileFilter | Focus::BrowserAddress | Focus::IssueSearch | Focus::HermesPanel => Focus::Composer,
                 };
                 Ok(())
@@ -9041,6 +9057,7 @@ impl Render for RootView {
                         })),
                 ))
             })
+            .children(self.render_side_session(window.viewport_size(), cx))
             .child(self.render_workspace_editor(window, cx))
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
@@ -9376,6 +9393,9 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.poll_owned_list(cx);
                 if root.sidebar.absorb_disk() {
                     root.palette.invalidate_search();
+                    cx.notify();
+                }
+                if root.drive_side_session() {
                     cx.notify();
                 }
                 root.drive_thread_titles(cx);

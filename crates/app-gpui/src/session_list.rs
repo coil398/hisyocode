@@ -1438,6 +1438,16 @@ fn message_footer(
                     root.fill.note("コピーした");
                     cx.notify();
                 })))
+                .child(button("サイドセッションに渡す", format!("side-from-{turn}-{item_index}").into(), crate::ui::Icon::MessageCircle)
+                    .debug_selector(|| "transcript-pass-to-side".into())
+                    .on_click({
+                        let text = text.clone();
+                        cx.listener(move |root, _: &ClickEvent, window, cx| {
+                            root.pass_to_side_session(&text);
+                            root.ensure_focus(cx).focus(window);
+                            cx.notify();
+                        })
+                    }))
                 .child(button("新しいスレッド", spawn_id, crate::ui::Icon::Plus)
                     .debug_selector(|| "transcript-new-thread".into())
                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
