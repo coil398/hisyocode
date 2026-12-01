@@ -502,6 +502,16 @@ mod tests {
         assert_eq!(root.focus, Focus::Composer);
     }
 
+    #[test]
+    fn escape_in_the_side_session_keeps_the_new_thread_open() {
+        let mut root = fake_root();
+        root.open_new_thread().unwrap();
+        root.open_side_session();
+        root.handle_key("escape").unwrap();
+        assert!(!root.side.open);
+        assert!(root.new_thread.open);
+    }
+
     #[gpui::test]
     fn launcher_opens_the_floating_panel(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| fake_root());

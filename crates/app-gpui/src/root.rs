@@ -1082,14 +1082,14 @@ impl RootView {
         {
             return Ok(());
         }
+        if let Some(result) = self.side_session_key(&normalized) {
+            return result;
+        }
         if self.new_thread.open && self.file_view().is_none()
             && !self.palette.open && self.pending_confirm.is_none() && normalized == "escape"
         {
             self.close_new_thread();
             return Ok(());
-        }
-        if let Some(result) = self.side_session_key(&normalized) {
-            return result;
         }
         if self.find.open
             && self.focus == Focus::Find
