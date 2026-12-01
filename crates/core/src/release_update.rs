@@ -276,6 +276,8 @@ fn apply_bundle(
     restart: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
     let bundle = mac_bundle(exe).ok_or("アプリ（.app）から起動していません")?;
+    // シンボリックリンク経由で起動していても、実体の .app を入れ替える。
+    let bundle = fs::canonicalize(&bundle).unwrap_or(bundle);
     let parent = bundle.parent().ok_or("インストール先が見つかりません")?;
     let staged = tempfile::Builder::new()
         .prefix(".hisyocode-update-")
@@ -301,6 +303,7 @@ fn apply_bundle(
             return Err(format!("配布ファイルが見つかりません（{name}）"));
         }
     }
+    same_signer(&bundle, &app)?;
     progress(Progress::Installing);
     let backup = backup_path(&bundle);
     if backup.exists() && fs::remove_dir_all(&backup).is_err() {
@@ -319,6 +322,51 @@ fn apply_bundle(
         });
     }
     Ok(())
+}
+
+/// `codesign -d -r-` の出力から指定要件を取り出す。仮署名の `# designated => cdhash …` は
+/// 中身が変わるたびに変わるので、守る要件がないものとして None を返す。
+#[cfg(target_os = "macos")]
+fn designated_requirement(bundle: &Path) -> Option<String> {
+    let output = crate::sys::cmd("/usr/bin/codesign").args(["-d", "-r-"]).arg(bundle).output().ok()?;
+    let text = [output.stdout, output.stderr].concat();
+    String::from_utf8_lossy(&text)
+        .lines()
+        .find_map(|line| line.strip_prefix("designated => "))
+        .map(str::to_owned)
+}
+
+/// macOS のアクセシビリティなどの許可は、許可したときの指定要件に結び付く。
+/// 新しい .app が今の .app の指定要件を満たさないまま入れ替えると許可が外れるので、入れ替えない。
+#[cfg(target_os = "macos")]
+fn same_signer(current: &Path, new: &Path) -> Result<(), String> {
+    let verify = |requirement: Option<&str>| {
+        let mut cmd = crate::sys::cmd("/usr/bin/codesign");
+        cmd.args(["--verify", "--deep", "--strict"]);
+        if let Some(requirement) = requirement {
+            cmd.arg("-R").arg(format!("={requirement}"));
+        }
+        cmd.arg(new).output().map(|output| output.status.success()).unwrap_or(false)
+    };
+    if !verify(None) {
+        return Err("新しい版の署名を確認できないため、更新を中止しました".into());
+    }
+    let requirement = designated_requirement(current);
+    let result = match &requirement {
+        Some(requirement) if !verify(Some(requirement)) => {
+            Err("新しい版の署名が今の版と違うため、更新を中止しました。入れ替えるとアクセシビリティなどの許可が外れます".to_string())
+        }
+        _ => Ok(()),
+    };
+    crate::dlog::kv(
+        "release_update.signature",
+        &[
+            ("current", requirement.as_deref().unwrap_or("adhoc")),
+            ("new", designated_requirement(new).as_deref().unwrap_or("adhoc")),
+            ("result", if result.is_ok() { "same" } else { "different" }),
+        ],
+    );
+    result
 }
 
 fn extract(platform: Platform, bytes: Vec<u8>, dir: &Path) -> io::Result<()> {
@@ -618,23 +666,61 @@ mod tests {
         assert_eq!(mac_bundle(Path::new("/repo/target/release/hisyocode")), None);
     }
 
+    /// テスト用の署名要件。鍵がなくても仮署名に要件を明示して付けられる。
     #[cfg(target_os = "macos")]
-    fn mac_fixture(contents: &[u8]) -> (tempfile::TempDir, PathBuf, Vec<u8>, String) {
+    const SAME_SIGNER: &str = r#"identifier "com.hisyocode.app""#;
+    #[cfg(target_os = "macos")]
+    const OTHER_SIGNER: &str =
+        r#"identifier "com.hisyocode.app" and certificate leaf = H"ce959d319471aa87a461162a0359709a734b5e9d""#;
+
+    #[cfg(target_os = "macos")]
+    fn write_bundle(bundle: &Path, body: &str, requirement: Option<&str>) {
+        use std::os::unix::fs::PermissionsExt;
+        let macos = bundle.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.hisyocode.app</string><key>CFBundleExecutable</key><string>hisyocode</string></dict></plist>"#,
+        ).unwrap();
+        for name in Platform::MacOs.binaries() {
+            let path = macos.join(name);
+            fs::write(&path, if body.is_empty() { String::new() } else { format!("#!/bin/sh\n# {body}\n") }).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if body.is_empty() {
+            return;
+        }
+        // 同梱の実行ファイルを先に署名し、要件は .app 本体にだけ付ける（--deep だと同梱物にも付いて検証に落ちる）。
+        let server = macos.join(Platform::MacOs.binaries()[0]);
+        assert!(crate::sys::cmd("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&server).status().unwrap().success());
+        let mut cmd = crate::sys::cmd("/usr/bin/codesign");
+        cmd.args(["--force", "--sign", "-"]);
+        if let Some(requirement) = requirement {
+            cmd.arg(format!("-r=designated => {requirement}"));
+        }
+        let output = cmd.arg(bundle).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn executable(body: &str) -> Vec<u8> {
+        format!("#!/bin/sh\n# {body}\n").into_bytes()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_fixture_signed(
+        contents: &str,
+        installed: Option<&str>,
+        built: Option<&str>,
+    ) -> (tempfile::TempDir, PathBuf, Vec<u8>, String) {
         let root = tempfile::tempdir().unwrap();
-        let write_bundle = |bundle: &Path, body: &[u8]| {
-            let macos = bundle.join("Contents/MacOS");
-            fs::create_dir_all(&macos).unwrap();
-            for name in Platform::MacOs.binaries() {
-                fs::write(macos.join(name), body).unwrap();
-            }
-        };
         let install = root.path().join("Applications/hisyocode.app");
-        write_bundle(&install, b"old executable");
-        let built = root.path().join("dist/hisyocode.app");
-        write_bundle(&built, contents);
+        write_bundle(&install, "old executable", installed);
+        let dist = root.path().join("dist/hisyocode.app");
+        write_bundle(&dist, contents, built);
         let zip = root.path().join("dist").join(Platform::MacOs.asset());
         assert!(crate::sys::cmd("/usr/bin/ditto")
-            .args(["-c", "-k", "--keepParent"]).arg(&built).arg(&zip)
+            .args(["-c", "-k", "--keepParent"]).arg(&dist).arg(&zip)
             .status().unwrap().success());
         let bytes = fs::read(zip).unwrap();
         let sums = format!("{:x}  {}\n", Sha256::digest(&bytes), Platform::MacOs.asset());
@@ -642,9 +728,14 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn mac_fixture(contents: &str) -> (tempfile::TempDir, PathBuf, Vec<u8>, String) {
+        mac_fixture_signed(contents, Some(SAME_SIGNER), Some(SAME_SIGNER))
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn mac_update_replaces_the_bundle_and_restarts_the_same_path() {
-        let (_root, exe, bytes, sums) = mac_fixture(b"new executable");
+        let (_root, exe, bytes, sums) = mac_fixture("new executable");
         let mut phases = Vec::new();
         let mut restarted = None;
         apply(Platform::MacOs, &exe, bytes, &sums, |phase| phases.push(phase), |path| {
@@ -655,8 +746,10 @@ mod tests {
         assert_eq!(phases, [Progress::Verifying, Progress::Extracting, Progress::Installing]);
         let bundle = mac_bundle(&exe).unwrap();
         for name in Platform::MacOs.binaries() {
-            assert_eq!(fs::read(bundle.join("Contents/MacOS").join(name)).unwrap(), b"new executable");
+            assert_eq!(fs::read(bundle.join("Contents/MacOS").join(name)).unwrap(), executable("new executable"));
         }
+        // 入れ替えたあとも同じ場所に、同じ指定要件の署名が残る。
+        assert_eq!(designated_requirement(&bundle).as_deref(), Some(SAME_SIGNER));
         assert!(backup_path(&bundle).is_dir());
         let leftovers = fs::read_dir(bundle.parent().unwrap()).unwrap()
             .filter_map(Result::ok)
@@ -668,15 +761,58 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_update_restores_the_old_bundle_when_restart_fails() {
-        let (_root, exe, bytes, sums) = mac_fixture(b"new executable");
+        let (_root, exe, bytes, sums) = mac_fixture("new executable");
         let error = apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| Err(io::Error::other("no exec"))).unwrap_err();
         assert!(error.contains("no exec"), "{error}");
-        assert_eq!(fs::read(&exe).unwrap(), b"old executable");
+        assert_eq!(fs::read(&exe).unwrap(), executable("old executable"));
         assert!(!backup_path(&mac_bundle(&exe).unwrap()).exists());
 
-        let (_root, exe, bytes, sums) = mac_fixture(b"");
+        let (_root, exe, bytes, sums) = mac_fixture("");
         assert!(apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| Ok(())).is_err());
-        assert_eq!(fs::read(&exe).unwrap(), b"old executable");
+        assert_eq!(fs::read(&exe).unwrap(), executable("old executable"));
+    }
+
+    /// 専用鍵で署名した版から、仮署名や別の鍵の版へは黙って入れ替えない。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_update_keeps_the_installed_bundle_when_the_signer_differs() {
+        for built in [None, Some(SAME_SIGNER)] {
+            let (_root, exe, bytes, sums) = mac_fixture_signed("new executable", Some(OTHER_SIGNER), built);
+            let mut restarted = false;
+            let error = apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| {
+                restarted = true;
+                Ok(())
+            }).unwrap_err();
+            assert!(error.contains("署名が今の版と違う"), "{error}");
+            assert!(!restarted);
+            let bundle = mac_bundle(&exe).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), executable("old executable"));
+            assert_eq!(designated_requirement(&bundle).as_deref(), Some(OTHER_SIGNER));
+            assert!(!backup_path(&bundle).exists());
+        }
+    }
+
+    /// 仮署名で入っている版は守る要件がないので、署名付きの版へ上げられる。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_update_moves_an_adhoc_install_to_a_signed_release() {
+        let (_root, exe, bytes, sums) = mac_fixture_signed("new executable", None, Some(SAME_SIGNER));
+        let bundle = mac_bundle(&exe).unwrap();
+        assert_eq!(designated_requirement(&bundle), None);
+        apply(Platform::MacOs, &exe, bytes, &sums, |_| {}, |_| Ok(())).unwrap();
+        assert_eq!(designated_requirement(&bundle).as_deref(), Some(SAME_SIGNER));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_update_follows_a_symlinked_bundle_to_its_real_location() {
+        let (root, exe, bytes, sums) = mac_fixture("new executable");
+        let link = root.path().join("Link.app");
+        std::os::unix::fs::symlink(mac_bundle(&exe).unwrap(), &link).unwrap();
+        let link_exe = link.join("Contents/MacOS/hisyocode");
+        apply(Platform::MacOs, &link_exe, bytes, &sums, |_| {}, |_| Ok(())).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&exe).unwrap(), executable("new executable"));
     }
 
     #[test]
