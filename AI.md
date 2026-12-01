@@ -120,3 +120,9 @@ Xvfb 上で画素を取ると黒になる。未解決。
 ## 秘密情報の確認
 
 出す前に `scripts/leaks.sh` を回す。配布用の Linux 版は `scripts/dist-linux.sh` で作る。gitleaks で全ブランチの履歴と未コミットの変更を見る。
+
+### macOS ビルドの署名
+
+`scripts/dist-mac.sh` は `HISYOCODE_CODESIGN_IDENTITY` を指定すると毎回その署名を使う。
+この Mac 用の専用鍵を設定済みの環境では、未指定でも専用鍵を使う。鍵がない環境では従来どおり仮署名。
+仮署名の配布物を専用署名のインストールへ差し替えると識別が変わるので、その場合は差し替え前に `scripts/sign-mac.sh path/to/hisyocode.app` を使う。
