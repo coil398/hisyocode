@@ -2016,6 +2016,7 @@ impl RootView {
         if self.displayed_key().as_ref() != Some(key) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
+            self.sidebar.dismiss_toast();
         }
         self.clear_readonly_selection();
         self.usage_page.open = false;
@@ -3352,6 +3353,7 @@ impl RootView {
         if self.remote_selected.as_ref().is_none_or(|(id, selected)| *id != remote_id || *selected != thread) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
+            self.sidebar.dismiss_toast();
         }
         self.cancel_queue_edit();
         self.leave_hermes();
@@ -14080,6 +14082,21 @@ mod tests {
         let key = ThreadKey::of(&root.list.sessions[0]);
         root.sidebar.drop_keys(&root.list.sessions, &[key.clone()], crate::sidebar::DropTarget::Section("pinned".into())).unwrap();
         assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key]);
+    }
+
+    #[test]
+    fn archive_toast_disappears_when_switching_threads() {
+        let mut root = RootView::with_sessions(vec![
+            session("a", "one", TurnStatus::Completed),
+            session("b", "two", TurnStatus::Completed),
+        ]);
+        root.sidebar.now_ms = 1_000;
+        root.list.select(0);
+        root.dispatch("thread.archive").unwrap();
+        assert!(root.sidebar.visible_toast().is_some());
+        let other = ThreadKey::of(&root.list.sessions[1]);
+        root.select_key(&other);
+        assert!(root.sidebar.visible_toast().is_none());
     }
 
     #[test]
