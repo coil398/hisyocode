@@ -930,7 +930,7 @@ impl RootView {
         (self.composer.ultracode && self.ultracode_available()).then_some(true)
     }
 
-    /// 送信欄に出す思考量。未指定でプロバイダーの既定が不明なら空文字（「既定」と表示）。
+    /// 送信欄に出す思考量。未指定でプロバイダーの既定が不明なら空文字（段を出さない）。
     pub(super) fn displayed_effort(&self) -> Option<String> {
         self.current_effort().or_else(|| (!self.effort_levels().is_empty()).then(String::new))
     }
@@ -2752,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_shows_as_default_when_the_model_reports_no_default() {
+    fn effort_is_blank_when_the_model_reports_no_default() {
         let mut root = RootView::with_sessions(vec![]);
         root.open_new_thread().unwrap();
         root.new_thread.provider = Some(ProviderId("claude".into()));

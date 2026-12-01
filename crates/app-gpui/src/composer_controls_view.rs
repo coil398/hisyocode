@@ -312,10 +312,6 @@ impl RootView {
                         .tooltip(crate::theme::tooltip({
                             let label = provider_label
                                 .map_or_else(|| model_trigger.clone(), |provider| format!("{provider} · {model_label}"));
-                            let label = match effort.as_deref() {
-                                Some("") => format!("{label} · 思考量は既定"),
-                                _ => label,
-                            };
                             if ultracode { format!("{label} · ultracode") } else { label }
                         }))
                         .debug_selector(|| "composer-model".into())

@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(models[0].name, "Opus 5.5");
         assert!(models[0].is_default);
         assert!(models[0].efforts.contains(&"xhigh".into()));
-        assert_eq!(models[0].effort_or_default(Some("ultra")), None);
+        assert_eq!(models[0].effort_or_default(Some("ultra")), Some("medium"));
         assert_eq!(models[1].id, "claude-fable-5-2[1m]");
         assert_eq!(models[1].name, "Fable 5.2 (1M)");
         assert!(!models[1].is_default);
