@@ -281,16 +281,16 @@ pub fn spawn_shell(
         }
         #[cfg(unix)]
         (HostOs::Unix, crate::agent::location::Location::Wsl { .. }) => {
-            Err("このホストでは WSL を起動できない".into())
+            Err("このホストでは WSL を起動できません".into())
         }
         #[cfg(windows)]
         (HostOs::Windows, _) => Ok(Box::new(windows::WinPty::spawn(choice, cwd)?)),
         #[cfg(windows)]
-        (HostOs::Unix, _) => Err("このホストではそのシェルを起動できない".into()),
+        (HostOs::Unix, _) => Err("このホストではそのシェルを起動できません".into()),
         #[cfg(not(any(unix, windows)))]
-        _ => Err("このホストでは端末を起動できない".into()),
+        _ => Err("このホストでは端末を起動できません".into()),
         #[cfg(all(unix, not(windows)))]
-        (HostOs::Windows, _) => Err("このホストではそのシェルを起動できない".into()),
+        (HostOs::Windows, _) => Err("このホストではそのシェルを起動できません".into()),
     }
 }
 

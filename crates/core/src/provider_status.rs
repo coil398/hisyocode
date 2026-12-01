@@ -128,7 +128,7 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
             installed: None,
             version: None,
             auth: AuthState::Unknown,
-            message: "確認できない".into(),
+            message: "確認できません".into(),
         };
     };
     if !version_result.success {
@@ -155,7 +155,7 @@ fn probe_provider(provider: &ProviderProbe, location: &Location) -> ProviderStat
             installed: Some(true),
             version: version_text,
             auth: AuthState::Unknown,
-            message: "ログイン状態を確認する公式コマンドがない".into(),
+            message: "ログイン状態を確認する公式コマンドがありません".into(),
         };
     };
     let status = run(location, &command.program, auth_args);

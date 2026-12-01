@@ -310,7 +310,7 @@ impl RootView {
             .settings
             .account_delete
             .take()
-            .ok_or("削除するアカウントがない")?;
+            .ok_or("削除するアカウントがありません")?;
         let AccountId { target, name } = account.clone();
         self.change_accounts(
             account,

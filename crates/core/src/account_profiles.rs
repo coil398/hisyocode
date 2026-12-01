@@ -80,7 +80,7 @@ impl AccountHome {
 
     fn profile(&self, provider: &str, name: &str) -> Result<ProfilePaths, String> {
         if !supported(provider) {
-            return Err("このプロバイダーではアカウントを追加できない".into());
+            return Err("このプロバイダーではアカウントを追加できません".into());
         }
         if !valid(name) {
             return Err("名前には英数字、ハイフン、アンダースコアが使えます".into());
@@ -111,7 +111,7 @@ impl AccountHome {
             .symlink_metadata()
             .is_ok_and(|metadata| metadata.is_dir())
         {
-            return Err(format!("{provider} のアカウント「{name}」が見つからない"));
+            return Err(format!("{provider} のアカウント「{name}」が見つかりません"));
         }
         Ok(profile)
     }
@@ -185,7 +185,7 @@ impl AccountHome {
     /// `name` is `None` for the default account. An empty label removes it.
     pub fn set_label(&self, provider: &str, name: Option<&str>, label: &str) -> Result<(), String> {
         if !supported(provider) {
-            return Err("このプロバイダーではアカウントを追加できない".into());
+            return Err("このプロバイダーではアカウントを追加できません".into());
         }
         let mut labels = self.labels(provider);
         let key = name.unwrap_or_default().to_owned();

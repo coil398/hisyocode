@@ -332,12 +332,12 @@ impl Settings {
 
     pub fn issue_link_url(&mut self) -> Result<(), String> {
         if !self.is_running() || !self.lan { return Err("同じネットワークから使うにはサーバーを起動".into()); }
-        let host = self.share_host().ok_or("接続先が見つからない")?;
-        if host == "127.0.0.1" { return Err("接続先が見つからない".into()); }
+        let host = self.share_host().ok_or("接続先が見つかりません")?;
+        if host == "127.0.0.1" { return Err("接続先が見つかりません".into()); }
         let codes = self.server.as_ref().and_then(|server| server.share_codes.as_ref())
-            .ok_or("接続情報を作れない")?;
+            .ok_or("接続情報を作れません")?;
         let code = codes.issue_share_ticket();
-        let origin = self.share_origin().ok_or("接続先が見つからない")?;
+        let origin = self.share_origin().ok_or("接続先が見つかりません")?;
         self.link_url = Some(format!("{origin}/#link={code}"));
         Ok(())
     }
@@ -386,7 +386,7 @@ impl Settings {
         self.connection.lan = self.lan;
         self.refresh_ips();
         if self.lan && self.lan_ips.is_empty() {
-            self.error = Some("ネットワークに接続できるアドレスが見つからない".into());
+            self.error = Some("ネットワークに接続できるアドレスが見つかりません".into());
         } else {
             self.error = None;
         }
@@ -416,7 +416,7 @@ impl Settings {
             });
         if let Err(error) = saved {
             hisyocode_core::dlog::err("connection.save", error);
-            self.error = Some("接続設定を保存できない".into());
+            self.error = Some("接続設定を保存できません".into());
         }
     }
 
@@ -469,7 +469,7 @@ impl Settings {
                 let selected = select_address(&ips, address.as_deref());
                 let host = server_host(lan, &ips, selected)
                     .filter(|host| !lan || *host != "127.0.0.1")
-                    .ok_or("選んだ IP が使えない")?;
+                    .ok_or("選んだ IP が使えません")?;
                 let bind = format!("{host}:{port}");
                 let mut started = start_server(bind, pairing_file, supervisor, auth, worker_stop.clone(),
                     worker_serve.clone(), lan, ips, selected, phone_sidebar)?;
@@ -737,14 +737,14 @@ struct ServeProcess(Mutex<Option<Child>>);
 impl ServeProcess {
     fn start(&self, ip: &str, port: u16, stop: &AtomicBool) -> Result<String, String> {
         let (cli, tailnet) = crate::mcp_settings::detect_tailnet()
-            .ok_or("Tailscale CLI または接続情報がない")?;
+            .ok_or("Tailscale CLI または接続情報がありません")?;
         if !tailnet.https_enabled || tailnet.ip.as_deref() != Some(ip) {
-            return Err("選択したアドレスで Tailscale の HTTPS を使えない".into());
+            return Err("選択したアドレスで Tailscale の HTTPS を使えません".into());
         }
         let status = hisyocode_core::sys::cmd(&cli).args(["serve", "status", "--json"])
             .output().map_err(|error| error.to_string())?;
         let config: serde_json::Value = serde_json::from_slice(&status.stdout)
-            .ok().filter(|_| status.status.success()).ok_or("Tailscale Serve の状態を確認できない")?;
+            .ok().filter(|_| status.status.success()).ok_or("Tailscale Serve の状態を確認できません")?;
         let host = tailnet.origin.trim_start_matches("https://");
         if serve_port_in_use(&config, &format!("{host}:443")) {
             return Err("Tailscale Serve のポート 443 は使用中".into());
@@ -778,7 +778,7 @@ impl ServeProcess {
             return Ok(tailnet.origin);
         }
         self.stop();
-        Err("Tailscale Serve を開始できない".into())
+        Err("Tailscale Serve を開始できません".into())
     }
 
     fn running(&self) -> bool {
@@ -824,13 +824,13 @@ fn start_server(
         return Err("接続サーバーを停止しました".into());
     }
     if let Some(parent) = pairing_file.parent() {
-        fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れない".to_string())?;
+        fs::create_dir_all(parent).map_err(|_| "ペアリングファイルを作れません".to_string())?;
     }
     let pairing_path = pairing_file.to_string_lossy().to_string();
     let launch = launch::parse(
         ["--bind", &bind, "--pairing-file", &pairing_path],
         &Env { bind: None, pairing_file: None, relay: None, relay_room: None, relay_token_file: None, relay_token: None, e2e_base: None },
-    ).map_err(|_| "hisyocode-server を起動できない".to_string())?.with_loopback(lan);
+    ).map_err(|_| "hisyocode-server を起動できません".to_string())?.with_loopback(lan);
     let thread_stop = stop.clone();
     let (tx, listening) = mpsc::channel::<Result<(std::net::SocketAddr, _, bool), String>>();
     let thread = std::thread::spawn(move || {
@@ -845,7 +845,7 @@ fn start_server(
             let message = if error == "bind failed" {
                 format!("ポート {} が使用中", bind.rsplit(':').next().unwrap_or("?"))
             } else if error == "refused address" {
-                "選んだ IP が使えない".to_string()
+                "選んだ IP が使えません".to_string()
             } else {
                 "接続サーバーを起動できなかった".to_string()
             };
@@ -1522,7 +1522,7 @@ pub(crate) fn element(root: &mut RootView, viewport_width: f32, cx: &mut Context
                     panel.child(
                         ui::error_banner_shell(theme)
                             .mx(SP_8)
-                            .child("設定を変更できない")
+                            .child("設定を変更できません")
                             .child(settings_menu(
                                 "settings-error-details",
                                 "エラーの詳細",
@@ -2253,7 +2253,7 @@ fn render_row(root: &RootView, row: Row, theme: Theme, cx: &mut Context<RootView
                                     paths.first().and_then(|path| hisyocode_server::phone_push::import(
                                         &hisyocode_core::sys::home_dir(), path).err())
                                 }).await,
-                                Ok(Err(_)) => Some("APNs 設定を開けない".into()),
+                                Ok(Err(_)) => Some("APNs 設定を開けません".into()),
                                 _ => return,
                             };
                             let _ = this.update(cx, |root, cx| { root.last_error = result; cx.notify(); });
@@ -3790,7 +3790,7 @@ mod tests {
             installed: Some(true),
             version: Some("grok 1.2.3".into()),
             auth: hisyocode_core::provider_status::AuthState::Unknown,
-            message: "ログイン状態を確認する公式コマンドがない".into(),
+            message: "ログイン状態を確認する公式コマンドがありません".into(),
         };
         let (label, show_login) = provider_status_view(&status);
         assert!(label.is_empty());

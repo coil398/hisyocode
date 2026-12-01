@@ -330,7 +330,7 @@ impl ClaudeLive {
         let command = json!({"type": "control_request", "request_id": id, "request": request});
         let result = write_json(&self.proc, &command).and_then(|()| {
             result.recv_timeout(Duration::from_secs(3)).map_err(|error| AgentError::Io {
-                message: format!("Claude の設定変更に応答がない ({error})"),
+                message: format!("Claude の設定変更に応答がありません ({error})"),
             })?
         });
         lock(&self.state).control_replies.remove(&id);
@@ -597,7 +597,7 @@ fn native_transcript(
     profile: Option<&str>,
 ) -> Result<PathBuf, String> {
     if native_id.len() != 36 || !native_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return Err("Claude の会話 ID を確認できない".into());
+        return Err("Claude の会話 ID を確認できません".into());
     }
     let projects = match crate::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
         Some(profile) => profile.host.join("projects"),
@@ -607,7 +607,7 @@ fn native_transcript(
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
         .map_err(|err| err.to_string())?;
     transcript_path(&projects, Some(&normalized), native_id)
-        .ok_or_else(|| "Claude の会話ファイルが見つからない".to_owned())
+        .ok_or_else(|| "Claude の会話ファイルが見つかりません".to_owned())
 }
 
 /// Claude はストリームに思考量を出さず、会話ファイルの返信ごとに記録する。
@@ -725,10 +725,10 @@ pub(super) fn rewind_claude(
     let reject = |message: String| AgentError::Rejected { message };
     let turns = native_turns(&crate::sys::home_dir(), &params.location, &params.cwd, native_id, params.account_profile.as_deref())
         .map_err(reject)?;
-    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがない".into()))?;
+    let last = turns.last().ok_or_else(|| reject("Claude に巻き戻すターンがありません".into()))?;
     let resume_at = if turns.len() > 1 {
         Some(last.previous_assistant.as_deref()
-            .ok_or_else(|| reject("Claude の巻き戻し位置が見つからない".into()))?)
+            .ok_or_else(|| reject("Claude の巻き戻し位置が見つかりません".into()))?)
     } else {
         None
     };
@@ -1170,7 +1170,7 @@ fn handle_line(
                         Ok(())
                     } else {
                         Err(AgentError::Rejected { message: bound(
-                            response["error"].as_str().unwrap_or("Claude の設定を変更できない"),
+                            response["error"].as_str().unwrap_or("Claude の設定を変更できません"),
                             DETAIL_MAX_BYTES,
                         ) })
                     };
