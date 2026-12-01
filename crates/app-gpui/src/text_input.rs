@@ -614,6 +614,7 @@ pub(crate) enum TextRegion {
     ThreadInfo(&'static str),
     File(Arc<std::path::Path>),
     FileName(Arc<std::path::Path>),
+    Panel(Arc<str>),
 }
 
 struct SelectableLayout {

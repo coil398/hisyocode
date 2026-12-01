@@ -19,6 +19,7 @@ use hisyocode_core::{
 };
 
 use super::{expandable_panel_row, panel_row_text, panel_scroll, prompt_heading, RootView};
+use crate::root::{SelectableText, TextRegion};
 use crate::{
     theme::{self, font_mono, single_line, tooltip, Theme, R_SM, TEXT_MICRO, TEXT_XS},
     ui::{self, ButtonVariant},
@@ -570,16 +571,27 @@ impl RootView {
                     .when(hook.kind != "command", |details| {
                         details.child(ui::kbd_badge(hook.kind.clone(), theme))
                     })
-                    .child(code_block("hook-full-command", hook.action.clone(), theme))
+                    .child(code_block(
+                        "hook-full-command",
+                        format!("hook:{index}:command"),
+                        &hook.action,
+                        theme,
+                        cx,
+                    ))
                     .when_some(row.inline_json.as_ref(), |details, json| {
-                        details.child(code_block("hook-json", json.clone(), theme))
+                        details.child(code_block(
+                            "hook-json",
+                            format!("hook:{index}:json"),
+                            json,
+                            theme,
+                            cx,
+                        ))
                     })
                     .when_some(row.description.as_ref(), |details, description| {
                         details.child(
-                            div()
+                            selectable_text(format!("hook:{index}:description"), description, false, cx)
                                 .text_size(TEXT_XS)
-                                .text_color(rgb(theme.fg[1]))
-                                .child(description.clone()),
+                                .text_color(rgb(theme.fg[1])),
                         )
                     }),
                 theme::MOTION_BASE, px(0.),
@@ -685,7 +697,30 @@ fn command_preview(command: &CommandPreview, theme: Theme) -> Div {
     line
 }
 
-fn code_block(id: &'static str, content: String, theme: Theme) -> Stateful<Div> {
+/// ドラッグで選んでコピーできる文。行ごとに並べ、`mono` なら折り返さない。
+fn selectable_text(region: String, content: &str, mono: bool, cx: &mut Context<RootView>) -> Div {
+    let selection = SelectableText::new(TextRegion::Panel(region.into()), content.into(), None, cx);
+    let mut column = div().flex().flex_col().min_w_0();
+    let mut start = 0;
+    for line in content.split('\n') {
+        let span = selection.span(start..start + line.len());
+        start += line.len() + 1;
+        column = column.child(if mono {
+            span.file_line(line, line.replace('\t', "    "), Vec::new())
+        } else {
+            div().min_w_0().child(crate::prose::Prose::new(line, Vec::new()).selectable(span))
+        });
+    }
+    selection.with_context_menu(selection.wrap(column, cx), None)
+}
+
+fn code_block(
+    id: &'static str,
+    region: String,
+    content: &str,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
     let mut scroll = div()
         .id(id)
         .debug_selector(move || id.into())
@@ -699,7 +734,12 @@ fn code_block(id: &'static str, content: String, theme: Theme) -> Stateful<Div> 
         .text_size(TEXT_XS)
         .whitespace_nowrap();
     scroll.style().restrict_scroll_to_axis = Some(true);
-    scroll.child(div().flex_shrink_0().p_2().child(content))
+    scroll.child(
+        div()
+            .flex_shrink_0()
+            .p_2()
+            .child(selectable_text(region, content, true, cx)),
+    )
 }
 
 fn local_clock(at: u64) -> Option<String> {
@@ -818,11 +858,16 @@ fn run_row(
     .py_1()
     .child(ui::animated_disclosure_icon(open, theme::SP_2 + theme::SP_1_5, theme.fg[1]))
     .child(detail);
+    let output_region = format!("{}:output", key.1);
     row.child(expandable_panel_row(button, key, cx))
         .when(open, |row| {
             row.child(
-                panel_row_text("hook-run-output", theme)
-                    .child(div().min_w_0().child(run.output.clone())),
+                panel_row_text("hook-run-output", theme).child(selectable_text(
+                    output_region,
+                    &run.output,
+                    false,
+                    cx,
+                )),
             )
         })
 }
@@ -1169,6 +1214,17 @@ mod tests {
         draw(cx);
         assert!(cx.debug_bounds("hook-json").is_some());
         assert!(cx.debug_bounds("hook-attributed-run").is_none());
+        let block = cx.debug_bounds("hook-full-command").unwrap();
+        let start = block.origin + gpui::point(px(9.), px(9.));
+        let end = block.bottom_right() - gpui::point(px(2.), px(2.));
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.selected_readonly_text().as_deref(), Some(command));
+        });
+        draw(cx);
         let stats = cx.debug_bounds("hook-firings-toggle").unwrap().center();
         cx.simulate_click(stats, gpui::Modifiers::default());
         draw(cx);
