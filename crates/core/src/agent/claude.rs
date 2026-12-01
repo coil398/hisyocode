@@ -931,7 +931,9 @@ pub(crate) fn native_claude_command(args: Vec<String>) -> (String, Vec<String>) 
     ("claude".into(), args)
 }
 
-/// Supervised はフラグを付けない（`--help` に `default` が無い）。
+/// 承認方法は起動時に必ず渡す。Supervised も `--permission-mode default` を付ける
+/// （`--help` の一覧には無いが受け付ける）。付けないと settings.json の `defaultMode`
+/// （auto など）で始まり、起動直後の制御要求は SessionStart フックが終わるまで返らない。
 pub fn cli_args(params: &StartParams) -> Vec<String> {
     let mut args = vec![
         "-p".into(),
@@ -948,10 +950,8 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "--allow-dangerously-skip-permissions".into(),
     ];
     args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
-    if let Some(mode) = permission_flag(&params.permission_mode) {
-        args.push("--permission-mode".into());
-        args.push(mode.into());
-    }
+    args.push("--permission-mode".into());
+    args.push(permission_wire(&params.permission_mode).into());
     if let Some(model) = &params.model {
         args.push("--model".into());
         args.push(model.clone());
@@ -2574,7 +2574,20 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_omits_flag_for_supervised() {
+    fn launch_always_passes_the_permission_mode() {
+        for (mode, wire) in [
+            (PermissionMode::Supervised, "default"),
+            (PermissionMode::AutoEdits, "acceptEdits"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::FullAccess, "bypassPermissions"),
+        ] {
+            let mut params = sample_start("/tmp/example");
+            params.permission_mode = mode;
+            let args = cli_args(&params);
+            let at = args.iter().position(|arg| arg == "--permission-mode").expect("--permission-mode");
+            assert_eq!(args[at + 1], wire);
+            assert_eq!(args.iter().filter(|arg| *arg == "--permission-mode").count(), 1);
+        }
         assert_eq!(permission_flag(&PermissionMode::Supervised), None);
         assert_eq!(
             permission_flag(&PermissionMode::AutoEdits),
@@ -2647,7 +2660,7 @@ mod tests {
             "stdio".into(),
             "--allow-dangerously-skip-permissions".into(),
         ]));
-        assert!(!base.contains(&"--permission-mode".into()));
+        assert!(base.windows(2).any(|pair| pair == ["--permission-mode", "default"]));
         assert!(!base.contains(&"--resume".into()));
 
         let mut auto = sample_start("/tmp/example");
@@ -3190,6 +3203,67 @@ mod tests {
                 return event;
             }
         }
+    }
+
+    /// SessionStart フックが終わるまで stdin を読まない Claude の代わり。読んだ行は記録する。
+    #[cfg(unix)]
+    fn slow_startup_claude(log: &std::path::Path) -> super::super::location::LaunchSpec {
+        let script = r#"
+import json, sys, time
+time.sleep(3.6)
+log = open(sys.argv[1], "a")
+for line in sys.stdin:
+    msg = json.loads(line)
+    log.write(line); log.flush()
+    if msg.get("type") == "control_request":
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}}), flush=True)
+    elif msg.get("type") == "user":
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "slow-1", "model": "claude-test", "permissionMode": "default", "cwd": "/tmp"}), flush=True)
+        print(json.dumps({"type": "assistant", "session_id": "slow-1", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "ok"}]}}), flush=True)
+        print(json.dumps({"type": "result", "subtype": "success", "session_id": "slow-1", "is_error": False}), flush=True)
+"#;
+        super::super::location::LaunchSpec {
+            program: "python3".into(),
+            args: vec!["-u".into(), "-c".into(), script.into(), log.to_string_lossy().into_owned()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    /// 原因の再現: 起動直後に承認方法を送ると、フックが終わるまで返事がなく 3 秒で失敗する。
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_change_right_after_launch_times_out_while_startup_hooks_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, _rx) = mpsc::channel();
+        let live = start_live_for_test(slow_startup_claude(&log), sample_start("/tmp/example"), tx).unwrap();
+        let error = live.send_prompt_with_options(
+            &[super::super::PromptPart::Text("hello".into())],
+            &super::super::TurnOptions { permission_mode: Some(PermissionMode::Supervised), ..Default::default() },
+        ).unwrap_err();
+        assert!(error.to_string().contains("応答がありません"), "{error}");
+        let _ = live.stop();
+    }
+
+    /// 修正の確認: 承認方法を送らずに本文だけ渡せば、フックが終わったあとに会話 ID と返信が届く。
+    #[cfg(unix)]
+    #[test]
+    fn the_first_prompt_reaches_claude_after_slow_startup_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let (tx, rx) = mpsc::channel();
+        let live = start_live_for_test(slow_startup_claude(&log), sample_start("/tmp/example"), tx).unwrap();
+        live.send("hello").unwrap();
+        let started = recv_until(&rx, Duration::from_secs(10), |e| matches!(e, AgentEvent::Started { .. }));
+        assert!(matches!(started, AgentEvent::Started { native_session_id, .. } if native_session_id == "slow-1"));
+        recv_until(&rx, Duration::from_secs(5), |e| matches!(e, AgentEvent::TurnCompleted { .. }));
+        assert_eq!(live.native_session_id().as_deref(), Some("slow-1"));
+        let sent: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["type"], "user");
+        let _ = live.stop();
     }
 
     #[cfg(unix)]

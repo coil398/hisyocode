@@ -510,9 +510,10 @@ mod tests {
     use crate::{backend::MemoryBackend, pairing::OsIssuer, ws::Server};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use hisyocode_core::agent::{
-        AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, RunStatus,
-        TurnOutcome,
+        AgentEvent, ApprovalKind, ApprovalRequest, FakeAdapter, FakeRule, FakeScript, ProviderId,
+        RunStatus, StartParams, Supervisor, ThreadId, TurnOutcome,
     };
+    use hisyocode_core::session::PermissionMode;
     use sha2::{Digest, Sha256};
     use std::{
         io::{Read, Write},
@@ -1329,6 +1330,113 @@ mod tests {
             ok(&supervised, "thread_stop", json!({"thread_id":id}))["ok"],
             true
         );
+    }
+
+    /// 新しい Claude スレッドの最初の本文は、承認方法を送り直さずに渡す。
+    /// 既存スレッドへの thread_send は、これまでどおり承認ありを指定して送る。
+    #[test]
+    fn mcp_launch_hands_the_first_claude_prompt_over_without_resending_the_permission_mode() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        let mut script = FakeScript::new("claude-native");
+        // 実物の Claude と同じ名前で動かす。台本アダプタは送信時の承認方法の指定を受け付けないので、
+        // 起動直後に承認方法を送ると、修正前と同じく起動が失敗する。
+        script.provider_id = Some("claude".into());
+        script.rules.push(FakeRule {
+            text: "hello".into(),
+            events: vec![
+                AgentEvent::Status { status: RunStatus::Running },
+                AgentEvent::TurnStarted { turn_id: "1".into() },
+                AgentEvent::TurnCompleted { turn_id: "1".into(), outcome: TurnOutcome::Completed },
+                AgentEvent::Status { status: RunStatus::Idle },
+            ],
+        });
+        let client = Client::start(Authorization::memory(), script);
+        let mut workspaces = hisyocode_core::workspaces::Workspaces::default();
+        workspaces.put(hisyocode_core::workspaces::Workspace {
+            folder: home.to_string_lossy().into_owned(),
+            name: "qa".into(),
+            ..Default::default()
+        });
+        workspaces.save(&home).unwrap();
+        let read = client.auth.issue_bearer("reader", Scope::Read, client.now()).unwrap();
+        let supervised = client.auth.issue_bearer("supervised", Scope::Supervised, client.now()).unwrap();
+        let launched = client.call(
+            &supervised,
+            "thread_launch",
+            json!({"workspace":1,"provider":"claude","model":"opus","effort":"high","prompt":"hello"}),
+        );
+        assert_eq!(launched["isError"], false, "{launched}");
+        let id = launched["structuredContent"]["thread_id"].as_str().unwrap().to_owned();
+        let done = client.call(&read, "thread_wait", json!({"thread_id":id,"after_seq":0,"timeout_ms":2000}));
+        assert_eq!(done["structuredContent"]["reason"], "turn_end", "{done}");
+        let history = client.call(&read, "thread_read", json!({"thread_id":id,"offset":0,"limit":5}));
+        let turns = history["structuredContent"]["turns"].as_array().unwrap();
+        assert!(turns.iter().any(|turn| turn["items"].as_array().unwrap().iter()
+            .any(|item| item["UserMessage"]["text"] == "hello")), "{history}");
+        // 既存スレッドへの送信は承認ありを指定するので、台本アダプタでは断られる（強制は残っている）。
+        let sent = client.call(&supervised, "thread_send", json!({"thread_id":id,"prompt":"hello"}));
+        assert_eq!(sent["isError"], true, "{sent}");
+    }
+
+    /// 最初の送信に失敗した起動では、本文のないスレッドだけを一覧から隠す。
+    #[test]
+    fn failed_launch_hides_only_threads_without_a_prompt() {
+        let _isolation = crate::backend::IsolatedHome::new();
+        let home = hisyocode_core::sys::home_dir();
+        // 会話ごとに別の native ID にして、一覧のキーが重ならないようにする。
+        let supervisor_for = |native: &str| {
+            let mut script = FakeScript::new(native);
+            script.rules.push(FakeRule {
+                text: "hello".into(),
+                events: vec![
+                    AgentEvent::Status { status: RunStatus::Running },
+                    AgentEvent::TurnStarted { turn_id: "1".into() },
+                    AgentEvent::TurnCompleted { turn_id: "1".into(), outcome: TurnOutcome::Completed },
+                    AgentEvent::Status { status: RunStatus::Idle },
+                ],
+            });
+            Supervisor::new(vec![Arc::new(FakeAdapter::new(script))])
+        };
+        let start = |supervisor: &Supervisor| supervisor.start(&ProviderId("fake".into()), StartParams {
+            account_profile: None,
+            cwd: home.clone(),
+            location: Default::default(),
+            additional_folders: Vec::new(),
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Supervised,
+            initial_prompt: None,
+            resume_native_id: None,
+            fork_from_native_id: None,
+        }).unwrap();
+        let hidden = |supervisor: &Supervisor, id: &ThreadId| {
+            let info = supervisor.list().into_iter().find(|info| info.thread_id == *id);
+            let session = crate::mcp::thread_session(supervisor, &home, id, info.as_ref()).unwrap();
+            let store = hisyocode_core::threads::MetaStore::load(&home).unwrap();
+            hisyocode_core::threads::is_deleted(store.threads.get(&hisyocode_core::threads::ThreadKey::of(&session)))
+        };
+
+        let with_prompt = supervisor_for("native-sent");
+        let sent = start(&with_prompt);
+        with_prompt.send(&sent, "hello").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while with_prompt.events_since(&sent, 0).unwrap().events.iter()
+            .all(|event| !matches!(event.event, AgentEvent::TurnCompleted { .. }))
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        with_prompt.stop(&sent).unwrap();
+        crate::mcp::hide_if_empty(&with_prompt, &home, &sent);
+        assert!(!hidden(&with_prompt, &sent));
+
+        let without_prompt = supervisor_for("native-empty");
+        let empty = start(&without_prompt);
+        without_prompt.stop(&empty).unwrap();
+        crate::mcp::hide_if_empty(&without_prompt, &home, &empty);
+        assert!(hidden(&without_prompt, &empty));
+        assert!(!hidden(&with_prompt, &sent));
     }
 
     #[test]

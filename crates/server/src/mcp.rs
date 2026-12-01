@@ -831,14 +831,46 @@ fn launch(
         )
         .map_err(|e| e.to_string())?;
     if supervised {
-        if let Err(error) = send_prompt(supervisor, &id, Scope::Supervised, &args.prompt) {
+        // 起動したばかりの会話は承認ありで始めているので、承認方法を送り直さず本文だけを渡す。
+        // Claude は SessionStart フックが終わるまで制御要求に答えず、先に送ると待ち切れずに本文が届かない。
+        // 既存の会話への送信（thread_send）は、これまでどおり承認ありを強制する。
+        if let Err(error) = supervisor.send(&id, &args.prompt).map_err(|error| error.to_string()) {
             if supervisor.stop(&id).is_err() {
                 hisyocode_core::dlog::kv("mcp.launch_cleanup", &[("status", "stop_failed")]);
             }
+            hide_if_empty(supervisor, home, &id);
             return Err(error);
         }
     }
     Ok(json!({"thread_id":id,"after_seq":0}))
+}
+
+#[cfg(test)]
+pub(crate) fn thread_session(supervisor: &Supervisor, home: &Path, id: &ThreadId, info: Option<&ThreadInfo>) -> Result<Session, String> {
+    session(supervisor, home, id, info).map(|history| history.session)
+}
+
+/// 最初の送信に失敗した起動で、本文が1つも入っていないスレッドを一覧から隠す。
+/// 本文が入った会話は残す。イベントファイルとエージェントのログは消さない。
+pub(crate) fn hide_if_empty(supervisor: &Supervisor, home: &Path, id: &ThreadId) {
+    let info = live_thread(supervisor, id);
+    let Ok(history) = session(supervisor, home, id, info.as_ref()) else { return };
+    if !history.session.turns.is_empty() {
+        return;
+    }
+    let key = ThreadKey::of(&history.session);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let result = hisyocode_core::threads::MetaStore::load(home).and_then(|mut store| {
+        store.delete(key.clone(), now);
+        let meta = store.threads.get(&key).cloned();
+        hisyocode_core::threads::MetaStore::save_changes(home, &[(key, meta)])
+    });
+    hisyocode_core::dlog::kv(
+        "mcp.launch_cleanup",
+        &[("status", if result.is_ok() { "hidden" } else { "hide_failed" })],
+    );
 }
 
 fn send_prompt(
