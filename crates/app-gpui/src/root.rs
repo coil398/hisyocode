@@ -5506,12 +5506,13 @@ impl RootView {
     }
 
     fn probe_providers(&mut self) -> Result<(), String> {
-        let probes = hisyocode_core::provider_probe::probe_all();
-        let summary = hisyocode_core::provider_probe::summary(&probes);
-        self.fill.note(format!("プロバイダーのバージョン: {summary}"));
-        self.last_probes = Some(summary);
-        self.palette.close();
-        Ok(())
+        self.manual_command("providers.probe", || Ok(hisyocode_core::provider_probe::probe_all()), |root, probes| {
+            let summary = hisyocode_core::provider_probe::summary(&probes);
+            root.fill.note(format!("プロバイダーのバージョン: {summary}"));
+            root.last_probes = Some(summary);
+            root.palette.close();
+            Ok(())
+        })
     }
 
     fn start_project_action(&mut self) -> Result<(), String> {
@@ -12069,6 +12070,15 @@ mod tests {
             let replies = collect_input_answer(&mut saved, &questions, value).unwrap().unwrap();
             assert_eq!(replies, [("a".into(), vec!["one".into()]), ("b".into(), vec![value.into()])].into());
         }
+    }
+
+    #[test]
+    fn probing_providers_returns_to_the_ui_before_the_commands_run() {
+        let mut root = RootView::new();
+        root.desktop_services = true;
+        root.probe_providers().unwrap();
+        assert!(root.last_probes.is_none());
+        assert_eq!(root.manual_jobs.front().unwrap().0, "providers.probe");
     }
 
     #[test]
