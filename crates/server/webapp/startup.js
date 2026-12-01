@@ -40,17 +40,12 @@ window.addEventListener("DOMContentLoaded", () => {
   const pairing = document.getElementById("pair");
   const submit = document.getElementById("pair-submit");
 
-  notice.hidden = true;
-  notice.textContent = "";
-  pairing.hidden = true;
-  progress.hidden = false;
-
   import("./app.js").then(async app => {
     await app.start();
     submit.disabled = false;
   }).catch(error => {
     console.error(error);
-    notice.textContent = "ウェブアプリを読み込めません。再読み込みしてください。";
+    notice.textContent = "ウェブアプリを開けない。ページを開き直す";
     notice.hidden = false;
     progress.hidden = true;
     document.getElementById("connection").hidden = true;

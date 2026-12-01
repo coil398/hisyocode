@@ -4,6 +4,11 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
   const dialog = $("settings");
   const content = $("settings-content");
   const query = $("settings-search");
+  const nav = $("settings-categories");
+  const underline = element("span", null, "tab-underline");
+  underline.setAttribute("aria-hidden", "true");
+  let tabs;
+  new ResizeObserver(positionUnderline).observe(nav);
   let page = "general";
   let project = "";
   let snapshot;
@@ -29,9 +34,8 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
           select("textSize", "文字の大きさ", [["small", "小さめ"], ["standard", "標準"], ["large", "大きめ"]]),
         ] },
         { name: "動き", rows: [
-          { id: "shiftEnter", name: "Shift+Enter で送信", description: "オフなら Enter で送信、Shift+Enter で改行",
-            kind: "toggle", value: appearance.get("shiftEnter") },
-          { id: "notifications", name: "通知", description: location.protocol !== "https:" ? "HTTPS 接続で使用できます" :
+          { id: "shiftEnter", name: "Shift+Enter で送信", kind: "toggle", value: appearance.get("shiftEnter") },
+          { id: "notifications", name: "通知", description: location.protocol !== "https:" ? "HTTPS のときだけ使える" :
             !canPush ? "通知に対応するブラウザーで使えます" : pushProblem?.message || "", kind: "toggle", value: pushEnabled, disabled: !canPush || !loadedPush },
         ] },
       ] },
@@ -192,7 +196,6 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     query.value = "";
     render();
     content.scrollTop = 0;
-    const nav = $("settings-categories");
     const tab = nav.querySelector("[aria-current=true]");
     if (tab) {
       const padding = parseFloat(getComputedStyle(nav).paddingInlineStart);
@@ -200,9 +203,19 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       const end = tab.offsetLeft + tab.offsetWidth + padding - nav.clientWidth;
       nav.scrollLeft = Math.min(start, Math.max(end, nav.scrollLeft));
     }
-    const focus = row ? document.getElementById("setting-" + row) : content.querySelector("h3");
+    const focus = row ? document.getElementById("setting-" + row) : tab;
     if (row) focus?.scrollIntoView({ block: "nearest" });
     focus?.focus({ preventScroll: true });
+  }
+
+  function positionUnderline() {
+    if (!dialog.open || nav.hidden) return;
+    const tab = nav.querySelector("[aria-current=true]");
+    underline.hidden = !tab;
+    if (tab) {
+      underline.style.setProperty("--tab-start", `${tab.offsetLeft}px`);
+      underline.style.setProperty("--tab-width", `${tab.offsetWidth}px`);
+    }
   }
 
   function projectPicker(projects) {
@@ -230,18 +243,25 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     const search = query.value.trim().toLowerCase();
     const category = categories.find(row => row.id === page);
     const matchProject = page === "project" || page === "general";
-    const data = JSON.stringify([categories.map(({ id, name }) => [id, name]), category, search,
+    const labels = JSON.stringify(categories.map(({ id, name }) => [id, name]));
+    const data = JSON.stringify([labels, category, search,
       search && categories, page, matchProject && [project, snapshot?.projects]]);
     if (data === displayed) return;
     displayed = data;
     const focused = document.activeElement?.id;
-    const nav = $("settings-categories");
     nav.hidden = Boolean(search);
-    nav.replaceChildren(...categories.map(category => {
-      const tab = button(category.name, () => selectPage(category.id), "quiet");
-      tab.setAttribute("aria-current", String(page === category.id));
-      return tab;
-    }));
+    if (labels !== tabs) {
+      tabs = labels;
+      nav.replaceChildren(...categories.map(category => {
+        const tab = button(category.name, () => selectPage(category.id), "quiet");
+        tab.dataset.category = category.id;
+        return tab;
+      }), underline);
+    }
+    for (const tab of nav.querySelectorAll("button")) {
+      tab.setAttribute("aria-current", String(page === tab.dataset.category));
+    }
+    positionUnderline();
     if (search) {
       const results = element("div", null, "settings-results");
       for (const category of categories) for (const group of category.groups) for (const row of group.rows) {
@@ -253,14 +273,12 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       content.replaceChildren(results);
     } else {
       const view = element("div", null, "settings-page");
-      const heading = element("h3", category?.name || "");
-      heading.tabIndex = -1;
-      if (category) view.append(heading);
+      view.toggleAttribute("data-enter", dialog.dataset.page !== page);
       if (!snapshot && page === "general") {
         const loading = element("p", null, "settings-loading");
         const spinner = element("span", null, "spinner");
         spinner.setAttribute("aria-hidden", "true");
-        loading.append(spinner, element("span", "設定を読み込み中…", "shimmer"));
+        loading.append(spinner, element("span", "設定を読み込み中", "shimmer"));
         loading.setAttribute("role", "status");
         view.append(loading);
       }
@@ -270,7 +288,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       if (category) {
         for (const group of category.groups) {
           const section = element("section", null, "settings-group");
-          if (group.name) section.append(element("h4", group.name));
+          if (group.name) section.append(element("h3", group.name));
           const rows = element("div", null, "settings-rows");
           rows.append(...group.rows.map(rowElement));
           section.append(rows);
@@ -282,6 +300,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
     if (focused?.startsWith("setting-")) {
       document.getElementById(focused)?.focus({ preventScroll: true });
     }
+    dialog.dataset.page = page;
   }
 
   let reading;
@@ -331,6 +350,7 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
       failedRead = false;
       report(null);
       dialog.showModal();
+      if (document.documentElement.hasAttribute("data-keyboard-nav")) $("settings-back").focus({ preventScroll: true });
       render();
       content.scrollTop = 0;
       refresh();
