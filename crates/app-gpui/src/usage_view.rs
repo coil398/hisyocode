@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, relative, rgb, size, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
+    div, point, px, relative, rgb, size, AnimationExt, App, AvailableSpace, Bounds, ClickEvent, Context, Div,
     FontWeight, Pixels, Point, ScrollHandle, SharedString, Size, Window,
 };
 use hisyocode_core::agent::{
@@ -34,6 +34,7 @@ pub(super) struct UsagePage {
     pub(super) tab: Tab,
     metric: Metric,
     breakdown: Breakdown,
+    chart_animation_revision: u64,
     hovered: Option<UsageHover>,
     scroll: ScrollHandle,
     data: Option<PageData>,
@@ -248,7 +249,7 @@ impl Source {
                     .next()
             })
             .filter(|name| !name.is_empty())
-            .unwrap_or("不明");
+            .unwrap_or("ワークスペースなし");
         Project {
             key: format!("{:?}:{:?}:{path:?}", self.remote, self.location),
             name: name.to_owned(),
@@ -792,7 +793,10 @@ impl RootView {
                 .into_iter()
                 .map(|(long, label)| {
                     choice(cx, Some(&segments), "usage-range", label, page.long_range == long, theme, move |root| {
-                        root.usage_page.long_range = long
+                        if root.usage_page.long_range != long {
+                            root.usage_page.long_range = long;
+                            root.usage_page.chart_animation_revision = root.usage_page.chart_animation_revision.wrapping_add(1);
+                        }
                     })
                 })
                 .collect::<Vec<_>>(),
@@ -811,7 +815,7 @@ impl RootView {
                     .into_any_element()
             }
             (Tab::Trend, Some(report)) => {
-                trend(report, page.metric, page.hovered, theme, cx).into_any_element()
+                trend(report, page.metric, page.hovered, page.chart_animation_revision, theme, cx).into_any_element()
             }
             (Tab::Breakdown, Some(report)) => {
                 breakdown(report, page.breakdown, page.hovered, theme, cx).into_any_element()
@@ -861,7 +865,7 @@ impl RootView {
                             .mx_auto()
                             .w_full()
                             .max_w(px(1160.))
-                            .p_6()
+                            .p(theme::SP_8)
                             .gap_4()
                             .child(
                                 div()
@@ -984,29 +988,18 @@ fn card(theme: Theme) -> Div {
 }
 
 pub(super) fn amount(totals: &Totals, exact: bool) -> String {
-    let Some(cost) = totals.cost else {
-        return if totals.unpriced { "不明" } else { "—" }.into();
-    };
+    let Some(cost) = totals.cost else { return "—".into() };
+    let approximate = totals.estimated || totals.unpriced;
     if exact {
         let precision = format!("{cost:.10}");
-        format!("${}", precision.trim_end_matches('0').trim_end_matches('.'))
+        format!("{}${}", if approximate { "約 " } else { "" }, precision.trim_end_matches('0').trim_end_matches('.'))
     } else {
-        format_usage_usd(cost)
-    }
-}
-
-fn cost_note(totals: &Totals) -> Option<&'static str> {
-    match (totals.estimated, totals.unpriced && totals.cost.is_some()) {
-        (true, true) => Some("概算 · 一部不明"),
-        (true, false) => Some("概算"),
-        (false, true) => Some("一部不明"),
-        (false, false) => None,
+        format!("{}{}", if approximate { "約 " } else { "" }, format_usage_usd(cost))
     }
 }
 
 fn exact_cost(totals: &Totals) -> String {
-    let value = amount(totals, true);
-    cost_note(totals).map_or_else(|| value.clone(), |note| format!("{value}（{note}）"))
+    amount(totals, true)
 }
 
 fn exact(totals: &Totals, show_cost: bool) -> String {
@@ -1171,6 +1164,7 @@ fn trend(
     report: &UsageReport,
     metric: Metric,
     hovered: Option<UsageHover>,
+    animation_revision: u64,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Div {
@@ -1225,22 +1219,15 @@ fn trend(
                         .gap_1()
                         .child(
                             theme::single_line(value)
-                                .text_size(theme::text_units(17.))
+                                .text_size(theme::TEXT_LG)
+                                .font_family(theme::font_mono())
+                                .text_right()
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .when_some(
-                            (label == "コスト").then(|| cost_note(total)).flatten(),
-                            |line, note| {
-                                line.child(
-                                    theme::single_line(note)
-                                        .text_size(theme::TEXT_MICRO)
-                                        .text_color(rgb(theme.fg[1])),
-                                )
-                            },
-                        ),
                 ),
         );
     }
+    let segments = crate::ui::segment_control("usage-metric", theme);
     let controls: Vec<_> = [
         (Metric::Total, "合計"),
         (Metric::Input, "入力"),
@@ -1249,24 +1236,19 @@ fn trend(
         (Metric::Cost, "コスト"),
     ]
     .into_iter()
-    .map(|(item, label)| {
-        choice(cx, None, "usage-metric", label, metric == item, theme, move |root| {
-            root.usage_page.metric = item
-        })
+    .enumerate()
+    .map(|(index, (item, label))| {
+        segments.item(("usage-metric", index as u64), label, metric == item, true)
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.usage_page.hovered = None;
+                if root.usage_page.metric != item {
+                    root.usage_page.metric = item;
+                    root.usage_page.chart_animation_revision = root.usage_page.chart_animation_revision.wrapping_add(1);
+                }
+                cx.notify();
+            }))
     })
     .collect();
-    let period =
-        report
-            .days
-            .first()
-            .zip(report.days.last())
-            .map_or_else(String::new, |(first, last)| {
-                format!(
-                    "{} – {}",
-                    day_label(first.index),
-                    day_label(last.index)
-                )
-            });
     div().flex().flex_col().gap_4().child(cards).child(
         card(theme)
             .flex()
@@ -1285,15 +1267,9 @@ fn trend(
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("日別の使用量"),
                     )
-                    .child(div().flex().gap_1().flex_wrap().children(controls)),
+                    .child(segments.row(controls)),
             )
-            .child(
-                div()
-                    .text_size(theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1]))
-                    .child(period),
-            )
-            .child(chart(report, metric, hovered, theme, cx))
+            .child(chart(report, metric, hovered, animation_revision, theme, cx))
             .child(
                 div()
                     .flex()
@@ -1306,7 +1282,6 @@ fn trend(
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(theme::dot(provider_color(provider, theme)))
                             .children(crate::ui::provider_logo(provider, px(14.)))
                             .child(provider_label(provider).to_owned())
                     })),
@@ -1318,6 +1293,7 @@ fn chart(
     report: &UsageReport,
     metric: Metric,
     hovered: Option<UsageHover>,
+    animation_revision: u64,
     theme: Theme,
     cx: &Context<RootView>,
 ) -> Div {
@@ -1332,11 +1308,7 @@ fn chart(
                 .sum::<f64>()
         })
         .fold(0., f64::max);
-    let axis = if metric == Metric::Cost {
-        peak
-    } else {
-        (peak / 4.).ceil() * 4.
-    };
+    let axis = nice_tick(peak / 4.) * 4.;
     let grid = div().absolute().inset_0().children((0..=4).map(|step| {
         div()
             .absolute()
@@ -1382,6 +1354,7 @@ fn chart(
                 },
             )
         }));
+    let animate = !theme::reduce_motion(cx);
     let mut plot = div()
         .debug_selector(|| "usage-chart-plot".into())
         .relative()
@@ -1406,7 +1379,7 @@ fn chart(
                 );
             });
         }
-        plot = plot.child(day_bar(day, metric, axis, theme).on_hover(track_hover(cx, target)));
+        plot = plot.child(day_bar(day, metric, axis, animation_revision, animate, theme).on_hover(track_hover(cx, target)));
     }
     div().flex().gap_1().child(axis_labels).child(
         div()
@@ -1417,6 +1390,13 @@ fn chart(
             .child(plot)
             .child(dates),
     )
+}
+
+fn nice_tick(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0. { return 1. }
+    let magnitude = 10_f64.powf(value.log10().floor());
+    let fraction = value / magnitude;
+    magnitude * if fraction <= 1. { 1. } else if fraction <= 2. { 2. } else if fraction <= 5. { 5. } else { 10. }
 }
 
 fn day_tip(day: &Day, row_height: Pixels, theme: Theme) -> Div {
@@ -1528,7 +1508,7 @@ fn day_tip_column(
         }))
 }
 
-fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful<Div> {
+fn day_bar(day: &Day, metric: Metric, axis: f64, animation_revision: u64, animate: bool, theme: Theme) -> gpui::Stateful<Div> {
     div()
         .id(("usage-day", day.index as u64))
         .debug_selector(|| format!("usage-day-{}", day.index))
@@ -1536,19 +1516,31 @@ fn day_bar(day: &Day, metric: Metric, axis: f64, theme: Theme) -> gpui::Stateful
         .h_full()
         .flex_1()
         .min_w_0()
-        .px(px(1.5))
+        .px(theme::SP_HALF)
         .flex()
         .flex_col()
+        .items_center()
         .justify_end()
         .hover(|column| column.bg(Theme::tint(theme.fg[1])))
         .children(day.providers.iter().filter_map(|(provider, totals)| {
             let value = metric.value(totals);
             (axis > 0. && value > 0.).then(|| {
-                div()
+                let bar = div()
+                    .id(SharedString::from(format!("usage-bar:{}:{provider}:{animation_revision}:{}", day.index, metric as u8)))
                     .w_full()
+                    .max_w(theme::SP_6)
                     .flex_shrink_0()
-                    .h(relative((value / axis) as f32))
-                    .bg(rgb(provider_color(provider, theme)))
+                    .bg(rgb(theme.fg[1]));
+                let bar: gpui::AnyElement = if animate {
+                    bar.with_animation(
+                        SharedString::from(format!("usage-bar-height:{}:{provider}:{animation_revision}:{}", day.index, metric as u8)),
+                        gpui::Animation::new(theme::MOTION_BASE).with_easing(theme::ease_out),
+                        move |bar, progress| bar.h(relative((value / axis) as f32 * progress)),
+                    ).into_any_element()
+                } else {
+                    bar.h(relative((value / axis) as f32)).into_any_element()
+                };
+                bar
             })
         }))
         .when(metric == Metric::Cost && day.total.unpriced, |column| {
@@ -1635,6 +1627,7 @@ fn breakdown(
         rows.retain(|row| row.totals.cost.is_some());
         rows.truncate(10);
     }
+    let segments = crate::ui::segment_control("usage-breakdown", theme);
     let controls: Vec<_> = [
         (Breakdown::Provider, "プロバイダー"),
         (Breakdown::Model, "モデル"),
@@ -1642,10 +1635,13 @@ fn breakdown(
         (Breakdown::Thread, "スレッド"),
     ]
     .into_iter()
-    .map(|(item, label)| {
-        choice(cx, None, "usage-breakdown", label, group == item, theme, move |root| {
-            root.usage_page.breakdown = item
-        })
+    .enumerate()
+    .map(|(index, (item, label))| {
+        segments.item(("usage-breakdown", index as u64), label, group == item, true)
+            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                root.usage_page.breakdown = item;
+                cx.notify();
+            }))
     })
     .collect();
     let title = match group {
@@ -1708,20 +1704,14 @@ fn breakdown(
                     .max_w(px(116.))
                     .flex_shrink_0()
                     .text_right()
+                    .font_family(theme::font_mono())
                     .child(
                         div()
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(if show_cost { amount(totals, false) } else { String::new() }),
                     )
-                    .when_some(cost_note(totals), |value, note| {
-                        value.child(
-                            div()
-                                .text_size(theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[1]))
-                                .child(note),
-                        )
-                    }),
+                    .text_size(theme::TEXT_XS),
             );
         if let Some(key) = row.thread.cloned() {
             line = line
@@ -1738,7 +1728,7 @@ fn breakdown(
         .flex()
         .flex_col()
         .gap_4()
-        .child(div().flex().flex_wrap().gap_1().children(controls))
+        .child(segments.row(controls))
         .child(table)
 }
 
@@ -1746,6 +1736,22 @@ fn breakdown(
 mod tests {
     use super::*;
     use hisyocode_core::session::TokenUsage;
+
+    #[test]
+    fn unpriced_cost_uses_a_dash_and_estimates_say_about() {
+        let missing = Totals { unpriced: true, ..Totals::default() };
+        assert_eq!(amount(&missing, false), "—");
+
+        let estimated = Totals { cost: Some(0.12), estimated: true, ..Totals::default() };
+        assert_eq!(amount(&estimated, false), "約 $0.12");
+    }
+
+    #[test]
+    fn chart_axis_uses_round_tick_sizes() {
+        assert_eq!(nice_tick(85.), 100.);
+        assert_eq!(nice_tick(11.), 20.);
+        assert_eq!(nice_tick(0.), 1.);
+    }
 
     #[gpui::test]
     fn chart_hover_shows_provider_rows_and_flips_at_the_right_edge(cx: &mut gpui::TestAppContext) {
@@ -1923,7 +1929,7 @@ impl RootView {
         }
         div().id("usage-limits").debug_selector(|| "usage-limits".into())
             .flex().flex_wrap().gap_2().items_start()
-            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(None, theme)))
+            .when(cards.is_empty(), |list| list.child(crate::ui::empty_message(Some("リミットの情報はまだない".into()), theme)))
             .children(cards)
     }
 }
