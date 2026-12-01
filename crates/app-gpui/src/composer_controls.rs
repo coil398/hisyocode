@@ -117,6 +117,8 @@ enum PickerFocus {
 pub(super) struct Picker {
     account_profiles: BTreeMap<String, Vec<String>>,
     account_target: Option<AccountTarget>,
+    /// Display names per provider, keyed by folder name ("" is the default account).
+    account_labels: BTreeMap<String, BTreeMap<String, String>>,
     account_job: Option<gpui::Task<()>>,
     thread_account: Option<ThreadAccount>,
     tab: Option<ProviderId>,
@@ -1150,6 +1152,7 @@ impl RootView {
         }
         self.picker.account_job = None;
         self.picker.account_profiles.clear();
+        self.picker.account_labels.clear();
         self.picker.thread_account = None;
         self.picker.account_target = target.clone();
         let Some(target) = target else { return; };
@@ -1164,6 +1167,7 @@ impl RootView {
             let profiles = PROVIDERS.into_iter().map(|provider| {
                 home.names(provider).map(|names| (provider.to_owned(), names))
             }).collect::<Result<BTreeMap<_, _>, _>>()?;
+            let labels = PROVIDERS.into_iter().map(|provider| (provider.to_owned(), home.labels(provider))).collect();
             // Only threads this app saved can switch: their next resume reads the saved account.
             let thread = place.session.as_deref().zip(provider).and_then(|(session, provider)| {
                 use hisyocode_core::event_replay::{load_meta, thread_id_for};
@@ -1185,7 +1189,7 @@ impl RootView {
                 let cwd = meta.cwd.map(PathBuf::from).or(session_cwd)?;
                 Some(ThreadAccount { thread, provider, location: place.location.clone(), cwd, native_id, current })
             });
-            Ok::<_, String>((profiles, thread))
+            Ok::<_, String>((profiles, labels, thread))
         });
         self.picker.account_job = Some(cx.spawn(async move |this, cx| {
             let result = worker.await;
@@ -1193,8 +1197,9 @@ impl RootView {
                 if root.picker.account_target.as_ref() == Some(&target) {
                     root.picker.account_job = None;
                     match result {
-                        Ok((profiles, thread)) => {
+                        Ok((profiles, labels, thread)) => {
                             root.picker.account_profiles = profiles;
+                            root.picker.account_labels = labels;
                             root.picker.thread_account = thread;
                         }
                         Err(error) => hisyocode_core::dlog::err("provider.accounts.picker", &error),
@@ -1214,6 +1219,7 @@ impl RootView {
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let client = self.live.client();
         let target = name.clone();
+        let label = self.account_label(account.provider.as_str(), name.as_deref());
         self.serial_command("thread.account", move || {
             let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
             supervisor.switch_account(&account.thread, target.clone(), || {
@@ -1235,9 +1241,20 @@ impl RootView {
             if let Some(account) = root.picker.thread_account.as_mut().filter(|account| account.thread == thread) {
                 account.current = name.clone();
             }
-            root.fill.note(format!("{}で続ける", name.as_deref().map_or_else(|| "既定のアカウント".to_owned(), |name| format!("アカウント「{name}」"))));
+            root.fill.note(format!("「{label}」で続ける"));
             Ok(())
         })
+    }
+
+    /// Reloads the picker's accounts the next time it is shown.
+    pub(super) fn picker_accounts_changed(&mut self) {
+        self.picker.account_target = None;
+    }
+
+    pub(super) fn account_label(&self, provider: &str, name: Option<&str>) -> String {
+        static EMPTY: std::sync::LazyLock<BTreeMap<String, String>> = std::sync::LazyLock::new(BTreeMap::new);
+        let labels = self.picker.account_labels.get(provider).unwrap_or(&EMPTY);
+        hisyocode_core::account_profiles::display_name(labels, name)
     }
 
     pub(super) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -2655,6 +2672,8 @@ mod tests {
         let home = hisyocode_core::sys::home_dir();
         let profiles = home.join(".hisyocode/claude-profiles");
         for name in ["personal", "work"] { std::fs::create_dir_all(profiles.join(name)).unwrap(); }
+        hisyocode_core::account_profiles::AccountHome::for_location(&home, &Location::Native).unwrap()
+            .set_label("claude", Some("work"), "仕事用").unwrap();
         let native = "7d1c2f4e-5a6b-4c8d-9e0f-1a2b3c4d5e6f";
         let cwd = home.join("switch-account-project");
         let project: String = cwd.to_string_lossy().chars()
@@ -2689,6 +2708,7 @@ mod tests {
             cx.update(crate::ui_diagnostics::draw_for_bounds);
         };
         draw(cx);
+        view.read_with(cx, |root, _| assert_eq!(root.account_label("claude", Some("work")), "仕事用"));
         let work = cx.debug_bounds("claude-profile-2").expect("accounts in an existing thread");
         cx.simulate_click(work.center(), gpui::Modifiers::default());
         let saved = hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap();

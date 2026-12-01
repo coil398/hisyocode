@@ -39,6 +39,8 @@ impl AccountId {
 pub(crate) struct AccountForm {
     target: Target,
     pub(crate) name: String,
+    /// Renaming this account (`Some(None)` is the default one) instead of adding.
+    rename: Option<Option<String>>,
 }
 
 /// A Claude sign-in running `claude setup-token` behind the settings page.
@@ -53,6 +55,8 @@ pub(crate) struct AccountList {
     target: Target,
     /// Name, sign-in state, and whether it signs in with a token.
     entries: Vec<(String, AuthState, bool)>,
+    /// Display names, keyed by folder name; the empty key is the default account.
+    labels: std::collections::BTreeMap<String, String>,
     loading: bool,
     refresh: bool,
     working: bool,
@@ -75,6 +79,7 @@ impl Settings {
             None => self.accounts.push(AccountList {
                 target,
                 entries: Vec::new(),
+                labels: Default::default(),
                 loading: false,
                 refresh: true,
                 working: false,
@@ -132,7 +137,7 @@ impl RootView {
                             (name, auth, token)
                         })
                         .collect::<Vec<_>>();
-                    Ok::<_, String>(entries)
+                    Ok::<_, String>((entries, home.labels(&worker.provider)))
                 })();
                 dlog::kv(
                     "provider.accounts.list",
@@ -140,7 +145,7 @@ impl RootView {
                         ("provider", &worker.provider),
                         ("location", &format!("{:?}", worker.location)),
                         ("result", if result.is_ok() { "ok" } else { "error" }),
-                        ("count", &result.as_ref().map_or(0, Vec::len).to_string()),
+                        ("count", &result.as_ref().map_or(0, |(entries, _)| entries.len()).to_string()),
                         ("elapsed_ms", &started.elapsed().as_millis().to_string()),
                     ],
                 );
@@ -152,8 +157,9 @@ impl RootView {
                     let row = root.settings.accounts_mut(&target);
                     row.loading = false;
                     match result {
-                        Ok(entries) => {
+                        Ok((entries, labels)) => {
                             row.entries = entries;
+                            row.labels = labels;
                             row.list_error = None;
                         }
                         Err(error) => row.list_error = Some(error),
@@ -165,11 +171,18 @@ impl RootView {
         }
     }
 
-    fn start_account_form(&mut self, target: Target) {
-        self.settings.accounts_mut(&target).error = None;
+    fn start_account_form(&mut self, target: Target, rename: Option<Option<String>>) {
+        let row = self.settings.accounts_mut(&target);
+        row.error = None;
+        let name = rename.as_ref().map_or_else(String::new, |name| {
+            row.labels.get(name.as_deref().unwrap_or_default()).cloned()
+                .or_else(|| name.clone())
+                .unwrap_or_default()
+        });
         self.settings.account_form = Some(AccountForm {
             target,
-            name: String::new(),
+            name,
+            rename,
         });
         self.settings.focused_filter = None;
         self.settings.search_focused = false;
@@ -185,9 +198,35 @@ impl RootView {
             .account_form
             .as_ref()
             .ok_or("アカウント名を入れてください")?;
+        let label = form.name.trim().to_owned();
+        if let Some(name) = form.rename.clone() {
+            let account = AccountId {
+                target: form.target.clone(),
+                name: name.clone().unwrap_or_default(),
+            };
+            let target = form.target.clone();
+            return self.change_accounts(
+                account,
+                "provider.account.rename",
+                move |home, account| {
+                    // The folder name itself needs no label.
+                    let label = if name.as_deref() == Some(label.as_str()) { "" } else { label.as_str() };
+                    home.set_label(&account.target.provider, name.as_deref(), label)
+                },
+                move |root| {
+                    if root.settings.account_form.as_ref().is_some_and(|form| form.target == target) {
+                        root.settings.account_form = None;
+                    }
+                    root.picker_accounts_changed();
+                    Ok(())
+                },
+            );
+        }
+        let folder = AccountHome::for_location(&sys::home_dir(), &form.target.location)?
+            .folder_for(&form.target.provider, &label);
         let account = AccountId {
             target: form.target.clone(),
-            name: form.name.trim().to_owned(),
+            name: folder,
         };
         let task = account.clone();
         self.change_accounts(
@@ -195,9 +234,13 @@ impl RootView {
             "provider.account.create",
             move |home, account| {
                 home.create(&account.target.provider, &account.name)?;
+                if label != account.name {
+                    home.set_label(&account.target.provider, Some(&account.name), &label)?;
+                }
                 Ok(())
             },
             move |root| {
+                root.picker_accounts_changed();
                 if root
                     .settings
                     .account_form
@@ -341,7 +384,9 @@ impl RootView {
         let place = crate::live::location_label(&account.target.location);
         self.pending_confirm = Some(PendingConfirm {
             command: "provider.account.delete".into(),
-            title: format!("「{}」を削除", account.name),
+            title: format!("「{}」を削除", self.settings.accounts.iter()
+                .find(|row| row.target == account.target)
+                .map_or_else(|| account.name.clone(), |row| account_profiles::display_name(&row.labels, Some(&account.name)))),
             detail: format!(
                 "{place} のアカウント用フォルダーと、その中の CLI の会話履歴・設定を削除します。"
             ),
@@ -402,6 +447,7 @@ impl RootView {
                 {
                     root.new_thread.account_profile = None;
                 }
+                root.picker_accounts_changed();
                 Ok(())
             },
         )
@@ -496,7 +542,7 @@ impl RootView {
                     )
                     .on_click(cx.listener(
                         move |root, _: &ClickEvent, _, cx| {
-                            root.start_account_form(target.clone());
+                            root.start_account_form(target.clone(), None);
                             cx.notify();
                         },
                     )),
@@ -511,7 +557,26 @@ impl RootView {
                         .child("確認中…"),
                 )
             })
+            .when(!row.entries.is_empty(), |accounts| {
+                let target = row.target.clone();
+                accounts.child(crate::settings::setting_row(
+                    account_profiles::display_name(&row.labels, None),
+                    "CLI に元からログインしているアカウント",
+                    control_button("account-default-rename", "名前を変える", false, theme)
+                        .when(available, |button| {
+                            button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.start_account_form(target.clone(), Some(None));
+                                cx.notify();
+                            }))
+                        }),
+                    theme,
+                ))
+            })
             .children(row.entries.iter().map(|(name, auth, token)| {
+                let shown = account_profiles::display_name(&row.labels, Some(name));
+                let folder = if shown == *name { String::new() } else { format!("フォルダー: {name}") };
+                let rename_target = row.target.clone();
+                let rename_name = name.clone();
                 let account = AccountId {
                     target: row.target.clone(),
                     name: name.clone(),
@@ -540,8 +605,8 @@ impl RootView {
                     AuthState::Unknown => "",
                 };
                 crate::settings::setting_row(
-                    name.clone(),
-                    "",
+                    shown,
+                    &folder,
                     div()
                         .flex()
                         .flex_wrap()
@@ -636,6 +701,15 @@ impl RootView {
                                 )
                             },
                         )
+                        .child(control_button("account-rename", "名前を変える", false, theme).when(
+                            available && browser.is_none(),
+                            |button| {
+                                button.on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                    root.start_account_form(rename_target.clone(), Some(Some(rename_name.clone())));
+                                    cx.notify();
+                                }))
+                            },
+                        ))
                         .child(control_button("account-delete", "削除", false, theme).when(
                             available && !logging_in && browser.is_none(),
                             |button| {
@@ -712,17 +786,18 @@ impl RootView {
                                 &self.text_input,
                                 InputField::ProviderAccountName,
                                 &form.name,
-                                "アカウント名",
+                                "名前（例: 仕事用、個人）",
                                 cx,
                             )),
                         )
                         .child(
                             control_button(
                                 "provider-account-save",
-                                if row.working {
-                                    "追加中…"
-                                } else {
-                                    "追加してログイン"
+                                match (row.working, form.rename.is_some()) {
+                                    (true, false) => "追加中…",
+                                    (true, true) => "保存中…",
+                                    (false, false) => "追加してログイン",
+                                    (false, true) => "名前を保存",
                                 },
                                 false,
                                 theme,

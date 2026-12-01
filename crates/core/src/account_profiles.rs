@@ -2,6 +2,7 @@
 
 use crate::agent::location::{self, CommandSpec, DataPlacement, Location};
 use crate::agent::AgentError;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -164,8 +165,76 @@ impl AccountHome {
 
     pub fn delete(&self, provider: &str, name: &str) -> Result<(), String> {
         let profile = self.resolve(provider, name)?;
-        std::fs::remove_dir_all(profile.host).map_err(|err| err.to_string())
+        std::fs::remove_dir_all(profile.host).map_err(|err| err.to_string())?;
+        // A stale label is harmless, so a failure here does not undo the delete.
+        let _ = self.set_label(provider, Some(name), "");
+        Ok(())
     }
+
+    fn labels_path(&self, provider: &str) -> PathBuf {
+        self.host.join(format!("{provider}-profiles")).join(LABELS_FILE)
+    }
+
+    /// Display names the user gave the accounts. The key is the folder name;
+    /// the empty key is the default account.
+    pub fn labels(&self, provider: &str) -> BTreeMap<String, String> {
+        if !supported(provider) {
+            return BTreeMap::new();
+        }
+        std::fs::read_to_string(self.labels_path(provider))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, label)| !label.trim().is_empty())
+            .collect()
+    }
+
+    /// `name` is `None` for the default account. An empty label removes it.
+    pub fn set_label(&self, provider: &str, name: Option<&str>, label: &str) -> Result<(), String> {
+        if !supported(provider) {
+            return Err("このプロバイダーではアカウントを追加できない".into());
+        }
+        let mut labels = self.labels(provider);
+        let key = name.unwrap_or_default().to_owned();
+        let label = label.trim();
+        if label.is_empty() {
+            if labels.remove(&key).is_none() {
+                return Ok(());
+            }
+        } else {
+            labels.insert(key, label.to_owned());
+        }
+        let dir = self.host.join(format!("{provider}-profiles"));
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&labels).map_err(|err| err.to_string())?;
+        crate::events::save_atomic(&dir, &self.labels_path(provider), &bytes)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Makes a folder name for an account the user named freely.
+    pub fn folder_for(&self, provider: &str, label: &str) -> String {
+        let label = label.trim();
+        if valid(label) {
+            return label.to_owned();
+        }
+        let taken = self.names(provider).unwrap_or_default();
+        (1..)
+            .map(|index| format!("account-{index}"))
+            .find(|name| !taken.contains(name) && !self.host.join(format!("{provider}-profiles")).join(name).exists())
+            .expect("a free account folder name")
+    }
+}
+
+const LABELS_FILE: &str = "labels.json";
+
+/// What the user sees for an account: its label, or else the folder name.
+pub fn display_name(labels: &BTreeMap<String, String>, name: Option<&str>) -> String {
+    labels
+        .get(name.unwrap_or_default())
+        .cloned()
+        .or_else(|| name.map(str::to_owned))
+        .unwrap_or_else(|| "既定のアカウント".into())
 }
 
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
@@ -331,6 +400,28 @@ pub fn names(home: &Path, provider: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_keep_free_display_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::native(dir.path());
+        let folder = home.folder_for("claude", "仕事用");
+        assert_eq!(folder, "account-1");
+        home.create("claude", &folder).unwrap();
+        home.set_label("claude", Some(&folder), " 仕事用 ").unwrap();
+        home.set_label("claude", None, "個人").unwrap();
+        assert_eq!(home.folder_for("claude", "別の"), "account-2");
+        assert_eq!(home.folder_for("claude", "work"), "work");
+        assert_eq!(home.names("claude").unwrap(), ["account-1"]);
+        let labels = home.labels("claude");
+        assert_eq!(display_name(&labels, Some("account-1")), "仕事用");
+        assert_eq!(display_name(&labels, None), "個人");
+        assert_eq!(display_name(&labels, Some("other")), "other");
+        home.delete("claude", "account-1").unwrap();
+        assert!(!home.labels("claude").contains_key("account-1"));
+        home.set_label("claude", None, "").unwrap();
+        assert_eq!(display_name(&home.labels("claude"), None), "既定のアカウント");
+    }
 
     #[test]
     fn create_list_and_delete_in_a_temporary_home() {
