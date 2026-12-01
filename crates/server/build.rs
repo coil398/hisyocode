@@ -30,6 +30,9 @@ fn main() {
     let mut css = String::from(":root {\n");
     variables(&mut css, &colors["light"]);
     variables(&mut css, &tokens["radii"]);
+    for group in ["motion", "spacing", "layout"] {
+        variables(&mut css, &tokens[group]);
+    }
     variables(&mut css, &tokens["typography"]["web"]);
     variables(&mut css, &system["typography"]["scale"]);
     variables(&mut css, &system["spacing_and_radii"]["control_heights"]);
@@ -58,17 +61,24 @@ fn main() {
     for name in [
         "arrow-down",
         "arrow-up",
+        "check",
         "chevron-down",
         "chevron-right",
+        "circle-alert",
         "copy",
+        "download",
         "ellipsis",
         "file-diff",
+        "grip-vertical",
+        "image",
         "plus",
         "search",
         "settings",
         "shield-alert",
         "square",
+        "star",
         "terminal",
+        "x",
     ] {
         symbol(&mut sprite, name, &format!("icons/{name}"));
     }

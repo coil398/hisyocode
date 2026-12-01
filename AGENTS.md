@@ -60,7 +60,7 @@ Claude / Codex / OpenCode / Cursor / Grok / Devin のエージェントを一覧
 
 ## デザインシステム
 
-正本は [design-system.config.json](design-system.config.json)、トークンは `crates/app-gpui/src/theme.rs`、共通 UI プリミティブは `crates/app-gpui/src/ui.rs`。
+見た目と操作の正本は [DESIGN.md](DESIGN.md)、値の正本は [design-system.config.json](design-system.config.json)。トークンは `crates/app-gpui/src/theme.rs`、共通 UI プリミティブは `crates/app-gpui/src/ui.rs`。
 
 - 色・文字サイズ・角丸は `theme.rs` の定義を使い、画面側へ生の `rgb(...)` や `.shadow_*` / `linear_gradient` / `.border_l*` を書かない
 - ボタン・入力枠・ポップオーバー・確認ダイアログ・エラーバナー・キーバッジは `ui.rs` を使う
