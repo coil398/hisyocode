@@ -12017,6 +12017,36 @@ mod tests {
     }
 
     #[test]
+    fn late_remote_send_preserves_the_new_selection_draft_and_attachments() {
+        let mut root = RootView::with_sessions(vec![session("a", "A", TurnStatus::Completed), session("b", "B", TurnStatus::Completed)]);
+        root.list.select(0);
+        let sent_to = root.displayed_key();
+        root.list.select(1);
+        root.composer.set_draft("sent");
+        root.finish_remote_composer(sent_to.clone(), "sent", &[], true).unwrap();
+        assert_eq!(root.composer.draft, "sent");
+        root.list.select(0);
+        root.composer.attachments.push(Attachment { path: "later.png".into(), bytes: 1 });
+        root.finish_remote_composer(sent_to, "sent", &[], true).unwrap();
+        assert_eq!(root.composer.attachments.len(), 1);
+        assert!(!root.new_thread.open);
+    }
+
+    #[test]
+    fn answers_wait_for_every_question_and_can_retry_the_last_reply() {
+        use hisyocode_core::agent::InputQuestion;
+        let questions = ["a", "b"].map(|id| InputQuestion {
+            id: id.into(), header: String::new(), question: id.into(), options: vec![], is_secret: false, is_other: false,
+        });
+        let mut saved = BTreeMap::new();
+        assert_eq!(collect_input_answer(&mut saved, &questions, "one").unwrap(), None);
+        for value in ["two", "retry"] {
+            let replies = collect_input_answer(&mut saved, &questions, value).unwrap().unwrap();
+            assert_eq!(replies, [("a".into(), vec!["one".into()]), ("b".into(), vec![value.into()])].into());
+        }
+    }
+
+    #[test]
     fn approval_command_requires_selection() {
         let mut root = RootView::with_sessions(vec![session("s", "one", TurnStatus::WaitingApproval)]);
         assert_eq!(root.dispatch("approval.allow"), Err("未選択".into()));
