@@ -466,7 +466,8 @@ fn start_live(
 
     if params.account_profile.is_some() {
         let account = rpc.request("account/read", json!({"refreshToken": false}), INIT_TIMEOUT);
-        if !account.is_ok_and(|reply| reply.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt")) {
+        // 問い合わせに失敗しただけなら起動を止めない。ChatGPT 以外と分かったときだけ断る。
+        if account.is_ok_and(|reply| reply.pointer("/account/type").and_then(Value::as_str) != Some("chatgpt")) {
             return Err(rpc.failed_start(AgentError::Rejected {
                 message: "選んだ Codex プロファイルで ChatGPT にログインしてください".into(),
             }));

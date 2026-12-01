@@ -567,7 +567,8 @@ pub(super) fn start_claude(
     let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
     if let Some(profile) = &profile {
         use crate::provider_status::{account_status, AuthState};
-        if account_status("claude", &params.location, profile) != AuthState::Authenticated {
+        // 状態確認がタイムアウトしただけ (Unknown) なら起動を止めない。
+        if account_status("claude", &params.location, profile) == AuthState::Unauthenticated {
             return Err(AgentError::Rejected { message: "選んだ Claude アカウントでログインしてください".into() });
         }
     }
