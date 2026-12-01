@@ -124,11 +124,10 @@ pub fn for_when(list: &ActionList, when: &str) -> Vec<ProjectAction> {
 
 pub fn remove(project: &Path, id: &str) -> Result<(), String> {
     let mut list = load(project);
-    let before = list.actions.len();
-    list.actions.retain(|item| item.id != id && item.label != id);
-    if list.actions.len() == before {
-        return Err("アクションがない".into());
-    }
+    let action = find(&list, id).ok_or("アクションがない")?;
+    crate::schedule::remove_for_action(project, &action.id, &action.label)?;
+    let id = action.id.clone();
+    list.actions.retain(|item| item.id != id);
     save(project, &list)
 }
 
@@ -143,7 +142,7 @@ fn truncate(text: &str) -> String {
     if text.len() <= MAX {
         text.to_string()
     } else {
-        format!("{}…", &text[..MAX])
+        format!("{}…", &text[..text.floor_char_boundary(MAX)])
     }
 }
 
@@ -173,8 +172,8 @@ pub fn spawn(project: &Path, id_or_label: &str) -> Result<(String, std::process:
         .args(&action.args)
         .current_dir(project)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("起動できない: {e}"))?;
     Ok((action.id.clone(), child))
@@ -208,6 +207,35 @@ mod tests {
         remove(&project, "a1").unwrap();
         assert!(load(&project).actions.is_empty());
         let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn long_japanese_output_ends_on_a_character_boundary() {
+        assert_eq!(truncate(&"字".repeat(1334)), format!("{}…", "字".repeat(1333)));
+    }
+
+    #[test]
+    fn removing_an_action_drops_its_schedules_before_reusing_its_id() {
+        let project = temp();
+        let action = add(&project, "古い予定", "echo", vec![]).unwrap();
+        for name in [&action.id, &action.label] { crate::schedule::add(&project, name, 1, 0).unwrap(); }
+        crate::schedule::add(&project, "other", 1, 0).unwrap();
+        remove(&project, &action.label).unwrap();
+        assert_eq!(add(&project, "新しい予定", "echo", vec![]).unwrap().id, action.id);
+        let jobs = crate::schedule::load(&project).jobs;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].action_id, "other");
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn resident_action_has_no_unread_output_pipes() {
+        let project = temp();
+        add(&project, "ログ", "echo", vec![]).unwrap();
+        let (_, mut child) = spawn(&project, "ログ").unwrap();
+        assert!(child.stdout.is_none() && child.stderr.is_none());
+        assert!(child.wait().unwrap().success());
+        fs::remove_dir_all(project).unwrap();
     }
 
     #[test]

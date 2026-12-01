@@ -97,6 +97,19 @@ pub fn remove(project: &Path, id: &str) -> Result<(), String> {
     save(project, &list)
 }
 
+pub(crate) fn remove_for_action(project: &Path, id: &str, label: &str) -> Result<(), String> {
+    let raw = match fs::read(path(project)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut list: JobList = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let count = list.jobs.len();
+    list.jobs.retain(|job| job.action_id != id && job.action_id != label);
+    if list.jobs.len() != count { save(project, &list)?; }
+    Ok(())
+}
+
 pub fn due<'a>(list: &'a JobList, now_ms: u64) -> Vec<&'a Job> {
     list.jobs.iter().filter(|job| job.next_ms <= now_ms).collect()
 }
