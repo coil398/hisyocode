@@ -155,12 +155,16 @@ pub enum ThreadInfoItem {
 #[serde(default)]
 pub struct ThreadInfoCard {
     pub visible: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub expanded: bool,
     pub hidden: BTreeSet<ThreadInfoItem>,
 }
 
 impl Default for ThreadInfoCard {
     fn default() -> Self {
-        Self { visible: true, hidden: BTreeSet::from([ThreadInfoItem::Cost]) }
+        Self { visible: true, collapsed: false, expanded: false, hidden: BTreeSet::from([ThreadInfoItem::Cost]) }
     }
 }
 
@@ -463,6 +467,23 @@ mod tests {
         prefs.cache_compact.min_tokens = 100_000;
         save(&home, &prefs).unwrap();
         assert_eq!(load(&home), prefs);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn thread_info_collapse_defaults_open_and_persists() {
+        let home = tmp();
+        let mut prefs: UiPrefs = serde_json::from_str(r#"{"thread_info":{"visible":true}}"#).unwrap();
+        assert!(!prefs.thread_info.collapsed);
+        prefs.thread_info.collapsed = true;
+        prefs.thread_info.expanded = false;
+        save(&home, &prefs).unwrap();
+        assert!(load(&home).thread_info.collapsed);
+        assert!(!load(&home).thread_info.expanded);
+        prefs.thread_info.collapsed = false;
+        prefs.thread_info.expanded = true;
+        save(&home, &prefs).unwrap();
+        assert!(load(&home).thread_info.expanded);
         let _ = fs::remove_dir_all(&home);
     }
 }

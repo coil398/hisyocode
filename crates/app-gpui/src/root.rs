@@ -2,11 +2,11 @@ use crate::ui_diagnostics;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{ExternalPaths, 
+use gpui::{ExternalPaths, Animation, AnimationExt,
     App, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, Keystroke, SharedString,
     TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
@@ -364,6 +364,44 @@ const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 8] = [
 
 const THREAD_INFO_WIDTH: f32 = 320.;
 const THREAD_INFO_WIDE: f32 = 840.;
+const THREAD_INFO_PILL_WIDTH: f32 = 272.;
+
+fn system_reduced_motion() -> bool {
+    static REDUCED: OnceLock<bool> = OnceLock::new();
+    *REDUCED.get_or_init(|| {
+        if std::env::var("HISYOCODE_REDUCE_MOTION").is_ok_and(|value| value == "1" || value == "true") {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return hisyocode_core::sys::cmd("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output().ok().is_some_and(|output| {
+                    output.status.success() && output.stdout.trim_ascii() == b"false"
+                });
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return hisyocode_core::sys::cmd("defaults")
+                .args(["read", "-g", "NSWorkspaceReduceMotion"])
+                .output().ok().is_some_and(|output| {
+                    output.status.success() && output.stdout.trim_ascii() == b"1"
+                });
+        }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SystemParametersInfoW(action: u32, parameter: u32, value: *mut u32, flags: u32) -> i32;
+            }
+            let mut enabled = 1u32;
+            let ok = unsafe { SystemParametersInfoW(0x1042, 0, &mut enabled, 0) } != 0;
+            return ok && enabled == 0;
+        }
+        #[allow(unreachable_code)]
+        false
+    })
+}
 
 impl DetailFollow {
     /// 描画前の位置が下端なら、次のレイアウトでも下端へ送る。
@@ -466,6 +504,8 @@ pub struct RootView {
     thread_info_items_open: bool,
     thread_info_chip_open: bool,
     thread_info_card_wide: bool,
+    thread_info_animation_ready: bool,
+    thread_info_animation_revision: u64,
     context_gauge_hovered: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     sidebar_context: Option<(SidebarContext, gpui::Point<gpui::Pixels>)>,
@@ -757,6 +797,8 @@ impl RootView {
             thread_info_items_open: false,
             thread_info_chip_open: false,
             thread_info_card_wide: false,
+            thread_info_animation_ready: false,
+            thread_info_animation_revision: 0,
             context_gauge_hovered: false,
             thread_submenu: None,
             sidebar_context: None,
@@ -6754,14 +6796,106 @@ impl RootView {
     fn render_thread_info_card(
         &self,
         data: &ThreadHeaderData<'_>,
+        window: &Window,
+        auto_collapsed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::current();
-        crate::ui::popover_surface(theme).id("thread-info-card")
-            .debug_selector(|| "thread-info-card".into())
-            .w(px(THREAD_INFO_WIDTH)).max_w_full().min_h_0().max_h_full()
-            .overflow_y_scroll().p(crate::theme::SP_3).text_size(crate::theme::TEXT_XS)
-            .child(self.render_thread_info(data, false, cx))
+        let collapsed = !self.fill.prefs.thread_info.expanded
+            && (self.fill.prefs.thread_info.collapsed || auto_collapsed);
+        let view_height = window.viewport_size().height;
+        let animation_id = ("thread-info-animation", self.thread_info_animation_revision);
+        let shell = div().id("thread-info-card-shell")
+            .debug_selector(|| "thread-info-card-shell".into())
+            .flex().flex_col().min_w_0().overflow_hidden()
+            .child(if collapsed {
+                self.render_thread_info_pill(data, cx).into_any_element()
+            } else {
+                crate::ui::thread_info_float_surface(theme).id("thread-info-card")
+                    .debug_selector(|| "thread-info-float-card".into())
+                    .w(px(THREAD_INFO_WIDTH)).max_w_full().min_h_0().max_h_full()
+                    .overflow_y_scroll().p(crate::theme::SP_3).text_size(crate::theme::TEXT_XS)
+                    .child(div().flex().justify_end().pb_1()
+                        .child(icon_button("thread-info-collapse", Icon::Minimize2, "縮小",
+                            ButtonVariant::Ghost, false, true, theme)
+                            .debug_selector(|| "thread-info-collapse".into())
+                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                root.fill.prefs.thread_info.collapsed = true;
+                                root.fill.prefs.thread_info.expanded = false;
+                                root.thread_info_animation_ready = true;
+                                root.thread_info_animation_revision = root.thread_info_animation_revision.wrapping_add(1);
+                                if root.state_writer.is_some() || root.desktop_services {
+                                    root.last_error = root.save_ui_preferences().err();
+                                }
+                                cx.notify();
+                            }))))
+                    .child(self.render_thread_info(data, false, cx))
+                    .into_any_element()
+            });
+        if !self.thread_info_animation_ready || system_reduced_motion() {
+            if collapsed {
+                shell.w(px(THREAD_INFO_PILL_WIDTH)).h(px(36.)).max_h(px(36.)).into_any_element()
+            } else {
+                shell.w(px(THREAD_INFO_WIDTH)).into_any_element()
+            }
+        } else {
+            shell.with_animation(animation_id, Animation::new(Duration::from_millis(220))
+                .with_easing(gpui::ease_in_out), move |shell, progress| {
+                let from_width = if collapsed { THREAD_INFO_WIDTH } else { THREAD_INFO_PILL_WIDTH };
+                let to_width = if collapsed { THREAD_INFO_PILL_WIDTH } else { THREAD_INFO_WIDTH };
+                let from_height = if collapsed { view_height * 0.35 } else { px(36.) };
+                let to_height = if collapsed { px(36.) } else { view_height * 0.35 };
+                shell.w(px(from_width + (to_width - from_width) * progress))
+                    .max_h(from_height + (to_height - from_height) * progress)
+                    .opacity(0.7 + progress * 0.3)
+            })
+            .into_any_element()
+        }
+    }
+
+    fn render_thread_info_pill(
+        &self,
+        data: &ThreadHeaderData<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let logo = data.agent.as_ref().and_then(|(id, _)| crate::ui::provider_logo(id, px(15.)));
+        let model = self.current_model_label().unwrap_or_else(|| "スレッド情報".into());
+        let context = data.usage.as_ref().and_then(|usage| {
+            let context = usage.context?;
+            hisyocode_core::usage::used_percentage(context.used, context.max)
+                .map(|percent| format!("{percent:.0}%"))
+        });
+        let rate = data.limits.as_ref().and_then(|limits| {
+            limits.snapshot.windows.iter()
+                .find(|window| window.window_minutes == Some(300))
+                .or_else(|| limits.snapshot.windows.first())
+                .map(|window| format!("{} {:.0}%", window.label, window.used_percent))
+        });
+        let cost = data.usage.as_ref().and_then(|usage| {
+            usage.breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total))
+        });
+        let summary = [Some(model), context, rate, cost]
+            .into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        crate::ui::popover_surface(theme).id("thread-info-pill")
+            .debug_selector(|| "thread-info-pill".into())
+            .w(px(THREAD_INFO_PILL_WIDTH)).max_w_full().h(px(36.))
+            .px_2().flex().items_center().gap_2().overflow_hidden()
+            .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                root.fill.prefs.thread_info.collapsed = false;
+                root.fill.prefs.thread_info.expanded = true;
+                root.thread_info_animation_ready = true;
+                root.thread_info_animation_revision = root.thread_info_animation_revision.wrapping_add(1);
+                if root.state_writer.is_some() || root.desktop_services {
+                    root.last_error = root.save_ui_preferences().err();
+                }
+                cx.notify();
+            }))
+            .children(logo)
+            .child(crate::theme::single_line(summary).flex_1().min_w_0().text_size(crate::theme::TEXT_MICRO))
+            .child(icon_button("thread-info-expand", Icon::Maximize2, "拡大",
+                ButtonVariant::Ghost, false, true, theme)
+                .debug_selector(|| "thread-info-expand".into()))
     }
 
     fn render_thread_info(
@@ -8443,6 +8577,8 @@ impl Render for RootView {
                     .flatten();
                 let header_data = self.thread_header_data();
                 let show_info = self.show_thread_info_card(header_data.limits.is_some());
+                let float_visible = show_info && (wide_info || self.thread_info_chip_open
+                    || self.fill.prefs.thread_info.expanded);
                 view.child(
                     div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
                     .child(div().id("thread-work-row").flex().flex_row().flex_1().min_w_0().min_h_0()
@@ -8487,12 +8623,13 @@ impl Render for RootView {
                                                 ))
                                                 .child(div().relative().flex().flex_col().flex_1().min_h_0()
                                                     .child(detail)
-                                                    .when(show_info && (wide_info || self.thread_info_chip_open), |area| area.child(
+                                                    .when(float_visible, |area| area.child(
                                                         div().absolute().left_4().right_4().bottom_3()
                                                             .top(if wide_info { crate::theme::SP_3 } else { crate::theme::SP_2 })
                                                             .flex().justify_end().items_start()
                                                             .when(!wide_info, |overlay| overlay.max_h(viewport_height * 0.35))
-                                                            .child(self.render_thread_info_card(&header_data, cx)),
+                                                            .child(self.render_thread_info_card(&header_data, window,
+                                                                !wide_info && !self.fill.prefs.thread_info.expanded, cx)),
                                                     ))))
                                         })
                                 })
@@ -9181,8 +9318,15 @@ mod tests {
         assert_eq!(cx.debug_bounds("detail").unwrap().top(), chip.bottom());
         cx.simulate_click(chip.center(), gpui::Modifiers::default());
         draw(cx);
+        if cx.debug_bounds("thread-info-pill").is_some() {
+            let pill = cx.debug_bounds("thread-info-pill").unwrap();
+            cx.simulate_click(pill.center(), gpui::Modifiers::default());
+            draw(cx);
+            std::thread::sleep(Duration::from_millis(240));
+            draw(cx);
+        }
         let branch = cx.debug_bounds("composer-branch").unwrap().center();
-        assert!(cx.debug_bounds("thread-info-card").unwrap().contains(&branch));
+        assert!(cx.debug_bounds("thread-info-float-card").unwrap().contains(&branch));
         assert!(cx.debug_bounds("chip-branch-main").is_some());
 
         cx.simulate_click(branch, gpui::Modifiers::default());
@@ -9477,7 +9621,12 @@ mod tests {
                         };
                         assert!((detail.right() - main_right).abs() <= px(1.), "{state:?}");
                         if card_visible {
-                            let card = cx.debug_bounds("thread-info-card").unwrap();
+                            let selector = if detail.size.width < px(THREAD_INFO_WIDE) {
+                                "thread-info-pill"
+                            } else {
+                                "thread-info-float-card"
+                            };
+                            let card = cx.debug_bounds(selector).unwrap();
                             assert!((card.right() - (detail.right() - crate::theme::SP_4)).abs() <= px(1.), "{state:?}");
                         }
                         let composer = cx.debug_bounds("composer").unwrap();
@@ -9513,20 +9662,30 @@ mod tests {
             root
         });
         let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let clock = cx.executor();
         let click = |cx: &mut gpui::VisualTestContext, selector| {
-            let point = cx.debug_bounds(selector).unwrap().center();
+            let point = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}; card={:?}, pill={:?}",
+                cx.debug_bounds("thread-info-float-card"), cx.debug_bounds("thread-info-pill"))).center();
             cx.simulate_click(point, gpui::Modifiers::default());
             draw(cx);
         };
         cx.simulate_resize(size(px(1380.), px(650.)));
         draw(cx);
-        let card = cx.debug_bounds("thread-info-card").unwrap();
+        let card = cx.debug_bounds("thread-info-float-card").unwrap();
         let detail = cx.debug_bounds("detail").unwrap();
         assert!(cx.debug_bounds("thread-info-identity").is_some());
         assert!(cx.debug_bounds("chip-cwd-project").is_some());
         assert!(cx.debug_bounds("transcript-rows").unwrap().right() > card.left());
         assert!(card.right() <= detail.right());
         assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
+        click(cx, "thread-info-collapse");
+        assert!(cx.debug_bounds("thread-info-pill").is_some());
+        view.read_with(cx, |root, _| assert!(root.fill.prefs.thread_info.collapsed));
+        click(cx, "thread-info-pill");
+        clock.advance_clock(Duration::from_millis(240));
+        std::thread::sleep(Duration::from_millis(240));
+        draw(cx);
+        assert!(cx.debug_bounds("thread-info-float-card").is_some());
         cx.simulate_keystrokes("escape");
         draw(cx);
         assert_eq!(cx.debug_bounds("detail").unwrap(), detail);
@@ -9535,12 +9694,13 @@ mod tests {
         assert!(cx.debug_bounds("thread-info-toggle-identity").is_none());
         click(cx, "thread-info-items");
         click(cx, "thread-info-toggle-identity");
-        assert!(cx.debug_bounds("thread-info-card").unwrap().size.height < card.size.height);
+        assert!(cx.debug_bounds("thread-info-float-card").unwrap().size.height < card.size.height);
         assert_eq!(cx.debug_bounds("detail").unwrap(), detail);
         let toggle = cx.debug_bounds("thread-info-toggle-visible").unwrap();
         let popover = cx.debug_bounds("thread-info-popover").unwrap();
         assert!(popover.contains(&toggle.center()), "toggle={toggle:?}, popover={popover:?}");
         click(cx, "thread-info-toggle-visible");
+        assert!(!hisyocode_core::ui_prefs::load(&home).thread_info.visible);
         view.read_with(cx, |root, _| {
             assert!(!root.show_thread_info_card(false));
             assert!(!root.thread_info_items_open);
@@ -9556,12 +9716,55 @@ mod tests {
             assert!(root.show_thread_info_card(false));
             assert!(!root.thread_info_items_open);
         });
-        assert!(cx.debug_bounds("thread-info-card").is_some());
-        click(cx, "thread-info-toggle-visible");
+        assert!(cx.debug_bounds("thread-info-float-card").is_some());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        click(cx, "thread-info-collapse");
+        clock.advance_clock(Duration::from_millis(240));
+        std::thread::sleep(Duration::from_millis(240));
+        draw(cx);
+        view.read_with(cx, |root, _| assert!(root.fill.prefs.thread_info.collapsed));
         view.update(cx, |root, _| drop(root.state_writer.take()));
         let saved = hisyocode_core::ui_prefs::load(&home).thread_info;
-        assert!(!saved.visible);
+        assert!(saved.visible);
+        assert!(saved.collapsed);
         assert_eq!(saved.hidden, BTreeSet::from([ThreadInfoItem::Identity, ThreadInfoItem::Cost]));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[gpui::test]
+    fn floating_thread_info_auto_collapses_on_narrow_conversation(cx: &mut gpui::TestAppContext) {
+        let home = temp_home("thread-info-narrow");
+        std::fs::create_dir_all(&home).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("float-narrow", "会話", TurnStatus::Completed);
+            row.cwd = Some(home.join("project"));
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root.fill.prefs = hisyocode_core::ui_prefs::load(&home);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(size(px(720.), px(560.)));
+        draw(cx);
+        let chip = cx.debug_bounds("thread-info-chip").unwrap();
+        cx.simulate_click(chip.center(), gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("thread-info-pill").is_some());
+        assert!(cx.debug_bounds("thread-info-pill").unwrap().size.width <= px(THREAD_INFO_PILL_WIDTH));
+        view.read_with(cx, |root, _| {
+            assert!(!root.fill.prefs.thread_info.collapsed);
+            assert!(!root.fill.prefs.thread_info.expanded);
+        });
+        let pill = cx.debug_bounds("thread-info-pill").unwrap();
+        cx.simulate_click(pill.center(), gpui::Modifiers::default());
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(240));
+        draw(cx);
+        assert!(cx.debug_bounds("thread-info-float-card").is_some());
+        view.read_with(cx, |root, _| {
+            assert!(root.fill.prefs.thread_info.expanded);
+        });
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -9649,7 +9852,14 @@ mod tests {
 
         cx.simulate_click(chip.center(), gpui::Modifiers::default());
         draw(cx);
-        let card = cx.debug_bounds("thread-info-card").unwrap();
+        if let Some(pill) = cx.debug_bounds("thread-info-pill") {
+            cx.simulate_click(pill.center(), gpui::Modifiers::default());
+            draw(cx);
+            clock.advance_clock(std::time::Duration::from_millis(240));
+            std::thread::sleep(std::time::Duration::from_millis(240));
+            draw(cx);
+        }
+        let card = cx.debug_bounds("thread-info-float-card").unwrap();
         let branch = cx.debug_bounds("chip-branch-feature/header").unwrap();
         assert!(card.contains(&branch.center()));
         assert!(card.contains(&cx.debug_bounds("thread-info-model-test-model").unwrap().center()));

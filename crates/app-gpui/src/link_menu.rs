@@ -608,10 +608,18 @@ mod tests {
         assert_clipboard(cx, "first line\nsecond line");
 
         choose(cx, "thread-info-chip");
-        let card = cx.debug_bounds("thread-info-card").unwrap();
+        if let Some(pill) = cx.debug_bounds("thread-info-pill") {
+            cx.simulate_click(pill.center(), gpui::Modifiers::default());
+            draw(cx);
+            cx.executor().advance_clock(std::time::Duration::from_millis(240));
+            std::thread::sleep(std::time::Duration::from_millis(240));
+            draw(cx);
+        }
+        let card = cx.debug_bounds("thread-info-float-card").unwrap();
         let row = cx.debug_bounds("chip-cwd-context-menu-project").unwrap();
         let viewport = cx.update(|window, _| window.viewport_size());
-        assert!(card.contains(&row.center()) && card.right() <= viewport.width);
+        assert!(card.contains(&row.center()) && card.right() <= viewport.width,
+            "card={card:?}, row={row:?}, viewport={viewport:?}");
         let chip = row.center();
         right_click(cx, chip);
         view.read_with(cx, |root, _| {

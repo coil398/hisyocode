@@ -1631,6 +1631,12 @@ mod tests {
         let info_chip = cx.debug_bounds("thread-info-chip").unwrap().center();
         cx.simulate_click(info_chip, gpui::Modifiers::default());
         draw(cx);
+        if let Some(pill) = cx.debug_bounds("thread-info-pill") {
+            cx.simulate_click(pill.center(), gpui::Modifiers::default());
+            draw(cx);
+            std::thread::sleep(std::time::Duration::from_millis(240));
+            draw(cx);
+        }
         drag_to_composer(cx, "github-thread-pr");
         view.read_with(cx, |root, _| {
             assert!(root.thread_info_chip_open);

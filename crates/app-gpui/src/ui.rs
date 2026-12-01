@@ -70,6 +70,8 @@ lucide_icons! {
     ListOrdered => "list-ordered",
     LoaderCircle => "loader-circle",
     MessageSquare => "message-square",
+    Maximize2 => "maximize-2",
+    Minimize2 => "minimize-2",
     PanelRight => "panel-right",
     Plus => "plus",
     RefreshCw => "refresh-cw",
@@ -448,6 +450,17 @@ pub fn popover_surface(theme: Theme) -> Div {
         .bg(rgb(theme.card))
         .text_color(rgb(theme.fg[0]))
         .occlude()
+}
+
+/// 会話上のフロートに使う半透明の面。
+pub fn thread_info_float_surface(theme: Theme) -> Div {
+    div()
+        .rounded(R_LG)
+        .border_1()
+        .border_color(rgb(theme.line_strong))
+        .bg(gpui::rgba((theme.card << 8) | 0xD9))
+        .text_color(rgb(theme.fg[0]))
+        .shadow_sm()
 }
 
 /// ボタンと同じ大きさのアンカーに、メニューを独立してレイアウトする。

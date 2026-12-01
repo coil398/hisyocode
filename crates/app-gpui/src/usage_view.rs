@@ -2236,13 +2236,13 @@ mod limit_tests {
         click(cx, "thread-info-toggle-visible");
         cx.simulate_keystrokes("escape");
         draw(cx);
-        let float = cx.debug_bounds("thread-info-card").unwrap();
+        let float = cx.debug_bounds("thread-info-float-card").unwrap();
         assert!(float.contains(&cx.debug_bounds("thread-info-usage").unwrap().center()));
 
         click(cx, "thread-info");
         click(cx, "thread-info-items");
         click(cx, "thread-info-toggle-usage");
-        assert!(cx.debug_bounds("thread-info-card").unwrap().size.height < float.size.height);
+        assert!(cx.debug_bounds("thread-info-float-card").unwrap().size.height < float.size.height);
         view.read_with(cx, |root, _| {
             assert!(root.fill.prefs.thread_info.hidden.contains(&super::super::ThreadInfoItem::Usage));
         });
