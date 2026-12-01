@@ -115,8 +115,7 @@ impl RootView {
         };
         if let Some((draft, error)) = self.failed_send_drafts.remove(&key) {
             self.restore_sent_draft(draft);
-            self.fill.announce(hisyocode_core::announce::error(&error));
-            self.last_error = Some(error);
+            let _ = self.thread_failed(Some(key), error);
         }
     }
 

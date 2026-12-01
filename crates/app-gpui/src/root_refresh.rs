@@ -575,7 +575,7 @@ impl RootView {
         });
         match job {
             Ok(job) => { self.refresh.reconnecting.insert(key.clone(), job); }
-            Err(error) if self.selected_key().as_ref() == Some(key) => self.last_error = Some(error),
+            Err(error) if self.selected_key().as_ref() == Some(key) => { self.thread_errors.insert(key.clone(), error); }
             Err(_) => {}
         }
         cx.notify();
@@ -2004,7 +2004,7 @@ impl RootView {
             let Some(result) = job.poll() else { return true };
             if selected.as_ref() == Some(key) {
                 if let Err(error) = result {
-                    self.last_error = Some(error);
+                    self.thread_errors.insert(key.clone(), error);
                 }
             }
             changed = true;
@@ -2628,7 +2628,7 @@ mod queue_tests {
         wait_agent_jobs(&mut root);
         assert!(!root.thread_send_pending(&key));
         assert!(!root.refresh.reconnecting.contains_key(&key));
-        assert_eq!(root.last_error.as_deref(), Some("処理結果を受け取れない"));
+        assert_eq!(root.shown_error().map(String::as_str), Some("処理結果を受け取れない"));
         root.composer.set_draft(MESSAGE);
         root.dispatch("composer.send").unwrap();
         wait_agent_jobs(&mut root);
@@ -2742,14 +2742,14 @@ mod queue_tests {
         root.composer.set_draft("/goal");
         root.dispatch("composer.send").unwrap();
         wait_agent_jobs(&mut root);
-        assert!(root.last_error.is_some());
+        assert!(root.shown_error().is_some());
         assert_eq!(root.composer.draft, "/goal");
         assert!(!root.thread_send_pending(&key));
 
         root.queue_selected = Some(item.id.clone());
         root.dispatch("queue.sendNow").unwrap();
         wait_agent_jobs(&mut root);
-        assert!(root.last_error.is_some());
+        assert!(root.shown_error().is_some());
         assert!(!root.thread_send_pending(&key));
         assert_eq!(root.queue.list(&key), [item]);
         assert!(root.queue.threads[&key].held);
@@ -2781,13 +2781,73 @@ mod queue_tests {
             assert_eq!(root.composer.draft, MESSAGE);
             assert_eq!(root.composer.attachments[0].path, attachment);
             assert!(!root.pending_prompts.contains_key(&key));
-            assert_eq!(root.last_error.as_deref(), Some("この操作に未対応"));
+            assert_eq!(root.shown_error().map(String::as_str), Some("この操作に未対応"));
             assert!(!root.poll_agent_jobs());
             cx.notify();
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("conversation-error-close").is_some());
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn send_errors_stay_on_their_thread_until_a_send_succeeds() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        let other = super::super::test_session("h-other", "other", TurnStatus::Completed);
+        let other_key = ThreadKey::of(&other);
+        root.list.push(other);
+        resume(&root);
+        // The fake live session rejects non-default turn options.
+        root.turn_options.insert(key.clone(), TurnOptions { effort: Some("high".into()), ..Default::default() });
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        wait_agent_jobs(&mut root);
+        assert_eq!(root.shown_error().map(String::as_str), Some("この操作に未対応"));
+        assert!(root.last_error.is_none());
+
+        root.select_key(&other_key);
+        assert!(root.shown_error().is_none());
+        root.select_key(&key);
+        assert_eq!(root.shown_error().map(String::as_str), Some("この操作に未対応"));
+
+        // A send that fails before reaching the agent belongs to the thread too.
+        root.project_git.switching = true;
+        root.composer.set_draft(MESSAGE);
+        assert_eq!(root.dispatch("composer.send").unwrap_err(), "ブランチを切り替え中");
+        assert_eq!(root.shown_error().map(String::as_str), Some("ブランチを切り替え中"));
+        root.select_key(&other_key);
+        assert!(root.shown_error().is_none());
+        root.select_key(&key);
+        root.project_git.switching = false;
+
+        // A global error still shows on every thread.
+        root.last_error = Some("全体のエラー".into());
+        root.thread_errors.remove(&key);
+        root.select_key(&other_key);
+        assert_eq!(root.shown_error().map(String::as_str), Some("全体のエラー"));
+        root.select_key(&key);
+        root.last_error = None;
+
+        // A send that succeeds later clears the thread's earlier failure.
+        root.turn_options.remove(&key);
+        root.composer.set_draft(MESSAGE);
+        root.dispatch("composer.send").unwrap();
+        root.thread_errors.insert(key.clone(), "前の失敗".into());
+        wait_agent_jobs(&mut root);
+        assert!(root.shown_error().is_none());
+        assert!(root.thread_errors.is_empty());
+    }
+
+    #[test]
+    fn closing_the_banner_dismisses_the_thread_error_first() {
+        let (mut root, key, _) = queued_root(TurnStatus::Completed);
+        root.last_error = Some("全体のエラー".into());
+        root.thread_errors.insert(key.clone(), "スレッドのエラー".into());
+        assert_eq!(root.shown_error().map(String::as_str), Some("スレッドのエラー"));
+        root.dismiss_shown_error();
+        assert_eq!(root.shown_error().map(String::as_str), Some("全体のエラー"));
+        root.dismiss_shown_error();
+        assert!(root.shown_error().is_none());
     }
 }
 

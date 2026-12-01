@@ -155,7 +155,7 @@ impl RootView {
         &self, corner: Corner, panel: gpui::Stateful<gpui::Div>,
     ) -> impl IntoElement {
         let top = self.composer.top.clone();
-        let notice = self.last_error.as_ref().map(|_| self.composer.notice_top.clone());
+        let notice = self.shown_error().map(|_| self.composer.notice_top.clone());
         gpui::canvas(move |anchor, window, cx| {
             let edge = [top.get(), notice.as_ref().and_then(|top| top.get())]
                 .into_iter().flatten().fold(anchor.top(), Pixels::min);

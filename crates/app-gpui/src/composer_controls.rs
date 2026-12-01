@@ -918,12 +918,15 @@ impl RootView {
         };
         // Save the user's choice even if the current connection drops before it applies.
         self.remember_permission(provider, &mode);
-        self.save_thread_permission(key, mode.clone());
+        self.save_thread_permission(key.clone(), mode.clone());
         if let Some((agent, thread)) = active {
-            self.last_error = self.queue_remote(move || {
+            let owner = Some(key);
+            if let Err(error) = self.queue_thread_remote(owner.clone(), move || {
                 agent.set_permission_mode(&thread, &mode)?;
                 Ok(Box::new(|_| Ok(())))
-            }).err();
+            }) {
+                let _ = self.thread_failed(owner, error);
+            }
         }
     }
 

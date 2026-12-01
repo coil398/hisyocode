@@ -123,6 +123,15 @@ fn force_queued_prompt(
     }
 }
 
+/// 表示中のスレッドへの操作。失敗はそのスレッドを開いている間だけ出す。
+fn thread_scoped_command(command: &str) -> bool {
+    matches!(command, "composer.send" | "composer.sendAndNew" | "composer.steer" | "composer.cyclePermission"
+        | "composer.cycleEffort" | "events.rollback")
+        || command.starts_with("queue.") || command.starts_with("approval.")
+        || (command.starts_with("thread.")
+            && !matches!(command, "thread.new" | "thread.newClose" | "thread.select" | "thread.undo" | "thread.settleRange"))
+}
+
 fn log_queue_send(item: &QueueItem, result: &str) {
     hisyocode_core::dlog::kv("queue.send", &[
         ("thread", &item.thread.0), ("item", &item.id), ("result", result),
@@ -516,6 +525,8 @@ pub struct RootView {
     pub focus: Focus,
     pub marked: Vec<ThreadKey>,
     pub last_error: Option<String>,
+    /// スレッドに対する操作のエラー。そのスレッドを表示している間だけ出す。
+    pub thread_errors: BTreeMap<ThreadKey, String>,
     expanded_error: Option<String>,
     login_terminals: BTreeMap<String, LoginTerminal>,
     pending_login: Option<PendingLogin>,
@@ -811,6 +822,7 @@ impl RootView {
             focus: Focus::Composer,
             marked: Vec::new(),
             last_error: None,
+            thread_errors: BTreeMap::new(),
             expanded_error: None,
             login_terminals: BTreeMap::new(),
             pending_login: None,
@@ -1262,7 +1274,12 @@ impl RootView {
             self.fill.announcement = None;
             self.last_error = None;
             self.live.last_error = None;
+            if let Some(key) = self.displayed_key() {
+                self.thread_errors.remove(&key);
+            }
         }
+        // スレッドへの操作のエラーは、そのスレッドを開いている間だけ出す。
+        let error_owner = (sends_prompt || thread_scoped_command(command)).then(|| self.displayed_key()).flatten();
         let result = self.dispatch_inner(command);
         match &result {
             Ok(()) => {
@@ -1277,7 +1294,10 @@ impl RootView {
                 }
             }
             Err(error) => {
-                self.last_error = Some(error.clone());
+                match error_owner.filter(|key| self.displayed_key().as_ref() == Some(key)) {
+                    Some(key) => { self.thread_errors.insert(key, error.clone()); }
+                    None => self.last_error = Some(error.clone()),
+                }
                 if !command.starts_with("palette.") {
                     self.fill.announce(hisyocode_core::announce::error(error));
                 }
@@ -2112,7 +2132,7 @@ impl RootView {
         if let Some((remote, thread)) = self.selected_remote() {
             let agent = remote.agent();
             let thread = thread.clone();
-            return self.queue_remote(move || {
+            return self.queue_thread_remote(self.displayed_key(), move || {
                 agent.clear(&thread)?;
                 Ok(Box::new(|_| Ok(())))
             });
@@ -2536,6 +2556,7 @@ impl RootView {
             match result {
                 Ok(true) => {
                     root.show_pending_prompt(&key, &text, &images, false);
+                    root.thread_errors.remove(&key);
                     root.recent_sent_prompts.insert(key, AcceptedPrompt { text, at: Instant::now() });
                 }
                 Ok(false) => {
@@ -2620,6 +2641,8 @@ impl RootView {
                 return;
             }
         };
+        // 送れたので、このスレッドの前の失敗は消す。
+        self.thread_errors.remove(&key);
         self.recent_sent_prompts.insert(key, accepted);
         if let Some(error) = compact_error {
             self.fill.note(error);
@@ -2657,6 +2680,7 @@ impl RootView {
             self.fill.note(error);
         }
         if let Some(key) = key {
+            self.thread_errors.remove(&key);
             self.recent_sent_prompts.insert(key, AcceptedPrompt { text: text.into(), at: Instant::now() });
         }
         self.live.refresh();
@@ -2981,7 +3005,7 @@ impl RootView {
         self.queue_send_now_held.remove(&key);
         let Ok(item) = self.queue.remove(&item.id) else { return };
         if let Err(error) = self.send_queued_prompt(item) {
-            self.last_error = Some(error);
+            self.thread_errors.insert(key, error);
         }
     }
 
@@ -3018,6 +3042,7 @@ impl RootView {
         }
         match result {
             Ok(delivery @ (QueueDelivery::Sent(_) | QueueDelivery::Steered)) => {
+                self.thread_errors.remove(&item.thread);
                 self.recent_sent_prompts.insert(item.thread, AcceptedPrompt { text: item.text, at: Instant::now() });
                 if let QueueDelivery::Sent(Some(error)) = delivery {
                     self.fill.note(error);
@@ -3026,9 +3051,9 @@ impl RootView {
             }
             Ok(QueueDelivery::Interrupted | QueueDelivery::Ready) => self.queue.defer_send_now(&item.id),
             Err(error) => {
+                let key = item.thread.clone();
                 self.queue.requeue_front(item);
-                self.fill.announce(hisyocode_core::announce::error(&error));
-                self.last_error = Some(error);
+                let _ = self.thread_failed(Some(key), error);
             }
         }
         self.persist_queue();
@@ -3278,6 +3303,25 @@ impl RootView {
         Some((remote, thread))
     }
 
+    /// 入力欄の上に出すエラー。表示中のスレッドのものを先に、なければ全体のものを返す。
+    pub fn shown_error(&self) -> Option<&String> {
+        self.displayed_key().and_then(|key| self.thread_errors.get(&key)).or(self.last_error.as_ref())
+    }
+
+    fn dismiss_shown_error(&mut self) {
+        if self.displayed_key().and_then(|key| self.thread_errors.remove(&key)).is_none() {
+            self.last_error = None;
+        }
+    }
+
+    /// スレッドの操作の失敗を、そのスレッドを開いている間だけ出す。対象がなければ全体のエラーとして返す。
+    pub(crate) fn thread_failed(&mut self, key: Option<ThreadKey>, error: String) -> Result<(), String> {
+        let Some(key) = key else { return Err(error) };
+        self.fill.announce(hisyocode_core::announce::error(&error));
+        self.thread_errors.insert(key, error);
+        Ok(())
+    }
+
     pub(crate) fn displayed_key(&self) -> Option<ThreadKey> {
         if self.new_thread.open || self.displaying_web_plugin() {
             return None;
@@ -3312,10 +3356,13 @@ impl RootView {
         let input = if slash.is_some() { &draft } else { &text };
         let selected = self.displayed_key();
         let cutoff = self.cache_compact_cutoff(remote.session(&thread), input);
-        self.queue_remote(move || {
+        self.queue_thread_remote(selected.clone(), move || {
             let input = if slash.is_some() { &draft } else { &text };
             let compact_error = LivePanel::send_existing_input(&agent, &thread, input, &images, &options, cutoff)?;
             Ok(Box::new(move |root| {
+                if let Some(key) = &selected {
+                    root.thread_errors.remove(key);
+                }
                 root.finish_remote_composer(selected, &draft, &attachments, open_new)?;
                 if compact { root.last_compact = Some("圧縮した".into()); }
                 if let Some(error) = compact_error {
@@ -3410,18 +3457,18 @@ impl RootView {
         self.local_jobs.push(("approval.submit", Box::new(move || {
             let result = answer(&approval.1);
             Ok(Box::new(move |root| {
-                if result.is_ok() {
-                    root.input_answers.remove(&approval);
-                    root.approval_answers.insert(approval, true);
-                    if let Some(draft) = draft {
-                        if root.displayed_key() == selected && root.composer.draft == draft {
-                            root.composer.set_draft("");
-                        }
-                    }
-                } else {
+                if let Err(error) = result {
                     root.approval_answers.remove(&approval);
+                    return root.thread_failed(Some(approval.0), error);
                 }
-                result
+                root.input_answers.remove(&approval);
+                root.approval_answers.insert(approval, true);
+                if let Some(draft) = draft {
+                    if root.displayed_key() == selected && root.composer.draft == draft {
+                        root.composer.set_draft("");
+                    }
+                }
+                Ok(())
             }))
         })));
         Ok(())
@@ -3466,9 +3513,10 @@ impl RootView {
         complete: impl FnOnce(&mut Self, Result<T, String>) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         if self.desktop_services {
+            let owner = thread_scoped_command(name).then(|| self.displayed_key()).flatten();
             self.manual_jobs.push_back((name, Box::new(move || {
                 let result = work();
-                Ok(Box::new(move |root| complete(root, result)))
+                Ok(Box::new(move |root| complete(root, result).or_else(|error| root.thread_failed(owner, error))))
             })));
             Ok(())
         } else {
@@ -3533,6 +3581,17 @@ impl RootView {
         self.remote_busy = true;
         self.remote_job = Some(Box::new(job));
         Ok(())
+    }
+
+    /// スレッドへの操作を他の PC に頼む。失敗はそのスレッドだけに出す。
+    fn queue_thread_remote(
+        &mut self, key: Option<ThreadKey>,
+        job: impl FnOnce() -> Result<RemoteCompletion, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.queue_remote(move || Ok(match job() {
+            Ok(finish) => Box::new(move |root: &mut Self| finish(root).or_else(|error| root.thread_failed(key, error))),
+            Err(error) => Box::new(move |root: &mut Self| root.thread_failed(key, error)),
+        }))
     }
 
     fn drive_remotes(&mut self, started: std::time::Instant, cx: &mut Context<Self>) {
@@ -5389,7 +5448,7 @@ impl RootView {
             let before = remote.latest_turn_id(thread).ok_or("巻き戻すターンがない")?;
             let agent = remote.agent();
             let thread = thread.clone();
-            return self.queue_remote(move || {
+            return self.queue_thread_remote(self.displayed_key(), move || {
                 agent.revert(&thread, &before)?;
                 Ok(Box::new(|root| { root.palette.close(); Ok(()) }))
             });
@@ -5463,7 +5522,7 @@ impl RootView {
         if let Some((remote, thread)) = self.selected_remote() {
             let agent = remote.agent();
             let thread = thread.clone();
-            return self.queue_remote(move || {
+            return self.queue_thread_remote(self.displayed_key(), move || {
                 agent.compact(&thread)?;
                 Ok(Box::new(|root| { root.last_compact = Some("圧縮した".into()); root.palette.close(); Ok(()) }))
             });
@@ -7846,7 +7905,7 @@ impl RootView {
                         crate::theme::MOTION_POP, crate::theme::MOTION_SHIFT)).with_priority(crate::theme::Z_TOAST),
                 ))
             })
-            .when_some(self.last_error.as_ref(), |parent, error| {
+            .when_some(self.shown_error(), |parent, error| {
                 let (message, detail) = error.split_once('\n').unwrap_or((error, error));
                 let has_detail = message != detail;
                 let expanded = self.expanded_error.as_ref() == Some(error);
@@ -7865,7 +7924,7 @@ impl RootView {
                     .child(crate::ui::icon_close_button("conversation-error-close", "エラーを閉じる", theme)
                         .debug_selector(|| "conversation-error-close".into())
                         .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                            root.last_error = None;
+                            root.dismiss_shown_error();
                             root.expanded_error = None;
                             cx.notify();
                         })));
