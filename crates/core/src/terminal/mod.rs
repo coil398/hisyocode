@@ -20,9 +20,10 @@ use crate::agent::location::HostOs;
 pub use persist::{SavedTerminal, load, persist_path, save};
 pub use project::{ProjectDirectory, ProjectTerminal};
 pub use render::{display_lines, TerminalStyle};
+pub use alacritty_terminal::term::TermMode as TerminalMode;
 pub use alacritty_terminal::term::cell::Flags as TerminalFlags;
 pub use alacritty_terminal::vte::ansi::{Color as TerminalColor, CursorShape as TerminalCursorShape, NamedColor as TerminalNamedColor};
-pub use shells::{ShellChoice, list_shells, list_shells_on};
+pub use shells::{home_shell, ShellChoice, list_shells, list_shells_on};
 
 /// 5000 行 / 8MiB で切る。
 pub const MAX_LINES: usize = 5_000;

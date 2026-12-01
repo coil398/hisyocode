@@ -6,12 +6,12 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, outline, point, px, rgb, size, App, Bounds, ClickEvent, Context, CursorStyle,
-    FontFeatures, FontStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    FontFeatures, FontStyle, FontWeight, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     Point, ScrollWheelEvent, StrikethroughStyle, TextRun, UnderlineStyle, Window,
 };
 use hisyocode_core::agent::location::{HostOs, Location};
 use hisyocode_core::terminal::{
-    spawn_shell, ProjectDirectory, ProjectTerminal, TerminalCursorShape, TerminalFlags,
+    spawn_shell, ProjectDirectory, ProjectTerminal, TerminalCursorShape, TerminalFlags, TerminalMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,8 +41,19 @@ impl Default for PanelPrefs {
 #[derive(Default)]
 pub(super) struct ProjectTerminals {
     projects: BTreeMap<String, Panel>,
+    independent: Panel,
+    fullscreen: Option<Fullscreen>,
     drag: Option<(String, Pixels, f32)>,
     closing: BTreeSet<usize>,
+}
+
+struct Fullscreen {
+    project: Option<ProjectDirectory>,
+    focus: Focus,
+    settings: bool,
+    usage: bool,
+    menu: Option<super::ComposerMenu>,
+    editor: Option<super::workspaces::WorkspaceEditor>,
 }
 
 #[derive(Default)]
@@ -147,6 +158,20 @@ impl ProjectTerminals {
         }
     }
 
+    fn panel(&self, key: Option<&str>) -> Option<&Panel> {
+        match key {
+            Some(key) => self.projects.get(key),
+            None => Some(&self.independent),
+        }
+    }
+
+    fn panel_mut(&mut self, key: Option<&str>) -> Option<&mut Panel> {
+        match key {
+            Some(key) => self.projects.get_mut(key),
+            None => Some(&mut self.independent),
+        }
+    }
+
     fn preferences(&self) -> BTreeMap<String, PanelPrefs> {
         self.projects.iter().map(|(key, panel)| (key.clone(), panel.prefs)).collect()
     }
@@ -214,12 +239,23 @@ impl RootView {
         ProjectDirectory::new(cwd, location)
     }
 
+    pub(crate) fn fullscreen_terminal(&self) -> bool {
+        self.project_terminals.fullscreen.is_some()
+    }
+
+    fn terminal_tab_project(&self) -> Result<Option<ProjectDirectory>, String> {
+        if let Some(full) = &self.project_terminals.fullscreen {
+            return Ok(full.project.clone());
+        }
+        self.terminal_project().map(Some)
+    }
+
     fn visible_project_terminal(&self) -> Option<(&Panel, &Tab)> {
-        if self.displaying_web_plugin() {
+        if !self.fullscreen_terminal() && self.displaying_web_plugin() {
             return None;
         }
-        let key = self.terminal_project().ok()?.key();
-        let panel = self.project_terminals.projects.get(&key)?;
+        let key = self.terminal_tab_project().ok()?.map(|project| project.key());
+        let panel = self.project_terminals.panel(key.as_deref())?;
         if !panel.open {
             return None;
         }
@@ -231,8 +267,8 @@ impl RootView {
     }
 
     fn visible_project_tab_mut(&mut self) -> Option<&mut Tab> {
-        let key = self.terminal_project().ok()?.key();
-        let panel = self.project_terminals.projects.get_mut(&key)?;
+        let key = self.terminal_tab_project().ok()?.map(|project| project.key());
+        let panel = self.project_terminals.panel_mut(key.as_deref())?;
         if !panel.open {
             return None;
         }
@@ -315,6 +351,45 @@ impl RootView {
         Ok(())
     }
 
+    pub(super) fn leave_fullscreen_terminal(&mut self) {
+        if let Some(full) = self.project_terminals.fullscreen.take() {
+            self.focus = full.focus;
+            self.settings.open = full.settings;
+            self.usage_page.open = full.usage;
+            self.composer_menu = full.menu;
+            self.workspace_editor = full.editor;
+        }
+    }
+
+    pub(super) fn toggle_fullscreen_terminal(&mut self, maximize_drawer: bool) -> Result<(), String> {
+        if self.fullscreen_terminal() {
+            self.leave_fullscreen_terminal();
+            return Ok(());
+        }
+        let project = if maximize_drawer {
+            Some(self.terminal_project()?)
+        } else {
+            if self.project_terminals.independent.tabs.is_empty() {
+                self.spawn_shell_tab(None)?;
+            }
+            None
+        };
+        if self.palette.open || self.focus == Focus::Palette {
+            self.palette.close();
+            self.focus = if self.settings.open { Focus::Settings } else { self.settings.return_focus };
+        }
+        self.project_terminals.fullscreen = Some(Fullscreen {
+            project,
+            focus: self.focus,
+            settings: std::mem::take(&mut self.settings.open),
+            usage: std::mem::take(&mut self.usage_page.open),
+            menu: self.composer_menu.take(),
+            editor: self.workspace_editor.take(),
+        });
+        self.focus = Focus::Terminal;
+        Ok(())
+    }
+
     pub(super) fn toggle_project_terminal(&mut self) -> Result<(), String> {
         let project = self.terminal_project()?;
         let panel = self.project_terminals.projects.entry(project.key()).or_default();
@@ -323,7 +398,7 @@ impl RootView {
             self.focus_composer();
         } else {
             if panel.tabs.is_empty() {
-                self.spawn_project_terminal(project)?;
+                self.spawn_shell_tab(Some(project))?;
             } else {
                 panel.open = true;
             }
@@ -333,18 +408,21 @@ impl RootView {
     }
 
     pub(super) fn add_project_terminal(&mut self) -> Result<(), String> {
-        let project = self.terminal_project()?;
-        self.spawn_project_terminal(project)?;
+        let project = self.terminal_tab_project()?;
+        self.spawn_shell_tab(project)?;
         self.focus = Focus::Terminal;
         Ok(())
     }
 
-    fn spawn_project_terminal(&mut self, project: ProjectDirectory) -> Result<(), String> {
-        let key = project.key();
+    fn spawn_shell_tab(&mut self, project: Option<ProjectDirectory>) -> Result<(), String> {
+        let key = project.as_ref().map(ProjectDirectory::key);
         let id = self.terminal_workers.id();
-        let worker = self.terminal_workers.start(Target::Project(key.clone(), id), move || {
-            let choice = project.shell()?;
-            let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
+        let worker = self.terminal_workers.start(Target::Panel(key.clone(), id), move || {
+            let (choice, cwd) = match project {
+                Some(project) => (project.shell()?, Some(project.cwd)),
+                None => hisyocode_core::terminal::home_shell()?,
+            };
+            let io = spawn_shell(&choice, cwd.as_deref(), HostOs::current())?;
             let title = if matches!(choice.location, Location::Wsl { .. }) {
                 choice.label
             } else {
@@ -352,7 +430,10 @@ impl RootView {
             };
             Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))))
         })?;
-        let panel = self.project_terminals.projects.entry(key).or_default();
+        let panel = match key {
+            Some(key) => self.project_terminals.projects.entry(key).or_default(),
+            None => &mut self.project_terminals.independent,
+        };
         let starting = TabStart {
             active: panel.tabs.get(panel.active).map(|tab| tab.id),
             open: panel.open,
@@ -435,7 +516,7 @@ impl RootView {
 
     fn apply_terminal_update(&mut self, message: Message, copy: impl FnOnce(String)) -> bool {
         match message.target {
-            Target::Project(key, id) => {
+            Target::Panel(key, id) => {
                 if let Event::Closed(result) = message.event {
                     if self.project_terminals.closing.remove(&id) {
                         if let Err(error) = result {
@@ -446,7 +527,7 @@ impl RootView {
                     return false;
                 }
                 let visible = self.visible_project_terminal().is_some_and(|(_, tab)| tab.id == id);
-                let Some(panel) = self.project_terminals.projects.get_mut(&key) else {
+                let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) else {
                     return false;
                 };
                 let Some(index) = panel.tabs.iter().position(|tab| tab.id == id) else {
@@ -469,6 +550,9 @@ impl RootView {
                             if visible && self.focus == Focus::Terminal {
                                 self.focus = starting.focus;
                             }
+                        }
+                        if visible && !panel.open {
+                            self.leave_fullscreen_terminal();
                         }
                         self.fill.announce(hisyocode_core::announce::error(&error));
                         self.last_error = Some(error);
@@ -573,10 +657,12 @@ impl RootView {
     }
 
     pub(super) fn resize_project_terminal(&mut self, window: &Window, chat_width: f32) {
-        let Ok(project) = self.terminal_project() else {
+        let fullscreen = self.fullscreen_terminal();
+        let Ok(project) = self.terminal_tab_project() else {
             return;
         };
-        let Some(panel) = self.project_terminals.projects.get_mut(&project.key()) else {
+        let key = project.map(|project| project.key());
+        let Some(panel) = self.project_terminals.panel_mut(key.as_deref()) else {
             return;
         };
         if !panel.open {
@@ -589,8 +675,11 @@ impl RootView {
         let colors = (theme.fg[0], theme.log);
         let rem = window.rem_size();
         let width = px(chat_width - 2. * OUTPUT_PADDING);
-        let height = px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
-            - CONTROL_H.to_pixels(rem);
+        let height = if fullscreen {
+            window.viewport_size().height
+        } else {
+            px(panel.prefs.height.clamp(MIN_HEIGHT, max_height(window)) - RESIZE_HANDLE_HEIGHT)
+        } - CONTROL_H.to_pixels(rem);
         let layout = (size(width, height), rem);
         let new_size = (width > px(0.) && tab.size != Some(layout)).then(|| {
             let cell = cell_size(window);
@@ -667,7 +756,8 @@ impl RootView {
             return div().into_any_element();
         };
         let theme = Theme::current();
-        let key = self.terminal_project().expect("visible project").key();
+        let fullscreen = self.fullscreen_terminal();
+        let key = self.terminal_tab_project().expect("visible terminal").map(|project| project.key());
         let drag_key = key.clone();
         let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));
 
@@ -680,9 +770,10 @@ impl RootView {
             .flex_shrink_0()
             .min_w_0()
             .w_full()
-            .h(px(height))
+            .when(fullscreen, |body| body.flex_1().h_full())
+            .when(!fullscreen, |body| body.h(px(height)))
             .bg(rgb(theme.log))
-            .child(
+            .when_some(drag_key.filter(|_| !fullscreen), |body, drag_key| body.child(
                 div()
                     .id("terminal-resize")
                     .h(px(RESIZE_HANDLE_HEIGHT))
@@ -698,7 +789,7 @@ impl RootView {
                                 Some((drag_key.clone(), event.position.y, height));
                         }),
                     ),
-            )
+            ))
             .child(
                 div()
                     .flex()
@@ -743,8 +834,7 @@ impl RootView {
                                                 move |this, _: &ClickEvent, window, cx| {
                                                     if let Some(panel) = this
                                                         .project_terminals
-                                                        .projects
-                                                        .get_mut(&key)
+                                                        .panel_mut(key.as_deref())
                                                     {
                                                         if let Some(index) = panel
                                                             .tabs
@@ -771,8 +861,7 @@ impl RootView {
                                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                                 if let Some(panel) = this
                                                     .project_terminals
-                                                    .projects
-                                                    .get_mut(&close_key)
+                                                    .panel_mut(close_key.as_deref())
                                                 {
                                                     if let Some(index) = panel
                                                         .tabs
@@ -780,10 +869,15 @@ impl RootView {
                                                         .position(|item| item.id == tab_id)
                                                     {
                                                         let tab = panel.remove(index);
+                                                        let empty = !panel.open;
                                                         this.project_terminals.closing.insert(tab.id);
                                                         tab.worker.close();
-                                                        if !panel.open {
-                                                            this.focus_composer();
+                                                        if empty {
+                                                            if this.fullscreen_terminal() {
+                                                                this.leave_fullscreen_terminal();
+                                                            } else {
+                                                                this.focus_composer();
+                                                            }
                                                         }
                                                         this.last_error = None;
                                                         cx.notify();
@@ -804,14 +898,23 @@ impl RootView {
                         ),
                     )
                     .child(div().flex_1())
-                    .child(super::command_button(cx, "composer.citeTerminal", "端末抜粋を入れる", theme))
-                    .child(
+                    .when(!fullscreen, |bar| bar.child(super::command_button(cx, "composer.citeTerminal", "端末抜粋を入れる", theme)))
+                    .child(crate::ui::icon_button(
+                        "terminal-maximize", crate::ui::Icon::Square,
+                        if fullscreen { "元の表示に戻す" } else { "全画面" },
+                        crate::ui::ButtonVariant::Ghost, fullscreen, true, theme,
+                    ).on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.last_error = this.toggle_fullscreen_terminal(true).err();
+                        this.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    })))
+                    .when(!fullscreen, |bar| bar.child(
                         super::toolbar_button("terminal-hide", "—", "ターミナルを隠す", theme)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let _ = this.dispatch("terminal.toggle");
                                 cx.notify();
                             })),
-                    ),
+                    )),
             )
             .child(self.render_terminal_grid(tab, window, cx))
             .into_any_element()
@@ -827,6 +930,10 @@ impl RootView {
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let prepaint_bounds = bounds.clone();
         let mouse_down_bounds = bounds.clone();
+        let mouse_up_bounds = bounds.clone();
+        let scroll_bounds = bounds.clone();
+        let mouse = tab.grid.style.map_or(TerminalMode::empty(), |style| style.mouse);
+        let reporting = mouse.intersects(TerminalMode::MOUSE_MODE);
         let entity = cx.entity();
 
         div()
@@ -837,20 +944,41 @@ impl RootView {
             .relative()
             .overflow_hidden()
             .id(("terminal-grid", tab.id))
+            .debug_selector(|| "terminal-grid".into())
             .cursor(CursorStyle::IBeam)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+            .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
                     let (row, col, right) = mouse_cell(event.position, mouse_down_bounds.get(), cell);
-                    tab.selecting = true;
-                    tab.worker.send(Command::Select(row, col, right, false));
+                    if reporting {
+                        if let Some(button) = mouse_button(event.button) {
+                            tab.report_mouse(mouse, button, false, event.modifiers, row, col);
+                        }
+                    } else if event.button == MouseButton::Left {
+                        tab.selecting = true;
+                        tab.worker.send(Command::Select(row, col, right, false));
+                    }
                     this.focus = Focus::Terminal;
                     this.ensure_focus(cx).focus(window);
                     cx.notify();
                 }
             }))
+            .when(reporting, |grid| grid.capture_any_mouse_up(cx.listener(move |this, event: &gpui::MouseUpEvent, _, _| {
+                if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
+                    if let Some(button) = mouse_button(event.button) {
+                        let (row, col, _) = mouse_cell(event.position, mouse_up_bounds.get(), cell);
+                        tab.report_mouse(mouse, button, true, event.modifiers, row, col);
+                    }
+                }
+            })))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, _| {
                 if let Some(tab) = this.visible_project_tab_mut().filter(|tab| tab.id == tab_id) {
-                    if tab.selecting && event.pressed_button == Some(MouseButton::Left) {
+                    if mouse.contains(TerminalMode::MOUSE_MOTION)
+                        || (mouse.contains(TerminalMode::MOUSE_DRAG) && event.pressed_button.is_some())
+                    {
+                        let (row, col, _) = mouse_cell(event.position, bounds.get(), cell);
+                        let button = event.pressed_button.and_then(mouse_button).unwrap_or(3);
+                        tab.report_mouse(mouse, 32 + button, false, event.modifiers, row, col);
+                    } else if tab.selecting && event.pressed_button == Some(MouseButton::Left) {
                         let (row, col, right) = mouse_cell(event.position, bounds.get(), cell);
                         tab.worker.send(Command::Select(row, col, right, true));
                     }
@@ -862,7 +990,12 @@ impl RootView {
                     tab.wheel_pixels += f32::from(event.delta.pixel_delta(cell.height).y);
                     let lines = (tab.wheel_pixels / row_height) as i32;
                     tab.wheel_pixels -= lines as f32 * row_height;
-                    if lines != 0 {
+                    if reporting {
+                        let (row, col, _) = mouse_cell(event.position, scroll_bounds.get(), cell);
+                        for _ in 0..lines.unsigned_abs() {
+                            tab.report_mouse(mouse, if lines > 0 { 64 } else { 65 }, false, event.modifiers, row, col);
+                        }
+                    } else if lines != 0 {
                         tab.worker.send(Command::Scroll(lines));
                     }
                     cx.stop_propagation();
@@ -912,6 +1045,42 @@ impl RootView {
                         .child(terminal_input_field(&self.text_input, "project", cx)),
                 )
             })
+    }
+}
+
+fn mouse_button(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+impl Tab {
+    fn report_mouse(&self, mode: TerminalMode, button: u8, release: bool, mods: Modifiers, row: usize, col: usize) {
+        let row = row.min(self.grid.rows.len().saturating_sub(1));
+        let col = col.min(self.grid.rows.first().map_or(0, |cells| cells.len().saturating_sub(1)));
+        let modifiers = 4 * u8::from(mods.shift) + 8 * u8::from(mods.alt) + 16 * u8::from(mods.control);
+        let bytes = if mode.contains(TerminalMode::SGR_MOUSE) {
+            let ending = if release { 'm' } else { 'M' };
+            format!("\x1b[<{};{};{}{ending}", button + modifiers, col + 1, row + 1).into_bytes()
+        } else {
+            let button = if release { 3 } else { button };
+            let mut bytes = vec![27, b'[', b'M', 32 + button + modifiers];
+            for coord in [col, row] {
+                if mode.contains(TerminalMode::UTF8_MOUSE) && coord < 2015 {
+                    let ch = char::from_u32(33 + coord as u32).unwrap();
+                    bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                } else if coord < 223 {
+                    bytes.push(33 + coord as u8);
+                } else {
+                    return;
+                }
+            }
+            bytes
+        };
+        self.worker.send(Command::Write(bytes));
     }
 }
 
@@ -1078,7 +1247,11 @@ fn paint_grid(
 }
 
 fn terminal_key(stroke: &str, application_cursor: bool) -> Option<Vec<u8>> {
-    let (modifiers, key) = stroke.rsplit_once('-').unwrap_or(("", stroke));
+    let (modifiers, key) = if let Some(prefix) = stroke.strip_suffix("--") {
+        (prefix, "-")
+    } else {
+        stroke.rsplit_once('-').unwrap_or(("", stroke))
+    };
     let mut shift = false;
     let mut alt = false;
     let mut ctrl = false;
@@ -1151,11 +1324,18 @@ fn terminal_key(stroke: &str, application_cursor: bool) -> Option<Vec<u8>> {
         }
         "tab" => b'\t',
         "escape" => b'\x1b',
-        "space" if ctrl => 0,
+        "space" | "@" | "2" if ctrl => 0,
+        "[" | "3" if ctrl => 27,
+        "\\" | "4" if ctrl => 28,
+        "]" | "5" if ctrl => 29,
+        "^" | "6" if ctrl => 30,
+        "_" | "-" | "7" if ctrl => 31,
+        "?" | "8" if ctrl => 127,
+        "space" if alt => b' ',
         _ => match key.as_bytes() {
             [letter @ b'a'..=b'z'] if ctrl => letter - b'a' + 1,
             [letter @ b'a'..=b'z'] if alt && shift => letter.to_ascii_uppercase(),
-            [letter @ b'a'..=b'z'] if alt => *letter,
+            [byte] if alt && byte.is_ascii_graphic() => *byte,
             _ => return None,
         },
     };
@@ -1181,7 +1361,7 @@ mod tests {
 
     fn push_test_tab(workers: &mut Workers, panel: &mut Panel, key: &str, title: &str, shell: impl ShellIo + Send + 'static) {
         let id = workers.id();
-        let worker = workers.start(Target::Project(key.into(), id), move || {
+        let worker = workers.start(Target::Panel(Some(key.into()), id), move || {
             Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(shell)))), None))
         }).unwrap();
         panel.push(id, worker, title.into(), None);
@@ -1223,25 +1403,25 @@ mod tests {
         assert!(terminal_key("cmd-c", false).is_none());
     }
 
+    struct InputSpy(Arc<std::sync::Mutex<Vec<u8>>>, Vec<u8>);
+    impl ShellIo for InputSpy {
+        fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
+        }
+        fn read(&mut self) -> Result<Vec<u8>, String> {
+            Ok(std::mem::take(&mut self.1))
+        }
+        fn close(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     #[gpui::test]
     fn project_terminal_receives_control_keys_and_committed_ime_text(cx: &mut gpui::TestAppContext) {
         use gpui::{ElementInputHandler, InputHandler};
         use hisyocode_core::ui_prefs::TextSize;
         use std::sync::Mutex;
-
-        struct InputSpy(Arc<Mutex<Vec<u8>>>);
-        impl ShellIo for InputSpy {
-            fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(())
-            }
-            fn read(&mut self) -> Result<Vec<u8>, String> {
-                Ok(Vec::new())
-            }
-            fn close(&mut self) -> Result<(), String> {
-                Ok(())
-            }
-        }
 
         let written = Arc::new(Mutex::new(Vec::new()));
         let (view, cx) = cx.add_window_view(|_, _| {
@@ -1251,7 +1431,7 @@ mod tests {
             root.focus = Focus::Terminal;
             let key = root.terminal_project().unwrap().key();
             let panel = root.project_terminals.projects.entry(key.clone()).or_default();
-            push_test_tab(&mut root.terminal_workers, panel, &key, "sh", InputSpy(written.clone()));
+            push_test_tab(&mut root.terminal_workers, panel, &key, "sh", InputSpy(written.clone(), Vec::new()));
             root
         });
         cx.update(|window, cx| window.draw(cx).clear());
@@ -1323,6 +1503,27 @@ mod tests {
             right_panel.size.width + (right_panel.left() - terminal.left())
         );
 
+        let tab_id = view.update(cx, |root, cx| {
+            let id = root.visible_project_terminal().unwrap().1.id;
+            root.toggle_fullscreen_terminal(true).unwrap();
+            cx.notify();
+            id
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let maximized = cx.debug_bounds("project-terminal").unwrap();
+        assert_eq!((maximized.top(), maximized.bottom()), (px(0.), px(720.)));
+        assert_eq!(maximized.left(), terminal.left());
+        assert_eq!(maximized.right(), terminal.right());
+        view.update(cx, |root, cx| {
+            assert_eq!(root.visible_project_terminal().unwrap().1.id, tab_id);
+            assert!(root.project_terminals.independent.tabs.is_empty());
+            root.dispatch("terminal.fullscreen").unwrap();
+            assert_eq!(root.visible_project_terminal().unwrap().1.id, tab_id);
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(cx.debug_bounds("project-terminal").unwrap(), terminal);
+
         view.update(cx, |root, cx| {
             root.fill.prefs.right_panel.open = false;
             cx.notify();
@@ -1333,6 +1534,72 @@ mod tests {
         assert!(terminal.top() > composer.bottom());
         assert!((terminal.left() - sidebar_resize.right()).abs() <= px(1.));
         assert_eq!(terminal.right(), px(1280.));
+    }
+
+    #[gpui::test]
+    fn independent_fullscreen_owns_the_workspace_and_routes_input(cx: &mut gpui::TestAppContext) {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            assert!(root.terminal_project().is_err());
+            let id = root.terminal_workers.id();
+            let spy = InputSpy(written.clone(), b"\x1b[?1002h\x1b[?1006h\x1b[38;5;196;48;2;1;2;3mX".to_vec());
+            let worker = root.terminal_workers.start(Target::Panel(None, id), move || {
+                Ok((Backend::Project(Box::new(ProjectTerminal::new(Box::new(spy)))), None))
+            }).unwrap();
+            root.project_terminals.independent.push(id, worker, "sh".into(), None);
+            root.show_panel_tab(crate::root::right_panel::PanelTab::Diff);
+            root
+        });
+        cx.simulate_resize(size(px(1280.), px(720.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let composer = cx.debug_bounds("composer").unwrap();
+        let panel = cx.debug_bounds("right-panel").unwrap();
+        let shortcut = crate::keys::FULLSCREEN_TERMINAL;
+        cx.simulate_keystrokes(shortcut);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let body = cx.debug_bounds("project-terminal").unwrap();
+        let edge = cx.debug_bounds("sidebar-resize").unwrap().right();
+        assert_eq!(body.left(), edge + px(1.)); // サイドバーの右罫線
+        assert_eq!((body.top(), body.right(), body.bottom()), (px(0.), px(1280.), px(720.)));
+        assert!(body.contains(&composer.center()) && body.contains(&panel.center()));
+
+        cx.simulate_keystrokes("a escape tab ctrl-c ctrl-d ctrl-z ctrl-[ f5 up alt-x ctrl-k");
+        let dims = |root: &RootView| {
+            let rows = &root.visible_project_terminal().unwrap().1.grid.rows;
+            (rows.first().map_or(0, |row| row.len()), rows.len())
+        };
+        let before = view.update(cx, |root, _| {
+            root.wait_for_terminal_test(|root| written.lock().unwrap().as_slice()
+                == b"a\x1b\t\x03\x04\x1a\x1b\x1b[15~\x1b[A\x1bx\x0b" && dims(root).1 > 24);
+            dims(root)
+        });
+        view.update(cx, |root, _| {
+            root.wait_for_terminal_test(|root| {
+                let grid = &root.visible_project_terminal().unwrap().1.grid;
+                grid.style.is_some_and(|s| s.mouse.contains(TerminalMode::SGR_MOUSE))
+                    && grid.rows[0][0].fg == 0xff0000 && grid.rows[0][0].bg == 0x010203
+            });
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let corner = cx.debug_bounds("terminal-grid").unwrap().origin + point(px(1.), px(1.));
+        cx.simulate_click(corner, Modifiers::default());
+        view.update(cx, |root, _| {
+            root.wait_for_terminal_test(|_| written.lock().unwrap().ends_with(b"\x1b[<0;1;1M\x1b[<0;1;1m"));
+        });
+        cx.simulate_resize(size(px(1500.), px(900.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.update(cx, |root, _| root.wait_for_terminal_test(|root| {
+            let after = dims(root);
+            after.0 > before.0 && after.1 > before.1
+        }));
+        cx.simulate_keystrokes(shortcut);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        view.read_with(cx, |root, _| assert!(!root.project_terminal_open()));
+        assert!(cx.debug_bounds("composer").is_some());
+        cx.simulate_keystrokes(shortcut);
+        cx.simulate_keystrokes("b");
+        view.update(cx, |root, _| root.wait_for_terminal_test(|_| written.lock().unwrap().ends_with(b"b")));
     }
 
     #[test]
@@ -1506,7 +1773,7 @@ mod tests {
         panel.active = 0;
 
         let failed = root.terminal_workers.id();
-        let worker = root.terminal_workers.start(Target::Project(key, failed), || Err("cannot start shell".into())).unwrap();
+        let worker = root.terminal_workers.start(Target::Panel(Some(key), failed), || Err("cannot start shell".into())).unwrap();
         let starting = TabStart { active: Some(panel.tabs[0].id), open: true, focus: root.focus };
         panel.push(failed, worker, String::new(), Some(starting));
         root.focus = Focus::Terminal;

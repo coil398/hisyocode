@@ -8,9 +8,12 @@ pub struct Binding {
     pub command: &'static str,
 }
 
+pub(crate) const FULLSCREEN_TERMINAL: &str = if cfg!(target_os = "macos") { "cmd-shift-t" } else { "ctrl-shift-t" };
+
 /// 既定。macOS 用に cmd も同じコマンドへ載せる。
 pub fn default_bindings() -> &'static [Binding] {
     &[
+        Binding { keys: FULLSCREEN_TERMINAL, command: "terminal.fullscreen" },
         Binding { keys: "ctrl-`", command: "terminal.toggle" },
         Binding { keys: "cmd-`", command: "terminal.toggle" },
         Binding { keys: "ctrl-k", command: "palette.open" },

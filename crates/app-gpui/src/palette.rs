@@ -229,6 +229,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("approval.always", "このセッションで許可"),
         ("approval.deny", "拒否"),
         ("terminal.toggle", "ターミナル"),
+        ("terminal.fullscreen", "ターミナルを全画面"),
         ("composer.cyclePermission", "承認方法を切り替え"),
         ("composer.cycleEffort", "思考量を切り替え"),
         ("find.next", "次の一致"),
@@ -454,7 +455,7 @@ const DEFAULT_GROUPS: &[(&str, &[&str])] = &[
     ("会話", &["composer.send", "thread.interrupt", "thread.stop", "find.open"]),
     ("表示", &["list.toggleGroup", "workspace.toggleGrouping", "detail.cycleTools"]),
     ("接続", &["mcp.sharing", "remote.link", "remote.unlink"]),
-    ("その他", &["terminal.toggle", "diagnostics.export"]),
+    ("その他", &["terminal.toggle", "terminal.fullscreen", "diagnostics.export"]),
 ];
 
 fn match_rank(haystack: &str, needle: &str) -> Option<u8> {

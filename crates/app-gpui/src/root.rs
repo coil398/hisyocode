@@ -893,6 +893,12 @@ impl RootView {
                 _ => Ok(()),
             };
         }
+        if self.lookup_key(&normalized).as_deref() == Some("terminal.fullscreen") {
+            return self.toggle_fullscreen_terminal(false);
+        }
+        if self.fullscreen_terminal() {
+            return self.write_terminal_key(&normalized);
+        }
         if normalized == "escape" && self.thread_info_open {
             if !std::mem::take(&mut self.project_git.picker) {
                 self.close_thread_info();
@@ -1117,6 +1123,9 @@ impl RootView {
     }
 
     pub fn dispatch(&mut self, command: &str) -> Result<(), String> {
+        if self.fullscreen_terminal() && !matches!(command, "terminal.fullscreen" | "terminal.add" | "sidebar.toggle") {
+            self.leave_fullscreen_terminal();
+        }
         let editing_queue = self.queue_editing.is_some();
         let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew")
             || (command == "confirm" && self.pending_confirm.is_none() && !self.palette.open);
@@ -1589,6 +1598,7 @@ impl RootView {
             "approval.allow" | "approval.once" => self.decide_current_approval("allow"),
             "approval.always" => self.decide_current_approval("always"),
             "approval.deny" => self.decide_current_approval("deny"),
+            "terminal.fullscreen" => self.toggle_fullscreen_terminal(false),
             "terminal.toggle" => self.toggle_project_terminal(),
             "terminal.add" => self.add_project_terminal(),
             "cursor.up" => {
@@ -1862,6 +1872,7 @@ impl RootView {
     }
 
     pub fn select_key(&mut self, key: &ThreadKey) {
+        self.leave_fullscreen_terminal();
         if self.displayed_key().as_ref() != Some(key) {
             self.selection_revision += 1;
             self.refresh.live_select = None;
@@ -3022,7 +3033,7 @@ impl RootView {
             return Ok(());
         }
         self.palette.close();
-        if matches!(command.as_str(), "settings.open" | "usage.open") {
+        if matches!(command.as_str(), "settings.open" | "usage.open" | "terminal.fullscreen") {
             return self.dispatch_inner(&command);
         }
         self.close_settings();
@@ -4046,7 +4057,7 @@ impl RootView {
                         )),
                 )
             })
-            .child(self.usage_footer(false, theme, cx))
+            .child(self.sidebar_terminal_footer(self.usage_footer(false, theme, cx), false, theme, cx))
             .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
                 .absolute().top_0().bottom_0().right_0().w(px(5.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -4386,7 +4397,7 @@ impl RootView {
                         .children(bottom_rail_plugins),
                 )
             })
-            .child(self.usage_footer(true, theme, cx))
+            .child(self.sidebar_terminal_footer(self.usage_footer(true, theme, cx), true, theme, cx))
     }
 
 
@@ -8113,6 +8124,9 @@ impl Render for RootView {
         }
         self.refresh_picker_accounts(cx);
         self.sync_empty_composer();
+        if self.fullscreen_terminal() {
+            self.plugins.webview.borrow_mut().hide_all();
+        }
         self.sync_webview_state(window, cx);
         self.sidebar.sync_clock();
         self.refresh_usage(cx);
@@ -8225,7 +8239,25 @@ impl Render for RootView {
                     this.ime_cancel_key_up();
                 }
             }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let stroke = keystroke_label(&event.keystroke);
+                if this.lookup_key(&stroke).as_deref() == Some("terminal.fullscreen") {
+                    this.last_error = this.toggle_fullscreen_terminal(false).err();
+                    this.ensure_focus(cx).focus(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if this.fullscreen_terminal() {
+                    if this.ime_commit_key(&event.keystroke.key, cx)
+                        || (!this.is_composing() && this.write_terminal_key(&stroke).is_ok())
+                    {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.fullscreen_terminal() {
+                    return;
+                }
                 #[cfg(windows)]
                 this.log_ime_key("gpui.key_down", &event.keystroke, event.is_held, window);
                 let input = this.platform_input_target(window);
@@ -8324,8 +8356,12 @@ impl Render for RootView {
                 } else {
                     this.notify_text_input(input, cx);
                 }
-            }))
-            .when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, cx)))
+            }));
+        if self.fullscreen_terminal() {
+            let body = body.child(views.sidebar.clone()).child(self.render_project_terminal(window, cx));
+            return ui_diagnostics::TimedElement(body.into_element());
+        }
+        let body = body.when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, cx)))
             .when(!self.settings.open, |view| {
                 view.child(gpui::AnyView::from(views.sidebar.clone()).cached(
                     div().w(px(widths.sidebar)).h_full().flex_shrink_0().style().clone(),

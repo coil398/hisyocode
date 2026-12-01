@@ -8,7 +8,7 @@ use gpui::SharedString;
 use hisyocode_core::dlog;
 use hisyocode_core::terminal::{
     display_lines, ProjectTerminal, Terminal, TerminalColor, TerminalCursorShape, TerminalFlags,
-    TerminalNamedColor,
+    TerminalMode, TerminalNamedColor,
 };
 
 use super::project_terminal::CitationDestination;
@@ -18,7 +18,7 @@ const LOGIN_TICK: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Target {
-    Project(String, usize),
+    Panel(Option<String>, usize),
     Login(usize),
 }
 
@@ -486,6 +486,7 @@ pub(super) struct Cursor {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct GridStyle {
+    pub mouse: TerminalMode,
     pub cursor: Cursor,
     pub cursor_color: u32,
     pub background: u32,
@@ -516,6 +517,7 @@ impl Grid {
         let content = terminal.content();
         let cursor = content.cursor;
         let style = GridStyle {
+            mouse: content.mode & (TerminalMode::MOUSE_MODE | TerminalMode::SGR_MOUSE | TerminalMode::UTF8_MOUSE),
             cursor: Cursor {
                 row: cursor.point.line.0 + content.display_offset as i32,
                 col: cursor.point.column.0,
@@ -636,7 +638,7 @@ mod tests {
         let (start, starting) = mpsc::channel();
         let workers = Workers::default();
         let worker = workers
-            .start(Target::Project("pty".into(), 0), move || {
+            .start(Target::Panel(Some("pty".into()), 0), move || {
                 starting.recv_timeout(WAIT).unwrap();
                 let shell = Spy {
                     ops,
@@ -716,7 +718,7 @@ mod tests {
         let (closed, done) = mpsc::channel();
         let workers = Workers::default();
         let worker = workers
-            .start(Target::Project("pty".into(), 1), move || {
+            .start(Target::Panel(Some("pty".into()), 1), move || {
                 let shell = BlockedShell {
                     entered,
                     release: unblock,
