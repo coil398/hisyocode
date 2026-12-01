@@ -6313,11 +6313,11 @@ impl RootView {
             }
         }
         let top = self.detail_list.logical_scroll_top().item_ix;
-        let (first, last) = if top >= self.detail_list.item_count() {
-            // 下端に追従している間は位置から行を引けない。直近のターンが短いと
-            // 古い仮置きの行も見えるので、前の描画で並べた行から読む。
+        let follow_tail = top >= self.detail_list.item_count();
+        let (first, last) = if follow_tail {
+            // 下端に追従中は、前の描画で並べた行がある場合だけ範囲を見直す。
             let Some(first) = drawn.filter(|_| !self.detail_rows.is_empty()) else {
-                self.request_history_window(0..0, cx);
+                self.request_tail_history_window(0..0, cx);
                 return;
             };
             let last = self.detail_rows.len() - 1;
@@ -6337,7 +6337,11 @@ impl RootView {
         let window = turns.next().map_or(0..0, |first| {
             first.saturating_sub(2)..turns.next_back().unwrap_or(first).saturating_add(3)
         });
-        self.request_history_window(window, cx);
+        if follow_tail {
+            self.request_tail_history_window(window, cx);
+        } else {
+            self.request_history_window(window, cx);
+        }
     }
 
     fn render_detail(&mut self, content_width: gpui::Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -6555,7 +6559,11 @@ impl RootView {
             ).child(
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
-                        root.detail_list_drawn = Some(root.detail_list_drawn.map_or(index, |drawn| drawn.min(index)));
+                        // Browsing history can paint a much earlier row; don't reuse
+                        // that row as a live-edge viewport after a jump to the end.
+                        if !away {
+                            root.detail_list_drawn = Some(root.detail_list_drawn.map_or(index, |drawn| drawn.min(index)));
+                        }
                         // リストの内在幅の計測でも、吹き出しの割合は会話の幅を基準にする。
                         div().w_full().px(crate::theme::SP_4)
                             .child(div().w(content_width).mx_auto()

@@ -7,6 +7,37 @@ use hisyocode_core::event_replay::{History, TurnStub};
 use hisyocode_core::{diff_comments, extra, project_meta, settings_layers, titles};
 use hisyocode_core::usage_history::ThreadBreakdown;
 
+fn history_viewport_window(
+    requested: Range<usize>, previous: &Range<usize>, end: usize, follow_tail: bool,
+) -> Range<usize> {
+    let window = if requested.start >= end || requested.is_empty() {
+        0..0
+    } else {
+        requested.start..requested.end.min(end)
+    };
+    if !follow_tail || previous.is_empty() || previous.end != end {
+        return window;
+    }
+    // At the live edge, hydrating an old turn can push its own top out of view.
+    // Evicting it immediately makes the shorter placeholder visible again.
+    // Hold the measured tail until the reader scrolls away or a new turn advances it.
+    let start = if window.is_empty() { previous.start } else { window.start.min(previous.start) };
+    start..end
+}
+
+#[test]
+fn following_history_tail_does_not_evict_rows_when_they_grow() {
+    let end = 100;
+    let mut kept = history_viewport_window(92..104, &(0..0), end, true);
+    for measured in [97..104, 100..104, 95..104, 0..0] {
+        kept = history_viewport_window(measured, &kept, end, true);
+        assert_eq!(kept, 92..100);
+    }
+    assert_eq!(history_viewport_window(98..104, &(19..24), end, true), 98..100);
+    assert_eq!(history_viewport_window(19..24, &kept, end, false), 19..24);
+    assert_eq!(history_viewport_window(99..105, &kept, end + 1, true), 99..101);
+}
+
 #[derive(Default)]
 pub(super) struct RefreshState {
     owned_watcher: Option<OwnedWatcher>,
@@ -21,6 +52,7 @@ pub(super) struct RefreshState {
     detail_has_rates: bool,
     history: Option<WindowedHistory>,
     window: Range<usize>,
+    window_follows_tail: bool,
     history_selected: bool,
     palette_history: Option<(u64, u64)>,
     prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
@@ -559,11 +591,24 @@ impl RootView {
     }
 
     pub(super) fn request_history_window(&mut self, window: Range<usize>, cx: &mut Context<Self>) {
+        self.request_history_viewport(window, false, cx);
+    }
+
+    pub(super) fn request_tail_history_window(&mut self, window: Range<usize>, cx: &mut Context<Self>) {
+        self.request_history_viewport(window, true, cx);
+    }
+
+    fn request_history_viewport(&mut self, window: Range<usize>, follow_tail: bool, cx: &mut Context<Self>) {
         let end = self.list.selected_session().map_or(0, |session| {
             session.turns.len().saturating_sub(hisyocode_core::event_replay::RECENT_TURNS)
         });
-        let window = if window.start >= end { 0..0 } else { window.start..window.end.min(end) };
-        if self.refresh.detail_busy || self.refresh.window == window {
+        if self.refresh.detail_busy {
+            return;
+        }
+        let preserve_tail = follow_tail && self.refresh.window_follows_tail;
+        let window = history_viewport_window(window, &self.refresh.window, end, preserve_tail);
+        self.refresh.window_follows_tail = follow_tail;
+        if self.refresh.window == window {
             return;
         }
         self.refresh.window = window;
@@ -578,6 +623,7 @@ impl RootView {
         self.refresh.history = None;
         self.refresh.detail = None;
         self.refresh.window = 0..0;
+        self.refresh.window_follows_tail = false;
         self.list.take_detail();
         self.markdown_cache.borrow_mut().retain_turns(|_| false);
         if let Some(watcher) = &self.refresh.owned_watcher {
