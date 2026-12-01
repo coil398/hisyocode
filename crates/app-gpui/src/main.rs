@@ -20,9 +20,33 @@ fn main() {
     gpui::Application::new()
         .with_assets(hisyocode::ui::IconAssets)
         .run(|cx| {
+            #[cfg(target_os = "macos")]
+            set_application_icon();
             hisyocode::root::open(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(target_os = "macos")]
+fn set_application_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{NSData, NSString};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let icon = NSImage::imageNamed(&NSString::from_str("hisyocode.icns")).or_else(|| {
+        // The embedded PNG is the 512 px render of logo-macos.svg.
+        let data = NSData::with_bytes(include_bytes!("../assets/logo-macos.png"));
+        NSImage::initWithData(NSImage::alloc(), &data)
+    });
+    if let Some(icon) = icon {
+        // SAFETY: AppKit is called on the main thread with a non-null image.
+        unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
+    } else {
+        hisyocode_core::dlog::err("app.icon", "failed to load the macOS app icon");
+    }
 }
 
 fn open_cwd_from_args<I, S>(args: I) -> Option<String>

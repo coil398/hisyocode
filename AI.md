@@ -70,6 +70,12 @@ cargo run -p hisyocode
 
 止め方は Ctrl+C。次からは同じディレクトリで `cargo run -p hisyocode` だけ。
 
+macOS で `.app` を作って起動する場合は `brew install librsvg` を実行してから、以下を実行する。
+
+```bash
+bash scripts/dist-mac.sh && open target/dist/hisyocode.app
+```
+
 テスト:
 
 ```
