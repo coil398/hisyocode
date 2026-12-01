@@ -113,7 +113,8 @@ fn install_script_replaces_only_with_the_same_signer_at_the_same_path() {
     assert!(body(&dest).contains("new"));
     assert_eq!(designated(&dest).as_deref(), Some(SAME));
     assert!(stderr(&output).contains(&format!("dest={}", dest.display())));
-    // 隣に置いた作業フォルダーは残さない。古い版は次の起動で片付ける。
+    // 隣に置いた作業フォルダーも古い版も残さない。
+    assert!(!root.path().join("Applications/hisyocode.app.old").exists());
     let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
         .unwrap()
         .filter_map(Result::ok)

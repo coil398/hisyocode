@@ -33,7 +33,6 @@ stage=$(mktemp -d "$parent/.hisyocode-install-XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 /usr/bin/ditto "$source" "$stage/hisyocode.app"
 /usr/bin/codesign --verify --deep --strict "$stage/hisyocode.app"
-# 古い版は hisyocode が次に起動したときに片付ける（release_update::cleanup_backups）。
 backup="$dest.old"
 rm -rf "$backup"
 if [[ -d "$dest" ]]; then mv "$dest" "$backup"; fi
@@ -42,6 +41,8 @@ if ! mv "$stage/hisyocode.app" "$dest"; then
     echo "入れ替えに失敗しました。元の版に戻しました" >&2
     exit 1
 fi
+# 起動中の版は消したファイルも開いたまま動き続ける。古い .app は残さない。
+rm -rf "$backup"
 installed_req=$(designated "$dest")
 if [[ "$installed_req" != "$new_req" ]]; then
     echo "入れ替えたあとの署名が想定と違います: $installed_req" >&2
