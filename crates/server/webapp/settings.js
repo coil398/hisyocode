@@ -34,7 +34,9 @@ export function installSettings({ rpc, element, button, icon, error, canPush, lo
           select("textSize", "文字の大きさ", [["small", "小さめ"], ["standard", "標準"], ["large", "大きめ"]]),
         ] },
         { name: "動き", rows: [
-          { id: "shiftEnter", name: "Shift+Enter で送信", kind: "toggle", value: appearance.get("shiftEnter") },
+          ...(matchMedia("(hover: none) and (pointer: coarse)").matches ? [] : [
+            { id: "shiftEnter", name: "Shift+Enter で送信", kind: "toggle", value: appearance.get("shiftEnter") },
+          ]),
           { id: "notifications", name: "通知", description: location.protocol !== "https:" ? "HTTPS のときだけ使える" :
             !canPush ? "通知に対応するブラウザーで使えます" : pushProblem?.message || "", kind: "toggle", value: pushEnabled, disabled: !canPush || !loadedPush },
         ] },

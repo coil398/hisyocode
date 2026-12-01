@@ -31,6 +31,8 @@ const state = {
   connectionNoticeUntil: 0,
 };
 const cacheKey = "hisyocode-phone-sidebar";
+const launchKey = "hisyocode-phone-launch";
+const touchPrimary = matchMedia("(hover: none) and (pointer: coarse)").matches;
 const connectionNoticeDuration = 4000;
 const cache = { sidebar: null, details: [] };
 let nextId = 0;
@@ -72,6 +74,26 @@ function errorMessage(error, id = "error") {
     $(id).replaceChildren(icon("circle-alert"), element("span", error.message), close);
   }
   show(id, Boolean(error));
+}
+
+function savedLaunch() {
+  try { return JSON.parse(localStorage.getItem(launchKey)) || {}; } catch { return {}; }
+}
+
+function savedLaunchOptions(provider) {
+  return savedLaunch().agents?.[provider];
+}
+
+function rememberLaunch(fields) {
+  try {
+    const saved = savedLaunch();
+    saved.provider = fields.provider;
+    saved.agents ||= {};
+    saved.agents[fields.provider] = {
+      model: fields.model || "", effort: fields.effort || "", permissionMode: fields.permissionMode || "",
+    };
+    localStorage.setItem(launchKey, JSON.stringify(saved));
+  } catch { /* Storage may be disabled. */ }
 }
 
 function statusLabel(node, text, active) {
@@ -1369,6 +1391,7 @@ function updateLaunchModel() {
 
 function fillLaunchOptions() {
   const agent = picker.agents.find(row => row.id === $("provider").value);
+  const saved = picker.source ? null : savedLaunchOptions(agent?.id);
   const accounts = agent?.accounts || [];
   $("account").replaceChildren(new Option("既定", ""), ...accounts.map(name => new Option(name, name)));
   if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
@@ -1376,7 +1399,9 @@ function fillLaunchOptions() {
   const modes = agent?.permissions || [];
   const names = permissionLabels[agent?.id] || permissionLabels.default;
   $("permission").replaceChildren(...modes.map(mode => new Option(names[mode], mode)));
-  if (modes.includes(agent?.defaultPermission)) $("permission").value = agent.defaultPermission;
+  const permissionMode = saved && modes.includes(saved.permissionMode)
+    ? saved.permissionMode : agent?.defaultPermission;
+  if (modes.includes(permissionMode)) $("permission").value = permissionMode;
   show("permission-label", modes.length > 0);
   show("initial-photo-button", Boolean(agent?.images));
   if (!agent?.images) {
@@ -1396,6 +1421,9 @@ function fillModels(model, effort) {
     picker.models = [...picker.models, { id: model, name: model, efforts: effort ? [effort] : [] }];
   }
   const defaults = picker.project && picker.agents.find(row => row.id === provider)?.defaults;
+  const saved = picker.project && !picker.source ? savedLaunchOptions(provider) : null;
+  if (model === undefined && saved && Object.hasOwn(saved, "model")) model = saved.model;
+  if (effort === undefined && saved && Object.hasOwn(saved, "effort")) effort = saved.effort;
   model ??= defaults?.model;
   effort ??= defaults?.effort;
   $("model-name").replaceChildren(new Option("既定", ""), ...picker.models.map(row =>
@@ -1456,6 +1484,8 @@ async function openModel(fresh, source = null, spawnQuote = null) {
       next.agents = installed;
       $("provider").replaceChildren(...installed.map(row => new Option(providerName(row.id), row.id)));
       if (!installed.length) throw new Error("使えるエージェントがありません");
+      const rememberedProvider = !source && savedLaunch().provider;
+      if (installed.some(row => row.id === rememberedProvider)) $("provider").value = rememberedProvider;
       fillLaunchOptions();
       if (source && installed.some(row => row.id === source.thread.provider)) {
         $("provider").value = source.thread.provider;
@@ -1511,6 +1541,7 @@ $("model-form").addEventListener("submit", async event => {
   try {
     const parts = current.spawnQuote ? [] : await promptParts(text, Array.from(photos));
     const started = await rpc("phone.start", { ...fields, parts });
+    rememberLaunch({ ...fields, permissionMode: $("permission").value });
     if (state.route !== route) return;
     openThread(threadHash({ key: "", threadId: started.threadId }));
     if (current.spawnQuote) {
@@ -1628,10 +1659,42 @@ $("pair-form").addEventListener("submit", async event => {
 });
 for (const [input, submit] of [["prompt", "send"], ["initial-prompt", "model-submit"]]) {
   $(input).addEventListener("keydown", event => {
+    if (touchPrimary) return;
     if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
         event.shiftKey !== appearance.get("shiftEnter") || event.altKey || event.ctrlKey || event.metaKey) return;
     event.preventDefault();
     $(submit).click();
+  });
+}
+for (const [input, photos, buttonId, errorId, launch] of [
+  ["prompt", "photos", "photo-button", "error", false],
+  ["initial-prompt", "initial-photos", "initial-photo-button", "model-error", true],
+]) {
+  $(input).addEventListener("paste", event => {
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    let images = Array.from(clipboard.files || []).filter(file => file.type.startsWith("image/"));
+    if (!images.length) {
+      images = Array.from(clipboard.items || [])
+        .filter(item => item.kind === "file" && item.type.startsWith("image/"))
+        .map(item => item.getAsFile()).filter(Boolean);
+    }
+    if (!images.length) return;
+    if ($(buttonId).hidden) {
+      errorMessage(new Error("写真は送れない"), errorId);
+      return;
+    }
+    const inputNode = $(photos);
+    const existing = Array.from(inputNode.files);
+    if (existing.length + images.length > 4) {
+      errorMessage(new Error("写真は 4 枚まで"), errorId);
+    }
+    const transfer = new DataTransfer();
+    for (const file of existing) transfer.items.add(file);
+    for (const file of images.slice(0, Math.max(0, 4 - existing.length))) transfer.items.add(file);
+    inputNode.files = transfer.files;
+    photosChanged(photos, buttonId);
+    if (launch) updateLaunchDraft();
   });
 }
 $("compose").addEventListener("submit", event => { event.preventDefault(); send(false); });

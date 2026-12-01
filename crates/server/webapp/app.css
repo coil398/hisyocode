@@ -192,7 +192,7 @@ input, textarea, select {
 .project-section { margin-inline-start: var(--sp-2); }
 .project-heading { display: flex; align-items: center; position: relative; color: var(--fg-secondary); }
 .project-heading :is(h2, h3) { flex: 1; min-width: 0; font-size: var(--text-xs); font-weight: 600; }
-.project-heading :is(h2, h3):not(:has(button)) { padding: var(--sp-2); }
+.project-heading :is(h2, h3):not(:has(button)) { padding: var(--sp-2); overflow-wrap: anywhere; }
 .project-heading:has(.project-count) .project-toggle { padding-inline-end: 40px; }
 .project-count {
   position: absolute;
@@ -929,7 +929,7 @@ dialog.sheet:not(.new-thread)::before {
   grid-template-rows: 1fr;
 }
 .disclosure-content, .thread-entry-content { min-height: 0; }
-.thread-entry { position: relative; }
+.thread-entry { position: relative; grid-template-columns: minmax(0, 1fr); }
 .thread-entry + .thread-entry { border-top: 1px solid var(--line); }
 
 @media (prefers-reduced-motion: no-preference) {
