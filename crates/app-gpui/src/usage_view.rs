@@ -694,35 +694,28 @@ impl RootView {
     pub(super) fn sidebar_footer(
         &self,
         collapsed: bool,
+        width: f32,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let settings_tip = if collapsed {
-            "設定".to_owned()
-        } else {
-            format!("設定 · {}", crate::keys::plus(","))
+        let navigation = |cx: &mut Context<Self>, command, glyph, label, tooltip: String, active| {
+            let button = if collapsed {
+                crate::ui::icon_button(command, glyph, tooltip,
+                    crate::ui::ButtonVariant::Ghost, active, true, theme)
+            } else {
+                crate::ui::compact_button(command, label, crate::ui::ButtonVariant::Ghost,
+                    active, true, theme).tooltip(theme::tooltip(tooltip))
+            };
+            button.flex_shrink_0().on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                root.activate_from_button(command, window, cx);
+            }))
         };
-        let settings = super::command_button_with_tooltip(
-            cx,
-            "settings.open",
-            if collapsed { "⚙" } else { "設定" },
-            &settings_tip,
-            theme,
-        )
-        .h(theme::CONTROL_SM_H);
-        let usage = super::command_button_with_tooltip(
-            cx,
-            "usage.open",
-            if collapsed { "▥" } else { "使用量" },
-            if collapsed { "使用量" } else { "" },
-            theme,
-        )
-        .h(theme::CONTROL_SM_H)
-        .when(self.usage_page.open, |button| {
-            button
-                .bg(Theme::tint(theme.accent))
-                .text_color(rgb(theme.accent))
-        });
+        let settings = navigation(cx, "settings.open", crate::ui::Icon::Settings, "設定",
+            format!("設定 · {}", crate::keys::plus(",")), self.settings.open);
+        let usage = navigation(cx, "usage.open", crate::ui::Icon::Activity, "使用量",
+            "使用量".into(), self.usage_page.open);
+        let update = self.sidebar_update(theme, cx).map(IntoElement::into_any_element);
+        let inline_update = !collapsed && width >= f32::from(theme::SIDEBAR_FOOTER_INLINE_W);
         let terminal = crate::ui::icon_button(
             "sidebar-terminal",
             crate::ui::Icon::Terminal,
@@ -738,18 +731,22 @@ impl RootView {
             root.ensure_focus(cx).focus(window);
             cx.notify();
         }));
-        div()
+        let (inline, above) = if inline_update { (update, None) } else { (None, update) };
+        let controls = div()
             .id("sidebar-footer")
             .debug_selector(|| "sidebar-footer".into())
             .flex()
             .flex_shrink_0()
             .w_full()
             .gap_1()
-            .p_2()
+            .px(theme::SP_2)
+            .py(theme::SP_2)
+            .when(!collapsed, |row| row.h(theme::TOPBAR_H).py_0())
             .items_center()
             .border_t_1()
             .border_color(rgb(theme.line))
             .when(collapsed, |row| row.flex_col())
+            .children(inline)
             .child(
                 div().flex().items_center().gap_1()
                     .when(collapsed, |controls| controls.flex_col())
@@ -760,7 +757,11 @@ impl RootView {
                         controls.child(self.resource_footer(collapsed, theme, cx))
                     }),
             )
-            .child(terminal)
+            .child(terminal);
+        div().flex().flex_col().flex_shrink_0()
+            .when_some(above.filter(|_| !collapsed), |footer, update| footer.child(
+                div().flex().px(theme::SP_2).pb(theme::SP_1).child(update)))
+            .child(controls)
     }
 
     pub(super) fn render_usage(&self, cx: &mut Context<Self>) -> impl IntoElement {

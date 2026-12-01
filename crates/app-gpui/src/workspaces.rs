@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::path::Path;
 
-use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, IntoElement, SharedString, Window};
+use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, Div, IntoElement, SharedString, Window};
 use hisyocode_core::{
     agent::{location::Location, ThreadId},
     sidebar_plugins::SidebarBlock,
@@ -55,6 +55,7 @@ fn workspace_button(
 pub(super) fn disclosure_header(
     id: impl Into<gpui::ElementId>,
     theme: Theme,
+    keyboard_navigation: bool,
     cx: &mut Context<RootView>,
     toggle: impl Fn(&mut RootView) -> Result<(), String> + Clone + 'static,
 ) -> gpui::Stateful<gpui::Div> {
@@ -66,7 +67,10 @@ pub(super) fn disclosure_header(
         .border_1()
         .border_color(gpui::transparent_black())
         .hover(move |style| style.bg(rgb(theme.bg[2])))
-        .focus(move |style| style.border_color(rgb(theme.ring)))
+        .when(keyboard_navigation, |header| header.focus(move |style| style.border_color(rgb(theme.ring))))
+        .min_h(crate::theme::CONTROL_SM_H)
+        .transition_colors(crate::theme::MOTION_FAST, crate::theme::ease_out,
+            |cx| !crate::theme::reduce_motion(cx))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|root, _, _, _| {
             root.focus = Focus::List;
         }))
@@ -88,6 +92,13 @@ pub(super) fn disclosure_header(
                 cx.stop_propagation();
             }
         }))
+}
+
+pub(super) fn sidebar_count(count: usize, theme: Theme) -> Div {
+    div().flex_shrink_0().pr(crate::theme::SP_2)
+        .font_family(crate::theme::font_mono())
+        .text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2]))
+        .child(count.to_string())
 }
 
 pub(super) fn attention_dot(section: &str, theme: Theme) -> gpui::Div {
@@ -319,19 +330,20 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let heading = if let Some((count, attention)) = summary {
-            disclosure_header("workspace-heading", theme, cx, Self::toggle_all_workspaces)
+            disclosure_header("workspace-heading", theme, self.keyboard_navigation, cx, Self::toggle_all_workspaces)
                 .debug_selector(|| "workspace-heading".into())
                 .flex().flex_1().items_center().gap_1()
+                .child(disclosure_icon(!self.workspaces.all_collapsed, theme))
                 .child(div().flex_1().child("ワークスペース"))
                 .when(attention, |heading| heading.child(attention_dot("workspaces", theme)))
-                .child(div().flex_shrink_0().px_2().child(count.to_string()))
+                .when(count > 0, |heading| heading.child(sidebar_count(count, theme)))
         } else {
             div().id("workspace-heading")
                 .debug_selector(|| "workspace-heading".into())
                 .flex_1().child("ワークスペース")
         };
         let item = SidebarItem::Block(SidebarBlock::Workspaces);
-        let heading = drag_handle(heading, item.clone());
+        let heading = drag_handle(heading, item.clone(), "ワークスペース", theme);
         let header = div().id("workspace-read-menu")
             .debug_selector(|| "workspace-read-menu".into())
             .flex()
@@ -341,7 +353,7 @@ impl RootView {
             .px_2()
             .py(crate::theme::SP_HALF)
             .flex_shrink_0()
-            .text_size(crate::theme::TEXT_MICRO)
+            .text_size(crate::theme::TEXT_XS)
             .text_color(rgb(theme.fg[1]))
             .child(heading)
             .when(self.workspaces.all_collapsed, |row| row.children(crate::ui::unread_badge(unread, theme)))
@@ -391,7 +403,7 @@ impl RootView {
         let selector = format!("section-{group}");
         let toggle_group = group.clone();
         let menu_group = group.clone();
-        let heading = disclosure_header("sidebar-group-name", theme, cx, move |root| match id {
+        let heading = disclosure_header("sidebar-group-name", theme, self.keyboard_navigation, cx, move |root| match id {
                     Some(id) => root.toggle_workspace(id),
                     None => root.toggle_sidebar_section(&toggle_group),
                 })
@@ -404,7 +416,9 @@ impl RootView {
                     .px_1()
                     .py(crate::theme::SP_HALF)
                     .child(disclosure_icon(open, theme))
-                    .child(crate::theme::single_line(name))
+                    .text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1]))
+                    .child(crate::theme::single_line(name.clone()).flex_1())
                     .when(attention, |heading| heading.child(attention_dot(&group, theme)))
                     .when(!open, |heading| heading.children(crate::ui::unread_badge(unread, theme)))
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
@@ -416,7 +430,7 @@ impl RootView {
                         }
                         cx.notify();
                     }));
-        let heading = reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, theme, cx);
+        let heading = reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, name, theme, cx);
         div()
             .id(hover_group.clone())
             .group(hover_group.clone())
@@ -513,7 +527,7 @@ impl RootView {
         Ok(())
     }
 
-    fn edit_workspace(&mut self, id: Option<u64>) {
+    pub(super) fn edit_workspace(&mut self, id: Option<u64>) {
         self.close_overlays();
         let draft = id
             .and_then(|id| self.workspaces.get(id))

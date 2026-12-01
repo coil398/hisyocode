@@ -954,10 +954,10 @@ impl RootView {
             .px_1()
             .child(
                 drag_handle(
-                    workspaces::disclosure_header("plugins-group-toggle", theme, cx, |root| {
+                    workspaces::disclosure_header("plugins-group-toggle", theme, self.keyboard_navigation, cx, |root| {
                         root.toggle_plugins_collapsed()
                     }),
-                    item.clone(),
+                    item.clone(), "プラグイン", theme,
                 )
                 .debug_selector(|| "plugins-group-toggle".into())
                 .flex()
@@ -988,11 +988,7 @@ impl RootView {
                     cx.notify();
                 }))
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1()
-                        .font_family(crate::theme::font_mono())
-                        .child(visible.len().to_string()),
+                    workspaces::sidebar_count(visible.len(), theme),
                 ),
             )
             .child(
@@ -1046,7 +1042,7 @@ impl RootView {
                     Some(plugin) => plugin.render_sidebar(self, theme, cx),
                     None => self.render_web_plugin_sidebar_row(desc, theme, cx),
                 });
-            root_box = root_box.child(div().flex().flex_col().gap_1().w_full().children(children));
+            root_box = root_box.child(div().flex().flex_col().gap_1().w_full().pl(crate::theme::SP_3).children(children));
         }
 
         root_box.into_any_element()
@@ -1184,7 +1180,7 @@ impl RootView {
                 cx.notify();
             }));
 
-        let row = reorder_handle(row, SidebarItem::Plugin(id.clone()), theme, cx);
+        let row = reorder_handle(row, SidebarItem::Plugin(id.clone()), desc.name.clone(), theme, cx);
         let mut container = div().flex().flex_col().w_full().min_w_0().child(row);
         if !bookmarks.is_empty() && open_bookmarks {
             let plugin_id = id;

@@ -505,6 +505,7 @@ pub const SHEET_W: Pixels = px(480.);
 pub const DIALOG_W: Pixels = px(560.);
 pub const SETTINGS_W: Pixels = px(640.);
 pub const WIDE_W: Pixels = px(720.);
+pub const SIDEBAR_FOOTER_INLINE_W: Pixels = px(264.);
 pub const CHAT_W: Pixels = px(760.);
 
 pub const RIGHT_PANEL_W_MIN_PX: f32 = 248.;

@@ -1912,6 +1912,27 @@ pub(crate) fn status_badge_label(status: RowStatus, label: &'static str, theme: 
         .when_some(status.reason(), |badge, reason| badge.tooltip(crate::theme::tooltip(reason)))
 }
 
+pub(super) fn sidebar_status(status: RowStatus, show_label: bool, theme: crate::theme::Theme,
+    pulse: Option<gpui::AnyElement>,
+) -> gpui::Stateful<gpui::Div> {
+    let color = theme.status_bar(status.tone());
+    let static_dot = pulse.is_none();
+    let badge = div().id("status-badge").flex().items_center().justify_end().flex_shrink_0()
+        .debug_selector(|| "status-badge".into())
+        .gap(crate::theme::SP_1).text_size(crate::theme::TEXT_MICRO)
+        .text_color(rgb(theme.fg[1]))
+        .transition_colors(crate::theme::MOTION_DELIBERATE, crate::theme::ease_out,
+            |cx| !crate::theme::reduce_motion(cx))
+        .children(pulse)
+        .when(static_dot, |badge| badge.child(crate::theme::dot(color).id("status-dot")
+            .transition_colors(crate::theme::MOTION_DELIBERATE, crate::theme::ease_out,
+                |cx| !crate::theme::reduce_motion(cx))))
+        .tooltip(crate::theme::tooltip(status.text()));
+    badge.when(show_label, |badge| badge.w(STATUS_SLOT)
+        .child(crate::theme::single_line(status.label()).id("status-label")
+            .debug_selector(|| "status-label".into())))
+}
+
 pub fn display_title(session: &Session) -> &str {
     match session.title.as_deref() {
         Some(title) if !title.is_empty() => title,

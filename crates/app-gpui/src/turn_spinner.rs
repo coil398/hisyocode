@@ -37,6 +37,7 @@ type ShimmerSlots = Rc<RefCell<HashMap<String, Rc<RefCell<Option<ShimmerPlacemen
 pub(super) struct TurnSpinner {
     placement: Rc<Cell<Option<Placement>>>,
     shimmers: ShimmerSlots,
+    sidebar_pulses: Rc<RefCell<Vec<Placement>>>,
 }
 
 impl Default for TurnSpinner {
@@ -44,6 +45,7 @@ impl Default for TurnSpinner {
         Self {
             placement: Rc::new(Cell::new(None)),
             shimmers: Rc::new(RefCell::new(HashMap::new())),
+            sidebar_pulses: Rc::default(),
         }
     }
 }
@@ -52,6 +54,20 @@ impl TurnSpinner {
     pub(super) fn clear(&self) {
         self.placement.set(None);
         self.shimmers.borrow_mut().clear();
+    }
+
+    pub(super) fn clear_sidebar_pulses(&self) {
+        self.sidebar_pulses.borrow_mut().clear();
+    }
+
+    pub(super) fn pulse_dot(&self, color: u32) -> impl IntoElement {
+        let pulses = self.sidebar_pulses.clone();
+        canvas(move |bounds, window, _| {
+            let clip = window.content_mask().bounds.intersect(&bounds);
+            if !clip.is_empty() {
+                pulses.borrow_mut().push(Placement { bounds, clip, color });
+            }
+        }, |_, (), _, _| {}).size(crate::theme::SP_1_5).flex_shrink_0()
     }
 
     fn slot(&self, color: u32) -> impl IntoElement {
@@ -231,6 +247,8 @@ impl Render for TurnSpinnerWindow {
         let root = AnyView::from(self.root.clone());
         let placement = self.spinner.placement.clone();
         let shimmers = self.spinner.shimmers.clone();
+        let pulses = self.spinner.sidebar_pulses.clone();
+        let show_pulses = !self.root.read(cx).settings.open && !self.root.read(cx).sidebar.collapsed;
         let durations = self.durations.clone();
         let handle = cx.weak_entity();
         let animate = (!self.root.read(cx).desktop_services || window.is_window_active())
@@ -263,6 +281,22 @@ impl Render for TurnSpinnerWindow {
                     let _ = handle.update(cx, |_, cx| cx.notify());
                 });
                 paint_shimmers(&shimmers, window, cx, shimmer_allowed && animate);
+                let pulses = pulses.borrow();
+                if show_pulses && !pulses.is_empty() {
+                    let opacity = if animate && shimmer_allowed {
+                        let period = crate::theme::MOTION_PULSE;
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                        let phase = (now.as_millis() % period.as_millis()) as f32 / period.as_millis() as f32;
+                        window.request_animation_frame();
+                        0.75 + 0.25 * (phase * std::f32::consts::TAU).cos()
+                    } else { 1. };
+                    for &Placement { bounds, clip, color } in pulses.iter() {
+                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| window.paint_quad(
+                            gpui::quad(bounds, crate::theme::R_FULL, gpui::Hsla::from(rgb(color)).opacity(opacity), gpui::Edges::default(),
+                                gpui::transparent_black(), gpui::BorderStyle::default())
+                        ));
+                    }
+                }
             },
         )
         .absolute();

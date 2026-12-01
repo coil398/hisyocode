@@ -918,7 +918,7 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.toggle_hermes_collapsed().err();
                         cx.notify();
-                    })), item.clone()))
+                    })), item.clone(), "Hermes", theme))
                 .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |row| {
                     row.child(icon_button("hermes-new", Icon::Plus, "Hermes で新規スレッド",
                             ButtonVariant::Ghost, false, true, theme)
@@ -946,9 +946,9 @@ impl RootView {
                         cx.notify();
                     })),
                 )
-                .child(div().id("hermes-count").debug_selector(|| "hermes-count".into())
-                    .px_1().text_size(crate::theme::TEXT_MICRO)
-                    .text_color(rgb(theme.fg[1])).child(filtered.len().to_string())),
+                .when(!filtered.is_empty(), |header| header.child(
+                    super::workspaces::sidebar_count(filtered.len(), theme)
+                        .debug_selector(|| "hermes-count".into()))),
                 item, theme, cx,
             ))
             .when(open, |group| group
@@ -1098,18 +1098,19 @@ impl RootView {
             .flex()
             .flex_col()
             .gap_1()
-            .w_full()
             .min_w_0()
-            .px_2()
+            .ml(crate::theme::SP_3)
+            .px(crate::theme::SP_2)
             .py_1()
             .rounded(crate::theme::R_SM)
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(theme.bg[2])))
             .hover(|style| style.bg(rgb(theme.bg[2])))
             .child(div().flex().items_center().gap_1().min_w_0()
-                .when(unread, |title| title.child(crate::theme::dot(theme.accent)))
+                .child(div().size(crate::theme::SP_1_5).flex_shrink_0()
+                    .when(unread, |slot| slot.child(crate::theme::dot(theme.accent))))
                 .child(crate::theme::single_line(RootView::one_line(&row.title, 120))
-                    .when(unread, |title| title.font_weight(gpui::FontWeight::BOLD))))
+                    .when(unread, |title| title.font_weight(gpui::FontWeight::SEMIBOLD))))
             .child(
                 div()
                     .flex()

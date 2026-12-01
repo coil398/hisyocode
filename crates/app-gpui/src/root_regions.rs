@@ -57,6 +57,9 @@ impl Render for WindowRegion {
                 }
                 RegionKind::Sidebar => {
                     let _span = ui_diagnostics::span("render.sidebar");
+                    if let Some(spinner) = &root.turn_spinner {
+                        spinner.clear_sidebar_pulses();
+                    }
                     let layout = root.cached_sidebar_layout();
                     let rem = window.rem_size();
                     let status_font = crate::theme::TEXT_XS.to_pixels(rem);
@@ -67,6 +70,7 @@ impl Render for WindowRegion {
                     root.render_list(
                         root.window_widths(window).sidebar,
                         row_height,
+                        window.is_window_active() && !crate::theme::reduce_motion(cx),
                         layout.as_ref(),
                         cx,
                     )

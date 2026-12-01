@@ -294,6 +294,23 @@ fn format_storage_bytes(bytes: u64) -> String {
     if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
+#[derive(Clone, Copy)]
+struct SidebarFold {
+    open: bool,
+    started: Instant,
+    from: f32,
+}
+
+impl SidebarFold {
+    fn progress(self, now: Instant) -> (f32, bool) {
+        let duration = if self.open { crate::theme::MOTION_BASE } else { crate::theme::MOTION_FAST };
+        let progress = now.saturating_duration_since(self.started).as_secs_f32() / duration.as_secs_f32();
+        let (to, progress) = if self.open { (1., crate::theme::ease_out(progress.min(1.))) }
+            else { (0., crate::theme::ease_exit(progress.min(1.))) };
+        (self.from + (to - self.from) * progress, progress < 1.)
+    }
+}
+
 struct SidebarThreadRow {
     key: ThreadKey,
     depth: usize,
@@ -304,6 +321,8 @@ struct SidebarThreadRow {
     archived: bool,
     workspace_section: bool,
     status: RowStatus,
+    show_status_label: bool,
+    hide_model: bool,
 }
 
 enum SidebarContext {
@@ -425,6 +444,9 @@ pub struct RootView {
     /// 直前の描画で仮想リストが並べた最初の行。下端に追従している間の可視範囲に使う。
     detail_list_drawn: Option<usize>,
     sidebar_scroll: gpui::ScrollHandle,
+    keyboard_navigation: bool,
+    sidebar_folds: std::cell::RefCell<BTreeMap<String, SidebarFold>>,
+    sidebar_rows_seen: std::cell::RefCell<Option<BTreeMap<ThreadKey, Instant>>>,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
     reveal_sidebar_archive: std::cell::Cell<bool>,
@@ -822,6 +844,9 @@ impl RootView {
             fill_panel_cache: Default::default(),
             detail_list_hit: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
+            keyboard_navigation: false,
+            sidebar_folds: Default::default(),
+            sidebar_rows_seen: Default::default(),
             sidebar_drag: None,
             reveal_sidebar_selection: std::cell::Cell::new(false),
             reveal_sidebar_archive: std::cell::Cell::new(false),
@@ -3566,6 +3591,7 @@ impl RootView {
         self.select_key(&keys[next]);
         self.marked.clear();
         self.focus = Focus::List;
+        self.keyboard_navigation = true;
     }
 
     fn reset_slash_highlight(&mut self) {
@@ -3845,6 +3871,7 @@ impl RootView {
         &self,
         width: f32,
         row_height: gpui::Pixels,
+        animate: bool,
         index: &SidebarIndex,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -3881,42 +3908,23 @@ impl RootView {
                     .px(crate::theme::SP_3)
                     .border_b_1()
                     .border_color(rgb(theme.line))
-                    .when(width >= if self.app_update_available() { 340. } else { 240. }, |bar| {
-                        bar.child(div().flex().items_center().flex_shrink_0().gap_1().whitespace_nowrap()
-                            .child(gpui::img(crate::theme::logo()).size(px(16.)))
-                            .child(div().text_size(crate::theme::TEXT_XS).font_weight(gpui::FontWeight::MEDIUM)
-                                .child(hisyocode_core::app_name())))
-                    })
+                    .child(div().flex().items_center().flex_shrink_0().gap(crate::theme::SP_1)
+                        .child(gpui::img(crate::theme::logo()).size(crate::theme::SP_4))
+                        .when(width >= 240., |logo| logo.child(div().text_size(crate::theme::TEXT_XS)
+                            .font_weight(gpui::FontWeight::MEDIUM).child(hisyocode_core::app_name()))))
                     .child(
                         dispatch_icon_button(cx, "new-thread", Icon::Plus, "新規スレッド", "thread.new", theme)
                             .size(crate::theme::CONTROL_H),
                     )
                     .child(
-                        div()
-                            .id("search")
+                        crate::ui::button_shell("search", ButtonVariant::Ghost, false, true, theme)
                             .debug_selector(|| "sidebar-search".into())
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
+                            .flex_1().justify_between()
+                            .gap(crate::theme::SP_1)
                             .h(crate::theme::CONTROL_H)
                             .px(crate::theme::SP_2)
-                            .rounded(crate::theme::R_SM)
-                            .border_1()
-                            .border_color(rgb(theme.line))
-                            .bg(rgb(theme.log))
-                            .text_color(rgb(theme.fg[1]))
-                            .hover(|style| {
-                                style
-                                    .text_color(rgb(theme.fg[0]))
-                                    .border_color(rgb(theme.line_strong))
-                            })
-                            .cursor_pointer()
                             .tooltip(crate::theme::tooltip("スレッドとコマンドを検索"))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .min_w_0().overflow_hidden().whitespace_nowrap()
                             .child(div().flex().flex_1().items_center().gap_1().min_w_0().overflow_hidden()
                                 .child(crate::ui::icon(crate::ui::Icon::Search, px(13.), theme.fg[1]).flex_shrink_0())
                                 // 狭いときは文字を出さず、虫眼鏡だけにする（文字を縦に折り返さない）。
@@ -3933,10 +3941,7 @@ impl RootView {
                                 cx.notify();
                             })),
                     )
-            )
-            // 見出しの行を詰めないよう、更新は下の行に出す。
-            .when_some(self.sidebar_update(theme, cx), |sidebar, button| sidebar.child(
-                div().flex().px(crate::theme::SP_2).pt(crate::theme::SP_2).child(button)));
+            );
         let mut list = div()
             .id("sidebar-list")
             .tab_index(1)
@@ -3983,11 +3988,22 @@ impl RootView {
         let reveal_archive = self.reveal_sidebar_archive.replace(false);
         let mut item_index = 1 + before.len();
         let mut list_loading = self.initial_list_pending();
+        let now = cx.background_executor().now();
+        let mut folds = self.sidebar_folds.borrow_mut();
+        if folds.len() > section_list.len() {
+            let sections: BTreeSet<_> = section_list.iter().map(|(name, _, _)| name.as_str()).collect();
+            folds.retain(|name, _| sections.contains(name.as_str()));
+        }
+        let mut previous_rows = self.sidebar_rows_seen.borrow_mut();
+        let mut current_rows = BTreeMap::new();
         if !section_list.is_empty() || list_loading {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
             for (name, label, keys) in section_list {
                 let archived = name == ARCHIVE_SECTION;
+                if archived && keys.is_empty() {
+                    continue;
+                }
                 if archived {
                     if std::mem::take(&mut list_loading) {
                         list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
@@ -4000,10 +4016,22 @@ impl RootView {
                         self.sidebar_scroll.scroll_to_top_of_item(item_index);
                     }
                 }
-                let workspace_section = name.starts_with("workspace:");
                 let section_status = name.rsplit_once('/').map_or(name.as_str(), |(_, status)| status);
                 let group = workspaces::sidebar_group(name);
-                if !self.sidebar_section_visible(name) {
+                let visible = self.sidebar_section_visible(name);
+                let open_section = visible && self.section_open(name);
+                let fold = folds.entry(name.clone()).or_insert(SidebarFold {
+                    open: open_section, started: now, from: if open_section { 1. } else { 0. },
+                });
+                if fold.open != open_section {
+                    *fold = SidebarFold { open: open_section, started: now, from: fold.progress(now).0 };
+                }
+                if !animate || reveal || reveal_archive {
+                    fold.from = if fold.open { 1. } else { 0. };
+                }
+                let (portion, moving) = fold.progress(now);
+                let moving = animate && moving && fold.from != if fold.open { 1. } else { 0. };
+                if !visible && !moving {
                     continue;
                 }
                 if group == Some(name.as_str()) {
@@ -4014,18 +4042,17 @@ impl RootView {
                 }
                 let remote = self.remotes.iter().find(|remote| &remote.section() == name);
                 let is_remote = remote.is_some();
-                let open_section = self.section_open(name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
                 if count == 0 && !is_remote && !archived {
                     continue;
                 }
                 let toggle_section = name.clone();
                 let menu_section = name.clone();
-                if self.sidebar_section_heading(name, open_section) {
+                if visible && self.sidebar_section_heading(name, open_section) {
                     item_index += 1;
                     list = list.child(
                         workspaces::disclosure_header(
-                            SharedString::from(format!("section-{name}")), theme, cx,
+                            SharedString::from(format!("section-{name}")), theme, self.keyboard_navigation, cx,
                             move |this| this.toggle_sidebar_section(&toggle_section),
                         )
                             .debug_selector(|| format!("section-{name}"))
@@ -4033,8 +4060,7 @@ impl RootView {
                             .px(crate::theme::SP_2)
                             .when(group.is_some(), |header| header.ml(crate::theme::SP_3))
                             .when(group.is_none(), |header| header.mt_1())
-                            .py(crate::theme::SP_HALF)
-                            .text_size(crate::theme::TEXT_MICRO)
+                            .text_size(crate::theme::TEXT_XS)
                             .text_color(rgb(theme.fg[1]))
                             .items_center()
                             .child(disclosure_icon(open_section, theme))
@@ -4055,18 +4081,17 @@ impl RootView {
                                 root.open_section_read_menu(Some(&menu_section), event.position);
                                 cx.notify();
                             }))
-                            .child(
-                                div().flex_shrink_0().px_2().rounded_full()
+                            .when(count > 0, |header| header.child(
+                                workspaces::sidebar_count(count, theme)
                                     .debug_selector(|| format!("section-count-{name}-{count}"))
-                                    .font_family(crate::theme::font_mono())
-                                    .when(section_status == "active" && !workspace_section && count > 0, |badge| {
-                                        badge.bg(Theme::tint(theme.warn)).text_color(rgb(theme.warn))
-                                    })
-                                    .child(count.to_string()),
-                            ),
+                            )),
                     );
                 }
-                let rows = self.section_rows(name, keys, parents, children, statuses);
+                let rows = self.expanded_section_rows(keys, parents, children, statuses, open_section || moving);
+                let shared_model = keys.first().and_then(|key| self.sidebar_session(key))
+                    .and_then(|session| session.model.model.as_deref())
+                    .filter(|model| keys.len() > 1 && keys.iter().all(|key|
+                        self.sidebar_session(key).and_then(|session| session.model.model.as_deref()) == Some(*model)));
                 for (_, key, depth, kid_count, open) in &rows {
                     let selected = selected_key.as_ref() == Some(key);
                     if selected && reveal && !reveal_archive {
@@ -4076,15 +4101,49 @@ impl RootView {
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
                         unread_children: unread.children.get(key).copied().unwrap_or(0),
-                        selected, archived, workspace_section, status: statuses.get(key),
+                        selected, archived, workspace_section: group.is_some_and(|group| group.starts_with("workspace:")),
+                        status: statuses.get(key),
+                        hide_model: shared_model.is_some() && *depth == 0,
+                        show_status_label: !matches!((section_status, statuses.get(key)),
+                            ("settled", RowStatus::Completed))
+                            && (section_status != "working" || !self.sidebar_section_heading(name, open_section)
+                                || statuses.get(key) != RowStatus::Running),
                     };
                     let indent = crate::theme::SP_3 * (1 + (*depth).min(3)) as f32;
+                    let started = previous_rows.as_ref().map_or(now - crate::theme::MOTION_BASE, |rows| {
+                        rows.get(key).copied().unwrap_or(now)
+                    });
+                    if open_section {
+                        current_rows.insert(key.clone(), started);
+                    }
+                    let row_entrance = animate && !reveal && open_section && !moving
+                        && now.saturating_duration_since(started) < crate::theme::MOTION_BASE;
+                    let portion = if row_entrance {
+                        SidebarFold { open: true, started, from: 0. }.progress(now).0
+                    } else { portion };
                     list = list.child(Self::visible_sidebar_row(
-                        cx, row_height, move |root, cx| root.render_sidebar_thread(&spec, theme, cx),
+                        cx, row_height, portion, moving || row_entrance, move |root, cx| {
+                            root.render_sidebar_thread(&spec, theme, portion, cx)
+                        },
                     ).ml(indent));
 
                 }
             }
+        }
+        if !self.initial_list_pending() || !current_rows.is_empty() {
+            *previous_rows = Some(current_rows);
+        }
+        if section_list.iter().all(|(_, _, keys)| keys.is_empty())
+            && self.workspaces.workspaces.is_empty() && !list_loading && !self.initial_list_pending()
+        {
+            list = list.child(crate::ui::empty_page(Icon::Folder, "ワークスペースがない", theme)
+                .child(crate::ui::compact_button("empty-add-folder", "フォルダを追加",
+                    ButtonVariant::Primary, false, true, theme)
+                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                        root.edit_workspace(None);
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))));
         }
         if list_loading {
             list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
@@ -4109,7 +4168,7 @@ impl RootView {
                         .children(after.iter().map(|&block| self.render_sidebar_plugin_block(block, theme, cx))),
                 )
             })
-            .child(self.sidebar_footer(false, theme, cx))
+            .child(self.sidebar_footer(false, width, theme, cx))
             .child(div().id("sidebar-resize").debug_selector(|| "sidebar-resize".into())
                 .absolute().top_0().bottom_0().right_0().w(px(5.))
                 .cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -4130,23 +4189,33 @@ impl RootView {
     fn visible_sidebar_row(
         cx: &Context<Self>,
         height: gpui::Pixels,
+        portion: f32,
+        moving: bool,
         render: impl FnOnce(&Self, &mut Context<Self>) -> gpui::AnyElement + 'static,
     ) -> impl IntoElement + Styled {
         let root = cx.weak_entity();
         gpui::canvas(move |bounds, window, cx| {
-            if !window.content_mask().bounds.intersects(&bounds) {
+            let natural = Bounds::new(bounds.origin, size(bounds.size.width, height));
+            if !window.content_mask().bounds.intersects(&natural) {
                 return None;
             }
-            let mut row = root.update(cx, |root, cx| render(root, cx)).ok()?;
-            row.prepaint_as_root(bounds.origin, size(
-                gpui::AvailableSpace::Definite(bounds.size.width), gpui::AvailableSpace::MinContent,
-            ), window, cx);
-            Some(row)
-        }, |_, row, window, cx| {
-            if let Some(mut row) = row {
-                row.paint(window, cx);
+            if moving {
+                window.request_animation_frame();
             }
-        }).h(height).flex_shrink_0()
+            if portion == 0. {
+                return None;
+            }
+            let mask = (portion < 1.).then_some(gpui::ContentMask { bounds });
+            let mut row = root.update(cx, |root, cx| render(root, cx)).ok()?;
+            window.with_content_mask(mask.clone(), |window| row.prepaint_as_root(bounds.origin, size(
+                gpui::AvailableSpace::Definite(bounds.size.width), gpui::AvailableSpace::MinContent,
+            ), window, cx));
+            Some((row, mask))
+        }, |_, row, window, cx| {
+            if let Some((mut row, mask)) = row {
+                window.with_content_mask(mask, |window| row.paint(window, cx));
+            }
+        }).h(height * portion).flex_shrink_0()
     }
 
     fn sidebar_section_visible(&self, name: &str) -> bool {
@@ -4160,14 +4229,13 @@ impl RootView {
     }
 
     fn sidebar_thread_subtitle(
-        &self, key: &ThreadKey, session: Option<&Session>, workspace_section: bool, depth: usize,
+        &self, key: &ThreadKey, session: Option<&Session>, workspace_section: bool, depth: usize, hide_model: bool,
     ) -> String {
         session.map(|session| {
             if let Some(activity) = session_list::session_activity(session) {
                 return activity.text;
             }
-            let agent = session_list::agent_label(&session.agent);
-            let meta = if let Some(id) = session.model.model.as_deref() {
+                let meta = if let Some(id) = session.model.model.as_deref().filter(|_| !hide_model) {
                 let provider = session_list::runtime_name(&session.agent);
                 let model = if let Some(remote) = key.0.strip_prefix('@').and_then(|key| key.rsplit_once(':'))
                     .and_then(|(remote, _)| self.remotes.iter().find(|panel| panel.remote.id == remote))
@@ -4176,22 +4244,21 @@ impl RootView {
                 } else {
                     self.models.display_name(provider, &self.live.session_location(session), id)
                 };
-                let model = session_list::model_text(session, model);
-                if model.is_empty() || model == agent { agent } else { format!("{agent} · {model}") }
+                session_list::model_text(session, model)
             } else {
-                agent
+                String::new()
             };
             if workspace_section && depth == 0 {
                 let repo = session_list::repo_label(session);
-                if repo != "—" { return format!("{meta} · {repo}"); }
+                if repo != "—" { return if meta.is_empty() { repo } else { format!("{meta} · {repo}") }; }
             }
             meta
         }).unwrap_or_default()
     }
 
-    fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, opacity: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
-            workspace_section, status } = spec;
+            workspace_section, status, show_status_label, hide_model } = spec;
         let (selected, archived, workspace_section, status) =
             (*selected, *archived, *workspace_section, *status);
         let session = self.sidebar_session(key);
@@ -4204,7 +4271,7 @@ impl RootView {
         let row_id = SharedString::from(format!("thread-{}", key.0));
         let row = div()
             .id(row_id.clone())
-            .when(archived, |row| row.group(row_id.clone()))
+            .group(row_id.clone())
             .debug_selector(|| format!("thread-{}", key.0))
             .flex()
             .items_center()
@@ -4216,12 +4283,13 @@ impl RootView {
             .rounded(crate::theme::R_SM)
             .cursor_pointer()
             .border_1()
-            .border_color(rgb(theme.bg[0]))
-            .when(selected, |row| row.bg(rgb(theme.bg[2]))
-                .border_color(rgb(if self.focus == Focus::List { theme.ring } else { theme.line })))
-            .when(!selected, |row| {
-                row.hover(|style| style.bg(Theme::mix(theme.bg[2], theme.bg[0], 60)))
-            })
+            .border_color(gpui::transparent_black())
+            .transition_colors(crate::theme::MOTION_FAST, crate::theme::ease_out,
+                |cx| !crate::theme::reduce_motion(cx))
+            .when(selected, |row| row.bg(rgb(theme.bg[2])))
+            .when(selected && self.focus == Focus::List && self.keyboard_navigation,
+                |row| row.border_color(rgb(theme.ring)))
+            .when(!selected, |row| row.hover(|style| style.bg(rgb(theme.bg[2]))))
             .when(*depth > 0, |row| row.child(
                 div().absolute().top_0().bottom_0().left(-crate::theme::SP_2)
                     .w(px(1.)).bg(rgb(theme.line))
@@ -4238,7 +4306,7 @@ impl RootView {
                 this.show_thread_context(menu_key.clone(), event.position);
                 cx.notify();
             }));
-        let meta = self.sidebar_thread_subtitle(key, session, workspace_section, *depth);
+        let meta = self.sidebar_thread_subtitle(key, session, workspace_section, *depth, *hide_model);
         let mut toggle = None;
         if *kid_count > 0 {
             let toggle_key = key.clone();
@@ -4269,14 +4337,18 @@ impl RootView {
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.))
-                .child(div().flex().items_center().gap_1().min_w_0()
-                    .when(unread, |title| title.child(crate::theme::dot(theme.accent)
-                        .debug_selector(|| format!("thread-unread-{}", key.0))))
-                    .child(crate::theme::single_line(title)
+                .child(div().flex().items_center().gap(crate::theme::SP_1).min_w_0()
+                    .child(div().size(crate::theme::SP_1_5).flex_shrink_0()
+                        .when(unread, |slot| slot.child(crate::theme::dot(theme.accent)
+                            .debug_selector(|| format!("thread-unread-{}", key.0)))))
+                    .child(crate::theme::single_line(title).flex_1()
                         .debug_selector(|| format!("thread-title-{}", key.0))
-                        .font_weight(if unread { gpui::FontWeight::BOLD }
-                            else if selected { gpui::FontWeight::SEMIBOLD }
-                            else { gpui::FontWeight::MEDIUM })))
+                        .font_weight(if unread { gpui::FontWeight::SEMIBOLD }
+                            else if selected { gpui::FontWeight::MEDIUM }
+                            else { gpui::FontWeight::NORMAL }))
+                    .child(session_list::sidebar_status(status, *show_status_label, theme,
+                        self.turn_spinner.as_ref().filter(|_| opacity == 1. && status == RowStatus::Running)
+                            .map(|spinner| spinner.pulse_dot(theme.status_bar(status.tone())).into_any_element()))))
                 .child(
                     div().flex().items_center().gap_1()
                         .children(session.and_then(|session| crate::ui::provider_logo(
@@ -4289,9 +4361,7 @@ impl RootView {
                             .and_then(session_list::active_turn_start)
                             .map(|at| self.elapsed_label(at, live_duration::Format::Clock)
                                 .text_size(crate::theme::TEXT_MICRO)
-                                .text_color(rgb(theme.fg[1]))))
-                        .child(session_list::status_badge(status, theme)
-                            .w(session_list::STATUS_SLOT).justify_end()),
+                                .text_color(rgb(theme.fg[1])))),
                 ),
         );
         if let Some(toggle) = toggle {
@@ -4317,7 +4387,7 @@ impl RootView {
                     })),
             );
         }
-        row.w_full().into_any_element()
+        row.w_full().opacity(opacity).into_any_element()
     }
 
     /// 畳んだサイドバー。文字を詰め込まず、頭文字の小さな札と状態の帯だけを並べる。
@@ -4376,7 +4446,7 @@ impl RootView {
                 item_index += 1;
                 let tone = index.statuses.get(key).tone();
                 let key = key.clone();
-                rail = rail.child(Self::visible_sidebar_row(cx, crate::theme::SP_8, move |root, cx| {
+                rail = rail.child(Self::visible_sidebar_row(cx, crate::theme::SP_8, 1., false, move |root, cx| {
                     let initial = root.sidebar_session(&key).map(|session| root.presented_title(session)).unwrap_or_else(|| {
                         key.0.rsplit(':').next().unwrap_or(&key.0)
                     }).chars().take(1).collect::<String>();
@@ -4429,7 +4499,7 @@ impl RootView {
                         .children(bottom_rail_plugins),
                 )
             })
-            .child(self.sidebar_footer(true, theme, cx))
+            .child(self.sidebar_footer(true, 0., theme, cx))
     }
 
 
@@ -5825,8 +5895,19 @@ impl RootView {
         children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
         statuses: &SidebarStatuses,
     ) -> Vec<(usize, ThreadKey, usize, usize, bool)> {
+        self.expanded_section_rows(keys, parents, children, statuses, self.section_open(name))
+    }
+
+    fn expanded_section_rows(
+        &self,
+        keys: &[ThreadKey],
+        parents: &BTreeMap<ThreadKey, ThreadKey>,
+        children: &BTreeMap<ThreadKey, Vec<ThreadKey>>,
+        statuses: &SidebarStatuses,
+        open: bool,
+    ) -> Vec<(usize, ThreadKey, usize, usize, bool)> {
         let mut rows = Vec::new();
-        if self.section_open(name) {
+        if open {
             for (index, key) in keys.iter().enumerate().filter(|(_, key)| !parents.contains_key(*key)) {
                 if self.sidebar.collapsed {
                     rows.push((index, key.clone(), 0, 0, false));
@@ -8144,8 +8225,8 @@ fn dispatch_icon_button(
         }))
 }
 
-fn disclosure_icon(open: bool, theme: Theme) -> gpui::Svg {
-    icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, px(12.), theme.fg[1])
+fn disclosure_icon(open: bool, theme: Theme) -> impl IntoElement {
+    crate::ui::animated_disclosure_icon(open, crate::theme::SP_3, theme.fg[1])
 }
 
 fn progress_count(id: &'static str, glyph: Icon, count: usize, label: &str, theme: Theme) -> impl IntoElement {
@@ -8474,6 +8555,11 @@ impl Render for RootView {
             .text_color(rgb(theme.fg[0]))
             .text_size(crate::theme::TEXT_SM)
             .when_some(crate::theme::font_sans(), |root, font| root.font_family(font))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if std::mem::replace(&mut this.keyboard_navigation, false) {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if this.clear_readonly_selection() {
                     cx.notify();
@@ -8498,6 +8584,11 @@ impl Render for RootView {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if (this.focus == Focus::List || event.keystroke.key == "tab")
+                    && !std::mem::replace(&mut this.keyboard_navigation, true)
+                {
+                    cx.notify();
+                }
                 let stroke = keystroke_label(&event.keystroke);
                 if this.image_key(&stroke, window, cx) {
                     cx.stop_propagation();

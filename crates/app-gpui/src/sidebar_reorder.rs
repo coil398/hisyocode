@@ -1,6 +1,6 @@
 use std::{path::Path, sync::mpsc};
 
-use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
+use gpui::{div, prelude::*, rgb, Context, Div, SharedString, Stateful};
 use hisyocode_core::{
     settings_catalog,
     sidebar_layout::{self, move_relative},
@@ -30,15 +30,22 @@ impl SidebarItem {
 pub(super) fn reorder_handle(
     handle: Stateful<Div>,
     item: SidebarItem,
+    label: impl Into<SharedString>,
     theme: Theme,
     cx: &mut Context<RootView>,
 ) -> Stateful<Div> {
-    reorder_target(drag_handle(handle, item.clone()), item, theme, cx)
+    reorder_target(drag_handle(handle, item.clone(), label, theme), item, theme, cx)
 }
 
-pub(super) fn drag_handle(handle: Stateful<Div>, item: SidebarItem) -> Stateful<Div> {
+pub(super) fn drag_handle(
+    handle: Stateful<Div>, item: SidebarItem, label: impl Into<SharedString>, theme: Theme,
+) -> Stateful<Div> {
+    let label = label.into();
     handle
-        .on_drag(item, |_, _, _, cx| cx.new(|_| DragPreview))
+        .drag_threshold(crate::theme::SP_1)
+        .on_drag(item, move |_, _, _, cx| {
+            cx.new(|_| DragPreview { label: label.clone(), theme })
+        })
         .cursor(gpui::CursorStyle::OpenHand)
 }
 
@@ -53,8 +60,8 @@ pub(super) fn reorder_target(
         let target = item.clone();
         div()
             .absolute()
-            .left_0()
-            .right_0()
+            .left(crate::theme::SP_2)
+            .right(crate::theme::SP_2)
             .h(gpui::relative(0.5))
             .border_color(gpui::transparent_black())
             .when(after, |edge| edge.bottom_0().border_b_2())
@@ -64,7 +71,7 @@ pub(super) fn reorder_target(
                     .downcast_ref::<SidebarItem>()
                     .is_some_and(|source| accepts.accepts(source))
             })
-            .drag_over::<SidebarItem>(move |style, _, _, _| style.border_color(rgb(theme.accent)))
+            .drag_over::<SidebarItem>(move |style, _, _, _| style.border_color(rgb(theme.ring)))
             .on_drop(cx.listener(move |root, source: &SidebarItem, _, cx| {
                 if let Err(error) = root.reorder_sidebar(source, &target, after, cx) {
                     root.last_error = Some(error);
@@ -75,11 +82,23 @@ pub(super) fn reorder_target(
     row.relative().child(target(false)).child(target(true))
 }
 
-struct DragPreview;
+struct DragPreview {
+    label: SharedString,
+    theme: Theme,
+}
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-        gpui::Empty
+        crate::ui::surface_motion(
+            "sidebar-drag-preview",
+            div().h(crate::theme::CONTROL_H).px(crate::theme::SP_2)
+                .flex().items_center().rounded(crate::theme::R_SM)
+                .border_1().border_color(rgb(self.theme.line_strong))
+                .bg(rgb(self.theme.card)).opacity(0.95)
+                .text_size(crate::theme::TEXT_SM).text_color(rgb(self.theme.fg[0]))
+                .child(crate::theme::single_line(self.label.clone())),
+            crate::theme::MOTION_FAST, crate::theme::MOTION_SHIFT,
+        )
     }
 }
 

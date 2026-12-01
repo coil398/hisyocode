@@ -565,7 +565,7 @@ impl RootView {
                         title: self.presented_title(session).to_owned(),
                         provider: session_list::runtime_name(&session.agent).to_owned(),
                         agent: session_list::agent_label(&session.agent),
-                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), name.starts_with("workspace:"), depth),
+                        subtitle: self.sidebar_thread_subtitle(&key, Some(session), name.starts_with("workspace:"), depth, false),
                         status: match status {
                             RowStatus::Running => "running",
                             RowStatus::Completed => "completed",

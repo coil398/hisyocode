@@ -181,7 +181,7 @@ impl NativePlugin for NotionPlugin {
                                 root.last_error = NotionPlugin.select(root).err();
                                 cx.notify();
                             },
-                        )), SidebarItem::Plugin(ID.into()), theme, cx),
+                        )), SidebarItem::Plugin(ID.into()), "Notion", theme, cx),
                     )
                     .child(
                         icon_button(

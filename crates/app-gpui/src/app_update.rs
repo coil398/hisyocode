@@ -1,6 +1,6 @@
 use std::{sync::mpsc, time::Instant};
 
-use gpui::{div, prelude::*, ClickEvent, Context, IntoElement, SharedString};
+use gpui::{div, prelude::*, ClickEvent, Context, IntoElement};
 use hisyocode_core::{
     dlog,
     release_update::{self, Progress, Release},
@@ -146,30 +146,22 @@ impl RootView {
         .detach();
     }
 
-    pub(super) fn app_update_available(&self) -> bool {
-        self.app_update.available.is_some()
-    }
-
     pub(super) fn sidebar_update(
         &self,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let update = self.app_update.available.as_ref()?;
-        let label = self
-            .app_update
-            .progress
-            .map(SharedString::from)
-            .unwrap_or_else(|| format!("更新 {}", update.version()).into());
-        Some(control_button("sidebar-update", label, false, theme).when(
-            !self.app_update.busy,
-            |button| {
-                button.on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    let _ = root.dispatch("update.install");
-                    cx.notify();
-                }))
-            },
-        ))
+        self.app_update.available.as_ref()?;
+        Some(crate::ui::compact_button(
+            "sidebar-update", "更新がある", crate::ui::ButtonVariant::Ghost,
+            false, true, theme,
+        )
+            .rounded(crate::theme::R_FULL)
+            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
+                root.activate_from_button("settings.open", window, cx);
+                root.settings.select_page(crate::settings::Page::About);
+                cx.notify();
+            })))
     }
 
     pub(crate) fn app_update_buttons(
