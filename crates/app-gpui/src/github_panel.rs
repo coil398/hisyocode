@@ -16,7 +16,9 @@ use super::{input_field, toolbar_button, Focus, InputField, PendingConfirm, Root
 use crate::{session_list, theme::single_line};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const REPOSITORY_INTERVAL: Duration = Duration::from_secs(3);
+const HEADER_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
+const REPOSITORY_INTERVAL: Duration = Duration::from_secs(15);
+const CACHE_ENTRIES: usize = 64;
 
 #[derive(Default)]
 struct Refresh {
@@ -45,6 +47,7 @@ struct Cached {
     refresh: Refresh,
     data: Option<Data>,
     error: Option<String>,
+    used: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +88,28 @@ pub(super) struct GithubPanel {
 }
 
 impl GithubPanel {
+    pub(super) fn trim_cache(&mut self, limit: usize) -> usize {
+        let count = self.cache.values().map(HashMap::len).sum::<usize>();
+        let excess = count.saturating_sub(limit);
+        if excess == 0 {
+            return 0;
+        }
+        let mut oldest: Vec<_> = self.cache.iter().flat_map(|(repo, queries)| {
+            queries.iter().filter(|(_, entry)| !entry.refresh.busy)
+                .map(|(query, entry)| (entry.used, repo.clone(), query.clone()))
+        }).collect();
+        oldest.sort_unstable_by_key(|(used, _, _)| *used);
+        let removed = excess.min(oldest.len());
+        for (_, repo, query) in oldest.into_iter().take(removed) {
+            let queries = self.cache.get_mut(&repo).unwrap();
+            queries.remove(&query);
+            if queries.is_empty() {
+                self.cache.remove(&repo);
+            }
+        }
+        removed
+    }
+
     fn repo(&self) -> Option<&Repository> {
         self.repository.as_ref()?.as_ref().ok()
     }
@@ -150,6 +175,11 @@ impl RootView {
     }
 
     pub(super) fn sync_github(&mut self, cx: &mut Context<Self>) {
+        if self.settings.open || self.usage_page.open || self.fullscreen_terminal() {
+            self.github.tab = None;
+            self.github.shown = None;
+            return;
+        }
         let tab = self
             .panel_tab()
             .filter(|tab| matches!(tab, PanelTab::Issue | PanelTab::Pull | PanelTab::Actions));
@@ -263,6 +293,17 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let key = RepoKey::from(repo);
+        if !self.github.cache.get(&key).is_some_and(|queries| queries.contains_key(&query)) {
+            self.github.trim_cache(CACHE_ENTRIES - 1);
+            if self.github.cache.values().map(HashMap::len).sum::<usize>() >= CACHE_ENTRIES {
+                return;
+            }
+        }
+        let interval = if matches!(query, Query::BranchPull(_)) && self.github.tab != Some(PanelTab::Pull) {
+            HEADER_REFRESH_INTERVAL
+        } else {
+            REFRESH_INTERVAL
+        };
         let cached = self
             .github
             .cache
@@ -270,10 +311,11 @@ impl RootView {
             .or_default()
             .entry(query.clone())
             .or_default();
-        if !cached.refresh.begin(now, REFRESH_INTERVAL, force) {
+        cached.used = Some(now);
+        if !cached.refresh.begin(now, interval, force) {
             return;
         }
-        cached.error = None;
+        let previous_error = cached.error.take();
         let target = repo.clone();
         let request = query.clone();
         cx.spawn(async move |view, cx| {
@@ -282,19 +324,31 @@ impl RootView {
                 .spawn(async move { github::read(&target, &request) })
                 .await;
             let _ = view.update(cx, |root, cx| {
-                let cached = root
+                let visible = root.github.repo().is_some_and(|repo| RepoKey::from(repo) == key)
+                    && (root.github.shown.as_ref() == Some(&query) || root.github.detail.as_ref() == Some(&query));
+                let Some(cached) = root
                     .github
                     .cache
-                    .entry(key)
-                    .or_default()
-                    .entry(query)
-                    .or_default();
+                    .get_mut(&key)
+                    .and_then(|queries| queries.get_mut(&query))
+                else {
+                    return;
+                };
                 cached.refresh.busy = false;
-                match result {
-                    Ok(data) => cached.data = Some(data),
-                    Err(error) => cached.error = Some(error),
+                let changed = match result {
+                    Ok(data) => {
+                        let changed = previous_error.is_some() || cached.data.as_ref() != Some(&data);
+                        cached.data = Some(data);
+                        changed
+                    }
+                    Err(error) => {
+                        cached.error = Some(error);
+                        true
+                    }
+                };
+                if changed || visible {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1305,6 +1359,7 @@ impl RootView {
                 },
                 data: Some(Data::Issues(vec![issue])),
                 error: None,
+                used: None,
             },
         );
         self.show_panel_tab(PanelTab::Issue);
@@ -1358,6 +1413,26 @@ mod tests {
         refresh.busy = false;
         clock += Duration::from_secs(1);
         assert!(refresh.begin(clock, REFRESH_INTERVAL, true));
+    }
+
+    #[test]
+    fn cache_evicts_oldest_completed_queries_and_preserves_running_requests() {
+        let now = Instant::now();
+        let mut panel = GithubPanel::default();
+        let key = RepoKey { slug: "github.com/test/project".into(), distro: None };
+        for i in 0..=CACHE_ENTRIES {
+            panel.cache.entry(key.clone()).or_default().insert(Query::Issue(i as u64), Cached {
+                refresh: Refresh { busy: i == 0, ..Refresh::default() },
+                used: Some(now + Duration::from_secs(i as u64)),
+                ..Cached::default()
+            });
+        }
+        assert_eq!(panel.trim_cache(CACHE_ENTRIES), 1);
+        let queries = &panel.cache[&key];
+        assert_eq!(queries.len(), CACHE_ENTRIES);
+        assert!(queries.contains_key(&Query::Issue(0)));
+        assert!(!queries.contains_key(&Query::Issue(1)));
+        assert!(queries.contains_key(&Query::Issue(CACHE_ENTRIES as u64)));
     }
 
     #[gpui::test]
@@ -1415,6 +1490,7 @@ mod tests {
                         url: "https://github.com/coil398/hisyocode/issues/42".into(),
                     }])),
                     error: None,
+                    used: None,
                 },
             );
             cache.insert(
@@ -1423,6 +1499,7 @@ mod tests {
                     refresh: Refresh { busy: true, ..Refresh::default() },
                     data: Some(Data::Pulls(vec![sample_pr()])),
                     error: None,
+                    used: None,
                 },
             );
             cache.insert(
@@ -1431,6 +1508,7 @@ mod tests {
                     refresh: Refresh { busy: true, ..Refresh::default() },
                     data: Some(Data::Pulls(vec![sample_pr()])),
                     error: None,
+                    used: None,
                 },
             );
             root.sidebar.now_ms = now_ms();

@@ -11,7 +11,50 @@ use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_BASE, TEXT_MICRO, TEXT_SM, TEXT
 use crate::ui::{self, ButtonVariant, Icon};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(2500);
+const SAMPLE_FOOTER: Duration = Duration::from_secs(10);
+const SAMPLE_BACKGROUND: Duration = Duration::from_secs(30);
 const HISTORY: Duration = Duration::from_secs(5 * 60);
+const MEMORY_COOLDOWN: Duration = Duration::from_secs(120);
+const MEMORY_FLOOR: u64 = 256 * 1024 * 1024;
+
+#[derive(Default)]
+struct MemoryPressure {
+    started: Option<Instant>,
+    baseline: Option<u64>,
+    last_trim: Option<Instant>,
+}
+
+impl MemoryPressure {
+    fn threshold(&mut self, at: Instant, rss: u64) -> Option<u64> {
+        let started = *self.started.get_or_insert(at);
+        if at - started < Duration::from_secs(15) {
+            return None;
+        }
+        let baseline = *self.baseline.get_or_insert(rss);
+        let limit = baseline.saturating_mul(2).max(MEMORY_FLOOR);
+        if rss < limit || self.last_trim.is_some_and(|last| at - last < MEMORY_COOLDOWN) {
+            return None;
+        }
+        self.last_trim = Some(at);
+        Some(limit)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn trimming_uses_settled_memory_threshold_and_limits_repeats() {
+    let mut pressure = MemoryPressure::default();
+    let start = Instant::now();
+    let mib = 1024 * 1024;
+    let settled = start + Duration::from_secs(15);
+    assert_eq!(pressure.threshold(start, 800 * mib), None);
+    assert_eq!(pressure.threshold(settled, 150 * mib), None);
+    assert_eq!(pressure.threshold(settled + Duration::from_secs(10), 299 * mib), None);
+    let high = settled + Duration::from_secs(20);
+    assert_eq!(pressure.threshold(high, 300 * mib), Some(300 * mib));
+    assert_eq!(pressure.threshold(high + Duration::from_secs(10), 400 * mib), None);
+    assert_eq!(pressure.threshold(high + MEMORY_COOLDOWN, 400 * mib), Some(300 * mib));
+}
 
 #[derive(Default)]
 pub(super) struct ResourcesView {
@@ -19,6 +62,7 @@ pub(super) struct ResourcesView {
     history: BTreeMap<Option<String>, VecDeque<Reading>>,
     button_hovered: bool,
     card_hovered: bool,
+    pressure: MemoryPressure,
 }
 
 impl ResourcesView {
@@ -123,34 +167,59 @@ impl RootView {
                     .await;
                 sampler = next_sampler;
                 supervisor = next_supervisor;
-                if root
-                    .update(cx, |root, cx| {
-                        let footer = !root.settings.open && root.fill.prefs.show_resources;
-                        let before = footer.then(|| root.resources.compact_text());
-                        root.resources.receive(sample);
-                        if root.settings.open && root.settings.page() == crate::settings::Page::Resources {
-                            cx.notify();
-                        } else if footer
-                            && (root.resources.hovered()
-                                || before.is_some_and(|text| text != root.resources.compact_text()))
-                        {
-                            if let Some(views) = &root.window_regions {
-                                gpui::App::notify(cx, views.sidebar.entity_id());
-                            } else {
-                                cx.notify();
-                            }
+                let Ok(interval) = root.update(cx, |root, cx| {
+                    let active = root.unread.focused;
+                    let footer = active && !root.settings.open && root.fill.prefs.show_resources;
+                    let detail = active && (root.resources.hovered()
+                        || root.settings.open && root.settings.page() == crate::settings::Page::Resources);
+                    let before = footer.then(|| root.resources.compact_text());
+                    if let Some(rss) = sample.host.processes.iter()
+                        .find(|process| matches!(process.owner, Owner::App)).and_then(|process| process.usage.memory)
+                    {
+                        if let Some(limit) = root.resources.pressure.threshold(sample.host.at, rss) {
+                            root.release_memory_pressure(rss, limit, cx);
                         }
-                    })
-                    .is_err()
-                {
+                    }
+                    root.resources.receive(sample);
+                    if detail && !footer {
+                        cx.notify();
+                    } else if footer && (detail || before.is_some_and(|text| text != root.resources.compact_text())) {
+                        if let Some(views) = &root.window_regions {
+                            gpui::App::notify(cx, views.sidebar.entity_id());
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    if detail { SAMPLE_EVERY } else if footer { SAMPLE_FOOTER } else { SAMPLE_BACKGROUND }
+                }) else {
                     break;
-                }
+                };
                 cx.background_executor()
-                    .timer(SAMPLE_EVERY.saturating_sub(started.elapsed()))
+                    .timer(interval.saturating_sub(started.elapsed()))
                     .await;
             }
         })
         .detach();
+    }
+
+    fn release_memory_pressure(&mut self, rss: u64, limit: u64, cx: &mut Context<Self>) {
+        let markdown = self.markdown_cache.borrow_mut().trim(64);
+        let github = self.github.trim_cache(8);
+        let usage = self.trim_usage_report();
+        let trim_history = self.trim_history_cache();
+        let agy = self.usage_page.agy.clone();
+        cx.background_executor().spawn(async move {
+            let started = Instant::now();
+            let owned = trim_history();
+            let agy = agy.lock().unwrap().trim(4);
+            hisyocode_core::resources::release_unused_heap();
+            hisyocode_core::dlog::kv("app.memory.trim", &[
+                ("rss_bytes", &rss.to_string()), ("threshold_bytes", &limit.to_string()),
+                ("markdown", &markdown.to_string()), ("github", &github.to_string()),
+                ("owned", &owned.to_string()), ("agy", &agy.to_string()),
+                ("usage_report", &usage.to_string()), ("ms", &started.elapsed().as_millis().to_string()),
+            ]);
+        }).detach();
     }
 
     pub(super) fn resource_footer(

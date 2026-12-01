@@ -928,6 +928,7 @@ impl UsageInput {
     }
 }
 
+#[derive(PartialEq)]
 pub(crate) struct PanelData {
     pub request: Option<PanelRequest>,
     preferences: Arc<ModelPrefs>,

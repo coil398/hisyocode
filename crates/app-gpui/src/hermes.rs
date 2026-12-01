@@ -331,10 +331,12 @@ impl RootView {
         .detach();
     }
 
-    pub(super) fn reload_hermes(&mut self, config: Config) {
-        if self.hermes.config != config {
-            self.configure_hermes(config);
+    pub(super) fn reload_hermes(&mut self, config: Config) -> bool {
+        if self.hermes.config == config {
+            return false;
         }
+        self.configure_hermes(config);
+        true
     }
 
     fn configure_hermes(&mut self, config: Config) {

@@ -146,6 +146,7 @@ impl LiveDurations {
         &self,
         window: &mut Window,
         cx: &mut App,
+        animate: bool,
         notify: impl FnOnce(&mut App) + 'static,
     ) {
         let now_ms = self.now_ms();
@@ -167,7 +168,7 @@ impl LiveDurations {
             let boundary = label.start + (seconds + 1) * 1000;
             next = Some(next.map_or(boundary, |best| best.min(boundary)));
         }
-        let Some(next) = next else {
+        let Some(next) = next.filter(|_| animate) else {
             state.timer = None;
             return;
         };

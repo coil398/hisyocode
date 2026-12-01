@@ -9,17 +9,17 @@ use gpui::{
     FontWeight, Pixels, Point, ScrollHandle, SharedString, Size, Window,
 };
 use hisyocode_core::agent::{
-    location::Location, probe_limit_at, Availability, LimitEvent, LocatedLimit, ProviderId,
+    location::Location, probe_limit_at, Availability, LimitEvent, LimitEvents, LocatedLimit, ProviderId,
     RateLimitSnapshot, RateWindow, UsageState,
 };
-use hisyocode_core::session::{AgentKind, Session, TokenUsage};
+use hisyocode_core::session::{AgentKind, ModelSelection, Session, TokenUsage};
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage::{format_exact_tokens, format_usage_tokens, format_usage_usd, quote_usage};
 use hisyocode_core::usage_history::{
     self, day_label, AgyCache, Day, LimitCache, ModelSummary, Project, ThreadUsage, Totals,
     UsageReport, UsageThread,
 };
-use hisyocode_core::{dlog, event_replay, events, model_prefs, sys};
+use hisyocode_core::{dlog, event_replay, events, model_prefs, sys, workspaces::Workspaces};
 
 use super::{Focus, RootView};
 use crate::live::{location_label, provider_label, LivePanel};
@@ -46,7 +46,7 @@ pub(super) struct UsagePage {
     limit_cache_loading: bool,
     limit_cache_dirty: bool,
     limit_cache_saving: bool,
-    limit_events: Option<mpsc::Receiver<LimitEvent>>,
+    limit_events: Option<LimitEvents>,
     limit_providers: Vec<ProviderId>,
     limit_probes: Vec<LimitProbe>,
 }
@@ -157,6 +157,34 @@ struct PageData {
     summary: ModelSummary,
     local: Arc<LocalUsage>,
     revision: u64,
+    inputs: Option<Arc<ReportInputs>>,
+}
+
+#[derive(PartialEq)]
+struct ReportInputs {
+    workspaces: Workspaces,
+    opencode: BTreeMap<ThreadKey, (TokenUsage, ModelSelection)>,
+    remote: Vec<Source>,
+    prefs: model_prefs::ModelPrefs,
+    rates: Option<Arc<serde_json::Value>>,
+    day: Option<i64>,
+    // The day stays the same while a future-dated receipt becomes reportable.
+    at_ms: u64,
+    next_record: Option<u64>,
+}
+
+impl ReportInputs {
+    fn matches(&self, next: &Self) -> bool {
+        self.day.is_some()
+            && self.day == next.day
+            && self.at_ms <= next.at_ms
+            && self.next_record.is_none_or(|at| at > next.at_ms)
+            && self.workspaces == next.workspaces
+            && self.opencode == next.opencode
+            && self.remote == next.remote
+            && self.prefs == next.prefs
+            && self.rates == next.rates
+    }
 }
 
 #[derive(Clone, Default)]
@@ -165,7 +193,7 @@ struct LocalUsage {
     skipped: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Source {
     key: ThreadKey,
     title: String,
@@ -305,13 +333,14 @@ impl RootView {
         self.focus = self.usage_page.return_focus.take().unwrap_or(Focus::List);
     }
 
+    pub(super) fn refresh_usage_on_render(&mut self, active: bool, cx: &mut Context<Self>) {
+        if active || self.usage_page.next_refresh.is_none() {
+            self.refresh_usage(cx);
+        }
+    }
+
     pub(super) fn refresh_usage(&mut self, cx: &mut Context<Self>) {
-        let needed = if self.settings.open {
-            self.desktop_services && self.settings.page() == crate::settings::Page::Data
-        } else {
-            self.usage_page.open || self.show_thread_info_cost()
-        };
-        if !needed {
+        if !self.usage_visible() {
             return;
         }
         let home = self.term_base.clone().filter(|_| self.desktop_services);
@@ -321,19 +350,39 @@ impl RootView {
                 return;
             }
         }
+        self.refresh_usage_report(home, cx);
+    }
+
+    fn usage_visible(&self) -> bool {
+        if self.fullscreen_terminal() {
+            return false;
+        }
+        if self.settings.open {
+            self.desktop_services && self.settings.page() == crate::settings::Page::Data
+        } else {
+            self.usage_page.open || self.show_thread_info_cost()
+        }
+    }
+
+    pub(super) fn trim_usage_report(&mut self) -> bool {
+        !self.usage_visible() && self.usage_page.data.take().is_some()
+    }
+
+    fn refresh_usage_report(&mut self, home: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         let page = &mut self.usage_page;
         if page.busy {
             return;
         }
         let revision = self.refresh.revision;
-        let cached_local = page
+        let previous = page
             .data
             .as_ref()
-            .filter(|data| data.revision == revision)
-            .map(|data| data.local.clone());
-        if cached_local.is_some() && page.next_refresh.is_some_and(|at| Instant::now() < at) {
+            .filter(|data| data.revision == revision);
+        if previous.is_some() && page.next_refresh.is_some_and(|at| Instant::now() < at) {
             return;
         }
+        let cached_local = previous.map(|data| data.local.clone());
+        let previous_inputs = previous.and_then(|data| data.inputs.clone());
         page.busy = true;
         let agy = page.agy.clone();
         let now = self.sidebar.now_ms;
@@ -370,13 +419,21 @@ impl RootView {
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
+                    let reused_local = cached_local.is_some();
                     let mut local = cached_local.unwrap_or_else(|| {
                         Arc::new(home.as_deref().map(load_local).unwrap_or_default())
                     });
+                    let mut agy_changed = false;
                     if let Some(home) = home.as_deref() {
-                        for source in &mut Arc::make_mut(&mut local).threads {
+                        for index in 0..local.threads.len() {
+                            let source = &local.threads[index];
                             if let Some(native_id) = source.agy_id.as_deref() {
                                 let records = agy.lock().unwrap().read(home, &source.location, native_id);
+                                if records == source.usage.records {
+                                    continue;
+                                }
+                                agy_changed = true;
+                                let source = &mut Arc::make_mut(&mut local).threads[index];
                                 source.usage = Arc::new(ThreadUsage {
                                     records,
                                     limits: source.usage.limits.clone(),
@@ -389,24 +446,43 @@ impl RootView {
                         .map(model_prefs::load_from)
                         .unwrap_or_default();
                     let rates = crate::usage_pricing::rates();
+                    let mut inputs = ReportInputs {
+                        workspaces,
+                        opencode: opencode_usage,
+                        remote,
+                        prefs,
+                        rates,
+                        day: usage_history::local_day(now, sys::local_utc_offset(now)),
+                        at_ms: now,
+                        next_record: None,
+                    };
+                    if reused_local && !agy_changed
+                        && previous_inputs.as_ref().is_some_and(|previous| previous.matches(&inputs))
+                    {
+                        return None;
+                    }
                     let sources: Vec<_> = local
                         .threads
                         .iter()
-                        .chain(&remote)
-                        .map(|source| (source, source.project(&workspaces)))
+                        .chain(&inputs.remote)
+                        .map(|source| (source, source.project(&inputs.workspaces)))
                         .collect();
+                    inputs.next_record = sources.iter()
+                        .filter_map(|(source, _)| source.usage.next_record_after(now)).min();
+                    let prefs = &inputs.prefs;
+                    let rates = inputs.rates.as_deref();
                     let mut summary = ModelSummary::collect(
                         sources.iter().map(|(source, project)| source.thread(project)),
-                        &prefs,
-                        rates.as_deref(),
+                        prefs,
+                        rates,
                     );
                     // 設定では、OpenCode のネイティブ履歴から一覧に補われた使用量も集計する。
                     for source in &local.threads {
-                        let Some((usage, model)) = opencode_usage.get(&source.key) else { continue };
+                        let Some((usage, model)) = inputs.opencode.get(&source.key) else { continue };
                         let extra = usage.saturating_sub(&source.usage.tokens());
                         if extra != TokenUsage::default() {
                             let quote = model.model.as_deref().and_then(|id| {
-                                quote_usage(rates.as_deref(), id, &extra, model.service_tier.as_deref(), &prefs, None)
+                                quote_usage(rates, id, &extra, model.service_tier.as_deref(), prefs, None)
                             });
                             summary.add(model.model.as_deref(), &extra, quote);
                         }
@@ -419,8 +495,8 @@ impl RootView {
                             days,
                             now,
                             sys::local_utc_offset,
-                            &prefs,
-                            rates.as_deref(),
+                            prefs,
+                            rates,
                         )
                         .inspect_err(|at_ms| {
                             dlog::kv("app.usage.local_time_error", &[("at_ms", &at_ms.to_string())]);
@@ -431,28 +507,31 @@ impl RootView {
                         "app.usage.aggregate",
                         &[
                             ("local", &local.threads.len().to_string()),
-                            ("remote", &remote.len().to_string()),
+                            ("remote", &inputs.remote.len().to_string()),
                             ("skipped", &local.skipped.to_string()),
                             ("priced_table", if rates.is_some() { "yes" } else { "no" }),
                             ("ms", &started.elapsed().as_millis().to_string()),
                         ],
                     );
-                    PageData {
+                    Some(PageData {
                         reports,
                         summary,
                         local,
                         revision,
-                    }
+                        inputs: Some(Arc::new(inputs)),
+                    })
                 })
                 .await;
             let _ = root.update(cx, |root, cx| {
                 let page = &mut root.usage_page;
-                page.merge_history_limits(&data.local.threads);
                 page.busy = false;
-                page.data = Some(data);
-                page.data_revision += 1;
                 page.next_refresh = Some(Instant::now() + Duration::from_secs(10));
-                cx.notify();
+                if let Some(data) = data.filter(|_| root.refresh.revision == revision) {
+                    page.merge_history_limits(&data.local.threads);
+                    page.data = Some(data);
+                    page.data_revision += 1;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -521,12 +600,17 @@ impl RootView {
         }
     }
 
-    pub(super) fn refresh_limits(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_limits(&mut self, active: bool, cx: &mut Context<Self>) {
         let Some(home) = self.term_base.clone().filter(|_| self.desktop_services) else {
             return;
         };
         self.refresh_limit_cache(home, cx);
-        let show_thread_info = self.thread_info_open || self.show_thread_info_card(true);
+        let show_thread_info = !self.settings.open && !self.usage_page.open
+            && (self.thread_info_open || (self.thread_info_card_wide || self.thread_info_chip_open)
+                && self.show_thread_info_card(true));
+        let selected = (self.remote_selected.is_none() && show_thread_info)
+            .then(|| self.list.selected_session()).flatten()
+            .map(|session| (runtime_name(&session.agent), self.live.session_location(session)));
         let page = &mut self.usage_page;
         if !page.limit_cache_loaded {
             return;
@@ -540,7 +624,7 @@ impl RootView {
         }
         let mut cache_changed = false;
         let mut fetching_changed = false;
-        for event in page.limit_events.iter().flat_map(mpsc::Receiver::try_iter) {
+        for event in page.limit_events.iter().flat_map(|events| events.try_iter()) {
             match event {
                 LimitEvent::Observed(limit) => {
                     cache_changed |= page.limits.merge(
@@ -572,25 +656,34 @@ impl RootView {
                 );
             }
             fetching_changed |= fetching && probe.result.is_none();
+            if probe.failed_at.is_some() && !probe.failed(now) {
+                probe.failed_at = None;
+                fetching_changed = true;
+            }
         }
         page.limit_cache_dirty |= cache_changed;
-        start_stale_limit_probes(
-            &mut page.limit_probes,
-            &page.limits.local,
-            now,
-            self.sidebar.now_ms,
-            interval,
-            |location, provider| {
-                fetching_changed = true;
-                let (tx, rx) = mpsc::channel();
-                let (location, provider) = (location.clone(), provider.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(probe_limit_at(&location, &provider));
-                });
-                rx
-            },
-        );
-        if cache_changed || show_thread_info && (fetching_changed || page.limit_probes.iter().any(|probe| probe.result.is_some())) {
+        if active {
+            start_stale_limit_probes(
+                page.limit_probes.iter_mut().filter(|probe| {
+                    visible || probe.turn_pending || selected.as_ref().is_some_and(|(provider, location)|
+                        probe.provider.as_str() == *provider && same_limit_location(&probe.location, location))
+                }),
+                &page.limits.local,
+                now,
+                self.sidebar.now_ms,
+                interval,
+                |location, provider| {
+                    fetching_changed = true;
+                    let (tx, rx) = mpsc::channel();
+                    let (location, provider) = (location.clone(), provider.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(probe_limit_at(&location, &provider));
+                    });
+                    rx
+                },
+            );
+        }
+        if active && (cache_changed || (visible || show_thread_info) && fetching_changed) {
             cx.notify();
         }
     }
@@ -797,6 +890,12 @@ impl RootView {
 }
 
 impl UsagePage {
+    pub(super) fn showing_limits(&self) -> bool {
+        self.open && self.tab == Tab::Limits
+    }
+}
+
+impl UsagePage {
     pub(super) fn thread_limit<'a>(
         &'a self,
         host: Option<&str>,
@@ -866,7 +965,7 @@ fn choice(
             root.usage_page.hovered = None;
             change(&mut root.usage_page);
             if root.usage_page.tab == Tab::Limits {
-                root.refresh_limits(cx);
+                root.refresh_limits(true, cx);
             }
             cx.notify();
         }))
@@ -1697,6 +1796,7 @@ mod tests {
                 summary: ModelSummary::default(),
                 local: Arc::default(),
                 revision: 0,
+                inputs: None,
             });
             root
         });
@@ -1971,8 +2071,8 @@ fn limit_refresh_due(state: Option<&UsageState>, now_ms: u64, interval: Duration
     }
 }
 
-fn start_stale_limit_probes(
-    probes: &mut [LimitProbe],
+fn start_stale_limit_probes<'a>(
+    probes: impl IntoIterator<Item = &'a mut LimitProbe>,
     limits: &[LocatedLimit],
     now: Instant,
     now_ms: u64,
@@ -2334,6 +2434,50 @@ mod limit_tests {
     }
 
     #[gpui::test]
+    fn unfocused_usage_page_leaves_limit_probes_stopped(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let view = cx.new(|_| {
+            let mut root = RootView::new();
+            root.term_base = Some(home.path().to_path_buf());
+            root.desktop_services = true;
+            root.live.locations = vec![Location::Native];
+            root.usage_page.open = true;
+            root.usage_page.tab = Tab::Limits;
+            root.usage_page.limit_cache_loaded = true;
+            root.usage_page.limit_providers = vec![ProviderId("codex".into())];
+            root
+        });
+        view.update(cx, |root, cx| {
+            root.refresh_limits(false, cx);
+            let probe = root.usage_page.limit_probes.first().unwrap();
+            assert!(probe.last_started.is_none() && probe.result.is_none());
+        });
+    }
+
+    #[test]
+    fn usage_report_is_reused_until_the_day_or_report_inputs_change() {
+        let inputs = |day, at_ms| ReportInputs {
+            workspaces: Workspaces::default(),
+            opencode: BTreeMap::new(),
+            remote: Vec::new(),
+            prefs: model_prefs::ModelPrefs::default(),
+            rates: None,
+            day: Some(day),
+            at_ms,
+            next_record: None,
+        };
+        let mut previous = inputs(20_000, 10);
+        previous.next_record = Some(20);
+        assert!(previous.matches(&inputs(20_000, 19)));
+        assert!(!previous.matches(&inputs(20_000, 20)));
+        assert!(!previous.matches(&inputs(20_000, 9)));
+        assert!(!previous.matches(&inputs(20_001, 11)));
+        let mut changed = inputs(20_000, 19);
+        changed.rates = Some(Arc::new(serde_json::json!({"model": 1})));
+        assert!(!previous.matches(&changed));
+    }
+
+    #[gpui::test]
     fn limits_tab_renders_saved_data_without_filler(cx: &mut gpui::TestAppContext) {
         let home = super::super::tests::temp_home("usage-limit");
         let mut limits = LimitCache::default();
@@ -2431,6 +2575,7 @@ mod limit_tests {
                 summary: ModelSummary::default(),
                 local: Arc::default(),
                 revision: 0,
+                inputs: None,
             });
             root
         });

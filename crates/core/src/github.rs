@@ -159,17 +159,17 @@ impl Query {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct User {
     pub login: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct Label {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Issue {
     pub number: u64,
@@ -181,7 +181,7 @@ pub struct Issue {
     pub url: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
     #[serde(alias = "user")]
@@ -195,7 +195,7 @@ pub struct Comment {
     pub line: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct IssueDetail {
     pub number: u64,
     pub title: String,
@@ -204,7 +204,7 @@ pub struct IssueDetail {
     pub comments: Vec<Comment>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pull {
     pub number: u64,
@@ -264,7 +264,7 @@ impl Pull {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullDetail {
     #[serde(flatten)]
@@ -277,7 +277,7 @@ pub struct PullDetail {
     pub inline: Option<Result<Vec<Comment>, String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
     pub database_id: u64,
@@ -318,7 +318,7 @@ impl Run {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct Job {
     pub name: String,
     pub status: String,
@@ -326,21 +326,21 @@ pub struct Job {
     pub steps: Vec<Step>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct Step {
     pub name: String,
     pub status: String,
     pub conclusion: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 pub struct RunDetail {
     #[serde(flatten)]
     pub run: Run,
     pub jobs: Vec<Job>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Data {
     Issues(Vec<Issue>),
     Pulls(Vec<Pull>),

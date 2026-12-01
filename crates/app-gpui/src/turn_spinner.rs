@@ -29,11 +29,8 @@ impl TurnSpinner {
         let placement = self.0.clone();
         canvas(
             move |bounds, window, _| {
-                placement.set(Some(Placement {
-                    bounds,
-                    clip: window.content_mask().bounds,
-                    color,
-                }))
+                let clip = window.content_mask().bounds;
+                placement.set(bounds.intersects(&clip).then_some(Placement { bounds, clip, color }));
             },
             |_, (), _, _| {},
         )
@@ -90,13 +87,14 @@ impl TurnSpinnerWindow {
 }
 
 impl Render for TurnSpinnerWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // GPUI forces descendants to repaint when a cached parent is dirty.
         // Keep the shell uncached so the composer and animation reuse its child caches.
         let root = AnyView::from(self.root.clone());
         let placement = self.spinner.0.clone();
         let durations = self.durations.clone();
         let handle = cx.weak_entity();
+        let animate = !self.root.read(cx).desktop_services || window.is_window_active();
         let layer = canvas(
             move |_, window, cx| {
                 let Placement {
@@ -104,7 +102,11 @@ impl Render for TurnSpinnerWindow {
                     clip,
                     color,
                 } = placement.get()?;
-                let mut icon = animated_icon(color).into_any_element();
+                let mut icon = if animate {
+                    animated_icon(color).into_any_element()
+                } else {
+                    icon(Icon::LoaderCircle, SIZE, color).into_any_element()
+                };
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                     icon.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
                 });
@@ -116,7 +118,7 @@ impl Render for TurnSpinnerWindow {
                         icon.paint(window, cx);
                     });
                 }
-                durations.paint(window, cx, move |cx| {
+                durations.paint(window, cx, animate, move |cx| {
                     let _ = handle.update(cx, |_, cx| cx.notify());
                 });
             },

@@ -62,10 +62,16 @@ impl UsageRecord {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct ThreadUsage {
     pub records: Vec<UsageRecord>,
     pub limits: Option<UsageState>,
+}
+
+impl ThreadUsage {
+    pub fn next_record_after(&self, at_ms: Timestamp) -> Option<Timestamp> {
+        self.records.iter().map(|record| record.at_ms).filter(|&at| at > at_ms).min()
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -150,26 +156,39 @@ pub fn is_agy(provider: &str) -> bool {
 
 #[derive(Default)]
 pub struct AgyCache {
-    readers: BTreeMap<(PathBuf, Option<String>, String), agy::Reader>,
+    readers: BTreeMap<(PathBuf, Option<String>, String), (std::time::Instant, agy::Reader)>,
 }
 
 impl AgyCache {
+    pub fn trim(&mut self, limit: usize) -> usize {
+        let excess = self.readers.len().saturating_sub(limit);
+        if excess != 0 {
+            let mut oldest: Vec<_> = self.readers.iter().map(|(key, (used, _))| (*used, key.clone())).collect();
+            oldest.sort_unstable_by_key(|(used, _)| *used);
+            for (_, key) in oldest.into_iter().take(excess) {
+                self.readers.remove(&key);
+            }
+        }
+        excess
+    }
+
     pub fn read(&mut self, home: &Path, location: &Location, native_id: &str) -> Vec<UsageRecord> {
         use std::collections::btree_map::Entry;
         let distro = match location {
             Location::Native => None,
             Location::Wsl { distro } => Some(distro.to_ascii_lowercase()),
         };
-        let reader = match self.readers.entry((home.to_owned(), distro, native_id.to_owned())) {
+        let (used, reader) = match self.readers.entry((home.to_owned(), distro, native_id.to_owned())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => match agy::Reader::open_usage(home, location, native_id) {
-                Ok(reader) => entry.insert(reader),
+                Ok(reader) => entry.insert((std::time::Instant::now(), reader)),
                 Err(error) => {
                     crate::dlog::err("agy.usage.open", &format!("conversation={native_id} {error}"));
                     return Vec::new();
                 }
             },
         };
+        *used = std::time::Instant::now();
         let mut records = Vec::new();
         reader.read_usage(|step| records.push(UsageRecord {
             at_ms: step.at_ms,
@@ -178,6 +197,7 @@ impl AgyCache {
             cost_basis: None,
             reported: None,
         }));
+        self.trim(64);
         records
     }
 }
@@ -398,11 +418,8 @@ impl UsageReport {
         prefs: &ModelPrefs,
         rates: Option<&Value>,
     ) -> Result<Self, Timestamp> {
-        let local_day = |at_ms| -> Result<i64, Timestamp> {
-            let offset = utc_offset(at_ms).ok_or(at_ms)?;
-            Ok(((at_ms / 1_000) as i64 + i64::from(offset)).div_euclid(DAY_SECONDS))
-        };
-        let end = local_day(now_ms)? + 1;
+        let day_at = |at_ms| local_day(at_ms, utc_offset(at_ms)).ok_or(at_ms);
+        let end = day_at(now_ms)? + 1;
         let start = end.saturating_sub_unsigned(days);
         let mut report = Self {
             days: (start..end)
@@ -418,7 +435,7 @@ impl UsageReport {
                 if record.at_ms > now_ms {
                     continue;
                 }
-                let day = local_day(record.at_ms)?;
+                let day = day_at(record.at_ms)?;
                 if !(start..end).contains(&day) {
                     continue;
                 }
@@ -456,6 +473,10 @@ impl UsageReport {
         }
         Ok(report)
     }
+}
+
+pub fn local_day(at_ms: Timestamp, utc_offset: Option<i32>) -> Option<i64> {
+    Some(((at_ms / 1_000) as i64 + i64::from(utc_offset?)).div_euclid(DAY_SECONDS))
 }
 
 /// ローカル日付の日番号を月日にする。

@@ -114,7 +114,8 @@ impl RootView {
         if !diff_open && state.files.is_some() {
             state.clear_diff();
         }
-        let timed = state.last_read.is_none_or(|last| last.elapsed() >= Duration::from_secs(3));
+        let interval = if diff_open || state.picker { Duration::from_secs(3) } else { Duration::from_secs(10) };
+        let timed = state.last_read.is_none_or(|last| last.elapsed() >= interval);
         let wanted = diff_open && state.files.is_none()
             && (state.last_read.is_none() || state.branches.is_some());
         if !timed && !wanted && !state.dirty {
@@ -172,6 +173,7 @@ impl RootView {
                 }
                 state.reading = false;
                 state.last_read = Some(Instant::now());
+                let branches_changed = state.branches != branches;
                 if state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root) {
                     state.clear_diff();
                 }
@@ -202,7 +204,9 @@ impl RootView {
                         root.load_untracked_patch(path, cx);
                     }
                 }
-                cx.notify();
+                if diff_open || branches_changed {
+                    cx.notify();
+                }
             });
         }).detach();
     }

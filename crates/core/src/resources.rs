@@ -79,6 +79,14 @@ pub struct Sample {
     pub guests: Vec<std::sync::Arc<Domain>>,
 }
 
+/// Return free glibc heap pages after releasing rebuildable caches.
+pub fn release_unused_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[derive(Default)]
 pub struct Sampler {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

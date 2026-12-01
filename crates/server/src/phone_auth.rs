@@ -13,7 +13,7 @@ pub fn revision() -> u64 {
     REVISION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: String,

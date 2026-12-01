@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -71,6 +71,28 @@ pub struct LocatedLimit {
 pub enum LimitEvent {
     TurnCompleted { location: Location, provider: ProviderId },
     Observed(LocatedLimit),
+}
+
+pub struct LimitEvents {
+    receiver: Receiver<LimitEvent>,
+    subscription: SubscriptionId,
+    inner: Weak<Mutex<Inner>>,
+}
+
+impl std::ops::Deref for LimitEvents {
+    type Target = Receiver<LimitEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+
+impl Drop for LimitEvents {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            lock_of(&inner).subscribers.retain(|(id, _)| *id != self.subscription);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -873,14 +895,15 @@ impl Supervisor {
     }
 
     /// Session-only limits arrive via RateLimits events.
-    pub fn limit_events(&self) -> Receiver<LimitEvent> {
+    pub fn limit_events(&self) -> LimitEvents {
         let (tx, rx) = mpsc::channel();
         let inner = Arc::downgrade(&self.inner);
-        self.subscribe(Arc::new(move |event| {
+        let events = inner.clone();
+        let subscription = self.subscribe(Arc::new(move |event| {
             if !matches!(event.event, AgentEvent::TurnCompleted { .. } | AgentEvent::RateLimits { .. }) {
                 return;
             }
-            let Some(inner) = inner.upgrade() else { return };
+            let Some(inner) = events.upgrade() else { return };
             let (location, provider) = {
                 let guard = lock_of(&inner);
                 let Some(session) = find(&guard.sessions, &event.thread_id) else { return };
@@ -896,7 +919,7 @@ impl Supervisor {
             };
             let _ = tx.send(update);
         }));
-        rx
+        LimitEvents { receiver: rx, subscription, inner }
     }
 
     pub fn limit_probe_providers(&self) -> Vec<ProviderId> {
@@ -1764,6 +1787,9 @@ mod tests {
             LimitEvent::TurnCompleted { location: Location::Native, provider: source }
                 if source == provider()
         ));
+        let subscription = rx.subscription;
+        drop(rx);
+        assert!(!sup.lock().subscribers.iter().any(|(id, _)| *id == subscription));
     }
 
     #[test]

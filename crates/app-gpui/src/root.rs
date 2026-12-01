@@ -457,6 +457,7 @@ pub struct RootView {
     thread_info_open: bool,
     thread_info_items_open: bool,
     thread_info_chip_open: bool,
+    thread_info_card_wide: bool,
     context_gauge_hovered: bool,
     thread_submenu: Option<thread_actions::ThreadSubmenu>,
     sidebar_context: Option<(SidebarContext, gpui::Point<gpui::Pixels>)>,
@@ -739,6 +740,7 @@ impl RootView {
             thread_info_open: false,
             thread_info_items_open: false,
             thread_info_chip_open: false,
+            thread_info_card_wide: false,
             context_gauge_hovered: false,
             thread_submenu: None,
             sidebar_context: None,
@@ -6657,8 +6659,10 @@ impl RootView {
     }
 
     fn show_thread_info_cost(&self) -> bool {
-        self.thread_info_open || self.show_thread_info_card(false)
-            && !self.fill.prefs.thread_info.hidden.contains(&ThreadInfoItem::Cost)
+        self.thread_info_open
+            || (self.thread_info_card_wide || self.thread_info_chip_open)
+                && self.show_thread_info_card(false)
+                && !self.fill.prefs.thread_info.hidden.contains(&ThreadInfoItem::Cost)
     }
 
     fn render_thread_info_card(
@@ -8062,7 +8066,6 @@ impl Render for RootView {
         }
         self.sync_webview_state(window, cx);
         self.sidebar.sync_clock();
-        self.refresh_usage(cx);
         self.refresh_detail(cx);
         self.sync_settings_data(cx);
         self.sync_model_picker(cx);
@@ -8074,14 +8077,18 @@ impl Render for RootView {
         self.sync_composer_attachments();
         self.sync_file_preview(cx);
         self.sync_project_files(cx);
-        self.sync_project_git(cx);
         self.sync_artifacts(cx);
-        self.sync_browser_ports(cx);
-        self.sync_agy_subagents(cx);
-        self.sync_shell_subagents(cx);
         self.sync_session_hooks(cx);
         self.sync_session_prompts(cx);
-        self.sync_github(cx);
+        if !self.desktop_services || window.is_window_active() {
+            if !self.settings.open && !self.usage_page.open {
+                self.sync_project_git(cx);
+                self.sync_browser_ports(cx);
+                self.sync_agy_subagents(cx);
+                self.sync_shell_subagents(cx);
+            }
+            self.sync_github(cx);
+        }
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
         let hide_hover = self.settings.open || self.palette.open
@@ -8117,6 +8124,8 @@ impl Render for RootView {
         let terminal_visible = self.project_terminal_open()
             && (!self.displaying_web_plugin() || file_open);
         let wide_info = widths.conversation >= THREAD_INFO_WIDE;
+        self.thread_info_card_wide = wide_info;
+        self.refresh_usage_on_render(window.is_window_active(), cx);
         let sidebar_layout = self.cached_sidebar_layout();
         let unread_count = sidebar_layout.unread(&self.unread).total
             + self.unread.hermes_total + self.unread.web_total;
@@ -8633,6 +8642,9 @@ fn open_window(cx: &mut App, startup: StartupData, monitor: Arc<ui_diagnostics::
                 root.unread.focused = window.is_window_active();
                 cx.observe_window_activation(window, |root: &mut RootView, window, cx| {
                     root.sync_unread_visibility(window);
+                    if window.is_window_active() {
+                        root.refresh_frame(cx);
+                    }
                     cx.notify();
                 }).detach();
                 root.apply_workspaces(startup.workspaces, startup.recent_folders);
@@ -8717,8 +8729,8 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 root.drive_app_update(cx);
                 let previous_minute = root.sidebar.now_ms / 60_000;
                 root.sidebar.sync_clock();
-                if root.sidebar.now_ms / 60_000 != previous_minute
-                    && (root.thread_info_open || root.show_thread_info_card(true))
+                if root.unread.focused && root.sidebar.now_ms / 60_000 != previous_minute
+                    && (root.thread_info_open || root.show_thread_info_card(true) || root.usage_page.showing_limits())
                 {
                     cx.notify();
                 }
@@ -8730,24 +8742,18 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                     cx.notify();
                 }
                 root.flush_queue_background(cx);
-                root.refresh_live(cx);
+                if ticks % 2 == 0 || root.live.threads.iter().any(|thread| !thread.status.is_exited()) {
+                    root.refresh_live(cx);
+                }
                 root.drive_remotes(started, cx);
                 root.prune_approval_answers();
-                root.refresh_limits(cx);
-                if ticks % 2 == 0 && (root.usage_page.open
-                    || root.settings.open && root.settings.page() == crate::settings::Page::Data
-                    || !root.settings.open && root.show_thread_info_cost())
-                {
-                    root.refresh_usage(cx);
-                    if root.usage_page.open {
-                        cx.notify();
-                    }
-                }
+                let active = root.unread.focused;
+                root.refresh_limits(active, cx);
                 root.drive_hermes(cx);
                 if root.sync_webview_nav_updates() | root.sync_web_unread(cx) {
                     cx.notify();
                 }
-                if !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()
+                if active && !root.settings.open && !root.usage_page.open && !root.new_thread.open && root.file_view().is_none()
                     && root.progress_turn().is_some()
                 {
                     root.notify_composer(cx);
@@ -8755,19 +8761,28 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if root.settings.is_running() {
                     root.settings.mcp.pending = root.settings.mcp.auth.pending(std::time::SystemTime::now()).into_iter().next();
                 }
-                root.refresh_remote_usage(cx);
                 root.running_actions.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
-                root.refresh_git_background(cx);
-                root.sync_project_git(cx);
-                root.sync_browser_ports(cx);
-                root.sync_agy_subagents(cx);
-                root.sync_shell_subagents(cx);
-                root.sync_github(cx);
-                root.refresh_schedule_background(cx);
-                root.refresh_pr_watches(ticks, cx);
-                if ticks % 2 == 1 || root.settings.open {
-                    root.refresh_frame(cx);
+                if active {
+                    if ticks % 2 == 0 {
+                        root.refresh_usage(cx);
+                    }
+                    root.refresh_remote_usage(cx);
+                    if !root.settings.open && !root.usage_page.open {
+                        if !root.new_thread.open {
+                            root.refresh_git_background(cx);
+                        }
+                        root.sync_project_git(cx);
+                        root.sync_browser_ports(cx);
+                        root.sync_agy_subagents(cx);
+                        root.sync_shell_subagents(cx);
+                    }
+                    root.sync_github(cx);
                 }
+                if ticks % 10 == 0 {
+                    root.refresh_schedule_background(cx);
+                }
+                root.refresh_pr_watches(ticks, cx);
+                root.refresh_frame_periodically(active, cx);
             }).is_err() {
                 break;
             }
@@ -8778,9 +8793,10 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
 fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnostics::Monitor>, cx: &mut Context<RootView>) {
     cx.spawn_in(window, async move |this, cx| {
         let _monitor = monitor;
+        let mut interval = Duration::from_millis(40);
         loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
-            if this.update(cx, |root, cx| {
+            cx.background_executor().timer(interval).await;
+            let Ok(next) = this.update(cx, |root, cx| {
                 ui_diagnostics::beat();
                 let _span = ui_diagnostics::span("terminal.tick");
                 root.drive_manual_jobs(cx);
@@ -8800,9 +8816,16 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                 if root.apply_terminal_updates(cx) | root.poll_project_files() | root.poll_project_git() {
                     cx.notify();
                 }
-            }).is_err() {
+                let terminal_visible = !root.settings.open && !root.usage_page.open && root.project_terminal_open();
+                match (root.unread.focused, terminal_visible) {
+                    (true, true) => Duration::from_millis(40),
+                    (true, false) => Duration::from_millis(100),
+                    (false, _) => Duration::from_millis(200),
+                }
+            }) else {
                 break;
-            }
+            };
+            interval = next;
         }
     }).detach();
 }
