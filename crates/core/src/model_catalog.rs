@@ -181,34 +181,8 @@ fn refresh(first: bool) {
             Err(error) => dlog::err("models-cache-load", &error.kind().to_string()),
         }
     }
-    let locations = location::list_location_choices(HostOs::current());
-    let jobs = {
-        let mut state = discovery();
-        let mut entries = Vec::new();
-        let mut jobs = Vec::new();
-        for location in locations {
-            for (provider, kind) in provider_status::providers() {
-                let mut entry = state
-                    .catalog
-                    .get(provider, &location)
-                    .cloned()
-                    .unwrap_or_else(|| ModelList {
-                        provider: provider.into(),
-                        location: location.clone(),
-                        state: ModelState::Loading,
-                        failure: None,
-                        fetched_at_ms: None,
-                        models: Vec::new(),
-                    });
-                entry.state = ModelState::Loading;
-                jobs.push((entries.len(), kind, location.clone()));
-                entries.push(entry);
-            }
-        }
-        state.catalog.entries = entries;
-        state.catalog.revision += 1;
-        jobs
-    };
+    let locations = location::try_list_location_choices(HostOs::current());
+    let jobs = prepare_refresh(&mut discovery().catalog, locations);
 
     thread::scope(|scope| {
         for (index, kind, location) in jobs {
@@ -267,6 +241,45 @@ fn refresh(first: bool) {
     let mut state = discovery();
     state.catalog.refreshing = false;
     state.catalog.revision += 1;
+}
+
+fn prepare_refresh(
+    catalog: &mut ModelCatalog,
+    locations: Result<Vec<Location>, location::LocationError>,
+) -> Vec<(usize, ProviderLogin, Location)> {
+    let mut entries = Vec::new();
+    let mut jobs = Vec::new();
+    let keep_wsl = locations.is_err();
+    let locations = locations.unwrap_or_else(|error| {
+        dlog::err("models-list-locations", &error.to_string());
+        vec![Location::Native]
+    });
+    for location in locations {
+        for (provider, kind) in provider_status::providers() {
+            let mut entry = catalog
+                .get(provider, &location)
+                .cloned()
+                .unwrap_or_else(|| ModelList {
+                    provider: provider.into(),
+                    location: location.clone(),
+                    state: ModelState::Loading,
+                    failure: None,
+                    fetched_at_ms: None,
+                    models: Vec::new(),
+                });
+            entry.state = ModelState::Loading;
+            jobs.push((entries.len(), kind, location.clone()));
+            entries.push(entry);
+        }
+    }
+    if keep_wsl {
+        entries.extend(catalog.entries.drain(..).filter(|entry| {
+            matches!(entry.location, Location::Wsl { .. })
+        }));
+    }
+    catalog.entries = entries;
+    catalog.revision += 1;
+    jobs
 }
 
 fn epoch_ms() -> u64 {
@@ -804,6 +817,30 @@ mod tests {
         };
         save_cache(home.path(), std::slice::from_ref(&acp)).unwrap();
         assert_eq!(load_cache(home.path()).unwrap(), [acp]);
+    }
+
+    #[test]
+    fn failed_location_query_keeps_wsl_models_until_a_successful_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let wsl = ModelList {
+            provider: "Codex".into(),
+            location: Location::Wsl { distro: "Ubuntu".into() },
+            models: vec![Model { id: "cached-model".into(), ..Model::default() }],
+            state: ModelState::Unavailable,
+            failure: Some("timeout".into()),
+            fetched_at_ms: Some(123),
+        };
+        let mut catalog = ModelCatalog { entries: vec![wsl.clone()], ..Default::default() };
+        let jobs = prepare_refresh(&mut catalog, Err(location::LocationError::Unsupported));
+        assert!(!jobs.is_empty());
+        assert!(jobs.iter().all(|(index, _, location)| *location == Location::Native
+            && catalog.entries[*index].location == Location::Native));
+        assert_eq!(catalog.get("Codex", &wsl.location), Some(&wsl));
+        save_cache(home.path(), &catalog.entries).unwrap();
+        let cached = ModelList { state: ModelState::Ready, failure: None, ..wsl.clone() };
+        assert_eq!(load_cache(home.path()).unwrap(), [cached]);
+        prepare_refresh(&mut catalog, Ok(vec![Location::Native]));
+        assert!(catalog.get("Codex", &wsl.location).is_none());
     }
 
     #[test]
