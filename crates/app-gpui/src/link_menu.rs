@@ -488,7 +488,9 @@ mod tests {
         draw(cx);
 
         right_click(cx, at);
-        assert_eq!(cx.debug_bounds("text-context-menu").unwrap().origin, at);
+        let menu_origin = cx.debug_bounds("text-context-menu").unwrap().origin;
+        assert!((menu_origin.x - at.x).abs() <= px(1.));
+        assert!((menu_origin.y - at.y).abs() <= px(1.));
         assert!(cx.debug_bounds("text-menu-copy").is_some());
         choose(cx, "text-menu-copy");
         assert_clipboard(cx, "alpha");

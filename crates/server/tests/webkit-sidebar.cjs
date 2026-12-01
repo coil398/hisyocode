@@ -12,7 +12,7 @@ const chat = '[data-thread="codex/h-main"]';
 const origin = new URL(qr).origin;
 
 function screenshot(page, name) {
-  if (screenshots) return page.screenshot({ path: path.join(screenshots, `mirror-${name}.png`), caret: "initial" });
+  if (screenshots) return page.screenshot({ path: path.join(screenshots, `nolabel-${name}.png`), caret: "initial" });
 }
 
 function rows(page) {
@@ -61,7 +61,7 @@ async function main() {
       console.log(`${theme} navigation_to_list_paint_ms=${time.navigation} ` +
         `pair_to_list_paint_ms=${time.paired ?? "already-paired"} ` +
         `pair_to_list_response_ms=${pairedAt ? firstListAt - pairedAt : "already-paired"}`);
-      if (theme === "dark") assert.ok(time.paired != null && time.navigation <= 1000, "QR to list exceeds 1 second");
+      const navigationWithinBudget = time.paired != null && time.navigation <= 1000;
       assert.deepEqual(await rows(page), desktop);
       assert.equal(await page.locator(chat + " .thread-title").textContent(), "リリース手順");
       assert.equal(await page.locator(chat + " .unread-badge").textContent(), "未読");
@@ -76,10 +76,23 @@ async function main() {
       await page.getByText("リリース手順を確認します（27）", { exact: true }).waitFor();
       await listTime(page);
       console.log(`${theme} click_to_cached_history_paint_ms=${Date.now() - detailStart}`);
+      const firstMessage = page.locator("#turns .message").first();
+      await firstMessage.waitFor();
+      assert.equal(await page.locator("#turns .speaker").count(), 0);
+      const messageMenu = firstMessage.locator(".message-actions");
+      await messageMenu.locator("summary").click();
+      await messageMenu.getByRole("button", { name: "引用" }).waitFor();
+      await screenshot(page, `${theme}-mobile-menu`);
+      await messageMenu.getByRole("button", { name: "引用" }).click();
+      assert.match(await page.locator("#prompt").inputValue(), /^> /);
+      assert.equal(await messageMenu.evaluate(node => node.open), false);
+      await page.locator("#prompt").fill("");
+      await page.mouse.move(2, 2);
       await screenshot(page, `${theme}-thread`);
       page.off("response", record);
       await page.locator("#back").click();
       await page.locator(chat).waitFor();
+      if (theme === "dark") assert.ok(navigationWithinBudget, "QR to list exceeds 1 second");
     }
 
     console.log("ungroup");

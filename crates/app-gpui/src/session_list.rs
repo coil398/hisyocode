@@ -512,7 +512,8 @@ pub(crate) fn render_rows(
                 div().child(message_bubble(
                     true,
                     attachments.len() <= 1,
-                    speaker_row("あなた", None, turn_obj.index, range.start, false, theme, cx),
+                    format!("transcript-message-{}-{}", turn_obj.index, range.start),
+                    message_footer(None, turn_obj.index, range.start, false, false, theme, cx),
                     render_attachments(turn_obj.index, range.start, attachments, theme, cx),
                     theme,
                     false,
@@ -605,12 +606,6 @@ fn append_turn_item<E: ParentElement>(
                     .when(expanded, |note| note.child(div().pl_4().text_color(rgb(theme.fg[1]))
                         .child(stacked_text(decoded, theme, find_query)))));
             }
-            let speaker = match (mine, interrupted) {
-                (true, true) => "あなた · 中断",
-                (true, false) => "あなた",
-                (false, true) => "アシスタント · 中断",
-                (false, false) => "アシスタント",
-            };
             let preview = message.is_none().then(|| crate::transcript_cache::plain_preview(text)).flatten();
             let message = message.or(preview.as_ref());
             let short = attachments.len() <= 1 && message.is_some_and(|message| message.short);
@@ -641,7 +636,8 @@ fn append_turn_item<E: ParentElement>(
             let bubble = message_bubble(
                 mine,
                 short,
-                speaker_row(speaker, message.map(|m| m.source.clone()), turn, item_index, editable, theme, cx),
+                format!("transcript-message-{turn}-{item_index}"),
+                message_footer(message.map(|m| m.source.clone()), turn, item_index, editable, interrupted, theme, cx),
                 mark_hit(content, hit, theme),
                 theme,
                 pending,
@@ -694,7 +690,8 @@ pub(crate) fn is_short_message(text: &str) -> bool {
 fn message_bubble(
     mine: bool,
     short: bool,
-    header: gpui::Div,
+    group: String,
+    footer: gpui::Div,
     content: gpui::Div,
     theme: crate::theme::Theme,
     pending: bool,
@@ -712,7 +709,8 @@ fn message_bubble(
         .rounded(crate::theme::R_MD)
         .text_size(crate::theme::TEXT_BASE)
         .line_height(gpui::relative(1.55))
-        .child(header)
+        .relative()
+        .group(group)
         .child(content);
     // 相手の発言は囲まずに本文として置く（カードを重ねない）。自分の発言だけ控えめな面に載せる。
     let bubble = if mine {
@@ -724,14 +722,14 @@ fn message_bubble(
             .border_color(rgb(theme.line))
             .debug_selector(|| "user-message-bubble".into())
     } else {
-        bubble.px(px(0.))
+        bubble.px(px(0.)).debug_selector(|| "assistant-message".into())
     };
     div()
         .flex()
         .w_full()
         .min_w(px(0.))
         .when(mine, |row| row.justify_end())
-        .child(bubble)
+        .child(bubble.child(footer))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1330,24 +1328,30 @@ fn disclosure(
         }))
 }
 
-fn speaker_row(
-    label: &str,
+fn message_footer(
     cited: Option<std::sync::Arc<str>>,
     turn: u32,
     item_index: usize,
     editable: bool,
+    interrupted: bool,
     theme: crate::theme::Theme,
     cx: &mut Context<crate::root::RootView>,
 ) -> gpui::Div {
-    div()
+    let group = format!("transcript-message-{turn}-{item_index}");
+    let has_actions = editable || cited.is_some();
+    let actions = div()
         .flex()
         .items_center()
         .gap_2()
-        .w_full()
-        .min_w(px(0.))
+        .justify_end()
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .invisible()
+        .group_hover(group, |style| style.visible())
         .text_size(crate::theme::TEXT_MICRO)
-        .child(speaker_label(label, theme))
         .when(editable, |row| row.child(div().id(SharedString::from(format!("edit-from-{turn}-{item_index}")))
+            .debug_selector(|| "transcript-edit-from".into())
             .flex_shrink_0().cursor_pointer().text_color(rgb(theme.fg[2]))
             .hover(|style| style.text_color(rgb(theme.fg[0])))
             .child("ここから編集")
@@ -1358,6 +1362,7 @@ fn speaker_row(
         .when_some(cited, |row, cited| row.child(
             div()
                 .id(SharedString::from(format!("cite-{turn}-{item_index}")))
+                .debug_selector(|| "transcript-cite".into())
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_color(rgb(theme.fg[2]))
@@ -1368,7 +1373,12 @@ fn speaker_row(
                     this.focus = crate::root::Focus::Composer;
                     cx.notify();
                 })),
-        ))
+        ));
+    div().relative().flex().w_full().min_w(px(0.)).items_center().justify_end().gap_2()
+        .when(interrupted, |row| row.child(div().text_size(crate::theme::TEXT_MICRO)
+            .text_color(rgb(theme.fg[2])).child("中断")
+            .debug_selector(|| "transcript-message-interrupted".into())))
+        .when(has_actions, |row| row.child(actions))
 }
 
 fn mark_hit(block: gpui::Div, hit: bool, theme: crate::theme::Theme) -> gpui::Div {
@@ -1386,15 +1396,6 @@ fn mark_hit(block: gpui::Div, hit: bool, theme: crate::theme::Theme) -> gpui::Di
     }
 }
 
-
-fn speaker_label(label: &str, theme: crate::theme::Theme) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .whitespace_nowrap()
-        .text_color(rgb(theme.fg[2]))
-        .child(SharedString::from(label.to_string()))
-}
 
 fn wrapped_line(text: String) -> gpui::Div {
     stacked_text(&text, crate::theme::Theme::current(), None)

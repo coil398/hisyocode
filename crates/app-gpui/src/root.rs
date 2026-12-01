@@ -9221,6 +9221,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn transcript_messages_hide_speaker_labels_and_show_actions_on_hover(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("nolabel", "会話", TurnStatus::Interrupted);
+            row.agent = AgentKind::Claude;
+            row.turns[0].items.extend([
+                TurnItem::UserMessage { text: "質問".into() },
+                TurnItem::AssistantMessage { text: "回答".into() },
+            ]);
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        cx.simulate_resize(size(px(1000.), px(640.)));
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-user-label").is_none());
+        assert!(cx.debug_bounds("transcript-assistant-label").is_none());
+        assert!(cx.debug_bounds("transcript-message-interrupted").is_some());
+        assert!(cx.debug_bounds("transcript-cite").is_none());
+        let assistant = cx.debug_bounds("assistant-message").unwrap();
+        cx.simulate_mouse_move(assistant.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-cite").is_some());
+        let user = cx.debug_bounds("user-message-bubble").unwrap();
+        cx.simulate_mouse_move(user.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("transcript-edit-from").is_some());
+    }
+
+    #[gpui::test]
     fn thread_info_card_shows_per_model_cost_and_total(cx: &mut gpui::TestAppContext) {
         use hisyocode_core::session::{ReportedUsage, TokenUsage};
         let (_view, cx) = cx.add_window_view(|_, _| {

@@ -682,7 +682,9 @@ function drawTurns() {
     const index = String(turn.index);
     const canDiff = turn !== turns.at(-1) || !isActive(state.detail.thread.status) || turn.items.some(item => item.kind === "file");
     const runningSince = turn.activity && !turn.elapsed ? turn.startedAt : undefined;
-    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.elapsed, runningSince, canDiff]);
+    const finalMessage = turn === turns.at(-1) && state.detail.thread.status === "interrupted"
+      ? turn.items.findLastIndex(item => (item.kind === "assistant" || item.kind === "user") && item.text) : -1;
+    const serialized = JSON.stringify([turn.items, turn.work_logs, turn.elapsed, runningSince, canDiff, finalMessage]);
     const prior = old.get(index);
     if (prior?.dataset.content === serialized) {
       result.push(prior);
@@ -695,19 +697,22 @@ function drawTurns() {
       entry => entry.dataset.work));
     let group;
     let groupStart = 0;
-    for (const [index, item] of turn.items.entries()) {
+    for (const [itemIndex, item] of turn.items.entries()) {
       if (["user", "assistant", "notice", "error"].includes(item.kind)) {
         group = null;
-        groupStart = index + 1;
+        groupStart = itemIndex + 1;
       }
       if (!item.text && !item.detail && !item.tool) continue;
       if (item.kind === "user") {
         const message = element("div", null, "message user");
-        message.append(element("div", "あなた", "speaker"), element("p", item.text));
+        message.append(element("p", item.text));
+        if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
+        message.append(messageActions(item.text));
         block.append(message);
       } else if (item.kind === "assistant") {
         const message = markdownMessage(item.text);
-        message.prepend(element("div", "アシスタント", "speaker"));
+        if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
+        message.append(messageActions(item.text));
         block.append(message);
       } else if (item.kind === "notice" || item.kind === "error") {
         block.append(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
@@ -727,7 +732,7 @@ function drawTurns() {
         }
         const entry = element(item.tool ? "details" : "div", null, "work-entry");
         if (item.tool) {
-          entry.dataset.work = `tool-${index}`;
+          entry.dataset.work = `tool-${itemIndex}`;
           entry.open = opened.has(entry.dataset.work);
           const summary = element("summary");
           summary.append(element(item.tool.monospace ? "code" : "span", item.tool.text));
@@ -756,6 +761,22 @@ function drawTurns() {
       if (node !== current) body.insertBefore(node, current || null);
     }
   }
+}
+
+function messageActions(text) {
+  const actions = element("details", null, "message-actions");
+  const menu = element("summary", "⋯");
+  menu.setAttribute("aria-label", "メッセージの操作");
+  const quote = button("引用", () => {
+    const prompt = $("prompt");
+    const quoteText = text.split("\n").map(line => `> ${line}`).join("\n");
+    prompt.value = prompt.value ? `${prompt.value}\n\n${quoteText}` : quoteText;
+    prompt.dispatchEvent(new Event("input", { bubbles: true }));
+    prompt.focus();
+    actions.open = false;
+  }, "quiet");
+  actions.append(menu, quote);
+  return actions;
 }
 
 function drawApprovals(container, docked = false) {
