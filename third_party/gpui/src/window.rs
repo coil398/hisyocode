@@ -985,6 +985,10 @@ impl Window {
         let content_size = platform_window.content_size();
         let scale_factor = platform_window.scale_factor();
         let appearance = platform_window.appearance();
+        let keep_refresh_rate = platform_window
+            .gpu_specs()
+            .is_none_or(|specs| !specs.is_software_emulated);
+        let complete_frames = platform_window.needs_frame_completion();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new();
         let active = Rc::new(Cell::new(platform_window.is_active()));
@@ -1034,11 +1038,12 @@ impl Window {
                         .log_err();
                 }
 
-                // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
+                // Keep hardware displays at their interactive refresh rate for
+                // one second after input. Software rendering would rerasterize
+                // the same scene without keeping a GPU awake.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (active.get()
+                    || (keep_refresh_rate && active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
@@ -1058,11 +1063,11 @@ impl Window {
                         .log_err();
                 }
 
-                handle
-                    .update(&mut cx, |_, window, _| {
-                        window.complete_frame();
-                    })
-                    .log_err();
+                if complete_frames {
+                    handle
+                        .update(&mut cx, |_, window, _| window.platform_window.completed_frame())
+                        .log_err();
+                }
             }
         }));
         platform_window.on_resize(Box::new({
@@ -1902,10 +1907,6 @@ impl Window {
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
         self.capslock
-    }
-
-    fn complete_frame(&self) {
-        self.platform_window.completed_frame();
     }
 
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
