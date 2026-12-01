@@ -268,7 +268,9 @@ impl ProjectTerminal {
 
     pub fn finish_with_error(&mut self, error: &str) {
         let _ = self.close();
+        self.parser.stop_sync(&mut self.term);
         self.parser.advance(&mut self.term, format!("\r\n{error}\r\n").as_bytes());
+        self.term.scroll_display(Scroll::Bottom);
     }
 
     pub fn close(&mut self) -> Result<(), String> {
@@ -311,6 +313,20 @@ mod tests {
         assert!(!terminal.content().mode.contains(TermMode::ALT_SCREEN));
         assert_eq!(terminal.text().trim_end(), "one\ntwo\nthree");
         assert_eq!(terminal.content().cursor.point, Point::new(2.into(), Column(5)));
+    }
+
+    #[test]
+    fn terminal_disconnect_is_visible_during_synchronized_output() {
+        let mut terminal = ProjectTerminal::new(Box::new(super::super::MemoryShell {
+            incoming: b"\x1b[?2026hworking".to_vec(),
+            ..Default::default()
+        }));
+        assert!(terminal.poll_changed().unwrap());
+        assert!(!terminal.text().contains("working"));
+
+        terminal.finish_with_error("接続が切れました");
+
+        assert!(terminal.text().contains("working\n接続が切れました"));
     }
 
     #[test]

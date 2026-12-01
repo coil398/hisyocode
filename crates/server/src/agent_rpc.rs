@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -15,11 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use hisyocode_core::agent::location::{self, list_location_choices, HostOs, Location};
 use hisyocode_core::agent::{
-    AgentError, ApprovalDecision, EventWindow, PromptPart, ProviderId, StartParams, Supervisor, ThreadId,
+    AgentError, ApprovalDecision, EventWindow, PromptPart, ProviderId, SessionStatus, StartParams, Supervisor, ThreadId,
     UsageState,
 };
 use hisyocode_core::session::PermissionMode;
-use hisyocode_core::{dlog, file_view, project_files, project_ports, session_hooks, session_prompts, subagents::agy};
+use hisyocode_core::{dlog, file_view, project_files, project_git, project_ports, session_hooks, session_prompts, subagents::agy};
 use hisyocode_core::terminal::ProjectDirectory;
 
 use crate::{fail, json_ok, RpcResponse};
@@ -162,6 +162,97 @@ impl PanelReaders {
 
 fn encode(value: impl Serialize) -> Result<serde_json::Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDirectory {
+    pub cwd: PathBuf,
+    pub location: Location,
+}
+
+impl RemoteDirectory {
+    pub(crate) fn resolve(self) -> Result<ProjectDirectory, String> {
+        let project = ProjectDirectory::new(&self.cwd, self.location)?;
+        if HostOs::current() == HostOs::Windows {
+            location::validate_location(&project.location, HostOs::Windows).map_err(|error| error.to_string())?;
+        }
+        if !project_files::filesystem_root(&project)?.is_absolute() {
+            return Err("フォルダのパスを確認".into());
+        }
+        Ok(project)
+    }
+}
+
+pub(crate) fn linked_git(supervisor: Option<&Supervisor>, request: crate::RpcRequest) -> RpcResponse {
+    #[derive(Deserialize)]
+    struct GitRequest {
+        project: RemoteDirectory,
+        #[serde(flatten)]
+        operation: GitOperation,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "camelCase")]
+    enum GitOperation {
+        Refresh { diff: bool, patches: Vec<project_git::PatchRequest> },
+        Patch { path: PathBuf },
+        Switch { name: String, create: bool },
+    }
+
+    let _span = dlog::slow("agent.projectGit");
+    let result = (|| {
+        let req: GitRequest = serde_json::from_value(request.body).map_err(|_| "invalid request")?;
+        let project = req.project.resolve()?;
+        let relative = |path: &Path| {
+            if path.as_os_str().is_empty() || !path.components().all(|part| matches!(part, Component::Normal(_))) {
+                return Err("ファイルのパスを確認".to_owned());
+            }
+            Ok(())
+        };
+        match req.operation {
+            GitOperation::Refresh { diff, patches } => {
+                for patch in &patches {
+                    relative(&patch.path)?;
+                }
+                let refresh = project_git::refresh(&project, diff, &patches)?;
+                dlog::kv("agent.projectGit", &[
+                    ("op", "refresh"),
+                    ("patches", &patches.len().to_string()),
+                    ("changed", &refresh.as_ref().map_or_else(|| "none".into(), |r| r.branches.changed.to_string())),
+                ]);
+                encode(refresh)
+            }
+            GitOperation::Patch { path } => {
+                relative(&path)?;
+                let branches = project_git::branches(&project)?.ok_or("Git リポジトリがない")?;
+                let repo = ProjectDirectory::new(&branches.root, project.location)?;
+                let patch = project_git::untracked_patch(&repo, &path);
+                dlog::kv("agent.projectGit", &[("op", "patch"), ("ok", &patch.result.is_ok().to_string())]);
+                encode(patch)
+            }
+            GitOperation::Switch { name, create } => {
+                let supervisor = supervisor.ok_or("スレッドに接続できない")?;
+                let branches = project_git::branches(&project)?.ok_or("Git リポジトリがない")?;
+                if supervisor.list().iter().any(|thread| {
+                    matches!(thread.status, SessionStatus::Running | SessionStatus::WaitingApproval)
+                        && supervisor.start_meta(&thread.thread_id).and_then(|(_, params, _)| {
+                            ProjectDirectory::new(&params.cwd, params.location).ok()
+                        }).is_some_and(|dir| dir.location == project.location && dir.cwd.starts_with(&branches.root))
+                }) {
+                    return Err("この作業場所でスレッドが実行中".into());
+                }
+                project_git::switch(&project, &name, create)?;
+                encode(())
+            }
+        }
+    })();
+    match result {
+        Ok(body) => json_ok(request.id, body),
+        Err(error) => {
+            dlog::err("agent.projectGit", &error);
+            fail(request.id, error)
+        }
+    }
 }
 
 pub(crate) fn project_listeners(project: &ProjectDirectory) -> Result<BTreeMap<u16, IpAddr>, String> {

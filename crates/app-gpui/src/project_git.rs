@@ -10,11 +10,11 @@ use hisyocode_core::project_git::{self, Branches, FileDiff, PatchRequest, PatchU
 use hisyocode_core::terminal::ProjectDirectory;
 use hisyocode_core::watch::ProjectWatcher;
 
-use super::{RootView, Theme, file_preview::Syntax, right_panel::PanelTab, toolbar_button};
+use super::{RootView, Theme, file_preview::Syntax, project_terminal::ProjectTarget, right_panel::PanelTab, toolbar_button};
 
 #[derive(Default)]
 pub(super) struct ProjectGit {
-    project: Option<ProjectDirectory>,
+    project: Option<ProjectTarget>,
     revision: usize,
     pub(super) branches: Option<Branches>,
     last_read: Option<Instant>,
@@ -89,9 +89,17 @@ impl ProjectGit {
 }
 
 impl RootView {
+    fn project_diff_visible(&self) -> bool {
+        match self.panel_tab() {
+            Some(PanelTab::Diff) => true,
+            Some(PanelTab::Artifacts) => !self.terminal_remote(),
+            _ => false,
+        }
+    }
+
     pub(super) fn sync_project_git(&mut self, cx: &mut Context<Self>) {
-        let project = self.terminal_project().ok();
-        let diff_open = matches!(self.panel_tab(), Some(PanelTab::Diff | PanelTab::Artifacts));
+        let project = self.project_target().ok();
+        let diff_open = self.project_diff_visible();
         let state = &mut self.project_git;
         if state.project != project {
             state.project = project.clone();
@@ -127,7 +135,11 @@ impl RootView {
             let (branches, files, updated, watcher) = cx.background_executor().spawn(async move {
                 let started = Instant::now();
                 let mut updated = Vec::new();
-                let (branches, files) = match project_git::refresh(&project, diff_open, &cached) {
+                let refresh = match &project {
+                    ProjectTarget::Local(project) => project_git::refresh(project, diff_open, &cached),
+                    ProjectTarget::Remote { directory, agent, .. } => agent.project_git(directory, diff_open, &cached),
+                };
+                let (branches, files) = match refresh {
                     Ok(Some(refresh)) => {
                         let files = refresh.diff.map(|diff| diff.map(|diff| {
                             if watcher.is_none() && !diff.watch.is_empty() {
@@ -159,14 +171,16 @@ impl RootView {
                 (branches, files, updated, watcher)
             }).await;
             let _ = view.update(cx, |root, cx| {
-                let diff_open = matches!(root.panel_tab(), Some(PanelTab::Diff | PanelTab::Artifacts));
+                let diff_open = root.project_diff_visible();
                 let state = &mut root.project_git;
                 if state.revision != revision {
                     return;
                 }
                 state.reading = false;
                 state.last_read = Some(Instant::now());
-                if state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root) {
+                if state.branches.as_ref().map(|b| &b.root) != branches.as_ref().map(|b| &b.root)
+                    || (branches.is_none() && files.is_none() && state.files.is_some())
+                {
                     state.clear_diff();
                 }
                 state.branches = branches;
@@ -208,16 +222,19 @@ impl RootView {
 
     fn load_untracked_patch(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let state = &mut self.project_git;
-        let Some(repo) = state.project.as_ref().zip(state.branches.as_ref()).and_then(|(project, branches)| {
-            ProjectDirectory::new(&branches.root, project.location.clone()).ok()
-        }) else { return };
+        let Some((project, branches)) = state.project.clone().zip(state.branches.as_ref()) else { return };
+        let repo_root = branches.root.clone();
         if !state.loading.insert(path.clone()) {
             return;
         }
         let revision = state.revision;
         cx.spawn(async move |view, cx| {
             let (path, patch) = cx.background_executor().spawn(async move {
-                let patch = project_git::untracked_patch(&repo, &path);
+                let patch = match project {
+                    ProjectTarget::Local(project) => ProjectDirectory::new(&repo_root, project.location)
+                        .map(|repo| project_git::untracked_patch(&repo, &path)),
+                    ProjectTarget::Remote { directory, agent, .. } => agent.project_patch(&directory, &path),
+                }.unwrap_or_else(|error| UntrackedPatch { version: String::new(), result: Err(error) });
                 (path, patch)
             }).await;
             let _ = view.update(cx, |root, cx| {
@@ -242,10 +259,11 @@ impl RootView {
     }
 
     pub(super) fn fresh_worktree(&self) -> bool {
-        self.new_thread.workspace.is_none()
+        !self.terminal_remote()
+            && self.new_thread.workspace.is_none()
             && self.new_thread.worktree.unwrap_or_else(|| self.resolved_features().auto_worktree)
             && self.project_git.branches.as_ref().is_some_and(|b| b.has_head)
-            && self.project_git.project.as_ref() == self.terminal_project().ok().as_ref()
+            && self.project_git.project.as_ref() == self.project_target().ok().as_ref()
     }
 
     fn change_branch(&mut self, name: String, create: bool) -> Result<(), String> {
@@ -259,11 +277,21 @@ impl RootView {
             }
             return Ok(());
         }
-        let project = self.terminal_project()?;
+        let project = self.project_target()?;
+        if self.project_git.project.as_ref() != Some(&project) {
+            return Err("作業場所が変わった".into());
+        }
         let repo = self.project_git.branches.as_ref().ok_or("Git リポジトリがない")?;
         let root = repo.root.clone();
-        let target = project.clone();
-        self.queue_branch_switch(&project, &root, move || project_git::switch(&target, &name, create))
+        match project {
+            ProjectTarget::Local(project) => {
+                let target = project.clone();
+                self.queue_branch_switch(&project, &root, move || project_git::switch(&target, &name, create))
+            }
+            ProjectTarget::Remote { directory, agent, .. } => {
+                self.submit_branch_switch(move || agent.switch_branch(&directory, &name, create))
+            }
+        }
     }
 
     pub(super) fn queue_branch_switch(
@@ -272,9 +300,6 @@ impl RootView {
         repo_root: &Path,
         switch: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
-        if self.project_git.switching {
-            return Err("ブランチを切り替え中".into());
-        }
         if self.list.sessions.iter().any(|session| {
             let status = self.live.thread_info(&session.id.0).map(|info| info.status);
             let busy = if let Some(status) = status {
@@ -290,6 +315,16 @@ impl RootView {
                 })
         }) {
             return Err("この作業場所でスレッドが実行中".into());
+        }
+        self.submit_branch_switch(switch)
+    }
+
+    fn submit_branch_switch(
+        &mut self,
+        switch: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        if self.project_git.switching {
+            return Err("ブランチを切り替え中".into());
         }
         self.queue_remote(move || {
             let result = switch();
@@ -351,7 +386,7 @@ impl RootView {
                 }))
             .child(div().id("branch-change-count").text_color(rgb(theme.fg[1]))
                 .child(format!("変更 {} 件", branches.changed)))
-            .when(self.new_thread.open && self.new_thread.workspace.is_none() && branches.has_head, |row| row
+            .when(self.new_thread.open && !self.terminal_remote() && self.new_thread.workspace.is_none() && branches.has_head, |row| row
                 .children([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
                     toolbar_button(("workspace-mode", usize::from(mode)), label, label, theme)
                         .when(mode == worktree, |button| button.text_color(rgb(theme.accent)))
@@ -407,14 +442,12 @@ impl RootView {
         let theme = Theme::current();
         let body = match &self.project_git.files {
             None => {
-                let label = if self.terminal_remote() {
-                    Some("つないだ PC の差分は未対応")
-                } else if self.terminal_project().is_err() {
+                let label = if self.project_git.project.is_none() {
                     None
-                } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
-                    Some("Git リポジトリがない")
                 } else if self.project_git.reading {
                     Some("読み込み中…")
+                } else if self.project_git.last_read.is_some() && self.project_git.branches.is_none() {
+                    Some("Git リポジトリがない")
                 } else {
                     None
                 };
@@ -428,10 +461,10 @@ impl RootView {
             })).flex_1().min_h_0().into_any_element(),
         };
         div().id("diff-panel").flex().flex_col().flex_1().min_h_0().min_w_0()
-            .child(div().flex().flex_wrap().gap_1().px_2().py_1().flex_shrink_0()
+            .when(!self.terminal_remote(), |panel| panel.child(div().flex().flex_wrap().gap_1().px_2().py_1().flex_shrink_0()
                 .child(super::command_button(cx, "diff.turn", "ターンの差分", theme))
                 .child(super::command_button(cx, "git.compare", "ブランチを比較", theme))
-                .child(super::command_button(cx, "review.guide", "レビュー案内", theme)))
+                .child(super::command_button(cx, "review.guide", "レビュー案内", theme))))
             .child(body)
             .into_any_element()
     }
@@ -468,7 +501,7 @@ impl RootView {
                 .when_some(patch.and_then(Result::ok), |header, patch| header
                     .child(div().text_color(rgb(theme.success)).text_size(crate::theme::TEXT_MICRO).child(format!("+{}", patch.added)))
                     .child(div().text_color(rgb(theme.danger)).text_size(crate::theme::TEXT_MICRO).child(format!("−{}", patch.removed))))
-                .when(!file.deleted, |header| header.child(
+                .when(!file.deleted && !self.terminal_remote(), |header| header.child(
                     toolbar_button(("diff-view-file", index), "ファイルを開く", "ファイルを開く", theme)
                         .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                             root.last_error = root.open_diff_file(&open_path).err();
@@ -510,7 +543,7 @@ impl RootView {
                         .child(div().flex().items_center().gap_1().px_2().py_1().bg(rgb(theme.bg[2]))
                             .text_color(rgb(theme.fg[1])).text_size(crate::theme::TEXT_XS)
                             .child(crate::theme::single_line(hunk.header.clone()).flex_1())
-                            .when_some(target, |header, line| header.child(
+                            .when_some(target.filter(|_| !self.terminal_remote()), |header, line| header.child(
                                 toolbar_button("diff-comment-hunk", "コメント", "差分にコメント", theme)
                                     .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
                                         root.last_error = root.comment_at(path.clone(), line).err();

@@ -16,14 +16,17 @@ use hisyocode_core::agent::{
 use hisyocode_core::event_replay::{EventReplay, ThreadMeta};
 use hisyocode_core::links::Remote;
 use hisyocode_core::model_catalog::ModelCatalog;
+use hisyocode_core::project_git::{PatchRequest, Refresh, UntrackedPatch};
 use hisyocode_core::reconnect::Backoff;
 use hisyocode_core::session::Session;
+use hisyocode_core::terminal::ShellIo;
 use hisyocode_core::threads::ThreadKey;
 use hisyocode_core::usage_history::ThreadUsage;
 use hisyocode_server::agent_rpc::{
-    AgentEventCursor, AgentEventsResult, FolderListing, ProjectFile, ProjectFileListing, SessionHooks, WorkerResult,
+    AgentEventCursor, AgentEventsResult, FolderListing, ProjectFile, ProjectFileListing, RemoteDirectory, SessionHooks, WorkerResult,
 };
 use hisyocode_server::port_tunnel;
+use hisyocode_server::terminal_tunnel::RemoteShell;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -34,7 +37,7 @@ pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const IMAGE_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_IMAGE: u64 = 10 * 1024 * 1024;
 
-trait ReadWrite: Read + Write {
+trait ReadWrite: Read + Write + Send {
     fn tcp(&self) -> &TcpStream;
 }
 
@@ -597,7 +600,7 @@ mod tests {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteAgent {
     origin: String,
     token: String,
@@ -634,6 +637,27 @@ impl RemoteAgent {
 
     pub(super) fn project_file(&self, thread: &ThreadId, path: &str) -> Result<ProjectFile, String> {
         self.call("agent.projectFile", json!({"threadId": thread, "path": path}))
+    }
+
+    pub(super) fn project_git(
+        &self, project: &RemoteDirectory, diff: bool, patches: &[PatchRequest],
+    ) -> Result<Option<Refresh>, String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "refresh", "diff": diff, "patches": patches}))
+    }
+
+    pub(super) fn project_patch(&self, project: &RemoteDirectory, path: &std::path::Path) -> Result<UntrackedPatch, String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "patch", "path": path}))
+    }
+
+    pub(super) fn switch_branch(&self, project: &RemoteDirectory, name: &str, create: bool) -> Result<(), String> {
+        self.call("agent.projectGit", json!({"project": project, "op": "switch", "name": name, "create": create}))
+    }
+
+    pub(super) fn open_terminal(&self, project: &RemoteDirectory) -> Result<(Box<dyn ShellIo + Send>, String), String> {
+        let (authority, stream) = connect(&self.origin, IO_TIMEOUT)?;
+        let (shell, title) = RemoteShell::connect(stream, authority, &self.token, project)?;
+        port_tunnel::prepare_tcp(shell.stream().tcp()).map_err(|error| error.to_string())?;
+        Ok((Box::new(shell), title))
     }
 
     pub(super) fn session_prompts(&self, thread: &ThreadId) -> Result<hisyocode_core::session_prompts::Prompts, String> {

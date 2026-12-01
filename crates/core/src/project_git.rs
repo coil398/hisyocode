@@ -61,7 +61,7 @@ pub(crate) fn git(project: &ProjectDirectory, args: &[&str]) -> Result<Vec<u8>, 
     stdout(output(project, args)?, false)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Branches {
     pub current: Option<String>,
     pub local: Vec<String>,
@@ -117,7 +117,7 @@ pub fn switch(project: &ProjectDirectory, name: &str, create: bool) -> Result<()
     result.map(drop)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct FileDiff {
     pub path: PathBuf,
     pub deleted: bool,
@@ -128,13 +128,13 @@ pub struct FileDiff {
     pub summary: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Hunk {
     pub header: String,
     pub lines: Vec<Line>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct Line {
     pub old: Option<u32>,
     pub new: Option<u32>,
@@ -267,12 +267,15 @@ fn parse_diff(bytes: &[u8]) -> Vec<FileDiff> {
     out
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct WorkingDiff {
     pub files: Vec<FileDiff>,
+    #[serde(skip)]
     pub watch: HashSet<PathBuf>,
     pub patches: Vec<PatchUpdate>,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct Refresh {
     pub branches: Branches,
     pub diff: Option<Result<WorkingDiff, String>>,
@@ -280,17 +283,20 @@ pub struct Refresh {
 
 const PATCH_OPTIONS: [&str; 4] = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-indent-heuristic"];
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct PatchRequest {
     pub path: PathBuf,
     pub version: String,
     pub open: bool,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct UntrackedPatch {
     pub version: String,
     pub result: Result<FileDiff, String>,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
 pub enum PatchUpdate {
     Unchanged,
     Invalidated,

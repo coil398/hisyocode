@@ -18,6 +18,7 @@ pub mod link;
 pub mod pairing;
 pub mod pending_rpc;
 pub mod port_tunnel;
+pub mod terminal_tunnel;
 pub mod workspace_rpc;
 pub mod ws;
 

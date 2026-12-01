@@ -95,7 +95,7 @@ pub fn forward<S: Read + Write>(
     Ok(())
 }
 
-fn read_timeout(error: &io::Error) -> bool {
+pub(crate) fn read_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted

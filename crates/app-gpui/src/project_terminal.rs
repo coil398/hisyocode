@@ -13,17 +13,39 @@ use hisyocode_core::agent::location::{HostOs, Location};
 use hisyocode_core::terminal::{
     spawn_shell, ProjectDirectory, ProjectTerminal, TerminalCursorShape, TerminalFlags,
 };
+use hisyocode_server::agent_rpc::RemoteDirectory;
 use serde::{Deserialize, Serialize};
 
 use super::terminal_worker::{self, Backend, Command, Event, Frame, Grid, Handle, Message, Started, Target};
 use super::{terminal_input_field, Focus, InputField, RootView};
+use crate::remote::RemoteAgent;
 use crate::theme::{CONTROL_H, TEXT_XS, Theme, text_units};
 
-const REMOTE_MESSAGE: &str = "つないだ PC の端末は未対応";
 const MIN_HEIGHT: f32 = 112.;
 const ROW_HEIGHT: gpui::Rems = text_units(18.);
 const RESIZE_HANDLE_HEIGHT: f32 = 6.;
 const OUTPUT_PADDING: f32 = 8.;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ProjectTarget {
+    Local(ProjectDirectory),
+    Remote { host: String, directory: RemoteDirectory, agent: RemoteAgent },
+}
+
+impl ProjectTarget {
+    fn key(&self) -> String {
+        match self {
+            Self::Local(project) => project.key(),
+            Self::Remote { host, directory, .. } => {
+                let location = match &directory.location {
+                    Location::Native => "native".to_owned(),
+                    Location::Wsl { distro } => format!("wsl:{}", distro.to_ascii_lowercase()),
+                };
+                format!("remote:{host}:{location}:{}", directory.cwd.display())
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct PanelPrefs {
@@ -179,7 +201,7 @@ impl RootView {
 
     pub(super) fn terminal_project(&self) -> Result<ProjectDirectory, String> {
         if self.terminal_remote() {
-            return Err(REMOTE_MESSAGE.into());
+            return Err("この PC のフォルダを選ぶ".into());
         }
         if self.displaying_web_plugin() {
             if let Some(project) = &self.plugins.context_project {
@@ -197,6 +219,45 @@ impl RootView {
         }
         .ok_or("フォルダを選ぶ")?;
         Self::local_project(cwd, self.composer_location())
+    }
+
+    pub(super) fn project_target(&self) -> Result<ProjectTarget, String> {
+        if !self.terminal_remote() {
+            return self.terminal_project().map(ProjectTarget::Local);
+        }
+        let (host, thread) = if self.new_thread.open {
+            (self.new_thread.remote.as_ref(), None)
+        } else {
+            let selected = if self.displaying_web_plugin() {
+                &self.plugins.context_remote
+            } else {
+                &self.remote_selected
+            };
+            (selected.as_ref().map(|(host, _)| host), selected.as_ref().map(|(_, thread)| thread))
+        };
+        let remote = host.and_then(|id| self.remotes.iter().find(|remote| &remote.remote.id == id))
+            .ok_or("つないだ PC が見つからない")?;
+        let workspace = if let Some(thread) = thread {
+            self.workspace_for_key(&remote.key(thread))
+        } else {
+            self.current_workspace()
+        };
+        let (cwd, location) = if let Some(workspace) = workspace.filter(|ws| ws.remote.as_ref() == host) {
+            (Path::new(&workspace.folder), workspace.location.clone())
+        } else if let Some(thread) = thread {
+            let session = remote.session(thread).ok_or("スレッドが見つからない")?;
+            (session.cwd.as_deref().ok_or("フォルダを選ぶ")?, remote.panel.session_location(session))
+        } else {
+            (Path::new(self.new_thread.cwd.trim()), self.new_thread.location.clone())
+        };
+        if cwd.as_os_str().is_empty() {
+            return Err("フォルダを選ぶ".into());
+        }
+        Ok(ProjectTarget::Remote {
+            host: remote.remote.id.clone(),
+            directory: RemoteDirectory { cwd: cwd.to_owned(), location },
+            agent: remote.agent(),
+        })
     }
 
     pub(super) fn local_project(cwd: &Path, location: Location) -> Result<ProjectDirectory, String> {
@@ -218,7 +279,7 @@ impl RootView {
         if self.displaying_web_plugin() {
             return None;
         }
-        let key = self.terminal_project().ok()?.key();
+        let key = self.project_target().ok()?.key();
         let panel = self.project_terminals.projects.get(&key)?;
         if !panel.open {
             return None;
@@ -231,7 +292,7 @@ impl RootView {
     }
 
     fn visible_project_tab_mut(&mut self) -> Option<&mut Tab> {
-        let key = self.terminal_project().ok()?.key();
+        let key = self.project_target().ok()?.key();
         let panel = self.project_terminals.projects.get_mut(&key)?;
         if !panel.open {
             return None;
@@ -294,7 +355,7 @@ impl RootView {
             thread: self.selected_key(),
             remote: self.remote_selected.clone(),
             fresh: self.new_thread.open,
-            project: self.terminal_project().ok().map(|project| project.key()),
+            project: self.project_target().ok().map(|project| project.key()),
         }
     }
 
@@ -316,7 +377,7 @@ impl RootView {
     }
 
     pub(super) fn toggle_project_terminal(&mut self) -> Result<(), String> {
-        let project = self.terminal_project()?;
+        let project = self.project_target()?;
         let panel = self.project_terminals.projects.entry(project.key()).or_default();
         if panel.open {
             panel.open = false;
@@ -333,22 +394,28 @@ impl RootView {
     }
 
     pub(super) fn add_project_terminal(&mut self) -> Result<(), String> {
-        let project = self.terminal_project()?;
+        let project = self.project_target()?;
         self.spawn_project_terminal(project)?;
         self.focus = Focus::Terminal;
         Ok(())
     }
 
-    fn spawn_project_terminal(&mut self, project: ProjectDirectory) -> Result<(), String> {
+    fn spawn_project_terminal(&mut self, project: ProjectTarget) -> Result<(), String> {
         let key = project.key();
         let id = self.terminal_workers.id();
         let worker = self.terminal_workers.start(Target::Project(key.clone(), id), move || {
-            let choice = project.shell()?;
-            let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
-            let title = if matches!(choice.location, Location::Wsl { .. }) {
-                choice.label
-            } else {
-                choice.id
+            let (io, title) = match project {
+                ProjectTarget::Local(project) => {
+                    let choice = project.shell()?;
+                    let io = spawn_shell(&choice, Some(&project.cwd), HostOs::current())?;
+                    let title = if matches!(choice.location, Location::Wsl { .. }) {
+                        choice.label
+                    } else {
+                        choice.id
+                    };
+                    (io, title)
+                }
+                ProjectTarget::Remote { directory, agent, .. } => agent.open_terminal(&directory)?,
             };
             Ok((Backend::Project(Box::new(ProjectTerminal::new(io))), Some(Started::Project(title))))
         })?;
@@ -571,7 +638,7 @@ impl RootView {
     }
 
     pub(super) fn resize_project_terminal(&mut self, window: &Window, chat_width: f32) {
-        let Ok(project) = self.terminal_project() else {
+        let Ok(project) = self.project_target() else {
             return;
         };
         let Some(panel) = self.project_terminals.projects.get_mut(&project.key()) else {
@@ -605,15 +672,7 @@ impl RootView {
 
     pub(super) fn render_terminal_toggle(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = Theme::current();
-        if self.terminal_remote() {
-            return div()
-                .flex_shrink_0()
-                .text_size(crate::theme::TEXT_MICRO)
-                .text_color(rgb(theme.fg[1]))
-                .child(REMOTE_MESSAGE)
-                .into_any_element();
-        }
-        if self.terminal_project().is_err() {
+        if self.project_target().is_err() {
             return div().into_any_element();
         }
         let open = self.visible_project_terminal().is_some();
@@ -665,7 +724,7 @@ impl RootView {
             return div().into_any_element();
         };
         let theme = Theme::current();
-        let key = self.terminal_project().expect("visible project").key();
+        let key = self.project_target().expect("visible project").key();
         let drag_key = key.clone();
         let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));
 
@@ -1305,6 +1364,31 @@ mod tests {
         assert_eq!(saved, serde_json::json!({"project": {"height": 312.0}}));
         assert!(!ProjectTerminals::load(&home).projects["project"].open);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn remote_project_targets_keep_host_paths_and_separate_terminal_tabs() {
+        let mut root = RootView::with_sessions(Vec::new());
+        for id in ["first", "second"] {
+            root.remotes.push(crate::remote::RemotePanel::new(hisyocode_core::links::Remote {
+                id: id.into(), name: id.into(), origin: "http://127.0.0.1:1".into(), token: String::new(),
+            }));
+        }
+        root.new_thread.open = true;
+        root.new_thread.cwd = r"C:\work\project".into();
+        root.new_thread.remote = Some("first".into());
+        let first = root.project_target().unwrap();
+        let ProjectTarget::Remote { directory, .. } = &first else { panic!("remote project expected") };
+        assert_eq!(directory.cwd, Path::new(r"C:\work\project"));
+        let key = first.key();
+        let panel = root.project_terminals.projects.entry(key.clone()).or_default();
+        push_test_tab(&mut root.terminal_workers, panel, &key, "first shell", MemoryShell::default());
+
+        root.new_thread.remote = Some("second".into());
+        assert_ne!(root.project_target().unwrap().key(), key);
+        assert!(!root.project_terminal_open());
+        root.new_thread.remote = Some("first".into());
+        assert_eq!(root.visible_project_terminal().unwrap().1.title, "first shell");
     }
 
     #[test]
