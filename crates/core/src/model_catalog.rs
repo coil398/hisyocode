@@ -441,7 +441,7 @@ fn fetch_non_acp(kind: ProviderLogin, location: &Location) -> ProbeResult<Vec<Mo
 
     match kind {
         Codex => codex_models(&launch),
-        Claude => claude_models(&launch),
+        Claude => claude_models(&launch, &claude_settings(location)),
         _ => unreachable!("ACP catalogs use the ACP adapter"),
     }
 }
@@ -573,7 +573,26 @@ struct CodexEffort {
     reasoning_effort: String,
 }
 
-fn claude_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
+/// Claude CLI は既定の思考量を返さない。CLI と同じく利用者の settings.json から読む。
+fn claude_settings(location: &Location) -> Value {
+    crate::provider_paths::ProviderPaths::resolve(&sys::home_dir(), location)
+        .ok()
+        .and_then(|paths| std::fs::read(paths.claude().join("settings.json")).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// モデル別の `modelSettings.<id>.effortLevel`、全体の `effortLevel`、どちらも無ければ API の既定 high。
+fn claude_default_effort(settings: &Value, resolved: &str, efforts: &[String]) -> Option<String> {
+    [&settings["modelSettings"][resolved]["effortLevel"], &settings["effortLevel"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .chain(["high"])
+        .map(str::to_ascii_lowercase)
+        .find(|level| efforts.contains(level))
+}
+
+fn claude_models(launch: &LaunchSpec, settings: &Value) -> ProbeResult<Vec<Model>> {
     let child = ChildProc::spawn(launch).map_err(|_| "spawn")?;
     let lines = child.take_lines().ok_or("stdout")?;
     child
@@ -597,12 +616,12 @@ fn claude_models(launch: &LaunchSpec) -> ProbeResult<Vec<Model>> {
         if message["type"] == "control_response"
             && message["response"]["request_id"] == "model-catalog"
         {
-            return parse_claude_models(message);
+            return parse_claude_models(message, settings);
         }
     }
 }
 
-fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
+fn parse_claude_models(message: Value, settings: &Value) -> ProbeResult<Vec<Model>> {
     let response = &message["response"];
     if response["subtype"] != "success" {
         return Err("initialize");
@@ -619,7 +638,14 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
         .map(|row| {
             let resolved = row.resolved_model.as_deref().unwrap_or(&row.value);
             let name = row.display_name.as_str();
+            let efforts = if row.supports_effort {
+                row.supported_effort_levels
+            } else {
+                Vec::new()
+            };
             Model {
+                default_effort: claude_default_effort(settings, resolved, &efforts),
+                efforts,
                 is_default: default.as_deref() == Some(resolved),
                 name: if name.trim().is_empty() {
                     claude_display_name(&row.value, &row.value, row.resolved_model.as_deref())
@@ -628,12 +654,6 @@ fn parse_claude_models(message: Value) -> ProbeResult<Vec<Model>> {
                 },
                 id: row.value,
                 resolved_id: row.resolved_model,
-                efforts: if row.supports_effort {
-                    row.supported_effort_levels
-                } else {
-                    Vec::new()
-                },
-                default_effort: None,
                 ..Model::default()
             }
         })
@@ -686,9 +706,17 @@ mod tests {
 
     #[test]
     fn claude_keeps_cli_routes_and_names_the_resolved_models() {
-        let data =
+        let data: Value =
             serde_json::from_str(include_str!("../tests/fixtures/models/claude.json")).unwrap();
-        let models = parse_claude_models(data).unwrap();
+        let settings = json!({
+            "effortLevel": "medium",
+            "modelSettings": {"claude-fable-5-2": {"effortLevel": "max"}},
+        });
+        let models = parse_claude_models(data.clone(), &settings).unwrap();
+        assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(models[1].default_effort.as_deref(), Some("max"));
+        let plain = parse_claude_models(data, &Value::Null).unwrap();
+        assert_eq!(plain[0].default_effort.as_deref(), Some("high"));
         assert_eq!(models.len(), 3);
         assert_eq!(models[0].id, "opus");
         assert_eq!(models[0].name, "Opus 5.5");

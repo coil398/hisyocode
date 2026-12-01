@@ -329,7 +329,6 @@ impl RootView {
                         .when_some(effort, |button, effort| {
                             button
                                 .gap_2()
-                                .when(effort.is_empty(), |button| button.child(subdued("既定", theme)))
                                 .when(!effort.is_empty(), |button| {
                                     button.child(effort_glyph(&effort, self.effort_levels(), theme))
                                 })
@@ -680,9 +679,10 @@ impl RootView {
                                         self.picker.thread_account.as_ref().and_then(|account| account.current.as_deref())
                                     };
                                     if names.is_empty() && selected.is_none() { return pane; }
-                                    pane.children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
+                                    pane.child(div().px_2().pt_1().text_size(crate::theme::TEXT_XS).text_color(rgb(theme.fg[2])).child("アカウント"))
+                                    .children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
                                         let is_selected = name.as_deref() == selected;
-                                        let label = name.as_deref().unwrap_or("既定のアカウント").to_owned();
+                                        let label = self.account_label(provider.as_str(), name.as_deref());
                                         let provider = provider.clone();
                                         let selector = format!("{}-profile-{index}", provider.as_str());
                                         crate::ui::menu_row(("account-profile", index), None, label, is_selected, true, theme)
