@@ -75,6 +75,7 @@ pub struct Sidebar {
     pub toast: Option<Toast>,
     pub now_ms: u64,
     persist: bool,
+    store_unreadable: bool,
     base: Option<PathBuf>,
     pub pending: PendingQueue,
     writer: Option<Arc<SidebarWriter>>,
@@ -90,6 +91,7 @@ impl Default for Sidebar {
             toast: None,
             now_ms: 0,
             persist: false,
+            store_unreadable: false,
             base: None,
             pending: PendingQueue::default(),
             writer: None,
@@ -109,14 +111,17 @@ impl Sidebar {
     }
 
     pub fn load_from(base: PathBuf) -> Self {
-        let mut store = MetaStore::load(&base).unwrap_or_default();
+        let loaded = MetaStore::load(&base);
+        let store_unreadable = loaded.is_err();
+        let mut store = loaded.unwrap_or_default();
         let now_ms = now_ms();
         let mut pending = PendingQueue::load(&base).unwrap_or_default();
-        if !pending.items.is_empty() {
+        if !store_unreadable && !pending.items.is_empty() {
             let snapshot = pending.clone();
-            let _ = pending.flush(&mut store, now_ms);
+            if let Err(error) = pending.flush(&mut store, now_ms) {
+                hisyocode_core::dlog::err("sidebar.pending.flush", &error);
+            }
             if store.save(&base).is_ok() {
-                pending.items.clear();
                 let _ = pending.save(&base);
             } else {
                 pending = snapshot;
@@ -125,8 +130,12 @@ impl Sidebar {
         Self {
             store,
             last_undos: Vec::new(),
-            toast: None,
+            toast: store_unreadable.then(|| Toast {
+                message: "スレッド情報を読めない".into(),
+                expires_at: now_ms.saturating_add(TOAST_MS),
+            }),
             now_ms,
+            store_unreadable,
             persist: true,
             base: Some(base),
             pending,
@@ -141,6 +150,7 @@ impl Sidebar {
         let base = self.base();
         let mut pending = std::mem::take(&mut self.pending);
         let mut store = self.store.clone();
+        let writable = !self.store_unreadable;
         let worker = std::thread::spawn(move || {
             while let Ok((update, ops, now)) = snapshots.recv() {
                 let _span = hisyocode_core::dlog::slow("sidebar.metadata.save");
@@ -156,7 +166,7 @@ impl Sidebar {
                         }
                     }
                 }
-                Self::save_snapshot(&base, &store, &mut pending, ops, now);
+                Self::save_snapshot(&base, writable.then_some(&store), &mut pending, ops, now);
             }
         });
         self.writer = Some(Arc::new(SidebarWriter {
@@ -523,24 +533,21 @@ impl Sidebar {
                 hisyocode_core::dlog::err("sidebar.metadata.save", "writer disconnected");
             }
         } else {
-            Self::save_snapshot(&self.base(), &self.store, &mut self.pending, ops, self.now_ms);
+            Self::save_snapshot(&self.base(), (!self.store_unreadable).then_some(&self.store), &mut self.pending, ops, self.now_ms);
         }
     }
 
-    fn save_snapshot(base: &Path, store: &MetaStore, pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64) {
-        match store.save(base) {
-            Ok(()) => {
-                if !pending.items.is_empty() {
-                    pending.items.clear();
-                    let _ = pending.save(base);
-                }
-            }
-            Err(_) => {
-                for op in ops {
-                    pending.enqueue(op, now);
-                }
+    fn save_snapshot(base: &Path, store: Option<&MetaStore>, pending: &mut PendingQueue, ops: Vec<PendingOp>, now: u64) {
+        if store.is_some_and(|store| store.save(base).is_ok()) {
+            if !pending.items.is_empty() {
+                pending.items.clear();
                 let _ = pending.save(base);
             }
+        } else if !ops.is_empty() {
+            for op in ops {
+                pending.enqueue(op, now);
+            }
+            let _ = pending.save(base);
         }
     }
 }
@@ -736,6 +743,37 @@ mod tests {
         assert_eq!(stored.threads, sidebar.store.threads);
         assert!(stored.threads[&first].pin.is_some());
         assert!(!stored.threads.contains_key(&second));
+    }
+
+    #[test]
+    fn unreadable_store_survives_startup_and_saves_until_repaired() {
+        for background in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let base = home.path();
+            let sessions = [session("s", "one", TurnStatus::Completed)];
+            let key = ThreadKey::of(&sessions[0]);
+            let mut pending = PendingQueue::default();
+            pending.enqueue(PendingOp::Pin { key: key.clone() }, 1);
+            pending.save(base).unwrap();
+            let path = threads::threads_path(base);
+            std::fs::write(&path, b"broken").unwrap();
+
+            let mut sidebar = Sidebar::load_from(base.to_owned());
+            assert_eq!(sidebar.visible_toast().unwrap().message, "スレッド情報を読めない");
+            if background {
+                sidebar.start_background_saves();
+            }
+            sidebar.archive(&sessions, &key).unwrap();
+            sidebar.persist_now();
+            drop(sidebar);
+            assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+            assert_eq!(PendingQueue::load(base).unwrap().items.len(), 2);
+
+            MetaStore::default().save(base).unwrap();
+            let reopened = Sidebar::load_from(base.to_owned());
+            assert!(reopened.pending.items.is_empty());
+            assert!(matches!(reopened.store.threads[&key].placement, threads::Placement::Archived { .. }));
+        }
     }
 
     #[test]

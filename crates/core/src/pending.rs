@@ -99,6 +99,10 @@ impl PendingQueue {
         let mut undos = Vec::new();
         while !self.items.is_empty() {
             let item = self.items[0].clone();
+            if matches!(item.op, PendingOp::Snooze { until, .. } if until <= now) {
+                self.items.remove(0);
+                continue;
+            }
             match apply(store, &item.op, now) {
                 Ok(undo) => {
                     undos.push(undo);
@@ -269,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_stops_on_invalid_snooze() {
+    fn flush_skips_expired_snooze_and_applies_following_operations() {
         let key = ThreadKey("codex/s".into());
         let mut queue = PendingQueue {
             version: 1,
@@ -284,9 +288,12 @@ mod tests {
             2,
         );
         let mut store = MetaStore::default();
-        let err = queue.flush(&mut store, 10).unwrap_err();
-        assert_eq!(err, "invalid request");
-        assert_eq!(queue.items.len(), 1);
+        let next = ThreadKey("codex/next".into());
+        queue.enqueue(PendingOp::Pin { key: next.clone() }, 3);
+        let undos = queue.flush(&mut store, 5).unwrap();
+        assert_eq!(undos.len(), 2);
+        assert!(queue.items.is_empty());
+        assert!(store.threads[&next].pin.is_some());
         assert!(store.threads[&key].pin.is_some());
     }
 }
