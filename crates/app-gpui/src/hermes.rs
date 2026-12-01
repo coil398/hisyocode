@@ -9,6 +9,7 @@ use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
+use hisyocode_core::threads::ThreadKey;
 
 const ID: &str = "hermes";
 const LOGO: ProviderAsset = ProviderAsset {
@@ -108,7 +109,7 @@ pub(crate) struct HermesPanel {
     pub(super) panel_dismissed: bool,
     pub(super) panel_scroll: gpui::ScrollHandle,
     sending: bool,
-    creating: bool,
+    create_selection: Option<(Option<ThreadKey>, u64)>,
     pub(super) approval_answer_pending: bool,
     answers: Vec<String>,
 }
@@ -157,7 +158,7 @@ impl HermesPanel {
         self.clear_detail();
         self.caps = Capabilities::default();
         self.sending = false;
-        self.creating = false;
+        self.create_selection = None;
     }
 
     pub(super) fn stop(&mut self) {
@@ -459,7 +460,7 @@ impl RootView {
                 Update::Status(status) => {
                     if matches!(status, Status::Failed(_)) {
                         self.hermes.sending = false;
-                        self.hermes.creating = false;
+                        self.hermes.create_selection = None;
                         self.hermes.approval_answer_pending = false;
                     }
                     self.hermes.status = Some(status);
@@ -498,8 +499,7 @@ impl RootView {
                 }
                 Update::Detail(detail) => refresh_metadata |= self.hermes.apply_detail(*detail),
                 Update::Created { id, generation } => {
-                    self.hermes.creating = false;
-                    self.last_error = self.select_hermes(id, Some(generation)).err();
+                    self.finish_hermes_create(id, generation);
                 }
                 Update::Accepted { session, text } => {
                     self.hermes.sending = false;
@@ -514,7 +514,7 @@ impl RootView {
                 Update::Error(reason) => {
                     self.hermes.loading_transcript = false;
                     self.hermes.sending = false;
-                    self.hermes.creating = false;
+                    self.hermes.create_selection = None;
                     self.hermes.approval_answer_pending = false;
                     self.last_error = Some(reason);
                 }
@@ -863,7 +863,7 @@ impl RootView {
                         root.last_error = root.toggle_hermes_collapsed().err();
                         cx.notify();
                     })))
-                .when(self.hermes.caps.create && !self.hermes.creating, |row| {
+                .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |row| {
                     row.child(icon_button("hermes-new", Icon::Plus, "Hermes で新規スレッド",
                             ButtonVariant::Ghost, false, true, theme)
                         .debug_selector(|| "hermes-new".into()).size(px(22.))
@@ -1118,7 +1118,7 @@ impl RootView {
                         _ => self.hermes.label(),
                     }),
             )
-            .when(self.hermes.caps.create && !self.hermes.creating, |bar| {
+            .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |bar| {
                 bar.child(dispatch_icon_button(
                     cx,
                     "hermes-header-new",
@@ -1276,7 +1276,7 @@ impl RootView {
                             })),
                         )
                     })
-                    .when(self.hermes.caps.create && !self.hermes.creating, |row| {
+                    .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |row| {
                         row.child(
                             crate::settings::control_button(
                                 "hermes-panel-create",
@@ -1410,7 +1410,7 @@ impl RootView {
                                 })),
                             )
                         })
-                        .when(self.hermes.caps.create && !self.hermes.creating, |row| {
+                        .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |row| {
                             row.child(
                                 crate::settings::control_button(
                                     "hermes-panel-empty-create",
@@ -1713,13 +1713,19 @@ impl RootView {
     }
 
     pub(super) fn create_hermes(&mut self) -> Result<(), String> {
-        if !self.hermes.caps.create || self.hermes.creating {
+        if !self.hermes.caps.create || self.hermes.create_selection.is_some() {
             return Ok(());
         }
         let generation = self.hermes.next_generation();
         self.hermes.action(Action::Create { generation })?;
-        self.hermes.creating = true;
+        self.hermes.create_selection = Some((self.displayed_key(), self.selection_revision));
         Ok(())
+    }
+
+    fn finish_hermes_create(&mut self, id: String, generation: u64) {
+        if self.hermes.create_selection.take() == Some((self.displayed_key(), self.selection_revision)) {
+            self.last_error = self.select_hermes(id, Some(generation)).err();
+        }
     }
 }
 
@@ -1780,6 +1786,22 @@ mod tests {
             activity,
             tool_activity: None,
         }
+    }
+
+    #[test]
+    fn hermes_creation_preserves_selection_changes_while_waiting() {
+        let mut root = RootView::new();
+        root.select_hermes("original".into(), Some(1)).unwrap();
+        root.hermes.create_selection = Some((root.displayed_key(), root.selection_revision));
+        root.select_hermes("other".into(), Some(2)).unwrap();
+        root.select_hermes("original".into(), Some(3)).unwrap();
+        root.finish_hermes_create("first".into(), 4);
+        assert_eq!(root.hermes.selected.as_deref(), Some("original"));
+        assert!(root.hermes.create_selection.is_none());
+
+        root.hermes.create_selection = Some((root.displayed_key(), root.selection_revision));
+        root.finish_hermes_create("second".into(), 5);
+        assert_eq!(root.hermes.selected.as_deref(), Some("second"));
     }
 
     #[test]
