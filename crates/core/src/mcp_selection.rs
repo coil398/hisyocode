@@ -136,6 +136,20 @@ impl Paths {
         })
     }
 
+    fn local_claude_project<'a>(&self, global: &'a Value) -> &'a Value {
+        let canonical = self.cwd.as_ref().and_then(|dir| dir.canonicalize().ok());
+        self.cwd
+            .iter()
+            .chain(canonical.iter())
+            .rev()
+            .find_map(|dir| {
+                global["projects"]
+                    .get(self.cli_path(dir).replace('\\', "/"))
+                    .or_else(|| global["projects"].get(self.cli_path(dir)))
+            })
+            .unwrap_or(&Value::Null)
+    }
+
     fn cli_path(&self, path: &Path) -> String {
         let raw = path.to_string_lossy();
         if self.location != Location::Native {
@@ -209,18 +223,7 @@ impl ClaudeSources {
             .unwrap_or(&paths.home)
             .join(".claude.json");
         let global = read_json(&global_path);
-        let canonical = paths.cwd.as_ref().and_then(|dir| dir.canonicalize().ok());
-        let local = paths
-            .cwd
-            .iter()
-            .chain(canonical.iter())
-            .rev()
-            .find_map(|dir| {
-                global["projects"]
-                    .get(paths.cli_path(dir).replace('\\', "/"))
-                    .or_else(|| global["projects"].get(paths.cli_path(dir)))
-            })
-            .unwrap_or(&Value::Null);
+        let local = paths.local_claude_project(&global);
         let mut out = Self::default();
         out.add(Source::User, &global["mcpServers"]);
         if let Some(cwd) = &paths.cwd {
@@ -536,6 +539,45 @@ pub(crate) fn claude_launch(
     if !prefs.claude_ai {
         launch.env.push((CLAUDE_CONNECTORS.into(), "false".into()));
     }
+    if let Some(dir) = profile {
+        let mut paths = Paths::resolve(home, location, Some(cwd))?;
+        paths.claude_config = Some(dir.to_owned());
+        let config = read_json(&dir.join(".claude.json"));
+        let project = paths.local_claude_project(&config);
+        // Named profiles omit project settings to keep account selection isolated.
+        // Forward only servers explicitly registered locally for this exact folder.
+        // Do not turn repository .mcp.json entries into implicitly trusted servers.
+        let selected: Map<_, _> = entries(&project["mcpServers"])
+            .filter(|(name, definition)| {
+                definition.is_object()
+                    && !strings(&project["disabledMcpServers"]).any(|disabled| disabled == *name)
+                    && prefs.enabled(Provider::Claude, &Server { source: Source::Project, name: (*name).clone() })
+            })
+            .map(|(name, definition)| (name.clone(), definition.clone()))
+            .collect();
+        if !selected.is_empty() {
+            let bytes = serde_json::to_vec(&json!({"mcpServers": selected})).map_err(launch_error)?;
+            let config = private_config(&paths, &bytes).map_err(launch_error)?;
+            launch.args.extend(["--mcp-config".into(), paths.cli_path(&config)]);
+            launch.config = Some(config);
+        }
+        // Preserve native filtering of explicitly disabled servers even when
+        // the named profile has no local MCP definitions.
+        let sources = ClaudeSources::read(&paths);
+        let denied: BTreeSet<_> = sources.definitions.keys()
+            .chain(sources.connectors.iter())
+            .filter(|server| !prefs.enabled(Provider::Claude, server))
+            .map(|server| server.name.as_str())
+            .collect();
+        if !denied.is_empty() {
+            let rules: Vec<_> = denied.into_iter().map(|name| json!({"serverName": name})).collect();
+            launch.args.extend([
+                "--settings".into(),
+                json!({"deniedMcpServers": rules}).to_string(),
+            ]);
+        }
+        return Ok(launch);
+    }
     if prefs.claude_off.is_empty()
         || (!prefs.claude_ai
             && prefs
@@ -545,8 +587,7 @@ pub(crate) fn claude_launch(
     {
         return Ok(launch);
     }
-    let mut paths = Paths::resolve(home, location, Some(cwd))?;
-    if let Some(dir) = profile { paths.claude_config = Some(dir.to_path_buf()); }
+    let paths = Paths::resolve(home, location, Some(cwd))?;
     let sources = ClaudeSources::read(&paths);
     let disabled: BTreeSet<_> = sources
         .definitions
@@ -900,6 +941,55 @@ mod tests {
         let path = path.to_owned();
         drop(launch);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn named_claude_forwards_only_enabled_mcp_registered_in_current_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let project = root.join("project");
+        let other = root.join("other");
+        let profile = root.join("profile");
+        for dir in [&project, &other, &profile] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let slack = json!({"type":"http","url":"https://slack.example/mcp","oauth":{"clientId":"fixture"}});
+        write(&project.join(".mcp.json"), json!({
+            "mcpServers": {"unapproved": {"command":"never-start"}}
+        }));
+        write(&profile.join(".claude.json"), json!({
+            "mcpServers": {"user": {"command":"user-only"}},
+            "projects": {
+                (project.to_string_lossy()): {
+                    "mcpServers": {
+                        "slack": slack,
+                        "off": {"command":"disabled"},
+                        "rejected": {"command":"rejected"}
+                    },
+                    "disabledMcpServers": ["rejected"]
+                },
+                (other.to_string_lossy()): {"mcpServers": {"other": {"command":"other"}}}
+            }
+        }));
+        let mut prefs = crate::ui_prefs::UiPrefs::default();
+        prefs.mcp.set_enabled(Provider::Claude, server(Source::Project, "off"), false);
+        crate::ui_prefs::save(root, &prefs).unwrap();
+
+        let launch = claude_launch(root, &Location::Native, &project, Some(&profile)).unwrap();
+        assert_eq!(launch.args[0], "--mcp-config");
+        assert!(!launch.args.iter().any(|s| s == "--strict-mcp-config"));
+        let cfg = launch.config.as_deref().unwrap();
+        assert_eq!(read_json(cfg), json!({"mcpServers": {"slack": slack}}));
+        assert_eq!(launch.args[2], "--settings");
+        assert_eq!(serde_json::from_str::<Value>(&launch.args[3]).unwrap(),
+            json!({"deniedMcpServers": [{"serverName":"off"}]}));
+
+        let launch = claude_launch(root, &Location::Native, &other, Some(&profile)).unwrap();
+        assert_eq!(read_json(launch.config.as_deref().unwrap()),
+            json!({"mcpServers":{"other":{"command":"other"}}}));
+        let different_profile = root.join("different-profile");
+        let launch = claude_launch(root, &Location::Native, &project, Some(&different_profile)).unwrap();
+        assert!(launch.config.is_none());
     }
 
     #[test]
