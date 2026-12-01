@@ -1682,8 +1682,13 @@ impl RootView {
                     cx.notify();
                 }
                 Err(error) => {
-                    if matches!(error.as_str(), "spawn" | "location" | "timeout") {
-                        self.refresh.title_retry.insert(job.provider_location, now + Duration::from_secs(60));
+                    let retry = match error.as_str() {
+                        "spawn" | "location" => Some(Duration::from_secs(5 * 60)),
+                        "timeout" => Some(Duration::from_secs(60)),
+                        _ => None,
+                    };
+                    if let Some(retry) = retry {
+                        self.refresh.title_retry.insert(job.provider_location, now + retry);
                     }
                     if job.explicit {
                         self.last_error = Some("タイトルを生成できなかった".into());

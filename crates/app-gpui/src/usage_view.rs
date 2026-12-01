@@ -605,9 +605,7 @@ impl RootView {
             return;
         };
         self.refresh_limit_cache(home, cx);
-        let show_thread_info = !self.settings.open && !self.usage_page.open
-            && (self.thread_info_open || (self.thread_info_card_wide || self.thread_info_chip_open)
-                && self.show_thread_info_card(true));
+        let show_thread_info = self.thread_limits_can_appear();
         let selected = (self.remote_selected.is_none() && show_thread_info)
             .then(|| self.list.selected_session()).flatten()
             .map(|session| (runtime_name(&session.agent), self.live.session_location(session)));

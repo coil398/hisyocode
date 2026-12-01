@@ -6658,6 +6658,12 @@ impl RootView {
             && !self.displaying_hermes() && !self.displaying_web_plugin()
     }
 
+    fn thread_limits_can_appear(&self) -> bool {
+        !self.settings.open && !self.usage_page.open && !self.new_thread.open
+            && (self.thread_info_open || (self.thread_info_card_wide || self.thread_info_chip_open)
+                && self.show_thread_info_card(true))
+    }
+
     fn show_thread_info_cost(&self) -> bool {
         self.thread_info_open
             || (self.thread_info_card_wide || self.thread_info_chip_open)
@@ -8731,7 +8737,8 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 let previous_minute = root.sidebar.now_ms / 60_000;
                 root.sidebar.sync_clock();
                 if root.unread.focused && root.sidebar.now_ms / 60_000 != previous_minute
-                    && (root.thread_info_open || root.show_thread_info_card(true) || root.usage_page.showing_limits())
+                    && (root.usage_page.showing_limits()
+                        || root.thread_limits_can_appear() && root.thread_header_data().limits.is_some())
                 {
                     cx.notify();
                 }
