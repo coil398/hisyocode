@@ -461,6 +461,8 @@ pub struct RootView {
     detail_row_stamps: Vec<u64>,
     detail_list_key: Option<ThreadKey>,
     detail_list_hit: Option<(u32, usize)>,
+    /// 直前の描画で仮想リストが並べた最初の行。下端に追従している間の可視範囲に使う。
+    detail_list_drawn: Option<usize>,
     sidebar_scroll: gpui::ScrollHandle,
     sidebar_drag: Option<(gpui::Pixels, u32)>,
     reveal_sidebar_selection: std::cell::Cell<bool>,
@@ -847,6 +849,7 @@ impl RootView {
             detail_rows: Default::default(),
             detail_row_stamps: Vec::new(),
             detail_list_key: None,
+            detail_list_drawn: None,
             window_regions: None,
             sidebar_layout_cache: None,
             sidebar_order_saving: false,
@@ -6270,7 +6273,7 @@ impl RootView {
         }
     }
 
-    fn prefetch_detail_history(&mut self, hit: Option<(u32, usize)>, cx: &mut Context<Self>) {
+    fn prefetch_detail_history(&mut self, hit: Option<(u32, usize)>, drawn: Option<usize>, cx: &mut Context<Self>) {
         let Some(stubs) = self.history_stubs() else { return };
         if let Some((turn, _)) = hit.filter(|hit| Some(*hit) != self.detail_list_hit) {
             let pos = turn as usize;
@@ -6280,16 +6283,24 @@ impl RootView {
             }
         }
         let top = self.detail_list.logical_scroll_top().item_ix;
-        if top >= self.detail_list.item_count() {
-            self.request_history_window(0..0, cx);
-            return;
-        }
-        let first = top.saturating_sub(1);
-        if first >= self.detail_rows.len() { return; }
-        let bottom = self.detail_list.viewport_bounds().bottom();
-        let last = (first..self.detail_rows.len()).take_while(|&ix|
-            ix == first || self.detail_list.bounds_for_item(ix + 1).is_some_and(|bounds| bounds.top() < bottom)
-        ).last().unwrap_or(first);
+        let (first, last) = if top >= self.detail_list.item_count() {
+            // 下端に追従している間は位置から行を引けない。直近のターンが短いと
+            // 古い仮置きの行も見えるので、前の描画で並べた行から読む。
+            let Some(first) = drawn.filter(|_| !self.detail_rows.is_empty()) else {
+                self.request_history_window(0..0, cx);
+                return;
+            };
+            let last = self.detail_rows.len() - 1;
+            (first.saturating_sub(1).min(last), last)
+        } else {
+            let first = top.saturating_sub(1);
+            if first >= self.detail_rows.len() { return; }
+            let bottom = self.detail_list.viewport_bounds().bottom();
+            let last = (first..self.detail_rows.len()).take_while(|&ix|
+                ix == first || self.detail_list.bounds_for_item(ix + 1).is_some_and(|bounds| bounds.top() < bottom)
+            ).last().unwrap_or(first);
+            (first, last)
+        };
         let mut turns = self.detail_rows[first..=last].iter()
             .map(session_list::TranscriptRow::turn_pos)
             .filter(|&pos| pos != usize::MAX);
@@ -6450,8 +6461,9 @@ impl RootView {
                     self.detail_list_hit = None;
                 }
             }
+            let drawn = self.detail_list_drawn.take();
             if windowed {
-                self.prefetch_detail_history(hit, cx);
+                self.prefetch_detail_history(hit, drawn, cx);
             }
             self.detail_follow.keep_offset.set(false);
             if reveal_sent {
@@ -6513,6 +6525,7 @@ impl RootView {
             ).child(
                 gpui::list(self.detail_list.clone(), move |index, _, cx| {
                     root.update(cx, |root, cx| {
+                        root.detail_list_drawn = Some(root.detail_list_drawn.map_or(index, |drawn| drawn.min(index)));
                         // リストの内在幅の計測でも、吹き出しの割合は会話の幅を基準にする。
                         div().w_full().px(crate::theme::SP_4)
                             .child(div().w(content_width).mx_auto()
@@ -6528,6 +6541,7 @@ impl RootView {
             );
         } else {
             self.detail_list_key = None;
+            self.detail_list_drawn = None;
             self.detail_row_stamps.clear();
             let follow = self.detail_follow.step(key.map(|key| key.0), offset, max) || follow_work_log || reveal_sent;
             away = !follow && offset + max > 1.;

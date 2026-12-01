@@ -2959,6 +2959,58 @@ mod owned_watch_tests {
         }
     }
 
+    #[gpui::test]
+    fn owned_history_loads_old_turns_visible_above_short_recent_turns(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::agent::TurnOutcome;
+        let clock = cx.executor();
+        let home = tempfile::tempdir().unwrap();
+        let id = ThreadId("h-short-tail".into());
+        // Background turns have no prompt, so their placeholders have no title.
+        let mut seq = 0;
+        for turn in 0..12 {
+            let turn_id = format!("turn-{turn}");
+            let events = [
+                AgentEvent::TurnStarted { turn_id: turn_id.clone() },
+                AgentEvent::Item {
+                    turn_id: turn_id.clone(), item_id: "reply".into(), phase: ItemPhase::Completed,
+                    kind: ItemKind::AgentMessage, text: format!("short-reply-{turn}"),
+                    exit_code: None, outcome: None,
+                },
+                AgentEvent::TurnCompleted { turn_id, outcome: TurnOutcome::Completed },
+            ];
+            for event in events {
+                seq += 1;
+                event_replay::append(home.path(), &ThreadEvent {
+                    thread_id: id.clone(), seq, at_ms: seq, event,
+                }).unwrap();
+            }
+        }
+        let watcher = OwnedWatcher::start(home.path().to_owned(), None).unwrap();
+        let list = watcher.results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(list.sessions);
+            root.list.select(0);
+            root.desktop_services = true;
+            root.refresh.home = Some(home.path().to_owned());
+            root.refresh.owned_watcher = Some(watcher);
+            root
+        });
+        cx.simulate_resize(gpui::size(px(960.), px(900.)));
+        for _ in 0..8 {
+            cx.update(|window, cx| window.draw(cx).clear());
+            cx.run_until_parked();
+            clock.advance_clock(Duration::from_millis(40));
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.detail_list.logical_scroll_top().item_ix, root.detail_list.item_count());
+            let recent = 12 - event_replay::RECENT_TURNS;
+            let session = root.list.selected_session().unwrap();
+            assert!(!session.turns[recent - 1].items.is_empty(), "visible placeholder stayed blank");
+            assert!(root.detail_rows.contains(&session_list::TranscriptRow::Item(recent - 1, 0)));
+        });
+    }
+
     #[test]
     fn phone_reloads_evicted_history_without_removing_sidebar_rows() {
         let home = super::super::tests::temp_home("owned-history-cap");
