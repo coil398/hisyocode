@@ -53,6 +53,7 @@ window.addEventListener("DOMContentLoaded", () => {
     notice.textContent = "ウェブアプリを読み込めません。再読み込みしてください。";
     notice.hidden = false;
     progress.hidden = true;
+    document.getElementById("connection").hidden = true;
     pairing.hidden = false;
   });
 }, { once: true });

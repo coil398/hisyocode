@@ -16,14 +16,16 @@
 <body>
   <header class="topbar">
     <a id="back" class="back icon-button" href="/" aria-label="スレッド一覧に戻る" title="スレッド一覧に戻る" hidden>
-      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-left"></use></svg>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
     </a>
-    <img id="logo" class="logo" src="/webapp/icon-192.png" width="20" height="20" alt="">
+    <img id="logo" class="logo" src="/webapp/icon-192.png" width="28" height="28" alt="">
     <div class="heading">
       <h1 id="title" tabindex="-1">hisyocode</h1>
-      <p id="context" class="muted" hidden></p>
+      <div class="heading-meta">
+        <p id="context" class="muted" hidden></p>
+        <span id="thread-status" class="state" hidden></span>
+      </div>
     </div>
-    <span id="thread-status" class="state" hidden></span>
     <button id="open-settings" type="button" class="icon-button" aria-label="設定" title="設定" hidden>
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-settings"></use></svg>
     </button>
@@ -37,10 +39,10 @@
       <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ellipsis"></use></svg>
     </button>
   </header>
-  <p id="connection" class="connection" role="status">接続中…</p>
+  <p id="connection" class="connection connection-waiting" role="status">接続中…</p>
   <p id="error" class="error" role="status">読み込みが止まったら、再読み込みしてください。</p>
   <main>
-    <div id="startup-progress" class="startup-progress" role="status" hidden>
+    <div id="startup-progress" class="startup-progress" data-stage="connecting" role="status" hidden>
       <span class="spinner" aria-hidden="true"></span>
       <span id="startup-label">PC に接続中</span>
     </div>
@@ -53,6 +55,7 @@
       </form>
     </section>
     <section id="thread-list" aria-label="スレッド一覧" hidden>
+      <p class="list-title" aria-hidden="true">スレッド</p>
       <div class="search-bar">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-search"></use></svg>
         <input id="search" type="search" placeholder="スレッドを検索" aria-label="スレッドを検索">
@@ -72,7 +75,7 @@
           <span id="activity-commands" class="activity-count" title="コマンド" hidden></span>
         </div>
       </div>
-      <div class="jump"><button id="latest" type="button" hidden>↓ 最新へ</button></div>
+      <div class="jump"><button id="latest" type="button" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-down"></use></svg>最新へ</button></div>
       <div id="pending" aria-label="返信待ち"></div>
       <div class="composer-dock">
         <form id="compose" class="composer" hidden>
@@ -105,15 +108,15 @@
     <div class="dialog-heading">
       <h2 id="model-title">モデル</h2>
       <button type="button" class="quiet model-close" aria-label="閉じる" title="閉じる" data-close>
-        <span>閉じる</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-left"></use></svg>
+        <span>閉じる</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
       </button>
     </div>
     <form id="model-form" class="dialog-body form">
       <p id="model-error" class="error" role="status" hidden></p>
       <div id="launch-context" hidden>
-        <label id="project-label" hidden>プロジェクト<select id="project"></select></label>
-        <label id="account-label" hidden>アカウント<select id="account"></select></label>
-        <label id="permission-label" hidden>許可方法<select id="permission"></select></label>
+        <label id="project-label" hidden>プロジェクト<span class="select-control"><select id="project"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+        <label id="account-label" hidden>アカウント<span class="select-control"><select id="account"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+        <label id="permission-label" hidden>許可方法<span class="select-control"><select id="permission"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
       </div>
       <div id="model-composer">
         <textarea id="initial-prompt" rows="2" placeholder="入力…" aria-label="メッセージ" hidden></textarea>
@@ -122,9 +125,9 @@
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg><span class="photo-count"></span>
           </button>
           <input id="initial-photos" type="file" accept="image/*" multiple hidden>
-          <label id="provider-label" hidden><span>エージェント</span><select id="provider"></select></label>
-          <label id="model-label"><span>モデル</span><select id="model-name"></select></label>
-          <label id="effort-label" hidden><span>思考量</span><select id="effort"></select></label>
+          <label id="provider-label" hidden><span>エージェント</span><span class="select-control" id="provider-control"><select id="provider"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+          <label id="model-label"><span>モデル</span><span class="select-control"><select id="model-name"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
+          <label id="effort-label" hidden><span>思考量</span><span class="select-control"><select id="effort"></select><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-down"></use></svg></span></label>
           <button type="submit" id="model-submit" class="primary" aria-label="選ぶ" title="選ぶ">
             <span>選ぶ</span><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-up"></use></svg>
           </button>
@@ -144,7 +147,7 @@
   <dialog id="settings" aria-labelledby="settings-title">
     <div class="dialog-heading">
       <button id="settings-back" type="button" class="icon-button" aria-label="戻る" title="戻る" autofocus>
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-arrow-left"></use></svg>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chevron-right"></use></svg>
       </button>
       <h2 id="settings-title">設定</h2>
     </div>

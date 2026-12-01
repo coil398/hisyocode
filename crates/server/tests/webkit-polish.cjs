@@ -1,0 +1,307 @@
+// Run with the generated asset directory, screenshot directory, and "before" or "after".
+// Pass the matching webapp source directory as a fourth argument when capturing a different revision.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { devices, webkit } = require("playwright");
+
+const [generated, output, phase, source = path.join(__dirname, "../webapp")] = process.argv.slice(2);
+const location = { type: "local" };
+const project = { id: "studio", name: "hisyocode", cwd: "/workspace/hisyocode", location };
+const rows = [
+  ["codex", "review", "スマホの一覧とチャット画面を整える", "hisyocode · webpolish", "running", "実行中", "2:38"],
+  ["claude", "release", "次のリリースに入れる修正を確認", "hisyocode · main", "completed", "完了"],
+  ["opencode", "permission", "表示の切り替えと権限の確認", "hisyocode · sidebar", "waitingApproval", "要対応"],
+  ["cursor", "copy", "会話ビューのコピー操作を確認", "hisyocode · fix/copy", "completed", "完了"],
+  ["devin", "docs", "インストール手順の確認と見直し", "hisyocode · docs", "failed", "失敗"],
+  ["grok", "notes", "コードレビューで出た指摘を整理する", "hisyocode · notes", "completed", "完了"],
+].map(([provider, threadId, title, subtitle, status, statusLabel, elapsed], index) => ({
+  provider, threadId, key: provider + "/" + threadId, title, agent: provider, subtitle, location,
+  status, statusLabel, elapsed, unread: index === 1 || index === 2, depth: index === 3 ? 1 : 0,
+  statusHint: index === 2 ? "承認 1" : undefined,
+}));
+const sidebar = {
+  sections: [
+    { id: "working", name: "実行中", threads: rows.slice(0, 1) },
+    { id: "workspace", name: "ワークスペース", threads: [] },
+    { id: "studio", group: "workspace", name: "hisyocode", unreadCount: 2, threads: rows },
+    { id: "other", name: "その他", threads: rows.slice(1).map(row => ({
+      ...row, key: row.key + "-other", threadId: row.threadId + "-other",
+    })) },
+  ],
+  projects: [project],
+};
+const review = [
+  "### 実装を確認しました",
+  "一覧と会話を開き、スクロールしても操作に戻れることを確認しました。",
+  "1. 長いスレッド名を一覧で確認",
+  "2. 作業ログとコードを開く",
+  "",
+  "| 項目 | ダーク | ライト |",
+  "| --- | --- | --- |",
+  "| 一覧 | 確認 | 確認 |",
+  "| 会話 | 確認 | 確認 |",
+  "",
+  "```js",
+  "const viewport = window.visualViewport;",
+  "const bottom = viewport.offsetTop + viewport.height; // visible viewport bottom in CSS pixels",
+  "const fits = composer.getBoundingClientRect().bottom <= bottom;",
+  "```",
+].join("\n");
+const item = (kind, text, detail) => ({ kind, text, detail });
+const turns = [
+  { index: 0, items: [
+    item("user", "変更点と確認した内容をまとめてください。"),
+    item("work", "一覧と会話をそれぞれ WebKit で確認します。"),
+    item("command", "npm run check", "checks passed"),
+    item("assistant", review),
+  ] },
+];
+const models = { revision: 1, entries: [{ provider: "codex", location, models: [
+  { id: "gpt-6", name: "GPT-6", isDefault: true, efforts: ["medium", "high"] },
+] }] };
+const toggle = (id, name, value) => ({ id, name, kind: "toggle", value });
+const settings = {
+  categories: [
+    { id: "general", name: "一般", groups: [
+      { name: "機能", rows: [
+        toggle("working", "実行中の見出し", true),
+        toggle("autotitle", "タイトルを自動で付ける", true),
+        toggle("autocomplete", "自動完了", false),
+      ] },
+      { name: "表示", rows: [
+        toggle("plugins", "サイドバーにプラグインを出す", true),
+        { id: "position", name: "プラグインの位置", kind: "select", value: "top", choices: [
+          { value: "top", label: "上" }, { value: "bottom", label: "下" },
+        ] },
+      ] },
+    ] },
+    ...[["providers", "プロバイダー"], ["plugins", "プラグイン"], ["permissions", "権限"], ["project", "プロジェクト"]]
+      .map(([id, name]) => ({ id, name, groups: [] })),
+  ],
+  projects: [project], computerName: "Studio", version: "0.9.7",
+};
+
+async function checkContrast(page) {
+  for (const [selector, minimum, property = "color"] of [
+    ["#search", 4.5],
+    [".thread-title", 4.5],
+    [".thread-subtitle", 4.5],
+    [".thread .state", 4.5],
+    [".thread .elapsed", 4.5],
+    [".approval-title", 4.5],
+    [".approval", 3, "borderTopColor"],
+    [".message.user", 4.5],
+    [".speaker", 4.5],
+    [".code-block pre", 4.5],
+    [".settings-row select", 4.5],
+  ]) {
+    const contrasts = await page.locator(selector).evaluateAll((nodes, property) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const luminance = ([r, g, b]) => [r, g, b]
+        .map(value => value / 255)
+        .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
+        .reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0);
+      return nodes.filter(node => node.getClientRects().length).map(node => {
+        const surfaces = [];
+        for (let ancestor = node; ancestor; ancestor = ancestor.parentElement) {
+          surfaces.unshift(getComputedStyle(ancestor).backgroundColor);
+        }
+        ctx.clearRect(0, 0, 1, 1);
+        for (const surface of surfaces) {
+          ctx.fillStyle = surface;
+          ctx.fillRect(0, 0, 1, 1);
+        }
+        const background = luminance(ctx.getImageData(0, 0, 1, 1).data);
+        ctx.fillStyle = getComputedStyle(node)[property];
+        ctx.fillRect(0, 0, 1, 1);
+        const foreground = luminance(ctx.getImageData(0, 0, 1, 1).data);
+        return (Math.max(foreground, background) + .05) / (Math.min(foreground, background) + .05);
+      });
+    }, property);
+    for (const contrast of contrasts) {
+      assert.ok(contrast >= minimum, `${selector} ${property}: ${contrast.toFixed(2)} < ${minimum}`);
+    }
+  }
+}
+
+async function run() {
+  const browser = await webkit.launch();
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    if (url.pathname === "/" || url.pathname.startsWith("/webapp/")) {
+      const name = url.pathname === "/" ? "index.html" : path.basename(url.pathname);
+      const dir = ["index.html", "app.css", "manifest.webmanifest"].includes(name) ? generated : source;
+      const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".png": "image/png" };
+      response.setHeader("Content-Type", mime[path.extname(name)] || "application/json");
+      return fs.createReadStream(path.join(dir, name)).on("error", () => response.end()).pipe(response);
+    }
+    response.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/pair") return response.end(JSON.stringify({ deviceId: "fixture" }));
+    let data = "";
+    request.on("data", chunk => { data += chunk; });
+    request.on("end", () => {
+      const { id, method, body } = JSON.parse(data);
+      let result;
+      switch (method) {
+        case "phone.list": result = sidebar; break;
+        case "phone.detail": {
+          const thread = sidebar.sections.flatMap(section => section.threads).find(row => row.key === body.key);
+          const approvals = thread.status === "waitingApproval" ? [
+            { id: "patch", kind: "approval", detail: "crates/server/webapp/app.css\nヘッダーと送信欄の表示を確認", buttons: true, questions: [] },
+          ] : [];
+          result = {
+            thread, turns, approvals, totalTurns: turns.length, queue: [],
+            canSend: true, canInterrupt: thread.status === "running", canSendNow: false,
+            supportsImages: true, model: "GPT-6 · High",
+          };
+          break;
+        }
+        case "phone.settings": result = settings; break;
+        case "phone.options": result = [{ id: "codex", images: true, permissions: ["Supervised", "AutoEdits"] }]; break;
+        case "agent.models": result = models; break;
+        default: result = {};
+      }
+      response.end(JSON.stringify({ id, body: result }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const origin = "http://127.0.0.1:" + server.address().port;
+  try {
+    for (const colorScheme of ["dark", "light"]) {
+      const page = await browser.newPage({
+        ...devices["iPhone 13"], viewport: { width: 390, height: 844 }, colorScheme,
+        serviceWorkers: "block", reducedMotion: "reduce",
+      });
+      page.setDefaultTimeout(6000);
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.routeWebSocket("**/phone", socket => socket.close());
+      const shot = name => page.screenshot({ path: path.join(output, `polish-${phase}-${name}-${colorScheme}.png`), scale: "css" });
+      let release, connecting = true, unauthorized = false, empty = false;
+      const firstList = new Promise(resolve => { release = resolve; });
+      await page.route("**/phone", async route => {
+        if (unauthorized) return route.fulfill({ status: 401, json: {} });
+        if (empty) {
+          const { id } = route.request().postDataJSON();
+          return route.fulfill({ json: { id, body: { sections: [], projects: [] } } });
+        }
+        if (connecting) await firstList;
+        return route.continue();
+      });
+      await page.goto(origin + "/#k=fixture-invite-for-webkit");
+      const connection = page.getByText("接続中…", { exact: true });
+      await connection.waitFor();
+      if (phase === "after") {
+        const animation = () => connection.evaluate(node => getComputedStyle(node, "::before").animationName);
+        assert.equal(await animation(), "none");
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        assert.equal(await animation(), "spin");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      }
+      await shot("connecting");
+      connecting = false;
+      release();
+      await page.getByText("接続しました", { exact: true }).waitFor();
+      await shot("connected");
+      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
+      await shot("list");
+      if (phase === "after") {
+        await checkContrast(page);
+        const heights = await page.locator(".thread, .project-toggle, #new-thread").evaluateAll(nodes =>
+          nodes.map(node => node.getBoundingClientRect().height));
+        assert.ok(heights.every(height => height >= 44));
+      }
+      await page.locator("#thread-list").evaluate(node => { node.scrollTop = 152; });
+      if (phase === "after") await page.waitForFunction(() => Number(getComputedStyle(document.querySelector("#title")).opacity) > .95);
+      await shot("list-compact");
+      await page.locator("#thread-list").evaluate(node => { node.scrollTop = 0; });
+
+      await page.locator('[data-thread="codex/review"]').first().click();
+      await page.getByRole("heading", { name: "実装を確認しました" }).waitFor();
+      const transcript = page.locator("#transcript");
+      const top = () => transcript.evaluate(node => { node.scrollTop = 0; });
+      await top();
+      await shot("work-closed");
+      await transcript.locator("summary").click();
+      await top();
+      await shot("work-open");
+      await transcript.locator("summary").click();
+      await transcript.locator(".code-block").scrollIntoViewIfNeeded();
+      await shot("code");
+      if (phase === "after") {
+        await checkContrast(page);
+        assert.ok(await transcript.locator(".code-block pre").evaluate(node => {
+          node.scrollLeft = 40;
+          return node.scrollLeft > 0 && document.documentElement.scrollWidth === 390;
+        }));
+        await transcript.getByRole("button", { name: "コピー", exact: true }).click();
+        await transcript.getByRole("button", { name: "コピーした", exact: true }).waitFor();
+      }
+      await page.locator("#back").click();
+      await page.locator('[data-thread="opencode/permission"]').first().click();
+      await page.getByRole("button", { name: "許可", exact: true }).waitFor();
+      await shot("approval");
+      if (phase === "after") await checkContrast(page);
+      await page.locator("#back").click();
+      await page.locator('[data-thread="claude/release"]').first().click();
+      await page.locator("#prompt").fill("一覧の余白を確認しました。");
+      await page.locator("#prompt").focus();
+      await page.evaluate(() => {
+        Object.defineProperty(visualViewport, "height", { configurable: true, value: 526 });
+        visualViewport.dispatchEvent(new Event("resize"));
+      });
+      if (phase === "after") assert.ok(await page.locator("body").evaluate(node => node.hasAttribute("data-keyboard")));
+      assert.ok(await page.locator("#compose").evaluate(node => node.getBoundingClientRect().bottom <= visualViewport.height + 1));
+      await shot("composer-keyboard");
+      await page.locator("#prompt").blur();
+      await page.evaluate(() => {
+        delete visualViewport.height;
+        visualViewport.dispatchEvent(new Event("resize"));
+      });
+      await page.locator("#back").click();
+      await page.getByRole("button", { name: "新規スレッド" }).click();
+      await page.locator("#model-name").locator("option", { hasText: "GPT-6" }).waitFor({ state: "attached" });
+      await page.locator("#initial-prompt").fill("次の変更を確認してください。");
+      await page.locator("#initial-prompt").blur();
+      await shot("new");
+      await page.locator("#model [data-close]").click();
+      await page.getByRole("button", { name: "設定", exact: true }).click();
+      await page.getByRole("switch", { name: "実行中の見出し" }).waitFor();
+      await shot("settings");
+      if (phase === "after") await checkContrast(page);
+      await page.getByRole("button", { name: "この端末", exact: true }).click();
+      await shot("settings-device");
+      await page.locator("#settings-back").click();
+      await page.locator("#settings").waitFor({ state: "hidden" });
+      empty = true;
+      await page.evaluate(() => localStorage.clear());
+      await page.goto(origin + "/");
+      await page.locator("#thread-list").waitFor();
+      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
+      assert.equal(await page.locator("#list").innerText(), "");
+      assert.equal(await page.locator("#settings").isVisible(), false);
+      await shot("empty");
+      unauthorized = true;
+      await page.evaluate(() => localStorage.clear());
+      await page.goto(origin + "/");
+      await page.getByRole("heading", { name: "PC をつなぐ" }).waitFor();
+      await shot("pair");
+      await page.locator("#pair-link").fill("https://example.invalid/");
+      await page.getByRole("button", { name: "つなぐ", exact: true }).click();
+      await page.getByText("共有 URL を確認", { exact: true }).waitFor();
+      await shot("pair-error");
+      assert.deepEqual(errors, []);
+      await page.close();
+      console.log(`${phase} ${colorScheme}: 15 captures`);
+    }
+  } finally {
+    await browser.close();
+    server.close();
+  }
+}
+
+run().catch(error => { console.error(error); process.exitCode = 1; });

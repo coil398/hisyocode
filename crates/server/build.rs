@@ -48,15 +48,19 @@ fn main() {
 
     let mut sprite = String::from("<svg class=\"icon-sprite\" aria-hidden=\"true\">\n");
     for name in [
-        "arrow-left",
+        "arrow-down",
         "arrow-up",
+        "chevron-down",
         "chevron-right",
+        "copy",
         "ellipsis",
         "file-diff",
         "plus",
         "search",
         "settings",
+        "shield-alert",
         "square",
+        "terminal",
     ] {
         symbol(&mut sprite, name, &format!("icons/{name}"));
     }
@@ -94,6 +98,11 @@ fn symbol(sprite: &mut String, id: &str, asset: &str) {
         .replace("width=\"1em\"", "")
         .replace("height=\"1em\"", "")
         .replace("style=\"flex:none;line-height:1\"", "");
+    let attributes = if asset.starts_with("icons/") {
+        attributes.replace("stroke-width=\"2\"", "stroke-width=\"1.5\"")
+    } else {
+        attributes
+    };
     let content = content.trim_end().strip_suffix("</svg>").unwrap();
     writeln!(
         sprite,

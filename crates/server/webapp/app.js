@@ -235,6 +235,8 @@ function showPair() {
   cache.details = [];
   try { localStorage.removeItem(cacheKey); } catch { /* Storage may be disabled. */ }
   setOnline(false);
+  clearTimeout(state.connectionTimer);
+  show("connection", false);
   clearTimeout(state.timer);
   socket?.close();
   socket = null;
@@ -255,6 +257,9 @@ async function pair(code) {
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(code)) throw new Error("共有 URL を確認");
   const name = /iPhone|iPod/.test(navigator.userAgent) ? "iPhone" : "ブラウザー";
   errorMessage(null);
+  state.connectionSince = Date.now();
+  setOnline(false);
+  $("startup-progress").dataset.stage = "connecting";
   statusLabel($("startup-label"), "PC に接続中…", true);
   show("startup-progress", true);
   const { status, data } = await request("/pair", {
@@ -275,6 +280,7 @@ async function connect() {
   errorMessage(null);
   state.connectionSince = Date.now();
   setOnline(false);
+  $("startup-progress").dataset.stage = "connecting";
   statusLabel($("startup-label"), "PC に接続中…", true);
   show("startup-progress", true);
   show("pair", false);
@@ -291,6 +297,7 @@ async function connect() {
     } catch (error) {
       if (error !== listLoading) throw error;
     }
+    $("startup-progress").dataset.stage = "list";
     statusLabel($("startup-label"), `${listLoading.message}…`, true);
     await new Promise(resolve => setTimeout(resolve, 200));
   }
@@ -385,6 +392,7 @@ function sidebarSection(section, hasChildren, expanded) {
   const node = element("section", null, section.group ? "project project-section" : "project");
   node.dataset.section = section.id;
   if (section.group) node.dataset.group = section.group;
+  if (hasChildren) node.classList.add("workspace");
   const group = element("ul", null, "thread-group");
   group.setAttribute("role", "list");
   if (section.name) {
@@ -404,8 +412,12 @@ function sidebarSection(section, hasChildren, expanded) {
       if (!expanded && section.unreadCount) toggle.append(element("span", section.unreadCount, "unread-count"));
       heading.append(toggle);
     } else heading.textContent = section.name;
-    if (!hasChildren) header.dataset.count = section.threads.filter(thread => !thread.depth).length;
-    header.append(heading);
+    if (!hasChildren) {
+      const count = element("span", section.threads.filter(thread => !thread.depth).length, "project-count");
+      count.setAttribute("aria-hidden", "true");
+      header.append(count);
+    }
+    header.prepend(heading);
     node.append(header);
   }
   if (section.threads.length) {
@@ -421,6 +433,12 @@ function sidebarSection(section, hasChildren, expanded) {
         event.preventDefault();
         openThread(link.hash);
       });
+      if (Object.hasOwn(providers, thread.provider)) {
+        const mark = element("span", null, "provider-mark");
+        mark.append(icon("provider-" + thread.provider));
+        link.append(mark);
+      }
+      const summary = element("div", null, "thread-summary");
       const title = element("div", null, "thread-heading");
       if (thread.unread) {
         const dot = element("span", null, "unread-badge");
@@ -429,24 +447,31 @@ function sidebarSection(section, hasChildren, expanded) {
       }
       title.append(element("span", thread.title, "thread-title"));
       const meta = element("div", null, "thread-meta");
-      if (Object.hasOwn(providers, thread.provider)) meta.append(icon("provider-" + thread.provider));
       const subtitle = thread.subtitle || thread.agent;
       const description = element("span", subtitle, "thread-subtitle");
       description.title = subtitle;
       meta.append(description);
-      if (thread.elapsed) meta.append(element("span", thread.elapsed, "elapsed"));
       if (thread.statusHint) {
         const hint = element("span", thread.statusHint, "status-hint");
         hint.classList.toggle("shimmer", isActive(thread.status));
         meta.append(hint);
       }
+      const trailing = element("div", null, "thread-trailing");
+      if (thread.elapsed) trailing.append(element("span", thread.elapsed, "elapsed"));
+      else if (thread.updatedAt) {
+        const date = new Date(thread.updatedAt);
+        const time = element("time", date.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }));
+        time.dateTime = date.toISOString();
+        trailing.append(time);
+      }
       if (thread.statusLabel) {
         const status = element("span", thread.statusLabel, "state");
         status.dataset.status = thread.status;
         status.classList.toggle("shimmer", isActive(thread.status));
-        meta.append(status);
+        trailing.append(status);
       }
-      link.append(title, meta);
+      summary.append(title, meta);
+      link.append(summary, trailing);
       item.append(link);
       group.append(item);
     }
@@ -462,6 +487,7 @@ function openThread(hash) {
 
 function routeToLocation() {
   if (!state.connected) return;
+  const fromConversation = Boolean(state.target);
   if (state.target && state.route) state.drafts.set(state.route, $("prompt").value);
   const params = new URLSearchParams(location.hash.slice(1));
   const key = params.get("thread");
@@ -484,6 +510,7 @@ function routeToLocation() {
     delete $(id).dataset.content;
   }
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  $("thread-list").classList.toggle("returning", fromConversation && !state.target);
   show("thread-list", !state.target);
   show("conversation", Boolean(state.target));
   show("back", Boolean(state.target));
@@ -660,7 +687,7 @@ function updateComposer() {
   if (control.title !== label) {
     const description = element("span", label);
     control.replaceChildren(...(Object.hasOwn(providers, provider) ? [icon("provider-" + provider)] : []),
-      description, icon("chevron-right"));
+      description, icon("chevron-down"));
     control.title = label;
   }
 }
@@ -696,6 +723,7 @@ function drawTurns() {
     const opened = new Set(Array.from(prior?.querySelectorAll("details[data-work][open]") || [],
       entry => entry.dataset.work));
     let group;
+    let workDetails;
     let groupStart = 0;
     for (const [itemIndex, item] of turn.items.entries()) {
       if (["user", "assistant", "notice", "error"].includes(item.kind)) {
@@ -710,7 +738,7 @@ function drawTurns() {
         message.append(messageActions(item.text));
         block.append(message);
       } else if (item.kind === "assistant") {
-        const message = markdownMessage(item.text);
+        const message = markdownMessage(item.text, icon);
         if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
         message.append(messageActions(item.text));
         block.append(message);
@@ -720,13 +748,16 @@ function drawTurns() {
         if (!group) {
           group = element("details", null, "work");
           group.dataset.work = `group-${groupStart}`;
-          const header = element("summary", turn.work_logs?.[groupStart] || "作業");
+          const header = element("summary");
+          header.append(icon("terminal"), element("span", turn.work_logs?.[groupStart] || "作業"));
           if (turn.elapsed || runningSince != null) {
             const time = element("time", turn.elapsed || clock(runningSince));
             if (runningSince != null) time.dataset.started = String(runningSince);
             header.append(" · ", time);
           }
-          group.append(header);
+          header.append(icon("chevron-right"));
+          workDetails = element("div", null, "work-content");
+          group.append(header, workDetails);
           group.open = opened.has(group.dataset.work);
           block.append(group);
         }
@@ -744,11 +775,13 @@ function drawTurns() {
           if (item.text) entry.append(element("pre", item.text));
         }
         if (item.detail) entry.append(element("pre", item.detail, "work-output"));
-        group.append(entry);
+        workDetails.append(entry);
       }
     }
     if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {
-      block.append(button("このターンの差分", () => showDiff(turn.index), "quiet"));
+      const diff = button(null, () => showDiff(turn.index), "quiet turn-diff");
+      diff.append(icon("file-diff"), "このターンの差分");
+      block.append(diff);
     }
     if (prior) prior.replaceWith(block);
     result.push(block);
@@ -796,7 +829,9 @@ function drawApprovals(container, docked = false) {
     const card = element("div", null, "approval");
     card.dataset.approval = approval.id;
     const label = approval.kind === "input" ? "質問" : "承認";
-    card.append(element("strong", docked && rows.length > 1 ? `${label} · あと ${rows.length - 1} 件` : label, "approval-title"));
+    const title = element("strong", null, "approval-title");
+    title.append(icon("shield-alert"), docked && rows.length > 1 ? `${label} · あと ${rows.length - 1} 件` : label);
+    card.append(title);
     if (approval.detail) card.append(element("pre", approval.detail, "approval-detail"));
     const approvalFields = { ...fields, id: approval.id };
     if (approval.buttons) {
@@ -1065,8 +1100,8 @@ async function showDiff(turn) {
       const counts = element("span", null, "muted");
       if (change.added != null) counts.append(element("span", "+" + change.added, "added"), " ");
       if (change.removed != null) counts.append(element("span", "−" + change.removed, "removed"));
-      const name = element("summary", change.path + " ");
-      name.append(counts);
+      const name = element("summary");
+      name.append(icon("file-diff"), element("span", change.path, "diff-path"), counts, icon("chevron-right"));
       const patch = element("pre", null, "patch");
       file.append(name, patch);
       let loading = false;
@@ -1113,6 +1148,13 @@ const permissionLabels = { Supervised: "監督", AutoEdits: "編集を許可", A
 
 function fillLaunchOptions() {
   const agent = picker.agents.find(row => row.id === $("provider").value);
+  const control = $("provider-control");
+  control.querySelector(".launch-provider-icon")?.remove();
+  if (agent && Object.hasOwn(providers, agent.id)) {
+    const mark = icon("provider-" + agent.id);
+    mark.classList.add("launch-provider-icon");
+    control.append(mark);
+  }
   const accounts = agent?.accounts || [];
   $("account").replaceChildren(new Option("既定", ""), ...accounts.map(name => new Option(name, name)));
   if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
@@ -1170,6 +1212,7 @@ async function openModel(fresh, source = null, spawnQuote = null) {
   photosChanged("initial-photos", "initial-photo-button");
   show("initial-photo-button", false);
   $("provider").replaceChildren();
+  $("provider-control").querySelector(".launch-provider-icon")?.remove();
   $("project").replaceChildren(...projects.map(row => new Option(row.name, row.id)));
   show("project-label", Boolean(project));
   show("provider-label", Boolean(project));
@@ -1323,7 +1366,7 @@ let settingsView;
 function syncSettings() {
   if (!settingsView && (!history.state?.settings || $("open-settings").hidden)) return;
   settingsView ??= import("./settings.js").then(({ installSettings }) => installSettings({
-    rpc, element, button, canPush, loadPush, togglePush, disconnect: showPair,
+    rpc, element, button, icon, canPush, loadPush, togglePush, disconnect: showPair,
     error(problem, id) {
       if (problem === revoked) handleError(problem);
       else errorMessage(problem, id);
@@ -1512,11 +1555,19 @@ window.addEventListener("online", () => {
 });
 window.addEventListener("offline", () => setOnline(false));
 
+if (!CSS.supports("(animation-timeline: scroll()) and (animation-range: 0% 100%) and (timeline-scope: --list-scroll)")) {
+  const list = $("thread-list");
+  list.addEventListener("scroll", () => {
+    document.body.classList.toggle("compact-list-title", list.scrollTop >= 48);
+  }, { passive: true });
+}
+
 if (window.visualViewport) {
   const viewport = window.visualViewport;
   const fitViewport = () => {
     if (viewport.scale !== 1) return;
     const style = document.documentElement.style;
+    document.body.toggleAttribute("data-keyboard", viewport.height > 0 && window.innerHeight - viewport.height > 100);
     if (viewport.height > 0) {
       style.setProperty("--viewport-height", `${viewport.height}px`);
       style.setProperty("--viewport-top", `${viewport.offsetTop}px`);

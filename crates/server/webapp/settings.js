@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 
-export function installSettings({ rpc, element, button, error, canPush, loadPush, togglePush, disconnect, activeProject }) {
+export function installSettings({ rpc, element, button, icon, error, canPush, loadPush, togglePush, disconnect, activeProject }) {
   const dialog = $("settings");
   const content = $("settings-content");
   const query = $("settings-search");
@@ -178,6 +178,10 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
         const hit = element("label", null, "settings-switch");
         hit.append(input);
         box.append(hit);
+      } else if (row.kind === "select") {
+        const control = element("span", null, "select-control");
+        control.append(input, icon("chevron-down"));
+        box.append(control);
       } else box.append(input);
     }
     return box;
@@ -188,6 +192,14 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
     query.value = "";
     render();
     content.scrollTop = 0;
+    const nav = $("settings-categories");
+    const tab = nav.querySelector("[aria-current=true]");
+    if (tab) {
+      const padding = parseFloat(getComputedStyle(nav).paddingInlineStart);
+      const start = tab.offsetLeft - padding;
+      const end = tab.offsetLeft + tab.offsetWidth + padding - nav.clientWidth;
+      nav.scrollLeft = Math.min(start, Math.max(end, nav.scrollLeft));
+    }
     const focus = row ? document.getElementById("setting-" + row) : content.querySelector("h3");
     if (row) focus?.scrollIntoView({ block: "nearest" });
     focus?.focus({ preventScroll: true });
@@ -205,7 +217,9 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       refresh();
     });
     const section = element("div", null, "settings-project");
-    section.append(select);
+    const control = element("span", null, "select-control");
+    control.append(select, icon("chevron-down"));
+    section.append(control);
     const path = projects.find(row => row.id === project)?.path;
     if (path && page === "project") section.append(element("p", path, "settings-description"));
     return section;
@@ -233,7 +247,7 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       for (const category of categories) for (const group of category.groups) for (const row of group.rows) {
         if (![row.name, row.description, group.name, category.name].some(text => text?.toLowerCase().includes(search))) continue;
         const result = button(null, () => selectPage(category.id, row.id), "quiet");
-        result.append(element("span", row.name), element("span", category.name, "settings-description"));
+        result.append(element("span", row.name), element("span", category.name, "settings-description"), icon("chevron-right"));
         results.append(result);
       }
       content.replaceChildren(results);
@@ -243,8 +257,10 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
       heading.tabIndex = -1;
       if (category) view.append(heading);
       if (!snapshot && page === "general") {
-        const loading = element("p", "設定を読み込み中…", "settings-description");
-        loading.classList.add("shimmer");
+        const loading = element("p", null, "settings-loading");
+        const spinner = element("span", null, "spinner");
+        spinner.setAttribute("aria-hidden", "true");
+        loading.append(spinner, element("span", "設定を読み込み中…", "shimmer"));
         loading.setAttribute("role", "status");
         view.append(loading);
       }
@@ -255,7 +271,9 @@ export function installSettings({ rpc, element, button, error, canPush, loadPush
         for (const group of category.groups) {
           const section = element("section", null, "settings-group");
           if (group.name) section.append(element("h4", group.name));
-          section.append(...group.rows.map(rowElement));
+          const rows = element("div", null, "settings-rows");
+          rows.append(...group.rows.map(rowElement));
+          section.append(rows);
           view.append(section);
         }
       }
