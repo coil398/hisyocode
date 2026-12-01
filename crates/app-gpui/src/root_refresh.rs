@@ -38,6 +38,35 @@ fn following_history_tail_does_not_evict_rows_when_they_grow() {
     assert_eq!(history_viewport_window(99..105, &kept, end + 1, true), 99..101);
 }
 
+#[test]
+fn history_window_reload_keeps_usage_for_the_current_thread_only() {
+    let key = ThreadKey("current".into());
+    let another = ThreadKey("another".into());
+    let breakdown = Arc::new(ThreadBreakdown::default());
+    let mut refresh = RefreshState {
+        detail: Some((key.clone(), 1)),
+        usage_display: Some(ThreadUsageDisplay {
+            key: key.clone(),
+            breakdown: Some(breakdown.clone()),
+            compact_threshold: Some(200_000),
+        }),
+        ..RefreshState::default()
+    };
+
+    // A viewport change invalidates transcript detail while it loads.
+    refresh.detail.take();
+    assert!(Arc::ptr_eq(refresh.usage_for(&key).unwrap(), &breakdown));
+    assert_eq!(refresh.compact_threshold_for(&key), Some(200_000));
+    assert!(refresh.usage_for(&another).is_none());
+    assert!(refresh.compact_threshold_for(&another).is_none());
+}
+
+struct ThreadUsageDisplay {
+    key: ThreadKey,
+    breakdown: Option<Arc<ThreadBreakdown>>,
+    compact_threshold: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct RefreshState {
     owned_watcher: Option<OwnedWatcher>,
@@ -59,9 +88,8 @@ pub(super) struct RefreshState {
     remote_prices: Arc<Mutex<crate::usage_pricing::PriceMemo>>,
     remote_price_busy: bool,
     pub remote_usage: Option<(ThreadKey, Arc<ThreadBreakdown>)>,
-    pub usage: Option<Arc<ThreadBreakdown>>,
+    usage_display: Option<ThreadUsageDisplay>,
     agy_usage_checked: Option<std::time::Instant>,
-    pub compact_threshold: Option<u64>,
     thresholds: Arc<Mutex<Thresholds>>,
     frame_busy: bool,
     frame_started: Option<Instant>,
@@ -948,9 +976,12 @@ impl RootView {
                 if root.refresh.revision == revision && root.selected_key().as_ref() == Some(&key)
                     && root.remote_selected.is_none() && !root.displaying_hermes() && !root.displaying_web_plugin()
                 {
+                    // The history window can invalidate detail without invalidating its usage.
+                    root.refresh.usage_display = Some(ThreadUsageDisplay {
+                        key: key.clone(), breakdown: usage, compact_threshold: threshold,
+                    });
                     root.refresh.detail = Some((key, revision));
                     root.refresh.detail_has_rates = has_rates;
-                    root.refresh.usage = usage;
                     root.refresh.agy_usage_checked = is_agy.then(std::time::Instant::now);
                     if let Some((session, history)) = detail {
                         root.refresh.window = window_after;
@@ -960,7 +991,6 @@ impl RootView {
                         root.refresh.history = Some(history);
                         root.refresh_find();
                     }
-                    root.refresh.compact_threshold = threshold;
                     root.refresh_suggestions();
                 }
                 cx.notify();
@@ -1450,17 +1480,11 @@ impl RefreshState {
     }
 
     pub fn usage_for(&self, key: &ThreadKey) -> Option<&Arc<ThreadBreakdown>> {
-        self.detail
-            .as_ref()
-            .filter(|(loaded, _)| loaded == key)
-            .and(self.usage.as_ref())
+        self.usage_display.as_ref().filter(|usage| &usage.key == key)?.breakdown.as_ref()
     }
 
     pub fn compact_threshold_for(&self, key: &ThreadKey) -> Option<u64> {
-        self.detail
-            .as_ref()
-            .filter(|(loaded, _)| loaded == key)
-            .and(self.compact_threshold)
+        self.usage_display.as_ref().filter(|usage| &usage.key == key)?.compact_threshold
     }
 }
 
