@@ -1381,6 +1381,9 @@ impl RootView {
             "detail.cycleTools" => {
                 self.reset_tool_expansion_for_thread();
                 self.expand_all_tools = !self.expand_all_tools;
+                if let Some(logs) = self.displayed_key().and_then(|key| self.work_logs.get_mut(&key)) {
+                    for choice in logs.choices.values_mut() { choice.open = Some(self.expand_all_tools); }
+                }
                 self.expanded_tools.clear();
                 self.expanded_reasoning.clear();
                 self.detail_follow.keep_offset();
@@ -6157,7 +6160,11 @@ impl RootView {
                 Vec::new()
             };
             if !opened.is_empty() {
-                self.work_logs.entry(key.clone()).or_default().auto_open.extend(opened);
+                let logs = self.work_logs.entry(key.clone()).or_default();
+                for group in opened {
+                    logs.choices.entry(group).or_default().open.get_or_insert(self.expand_all_tools);
+                    logs.auto_open.insert(group);
+                }
             }
         }
         let mut rows = self.transcript_session().map_or_else(Arc::default, |session| {
@@ -10327,13 +10334,13 @@ mod tests {
         view.update(cx, |root, cx| {
             root.detail_list.scroll_to(top);
             let initial = groups(root);
-            assert_eq!(initial.iter().map(|(_, open)| *open).collect::<Vec<_>>(), [false, true, true]);
+            assert_eq!(initial.iter().map(|(_, open)| *open).collect::<Vec<_>>(), [false, false, false]);
             root.toggle_work_log(initial[0].0, false);
             cx.notify();
         });
         draw_work_log_test(cx);
         let expected = view.read_with(cx, |root, _| groups(root));
-        assert_eq!(expected.iter().map(|(_, open)| *open).collect::<Vec<_>>(), [true, true, true]);
+        assert_eq!(expected.iter().map(|(_, open)| *open).collect::<Vec<_>>(), [true, false, false]);
 
         view.update(cx, |root, cx| {
             root.type_text(text);
@@ -10373,7 +10380,7 @@ mod tests {
         view.read_with(cx, |root, _| {
             let actual = groups(root);
             assert_eq!(&actual[..3], &expected);
-            assert!(actual[3].1);
+            assert!(!actual[3].1);
             assert!(!expected.iter().any(|(key, _)| *key == actual[3].0));
             assert_scroll(root);
             assert!(!root.pending_prompts.contains_key(&key));
@@ -10439,14 +10446,18 @@ mod tests {
             cx.notify();
         });
         draw_work_log_test(cx);
-        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, true]);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, false]);
         complete_work_log_test_turn(&view, cx);
-        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, true]);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, false]);
     }
 
     #[gpui::test]
     fn manually_closed_running_work_log_stays_closed_at_completion(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| work_log_test_root(TurnStatus::Running));
+        draw_work_log_test(cx);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false]);
+        let header = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::default());
         draw_work_log_test(cx);
         assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
         let header = cx.debug_bounds("work-log").unwrap().center();
@@ -10459,7 +10470,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn automatically_opened_work_log_keeps_its_height_after_completion_and_the_next_turn(cx: &mut gpui::TestAppContext) {
+    fn collapsed_work_log_keeps_its_height_after_completion_and_the_next_turn(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut root = work_log_test_root(TurnStatus::Running);
             root.list.selected_session_mut().unwrap().turns[0].items.splice(0..0,
@@ -10476,11 +10487,11 @@ mod tests {
             });
         };
         let before = transcript_rows_height(cx);
-        assert!(cx.debug_bounds("work-log-more").is_some());
-        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
+        assert!(cx.debug_bounds("work-log-more").is_none());
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false]);
         assert_at_bottom(cx);
         complete_work_log_test_turn(&view, cx);
-        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true]);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false]);
         assert_eq!(transcript_rows_height(cx), before);
         assert_at_bottom(cx);
         view.update(cx, |root, cx| {
@@ -10488,7 +10499,7 @@ mod tests {
             cx.notify();
         });
         draw_work_log_test(cx);
-        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [true, true]);
+        assert_eq!(view.read_with(cx, |root, _| work_log_open_states(root)), [false, false]);
     }
 
     fn work_log_test_turn(index: u32, status: TurnStatus) -> Turn {
@@ -10538,6 +10549,11 @@ mod tests {
             root.list.select(0);
             root
         });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("reasoning-block").is_none());
+        assert!(cx.debug_bounds("turn-progress").is_some());
+        let header = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::default());
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         let disclosure = cx.debug_bounds("reasoning-block").unwrap();
         assert!(cx.debug_bounds("reasoning-text").is_none());
@@ -10609,6 +10625,10 @@ mod tests {
             root.list.select(0);
             root
         });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("tool-row").is_none());
+        let header = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::default());
         cx.update(crate::ui_diagnostics::draw_for_bounds);
         assert!(cx.debug_bounds("work-log-more").is_some());
         assert!(cx.debug_bounds("reasoning-block").is_none());
@@ -10748,6 +10768,10 @@ mod tests {
         });
         cx.simulate_resize(size(px(960.), px(720.)));
         draw(cx);
+        assert_eq!(offset(cx), (42, 42));
+        let header = cx.debug_bounds("work-log").unwrap().center();
+        cx.simulate_click(header, gpui::Modifiers::default());
+        draw(cx);
         assert_eq!(offset(cx), (47, 47));
         let header = cx.debug_bounds("work-log").unwrap();
         let tool = cx.debug_bounds("tool-row").unwrap();
@@ -10802,6 +10826,7 @@ mod tests {
             let key = session_list::WorkLogKey::at_item(&row.turns[0], 0);
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
+            root.toggle_work_log(key, false);
             root.show_all_work_log_entries(key);
             root
         });
