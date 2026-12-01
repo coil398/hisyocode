@@ -316,7 +316,9 @@ impl Live for ClaudeLive {
             self.apply_control(json!({"subtype": "set_model", "model": model}))?;
         }
         if let Some(effort) = &options.effort {
-            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}}))?;
+            // ultracode→xhigh のように実効レベルが同じだと CLI は ultracode を外さないので明示する。
+            let ultracode = effort == "ultracode";
+            self.apply_control(json!({"subtype": "apply_flag_settings", "settings": {"effortLevel": effort, "ultracode": ultracode}}))?;
         }
         self.submit(message, &text, options.send_id.clone())
     }
@@ -2835,7 +2837,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
-        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}));
+        assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":false}}));
         assert_eq!(wire[5], user_message("next message"));
         live.stop().unwrap();
         live.stop().unwrap();
