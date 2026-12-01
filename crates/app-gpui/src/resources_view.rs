@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{div, point, px, rgb, size, Bounds, Context, Div, PathBuilder};
+use gpui::{div, point, px, rgb, size, Bounds, Context, Div, PathBuilder, SharedString};
 use hisyocode_core::agent::Supervisor;
 use hisyocode_core::resources::{AgentProcess, Domain, Owner, Process, Sample, Sampler, Usage};
 
 use super::RootView;
-use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_BASE, TEXT_MICRO, TEXT_SM, TEXT_XS};
+use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_MICRO, TEXT_XS};
 use crate::ui::{self, ButtonVariant, Icon};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(2500);
@@ -96,8 +96,8 @@ impl ResourcesView {
         self.sample = Some(sample);
     }
 
-    fn compact_text(&self) -> String {
-        let usage = self.sample.as_ref().map_or(Usage::default(), |sample| {
+    fn footer_usage(&self) -> Usage {
+        self.sample.as_ref().map_or(Usage::default(), |sample| {
             sample
                 .host
                 .processes
@@ -105,8 +105,14 @@ impl ResourcesView {
                 .filter(|proc| !matches!(proc.owner, Owner::WslVm))
                 .map(|proc| proc.usage)
                 .sum()
-        });
-        usage_text(usage, false)
+        })
+    }
+
+    fn compact_text(&self) -> String {
+        self.footer_usage()
+            .cpu
+            .map(|cpu| format!("CPU {cpu:.0}%"))
+            .unwrap_or_default()
     }
 
     fn hovered(&self) -> bool {
@@ -252,7 +258,8 @@ impl RootView {
                 .min_w_0()
                 .px_2()
                 .h(crate::theme::CONTROL_SM_H)
-                .text_size(TEXT_MICRO)
+                .text_size(crate::theme::TEXT_XS)
+                .text_color(rgb(theme.fg[2]))
                 .on_click(cx.listener(|root, _: &gpui::ClickEvent, _, cx| {
                     let _ = root.dispatch("settings.resources");
                     cx.notify();
@@ -287,7 +294,8 @@ impl RootView {
                         gpui::anchored()
                             .anchor(gpui::Corner::BottomLeft)
                             .snap_to_window_with_margin(SP_2)
-                            .child(
+                            .child(ui::surface_motion(
+                                "resources-hover-motion",
                                 ui::popover_surface(theme)
                                     .id("resources-hover")
                                     .debug_selector(|| "resources-hover".into())
@@ -297,7 +305,9 @@ impl RootView {
                                     .p_3()
                                     .on_hover(track_hover(cx, true))
                                     .child(self.resource_detail(sample, false, theme)),
-                            ),
+                                crate::theme::MOTION_POP,
+                                crate::theme::MOTION_SHIFT,
+                            )),
                     )
                     .with_priority(crate::theme::Z_FLOAT),
                 )
@@ -336,21 +346,23 @@ impl RootView {
                     .map_or_else(|| "この PC".to_owned(), |distro| format!("WSL · {distro}"));
                 let totals = Reading::from(domain);
                 let charts = |select| {
-                    readings
-                        .filter(|_| large)
-                        .and_then(|rows| charts(rows, sample.host.at, select, theme))
+                    readings.filter(|_| large).and_then(|rows| {
+                        charts(rows, sample.host.at, select, domain.total_memory, theme)
+                    })
                 };
+                let sectioned = sample.guests.len() > 0 || domain.distro.is_some();
                 let mut section = div()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(if large { SP_3 } else { SP_2 })
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_size(if large { TEXT_BASE } else { TEXT_SM })
-                            .child(label),
-                    );
+                    .when(sectioned, |section| {
+                        section.child(if large {
+                            crate::settings::section_label(label, theme)
+                        } else {
+                            ui::section_heading(label, theme)
+                        })
+                    });
 
                 let app: Vec<_> = domain
                     .processes
@@ -358,11 +370,15 @@ impl RootView {
                     .filter(|proc| matches!(proc.owner, Owner::App | Owner::Server))
                     .collect();
                 if !app.is_empty() {
+                    let app_has_breakdown = app.len() > 1;
                     section = section.child(
                         group(theme)
                             .child(summary("hisyocode 合計", totals.app, theme))
                             .children(charts(|row| row.app))
-                            .children(app.into_iter().map(|proc| process_row(proc, None, theme))),
+                            .children(
+                                app.into_iter()
+                                    .map(|proc| process_row(proc, None, app_has_breakdown, theme)),
+                            ),
                     );
                 }
                 let mut providers = BTreeMap::<_, Vec<_>>::new();
@@ -376,50 +392,49 @@ impl RootView {
                 }
                 let agent_charts = charts(|row| row.agents);
                 if !providers.is_empty() || agent_charts.is_some() {
-                    section =
-                        section.child(
-                            group(theme)
-                                .child(summary("AI エージェント合計", totals.agents, theme))
-                                .children(agent_charts)
-                                .children(providers.into_iter().map(|(provider, processes)| {
-                                    let total = sum(processes.iter().map(|(proc, _)| *proc));
-                                    let mut threads = BTreeMap::<_, Vec<_>>::new();
-                                    for (proc, agent) in processes {
-                                        threads
-                                            .entry(agent.thread.as_str())
-                                            .or_default()
-                                            .push((proc, agent));
-                                    }
-                                    group(theme)
-                                        .child(summary(
-                                            crate::live::provider_label(provider),
-                                            total,
-                                            theme,
-                                        ))
-                                        .children(threads.into_values().map(|processes| {
-                                            let title = self.resource_thread_title(processes[0].1);
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .when_some(
-                                                    title.filter(|_| processes.len() > 1),
-                                                    |thread, title| {
-                                                        thread.child(summary(
-                                                            title,
-                                                            sum(processes
-                                                                .iter()
-                                                                .map(|(proc, _)| *proc)),
-                                                            theme,
-                                                        ))
-                                                    },
-                                                )
-                                                .children(processes.into_iter().map(|(proc, _)| {
-                                                    process_row(proc, title, theme)
-                                                }))
-                                        }))
-                                })),
-                        );
+                    section = section.child(
+                        group(theme)
+                            .child(summary("AI エージェント合計", totals.agents, theme))
+                            .children(agent_charts)
+                            .children(providers.into_iter().map(|(provider, processes)| {
+                                let total = sum(processes.iter().map(|(proc, _)| *proc));
+                                let mut threads = BTreeMap::<_, Vec<_>>::new();
+                                for (proc, agent) in processes {
+                                    threads
+                                        .entry(agent.thread.as_str())
+                                        .or_default()
+                                        .push((proc, agent));
+                                }
+                                group(theme)
+                                    .child(summary(
+                                        crate::live::provider_label(provider),
+                                        total,
+                                        theme,
+                                    ))
+                                    .children(threads.into_values().map(|processes| {
+                                        let title = self.resource_thread_title(processes[0].1);
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .when_some(
+                                                title.filter(|_| processes.len() > 1),
+                                                |thread, title| {
+                                                    thread.child(summary(
+                                                        title,
+                                                        sum(processes
+                                                            .iter()
+                                                            .map(|(proc, _)| *proc)),
+                                                        theme,
+                                                    ))
+                                                },
+                                            )
+                                            .children(processes.into_iter().map(|(proc, _)| {
+                                                process_row(proc, title, true, theme)
+                                            }))
+                                    }))
+                            })),
+                    );
                 }
                 let vm: Vec<_> = domain
                     .processes
@@ -431,7 +446,10 @@ impl RootView {
                         group(theme)
                             .child(summary("WSL VM", totals.vm, theme))
                             .children(charts(|row| row.vm))
-                            .children(vm.into_iter().map(|proc| process_row(proc, None, theme))),
+                            .children(
+                                vm.into_iter()
+                                    .map(|proc| process_row(proc, None, false, theme)),
+                            ),
                     );
                 }
                 if let Some(bytes) = domain.used_memory {
@@ -513,17 +531,22 @@ fn summary(label: &str, usage: Usage, theme: Theme) -> Div {
         )
 }
 
-fn process_row(proc: &Process, title: Option<&str>, theme: Theme) -> Div {
-    let name = format!("{} · {}", proc.name, proc.pid);
+fn process_row(
+    proc: &Process,
+    title: Option<&str>,
+    show_usage: bool,
+    theme: Theme,
+) -> impl gpui::IntoElement {
+    let pid = proc.pid;
+    let name = proc.name.clone();
     let logo = match &proc.owner {
         Owner::Agent(agent) => ui::provider_logo(agent.provider.as_str(), px(13.)),
         _ => None,
     };
     div()
-        .debug_selector({
-            let pid = proc.pid;
-            move || format!("resources-pid-{pid}")
-        })
+        .id(SharedString::from(format!("resources-pid-{pid}")))
+        .debug_selector(move || format!("resources-pid-{pid}"))
+        .tooltip(crate::theme::tooltip(format!("PID {pid}")))
         .flex()
         .flex_wrap()
         .justify_between()
@@ -549,7 +572,7 @@ fn process_row(proc: &Process, title: Option<&str>, theme: Theme) -> Div {
                 }))
                 .child(div().text_color(rgb(theme.fg[1])).child(name)),
         )
-        .child(usage_text(proc.usage, true))
+        .when(show_usage, |row| row.child(usage_text(proc.usage, true)))
 }
 
 fn usage_text(usage: Usage, detail: bool) -> String {
@@ -628,6 +651,7 @@ fn charts(
     rows: &VecDeque<Reading>,
     now: Instant,
     select: fn(&Reading) -> Usage,
+    total_memory: Option<u64>,
     theme: Theme,
 ) -> Option<Div> {
     let cards: Vec<_> = METRICS
@@ -646,7 +670,7 @@ fn charts(
             series
                 .iter()
                 .any(|(_, value)| value.is_some())
-                .then(|| chart(metric, series, theme))
+                .then(|| chart(metric, series, total_memory, theme))
         })
         .collect();
     if cards.is_empty() {
@@ -666,12 +690,21 @@ fn charts(
     Some(grid)
 }
 
-fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
-    let top = series
-        .iter()
-        .filter_map(|(_, value)| *value)
-        .fold(metric.axis_min, f64::max);
-    let latest = series.last().and_then(|(_, value)| *value);
+fn chart(
+    metric: Metric,
+    series: Vec<(f32, Option<f64>)>,
+    total_memory: Option<u64>,
+    theme: Theme,
+) -> Div {
+    let memory_top = total_memory
+        .filter(|_| metric.label == "メモリ")
+        .map(|bytes| bytes as f64);
+    let top = memory_top.unwrap_or_else(|| {
+        series
+            .iter()
+            .filter_map(|(_, value)| *value)
+            .fold(metric.axis_min, f64::max)
+    });
     div()
         .flex_1()
         .min_w_0()
@@ -680,18 +713,7 @@ fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
         .gap_1()
         .text_size(TEXT_MICRO)
         .debug_selector(move || format!("resources-chart-{}", metric.label))
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .gap_1()
-                .child(metric.label)
-                .children(latest.map(|value| {
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child((metric.format)(value))
-                })),
-        )
+        .child(ui::section_heading(metric.label, theme))
         .child(
             div()
                 .flex()
@@ -702,6 +724,10 @@ fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
                         .flex()
                         .flex_col()
                         .justify_between()
+                        .w(crate::theme::SP_12)
+                        .flex_shrink_0()
+                        .text_right()
+                        .font_family(crate::theme::font_mono())
                         .text_color(rgb(theme.fg[1]))
                         .child((metric.format)(top))
                         .child((metric.format)(0.)),
@@ -731,7 +757,7 @@ fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
                                         let y_pos = bounds.top()
                                             + px(1.)
                                             + (bounds.size.height - px(2.))
-                                                * (1. - (value / top) as f32);
+                                                * (1. - (value / top).clamp(0., 1.) as f32);
                                         let p = point(x_pos, y_pos);
                                         if previous.is_some_and(|last| {
                                             x - last
@@ -746,13 +772,13 @@ fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
                                                     p - point(px(1.), px(1.)),
                                                     size(px(2.), px(2.)),
                                                 ),
-                                                rgb(theme.accent),
+                                                rgb(theme.fg[1]),
                                             ));
                                         }
                                         previous = Some(x);
                                     }
                                     if let Ok(path) = path.build() {
-                                        window.paint_path(path, rgb(theme.accent));
+                                        window.paint_path(path, rgb(theme.fg[1]));
                                     }
                                 },
                             )
@@ -814,6 +840,7 @@ mod tests {
                 at,
                 distro: None,
                 used_memory: None,
+                total_memory: Some(16 * 1024 * 1024 * 1024),
                 processes: vec![
                     Process {
                         pid: 412,
@@ -862,6 +889,7 @@ mod tests {
                 at,
                 distro: Some("Ubuntu".into()),
                 used_memory: Some(3 * 1024 * 1024 * 1024),
+                total_memory: Some(8 * 1024 * 1024 * 1024),
                 processes: vec![Process {
                     pid: 416,
                     name: "codex".into(),
@@ -893,9 +921,7 @@ mod tests {
             draw(cx);
         };
         draw(cx);
-        assert!(cx
-            .debug_bounds("resources-text-CPU 3% · 420 MiB · GPU 4%")
-            .is_some());
+        assert!(cx.debug_bounds("resources-text-CPU 3%").is_some());
         assert!(cx.debug_bounds("resources-hover").is_none());
 
         let footer = cx.debug_bounds("sidebar-footer").unwrap();

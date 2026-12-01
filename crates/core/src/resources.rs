@@ -71,6 +71,7 @@ pub struct Domain {
     pub distro: Option<String>,
     pub at: Instant,
     pub used_memory: Option<u64>,
+    pub total_memory: Option<u64>,
     pub processes: Vec<Process>,
 }
 
@@ -117,6 +118,7 @@ impl Sampler {
                     distro: None,
                     at,
                     used_memory: None,
+                    total_memory: None,
                     processes: Vec::new(),
                 },
                 guests: Vec::new(),
