@@ -844,6 +844,8 @@ pub fn cli_args(params: &StartParams) -> Vec<String> {
         "--include-hook-events".into(),
         "--permission-prompt-tool".into(),
         "stdio".into(),
+        // 起動後に bypassPermissions へ切り替えられるようにしておく（既定のモードは変えない）。
+        "--allow-dangerously-skip-permissions".into(),
     ];
     args.extend(params.additional_folders.iter().flat_map(|dir| ["--add-dir".into(), dir.clone()]));
     if let Some(mode) = permission_flag(&params.permission_mode) {
@@ -2444,6 +2446,7 @@ mod tests {
         "--include-hook-events".into(),
             "--permission-prompt-tool".into(),
             "stdio".into(),
+            "--allow-dangerously-skip-permissions".into(),
         ]));
         assert!(!base.contains(&"--permission-mode".into()));
         assert!(!base.contains(&"--resume".into()));
