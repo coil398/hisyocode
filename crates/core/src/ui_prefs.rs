@@ -212,6 +212,8 @@ pub struct UiPrefs {
     /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
     #[serde(default = "claude_auto_compact_by_default")]
     pub claude_auto_compact: bool,
+    #[serde(default = "composer_wysiwyg_by_default")]
+    pub composer_wysiwyg: bool,
     #[serde(default)]
     pub mcp: crate::mcp_selection::Preferences,
     /// 最後に開いた設定のカテゴリ。
@@ -247,6 +249,7 @@ impl Default for UiPrefs {
             shift_enter_sends: false,
             cache_compact: CacheCompactPrefs::default(),
             claude_auto_compact: claude_auto_compact_by_default(),
+            composer_wysiwyg: composer_wysiwyg_by_default(),
             mcp: crate::mcp_selection::Preferences::default(),
             settings_page: String::new(),
             usage_tab: UsageTab::default(),
@@ -285,6 +288,8 @@ fn show_working_by_default() -> bool { true }
 fn show_resources_by_default() -> bool { true }
 
 fn claude_auto_compact_by_default() -> bool { true }
+
+fn composer_wysiwyg_by_default() -> bool { true }
 
 fn storage_cleanup_enabled() -> bool { true }
 
@@ -455,6 +460,20 @@ mod tests {
         save(&home, &prefs).unwrap();
         assert!(!load(&home).show_resources);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn composer_wysiwyg_defaults_on_and_round_trips() {
+        let home = tmp();
+        assert!(load(&home).composer_wysiwyg);
+        fs::create_dir_all(path(&home).parent().unwrap()).unwrap();
+        fs::write(path(&home), "{}").unwrap();
+        let mut prefs = load(&home);
+        assert!(prefs.composer_wysiwyg);
+        prefs.composer_wysiwyg = false;
+        save(&home, &prefs).unwrap();
+        assert!(!load(&home).composer_wysiwyg);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

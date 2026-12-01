@@ -19,6 +19,7 @@ pub struct Toast {
     pub message: String,
     pub expires_at: u64,
     pub revision: u64,
+    pub(crate) undoable: bool,
     paused_at: Option<u64>,
 }
 
@@ -151,6 +152,7 @@ impl Sidebar {
                 message: "スレッド情報を読めない".into(),
                 expires_at: now_ms.saturating_add(TOAST_MS),
                 revision: 0,
+                undoable: false,
                 paused_at: None,
             }),
             toast_revision: 0,
@@ -478,6 +480,17 @@ impl Sidebar {
             .filter(|toast| toast.paused_at.is_some() || self.now_ms < toast.expires_at)
     }
 
+    pub(crate) fn show_toast(&mut self, message: &str, undoable: bool) {
+        self.toast_revision = self.toast_revision.wrapping_add(1);
+        self.toast = Some(Toast {
+            message: message.to_owned(),
+            expires_at: self.now_ms.saturating_add(TOAST_MS),
+            revision: self.toast_revision,
+            undoable,
+            paused_at: None,
+        });
+    }
+
     pub fn set_toast_hovered(&mut self, revision: u64, hovered: bool) {
         self.sync_clock();
         let Some(toast) = self.toast.as_mut().filter(|toast| toast.revision == revision) else { return };
@@ -544,13 +557,7 @@ impl Sidebar {
         }
         self.persist_or_enqueue(Some(&undos), ops);
         self.last_undos = undos;
-        self.toast_revision = self.toast_revision.wrapping_add(1);
-        self.toast = Some(Toast {
-            message: message.to_owned(),
-            expires_at: self.now_ms.saturating_add(TOAST_MS),
-            revision: self.toast_revision,
-            paused_at: None,
-        });
+        self.show_toast(message, true);
     }
 
     fn persist_undos(&mut self, undos: Vec<Undo>, ops: Vec<PendingOp>) {

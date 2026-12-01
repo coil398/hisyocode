@@ -152,6 +152,7 @@ impl RootView {
             "composer.citePreview" => self.cite_preview(),
             "composer.toggleSteer" => self.toggle_steer(),
             "composer.toggleAutoCompact" => self.toggle_claude_auto_compact(),
+            "composer.toggleWysiwyg" => self.toggle_composer_wysiwyg(),
             "thread.resumeAtReset" => self.resume_at_reset(),
             "diff.turn" => self.show_turn_diff(),
             "git.compare" => self.show_branch_compare(),
@@ -464,6 +465,20 @@ impl RootView {
         } else {
             "Claude の自動圧縮をオフ。次の送信から"
         });
+        Ok(())
+    }
+
+    fn toggle_composer_wysiwyg(&mut self) -> Result<(), String> {
+        self.fill.prefs.composer_wysiwyg = !self.fill.prefs.composer_wysiwyg;
+        self.restore_composer_popup_selection();
+        self.save_ui_preferences()?;
+        let message = if self.fill.prefs.composer_wysiwyg {
+            "入力欄の書式表示をオンにしました"
+        } else {
+            "入力欄の書式表示をオフにしました"
+        };
+        self.sidebar.sync_clock();
+        self.sidebar.show_toast(message, false);
         Ok(())
     }
 

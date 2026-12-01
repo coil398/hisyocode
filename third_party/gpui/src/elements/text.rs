@@ -8,7 +8,7 @@ use crate::{
 use anyhow::Context as _;
 use smallvec::SmallVec;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     mem,
     ops::Range,
     rc::Rc,
@@ -572,6 +572,17 @@ impl TextLayout {
         }
 
         None
+    }
+
+    /// The measured lines in source order.
+    pub fn wrapped_lines(&self) -> Ref<'_, [WrappedLine]> {
+        Ref::map(self.0.borrow(), |state| {
+            state
+                .as_ref()
+                .expect("measurement has not been performed")
+                .lines
+                .as_slice()
+        })
     }
 
     /// The bounds of this layout.

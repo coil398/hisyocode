@@ -30,7 +30,7 @@ fn valid(name: &str) -> bool {
 pub struct AccountHome {
     host: PathBuf,
     linux: Option<String>,
-    /// The normal Claude folder, when account folders can link to it.
+    /// The normal Claude folder as seen by the CLI location.
     claude: Option<PathBuf>,
 }
 
@@ -71,7 +71,10 @@ impl AccountHome {
         Ok(Self {
             host: base.as_seen_by_host,
             linux: Some(base.as_seen_by_location),
-            claude: None,
+            claude: Some(PathBuf::from(format!(
+                "{}/.claude",
+                wsl_home.trim_end_matches('/')
+            ))),
         })
     }
 
@@ -235,9 +238,6 @@ impl ProfilePaths {
         match provider {
             "codex" => spec.env.push(("CODEX_HOME".into(), self.cli.clone())),
             "claude" => {
-                if let Some(shared) = &self.shared {
-                    link_shared_claude(&self.host, shared);
-                }
                 spec.env
                     .push(("CLAUDE_CONFIG_DIR".into(), self.cli.clone()));
                 spec.env.push((
@@ -250,15 +250,74 @@ impl ProfilePaths {
                     for key in crate::agent::claude::PROFILE_ENV_REMOVE {
                         args.extend(["-u".into(), (*key).into()]);
                     }
+                    if let Some(shared) = &self.shared {
+                        // Create Linux symlinks in the distro, outside the UNC view.
+                        args.extend([
+                            "sh".into(),
+                            "-c".into(),
+                            WSL_LINK_SHARED_CLAUDE.into(),
+                            "hisyocode-claude".into(),
+                            shared.to_string_lossy().into_owned(),
+                            self.cli.clone(),
+                            CLAUDE_SHARED.join(" "),
+                        ]);
+                    }
                     args.push(std::mem::replace(&mut spec.program, "env".into()));
                     args.append(&mut spec.args);
                     spec.args = args;
+                } else if let Some(shared) = &self.shared {
+                    link_shared_claude(&self.host, shared);
                 }
             }
             _ => unreachable!("profile provider"),
         }
     }
 }
+
+const WSL_LINK_SHARED_CLAUDE: &str = r#"
+shared=$1
+account=$2
+for name in $3; do
+    source=$shared/$name
+    link=$account/$name
+    [ -e "$source" ] && [ ! -L "$link" ] || continue
+    if [ -e "$link" ]; then
+        aside=$link.own
+        [ ! -e "$aside" ] && [ ! -L "$aside" ] || continue
+        if [ "$name" = projects ] && [ -d "$link" ]; then
+            find "$link" -type f -exec sh -c '
+                from=$1
+                to=$2
+                shift 2
+                for file do
+                    target=$to/${file#"$from"/}
+                    if [ "${file##*/}" = MEMORY.md ] && [ -f "$target" ]; then
+                        while IFS= read -r line || [ -n "$line" ]; do
+                            case "$line" in *[![:space:]]*) ;; *) continue ;; esac
+                            if grep -qxF -- "$line" "$target"; then
+                                continue
+                            else
+                                [ "$?" -eq 1 ] || exit 1
+                            fi
+                            last_byte=$(tail -c 1 -- "$target") || exit 1
+                            if [ -n "$last_byte" ]; then
+                                printf "\n" >> "$target" || exit 1
+                            fi
+                            printf "%s\n" "$line" >> "$target" || exit 1
+                        done < "$file" || exit 1
+                    elif [ ! -e "$target" ] || [ "$file" -nt "$target" ]; then
+                        mkdir -p -- "${target%/*}" && cp -T -- "$file" "$target" || exit 1
+                    fi
+                done
+            ' hisyocode-projects "$link" "$source" {} + || continue
+        fi
+        mv -nT -- "$link" "$aside" || continue
+    fi
+    ln -sT -- "$source" "$link"
+done
+shift 3
+exec "$@"
+"#;
 
 /// Points the account folder at the normal Claude folder's settings and
 /// history. What the account had of its own is moved to `<name>.own`; its
@@ -481,10 +540,166 @@ mod tests {
             assert!(launch.args.contains(&format!("{key}={linux}")));
             assert!(launch.args.ends_with(&[provider.into(), "start".into()]));
             if provider == "claude" {
-                assert!(launch
+                let wrapper = launch
                     .args
                     .windows(2)
+                    .position(|args| args == ["sh", "-c"])
+                    .unwrap();
+                assert!(launch.args[..wrapper]
+                    .windows(2)
                     .any(|args| args == ["-u", "ANTHROPIC_API_KEY"]));
+                assert_eq!(
+                    &launch.args[wrapper + 2..launch.args.len() - 2],
+                    [
+                        WSL_LINK_SHARED_CLAUDE,
+                        "hisyocode-claude",
+                        "/home/test user/.claude",
+                        &linux,
+                        &CLAUDE_SHARED.join(" "),
+                    ],
+                );
+            } else {
+                assert_eq!(
+                    &launch.args[8..],
+                    [
+                        "env".into(),
+                        format!("{key}={linux}"),
+                        provider.into(),
+                        "start".into()
+                    ],
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_claude_shares_settings_and_projects_but_keeps_sign_in() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wsl_home = dir.path().join("test user");
+        let location = Location::Wsl {
+            distro: "Ubuntu".into(),
+        };
+        let home = AccountHome::wsl(dir.path(), &location, wsl_home.to_str().unwrap()).unwrap();
+        let profile = home.profile("claude", "work").unwrap();
+        let account = Path::new(profile.cli_path());
+        let shared = wsl_home.join(".claude");
+        let account_project = account.join("projects/-work app");
+        let shared_project = shared.join("projects/-work app");
+        fs::create_dir_all(account_project.join("memory")).unwrap();
+        fs::create_dir_all(shared_project.join("memory")).unwrap();
+        fs::create_dir(shared.join("hooks")).unwrap();
+        fs::create_dir(shared.join("skills")).unwrap();
+        symlink("missing-skills", account.join("skills")).unwrap();
+        for (path, contents) in [
+            (shared.join("settings.json"), "shared settings"),
+            (account.join("settings.json"), "account settings"),
+            (shared.join("keybindings.json"), "shared keys"),
+            (account.join("keybindings.json"), "account keys"),
+            (account.join("keybindings.json.own"), "existing backup"),
+            (shared.join(".credentials.json"), "shared sign-in"),
+            (account.join(".credentials.json"), "account sign-in"),
+            (shared_project.join("memory/MEMORY.md"), "- [A](a.md)"),
+            (
+                account_project.join("memory/MEMORY.md"),
+                "- [A](a.md)\n \n- [B](b.md)",
+            ),
+            (account_project.join("new.jsonl"), "new transcript"),
+            (account_project.join("replace.jsonl"), "newer transcript"),
+            (shared_project.join("replace.jsonl"), "old transcript"),
+            (account_project.join("keep.jsonl"), "old transcript"),
+            (shared_project.join("keep.jsonl"), "newer shared transcript"),
+        ] {
+            fs::write(path, contents).unwrap();
+        }
+        for path in [
+            shared_project.join("replace.jsonl"),
+            account_project.join("keep.jsonl"),
+        ] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+
+        let mut spec = CommandSpec {
+            program: "sh".into(),
+            args: [
+                "-c",
+                r#"[ -z "${ANTHROPIC_API_KEY+x}" ] || exit 1; printf '%s\0' "$CLAUDE_CONFIG_DIR" "$@""#,
+                "test-claude",
+                "argument with 'quotes' and $sign",
+                "",
+            ].into_iter().map(str::to_owned).collect(),
+            cwd: None,
+            env: vec![],
+        };
+        profile.configure("claude", &location, &mut spec);
+        for _ in 0..2 {
+            let output = std::process::Command::new(&spec.program)
+                .args(&spec.args)
+                .envs(spec.env.iter().cloned())
+                .env("ANTHROPIC_API_KEY", "inherited")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "{}\0argument with 'quotes' and $sign\0\0",
+                    account.display()
+                )
+                .as_bytes()
+            );
+            for name in ["settings.json", "hooks", "projects"] {
+                assert_eq!(
+                    fs::read_link(account.join(name)).unwrap(),
+                    shared.join(name)
+                );
+            }
+            assert_eq!(
+                fs::read_link(account.join("skills")).unwrap(),
+                Path::new("missing-skills")
+            );
+            assert!(!account.join("CLAUDE.md").exists());
+            for (path, contents) in [
+                (account.join("settings.json.own"), "account settings"),
+                (account.join("keybindings.json"), "account keys"),
+                (account.join("keybindings.json.own"), "existing backup"),
+                (shared.join(".credentials.json"), "shared sign-in"),
+                (account.join(".credentials.json"), "account sign-in"),
+                (shared_project.join("new.jsonl"), "new transcript"),
+                (shared_project.join("replace.jsonl"), "newer transcript"),
+                (shared_project.join("keep.jsonl"), "newer shared transcript"),
+                (
+                    account.join("projects.own/-work app/keep.jsonl"),
+                    "old transcript",
+                ),
+                (
+                    shared_project.join("memory/MEMORY.md"),
+                    "- [A](a.md)\n- [B](b.md)\n",
+                ),
+            ] {
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    contents,
+                    "{}",
+                    path.display()
+                );
             }
         }
     }

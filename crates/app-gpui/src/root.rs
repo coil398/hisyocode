@@ -221,7 +221,7 @@ use file_preview::{FileTabScope, FileTabs};
 
 #[path = "text_input.rs"]
 mod text_input;
-pub(crate) use text_input::{InputField, TextInput, SelectableSpan, SelectableText, TextRegion, input_field, plugin_url_field, settings_filter_field, terminal_input_field};
+pub(crate) use text_input::{InputField, TextInput, SelectableSpan, SelectableText, TextRegion, composer_input_field, input_field, plugin_url_field, settings_filter_field, terminal_input_field};
 
 #[derive(Clone, PartialEq, Eq)]
 struct ClaudeCommandSource {
@@ -8023,7 +8023,7 @@ impl RootView {
                     }))
                     .debug_selector(|| "undo-toast".into())
                     .child(SharedString::from(toast.message.clone()))
-                    .when(!self.sidebar.last_undos.is_empty(), |body| {
+                    .when(toast.undoable && !self.sidebar.last_undos.is_empty(), |body| {
                         body.child(command_button(cx, "thread.undo", "取り消す", theme))
                     });
                 parent.child(div().w_full().flex().justify_center().py_1().child(
@@ -10754,11 +10754,18 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear());
-        let chip = cx.debug_bounds("composer-model").unwrap();
+        let chip = cx.debug_bounds("composer-approval").unwrap();
         let composer = cx.debug_bounds("composer").unwrap();
         let popup = cx.debug_bounds("model-picker-popup").unwrap();
-        // モデル名の長さで左端が動いても、パネルは動かない右端にそろう。
+        // モデル名や承認方法の幅が変わっても、パネルは承認方法の右端にそろう。
         assert!((popup.right() - chip.right()).abs() < px(1.), "{popup:?} {chip:?}");
+        view.update(cx, |root, cx| {
+            let _ = root.dispatch("composer.cyclePermission");
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let moved = cx.debug_bounds("model-picker-popup").unwrap();
+        assert!((moved.right() - popup.right()).abs() < px(1.), "{moved:?} {popup:?}");
         assert!((composer.top() - popup.bottom() - crate::theme::SP_1_5).abs() <= px(1.), "{popup:?} {composer:?}");
 
         let place = cx.debug_bounds("model-picker-place").unwrap();

@@ -280,6 +280,7 @@ impl RootView {
                             Icon::ListOrdered, false),
                         (self.claude_auto_compact_available(), "composer.toggleAutoCompact",
                             "Claude の自動圧縮", Icon::Minimize2, self.fill.prefs.claude_auto_compact),
+                        (true, "composer.toggleWysiwyg", "書式を表示", Icon::Eye, self.fill.prefs.composer_wysiwyg),
                         (hisyocode_core::voice_input::command().is_some(), "voice.start", "音声入力を開始", Icon::MessageSquare, false),
                     ];
                     trigger.child(self.composer_popover(
@@ -304,8 +305,11 @@ impl RootView {
             .child(
                 div()
                     .relative()
+                    .flex()
+                    .items_center()
                     .min_w_0()
                     .flex_shrink()
+                    .gap(SP_1)
                     .child(
                         crate::ui::button_shell("composer-model", ButtonVariant::Ghost, false, true, theme)
                         .h(CONTROL_SM_H).px(SP_2)
@@ -346,33 +350,33 @@ impl RootView {
                             },
                         )),
                     )
+                    .when(
+                        matches!(
+                            permission_display,
+                            PermissionDisplay::Label | PermissionDisplay::Icon
+                        ),
+                        |group| {
+                            group.child(self.render_permission_trigger(
+                                permission_display == PermissionDisplay::Label,
+                                ComposerMenu::Approval,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(permission_display == PermissionDisplay::Overflow, |group| {
+                        group.child(self.render_permission_trigger(false, ComposerMenu::Overflow, cx))
+                    })
                     .when(self.composer_menu == Some(ComposerMenu::Model), |trigger| {
                         if self.picker.location_open {
                             return trigger.child(self.composer_popover(Corner::BottomRight, self.location_panel(cx)));
                         }
-                        // チップの左端はモデル名の長さで動くので、位置の変わらない右端に合わせて開く。
+                        // モデル名や承認方法の幅で動かない右端に合わせて開く。
                         trigger.child(self.composer_popover(
                             Corner::BottomRight,
                             self.render_model_picker(window.viewport_size().width - SP_2 * 2., cx),
                         ))
                     }),
             )
-            .when(
-                matches!(
-                    permission_display,
-                    PermissionDisplay::Label | PermissionDisplay::Icon
-                ),
-                |bar| {
-                    bar.child(self.render_permission_trigger(
-                        permission_display == PermissionDisplay::Label,
-                        ComposerMenu::Approval,
-                        cx,
-                    ))
-                },
-            )
-            .when(permission_display == PermissionDisplay::Overflow, |bar| {
-                bar.child(self.render_permission_trigger(false, ComposerMenu::Overflow, cx))
-            })
             .when(self.composer_remote().is_none(), |bar| {
                 let mode = self.composer.send_mode_label();
                 let queue = self.composer.send_mode == "queue";

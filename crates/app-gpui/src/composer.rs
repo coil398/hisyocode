@@ -415,6 +415,7 @@ impl Composer {
         width: gpui::Pixels,
         focused: bool,
         images_supported: bool,
+        wysiwyg: bool,
         window: &gpui::Window,
         cx: &mut gpui::Context<crate::root::RootView>,
     ) -> impl IntoElement {
@@ -492,7 +493,7 @@ impl Composer {
                     .px(crate::theme::SP_3)
                     .when(self.attachments.is_empty(), |field| field.pt(crate::theme::SP_3))
                     .whitespace_normal()
-                    .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "指示を入力", cx)
+                    .child(crate::root::composer_input_field(input, &self.draft, wysiwyg, cx)
                         .max_h(input_height)),
                 crate::theme::MOTION_FAST,
             ))
