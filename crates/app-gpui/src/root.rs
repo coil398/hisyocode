@@ -90,33 +90,61 @@ enum QueueDelivery {
     Ready,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueueSendAction {
+    Send,
+    Wait,
+    Steer,
+    Interrupt,
+}
+
+impl QueueSendAction {
+    fn for_busy(supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId) -> Result<Self, &'static str> {
+        match supervisor.thread_capabilities(thread) {
+            Some(caps) if caps.steer => Ok(Self::Steer),
+            Some(caps) if caps.interrupt => Ok(Self::Interrupt),
+            _ => Err("このスレッドはアプリから操作できない"),
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Send => "今すぐ送る",
+            Self::Wait => "送信を予約",
+            Self::Steer => "作業中に送る",
+            Self::Interrupt => "中断して送る",
+        }
+    }
+
+    fn acts_on_running_turn(self) -> bool {
+        matches!(self, Self::Steer | Self::Interrupt)
+    }
+}
+
 fn queue_thread_busy(status: SessionStatus) -> bool {
     matches!(status, SessionStatus::Running | SessionStatus::WaitingApproval)
 }
 
 fn force_queued_prompt(
     supervisor: &hisyocode_core::agent::Supervisor, thread: &ThreadId, item: &QueueItem,
+    action: QueueSendAction,
 ) -> Result<QueueDelivery, String> {
     use hisyocode_core::agent::AgentError;
     let ready = || supervisor.status(thread).is_some_and(|status| !queue_thread_busy(status));
     if ready() {
         return Ok(QueueDelivery::Ready);
     }
-    let parts = LivePanel::prompt_parts(&item.text, &item.images);
-    match supervisor.steer_prompt(thread, &parts) {
-        Ok(()) => Ok(QueueDelivery::Steered),
-        Err(AgentError::Unsupported { op }) if op == "steer" => {
-            if ready() {
-                return Ok(QueueDelivery::Ready);
-            }
-            match supervisor.interrupt(thread) {
-                Ok(()) => Ok(QueueDelivery::Interrupted),
-                Err(AgentError::NotRunning) if ready() => Ok(QueueDelivery::Ready),
-                Err(error) => Err(error.to_string()),
-            }
+    let delivery = match action {
+        QueueSendAction::Steer => {
+            let parts = LivePanel::prompt_parts(&item.text, &item.images);
+            supervisor.steer_prompt(thread, &parts).map(|()| QueueDelivery::Steered)
         }
+        QueueSendAction::Interrupt => supervisor.interrupt(thread).map(|()| QueueDelivery::Interrupted),
+        QueueSendAction::Send | QueueSendAction::Wait => return Ok(QueueDelivery::Ready),
+    };
+    match delivery {
         Err(AgentError::NotRunning) if ready() => Ok(QueueDelivery::Ready),
-        Err(error) => Err(error.to_string()),
+        result => result.map_err(|error| error.to_string()),
     }
 }
 
@@ -1089,6 +1117,12 @@ impl RootView {
     }
 
     pub fn dispatch(&mut self, command: &str) -> Result<(), String> {
+        self.dispatch_with_queue_action(command, None)
+    }
+
+    fn dispatch_with_queue_action(
+        &mut self, command: &str, shown: Option<QueueSendAction>,
+    ) -> Result<(), String> {
         let editing_queue = self.queue_editing.is_some();
         let sends_prompt = matches!(command, "composer.send" | "composer.sendAndNew")
             || (command == "confirm" && self.pending_confirm.is_none() && !self.palette.open);
@@ -1135,7 +1169,10 @@ impl RootView {
             self.last_error = None;
             self.live.last_error = None;
         }
-        let result = self.dispatch_inner(command);
+        let result = match command {
+            "queue.sendNow" => self.queue_send_now(shown),
+            _ => self.dispatch_inner(command),
+        };
         match &result {
             Ok(()) => {
                 self.last_error = None;
@@ -1369,7 +1406,6 @@ impl RootView {
             "thread.copyRef" => self.copy_thread_ref(),
             "queue.hold" => self.queue_hold(true),
             "queue.resume" => self.queue_hold(false),
-            "queue.sendNow" => self.queue_send_now(),
             "queue.remove" => self.queue_remove(),
             "queue.moveUp" => self.queue_move(-1),
             "queue.moveDown" => self.queue_move(1),
@@ -2578,14 +2614,18 @@ impl RootView {
             .map_or(&[], |queue| queue.items.as_slice())
     }
 
-    fn selected_queue_id(&self) -> Result<String, String> {
+    fn selected_queue_item(&self) -> Result<&QueueItem, &'static str> {
         let items = self.queue_items();
         let item = self.queue_selected.as_ref().and_then(|id| items.iter().find(|item| &item.id == id))
             .or_else(|| items.first()).ok_or("キューが空")?;
         if self.refresh.queue_sending_id() == Some(item.id.as_str()) {
-            return Err("送信中".into());
+            return Err("送信中");
         }
-        Ok(item.id.clone())
+        Ok(item)
+    }
+
+    fn selected_queue_id(&self) -> Result<String, String> {
+        Ok(self.selected_queue_item()?.id.clone())
     }
 
     fn queue_hold(&mut self, held: bool) -> Result<(), String> {
@@ -2682,38 +2722,56 @@ impl RootView {
         Ok(())
     }
 
-    fn queue_send_now(&mut self) -> Result<(), String> {
+    fn queue_send_plan(&self, item: &QueueItem) -> Result<(QueueSendAction, Option<ThreadId>), &'static str> {
+        let key = &item.thread;
+        let waiting = self.thread_send_pending(key) || self.refresh.reconnecting.contains_key(key)
+            || self.fresh_launch_waiting(key);
+        if waiting {
+            return Ok((QueueSendAction::Wait, None));
+        }
+        if !self.is_selected_busy() {
+            return Ok((QueueSendAction::Send, None));
+        }
+        let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できない")?;
+        if item.text.starts_with('/') {
+            return Err("作業中はこの操作をすぐ送れない");
+        }
+        let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+        let action = QueueSendAction::for_busy(&supervisor, &thread)?;
+        Ok((action, Some(thread)))
+    }
+
+    fn queue_send_now(&mut self, shown: Option<QueueSendAction>) -> Result<(), String> {
         let _span = ui_diagnostics::span("queue.send_now");
-        let id = self.selected_queue_id()?;
-        let key = self.queue_key().ok_or_else(|| "未選択".to_string())?;
+        let selected = self.selected_queue_item()?;
+        let plan = self.queue_send_plan(selected);
+        if let Some(shown) = shown {
+            let (action, _) = plan.as_ref().map_err(|error| *error)?;
+            if action.acts_on_running_turn() && *action != shown {
+                return Err("作業の状態が変わった。もう一度押して".into());
+            }
+        }
+        let (id, key) = (selected.id.clone(), selected.thread.clone());
         self.queue.send_now(&id).map_err(|err| err.to_string())?;
         self.queue_selected = Some(id.clone());
-        let item = self.queue_items().first().cloned().ok_or("キューが空")?;
-        let waiting = self.thread_send_pending(&key) || self.refresh.reconnecting.contains_key(&key)
-            || self.fresh_launch_waiting(&key);
-        let busy = !waiting && self.is_selected_busy();
         let result = (|| {
-            let thread = if busy {
-                let thread = self.selected_owned_thread().ok_or("このスレッドはアプリから操作できない")?;
-                if item.text.starts_with('/') {
-                    return Err("作業中はこの操作をすぐ送れない".into());
-                }
-                Some(thread)
-            } else {
-                None
-            };
+            let (action, thread) = plan?;
             if self.queue_editing.as_ref().is_some_and(|edit| edit.key == key) {
                 self.cancel_queue_edit();
             }
             if self.desktop_services {
+                if !action.acts_on_running_turn() {
+                    self.queue.defer_send_now(&id);
+                }
                 if self.queue_is_held() {
                     self.queue_send_now_held.insert(key.clone(), id.clone());
                 }
                 return self.try_start_queue_send(&key).map(|_| ());
             }
             if let Some(thread) = thread {
+                let item = self.queue_items().first().cloned().ok_or("キューが空")?;
                 let supervisor = self.live.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
-                let delivered = force_queued_prompt(&supervisor, &thread, &item);
+                let delivered = force_queued_prompt(&supervisor, &thread, &item, action);
                 if matches!(delivered, Ok(QueueDelivery::Steered)) {
                     self.show_pending_prompt(&key, &item.text, &item.images);
                 }
@@ -2934,6 +2992,7 @@ impl RootView {
             self.palette_scroll.set_offset(gpui::point(px(0.), px(0.)));
             return Ok(());
         }
+        let queue_send_action = self.palette.queue_send_action;
         self.palette.close();
         if matches!(command.as_str(), "settings.open" | "usage.open") {
             return self.dispatch_inner(&command);
@@ -2947,6 +3006,9 @@ impl RootView {
         }
         if command == "thread.select" {
             return Ok(());
+        }
+        if command == "queue.sendNow" {
+            return self.queue_send_now(queue_send_action);
         }
         self.dispatch_inner(&command)
     }
@@ -6613,8 +6675,13 @@ impl RootView {
                 lines.push(format!("自動圧縮 {threshold} トークン"));
             }
         }
-        if let Some(cost) = breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total)) {
-            lines.push(format!("スレッドの費用 {cost}"));
+        if let Some(totals) = breakdown.as_ref().map(|usage| &usage.total) {
+            if let Some(cost) = Self::thread_cost_label(totals) {
+                lines.push(totals.tier_note().map_or_else(
+                    || format!("スレッドの費用 {cost}"),
+                    |note| format!("スレッドの費用 {cost}（{note}）"),
+                ));
+            }
         }
         let tokens = session_list::token_usage_text(breakdown.as_ref().filter(|usage| !usage.models.is_empty())
             .map_or(&session.usage, |usage| &usage.total.tokens));
@@ -8171,6 +8238,9 @@ impl Render for RootView {
             .child(self.render_sidebar_context(window, cx))
             .child(self.render_confirm(cx))
             .when(self.palette.open, |parent| {
+                self.palette.queue_send_action = Some(self.selected_queue_item().ok()
+                    .and_then(|item| self.queue_send_plan(item).ok())
+                    .map_or(QueueSendAction::Send, |(action, _)| action));
                 parent.child(
                     div()
                         .id("palette-layer")
@@ -8794,7 +8864,7 @@ mod tests {
             row.usage.output = 320;
             row.turns[0].reported_usage.push(ReportedUsage {
                 request: None, model: "Opus".into(), usage: row.usage.clone(),
-                cost_usd: "0.44".parse().unwrap(),
+                cost_usd: Some("0.44".parse().unwrap()), service_tier: None,
             });
             let mut root = RootView::with_sessions(vec![row]);
             root.list.select(0);
@@ -8843,12 +8913,12 @@ mod tests {
             let mut row = session("thread-cost", "使用量", TurnStatus::Completed);
             row.turns[0].reported_usage = vec![
                 ReportedUsage {
-                    request: None, model: "Opus".into(), cost_usd: "0.44".parse().unwrap(),
+                    request: None, model: "Opus".into(), cost_usd: Some("0.44".parse().unwrap()), service_tier: None,
                     usage: TokenUsage { input: 3_000, output: 220, cached_input: 70_000,
                         cache_write: 500, ..Default::default() },
                 },
                 ReportedUsage {
-                    request: None, model: "Sonnet".into(), cost_usd: "0.13".parse().unwrap(),
+                    request: None, model: "Sonnet".into(), cost_usd: Some("0.13".parse().unwrap()), service_tier: None,
                     usage: TokenUsage { input: 280, output: 300, ..Default::default() },
                 },
             ];
@@ -12489,12 +12559,12 @@ mod tests {
     }
 
     #[test]
-    fn queue_send_now_steers_or_waits_for_interrupt_before_flushing() {
+    fn queue_send_now_matches_the_displayed_action() {
         use hisyocode_core::agent::{AgentEvent, FakeRule, FakeScript, SessionStatus, StartParams, TurnOutcome};
         use std::sync::{Arc, mpsc};
         use std::time::Duration;
 
-        for can_steer in [true, false] {
+        for (can_steer, attach_image) in [(true, false), (false, false), (true, true)] {
             let mut script = FakeScript::new("native-queue");
             script.capabilities.steer = can_steer;
             script.rules.push(FakeRule {
@@ -12519,9 +12589,21 @@ mod tests {
             root.list.select(0);
             let key = root.selected_key().unwrap();
             let first = root.queue.enqueue(key.clone(), "wait in queue", 1).unwrap();
-            let selected = root.queue.enqueue(key.clone(), "change direction", 2).unwrap();
-            root.queue_selected = Some(selected.id);
-            root.dispatch("queue.sendNow").unwrap();
+            let images = if attach_image { vec!["queued.png".into()] } else { Vec::new() };
+            let selected = root.queue.enqueue_prompt(key.clone(), "change direction", images, 2).unwrap();
+            root.queue_selected = Some(selected.id.clone());
+            let (action, _) = root.queue_send_plan(root.selected_queue_item().unwrap()).unwrap();
+            assert_eq!(action.label(), if can_steer { "作業中に送る" } else { "中断して送る" });
+            let result = root.dispatch_with_queue_action("queue.sendNow", Some(action));
+            if attach_image {
+                // FakeLive advertises steering but rejects a multipart steering prompt.
+                assert_eq!(result.unwrap_err(), "この操作に未対応");
+                assert_eq!(supervisor.status(&thread), Some(SessionStatus::Running));
+                assert!(root.queue_is_held());
+                assert_eq!(root.queue.list(&key), [selected, first]);
+                continue;
+            }
+            result.unwrap();
 
             let event = loop {
                 let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();

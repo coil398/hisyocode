@@ -103,13 +103,16 @@ while True:
         if version != 1:
             err(msg, -32602, "unsupported protocol version")
             continue
+        session_capabilities = {"close": {}, "list": {}, "resume": {}}
+        if os.environ.get("ACP_ADDITIONAL_DIRECTORIES") == "1":
+            session_capabilities["additionalDirectories"] = {}
         ok(msg, {
             "protocolVersion": 1,
             "agentCapabilities": {
                 "loadSession": True,
                 "promptCapabilities": {"image": True, "embeddedContext": True},
                 "mcpCapabilities": {"http": True, "sse": False},
-                "sessionCapabilities": {"close": {}, "list": {}, "resume": {}},
+                "sessionCapabilities": session_capabilities,
             },
             "agentInfo": {"name": "mock-acp", "version": "test"},
             "authMethods": [],

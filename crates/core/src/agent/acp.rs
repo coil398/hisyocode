@@ -245,7 +245,8 @@ impl AcpAdapter {
         let spec = self.launch(&params, &cwd).map_err(|_| "spawn")?;
         let rpc = RpcClient::spawn(&spec, WireStyle::JsonRpc2).map_err(|_| "spawn")?;
         let caps = initialize(&rpc).map_err(|error| catalog_error(error, "initialize"))?;
-        let opened = open_session(&rpc, &cwd, None).map_err(|error| catalog_error(error, "model_list_response"))?;
+        let opened = rpc.request("session/new", session_open_params(&cwd), SESSION_TIMEOUT)
+            .map_err(|error| catalog_error(error, "model_list_response"))?;
         let session_id = opened_session_id(&opened, None).map_err(|_| "model_list_response")?;
         let mut config = SessionConfig::default();
         config.update(&opened);
@@ -611,15 +612,8 @@ fn can_close(caps: &Value) -> bool {
     caps.pointer("/sessionCapabilities/close").is_some_and(|value| !value.is_null())
 }
 
-fn open_session(rpc: &RpcClient, cwd: &str, resume: Option<(&str, &str)>) -> Result<Value, RpcError> {
-    let mut params = json!({ "cwd": cwd, "mcpServers": [] });
-    let method = if let Some((id, method)) = resume {
-        params["sessionId"] = json!(id);
-        method
-    } else {
-        "session/new"
-    };
-    rpc.request(method, params, SESSION_TIMEOUT)
+fn session_open_params(cwd: &str) -> Value {
+    json!({ "cwd": cwd, "mcpServers": [] })
 }
 
 fn handshake(
@@ -636,18 +630,38 @@ fn handshake(
     let images = profile.id == "grok" || caps.pointer("/promptCapabilities/image") == Some(&Value::Bool(true));
 
     let resume = params.resume_native_id.as_deref().zip(profile.resume_method);
+    let mut body = session_open_params(cwd);
+    if let Some((id, _)) = resume {
+        body["sessionId"] = json!(id);
+    }
+    if matches!(profile.id, "opencode" | "devin") && !params.additional_folders.is_empty() {
+        // ACP の additionalDirectories は対応を通知した CLI にだけ送る。
+        let supported = caps.pointer("/sessionCapabilities/additionalDirectories").is_some_and(Value::is_object);
+        dlog::kv("acp-workspace-folders", &[
+            ("provider", profile.id),
+            ("requested", &params.additional_folders.len().to_string()),
+            ("supported", &supported.to_string()),
+        ]);
+        if supported {
+            let folders = params.additional_folders.iter()
+                .map(|folder| location_cwd(folder, &params.location, HostOs::current()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| AgentError::Io { message: err.to_string() })?;
+            body["additionalDirectories"] = json!(folders);
+        }
+    }
     let opened = match resume {
-        Some((id, method)) if caps["loadSession"] == true => {
-            let body = json!({ "sessionId": id, "cwd": cwd, "mcpServers": [] });
-            match load_session(rpc, state, body) {
+        Some((_, method)) if caps["loadSession"] == true => {
+            match load_session(rpc, state, body.clone()) {
                 Err(RpcError::Remote { code: -32601, .. }) if method != "session/load" => {
-                    open_session(rpc, cwd, resume)
+                    rpc.request(method, body, SESSION_TIMEOUT)
                 }
                 result => result,
             }
         }
         Some((_, "session/load")) => return Err(AgentError::Unsupported { op: "session/load".into() }),
-        _ => open_session(rpc, cwd, resume),
+        Some((_, method)) => rpc.request(method, body, SESSION_TIMEOUT),
+        None => rpc.request("session/new", body, SESSION_TIMEOUT),
     }.map_err(map_rpc)?;
     let session_id = opened_session_id(&opened, resume.map(|(id, _)| id))?;
     rpc.bind_session(&session_id)?;
@@ -2126,7 +2140,7 @@ mod tests {
         let log = dir.path().join("rpc.jsonl");
         let rpc = RpcClient::spawn(&launch_mock(false, Some(&log)), WireStyle::JsonRpc2).unwrap();
         initialize(&rpc).unwrap();
-        let opened = open_session(&rpc, dir.path().to_str().unwrap(), None).unwrap();
+        let opened = rpc.request("session/new", session_open_params(dir.path().to_str().unwrap()), SESSION_TIMEOUT).unwrap();
         let mut config = SessionConfig::default();
         config.update(&opened);
 
@@ -2142,6 +2156,44 @@ mod tests {
         assert!(models[2].efforts.is_empty());
         let log = fs::read_to_string(log).unwrap();
         assert!(!log.contains("session/prompt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_passes_workspace_folders_only_when_advertised() {
+        use super::super::opencode;
+        for (profile, advertises, resume, expected_methods) in [
+            (opencode::profile(), true, None, &["session/new"][..]),
+            (opencode::profile(), true, Some("sess-load"), &["session/load"][..]),
+            (opencode::profile(), true, Some("sess-resume-only"), &["session/load", "session/resume"][..]),
+            (opencode::profile(), false, None, &["session/new"][..]),
+            (AcpAdapter::devin().profile, true, None, &["session/new"][..]),
+            (AcpAdapter::devin().profile, true, Some("sess-load"), &["session/load"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("wire.jsonl");
+            let cwd = dir.path().to_str().unwrap();
+            let folders = [dir.path().join("shared data"), dir.path().join("docs")];
+            let mut params = sample_start(cwd);
+            params.additional_folders = folders.iter().map(|path| path.to_str().unwrap().to_owned()).collect();
+            params.resume_native_id = resume.map(str::to_owned);
+            let mut launch = launch_mock(false, Some(&log));
+            launch.env.push(("ACP_ADDITIONAL_DIRECTORIES".into(), u8::from(advertises).to_string()));
+            let (tx, _rx) = mpsc::channel();
+            let live = start_live_for_test(launch, params, cwd.into(), profile, tx).unwrap();
+            live.stop().unwrap();
+
+            let requests: Vec<Value> = fs::read_to_string(log).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .filter(|row: &Value| matches!(row["method"].as_str(),
+                    Some("session/new" | "session/load" | "session/resume")))
+                .collect();
+            assert_eq!(requests.iter().map(|row| row["method"].as_str().unwrap()).collect::<Vec<_>>(), expected_methods);
+            let expected = advertises.then(|| json!(folders));
+            for request in requests {
+                assert_eq!(request["params"].get("additionalDirectories"), expected.as_ref());
+            }
+        }
     }
 
     #[cfg(unix)]

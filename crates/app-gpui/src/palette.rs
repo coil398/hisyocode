@@ -9,7 +9,7 @@ use hisyocode_core::session::Session;
 use hisyocode_core::threads::{MetaStore, ThreadKey};
 
 use crate::session_list::{self, display_title, RowStatus};
-use crate::root::{InputField, RootView, TextInput, input_field};
+use crate::root::{InputField, QueueSendAction, RootView, TextInput, input_field};
 use crate::theme::Theme;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,7 @@ pub struct Palette {
     pub(crate) job: Option<gpui::Task<()>>,
     pub(crate) shortcut_focus: Option<&'static str>,
     pub(crate) cancelled: Option<Arc<AtomicBool>>,
+    pub(crate) queue_send_action: Option<QueueSendAction>,
 }
 
 impl Palette {
@@ -53,6 +54,7 @@ impl Palette {
         self.shortcut_focus = None;
         self.argument = None;
         self.threads_only = false;
+        self.queue_send_action = None;
         self.edit_query(String::new());
     }
 
@@ -133,6 +135,10 @@ impl Palette {
             let selected = index == self.selected;
             let id = item.id.clone();
             let shortcut = item.command.as_deref().and_then(|id| shortcuts.get(id));
+            let label = match (item.command.as_deref(), self.queue_send_action) {
+                (Some("queue.sendNow"), Some(action)) => action.label(),
+                _ => item.label.as_str(),
+            };
             rows = rows.child(div().flex_shrink_0()
                 .when(starts_group, |section| section.child(
                     div().px_2().pt_1().pb_1().text_size(crate::theme::TEXT_MICRO)
@@ -144,7 +150,7 @@ impl Palette {
                     .text_color(rgb(if selected { theme.fg[0] } else { theme.fg[1] }))
                     .hover(|style| style.bg(rgb(theme.bg[2])).text_color(rgb(theme.fg[0]))).cursor_pointer()
                     .child(div().flex().flex_col().min_w_0().flex_1()
-                        .child(crate::theme::single_line(item.label.clone()))
+                        .child(crate::theme::single_line(label.to_owned()))
                         .when_some(item.hint.filter(|_| self.argument.is_none()), |row, hint| row.child(
                             div().text_size(crate::theme::TEXT_MICRO).text_color(rgb(theme.fg[2])).child(hint))))
                     .when_some(item.status, |row, status| row.child(session_list::status_badge(status, theme)))

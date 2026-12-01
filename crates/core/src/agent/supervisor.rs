@@ -931,6 +931,12 @@ impl Supervisor {
         self.caps(provider).ok()
     }
 
+    pub fn thread_capabilities(&self, thread_id: &ThreadId) -> Option<Capabilities> {
+        let guard = self.lock();
+        let session = find(&guard.sessions, thread_id)?;
+        self.provider_capabilities(&session.provider)
+    }
+
     fn caps(&self, provider: &ProviderId) -> Result<Capabilities, AgentError> {
         self.registered
             .iter()

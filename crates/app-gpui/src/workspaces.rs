@@ -748,7 +748,7 @@ impl RootView {
                     self.render_folder_browser("workspace-extra-browser", None, theme, cx),
                 ))
                 .when(!draft.additional_folders.is_empty(), |panel| panel.child(div().text_size(crate::theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1])).child("追加フォルダ未対応: OpenCode・Grok・Devin")))
+                    .text_color(rgb(theme.fg[1])).child("Grok は追加フォルダに未対応")))
                 .when_some(editor.error.as_ref(), |panel, error| panel.child(div().text_color(rgb(theme.danger)).child(error.clone())))
                 .child(div().flex().flex_shrink_0().items_center().gap_2().justify_end()
                     .when(id != 0, |row| row.child(control_button("workspace-remove", "削除", false, theme)

@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub(crate) const CURSOR_DESKTOP_DB: &str = "Cursor/User/globalStorage/state.vscdb";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plugin {
     pub id: String,
@@ -119,6 +121,7 @@ pub fn builtins() -> Vec<Plugin> {
             roots: vec![
                 "~/.cursor/projects".into(),
                 "~/.cursor/chats".into(),
+                CURSOR_DESKTOP_DB.into(),
             ],
             glob: None,
             enabled: true,

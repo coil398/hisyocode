@@ -870,12 +870,13 @@ pub(super) fn amount(totals: &Totals, exact: bool) -> String {
     }
 }
 
-fn cost_note(totals: &Totals) -> Option<&'static str> {
-    match (totals.estimated, totals.unpriced && totals.cost.is_some()) {
-        (true, true) => Some("概算 · 一部不明"),
-        (true, false) => Some("概算"),
-        (false, true) => Some("一部不明"),
-        (false, false) => None,
+fn cost_note(totals: &Totals) -> Option<String> {
+    let estimate = totals.tier_note().or(totals.estimated.then_some("概算"));
+    match (estimate, totals.unpriced && totals.cost.is_some()) {
+        (Some(estimate), true) => Some(format!("{estimate} · 一部不明")),
+        (Some(estimate), false) => Some(estimate.into()),
+        (None, true) => Some("一部不明".into()),
+        (None, false) => None,
     }
 }
 
@@ -1096,6 +1097,7 @@ fn trend(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_baseline()
                         .gap_1()
                         .child(
@@ -1107,9 +1109,10 @@ fn trend(
                             (label == "コスト").then(|| cost_note(total)).flatten(),
                             |line, note| {
                                 line.child(
-                                    theme::single_line(note)
+                                    div()
                                         .text_size(theme::TEXT_MICRO)
-                                        .text_color(rgb(theme.fg[1])),
+                                        .text_color(rgb(theme.fg[1]))
+                                        .child(note),
                                 )
                             },
                         ),
@@ -1365,7 +1368,8 @@ fn day_tip(day: &Day, row_height: Pixels, theme: Theme) -> Div {
                     &rows,
                     |provider, totals| {
                         if totals.cost.is_some() || !provider.is_some_and(usage_history::is_agy) {
-                            amount(totals, false)
+                            let value = amount(totals, false);
+                            totals.tier_note().map_or(value.clone(), |note| format!("{value}（{note}）"))
                         } else {
                             String::new()
                         }
@@ -1621,6 +1625,17 @@ fn breakdown(
 mod tests {
     use super::*;
     use hisyocode_core::session::TokenUsage;
+
+    #[test]
+    fn usage_cost_note_distinguishes_thread_estimates_and_unknown_tiers() {
+        let mut totals = Totals { cost: Some(2.5), estimated: true, ..Totals::default() };
+        assert_eq!(cost_note(&totals).as_deref(), Some("概算"));
+        totals.thread_tier_estimated = true;
+        assert_eq!(cost_note(&totals).as_deref(), Some("スレッド区分で概算"));
+        totals.thread_tier_estimated = false;
+        totals.unknown_tier = true;
+        assert_eq!(exact_cost(&totals), "$2.5（料金区分不明）");
+    }
 
     #[gpui::test]
     fn chart_hover_shows_provider_rows_and_flips_at_the_right_edge(cx: &mut gpui::TestAppContext) {

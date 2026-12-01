@@ -1437,6 +1437,7 @@ impl RootView {
                     .max_w(crate::theme::CHAT_W)
                     .child(self.render_fresh_git_controls(cx))
                     .child(self.render_fresh_context(window, cx))
+                    .children(self.render_workspace_folder_notice(theme))
                     .child(self.render_composer_notices(cx))
                     .child(div().relative().children(composer_popups).child(composer)),
             )

@@ -1,11 +1,19 @@
+#[cfg(all(target_os = "linux", not(test)))]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{px, App, Bounds, Pixels, Task, WeakEntity, Window};
+use gpui::{px, App, Bounds, Pixels, Point, Size, Task, WeakEntity, Window};
+#[cfg(all(target_os = "linux", not(test)))]
+use gtk::prelude::*;
 use hisyocode_core::{dlog, sidebar_plugins};
+#[cfg(all(target_os = "linux", not(test)))]
+use wry::WebViewBuilderExtUnix;
 
 use crate::root::{unread::WebActivity, RootView};
 
@@ -30,9 +38,9 @@ impl WebBounds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WebInsertOutcome {
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)), allow(dead_code))]
     Inserted,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)), allow(dead_code))]
     NoInput,
     TimedOut,
     Failed,
@@ -40,7 +48,7 @@ pub(crate) enum WebInsertOutcome {
 
 pub(crate) enum WebInsertDispatch {
     Immediate(WebInsertOutcome),
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)), allow(dead_code))]
     Pending(std::sync::mpsc::Receiver<WebInsertOutcome>),
 }
 
@@ -53,6 +61,8 @@ struct Placement {
 }
 
 enum Command {
+    #[cfg(all(target_os = "linux", not(test)))]
+    OpenWindow { title: String, url: String },
     Navigate(String),
     Reload,
     Back,
@@ -67,11 +77,30 @@ struct InsertText {
     selection_revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusReason {
+    Hidden,
+    MouseDown,
+    TextInput,
+}
+
+impl FocusReason {
+    #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "webview_hidden",
+            Self::MouseDown => "gpui_mouse_down",
+            Self::TextInput => "gpui_text_input",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     placement: Option<Placement>,
     commands: Vec<(String, Command)>,
     inserts: Vec<InsertText>,
+    focus_parent: Option<FocusReason>,
     dirty: bool,
     scheduled: bool,
 }
@@ -79,6 +108,11 @@ struct Pending {
 impl Pending {
     fn place(&mut self, placement: Option<Placement>) {
         if self.placement != placement {
+            if self.placement.as_ref().is_some_and(|old| {
+                placement.as_ref().is_none_or(|new| old.id != new.id)
+            }) {
+                self.focus_parent = Some(FocusReason::Hidden);
+            }
             self.placement = placement;
             self.dirty = true;
         }
@@ -121,16 +155,40 @@ struct PluginWebView {
     last_drop_pos: Option<(f64, f64)>,
     #[cfg(test)]
     stub_no_input: bool,
+    #[cfg(all(windows, not(test)))]
+    container: windows_sys::Win32::Foundation::HWND,
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+struct LinuxWebView {
+    native: wry::WebView,
+    window: gtk::Window,
+    closed: Rc<Cell<bool>>,
+    ready: Rc<Cell<bool>>,
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+impl Drop for LinuxWebView {
+    fn drop(&mut self) {
+        if !self.closed.get() {
+            // This host owns the toplevel and never uses it after destruction.
+            unsafe { self.window.destroy() };
+        }
+    }
 }
 
 #[derive(Default)]
 struct WebViews {
     active_id: Option<String>,
     views: BTreeMap<String, PluginWebView>,
-    #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+    #[cfg(all(target_os = "linux", not(test)))]
+    linux_views: BTreeMap<String, LinuxWebView>,
+    #[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
     context: Option<wry::WebContext>,
     #[cfg(all(windows, not(test)))]
     clipped_hwnd: Option<isize>,
+    #[cfg(test)]
+    last_focus_reason: Option<FocusReason>,
 }
 
 #[derive(Default)]
@@ -143,6 +201,8 @@ pub(crate) struct WebViewHost {
     nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
     errors: BTreeMap<String, &'static str>,
     stopped: bool,
+    #[cfg(all(target_os = "linux", not(test)))]
+    gtk_running: bool,
 }
 
 impl WebViewHost {
@@ -207,9 +267,12 @@ impl WebViewHost {
             .is_some_and(|views| views.views.contains_key(id))
     }
 
-    pub(crate) fn place(&mut self, id: &str, url: &str, bounds: Bounds<Pixels>, bg_color: u32) {
+    pub(crate) fn place(
+        &mut self, id: &str, url: &str, bounds: Bounds<Pixels>, viewport: Size<Pixels>, bg_color: u32,
+    ) {
+        let viewport = Bounds::new(Point::default(), viewport);
         self.pending.place(
-            (bounds.size.width > px(1.) && bounds.size.height > px(1.)).then(|| Placement {
+            (bounds.size.width > px(1.) && bounds.size.height > px(1.) && bounds.intersects(&viewport)).then(|| Placement {
                 id: id.to_owned(),
                 url: url.to_owned(),
                 bounds: WebBounds::from_gpui(bounds),
@@ -222,10 +285,41 @@ impl WebViewHost {
         self.pending.place(None);
     }
 
+    pub(crate) fn request_parent_focus(&mut self, reason: FocusReason) {
+        if (Self::supports_embedded() || cfg!(test))
+            && (self.pending.placement.is_some() || self.pending.scheduled
+                || self.views.as_ref().is_some_and(|views| !views.views.is_empty()))
+        {
+            self.pending.focus_parent.get_or_insert(reason);
+            self.pending.dirty = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_focus_reason(&self) -> Option<FocusReason> {
+        self.pending.focus_parent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_focus_reason(&self) -> Option<FocusReason> {
+        self.views.as_ref()?.last_focus_reason
+    }
+
     pub(crate) fn navigate(&mut self, id: &str, url: &str) {
         self.errors.remove(id);
         self.urls.insert(id.to_owned(), url.to_owned());
         self.pending.command(id, Command::Navigate(url.to_owned()));
+    }
+
+    #[cfg(all(target_os = "linux", not(test)))]
+    pub(crate) fn open_linux_window(&mut self, id: &str, title: &str, url: String) {
+        self.pending.command(
+            id,
+            Command::OpenWindow {
+                title: title.to_owned(),
+                url,
+            },
+        );
     }
 
     pub(crate) fn reload(&mut self, id: &str) {
@@ -329,7 +423,7 @@ impl WebViewHost {
                 let Some(host) = host.upgrade() else {
                     return;
                 };
-                let (mut views, placement, commands, inserts, data_dir, errors) = {
+                let (mut views, placement, commands, inserts, focus_parent, data_dir, errors) = {
                     let mut host = host.borrow_mut();
                     if host.stopped {
                         return;
@@ -340,6 +434,7 @@ impl WebViewHost {
                         host.pending.placement.clone(),
                         std::mem::take(&mut host.pending.commands),
                         std::mem::take(&mut host.pending.inserts),
+                        host.pending.focus_parent.take(),
                         host.data_dir.clone(),
                         host.errors.clone(),
                     )
@@ -363,6 +458,24 @@ impl WebViewHost {
                     parent
                 });
 
+                if let Some(reason) = focus_parent {
+                    // SetFocus and makeFirstResponder can dispatch native callbacks synchronously.
+                    if let Ok(parent) = window.update(&mut app, |_, window, _| native_parent(window)) {
+                        #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+                        match parent.as_ref().map_err(ToString::to_string).and_then(|p| p.focus()) {
+                            Ok(true) => dlog::kv("webview.focus_parent", &[("reason", reason.as_str())]),
+                            Ok(false) => {}
+                            Err(error) => dlog::kv("webview.focus_parent", &[
+                                ("reason", reason.as_str()), ("error", &error),
+                            ]),
+                        }
+                        #[cfg(test)]
+                        { views.last_focus_reason = Some(reason); }
+                        #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
+                        let _ = (parent, reason);
+                    }
+                }
+
                 let insert_results: Vec<_> = inserts
                     .into_iter()
                     .map(|insert| {
@@ -371,11 +484,11 @@ impl WebViewHost {
                                 root.read(cx).can_insert_webview(&insert.id, insert.selection_revision)
                             })
                         }).unwrap_or(false);
-                        let result = current.then(|| views.views.get_mut(&insert.id)).flatten()
-                            .map_or(
-                                WebInsertDispatch::Immediate(WebInsertOutcome::Failed),
-                                |view| view.insert_text(&insert),
-                            );
+                        let result = if current {
+                            views.insert_text(&insert)
+                        } else {
+                            WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
+                        };
                         (insert, result)
                     })
                     .collect();
@@ -389,6 +502,8 @@ impl WebViewHost {
                     host.pending.scheduled = false;
                 }
                 let _ = window.update(&mut app, |_, window, cx| {
+                    #[cfg(all(target_os = "linux", not(test)))]
+                    Self::start_gtk_events(&host, cx);
                     let _ = root.update(cx, |root, cx| {
                         let nav_changed = root.sync_webview_nav_updates() | root.sync_web_unread(cx);
                         if nav_changed || host.borrow().errors != errors {
@@ -405,6 +520,46 @@ impl WebViewHost {
             .detach();
     }
 
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn start_gtk_events(host: &Rc<RefCell<Self>>, cx: &App) {
+        {
+            let mut host = host.borrow_mut();
+            if host.gtk_running
+                || !host.views.as_ref().is_some_and(|views| !views.linux_views.is_empty())
+            {
+                return;
+            }
+            host.gtk_running = true;
+        }
+        let host = Rc::downgrade(host);
+        let timer = cx.background_executor().clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                // GPUI owns the main loop. Pump GTK on the same thread while its windows are open.
+                loop {
+                    while gtk::events_pending() {
+                        gtk::main_iteration_do(false);
+                    }
+                    let Some(host) = host.upgrade() else {
+                        break;
+                    };
+                    {
+                        let mut host = host.borrow_mut();
+                        let open = host.views.as_mut().is_some_and(|views| {
+                            views.linux_views.retain(|_, view| !view.closed.get());
+                            !views.linux_views.is_empty()
+                        });
+                        if !open {
+                            host.gtk_running = false;
+                            break;
+                        }
+                    }
+                    timer.timer(std::time::Duration::from_millis(16)).await;
+                }
+            })
+            .detach();
+    }
+
     fn report_error(&mut self, id: &str, operation: &str, detail: &str, message: &'static str) {
         dlog::kv(
             "webview.error",
@@ -415,6 +570,25 @@ impl WebViewHost {
 }
 
 impl WebViews {
+    fn insert_text(&mut self, insert: &InsertText) -> WebInsertDispatch {
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            if let Some(view) = self.linux_views.get(&insert.id)
+                .filter(|view| !view.closed.get() && view.ready.get())
+            {
+                return dispatch_insert(&view.native, insert);
+            }
+            WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
+        }
+        #[cfg(not(all(target_os = "linux", not(test))))]
+        {
+            self.views.get_mut(&insert.id).map_or(
+                WebInsertDispatch::Immediate(WebInsertOutcome::Failed),
+                |view| view.insert_text(insert),
+            )
+        }
+    }
+
     fn apply(
         &mut self,
         host: &RefCell<WebViewHost>,
@@ -439,8 +613,20 @@ impl WebViews {
 
         for (id, command) in commands {
             match command {
+                #[cfg(all(target_os = "linux", not(test)))]
+                Command::OpenWindow { title, url } => {
+                    host.borrow_mut().errors.remove(&id);
+                    if let Err(error) = self.open_linux_window(host, &id, &title, &url, &data_dir) {
+                        host.borrow_mut().report_error(
+                            &id, "open_window", &error, "ブラウザを起動できない",
+                        );
+                    }
+                    continue;
+                }
                 Command::Remove => {
                     self.views.remove(&id);
+                    #[cfg(all(target_os = "linux", not(test)))]
+                    self.linux_views.remove(&id);
                     host.borrow_mut().errors.remove(&id);
                     continue;
                 }
@@ -448,6 +634,13 @@ impl WebViews {
                     host.borrow_mut().errors.remove(&id);
                 }
                 Command::Back | Command::Forward => {}
+            }
+            #[cfg(all(target_os = "linux", not(test)))]
+            if let Some(view) = self.linux_views.get(&id).filter(|view| !view.closed.get()) {
+                if let Err(error) = native_command(&view.native, command) {
+                    host.borrow_mut().report_error(&id, "navigation", &error, "ページを開けない");
+                }
+                continue;
             }
             let Some(view) = self.views.get_mut(&id) else {
                 continue;
@@ -471,6 +664,12 @@ impl WebViews {
             let Some(parent) = current_parent(placement) else {
                 return;
             };
+            // wry activates the app when building a WKWebView. Wait for a key window.
+            #[cfg(all(target_os = "macos", not(test)))]
+            if parent.as_ref().is_ok_and(|parent| !parent.window.isKeyWindow()) {
+                host.borrow_mut().hide_all();
+                return;
+            }
             let (url, nav_updates) = {
                 let host = host.borrow();
                 (
@@ -507,6 +706,62 @@ impl WebViews {
         }
     }
 
+    #[cfg(all(target_os = "linux", not(test)))]
+    fn open_linux_window(
+        &mut self,
+        host: &RefCell<WebViewHost>,
+        id: &str,
+        title: &str,
+        url: &str,
+        data_dir: &Path,
+    ) -> Result<(), String> {
+        if let Some(view) = self.linux_views.get(id).filter(|view| !view.closed.get()) {
+            view.window.present();
+            return Ok(());
+        }
+        gtk::init().map_err(|error| error.to_string())?;
+        let url = sidebar_plugins::validate_web_url(url)?;
+        let context = web_context(&mut self.context, data_dir)?;
+        let window = gtk::Window::builder()
+            .title(title)
+            .default_width(1000)
+            .default_height(760)
+            .build();
+        let ready = Rc::new(Cell::new(false));
+        let page_ready = Rc::clone(&ready);
+        let closed = Rc::new(Cell::new(false));
+        let window_closed = Rc::clone(&closed);
+        window.connect_destroy(move |_| window_closed.set(true));
+        let nav_updates = Arc::clone(&host.borrow().nav_updates);
+        dlog::kv("webview.create", &[("plugin", id)]);
+        let native = wry::WebViewBuilder::new_with_web_context(context)
+            .with_url(&url)
+            .with_clipboard(true)
+            .with_on_page_load_handler(page_load_handler(id, nav_updates, move |event| {
+                // Wry emits Started at commit and queues scripts without callbacks before then.
+                if matches!(event, wry::PageLoadEvent::Started) {
+                    page_ready.set(true);
+                }
+            }))
+            .build_gtk(&window);
+        let native = match native {
+            Ok(native) => native,
+            Err(error) => {
+                // The toplevel is unused after WebView creation fails.
+                unsafe { window.destroy() };
+                return Err(error.to_string());
+            }
+        };
+        window.show_all();
+        window.present();
+        self.linux_views.insert(
+            id.to_owned(),
+            LinuxWebView { native, window, closed, ready },
+        );
+        host.borrow_mut().urls.insert(id.to_owned(), url);
+        Ok(())
+    }
+
     fn create(
         &mut self,
         parent: &NativeParent,
@@ -527,16 +782,8 @@ impl WebViews {
             ensure_clip_children(handle, &mut self.clipped_hwnd)
                 .map_err(|error| ("parent.style", error, "ブラウザを表示できない"))?;
 
-            if self.context.is_none() && !data_dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(&data_dir).map_err(|error| {
-                    ("profile", error.to_string(), "ブラウザの保存先を開けない")
-                })?;
-            }
-            let context = self.context.get_or_insert_with(|| {
-                let data_dir = (!data_dir.as_os_str().is_empty()).then_some(data_dir);
-                wry::WebContext::new(data_dir)
-            });
-            let plugin_id = placement.id.clone();
+            let context = web_context(&mut self.context, &data_dir)
+                .map_err(|error| ("profile", error, "ブラウザの保存先を開けない"))?;
             let reports = Arc::clone(&unread);
             let bg = (
                 ((placement.bg_color >> 16) & 0xff) as u8,
@@ -555,20 +802,27 @@ impl WebViews {
                 .with_ipc_handler(move |request| receive_unread(&reports, request.body()))
                 .with_background_color(bg)
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Allow)
-                .with_on_page_load_handler(move |_event, next_url| {
-                    if next_url.starts_with("http://") || next_url.starts_with("https://") {
-                        if let Ok(mut guard) = nav_updates.lock() {
-                            guard.insert(plugin_id.clone(), next_url);
-                        }
-                    }
-                })
+                .with_on_page_load_handler(page_load_handler(&placement.id, nav_updates, |_| {}))
                 .build_as_child(handle)
                 .map_err(|error| ("build", error.to_string(), "ブラウザを起動できない"))?;
+            #[cfg(windows)]
+            let container = {
+                let mut hwnd = Default::default();
+                // wry builds WebView2 inside its own child HWND. Keep it input-disabled while hidden.
+                unsafe {
+                    wry::WebViewExtWindows::controller(&native).ParentWindow(&mut hwnd)
+                        .map_err(|error| ("parent", error.to_string(), "ブラウザを起動できない"))?;
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd.0, 0);
+                }
+                hwnd.0
+            };
             Ok(PluginWebView {
                 visible: false,
                 bounds: placement.bounds,
                 unread,
                 native,
+                #[cfg(windows)]
+                container,
             })
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
@@ -592,26 +846,14 @@ impl WebViews {
 }
 
 impl PluginWebView {
+    #[cfg(not(all(target_os = "linux", not(test))))]
     fn insert_text(&mut self, insert: &InsertText) -> WebInsertDispatch {
         #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
         {
-            let dispatch = || -> Result<_, String> {
-                let script = build_insert_text_script(&insert.text, insert.drop_pos);
-                if self.visible {
-                    let _ = self.native.focus();
-                }
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.native
-                    .evaluate_script_with_callback(&script, move |raw| {
-                        let _ = tx.send(parse_insert_outcome(&raw));
-                    })
-                    .map_err(|error| error.to_string())?;
-                Ok(WebInsertDispatch::Pending(rx))
-            };
-            dispatch().unwrap_or_else(|error| {
-                dlog::kv("webview.insert_text", &[("plugin", &insert.id), ("error", &error)]);
-                WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
-            })
+            if self.visible {
+                let _ = self.native.focus();
+            }
+            dispatch_insert(&self.native, insert)
         }
         #[cfg(test)]
         {
@@ -622,7 +864,7 @@ impl PluginWebView {
             self.last_drop_pos = insert.drop_pos;
             WebInsertDispatch::Immediate(WebInsertOutcome::Inserted)
         }
-        #[cfg(all(not(any(target_os = "macos", target_os = "windows")), not(test)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)))]
         {
             let _ = insert.drop_pos;
             WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
@@ -635,6 +877,10 @@ impl PluginWebView {
             self.native
                 .set_visible(visible)
                 .map_err(|error| error.to_string())?;
+            #[cfg(all(windows, not(test)))]
+            unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.container, visible.into());
+            }
             self.visible = visible;
         }
         Ok(())
@@ -660,14 +906,7 @@ impl PluginWebView {
         #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
         {
             let _ = (id, nav_updates);
-            match command {
-                Command::Navigate(url) => self.native.load_url(&url),
-                Command::Reload => self.native.reload(),
-                Command::Back => self.native.evaluate_script("window.history.back()"),
-                Command::Forward => self.native.evaluate_script("window.history.forward()"),
-                Command::Remove => Ok(()),
-            }
-            .map_err(|error| error.to_string())
+            native_command(&self.native, command)
         }
         #[cfg(not(all(any(target_os = "macos", target_os = "windows"), not(test))))]
         {
@@ -694,6 +933,69 @@ impl PluginWebView {
     }
 }
 
+#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+fn web_context<'a>(
+    context: &'a mut Option<wry::WebContext>,
+    data_dir: &Path,
+) -> Result<&'a mut wry::WebContext, String> {
+    let data_dir = (!data_dir.as_os_str().is_empty()).then_some(data_dir);
+    if context.is_none() {
+        if let Some(dir) = data_dir {
+            std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(context.get_or_insert_with(|| wry::WebContext::new(data_dir.map(PathBuf::from))))
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+fn page_load_handler(
+    id: &str,
+    nav_updates: Arc<Mutex<BTreeMap<String, String>>>,
+    on_load: impl Fn(wry::PageLoadEvent) + 'static,
+) -> impl Fn(wry::PageLoadEvent, String) + 'static {
+    let id = id.to_owned();
+    move |event, url| {
+        on_load(event);
+        if url.starts_with("http://") || url.starts_with("https://") {
+            if let Ok(mut guard) = nav_updates.lock() {
+                guard.insert(id.clone(), url);
+            }
+        }
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+fn native_command(native: &wry::WebView, command: Command) -> Result<(), String> {
+    match command {
+        Command::Navigate(url) => native.load_url(&url),
+        Command::Reload => native.reload(),
+        Command::Back => native.evaluate_script("window.history.back()"),
+        Command::Forward => native.evaluate_script("window.history.forward()"),
+        Command::Remove => Ok(()),
+        #[cfg(target_os = "linux")]
+        Command::OpenWindow { .. } => unreachable!("open commands are handled by the host"),
+    }
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos", target_os = "windows"), not(test)))]
+fn dispatch_insert(native: &wry::WebView, insert: &InsertText) -> WebInsertDispatch {
+    let script = build_insert_text_script(&insert.text, insert.drop_pos);
+    let (tx, rx) = std::sync::mpsc::channel();
+    match native.evaluate_script_with_callback(&script, move |raw| {
+        let _ = tx.send(parse_insert_outcome(&raw));
+    }) {
+        Ok(()) => WebInsertDispatch::Pending(rx),
+        Err(error) => {
+            dlog::kv(
+                "webview.insert_text",
+                &[("plugin", &insert.id), ("error", &error.to_string())],
+            );
+            WebInsertDispatch::Immediate(WebInsertOutcome::Failed)
+        }
+    }
+}
+
 #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
 type NativeParent = Result<ParentHandle, raw_window_handle::HandleError>;
 
@@ -701,9 +1003,53 @@ type NativeParent = Result<ParentHandle, raw_window_handle::HandleError>;
 struct ParentHandle {
     raw: raw_window_handle::RawWindowHandle,
     #[cfg(target_os = "macos")]
-    _view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    view: objc2::rc::Retained<objc2_app_kit::NSView>,
     #[cfg(target_os = "macos")]
-    _window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
+impl ParentHandle {
+    #[cfg(windows)]
+    fn focus(&self) -> Result<bool, String> {
+        use raw_window_handle::RawWindowHandle;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let RawWindowHandle::Win32(handle) = self.raw else {
+            return Err("expected a Win32 window".into());
+        };
+        let hwnd = handle.hwnd.get() as HWND;
+        unsafe {
+            if GetForegroundWindow() != hwnd || GetFocus() == hwnd {
+                return Ok(false);
+            }
+            // Verify the new focus directly. SetFocus returns the previous HWND.
+            SetFocus(hwnd);
+            if GetFocus() == hwnd {
+                Ok(true)
+            } else {
+                Err("SetFocus did not focus the GPUI window".into())
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn focus(&self) -> Result<bool, String> {
+        let view: &objc2_app_kit::NSResponder = &self.view;
+        let is_focused = || self.window.firstResponder().as_deref().is_some_and(|responder| {
+            std::ptr::eq(responder, view)
+        });
+        if is_focused() {
+            return Ok(false);
+        }
+        if self.window.makeFirstResponder(Some(view)) && is_focused() {
+            Ok(true)
+        } else {
+            Err("makeFirstResponder did not focus the GPUI view".into())
+        }
+    }
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "windows"), not(test)))]
@@ -724,8 +1070,8 @@ fn native_parent(window: &Window) -> NativeParent {
         let window = view.window().ok_or(HandleError::Unavailable)?;
         Ok(ParentHandle {
             raw,
-            _view: view,
-            _window: window,
+            view,
+            window,
         })
     }
 }
@@ -790,7 +1136,7 @@ fn ensure_clip_children(parent: &ParentHandle, clipped: &mut Option<isize>) -> R
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 pub(crate) fn build_insert_text_script(
     text: &str,
     drop_pos: Option<(f64, f64)>,
@@ -808,7 +1154,7 @@ pub(crate) fn build_insert_text_script(
     format!("({INSERT_SCRIPT})({text_json}, {drop_x}, {drop_y});")
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 fn parse_insert_outcome(raw: &str) -> WebInsertOutcome {
     let trimmed = raw.trim();
     let unquoted = serde_json::from_str::<String>(trimmed)
@@ -820,12 +1166,37 @@ fn parse_insert_outcome(raw: &str) -> WebInsertOutcome {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 const INSERT_SCRIPT: &str = include_str!("web_insert.js");
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webview_placement_queues_focus_return_only_when_leaving_a_page() {
+        let mut host = WebViewHost::default();
+        let bounds = Bounds::new(Point::default(), gpui::size(px(200.), px(100.)));
+        let viewport = gpui::size(px(400.), px(300.));
+        host.place("muse", "https://muse.ai", bounds, viewport, 0);
+        assert_eq!(host.pending_focus_reason(), None);
+
+        let moved = Bounds::new(gpui::point(px(30.), px(20.)), bounds.size);
+        host.place("muse", "https://muse.ai", moved, viewport, 0);
+        host.navigate("muse", "https://muse.ai/inbox");
+        assert_eq!(host.pending_focus_reason(), None);
+
+        host.place("grok", "https://grok.com", moved, viewport, 0);
+        assert_eq!(host.pending.focus_parent.take(), Some(FocusReason::Hidden));
+
+        let offscreen = Bounds::new(gpui::point(viewport.width, px(0.)), bounds.size);
+        host.place("grok", "https://grok.com", offscreen, viewport, 0);
+        assert!(host.pending.placement.is_none());
+        assert_eq!(host.pending.focus_parent.take(), Some(FocusReason::Hidden));
+
+        host.hide_all();
+        assert_eq!(host.pending_focus_reason(), None);
+    }
 
     #[test]
     fn parse_insert_outcome_accepts_json_or_plain_tokens() {

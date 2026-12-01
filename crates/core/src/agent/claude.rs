@@ -2572,9 +2572,23 @@ mod tests {
         }).collect();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].len(), 1);
-        assert_eq!(recorded[0][0].cost_usd.as_f64(), Some(0.50));
+        assert_eq!(recorded[0][0].cost_usd.as_ref().and_then(serde_json::Number::as_f64), Some(0.50));
         assert_eq!(recorded[0][0].usage.input, 50);
         assert_eq!(recorded[0][0].usage.output, 2);
+    }
+
+    #[test]
+    fn claude_cost_records_speed_without_a_reported_cost() {
+        let (events, _) = replay(r#"
+{"type":"assistant","requestId":"req","message":{"id":"msg","model":"claude-opus-5","usage":{"input_tokens":50,"output_tokens":1,"service_tier":"standard","speed":"fast"}}}
+{"type":"result","usage":{"input_tokens":50,"output_tokens":1}}
+"#);
+        let records = events.iter().find_map(|event| match event {
+            AgentEvent::ReportedUsage { records } => Some(records),
+            _ => None,
+        }).unwrap();
+        assert_eq!(records[0].service_tier.as_deref(), Some("fast"));
+        assert_eq!(records[0].cost_usd, None);
     }
 
     #[test]
