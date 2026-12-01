@@ -31,7 +31,7 @@ use crate::palette::Palette;
 use crate::remote::{RemoteAgent, RemotePanel};
 use crate::session_list::{self, RowStatus, SessionList};
 use crate::settings::Settings;
-use crate::sidebar::{ARCHIVE_SECTION, DropTarget, Sidebar};
+use crate::sidebar::{ARCHIVE_SECTION, Sidebar};
 use crate::theme::{Theme, ThemePreset};
 use crate::ui::{icon, icon_button, ButtonVariant, Icon};
 use hisyocode_core::ui_prefs::TextSize;
@@ -134,6 +134,9 @@ mod root_regions;
 use root_regions::WindowRegions;
 #[path = "sidebar_index.rs"]
 mod sidebar_index;
+#[path = "sidebar_reorder.rs"]
+mod sidebar_reorder;
+use hisyocode_core::sidebar_plugins::SidebarBlock;
 #[path = "unread.rs"]
 pub(crate) mod unread;
 use sidebar_index::{SidebarIndex, SidebarRequest, SidebarStatuses};
@@ -292,9 +295,7 @@ struct SidebarThreadRow {
     selected: bool,
     archived: bool,
     workspace_section: bool,
-    is_remote: bool,
     status: RowStatus,
-    section_status: String,
 }
 
 enum SidebarContext {
@@ -400,6 +401,7 @@ pub struct RootView {
     live_durations: Option<live_duration::LiveDurations>,
     window_regions: Option<WindowRegions>,
     sidebar_layout_cache: Option<Rc<SidebarIndex>>,
+    sidebar_order_saving: bool,
     sidebar_request: Option<Arc<SidebarRequest>>,
     sidebar_task: Option<gpui::Task<()>>,
     turn_progress_cache: OnceCell<TurnProgress>,
@@ -788,6 +790,7 @@ impl RootView {
             detail_list_key: None,
             window_regions: None,
             sidebar_layout_cache: None,
+            sidebar_order_saving: false,
             sidebar_request: None,
             sidebar_task: None,
             turn_progress_cache: Default::default(),
@@ -3635,45 +3638,6 @@ impl RootView {
         }
     }
 
-    pub fn drop_keys(&mut self, keys: &[ThreadKey], target: DropTarget) -> Result<(), String> {
-        self.sidebar.drop_keys(&self.list.sessions, keys, target)
-    }
-
-    fn drop_before(&mut self, keys: &[ThreadKey], section: &str, before: &ThreadKey) -> Result<(), String> {
-        let placements = self.sidebar.sections(&self.list.sessions);
-        let (section, order) = match section {
-            "pinned" => ("pinned", placements.pinned),
-            "active" | "working" => ("active", placements.active),
-            "settled" if !placements.settled.contains(before) => ("active", placements.active),
-            _ => return self.drop_keys(keys, DropTarget::Section(section.into())),
-        };
-        let mut remaining = order.iter().filter(|key| !keys.contains(key));
-        let index = remaining.position(|key| key == before).map_or_else(
-            || order.iter().filter(|key| !keys.contains(key)).count(), |index| index,
-        );
-        self.drop_keys(keys, DropTarget::Index { section: section.into(), index })
-    }
-}
-
-#[derive(Clone)]
-struct DragThreads {
-    keys: Vec<ThreadKey>,
-    label: SharedString,
-}
-
-impl Render for DragThreads {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(crate::theme::SP_3)
-            .py(crate::theme::SP_1_5)
-            .rounded(crate::theme::R_MD)
-            .bg(rgb(Theme::current().card))
-            .border_1()
-            .border_color(rgb(Theme::current().line))
-            .text_color(rgb(Theme::current().fg[0]))
-            .text_size(crate::theme::TEXT_SM)
-            .child(self.label.clone())
-    }
 }
 
 
@@ -3890,19 +3854,16 @@ impl RootView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll);
-        let plugins_top = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Top);
-        let plugins_bottom = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Bottom);
-        if plugins_top {
+        let blocks = self.sidebar_blocks();
+        let workspace_at = blocks.iter().position(|block| *block == SidebarBlock::Workspaces).unwrap();
+        let (before, after) = (&blocks[..workspace_at], &blocks[workspace_at + 1..]);
+        for (i, &block) in before.iter().enumerate() {
             list = list.child(
                 div()
-                    .pb_1()
-                    .mb_1()
-                    .border_b_1()
-                    .border_color(rgb(theme.line))
-                    .child(self.render_plugins_sidebar_section(
-                        hisyocode_core::sidebar_plugins::SidebarPosition::Top,
-                        cx,
-                    )),
+                    .flex_shrink_0()
+                    .when(i + 1 == before.len(), |block| block
+                        .pb_1().mb_1().border_b_1().border_color(rgb(theme.line)))
+                    .child(self.render_sidebar_plugin_block(block, theme, cx)),
             );
         }
         let mut group_summaries = BTreeMap::<&str, (usize, bool)>::new();
@@ -3923,12 +3884,9 @@ impl RootView {
         list = list.child(self.workspace_sidebar_heading(workspace_summary, unread.workspaces, theme, cx));
         let reveal = self.reveal_sidebar_selection.replace(false);
         let reveal_archive = self.reveal_sidebar_archive.replace(false);
-        let mut item_index = 1 + usize::from(plugins_top);
+        let mut item_index = 1 + before.len();
         let mut list_loading = self.initial_list_pending();
-        if self.list.sessions.is_empty() && self.remotes.is_empty() && !self.has_visible_sidebar_plugins()
-            && section_list.is_empty() && !list_loading
-        {
-        } else {
+        if !section_list.is_empty() || list_loading {
             let selected_key = self.displayed_key();
             let selected_workspace = self.current_workspace().map(|workspace| workspace.id);
             for (name, label, keys) in section_list {
@@ -3954,18 +3912,16 @@ impl RootView {
                 if group == Some(name.as_str()) {
                     let summary = group_summaries[name.as_str()];
                     item_index += 1;
-                    list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.0, summary.1, unread.groups.get(name).copied().unwrap_or(0)), selected_workspace, theme, cx));
+                    list = list.child(self.sidebar_group_header(name.clone(), label.clone(), (summary.0, summary.1, unread.groups.get(name).copied().unwrap_or(0)), selected_workspace, index.project_pins.contains(name), theme, cx));
                     continue;
                 }
                 let remote = self.remotes.iter().find(|remote| &remote.section() == name);
                 let is_remote = remote.is_some();
-                let accepts_drop = !is_remote && keys.iter().any(|key| !key.0.starts_with('@'));
                 let open_section = self.section_open(name);
                 let count = keys.iter().filter(|key| !parents.contains_key(*key)).count();
                 if count == 0 && !is_remote && !archived {
                     continue;
                 }
-                let header_section = section_status.to_owned();
                 let toggle_section = name.clone();
                 let menu_section = name.clone();
                 if self.sidebar_section_heading(name, open_section) {
@@ -4010,12 +3966,7 @@ impl RootView {
                                         badge.bg(Theme::tint(theme.warn)).text_color(rgb(theme.warn))
                                     })
                                     .child(count.to_string()),
-                            )
-                            .when(accepts_drop, |header| {
-                                header.on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
-                                    let _ = this.drop_keys(&drag.keys, DropTarget::Section(header_section.clone()));
-                                }))
-                            }),
+                            ),
                     );
                 }
                 let rows = self.section_rows(name, keys, parents, children, statuses);
@@ -4028,8 +3979,7 @@ impl RootView {
                     let spec = SidebarThreadRow {
                         key: key.clone(), depth: *depth, kid_count: *kid_count, open: *open,
                         unread_children: unread.children.get(key).copied().unwrap_or(0),
-                        selected, archived, workspace_section, is_remote, status: statuses.get(key),
-                        section_status: section_status.to_owned(),
+                        selected, archived, workspace_section, status: statuses.get(key),
                     };
                     let indent = crate::theme::SP_3 * (1 + (*depth).min(3)) as f32;
                     list = list.child(Self::visible_sidebar_row(
@@ -4046,19 +3996,20 @@ impl RootView {
         sidebar
             .relative()
             .child(list)
-            .when(plugins_bottom, |sidebar| {
+            .when(!after.is_empty(), |sidebar| {
                 sidebar.child(
                     div()
                         .id("plugins-bottom-dock")
                         .flex_shrink_0()
+                        .flex().flex_col().gap(crate::theme::SP_HALF)
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.plugins.bottom_scroll)
                         .px(crate::theme::SP_2)
                         .py_1()
                         .border_t_1()
                         .border_color(rgb(theme.line))
-                        .child(self.render_plugins_sidebar_section(
-                            hisyocode_core::sidebar_plugins::SidebarPosition::Bottom,
-                            cx,
-                        )),
+                        .children(after.iter().map(|&block| self.render_sidebar_plugin_block(block, theme, cx))),
                 )
             })
             .child(self.sidebar_terminal_footer(self.usage_footer(false, theme, cx), false, theme, cx))
@@ -4143,27 +4094,16 @@ impl RootView {
 
     fn render_sidebar_thread(&self, spec: &SidebarThreadRow, theme: Theme, cx: &mut Context<Self>) -> gpui::AnyElement {
         let SidebarThreadRow { key, depth, kid_count, unread_children, open, selected, archived,
-            workspace_section, is_remote, status, section_status } = spec;
-        let (selected, archived, workspace_section, is_remote, status) =
-            (*selected, *archived, *workspace_section, *is_remote, *status);
+            workspace_section, status } = spec;
+        let (selected, archived, workspace_section, status) =
+            (*selected, *archived, *workspace_section, *status);
         let session = self.sidebar_session(key);
         let unread = self.unread.thread(key);
-        let drag_keys = if self.marked.contains(key) {
-            self.marked.clone()
-        } else {
-            vec![key.clone()]
-        };
         let title = session.map(|session| self.presented_title(session)).unwrap_or_else(|| {
             key.0.rsplit(':').next().unwrap_or(&key.0)
         }).to_owned();
-        let drag = DragThreads {
-            keys: drag_keys,
-            label: SharedString::from(title.clone()),
-        };
-        let row_section = section_status.clone();
         let row_key = key.clone();
         let menu_key = key.clone();
-        let drop_key = key.clone();
         let row_id = SharedString::from(format!("thread-{}", key.0));
         let row = div()
             .id(row_id.clone())
@@ -4200,13 +4140,7 @@ impl RootView {
                 cx.stop_propagation();
                 this.show_thread_context(menu_key.clone(), event.position);
                 cx.notify();
-            }))
-            .when(!is_remote && *depth == 0 && !key.0.starts_with('@'), |row| {
-                row.on_drag(drag, |info, _, _, cx| cx.new(|_| info.clone()))
-                    .on_drop(cx.listener(move |this, drag: &DragThreads, _, _| {
-                        let _ = this.drop_before(&drag.keys, &row_section, &drop_key);
-                    }))
-            });
+            }));
         let meta = self.sidebar_thread_subtitle(key, session, workspace_section, *depth);
         let mut toggle = None;
         if *kid_count > 0 {
@@ -4297,15 +4231,17 @@ impl RootView {
     ) -> impl IntoElement {
         let theme = Theme::current();
         let selected_key = self.displayed_key();
-        let plugins_top = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Top);
-        let plugins_bottom = self.show_plugins_at(hisyocode_core::sidebar_plugins::SidebarPosition::Bottom);
-        let rail_plugins = if plugins_top || plugins_bottom {
-            self.render_plugins_rail_items(cx)
-        } else {
-            Vec::new()
-        };
-        let top_rail_count = if plugins_top { rail_plugins.len() } else { 0 };
+        let mut top_rail_plugins = Vec::new();
         let mut bottom_rail_plugins = Vec::new();
+        let mut plugins = &mut top_rail_plugins;
+        for block in self.sidebar_blocks() {
+            if block == SidebarBlock::Workspaces {
+                plugins = &mut bottom_rail_plugins;
+            } else {
+                plugins.extend(self.render_plugins_rail_items(block, cx));
+            }
+        }
+        let top_rail_count = top_rail_plugins.len();
         let mut rail = div()
             .id("sidebar-rail-list")
             .flex()
@@ -4326,12 +4262,7 @@ impl RootView {
                     .size(crate::theme::CONTROL_H)
                     .mb(crate::theme::SP_2),
             );
-        if plugins_top {
-            rail = rail.children(rail_plugins);
-        } else if plugins_bottom {
-            bottom_rail_plugins = rail_plugins;
-        }
-        rail = rail.when(self.initial_list_pending(), |rail| {
+        rail = rail.children(top_rail_plugins).when(self.initial_list_pending(), |rail| {
             rail.child(div().id("rail-loading").p_1().child(list_loading_dot(theme))
                 .tooltip(crate::theme::tooltip("読み込み中…")))
         });
@@ -4388,7 +4319,7 @@ impl RootView {
             .w(crate::theme::SP_12).h_full().bg(rgb(theme.bg[0]))
             .border_r_1().border_color(rgb(theme.line)).text_color(rgb(theme.fg[0]))
             .child(rail)
-            .when(plugins_bottom && !bottom_rail_plugins.is_empty(), |box_| {
+            .when(!bottom_rail_plugins.is_empty(), |box_| {
                 box_.child(
                     div()
                         .flex()
@@ -8245,7 +8176,9 @@ impl Render for RootView {
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let stroke = keystroke_label(&event.keystroke);
-                if this.pending_confirm.is_some() {
+                if stroke == "escape" && cx.stop_active_drag(window) {
+                    cx.stop_propagation();
+                } else if this.pending_confirm.is_some() {
                     this.last_error = this.handle_key(&stroke).err();
                     cx.stop_propagation();
                     cx.notify();
@@ -12841,19 +12774,6 @@ mod tests {
     }
 
     #[test]
-    fn dropping_on_a_completed_row_preserves_its_placement() {
-        let done = session("done", "作業を終えた", TurnStatus::Completed);
-        let other = session("another", "次の指示を待っている", TurnStatus::Completed);
-        let done_key = ThreadKey::of(&done);
-        let other_key = ThreadKey::of(&other);
-        let mut root = RootView::with_sessions(vec![done, other]);
-        root.drop_before(std::slice::from_ref(&other_key), "settled", &done_key).unwrap();
-        let placements = root.sidebar.sections(&root.list.sessions);
-        assert!(placements.settled.is_empty());
-        assert_eq!(placements.active, vec![other_key, done_key]);
-    }
-
-    #[test]
     fn settle_range_and_toast_and_drop() {
         let mut root = RootView::with_sessions(vec![
             session("a", "one", TurnStatus::Completed),
@@ -12872,7 +12792,7 @@ mod tests {
         root.dispatch("thread.undo").unwrap();
         assert!(root.sidebar.sections(&root.list.sessions).settled.is_empty());
         let key = ThreadKey::of(&root.list.sessions[0]);
-        root.drop_keys(&[key.clone()], DropTarget::Section("pinned".into())).unwrap();
+        root.sidebar.drop_keys(&root.list.sessions, &[key.clone()], crate::sidebar::DropTarget::Section("pinned".into())).unwrap();
         assert_eq!(root.sidebar.sections(&root.list.sessions).pinned, vec![key]);
     }
 

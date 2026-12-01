@@ -5,11 +5,13 @@ use std::path::Path;
 use gpui::{div, prelude::*, px, rgb, ClickEvent, Context, IntoElement, SharedString, Window};
 use hisyocode_core::{
     agent::{location::Location, ThreadId},
+    sidebar_plugins::SidebarBlock,
     threads::ThreadKey,
     workspaces::{RecentFolders, Workspace, Workspaces},
 };
 
 use super::{disclosure_icon, ComposerMenu, Focus, PendingConfirm, RootView, RowStatus, SidebarContext};
+use super::sidebar_reorder::{reorder_handle, SidebarItem};
 use crate::{
     root::text_input::{input_field, InputField},
     root::toolbar_button,
@@ -196,6 +198,7 @@ impl RootView {
         parents: &mut BTreeMap<ThreadKey, ThreadKey>,
         children: &mut BTreeMap<ThreadKey, Vec<ThreadKey>>,
         own: &BTreeMap<ThreadKey, RowStatus>,
+        group_order: impl Fn(&str) -> (bool, usize),
     ) -> (Sections, super::sidebar_index::SidebarStatuses) {
         parents.retain(|child, parent| membership[child].0 == membership[parent].0);
         children.retain(|parent, keys| {
@@ -238,6 +241,7 @@ impl RootView {
             }
         }
         let mut result = Vec::new();
+        groups.sort_by_key(|(group, _, _)| group_order(group));
         for (group, label, mut buckets) in groups {
             result.push((group.clone(), label, Vec::new()));
             let order: &[&str] = if group.starts_with("workspace:") {
@@ -321,10 +325,12 @@ impl RootView {
                 .child(div().flex_1().child("ワークスペース"))
                 .when(attention, |heading| heading.child(attention_dot("workspaces", theme)))
                 .child(div().flex_shrink_0().px_2().child(count.to_string()))
-                .into_any_element()
         } else {
-            div().child("ワークスペース").into_any_element()
+            div().id("workspace-heading")
+                .debug_selector(|| "workspace-heading".into())
+                .flex_1().child("ワークスペース")
         };
+        let heading = reorder_handle(heading, SidebarItem::Block(SidebarBlock::Workspaces), theme, cx);
         div().id("workspace-read-menu")
             .flex()
             .justify_between()
@@ -372,6 +378,7 @@ impl RootView {
         name: String,
         (count, attention, unread): (usize, bool, u64),
         selected_workspace: Option<u64>,
+        pinned: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -381,16 +388,7 @@ impl RootView {
         let selector = format!("section-{group}");
         let toggle_group = group.clone();
         let menu_group = group.clone();
-        div()
-            .id(hover_group.clone())
-            .group(hover_group.clone())
-            .flex()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .px_1()
-            .child(
-                disclosure_header("sidebar-group-name", theme, cx, move |root| match id {
+        let heading = disclosure_header("sidebar-group-name", theme, cx, move |root| match id {
                     Some(id) => root.toggle_workspace(id),
                     None => root.toggle_sidebar_section(&toggle_group),
                 })
@@ -414,8 +412,17 @@ impl RootView {
                             root.show_sidebar_context(SidebarContext::Folder(menu_group.clone()), event.position);
                         }
                         cx.notify();
-                    })),
-            )
+                    }));
+        let heading = reorder_handle(heading, SidebarItem::Project { id: group.clone(), pinned }, theme, cx);
+        div()
+            .id(hover_group.clone())
+            .group(hover_group.clone())
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .px_1()
+            .child(heading)
             .when_some(id, |row, id| row.child(
                 div().id("workspace-actions").flex().flex_shrink_0().gap_1()
                     .when(selected_workspace != Some(id), |actions| {

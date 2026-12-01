@@ -36,6 +36,14 @@ impl SidebarPosition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SidebarBlock {
+    Plugins,
+    Hermes,
+    Workspaces,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PluginKind {
     Native,
     WebPage,
@@ -98,9 +106,46 @@ pub struct SidebarPluginsConfig {
     pub collapsed: bool,
     pub hidden: bool,
     pub plugins: BTreeMap<String, PluginState>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub block_order: Vec<SidebarBlock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_order: Vec<String>,
 }
 
 impl SidebarPluginsConfig {
+    pub fn blocks(&self) -> Vec<SidebarBlock> {
+        use SidebarBlock::*;
+        let defaults = match self.position {
+            SidebarPosition::Top => [Plugins, Hermes, Workspaces],
+            SidebarPosition::Bottom => [Workspaces, Plugins, Hermes],
+        };
+        let mut order = Vec::with_capacity(defaults.len());
+        for block in self.block_order.iter().copied().chain(defaults) {
+            if !order.contains(&block) {
+                order.push(block);
+            }
+        }
+        order
+    }
+
+    pub fn place_plugins(&mut self, position: SidebarPosition) {
+        if !self.block_order.is_empty() {
+            let mut order = self.blocks();
+            order.retain(|block| *block != SidebarBlock::Plugins);
+            let to = if position == SidebarPosition::Top { 0 } else { order.len() };
+            order.insert(to, SidebarBlock::Plugins);
+            self.block_order = order;
+        }
+        self.position = position;
+    }
+
+    pub fn ordered_plugins<'a>(&self, descriptors: &'a [PluginDescriptor]) -> Vec<&'a PluginDescriptor> {
+        let mut ordered: Vec<_> = descriptors.iter().collect();
+        ordered.sort_by_key(|desc| self.plugin_order.iter().position(|id| id == &desc.id)
+            .unwrap_or(usize::MAX));
+        ordered
+    }
+
     pub fn state(&self, id: &str) -> Option<&PluginState> {
         self.plugins.get(id)
     }
@@ -221,6 +266,8 @@ pub fn save_config(home: &Path, cfg: &SidebarPluginsConfig) -> Result<(), String
 pub fn save_changes(home: &Path, previous: &SidebarPluginsConfig, next: SidebarPluginsConfig) -> Result<(), String> {
     let mut current = load_config(home);
     if previous.position != next.position { current.position = next.position; }
+    if previous.block_order != next.block_order { current.block_order = next.block_order; }
+    if previous.plugin_order != next.plugin_order { current.plugin_order = next.plugin_order; }
     if previous.collapsed != next.collapsed { current.collapsed = next.collapsed; }
     if previous.hidden != next.hidden { current.hidden = next.hidden; }
     current.plugins.retain(|id, _| !previous.plugins.contains_key(id) || next.plugins.contains_key(id));
@@ -491,6 +538,34 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_order_round_trips_and_unrelated_settings_keep_it() {
+        use SidebarBlock::*;
+
+        let home = Tmp::new("order");
+        fs::create_dir_all(config_path(&home.0).parent().unwrap()).unwrap();
+        fs::write(config_path(&home.0), r#"{"position":"bottom"}"#).unwrap();
+        let starting_config = load_config(&home.0);
+        assert_eq!(starting_config.blocks(), [Workspaces, Plugins, Hermes]);
+        let mut config = starting_config.clone();
+        config.block_order = vec![Hermes, Workspaces, Plugins];
+        config.plugin_order = vec!["muse".into(), "gemini".into()];
+        save_config(&home.0, &config).unwrap();
+
+        let mut unrelated_edit = starting_config.clone();
+        unrelated_edit.collapsed = true;
+        save_changes(&home.0, &starting_config, unrelated_edit).unwrap();
+        let mut restored = load_config(&home.0);
+        assert!(restored.collapsed);
+        assert_eq!(restored.blocks(), config.block_order);
+        let descriptors = builtins();
+        let ids = restored.ordered_plugins(&descriptors).into_iter()
+            .map(|desc| desc.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["muse", "gemini", "chatgpt", "claude", "grok-bot", "dot"]);
+        restored.place_plugins(SidebarPosition::Top);
+        assert_eq!(restored.blocks(), [Plugins, Hermes, Workspaces]);
+    }
+
+    #[test]
     fn config_round_trips_position_collapsed_hidden_and_bookmarks() {
         let home = Tmp::new("cfg");
         assert_eq!(load_config(&home.0), SidebarPluginsConfig::default());
@@ -499,7 +574,7 @@ mod tests {
             position: SidebarPosition::Bottom,
             collapsed: true,
             hidden: true,
-            plugins: BTreeMap::new(),
+            ..SidebarPluginsConfig::default()
         };
         cfg.plugins.insert(
             "muse".into(),

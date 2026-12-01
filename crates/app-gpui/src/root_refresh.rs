@@ -1339,7 +1339,7 @@ enum StateSave {
         prefs: Box<hisyocode_core::ui_prefs::UiPrefs>,
         saved: Option<mpsc::Sender<Result<(), String>>>,
     },
-    Sidebar(hisyocode_core::sidebar_layout::SidebarLayout),
+    SidebarDimensions(u32, bool),
     File(&'static str, Box<dyn FnOnce() -> Result<(), String> + Send>),
     Barrier(mpsc::Sender<()>),
 }
@@ -1422,9 +1422,9 @@ impl RootView {
                             let _ = errors.send(error);
                         }
                     }
-                    StateSave::Sidebar(layout) => {
+                    StateSave::SidebarDimensions(width, collapsed) => {
                         let _span = hisyocode_core::dlog::slow("preferences.sidebar.save");
-                        if let Err(error) = hisyocode_core::sidebar_layout::save(&home, &layout) {
+                        if let Err(error) = hisyocode_core::sidebar_layout::save_dimensions(&home, width, collapsed) {
                             let _ = errors.send(error);
                         }
                     }
@@ -1471,12 +1471,13 @@ impl RootView {
     }
 
     pub(super) fn save_sidebar_layout(&self) -> Result<(), String> {
+        let layout = &self.fill.sidebar;
         if let Some(sender) = self.state_writer.as_ref().and_then(|writer| writer.sender.as_ref()) {
-            sender.send(StateSave::Sidebar(self.fill.sidebar.clone()))
+            sender.send(StateSave::SidebarDimensions(layout.width, layout.collapsed))
                 .map_err(|_| "サイドバーを保存できない".into())
         } else {
             let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
-            hisyocode_core::sidebar_layout::save(&base, &self.fill.sidebar)
+            hisyocode_core::sidebar_layout::save_dimensions(&base, layout.width, layout.collapsed)
         }
     }
 

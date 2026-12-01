@@ -6,6 +6,7 @@ use hisyocode_core::notion::{self, RecentPage};
 use hisyocode_core::{dlog, oauth, sys};
 
 use super::super::{disclosure_icon, input_field, InputField, RootView, Theme};
+use super::super::sidebar_reorder::{reorder_handle, SidebarItem};
 use super::NativePlugin;
 use crate::settings::{control_button, hint, setting_row};
 use crate::theme::{single_line, CONTROL_H, CONTROL_SM_H, R_MD, TEXT_XS};
@@ -159,7 +160,7 @@ impl NativePlugin for NotionPlugin {
                     .min_w_0()
                     .px_1()
                     .child(
-                        button_shell(
+                        reorder_handle(button_shell(
                             "notion-group-name",
                             ButtonVariant::Ghost,
                             false,
@@ -180,7 +181,7 @@ impl NativePlugin for NotionPlugin {
                                 root.last_error = NotionPlugin.select(root).err();
                                 cx.notify();
                             },
-                        )),
+                        )), SidebarItem::Plugin(ID.into()), theme, cx),
                     )
                     .child(
                         icon_button(

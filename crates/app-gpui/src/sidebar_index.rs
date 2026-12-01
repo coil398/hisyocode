@@ -11,6 +11,7 @@ use crate::session_list::AttentionReason;
 pub(super) struct SidebarIndex {
     pub layout: SidebarLayout,
     pub statuses: SidebarStatuses,
+    pub project_pins: BTreeSet<String>,
     pub owned_revision: (u64, u64),
     unread: std::cell::RefCell<Option<(u64, SidebarUnread)>>,
     phone_view: std::cell::RefCell<Option<PhoneView>>,
@@ -139,6 +140,7 @@ pub(super) struct SidebarRequest {
     mode: ListMode,
     workspaces: Workspaces,
     projects: project_meta::Store,
+    project_order: Vec<String>,
     meta: threads::MetaStore,
     expired_snoozes: usize,
     fresh_workspaces: BTreeMap<ThreadKey, u64>,
@@ -161,6 +163,7 @@ impl SidebarRequest {
             mode: root.list_mode,
             workspaces: root.workspaces.clone(),
             projects: root.refresh.frame.projects.clone(),
+            project_order: root.fill.sidebar.project_order.clone(),
             meta: root.sidebar.store.clone(),
             expired_snoozes,
             fresh_workspaces: root
@@ -354,6 +357,28 @@ impl SidebarIndex {
                 )
             }),
         );
+        let mut project_pins = BTreeSet::new();
+        if request.mode == ListMode::Project {
+            for session in sessions {
+                if session.cwd.as_deref().and_then(|cwd| project_meta::get(&request.projects, cwd))
+                    .is_some_and(|meta| meta.pin)
+                {
+                    if let Some((group, _)) = membership.get(&ThreadKey::of(session)) {
+                        if group.starts_with("folder:") {
+                            project_pins.insert(group.clone());
+                        }
+                    }
+                }
+            }
+            for workspace in &request.workspaces.workspaces {
+                if workspace.remote.is_none()
+                    && project_meta::get(&request.projects, std::path::Path::new(&workspace.folder))
+                        .is_some_and(|meta| meta.pin)
+                {
+                    project_pins.insert(format!("workspace:{}", workspace.id));
+                }
+            }
+        }
         let (mut sections, statuses) = RootView::grouped_sidebar_sections(
             &request.workspaces,
             sections,
@@ -361,6 +386,8 @@ impl SidebarIndex {
             &mut parents,
             &mut children,
             &own,
+            |group| (!project_pins.contains(group), request.project_order.iter()
+                .position(|id| id == group).unwrap_or(usize::MAX)),
         );
         for keys in children.values_mut() {
             keys.sort_by_key(|key| statuses.get(key).priority());
@@ -373,6 +400,7 @@ impl SidebarIndex {
         Self {
             layout: (sections, parents, children),
             statuses,
+            project_pins,
             owned_revision: request.owned_revision,
             unread: Default::default(),
             phone_view: Default::default(),
@@ -875,6 +903,23 @@ mod phone_tests {
                 .map(|row| row["key"].as_str().unwrap()).collect::<Vec<_>>();
             assert_eq!(keys, root.visible_sidebar_keys().iter().map(|key| key.0.as_str()).collect::<Vec<_>>());
         }
+        root.workspaces.grouped = Some(true);
+        let groups = |response: &Value| {
+            response["body"]["sections"].as_array().unwrap().iter()
+                .filter(|section| section["group"].is_null())
+                .map(|section| section["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        root.publish_phone_sidebar(&root.compute_sidebar_index());
+        let before = rpc("phone.list", json!({}));
+        let mut order = groups(&before);
+        assert_eq!(order[0], "workspace:1");
+        let first = order.remove(0);
+        order.insert(1, first);
+        hisyocode_core::sidebar_layout::save_project_order(home.path(), order.clone()).unwrap();
+        root.fill.sidebar = hisyocode_core::sidebar_layout::load(home.path());
+        root.publish_phone_sidebar(&root.compute_sidebar_index());
+        assert_eq!(groups(&rpc("phone.list", json!({}))), order);
         for hidden in ["codex/h-archive", "codex/h-deleted", "codex/h-hidden-project", "claude/external"] {
             assert_eq!(rpc("phone.detail", json!({"key": hidden}))["error"], "スレッドが見つからない");
         }

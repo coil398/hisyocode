@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{div, px, rgb, AnyElement, ClickEvent, ClipboardItem, Context, Pixels, Point, SharedString};
 use hisyocode_core::sidebar_plugins::{
-    self, PluginBookmark, PluginDescriptor, PluginKind, SidebarPluginsConfig, SidebarPosition,
+    self, PluginBookmark, PluginDescriptor, PluginKind, SidebarBlock, SidebarPluginsConfig, SidebarPosition,
 };
 
 use super::{
@@ -14,6 +14,7 @@ use super::{
     RootView, Theme,
 };
 use super::plugin_host::{self, native_plugin, NativeState, NATIVE_PLUGINS};
+use super::sidebar_reorder::{reorder_handle, SidebarItem};
 use crate::settings::{control_button, hint, setting_row, toggle_switch, Page};
 use crate::theme::single_line;
 use crate::ui::{icon, icon_button, icon_close_button, provider_logo, ButtonVariant, Icon};
@@ -24,7 +25,7 @@ pub(crate) struct PluginsPanel {
     pub(crate) descriptors: Vec<PluginDescriptor>,
     pub(crate) native_state: NativeState,
     pub(crate) config: SidebarPluginsConfig,
-    saved_config: RefCell<SidebarPluginsConfig>,
+    pub(super) saved_config: RefCell<SidebarPluginsConfig>,
     pub(crate) selected: Option<String>,
     pub(crate) url_drafts: BTreeMap<String, String>,
     pub(crate) page_url_draft: String,
@@ -177,9 +178,10 @@ impl RootView {
             return Vec::new();
         }
         self.plugins
-            .descriptors
-            .iter()
-            .filter(|desc| self.is_plugin_enabled(&desc.id) && !self.is_plugin_hidden(&desc.id))
+            .config
+            .ordered_plugins(&self.plugins.descriptors)
+            .into_iter()
+            .filter(|desc| desc.id != "hermes" && self.is_plugin_enabled(&desc.id) && !self.is_plugin_hidden(&desc.id))
             .collect()
     }
 
@@ -187,8 +189,24 @@ impl RootView {
         !self.visible_sidebar_plugins().is_empty()
     }
 
-    pub(crate) fn show_plugins_at(&self, pos: SidebarPosition) -> bool {
-        self.plugins.config.position == pos && self.has_visible_sidebar_plugins()
+    pub(super) fn sidebar_blocks(&self) -> Vec<SidebarBlock> {
+        self.plugins.config.blocks().into_iter().filter(|block| match block {
+            SidebarBlock::Plugins => self.has_visible_sidebar_plugins(),
+            SidebarBlock::Hermes => !self.plugins.config.hidden
+                && self.is_plugin_enabled("hermes") && !self.is_plugin_hidden("hermes"),
+            SidebarBlock::Workspaces => true,
+        }).collect()
+    }
+
+    pub(super) fn render_sidebar_plugin_block(
+        &self, block: SidebarBlock, theme: Theme, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match block {
+            SidebarBlock::Plugins => self.render_plugins_sidebar_section(cx),
+            SidebarBlock::Hermes => native_plugin("hermes").expect("registered Hermes plugin")
+                .render_sidebar(self, theme, cx),
+            SidebarBlock::Workspaces => unreachable!("workspace block is rendered in the sidebar list"),
+        }
     }
 
     pub(crate) fn web_plugin_obstructed(&self) -> bool {
@@ -378,7 +396,7 @@ impl RootView {
     }
 
     pub(super) fn set_plugins_position(&mut self, pos: SidebarPosition) -> Result<(), String> {
-        self.plugins.config.position = pos;
+        self.plugins.config.place_plugins(pos);
         self.save_plugins_config()
     }
 
@@ -916,13 +934,12 @@ impl RootView {
 
     pub(super) fn render_plugins_sidebar_section(
         &self,
-        pos: SidebarPosition,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = Theme::current();
         let visible = self.visible_sidebar_plugins();
         let open = !self.plugins.config.collapsed;
-        let (pos_icon, pos_tip) = match pos {
+        let (pos_icon, pos_tip) = match self.plugins.config.position {
             SidebarPosition::Top => (Icon::ArrowDown, "プラグインを下へ移動"),
             SidebarPosition::Bottom => (Icon::ArrowUp, "プラグインを上へ移動"),
         };
@@ -936,9 +953,12 @@ impl RootView {
             .min_w_0()
             .px_1()
             .child(
-                workspaces::disclosure_header("plugins-group-toggle", theme, cx, |root| {
-                    root.toggle_plugins_collapsed()
-                })
+                reorder_handle(
+                    workspaces::disclosure_header("plugins-group-toggle", theme, cx, |root| {
+                        root.toggle_plugins_collapsed()
+                    }),
+                    SidebarItem::Block(SidebarBlock::Plugins), theme, cx,
+                )
                 .debug_selector(|| "plugins-group-toggle".into())
                 .flex()
                 .flex_1()
@@ -955,9 +975,8 @@ impl RootView {
                     if open {
                         self.unread.web_total - visible.iter()
                             .map(|desc| u64::from(self.unread.web_count(&desc.id))).sum::<u64>()
-                            + if visible.iter().any(|desc| desc.id == "hermes") { 0 } else { self.unread.hermes_total }
                     } else {
-                        self.unread.web_total + self.unread.hermes_total
+                        self.unread.web_total
                     }, theme,
                 ))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(|root, event: &gpui::MouseDownEvent, _, cx| {
@@ -965,7 +984,7 @@ impl RootView {
                     let web = root.plugins.descriptors.iter()
                         .filter(|desc| desc.kind == PluginKind::WebPage && root.is_plugin_enabled(&desc.id))
                         .map(|desc| desc.id.clone()).collect();
-                    root.open_mark_all_menu(root.hermes.keys().collect(), web, event.position);
+                    root.open_mark_all_menu(Vec::new(), web, event.position);
                     cx.notify();
                 }))
                 .child(
@@ -1026,30 +1045,8 @@ impl RootView {
                 .map(|desc| match native_plugin(&desc.id) {
                     Some(plugin) => plugin.render_sidebar(self, theme, cx),
                     None => self.render_web_plugin_sidebar_row(desc, theme, cx),
-                })
-                .collect::<Vec<_>>();
-            let body = if pos == SidebarPosition::Bottom {
-                div()
-                    .id("plugins-bottom-body")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .max_h(px(260.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.plugins.bottom_scroll)
-                    .children(children)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
-                    .children(children)
-                    .into_any_element()
-            };
-            root_box = root_box.child(body);
+                });
+            root_box = root_box.child(div().flex().flex_col().gap_1().w_full().children(children));
         }
 
         root_box.into_any_element()
@@ -1187,6 +1184,7 @@ impl RootView {
                 cx.notify();
             }));
 
+        let row = reorder_handle(row, SidebarItem::Plugin(id.clone()), theme, cx);
         let mut container = div().flex().flex_col().w_full().min_w_0().child(row);
         if !bookmarks.is_empty() && open_bookmarks {
             let plugin_id = id;
@@ -1221,9 +1219,14 @@ impl RootView {
         container.into_any_element()
     }
 
-    pub(super) fn render_plugins_rail_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_plugins_rail_items(&self, block: SidebarBlock, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = Theme::current();
-        self.visible_sidebar_plugins()
+        let visible = match block {
+            SidebarBlock::Plugins => self.visible_sidebar_plugins(),
+            SidebarBlock::Hermes => self.plugins.descriptor("hermes").into_iter().collect(),
+            SidebarBlock::Workspaces => Vec::new(),
+        };
+        visible
             .into_iter()
             .map(|desc| {
                 if desc.kind == PluginKind::Native {

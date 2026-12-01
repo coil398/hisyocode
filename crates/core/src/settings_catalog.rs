@@ -858,7 +858,7 @@ impl Snapshot<'_> {
                     if id == "plugins-visibility" {
                         config.hidden = !flag()?;
                     } else {
-                        config.position = serde_json::from_value(value).map_err(|_| invalid)?;
+                        config.place_plugins(serde_json::from_value(value).map_err(|_| invalid)?);
                     }
                     sidebar_plugins::save_config(self.home, &config)
                 }

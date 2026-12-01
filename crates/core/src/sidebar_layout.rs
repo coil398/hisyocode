@@ -1,8 +1,10 @@
-//! サイドバー幅の保存。狭い幅では折りたたみ寄りにする。
+//! サイドバーの幅とプロジェクトの表示順を保存する。
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::events::{ensure_dir, save_atomic};
 
 pub const MIN_WIDTH: u32 = 160;
 pub const MAX_WIDTH: u32 = 560;
@@ -14,6 +16,8 @@ pub struct SidebarLayout {
     pub width: u32,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_order: Vec<String>,
 }
 
 impl Default for SidebarLayout {
@@ -21,6 +25,7 @@ impl Default for SidebarLayout {
         Self {
             width: DEFAULT_WIDTH,
             collapsed: false,
+            project_order: Vec::new(),
         }
     }
 }
@@ -48,16 +53,44 @@ pub fn load(home: &Path) -> SidebarLayout {
 
 pub fn save(home: &Path, layout: &SidebarLayout) -> Result<(), String> {
     let dest = path(home);
-    if let Some(dir) = dest.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
+    let dir = home.join(".hisyocode");
+    ensure_dir(&dir).map_err(|e| e.to_string())?;
     let mut layout = layout.clone();
     layout.width = clamp_width(layout.width);
-    fs::write(
-        dest,
-        serde_json::to_string_pretty(&layout).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec_pretty(&layout).map_err(|e| e.to_string())?;
+    save_atomic(&dir, &dest, &bytes).map_err(|e| e.to_string())
+}
+
+pub fn save_dimensions(home: &Path, width: u32, collapsed: bool) -> Result<(), String> {
+    let mut layout = load(home);
+    layout.width = width;
+    layout.collapsed = collapsed;
+    save(home, &layout)
+}
+
+pub fn save_project_order(home: &Path, order: Vec<String>) -> Result<(), String> {
+    let mut layout = load(home);
+    layout.project_order = order;
+    save(home, &layout)
+}
+
+pub fn move_relative<T: Eq>(order: &mut Vec<T>, source: &T, target: &T, after: bool) -> bool {
+    if source == target {
+        return false;
+    }
+    let Some(from) = order.iter().position(|id| id == source) else {
+        return false;
+    };
+    let Some(target) = order.iter().position(|id| id == target) else {
+        return false;
+    };
+    let to = target + usize::from(after) - usize::from(from < target);
+    if from == to {
+        return false;
+    }
+    let item = order.remove(from);
+    order.insert(to, item);
+    true
 }
 
 #[cfg(test)]
@@ -88,12 +121,47 @@ mod tests {
             &SidebarLayout {
                 width: 9_000,
                 collapsed: true,
+                ..SidebarLayout::default()
             },
         )
         .unwrap();
         let loaded = load(&home);
         assert_eq!(loaded.width, MAX_WIDTH);
         assert!(loaded.collapsed);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn project_order_and_dimensions_preserve_each_other() {
+        let home = tmp();
+        ensure_dir(&home.join(".hisyocode")).unwrap();
+        fs::write(path(&home), r#"{"width":320,"collapsed":true}"#).unwrap();
+        let original = load(&home);
+        assert!(original.project_order.is_empty());
+        let mut order = vec!["workspace:1".to_owned(), "workspace:2".to_owned()];
+        assert!(move_relative(
+            &mut order,
+            &"workspace:1".into(),
+            &"workspace:2".into(),
+            true
+        ));
+        save_project_order(&home, order.clone()).unwrap();
+        assert_eq!(
+            load(&home),
+            SidebarLayout {
+                project_order: order.clone(),
+                ..original
+            }
+        );
+        save_dimensions(&home, 240, false).unwrap();
+        assert_eq!(
+            load(&home),
+            SidebarLayout {
+                width: 240,
+                collapsed: false,
+                project_order: order
+            }
+        );
         let _ = fs::remove_dir_all(&home);
     }
 }

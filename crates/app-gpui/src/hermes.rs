@@ -1,4 +1,5 @@
 use super::plugin_host::NativePlugin;
+use super::sidebar_reorder::{reorder_handle, SidebarItem};
 use super::{button, disclosure_icon, dispatch_icon_button, input_field, Focus, InputField, RootView, Theme, TurnProgress};
 use crate::session_list::TranscriptPlan;
 use crate::ui::{icon_button, provider_logo, ButtonVariant, Icon, ProviderAsset};
@@ -9,6 +10,7 @@ use hisyocode_core::hermes::{
     self, Action, Capabilities, Client, Config, DetailDisplay, SessionRow, Status, Update,
 };
 use hisyocode_core::session::Session;
+use hisyocode_core::sidebar_plugins::SidebarBlock;
 use hisyocode_core::threads::ThreadKey;
 
 const ID: &str = "hermes";
@@ -140,6 +142,11 @@ impl HermesPanel {
 
     pub(super) fn enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_for_sidebar_test(&mut self) {
+        self.config.enabled = true;
     }
 
     fn configure(&mut self, config: Config) {
@@ -848,7 +855,9 @@ impl RootView {
             .flex().flex_col().w_full().flex_shrink_0()
             .child(div().id("hermes-group-header").group("hermes-header")
                 .flex().items_center().gap_1().min_w_0().px_1()
-                .child(div().id("hermes-group-name").flex().flex_1().min_w_0()
+                .child(reorder_handle(div().id("hermes-group-name")
+                    .debug_selector(|| "hermes-group-name".into())
+                    .flex().flex_1().min_w_0()
                     .items_center().gap_1().px_1().py_1().cursor_pointer()
                     .rounded(crate::theme::R_SM).hover(|style| style.bg(rgb(theme.bg[2])))
                     .child(disclosure_icon(open, theme))
@@ -862,7 +871,7 @@ impl RootView {
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                         root.last_error = root.toggle_hermes_collapsed().err();
                         cx.notify();
-                    })))
+                    })), SidebarItem::Block(SidebarBlock::Hermes), theme, cx))
                 .when(self.hermes.caps.create && self.hermes.create_selection.is_none(), |row| {
                     row.child(icon_button("hermes-new", Icon::Plus, "Hermes で新規スレッド",
                             ButtonVariant::Ghost, false, true, theme)

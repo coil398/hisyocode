@@ -1,0 +1,437 @@
+use std::{path::Path, sync::mpsc};
+
+use gpui::{div, prelude::*, rgb, Context, Div, Stateful};
+use hisyocode_core::{
+    settings_catalog,
+    sidebar_layout::{self, move_relative},
+    sidebar_plugins::{self, SidebarBlock, SidebarPluginsConfig, SidebarPosition},
+};
+
+use super::{workspaces, RootView, Theme};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum SidebarItem {
+    Block(SidebarBlock),
+    Plugin(String),
+    Project { id: String, pinned: bool },
+}
+
+impl SidebarItem {
+    fn accepts(&self, source: &Self) -> bool {
+        self != source
+            && match (self, source) {
+                (Self::Block(_), Self::Block(_)) | (Self::Plugin(_), Self::Plugin(_)) => true,
+                (Self::Project { pinned: a, .. }, Self::Project { pinned: b, .. }) => a == b,
+                _ => false,
+            }
+    }
+}
+
+pub(super) fn reorder_handle(
+    handle: Stateful<Div>,
+    item: SidebarItem,
+    theme: Theme,
+    cx: &mut Context<RootView>,
+) -> Stateful<Div> {
+    let target = |after| {
+        let accepts = item.clone();
+        let target = item.clone();
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(gpui::relative(0.5))
+            .border_color(gpui::transparent_black())
+            .when(after, |edge| edge.bottom_0().border_b_2())
+            .when(!after, |edge| edge.top_0().border_t_2())
+            .can_drop(move |source, _, _| {
+                source
+                    .downcast_ref::<SidebarItem>()
+                    .is_some_and(|source| accepts.accepts(source))
+            })
+            .drag_over::<SidebarItem>(move |style, _, _, _| style.border_color(rgb(theme.accent)))
+            .on_drop(cx.listener(move |root, source: &SidebarItem, _, cx| {
+                if let Err(error) = root.reorder_sidebar(source, &target, after, cx) {
+                    root.last_error = Some(error);
+                }
+                cx.notify();
+            }))
+    };
+    let before = target(false);
+    let after = target(true);
+    handle
+        .relative()
+        .on_drag(item, |_, _, _, cx| cx.new(|_| DragPreview))
+        .cursor(gpui::CursorStyle::OpenHand)
+        .child(before)
+        .child(after)
+}
+
+struct DragPreview;
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+enum Order {
+    Blocks(Vec<SidebarBlock>),
+    Plugins(Vec<String>),
+    Projects(Vec<String>),
+}
+
+impl Order {
+    fn save(&self, home: &Path) -> Result<(), String> {
+        if let Self::Projects(ids) = self {
+            return sidebar_layout::save_project_order(home, ids.clone());
+        }
+        settings_catalog::update(|| {
+            let mut config = sidebar_plugins::load_config(home);
+            self.apply_to_plugins(&mut config);
+            sidebar_plugins::save_config(home, &config)
+        })
+    }
+
+    fn apply_to_plugins(&self, config: &mut SidebarPluginsConfig) {
+        match self {
+            Self::Blocks(blocks) => {
+                config.block_order.clone_from(blocks);
+                config.position = if blocks
+                    .iter()
+                    .position(|block| *block == SidebarBlock::Plugins)
+                    < blocks
+                        .iter()
+                        .position(|block| *block == SidebarBlock::Workspaces)
+                {
+                    SidebarPosition::Top
+                } else {
+                    SidebarPosition::Bottom
+                };
+            }
+            Self::Plugins(ids) => config.plugin_order.clone_from(ids),
+            Self::Projects(_) => {}
+        }
+    }
+}
+
+impl RootView {
+    fn reorder_sidebar(
+        &mut self,
+        source: &SidebarItem,
+        target: &SidebarItem,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.sidebar_order_saving || !target.accepts(source) {
+            return Ok(());
+        }
+        let order = match (source, target) {
+            (SidebarItem::Block(source), SidebarItem::Block(target)) => {
+                let mut blocks = self.plugins.config.blocks();
+                move_relative(&mut blocks, source, target, after).then_some(Order::Blocks(blocks))
+            }
+            (SidebarItem::Plugin(source), SidebarItem::Plugin(target)) => {
+                let mut ids: Vec<_> = self
+                    .plugins
+                    .config
+                    .ordered_plugins(&self.plugins.descriptors)
+                    .into_iter()
+                    .filter(|desc| desc.id != "hermes")
+                    .map(|desc| desc.id.clone())
+                    .collect();
+                move_relative(&mut ids, source, target, after).then_some(Order::Plugins(ids))
+            }
+            (
+                SidebarItem::Project { id: source, pinned },
+                SidebarItem::Project { id: target, .. },
+            ) => {
+                let index = self.cached_sidebar_layout();
+                if index.project_pins.contains(source) != *pinned
+                    || index.project_pins.contains(target) != *pinned
+                {
+                    return Ok(());
+                }
+                let mut ids: Vec<_> = index
+                    .layout
+                    .0
+                    .iter()
+                    .filter(|(id, _, _)| workspaces::sidebar_group(id) == Some(id.as_str()))
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                for id in &self.fill.sidebar.project_order {
+                    if !ids.contains(id) {
+                        ids.push(id.clone());
+                    }
+                }
+                move_relative(&mut ids, source, target, after).then_some(Order::Projects(ids))
+            }
+            _ => return Ok(()),
+        };
+        let Some(order) = order else { return Ok(()) };
+        let home = self
+            .term_base
+            .clone()
+            .unwrap_or_else(hisyocode_core::sys::home_dir);
+        let (saved, result) = mpsc::channel();
+        self.save_state_file("preferences.sidebar.order.save", move || {
+            let message = order
+                .save(&home)
+                .map(|()| order)
+                .map_err(|error| format!("並び順を保存できない: {error}"));
+            let _ = saved.send(message);
+            Ok(())
+        })?;
+        self.sidebar_order_saving = true;
+        cx.spawn(async move |root, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    result
+                        .recv()
+                        .unwrap_or_else(|_| Err("並び順を保存できない".into()))
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.sidebar_order_saving = false;
+                match result {
+                    Ok(Order::Projects(ids)) => root.fill.sidebar.project_order = ids,
+                    Ok(order) => {
+                        order.apply_to_plugins(&mut root.plugins.config);
+                        order.apply_to_plugins(root.plugins.saved_config.get_mut());
+                    }
+                    Err(error) => root.last_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, px, size, Modifiers, MouseButton, Pixels, Point, VisualTestContext};
+    use hisyocode_core::{project_meta, workspaces::Workspace};
+
+    use super::*;
+    use crate::root::{ListMode, TurnStatus};
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+    }
+
+    fn drag_start(
+        cx: &mut VisualTestContext,
+        source: &'static str,
+        target: &'static str,
+        after: bool,
+    ) -> Point<Pixels> {
+        let start = cx.debug_bounds(source).unwrap().center();
+        let bounds = cx.debug_bounds(target).unwrap();
+        let end = point(
+            bounds.center().x,
+            if after {
+                bounds.bottom() - px(3.)
+            } else {
+                bounds.top() + px(3.)
+            },
+        );
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_move(start, None, modifiers);
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            point(start.x + px(8.), start.y),
+            MouseButton::Left,
+            modifiers,
+        );
+        draw(cx);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        draw(cx);
+        end
+    }
+
+    fn release(cx: &mut VisualTestContext, end: Point<Pixels>) {
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    fn assert_above(cx: &mut VisualTestContext, top: &'static str, bottom: &'static str) {
+        assert!(
+            cx.debug_bounds(top).unwrap().top() < cx.debug_bounds(bottom).unwrap().top(),
+            "{top} should be above {bottom}"
+        );
+    }
+
+    #[gpui::test]
+    fn sidebar_reorder_plugins_and_blocks_persist_and_cancel(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(home.path().into());
+            root.start_plugins(home.path());
+            root.hermes.enable_for_sidebar_test();
+            for id in ["gemini", "grok-bot", "muse"] {
+                root.plugins.config.state_mut(id).enabled = true;
+            }
+            root.save_plugins_config().unwrap();
+            root
+        });
+        cx.simulate_resize(size(px(1100.), px(880.)));
+        draw(cx);
+        assert_above(cx, "plugin-row-gemini", "plugin-row-muse");
+        assert_above(cx, "plugins-group-toggle", "hermes-group-name");
+        assert_above(cx, "hermes-group-name", "workspace-heading");
+
+        let end = drag_start(cx, "plugin-row-gemini", "workspace-heading", false);
+        release(cx, end);
+        assert!(sidebar_plugins::load_config(home.path())
+            .plugin_order
+            .is_empty());
+        let end = drag_start(cx, "plugin-row-gemini", "plugin-row-muse", true);
+        assert!(cx.update(|_, app| app.has_active_drag()));
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|_, app| app.has_active_drag()));
+        release(cx, end);
+        assert!(sidebar_plugins::load_config(home.path())
+            .plugin_order
+            .is_empty());
+
+        let end = drag_start(cx, "plugin-row-gemini", "plugin-row-muse", true);
+        release(cx, end);
+        assert_above(cx, "plugin-row-muse", "plugin-row-gemini");
+
+        let end = drag_start(cx, "hermes-group-name", "plugins-group-toggle", false);
+        release(cx, end);
+        assert_above(cx, "hermes-group-name", "plugins-group-toggle");
+        let end = drag_start(cx, "workspace-heading", "plugins-group-toggle", false);
+        release(cx, end);
+        assert_above(cx, "hermes-group-name", "workspace-heading");
+        assert_above(cx, "workspace-heading", "plugins-group-toggle");
+        assert_eq!(
+            sidebar_plugins::load_config(home.path()).blocks(),
+            [
+                SidebarBlock::Hermes,
+                SidebarBlock::Workspaces,
+                SidebarBlock::Plugins
+            ]
+        );
+
+        view.update(cx, |root, cx| {
+            root.start_plugins(home.path());
+            root.hermes.enable_for_sidebar_test();
+            cx.notify();
+        });
+        draw(cx);
+        assert_above(cx, "hermes-group-name", "workspace-heading");
+        assert_above(cx, "workspace-heading", "plugins-group-toggle");
+        assert_above(cx, "plugin-row-muse", "plugin-row-gemini");
+    }
+
+    #[gpui::test]
+    fn sidebar_reorder_projects_stay_in_pin_group_and_restore(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut thread =
+                crate::root::test_session("sidebar-project", "Thread", TurnStatus::Completed);
+            thread.cwd = Some("/projects/a".into());
+            let mut root = RootView::with_sessions(vec![thread]);
+            root.term_base = Some(home.path().into());
+            root.refresh.frame.default_permission =
+                Some(hisyocode_core::session::PermissionMode::Supervised);
+            root.list_mode = ListMode::Project;
+            for (name, folder, pinned) in [
+                ("A", "/projects/a", true),
+                ("B", "/projects/b", true),
+                ("C", "/projects/c", false),
+                ("D", "/projects/d", false),
+            ] {
+                if pinned {
+                    project_meta::set_pin(home.path(), Path::new(folder), true).unwrap();
+                }
+                root.workspaces.put(Workspace {
+                    name: name.into(),
+                    folder: folder.into(),
+                    ..Workspace::default()
+                });
+            }
+            root.refresh.frame.projects = project_meta::load(home.path());
+            root
+        });
+        cx.simulate_resize(size(px(1100.), px(880.)));
+        draw(cx);
+        let [a, b, c, d] = [
+            "section-workspace:1",
+            "section-workspace:2",
+            "section-workspace:3",
+            "section-workspace:4",
+        ];
+        view.read_with(cx, |root, _| {
+            let pins = root.compute_sidebar_index().project_pins;
+            assert_eq!(
+                pins.into_iter().collect::<Vec<_>>(),
+                ["workspace:1", "workspace:2"]
+            );
+        });
+
+        let end = drag_start(cx, b, c, true);
+        release(cx, end);
+        assert_eq!(
+            sidebar_layout::load(home.path()).project_order,
+            Vec::<String>::new()
+        );
+
+        let end = drag_start(cx, b, a, false);
+        release(cx, end);
+        let end = drag_start(cx, c, d, true);
+        release(cx, end);
+        assert_eq!(
+            sidebar_layout::load(home.path()).project_order,
+            ["workspace:2", "workspace:1", "workspace:4", "workspace:3"]
+        );
+
+        view.update(cx, |root, cx| {
+            root.fill.sidebar = sidebar_layout::load(home.path());
+            cx.notify();
+        });
+        draw(cx);
+        assert_above(cx, b, a);
+        assert_above(cx, a, d);
+        assert_above(cx, d, c);
+
+        let end = drag_start(cx, "thread-codex/sidebar-project", b, false);
+        assert!(!cx.update(|_, app| app.has_active_drag()));
+        release(cx, end);
+        assert_above(cx, b, a);
+    }
+
+    #[gpui::test]
+    fn sidebar_reorder_write_failure_keeps_previous_rows(cx: &mut gpui::TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(Vec::new());
+            root.term_base = Some(home.path().into());
+            root.start_plugins(home.path());
+            for id in ["gemini", "muse"] {
+                root.plugins.config.state_mut(id).enabled = true;
+            }
+            root.start_state_writer(home.path().into());
+            root
+        });
+        std::fs::create_dir_all(sidebar_plugins::config_path(home.path())).unwrap();
+        cx.simulate_resize(size(px(1100.), px(880.)));
+        draw(cx);
+        let end = drag_start(cx, "plugin-row-gemini", "plugin-row-muse", true);
+        release(cx, end);
+        assert_above(cx, "plugin-row-gemini", "plugin-row-muse");
+        view.read_with(cx, |root, _| {
+            assert!(root
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("並び順を保存できない")));
+            assert!(root.plugins.config.plugin_order.is_empty());
+        });
+    }
+}
