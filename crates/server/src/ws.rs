@@ -2263,12 +2263,12 @@ mod tests {
                     await prompt.fill("もう一件");
                     await send.click();
                     await page.getByText("応答待ちがタイムアウト").waitFor();
-                    assert.equal(await prompt.inputValue(), "もう一件");
+                    assert.equal(await prompt.innerText(), "もう一件");
                     await send.click();
-                    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
                     await prompt.fill("もう一件");
                     await send.click();
-                    await page.waitForFunction(() => !document.querySelector("#prompt").value);
+                    await page.waitForFunction(() => !document.querySelector("#prompt").innerText);
                     assert.equal(sends.length, 3);
                     assert.ok(sends[0]);
                     assert.equal(sends[0], sends[1]);

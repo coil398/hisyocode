@@ -341,7 +341,7 @@ function showPair() {
   for (const id of ["turns", "approvals", "pending", "queue", "list", "diff-files"]) $(id).replaceChildren();
   if (history.state?.settings) history.replaceState(null, "", "/");
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  $("prompt").value = "";
+  setPromptText($("prompt"), "");
   $("photos").value = "";
   heading("hisyocode");
   for (const id of ["back", "thread-list", "thread-status", "conversation", "open-settings", "show-diff", "thread-menu", "new-thread"]) show(id, false);
@@ -620,7 +620,7 @@ function routeToLocation() {
   closeImage();
   if (!state.connected) return;
   const fromConversation = Boolean(state.target);
-  if (state.target && state.route) state.drafts.set(state.route, $("prompt").value);
+  if (state.target && state.route) state.drafts.set(state.route, promptText($("prompt")));
   const params = new URLSearchParams(location.hash.slice(1));
   const key = params.get("thread");
   const threadId = params.get("id");
@@ -632,10 +632,10 @@ function routeToLocation() {
   state.earlier = [];
   state.marked = null;
   state.following = true;
-  $("prompt").value = state.drafts.get(state.route) || "";
+  setPromptText($("prompt"), state.drafts.get(state.route) || "");
   $("photos").value = "";
   photosChanged();
-  resizePrompt();
+  followTranscript();
   for (const id of ["turns", "approvals", "pending", "queue"]) {
     $(id).replaceChildren();
     delete $(id).dataset.content;
@@ -739,7 +739,6 @@ function applyDetail(detail, fresh = true) {
   show("photo-button", detail.supportsImages);
   show("choose-model", detail.canSend);
   updateComposer();
-  resizePrompt();
   drawTurns();
   drawActivity(detail);
   updateElapsed();
@@ -803,12 +802,10 @@ function followTranscript() {
 function updateComposer() {
   const detail = state.detail;
   if (!detail) return;
-  const hasDraft = Boolean($("prompt").value.trim() || $("photos").files.length);
+  const hasDraft = Boolean(promptText($("prompt")).trim() || $("photos").files.length);
   $("compose").classList.toggle("has-draft", hasDraft);
-  show("send", detail.canSend && !detail.canInterrupt);
-  show("interrupt", detail.canInterrupt);
-  show("queue-send", detail.canSend && detail.canInterrupt && hasDraft);
-  show("send-now", detail.canSend && detail.canSendNow && hasDraft);
+  show("send", detail.canSend && (hasDraft || !detail.canInterrupt));
+  show("interrupt", !hasDraft && detail.canInterrupt);
   const provider = detail.thread.provider;
   const options = turnOptions.get(state.route);
   const model = options?.label || detail.model;
@@ -822,11 +819,35 @@ function updateComposer() {
   }
 }
 
-function resizePrompt() {
-  const prompt = $("prompt");
-  prompt.style.height = "0px";
-  prompt.style.height = `${prompt.scrollHeight + 2}px`;
-  followTranscript();
+function promptText(prompt) {
+  // Native editing uses block elements for lines and an extra break for the caret.
+  // Read the DOM so saving a draft still works when the composer is hidden.
+  let text = "";
+  let previousBlock = false;
+  for (const node of prompt.childNodes) {
+    const block = node.nodeName === "DIV" || node.nodeName === "P";
+    const previous = node.previousSibling;
+    if (previousBlock || (block && previous && previous.nodeName !== "BR")) text += "\n";
+    if (node.nodeName === "BR") {
+      if (node.nextSibling) text += "\n";
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      text += promptText(node);
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      if (node.data !== "\n" || node.nextSibling || !previous) text += node.data;
+    }
+    previousBlock = block;
+  }
+  return text;
+}
+
+function setPromptText(prompt, text) {
+  prompt.textContent = text;
+  prompt.toggleAttribute("data-empty", !text);
+}
+
+function focusPromptEnd(prompt) {
+  prompt.focus();
+  getSelection().collapse(prompt, prompt.childNodes.length);
 }
 
 function drawTurns() {
@@ -980,9 +1001,10 @@ function messageActions(text) {
   const quote = button("引用", () => {
     const prompt = $("prompt");
     const quoteText = text.split("\n").map(line => `> ${line}`).join("\n");
-    prompt.value = prompt.value ? `${prompt.value}\n\n${quoteText}` : quoteText;
+    const draft = promptText(prompt);
+    setPromptText(prompt, draft ? `${draft}\n\n${quoteText}` : quoteText);
     prompt.dispatchEvent(new Event("input", { bubbles: true }));
-    prompt.focus();
+    focusPromptEnd(prompt);
     actions.open = false;
   }, "quiet");
   const spawn = button("新しいスレッド", async () => {
@@ -1192,16 +1214,17 @@ async function promptParts(text, files) {
 const turnOptions = new Map();
 let picker = null;
 
-async function send(now) {
+async function send() {
   if (!state.online || !state.detail?.canSend || $("send").disabled) return;
-  const text = $("prompt").value;
+  const text = promptText($("prompt"));
   const files = Array.from($("photos").files);
   if (!text.trim() && files.length === 0) return;
+  const now = state.detail.canInterrupt && state.detail.canSendNow;
   const fields = state.target;
   const route = state.route;
   const { model, effort } = turnOptions.get(route) || {};
   const options = { model, effort };
-  $("send").disabled = $("send-now").disabled = $("queue-send").disabled = true;
+  $("send").disabled = true;
   show("activity", true);
   statusLabel($("activity-label"), "送信中", true);
   try {
@@ -1217,13 +1240,12 @@ async function send(now) {
     await rpc("phone.send", { ...fields, parts, options, now, sendId: attempt.id });
     state.pendingSends.delete(route);
     if (state.route === route) {
-      if ($("prompt").value === text) $("prompt").value = "";
+      if (promptText($("prompt")) === text) setPromptText($("prompt"), "");
       if (files.every((file, index) => $("photos").files[index] === file) &&
           $("photos").files.length === files.length) {
         $("photos").value = "";
         photosChanged();
       }
-      resizePrompt();
       updateComposer();
       state.following = true;
       followTranscript();
@@ -1235,7 +1257,7 @@ async function send(now) {
   } catch (error) {
     handleError(error);
   } finally {
-    $("send").disabled = $("send-now").disabled = $("queue-send").disabled = false;
+    $("send").disabled = false;
     if (state.detail) drawActivity(state.detail);
     else show("activity", false);
   }
@@ -1369,9 +1391,8 @@ function fillLaunchOptions() {
   if (accounts.includes(agent?.defaults?.account)) $("account").value = agent.defaults.account;
   show("account-label", accounts.length > 0);
   const modes = agent?.permissions || [];
-  const names = permissionLabels[agent?.id] || permissionLabels.default;
   $("permission").replaceChildren(...modes.map(mode =>
-    new Option(agent?.permissionLabels?.[mode] || names[mode] || mode, mode)));
+    new Option(agent?.permissionLabels?.[mode] || mode, mode)));
   const permissionMode = saved && modes.includes(saved.permissionMode)
     ? saved.permissionMode : agent?.defaultPermission;
   if (modes.includes(permissionMode)) $("permission").value = permissionMode;
@@ -1427,7 +1448,7 @@ async function openModel(fresh, source = null, spawnQuote = null) {
   $("model-submit").title = action;
   $("model-submit").querySelector("span").textContent = action;
   $("model-submit").disabled = true;
-  $("initial-prompt").value = spawnQuote || "";
+  setPromptText($("initial-prompt"), spawnQuote || "");
   updateLaunchDraft();
   $("initial-photos").value = "";
   photosChanged("initial-photos", "initial-photo-button");
@@ -1504,7 +1525,7 @@ $("model-form").addEventListener("submit", async event => {
     $("model").close();
     return;
   }
-  const text = $("initial-prompt").value;
+  const text = promptText($("initial-prompt"));
   const photos = $("initial-photos").files;
   if (!current.spawnQuote && !text.trim() && !photos.length) return;
   const fields = { ...options, provider: $("provider").value, cwd: project.cwd, location: project.location,
@@ -1519,13 +1540,13 @@ $("model-form").addEventListener("submit", async event => {
     openThread(threadHash({ key: "", threadId: started.threadId }));
     if (current.spawnQuote) {
       state.drafts.set(location.hash, text + "\n\n");
-      $("prompt").value = text + "\n\n";
-      resizePrompt();
+      setPromptText($("prompt"), text + "\n\n");
+      followTranscript();
       updateComposer();
-      $("prompt").focus();
+      focusPromptEnd($("prompt"));
     }
     if (started.sendError) {
-      $("prompt").value = text;
+      setPromptText($("prompt"), text);
       $("photos").files = photos;
       photosChanged();
       errorMessage(new Error(started.sendError));
@@ -1631,21 +1652,34 @@ $("pair-form").addEventListener("submit", async event => {
   }
 });
 for (const [input, submit] of [["prompt", "send"], ["initial-prompt", "model-submit"]]) {
-  $(input).addEventListener("keydown", event => {
+  const prompt = $(input);
+  prompt.addEventListener("keydown", event => {
     if (touchPrimary) return;
     if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
         event.shiftKey !== appearance.get("shiftEnter") || event.altKey || event.ctrlKey || event.metaKey) return;
     event.preventDefault();
     $(submit).click();
   });
+  prompt.addEventListener("input", () => prompt.toggleAttribute("data-empty", !promptText(prompt)));
+  prompt.addEventListener("beforeinput", event => {
+    if (event.inputType.startsWith("format")) event.preventDefault();
+  });
+  prompt.addEventListener("drop", event => event.preventDefault());
 }
 for (const [input, photos, buttonId, errorId, launch] of [
   ["prompt", "photos", "photo-button", "error", false],
   ["initial-prompt", "initial-photos", "initial-photo-button", "model-error", true],
 ]) {
-  $(input).addEventListener("paste", event => {
+  const prompt = $(input);
+  prompt.addEventListener("paste", event => {
+    event.preventDefault();
     const clipboard = event.clipboardData;
     if (!clipboard) return;
+    const text = clipboard.getData("text/plain");
+    if (text) {
+      if (document.activeElement !== prompt) focusPromptEnd(prompt);
+      document.execCommand("insertText", false, text);
+    }
     let images = Array.from(clipboard.files || []).filter(file => file.type.startsWith("image/"));
     if (!images.length) {
       images = Array.from(clipboard.items || [])
@@ -1670,14 +1704,12 @@ for (const [input, photos, buttonId, errorId, launch] of [
     if (launch) updateLaunchDraft();
   });
 }
-$("compose").addEventListener("submit", event => { event.preventDefault(); send(false); });
-$("send-now").addEventListener("click", () => send(true));
-$("queue-send").addEventListener("click", () => send(false));
+$("compose").addEventListener("submit", event => { event.preventDefault(); send(); });
 $("photo-button").addEventListener("click", () => $("photos").click());
 $("photos").addEventListener("change", () => photosChanged());
 $("initial-photo-button").addEventListener("click", () => $("initial-photos").click());
 function updateLaunchDraft() {
-  $("model").classList.toggle("has-draft", Boolean($("initial-prompt").value.trim() || $("initial-photos").files.length));
+  $("model").classList.toggle("has-draft", Boolean(promptText($("initial-prompt")).trim() || $("initial-photos").files.length));
 }
 $("initial-prompt").addEventListener("input", updateLaunchDraft);
 $("initial-photos").addEventListener("change", () => {
@@ -1733,7 +1765,7 @@ $("list").addEventListener("animationend", event => {
   event.target.removeAttribute("data-moved");
   event.target.style.removeProperty("--row-shift");
 });
-$("prompt").addEventListener("input", () => { resizePrompt(); updateComposer(); });
+$("prompt").addEventListener("input", () => { followTranscript(); updateComposer(); });
 $("transcript").addEventListener("scroll", () => {
   const scroll = $("transcript");
   state.following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;

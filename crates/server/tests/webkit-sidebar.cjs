@@ -99,7 +99,7 @@ async function main() {
       await messageMenu.getByRole("button", { name: "引用" }).waitFor();
       await screenshot(page, `${theme}-mobile-menu`);
       await messageMenu.getByRole("button", { name: "引用" }).click();
-      assert.match(await page.locator("#prompt").inputValue(), /^> /);
+      assert.match(await page.locator("#prompt").innerText(), /^> /);
       assert.equal(await messageMenu.evaluate(node => node.open), false);
       await page.locator("#prompt").fill("");
       await messageMenu.locator("summary").click();
@@ -108,21 +108,21 @@ async function main() {
       await spawnScreenshot(page, `mobile-menu-${theme}`);
       await spawn.click();
       await page.locator("#model[open]").waitFor();
-      assert.match(await page.locator("#initial-prompt").inputValue(), /^> /);
+      assert.match(await page.locator("#initial-prompt").innerText(), /^> /);
       assert.equal(await page.locator("#model-submit").getAttribute("aria-label"), "開く");
       assert.equal(await page.locator("#provider").inputValue(), "codex");
       assert.equal(await page.locator("#model-name").inputValue(), "model");
       assert.equal(await page.locator("#permission").inputValue(), "Supervised");
       assert.equal(await page.locator("#project").evaluate(node => node.selectedOptions[0].textContent), "app");
       if (theme === "light") {
-        const quote = await page.locator("#initial-prompt").inputValue();
+        const quote = await page.locator("#initial-prompt").innerText();
         await page.locator("#initial-prompt").fill(`${quote}\n続きを確認してください`);
         await spawnScreenshot(page, `new-thread-setup-${theme}`);
         await page.locator("#model-submit").click();
         await page.locator("#compose").waitFor({ state: "visible" });
         await page.locator("#prompt").waitFor({ state: "visible" });
-        assert.match(await page.locator("#prompt").inputValue(), /^> /);
-        assert.match(await page.locator("#prompt").inputValue(), /続きを確認してください/);
+        assert.match(await page.locator("#prompt").innerText(), /^> /);
+        assert.match(await page.locator("#prompt").innerText(), /続きを確認してください/);
         await spawnScreenshot(page, `new-thread-${theme}`);
       } else {
         await spawnScreenshot(page, `new-thread-setup-${theme}`);

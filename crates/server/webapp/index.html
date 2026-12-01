@@ -81,7 +81,7 @@
       <div id="pending" aria-label="返信待ち"></div>
       <div class="composer-dock">
         <form id="compose" class="composer" hidden>
-          <textarea id="prompt" rows="2" placeholder="指示を入力" aria-label="メッセージ"></textarea>
+          <div id="prompt" class="prompt-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="メッセージ" aria-placeholder="指示を入力" data-empty></div>
           <div class="composer-actions">
             <button type="button" id="photo-button" class="icon-button photo-button" aria-label="写真" title="写真" hidden>
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg><span class="photo-count"></span>
@@ -89,8 +89,6 @@
             <input type="file" id="photos" accept="image/*" multiple hidden>
             <span class="spacer"></span>
             <button type="button" id="choose-model" class="quiet model-control" hidden>モデル</button>
-            <button type="button" id="send-now" class="quiet" hidden>今すぐ送る</button>
-            <button type="button" id="queue-send" class="quiet" hidden>順番待ち</button>
             <button type="button" id="interrupt" class="icon-button send-button" aria-label="停止" title="停止" hidden>
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-square"></use></svg>
             </button>
@@ -128,7 +126,7 @@
         </label>
       </div>
       <div id="model-composer">
-        <textarea id="initial-prompt" rows="2" placeholder="指示を入力" aria-label="メッセージ" hidden></textarea>
+        <div id="initial-prompt" class="prompt-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="メッセージ" aria-placeholder="指示を入力" data-empty hidden></div>
         <div class="model-actions">
           <button id="initial-photo-button" type="button" class="icon-button photo-button" aria-label="写真" title="写真" hidden>
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-plus"></use></svg><span class="photo-count"></span>

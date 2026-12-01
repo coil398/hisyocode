@@ -190,7 +190,10 @@ async function run() {
           break;
         }
         case "phone.settings": result = settings; break;
-        case "phone.options": result = [{ id: "codex", images: true, permissions: ["Supervised", "AutoEdits"] }]; break;
+        case "phone.options": result = [{
+          id: "codex", images: true, permissions: ["Supervised", "AutoEdits"],
+          permissionLabels: { Supervised: "Read Only", AutoEdits: "Ask for approval" },
+        }]; break;
         case "agent.models": result = models; break;
         default: result = {};
       }

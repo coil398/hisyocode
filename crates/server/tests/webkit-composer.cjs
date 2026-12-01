@@ -11,12 +11,13 @@ const location = { type: "local" };
 const project = { id: "studio", name: "hisyocode", cwd: "/workspace/hisyocode", location };
 const thread = { provider: "codex", threadId: "thread-1", key: "codex/thread-1", title: "会話", agent: "Codex",
   subtitle: "hisyocode", location, status: "completed", statusLabel: "完了", depth: 0 };
-const sidebar = { sections: [{ id: "threads", name: "スレッド", threads: [thread] }], projects: [project] };
+const otherThread = { ...thread, threadId: "thread-2", key: "codex/thread-2", title: "別の会話" };
+const sidebar = { sections: [{ id: "threads", name: "スレッド", threads: [thread, otherThread] }], projects: [project] };
 const agents = [
   { id: "codex", images: true, permissions: ["Supervised", "AutoEdits", "Auto"], defaultPermission: "Supervised",
     defaults: { model: "gpt-default", effort: "medium" } },
   { id: "claude", images: true, permissions: ["Supervised", "AutoEdits", "Auto"], defaultPermission: "Supervised",
-    defaults: { model: "claude-default", effort: "low" } },
+    defaults: { model: "claude-default", effort: "low" }, permissionLabels: { AutoEdits: "Accept edits" } },
 ];
 const models = { revision: 1, entries: [
   { provider: "codex", location, models: [
@@ -30,12 +31,17 @@ const models = { revision: 1, entries: [
 ] };
 const settings = { categories: [], projects: [project], computerName: "Studio", version: "0.9.7" };
 let supportsImages = true;
+let threadStatus = "completed";
+let canSend = true;
+let canInterrupt = false;
+let canSendNow = false;
 let started = 0;
-let sent = 0;
-const detail = () => ({
-  thread: { ...thread }, turns: [{ index: 0, items: [{ kind: "assistant", text: "会話" }] }],
-  approvals: [], totalTurns: 1, queue: [], canSend: true, canInterrupt: false,
-  canSendNow: false, supportsImages, model: "GPT Default",
+const sends = [];
+const detail = id => ({
+  thread: { ...(id === otherThread.threadId ? otherThread : thread), status: threadStatus },
+  turns: [{ index: 0, items: [{ kind: "assistant", text: "応答" }] }],
+  approvals: [], totalTurns: 1, queue: [], canSend, canInterrupt,
+  canSendNow, supportsImages, model: "GPT Default",
 });
 
 const server = http.createServer((request, response) => {
@@ -60,24 +66,41 @@ const server = http.createServer((request, response) => {
   request.on("end", () => {
     response.setHeader("Content-Type", "application/json");
     if (url.pathname === "/fixture") {
-      supportsImages = JSON.parse(data).supportsImages;
+      const fixture = JSON.parse(data);
+      if (typeof fixture.supportsImages === "boolean") supportsImages = fixture.supportsImages;
+      if (fixture.threadStatus) threadStatus = fixture.threadStatus;
+      if (typeof fixture.canSend === "boolean") canSend = fixture.canSend;
+      if (typeof fixture.canInterrupt === "boolean") canInterrupt = fixture.canInterrupt;
+      if (typeof fixture.canSendNow === "boolean") canSendNow = fixture.canSendNow;
       return response.end(JSON.stringify({ ok: true }));
     }
-    const { id, method } = JSON.parse(data);
+    const { id, method, body: params } = JSON.parse(data);
     let body = {};
     switch (method) {
       case "phone.list": body = sidebar; break;
-      case "phone.detail": body = detail(); break;
+      case "phone.detail": body = detail(params.threadId); break;
       case "phone.settings": body = settings; break;
       case "phone.options": body = agents; break;
       case "agent.models": body = models; break;
       case "phone.start": started++; body = { threadId: `new-${started}` }; break;
-      case "phone.send": sent++; body = {}; break;
+      case "phone.send": sends.push(params); break;
       default: body = {};
     }
     response.end(JSON.stringify({ id, body }));
   });
 });
+
+async function paste(prompt, { text, html, images = 0 } = {}) {
+  await prompt.evaluate((node, { text, html, images }) => {
+    const transfer = new DataTransfer();
+    if (text !== undefined) transfer.setData("text/plain", text);
+    if (html !== undefined) transfer.setData("text/html", html);
+    for (let index = 0; index < images; index++) {
+      transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], `貼り付け${index}.png`, { type: "image/png" }));
+    }
+    node.dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
+  }, { text, html, images });
+}
 
 async function main() {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -101,26 +124,44 @@ async function main() {
     await page.getByRole("button", { name: "戻る", exact: true }).click();
 
     const prompt = page.locator("#prompt");
+    assert.equal(await prompt.getAttribute("contenteditable"), "true");
+    const emptyHeight = await prompt.evaluate(node => node.offsetHeight);
     await prompt.fill("一行目");
-    await prompt.focus();
     await page.keyboard.press("Enter");
-    assert.equal(await prompt.inputValue(), "一行目\n");
-    assert.equal(sent, 0);
+    assert.match(await prompt.innerText(), /^一行目\n+$/);
+    await page.keyboard.insertText("二行目");
+    assert.equal(await prompt.innerText(), "一行目\n二行目");
+    assert.ok(await prompt.evaluate(node => node.offsetHeight) > emptyHeight);
+    assert.equal(sends.length, 0);
 
-    await page.evaluate(() => {
+    await page.locator("#back").click();
+    await page.getByText("別の会話", { exact: true }).first().click();
+    await prompt.waitFor();
+    assert.equal(await prompt.innerText(), "");
+    await page.locator("#back").click();
+    await page.getByText("会話", { exact: true }).first().click();
+    await prompt.waitFor();
+    assert.equal(await prompt.innerText(), "一行目\n二行目");
+
+    await prompt.fill("");
+    await paste(prompt, { html: "<b>太字</b>", text: "太字" });
+    assert.equal(await prompt.locator("b").count(), 0);
+    assert.equal(await prompt.innerText(), "太字");
+    const dropAllowed = await prompt.evaluate(node => {
       const transfer = new DataTransfer();
-      transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "貼り付け.png", { type: "image/png" }));
-      document.querySelector("#prompt").dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
+      transfer.setData("text/html", "<b>ドロップ</b>");
+      return node.dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true }));
     });
+    assert.equal(dropAllowed, false);
+    assert.equal(await prompt.innerText(), "太字");
+    await prompt.fill("");
+    await paste(prompt, { images: 1 });
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 1);
-    await page.evaluate(() => {
-      const transfer = new DataTransfer();
-      for (let index = 0; index < 4; index++) {
-        transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], `追加${index}.png`, { type: "image/png" }));
-      }
-      document.querySelector("#prompt").dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
-    });
+    assert.equal(await prompt.textContent(), "");
+    assert.equal(await prompt.locator("img").count(), 0);
+    await paste(prompt, { images: 4, html: "<b>画像の説明</b>", text: "画像の説明" });
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 4);
+    assert.equal(await prompt.innerHTML(), "画像の説明");
     await page.locator("#error").getByText("写真は 4 枚まで", { exact: true }).waitFor();
 
     await page.evaluate(async () => fetch("/fixture", { method: "POST", body: JSON.stringify({ supportsImages: false }) }));
@@ -128,11 +169,7 @@ async function main() {
     await page.getByText("会話", { exact: true }).first().click();
     await page.locator("#prompt").waitFor();
     await page.locator("#photo-button").waitFor({ state: "hidden" });
-    await page.evaluate(() => {
-      const transfer = new DataTransfer();
-      transfer.items.add(new File([new Uint8Array([137, 80, 78, 71])], "貼り付け.png", { type: "image/png" }));
-      document.querySelector("#prompt").dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
-    });
+    await paste(prompt, { images: 1 });
     assert.equal(await page.locator("#photos").evaluate(node => node.files.length), 0);
     await page.locator("#error").getByText("写真は送れない", { exact: true }).waitFor();
 
@@ -140,12 +177,21 @@ async function main() {
     await page.locator("#back").click();
     await page.locator("#new-thread").click();
     await page.locator("#model").waitFor({ state: "visible" });
+    const initial = page.locator("#initial-prompt");
+    assert.equal(await initial.getAttribute("contenteditable"), "true");
+    await page.locator("#initial-photo-button").waitFor();
+    await paste(initial, { images: 1, html: "<b>新規の画像</b>", text: "新規の画像" });
+    assert.equal(await initial.innerHTML(), "新規の画像");
+    assert.equal(await page.locator("#initial-photos").evaluate(node => node.files.length), 1);
+    await page.locator("#model .model-close").click();
+    await page.locator("#new-thread").click();
     await page.locator("#launch-model-button").click();
     await page.locator("#provider-label").waitFor({ state: "visible" });
     await page.locator("#provider").selectOption("claude");
     await page.locator("#model-name").selectOption("claude-opus");
     await page.locator("#effort").selectOption("high");
     await page.locator("#permission").selectOption("AutoEdits");
+    assert.equal(await page.locator("#permission option:checked").textContent(), "Accept edits");
     await page.locator("#launch-model [data-close]").click();
     await page.locator("#initial-prompt").fill("開始");
     await page.locator("#model-submit").click();
@@ -178,8 +224,75 @@ async function main() {
     assert.equal(await page.locator("#model-name").inputValue(), "");
     assert.equal(await page.locator("#effort").inputValue(), "");
     assert.equal(await page.locator("#permission").inputValue(), "Auto");
+
+    await page.locator("#launch-model [data-close]").click();
+    await page.locator("#model .model-close").click();
+    await page.evaluate(async () => fetch("/fixture", { method: "POST", body: JSON.stringify({
+      threadStatus: "running", canInterrupt: true, canSendNow: true,
+    }) }));
+    await page.reload();
+    await page.getByText("会話", { exact: true }).first().click();
+    await prompt.waitFor();
+    await page.locator("#interrupt").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#send").isVisible(), false);
+    await prompt.fill("実行中に送る");
+    await page.locator("#send").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#interrupt").isVisible(), false);
+    assert.equal(await page.locator(".composer-actions button").allTextContents().then(texts =>
+      texts.some(text => ["今すぐ送る", "順番待ち"].includes(text.trim()))), false);
+    await page.locator("#send").click();
+    await page.waitForFunction(() => document.querySelector("#prompt").innerText === "");
+    assert.deepEqual(sends.map(send => send.now), [true]);
+
+    await page.evaluate(async () => fetch("/fixture", { method: "POST", body: JSON.stringify({
+      threadStatus: "completed", canInterrupt: false, canSendNow: false,
+    }) }));
+    await page.reload();
+    await page.getByText("会話", { exact: true }).first().click();
+    await prompt.waitFor();
+    await prompt.press("Enter");
+    await page.keyboard.insertText("待機中に送る");
+    await page.keyboard.press("Enter");
+    await page.keyboard.insertText("二行目");
+    await page.keyboard.press("Enter");
+    await page.locator("#send").click();
+    await page.waitForFunction(() => document.querySelector("#prompt").innerText === "");
+    assert.deepEqual(sends.map(send => send.now), [true, false]);
+    assert.deepEqual(sends[1].parts, [{ type: "text", text: "\n待機中に送る\n二行目\n" }]);
+
+    await prompt.fill("送れない下書き");
+    await page.evaluate(async () => {
+      await fetch("/fixture", { method: "POST", body: JSON.stringify({
+        threadStatus: "running", canSend: false, canInterrupt: true,
+      }) });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await prompt.waitFor({ state: "hidden" });
+    assert.equal(await page.locator("#send").isVisible(), false);
     assert.deepEqual(errors, []);
-    console.log("WebKit composer passed (iPhone 13, Enter, image paste, launch selection memory)");
+
+    await page.evaluate(() => fetch("/fixture", { method: "POST", body: JSON.stringify({
+      threadStatus: "completed", canSend: true, canInterrupt: false,
+    }) }));
+    const desktop = await browser.newPage({ serviceWorkers: "block" });
+    await desktop.routeWebSocket("**/phone", socket => socket.close());
+    await desktop.goto(`${origin}/#k=fixture-invite-for-webkit`);
+    await desktop.getByText("会話", { exact: true }).first().click();
+    const desktopPrompt = desktop.locator("#prompt");
+    await desktopPrompt.fill("キーボード");
+    const composing = await desktopPrompt.evaluate(node =>
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, cancelable: true })));
+    assert.equal(composing, true);
+    await desktop.keyboard.press("Shift+Enter");
+    await desktop.keyboard.press("Control+b");
+    await desktop.keyboard.insertText("二行目");
+    assert.equal(await desktopPrompt.innerText(), "キーボード\n二行目");
+    assert.equal(await desktopPrompt.locator("b, strong, [style]").count(), 0);
+    assert.equal(sends.length, 2);
+    await desktop.keyboard.press("Enter");
+    await desktop.waitForFunction(() => document.querySelector("#prompt").innerText === "");
+    assert.deepEqual(sends[2].parts, [{ type: "text", text: "キーボード\n二行目" }]);
+    console.log("WebKit composer passed (iPhone 13, running/waiting sends, multiline drafts, plain text/image paste, launch selection memory)");
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

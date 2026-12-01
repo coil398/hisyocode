@@ -400,16 +400,29 @@ summary::-webkit-details-marker { display: none; }
   padding: var(--sp-1) var(--sp-2);
 }
 .composer:focus-within, .new-thread #model-composer:focus-within { border-color: var(--line-strong); }
-.composer textarea, .new-thread textarea {
+.prompt-editor {
   display: block;
-  min-height: var(--touch-target);
+  position: relative;
+  width: 100%;
+  min-height: calc(var(--touch-target) + var(--sp-half));
   max-height: calc(var(--viewport-height, 100dvh) * .4);
-  resize: none;
-  border: 0;
   padding: var(--sp-2);
-  background: transparent;
+  font-size: max(var(--phone-input-text), var(--text-base));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
 }
-.composer textarea:focus, .new-thread textarea:focus { outline: none; }
+#prompt { padding-block-end: calc(var(--sp-2) + var(--sp-half)); }
+#initial-prompt { height: calc(2lh + 2 * var(--sp-2)); }
+.prompt-editor:focus { outline: none; }
+.prompt-editor[data-empty]::before {
+  content: attr(aria-placeholder);
+  content: attr(aria-placeholder) / "";
+  position: absolute;
+  inset: var(--sp-2) auto auto var(--sp-2);
+  color: var(--fg-muted);
+  pointer-events: none;
+}
 .composer-actions, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); }
 .composer-actions .spacer { flex: 1; }
 .composer-actions > button { padding-inline: var(--sp-2); font-size: var(--text-xs); }
