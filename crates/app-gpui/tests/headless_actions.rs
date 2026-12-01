@@ -485,6 +485,12 @@ fn settle_runs_project_hook(cx: &mut TestAppContext) {
     let home = IsolatedHome::new();
     let folder = home.dir.join("proj");
     std::fs::create_dir_all(&folder).unwrap();
+    let project = hisyocode_core::terminal::ProjectDirectory::new(
+        &folder,
+        hisyocode_core::agent::location::Location::Native,
+    )
+    .unwrap();
+    hisyocode_core::project_actions::set_permission(&home.dir, &project, true).unwrap();
     let sess = session("term-1", "T", folder.clone(), false);
     let (view, cx) = cx.add_window_view(|_window, _cx| RootView::with_sessions(vec![sess]));
     view.update(cx, |model, _cx| {
@@ -520,6 +526,9 @@ fn schedule_issues_and_probe(cx: &mut TestAppContext) {
         model.dispatch("schedule.add").unwrap();
         let jobs = hisyocode_core::schedule::load(&folder);
         hisyocode_core::schedule::set_next(&folder, &jobs.jobs[0].id, 0).unwrap();
+        model.poll_schedule();
+        assert!(model.last_action.is_none());
+        model.handle_key("enter").unwrap();
         model.poll_schedule();
         let out = model.last_action.as_ref().expect("schedule");
         assert!(out.stdout.contains("scheduled-ok"), "{}", out.stdout);
@@ -1133,7 +1142,7 @@ fn real_machine_review_fixes(cx: &mut TestAppContext) {
         let diff = model.fill.status.clone().unwrap();
         assert!(diff.contains("README.md +2 -2"), "{diff}");
         model.dispatch("composer.cyclePermission").unwrap();
-        assert_eq!(model.fill.status.as_deref(), Some("承認方法: Default"));
+        assert_eq!(model.fill.status.as_deref(), Some("承認方法: Ask for approval"));
 
         // 観察中のスレッドのやり直しは理由を出す。
         let err = model.dispatch("thread.restart").unwrap_err();
@@ -1330,13 +1339,13 @@ fn gaps_permission_levels_follow_the_provider(cx: &mut TestAppContext) {
             .unwrap();
         model.list.select(at);
         let summary = model.permission_summary();
-        assert_eq!(summary, "選べる承認方法: Read Only / Default / Default / Full Access");
+        assert_eq!(summary, "選べる承認方法: Read Only / Ask for approval / Workspace (never) / Full Access");
         let mut seen = Vec::new();
         for _ in 0..4 {
             model.dispatch("composer.cyclePermission").unwrap();
             seen.push(hisyocode::composer::permission_label(Some("codex"), &model.current_permission()));
         }
-        assert_eq!(seen, vec!["Default", "Default", "Full Access", "Read Only"]);
+        assert_eq!(seen, vec!["Ask for approval", "Workspace (never)", "Full Access", "Read Only"]);
         assert_eq!(model.fill.status.as_deref(), Some("承認方法: Read Only"));
         // 宣言の無いプロバイダーは監督のみ。偽装しない。
         let other = model

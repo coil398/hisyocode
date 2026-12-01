@@ -1514,11 +1514,31 @@ mod tests {
         assert_eq!((maximized.top(), maximized.bottom()), (px(0.), px(720.)));
         assert_eq!(maximized.left(), terminal.left());
         assert_eq!(maximized.right(), terminal.right());
+
+        let home = tempfile::tempdir().unwrap();
+        let project = cx.update(|window, cx| {
+            view.update(cx, |root, cx| {
+                root.term_base = Some(home.path().to_owned());
+                root.allow_project_actions().unwrap();
+                root.ensure_focus(cx).focus(window);
+                cx.notify();
+                root.action_project().unwrap()
+            })
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("confirm-no").is_some());
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |root, _| assert!(root.pending_confirm.is_none()));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert_eq!(cx.debug_bounds("project-terminal"), Some(maximized));
+        assert_eq!(hisyocode_core::project_actions::permission(home.path(), &project).unwrap(), Some(false));
+
         view.update(cx, |root, cx| {
             assert_eq!(root.visible_project_terminal().unwrap().1.id, tab_id);
             assert!(root.project_terminals.independent.tabs.is_empty());
             root.dispatch("terminal.fullscreen").unwrap();
             assert_eq!(root.visible_project_terminal().unwrap().1.id, tab_id);
+            root.term_base = None;
             cx.notify();
         });
         cx.update(crate::ui_diagnostics::draw_for_bounds);

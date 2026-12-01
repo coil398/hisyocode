@@ -62,8 +62,8 @@ impl Render for WindowRegion {
                     let status_font = crate::theme::TEXT_XS.to_pixels(rem);
                     let status_line = window.text_style().line_height.to_pixels(status_font.into(), rem);
                     let content_height = (window.line_height() + status_line.max(px(14.))).max(px(24.));
-                    let row_height = crate::theme::ROW_MIN_H.to_pixels(rem)
-                        .max(content_height + crate::theme::SP_2 * 2. + px(2.));
+                    let row_height = crate::theme::SIDEBAR_ROW_MIN_H.to_pixels(rem)
+                        .max(content_height + crate::theme::SP_1_5 * 2. + px(2.));
                     root.render_list(
                         root.window_widths(window).sidebar,
                         row_height,

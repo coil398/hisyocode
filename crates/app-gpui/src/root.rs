@@ -1123,7 +1123,11 @@ impl RootView {
     }
 
     pub fn dispatch(&mut self, command: &str) -> Result<(), String> {
-        if self.fullscreen_terminal() && !matches!(command, "terminal.fullscreen" | "terminal.add" | "sidebar.toggle") {
+        let resolves_confirmation = self.pending_confirm.is_some()
+            && matches!(command, "confirm" | "palette.close");
+        if self.fullscreen_terminal() && !resolves_confirmation
+            && !matches!(command, "terminal.fullscreen" | "terminal.add" | "sidebar.toggle")
+        {
             self.leave_fullscreen_terminal();
         }
         let editing_queue = self.queue_editing.is_some();
@@ -1222,14 +1226,15 @@ impl RootView {
             }
             "palette.close" => {
                 self.clear_diff_comment_target();
-                if std::mem::take(&mut self.project_git.picker) {
-                    return Ok(());
-                }
                 if let Some(pending) = self.pending_confirm.take() {
                     if pending.command == "action.trust" { self.record_action_permission(false)?; }
                     self.settings.account_delete = None;
-                    self.focus = if self.settings.open { Focus::Settings } else { Focus::Composer };
+                    self.focus = if self.fullscreen_terminal() { Focus::Terminal }
+                        else if self.settings.open { Focus::Settings } else { Focus::Composer };
                     self.settings.focus_nav = self.settings.open;
+                    return Ok(());
+                }
+                if std::mem::take(&mut self.project_git.picker) {
                     return Ok(());
                 }
                 if self.palette.open {
@@ -3878,7 +3883,7 @@ impl RootView {
             .tab_group()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(crate::theme::SP_HALF)
             .px(crate::theme::SP_2)
             .pb(crate::theme::SP_3)
             .flex_1()
@@ -3973,10 +3978,9 @@ impl RootView {
                             .debug_selector(|| format!("section-{name}"))
                             .flex().justify_between().gap_1()
                             .px(crate::theme::SP_2)
-                            .when(group.is_some(), |header| header.ml(crate::theme::SP_4))
-                            .when(group.is_none(), |header| header.mt_2())
-                            .pt(crate::theme::SP_1)
-                            .pb(crate::theme::SP_1)
+                            .when(group.is_some(), |header| header.ml(crate::theme::SP_3))
+                            .when(group.is_none(), |header| header.mt_1())
+                            .py(crate::theme::SP_HALF)
                             .text_size(crate::theme::TEXT_MICRO)
                             .text_color(rgb(theme.fg[1]))
                             .items_center()
@@ -4027,7 +4031,7 @@ impl RootView {
                         selected, archived, workspace_section, is_remote, status: statuses.get(key),
                         section_status: section_status.to_owned(),
                     };
-                    let indent = crate::theme::SP_4 * (1 + (*depth).min(3)) as f32;
+                    let indent = crate::theme::SP_3 * (1 + (*depth).min(3)) as f32;
                     list = list.child(Self::visible_sidebar_row(
                         cx, row_height, move |root, cx| root.render_sidebar_thread(&spec, theme, cx),
                     ).ml(indent));
@@ -4168,10 +4172,10 @@ impl RootView {
             .flex()
             .items_center()
             .gap_2()
-            .min_h(crate::theme::ROW_MIN_H)
+            .min_h(crate::theme::SIDEBAR_ROW_MIN_H)
             .relative()
-            .px(crate::theme::SP_3)
-            .py(crate::theme::SP_2)
+            .px(crate::theme::SP_2)
+            .py(crate::theme::SP_1_5)
             .rounded(crate::theme::R_SM)
             .cursor_pointer()
             .border_1()
@@ -8241,7 +8245,11 @@ impl Render for RootView {
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let stroke = keystroke_label(&event.keystroke);
-                if this.lookup_key(&stroke).as_deref() == Some("terminal.fullscreen") {
+                if this.pending_confirm.is_some() {
+                    this.last_error = this.handle_key(&stroke).err();
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if this.lookup_key(&stroke).as_deref() == Some("terminal.fullscreen") {
                     this.last_error = this.toggle_fullscreen_terminal(false).err();
                     this.ensure_focus(cx).focus(window);
                     cx.stop_propagation();
@@ -8358,7 +8366,9 @@ impl Render for RootView {
                 }
             }));
         if self.fullscreen_terminal() {
-            let body = body.child(views.sidebar.clone()).child(self.render_project_terminal(window, cx));
+            let body = body.child(views.sidebar.clone())
+                .child(self.render_project_terminal(window, cx))
+                .child(self.render_confirm(cx));
             return ui_diagnostics::TimedElement(body.into_element());
         }
         let body = body.when(self.settings.open, |view| view.child(crate::settings::element(self, widths.available, cx)))
@@ -11693,7 +11703,7 @@ mod tests {
         let guide = cx.debug_bounds("thread-guide-codex/child").unwrap();
         assert!(group.left() < subheading.left());
         assert_eq!(subheading.left(), parent.left());
-        assert_eq!(child.left() - parent.left(), crate::theme::SP_4);
+        assert_eq!(child.left() - parent.left(), crate::theme::SP_3);
         assert_eq!(child.right(), parent.right());
         assert_eq!(child.size.height, parent.size.height);
         assert!(parent.left() < guide.left() && guide.right() < child.left());

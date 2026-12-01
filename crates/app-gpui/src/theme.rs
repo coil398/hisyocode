@@ -490,6 +490,7 @@ pub const TOPBAR_H: Rems = text_units(44.);
 pub const CONTROL_SM_H: Rems = text_units(26.);
 pub const CONTROL_H: Rems = text_units(32.);
 pub const ROW_MIN_H: Rems = text_units(44.);
+pub const SIDEBAR_ROW_MIN_H: Rems = text_units(40.);
 pub const PALETTE_W: Pixels = px(512.);
 pub const PALETTE_TOP: Pixels = px(80.);
 pub const PALETTE_INPUT_H: Rems = text_units(44.);
