@@ -166,16 +166,32 @@ fn parse_wsl_paths(bytes: &[u8], distro: &str) -> Result<ProviderPaths, Location
 
 #[cfg(windows)]
 fn wsl_paths(distro: &str) -> Result<ProviderPaths, LocationError> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
-    static CACHE: OnceLock<Mutex<HashMap<String, ProviderPaths>>> = OnceLock::new();
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    type Probe = Arc<Mutex<Option<(Instant, Result<ProviderPaths, LocationError>)>>>;
+    static CACHE: Mutex<VecDeque<(String, Probe)>> = Mutex::new(VecDeque::new());
+    const CACHE_DISTROS: usize = 64;
+    const RETRY_AFTER: Duration = Duration::from_secs(120);
 
     location::validate_distro(distro)?;
-    let cache = CACHE.get_or_init(Mutex::default);
     let key = distro.to_ascii_lowercase();
-    if let Some(paths) = cache.lock().unwrap().get(&key).cloned() {
-        return Ok(paths);
+    let probe = {
+        let mut cache = CACHE.lock().unwrap();
+        let probe = cache.iter().position(|(name, _)| name == &key)
+            .and_then(|index| cache.remove(index)).map(|(_, probe)| probe).unwrap_or_default();
+        cache.push_back((key, Arc::clone(&probe)));
+        if cache.len() > CACHE_DISTROS {
+            cache.pop_front();
+        }
+        probe
+    };
+    // Separate distros can probe concurrently. Readers of one distro share the result.
+    let mut cached = probe.lock().unwrap();
+    if let Some((at, result)) = cached.as_ref() {
+        if result.is_ok() || at.elapsed() < RETRY_AFTER {
+            return result.clone();
+        }
     }
     let started = Instant::now();
     let result = location::capture_wsl(&[
@@ -199,9 +215,8 @@ fn wsl_paths(distro: &str) -> Result<ProviderPaths, LocationError> {
             ("elapsed_ms", &started.elapsed().as_millis().to_string()),
         ],
     );
-    let paths = result?;
-    cache.lock().unwrap().insert(key, paths.clone());
-    Ok(paths)
+    *cached = Some((Instant::now(), result.clone()));
+    result
 }
 
 #[cfg(not(windows))]

@@ -1631,6 +1631,12 @@ pub(crate) fn skip_dir(name: &str) -> bool {
 // Windows: WSL distro のホーム UNC (\\wsl.localhost\<distro>\home\<user>) を列挙
 #[cfg(windows)]
 fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
+    type Homes = (Vec<String>, Vec<PathBuf>);
+    static CACHE: Mutex<Option<(Instant, Homes)>> = Mutex::new(None);
+    let mut cached = CACHE.lock().unwrap();
+    if let Some((_, homes)) = cached.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(120)) {
+        return homes.clone();
+    }
     let mut distros = Vec::new();
     for base in [r"\\wsl.localhost", r"\\wsl$"] {
         if let Ok(rd) = fs::read_dir(base) {
@@ -1647,13 +1653,11 @@ fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
     }
     // 9P サーバによってはルート列挙が空を返すので wsl.exe -l -q にフォールバック
     if distros.is_empty() {
-        let query = crate::agent::location::quiet_distro_query();
-        if let Ok(out) = crate::sys::cmd(&query.program).args(&query.args).output() {
-            if out.status.success() {
-                for name in crate::agent::location::parse_quiet_distros(&out.stdout) {
-                    if crate::agent::location::is_user_distro(&name) {
-                        distros.push(name);
-                    }
+        use crate::agent::location::{capture_wsl, is_user_distro, parse_quiet_distros, quiet_distro_query};
+        if let Ok(out) = capture_wsl(&quiet_distro_query().args) {
+            for name in parse_quiet_distros(&out) {
+                if is_user_distro(&name) {
+                    distros.push(name);
                 }
             }
         }
@@ -1683,7 +1687,9 @@ fn wsl_homes() -> (Vec<String>, Vec<PathBuf>) {
             ("homes", &out.len().to_string()),
         ],
     );
-    (distros, out)
+    let homes = (distros, out);
+    *cached = Some((Instant::now(), homes.clone()));
+    homes
 }
 
 /// sai の run.json 探索。<dir>/.sai/runs/<id>/run.json を探す。
