@@ -217,7 +217,7 @@ impl RootView {
         let permission_display = footer_permission_display(
             (width - model_width) / control_scale - base_width,
             label_width,
-            self.new_composer() || !self.can_change_permission(),
+            !self.can_change_permission(),
         );
         div()
             .id("composer-bar")
@@ -368,14 +368,13 @@ impl RootView {
                 |bar| {
                     bar.child(self.render_permission_trigger(
                         permission_display == PermissionDisplay::Label,
-                        false,
                         ComposerMenu::Approval,
                         cx,
                     ))
                 },
             )
             .when(permission_display == PermissionDisplay::Overflow, |bar| {
-                bar.child(self.render_permission_trigger(false, false, ComposerMenu::Overflow, cx))
+                bar.child(self.render_permission_trigger(false, ComposerMenu::Overflow, cx))
             })
             .when(self.composer_remote().is_none(), |bar| {
                 let mode = self.composer.send_mode_label();
@@ -459,7 +458,6 @@ impl RootView {
     fn render_permission_trigger(
         &self,
         show_label: bool,
-        context_chip: bool,
         menu: ComposerMenu,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -481,8 +479,7 @@ impl RootView {
                 )
                 .debug_selector(|| "composer-approval".into())
                 .when(show_label, |button| button.w_auto().min_w_0().px(SP_2)
-                    .child(chip_label(label))
-                    .when(context_chip, |button| button.child(icon(Icon::ChevronDown, SP_3, theme.fg[1]))))
+                    .child(chip_label(label)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.toggle_composer_menu(menu);
                     this.ensure_focus(cx).focus(window);
@@ -491,7 +488,7 @@ impl RootView {
             )
             .when(self.composer_menu == Some(menu), |trigger| {
                 trigger.child(self.composer_popover(
-                    if context_chip { Corner::BottomLeft } else { Corner::BottomRight },
+                    Corner::BottomRight,
                     popup_surface("composer-permissions-popup", theme)
                         .debug_selector(|| "composer-permissions-popup".into())
                         .w(MENU_W_MAX)
@@ -1478,12 +1475,6 @@ impl RootView {
                         },
                     ),
             )
-            .child(self.render_permission_trigger(
-                true,
-                true,
-                ComposerMenu::Approval,
-                cx,
-            ))
             .child(self.render_fresh_git_controls(cx))
     }
 }
