@@ -1,5 +1,6 @@
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
+use hisyocode_core::conversation_image::ConversationImage;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::transcript_link::Target;
@@ -39,6 +40,7 @@ pub(crate) enum Block {
         rows: Vec<Vec<Arc<Line>>>,
         widths: Vec<f32>,
     },
+    Images(Vec<ConversationImage>),
     Rule,
 }
 
@@ -62,6 +64,7 @@ struct Span {
     target: Option<Target>,
     math: bool,
     task: Option<bool>,
+    image: Option<ConversationImage>,
 }
 
 pub(crate) fn parse(source: &str) -> Document {
@@ -291,6 +294,16 @@ fn inline<'a>(
 ) {
     let text = match event {
         Event::Start(tag) => {
+            if let Tag::Image { dest_url, .. } = &tag {
+                let label: String = inlines(events, tag.to_end(), style, depth + 1)
+                    .into_iter().map(|span| span.text).collect();
+                spans.push(Span {
+                    image: Some(ConversationImage::reference(dest_url, &label)),
+                    text: label,
+                    ..Span::default()
+                });
+                return;
+            }
             match &tag {
                 Tag::Emphasis => style.italic = true,
                 Tag::Strong => style.bold = true,
@@ -343,7 +356,7 @@ fn inline<'a>(
     };
     if !style.code {
         if let Some(last) = spans.last_mut().filter(|last| {
-            !last.math && last.task.is_none() && last.target.is_none() && last.style == style
+            !last.math && last.task.is_none() && last.target.is_none() && last.image.is_none() && last.style == style
         }) {
             last.text.push_str(&text);
             return;
@@ -361,8 +374,8 @@ fn flush_text(blocks: &mut Vec<Block>, checked: &mut Option<bool>, heading: u8, 
     for span in spans {
         if let Some(task) = span.task {
             *checked = Some(task);
-        } else if span.math {
-            if !lines.is_empty() {
+        } else if span.math || span.image.is_some() {
+            if !lines.is_empty() && lines.iter().any(|line: &Line| !line.text.trim().is_empty()) {
                 blocks.push(Block::Text {
                     heading,
                     lines: std::mem::take(&mut lines)
@@ -371,12 +384,21 @@ fn flush_text(blocks: &mut Vec<Block>, checked: &mut Option<bool>, heading: u8, 
                         .collect(),
                 });
             }
-            blocks.push(Block::Math { text: span.text, range: 0..0 });
+            lines.clear();
+            if let Some(image) = span.image {
+                if let Some(Block::Images(images)) = blocks.last_mut() {
+                    images.push(image);
+                } else {
+                    blocks.push(Block::Images(vec![image]));
+                }
+            } else {
+                blocks.push(Block::Math { text: span.text, range: 0..0 });
+            }
         } else {
             push_lines(&mut lines, span);
         }
     }
-    if !lines.is_empty() || heading > 0 {
+    if lines.iter().any(|line| !line.text.trim().is_empty()) || heading > 0 {
         blocks.push(Block::Text {
             heading,
             lines: lines.into_iter().map(Arc::new).collect(),
@@ -566,6 +588,12 @@ fn index_blocks(blocks: &mut [Block], plain: &mut String) {
                             if i == last { '\n' } else { '\t' },
                         );
                     }
+                }
+            }
+            Block::Images(images) => {
+                for image in images {
+                    plain.push_str(&image.label);
+                    plain.push('\n');
                 }
             }
             Block::Rule => plain.push('\n'),

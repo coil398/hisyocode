@@ -11,6 +11,7 @@ serde_json.workspace = true
 rusqlite.workspace = true
 url = "2"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 uuid = { version = "1", features = ["v4"] }
 tungstenite = "0.26"
 x25519-dalek = { version = "2", features = ["getrandom", "zeroize", "static_secrets", "reusable_secrets"] }

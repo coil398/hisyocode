@@ -1,4 +1,5 @@
 const $ = id => document.getElementById(id);
+import { closeImage, gallery, installMarkdownImages, observeGalleries } from "./images.js";
 import { markdownMessage } from "./markdown.js";
 
 const show = (id, visible) => { $(id).hidden = !visible; };
@@ -486,6 +487,7 @@ function openThread(hash) {
 }
 
 function routeToLocation() {
+  closeImage();
   if (!state.connected) return;
   const fromConversation = Boolean(state.target);
   if (state.target && state.route) state.drafts.set(state.route, $("prompt").value);
@@ -725,12 +727,23 @@ function drawTurns() {
     let group;
     let workDetails;
     let groupStart = 0;
+    let toolImages = [];
+    const finishWork = () => {
+      const images = gallery(toolImages);
+      if (images) block.append(images);
+      toolImages = [];
+      group = null;
+    };
     for (const [itemIndex, item] of turn.items.entries()) {
-      if (["user", "assistant", "notice", "error"].includes(item.kind)) {
-        group = null;
+      if (item.kind === "toolImages") {
+        toolImages.push(...(item.images || []));
+        continue;
+      }
+      if (["user", "assistant", "notice", "error", "images"].includes(item.kind)) {
+        finishWork();
         groupStart = itemIndex + 1;
       }
-      if (!item.text && !item.detail && !item.tool) continue;
+      if (!item.text && !item.detail && !item.tool && !item.images?.length) continue;
       if (item.kind === "user") {
         const message = element("div", null, "message user");
         message.append(element("p", item.text));
@@ -739,9 +752,13 @@ function drawTurns() {
         block.append(message);
       } else if (item.kind === "assistant") {
         const message = markdownMessage(item.text, icon);
+        installMarkdownImages(message, item.images);
         if (itemIndex === finalMessage) message.append(element("span", "中断", "message-state"));
         message.append(messageActions(item.text));
         block.append(message);
+      } else if (item.kind === "images") {
+        const images = gallery(item.images || []);
+        if (images) block.append(images);
       } else if (item.kind === "notice" || item.kind === "error") {
         block.append(element("p", item.text, item.kind === "error" ? "message status-error" : "message muted"));
       } else {
@@ -778,6 +795,7 @@ function drawTurns() {
         workDetails.append(entry);
       }
     }
+    finishWork();
     if (canDiff && turn.items.some(item => ["user", "file", "command"].includes(item.kind))) {
       const diff = button(null, () => showDiff(turn.index), "quiet turn-diff");
       diff.append(icon("file-diff"), "このターンの差分");
@@ -1583,6 +1601,7 @@ if (window.visualViewport) {
 }
 
 export async function start() {
+  observeGalleries($("turns"));
   state.connectionSince = Date.now();
   setOnline(false);
   const code = new URLSearchParams(location.hash.slice(1)).get("k");

@@ -5,16 +5,24 @@ function node(tag, text) {
 }
 
 function inline(parent, text) {
-  const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const pattern = /!\[\]\(\/phone\/image\/([0-9a-f]{64})\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     parent.append(text.slice(offset, match.index));
-    if (match[1]) parent.append(node("code", match[1]));
-    else if (match[2]) parent.append(node("strong", match[2]));
+    if (match[1]) {
+      const image = node("span");
+      image.dataset.imageId = match[1];
+      parent.append(image);
+    } else if (match[2]) parent.append(node("code", match[2]));
+    else if (match[3]) {
+      const strong = node("strong");
+      inline(strong, match[3]);
+      parent.append(strong);
+    }
     else {
-      const url = parseUrl(match[4]);
+      const url = parseUrl(match[5]);
       if (url && ["http:", "https:"].includes(url.protocol)) {
-        const link = node("a", match[3]);
+        const link = node("a", match[4]);
         link.href = url.href;
         link.target = "_blank";
         link.rel = "noopener noreferrer";

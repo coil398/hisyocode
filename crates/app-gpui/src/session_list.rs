@@ -270,6 +270,7 @@ pub(crate) enum TranscriptRow {
     Attachments { turn: usize, range: Range<usize> },
     WorkLog { key: WorkLogKey, turn: usize, range: Range<usize>, open: bool },
     WorkMore { key: WorkLogKey, turn: usize, hidden: usize },
+    WorkImages { key: WorkLogKey, turn: usize, range: Range<usize> },
     WorkItem(usize, usize, WorkLogKey),
     History(usize),
 }
@@ -281,6 +282,7 @@ impl TranscriptRow {
                 turn == other_turn && range.start == other_range.start,
             (Self::WorkLog { key, .. }, Self::WorkLog { key: other_key, .. })
             | (Self::WorkMore { key, .. }, Self::WorkMore { key: other_key, .. })
+            | (Self::WorkImages { key, .. }, Self::WorkImages { key: other_key, .. })
             | (Self::WorkItem(_, _, key), Self::WorkItem(_, _, other_key)) => key == other_key,
             _ => self == other,
         }
@@ -290,7 +292,7 @@ impl TranscriptRow {
         match self {
             Self::Item(turn, _) | Self::WorkItem(turn, _, _) | Self::History(turn)
             | Self::Attachments { turn, .. } | Self::WorkLog { turn, .. }
-            | Self::WorkMore { turn, .. } => *turn,
+            | Self::WorkMore { turn, .. } | Self::WorkImages { turn, .. } => *turn,
             Self::Pending(_) => usize::MAX,
         }
     }
@@ -305,7 +307,7 @@ impl TranscriptRow {
 
     pub(crate) fn gap_before(&self) -> gpui::Pixels {
         match self {
-            Self::WorkMore { .. } | Self::WorkItem(..) => crate::theme::SP_1,
+            Self::WorkMore { .. } | Self::WorkImages { .. } | Self::WorkItem(..) => crate::theme::SP_1,
             _ => crate::theme::SP_4,
         }
     }
@@ -382,7 +384,9 @@ pub(super) fn windowed_rows(
                 t == session.turns[*turn].index && entries.binary_search_by_key(&i, |&(item, _)| item).is_ok()
             });
             let open = hit || state.open.unwrap_or(auto_open || expand_all);
-            rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
+            if !entries.is_empty() {
+                rows.push(TranscriptRow::WorkLog { key: *key, turn: *turn, range: range.clone(), open });
+            }
             if open {
                 let hidden = if auto_open && !hit && !expand_all && !state.show_all {
                     entries.len().saturating_sub(RECENT_WORK_ENTRIES)
@@ -391,6 +395,9 @@ pub(super) fn windowed_rows(
                     rows.push(TranscriptRow::WorkMore { key: *key, turn: *turn, hidden });
                 }
                 rows.extend(entries[hidden..].iter().map(|&(item, key)| TranscriptRow::WorkItem(*turn, item, key)));
+            }
+            if session.turns[*turn].items[range.clone()].iter().any(is_tool_image) {
+                rows.push(TranscriptRow::WorkImages { key: *key, turn: *turn, range: range.clone() });
             }
         }
     };
@@ -452,7 +459,7 @@ pub(crate) fn render_rows(
 ) -> gpui::Div {
     let theme = crate::theme::Theme::current();
     let mono = markdown_cache.borrow().monospace(cx);
-    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, cx);
+    let markdown = crate::transcript_view::MarkdownView::new(session, theme, find_query, mono, local, cx);
     markdown_cache.borrow_mut().begin(ThreadKey::of(session));
     let mut body = div().debug_selector(|| "transcript-rows".into()).flex().flex_col().flex_shrink_0().w_full().min_w_0();
     for (position, row) in rows.iter().enumerate() {
@@ -530,6 +537,13 @@ pub(crate) fn render_rows(
                     &on_demand
                 };
                 div().child(work_log_header(*key, presentation, *open, theme, live_durations, cx))
+            }
+            TranscriptRow::WorkImages { key, turn, range } => {
+                let images = session.turns[*turn].items[range.clone()].iter().flat_map(|item| match item {
+                    TurnItem::OutputImages { images, tool: true } => images.as_slice(),
+                    _ => &[],
+                }).cloned().collect::<Vec<_>>();
+                markdown.images(&images, &format!("work-{}", key.element_id()))
             }
             TranscriptRow::WorkMore { key, hidden, .. } => {
                 let key = *key;
@@ -653,6 +667,7 @@ fn append_turn_item<E: ParentElement>(
                     .child("圧縮を開始した"))
             }
         }
+        TurnItem::OutputImages { images, .. } => body.child(markdown.images(images, &format!("output-{turn}-{item_index}"))),
         other => match item_text(other) {
             Some(text) => body.child(mark_hit(
                 div()
@@ -739,8 +754,12 @@ enum TimelineSegment {
     Work(Range<usize>),
 }
 
+fn is_tool_image(item: &TurnItem) -> bool {
+    matches!(item, TurnItem::OutputImages { tool: true, .. })
+}
+
 fn is_work(item: &TurnItem) -> bool {
-    tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. })
+    tool_view::is_tool(item) || matches!(item, TurnItem::Reasoning { .. }) || is_tool_image(item)
 }
 
 fn is_attachment(item: &TurnItem) -> bool {
@@ -775,10 +794,10 @@ fn timeline_segments(items: &[TurnItem]) -> impl Iterator<Item = TimelineSegment
         }
         prev_user = false;
         let mut last = first;
-        let mut visible = shows_in_detail(item);
+        let mut visible = shows_in_detail(item) || is_tool_image(item);
         while let Some((index, item)) = items.next_if(|(_, item)| is_work(item)) {
             last = index;
-            visible |= shows_in_detail(item);
+            visible |= shows_in_detail(item) || is_tool_image(item);
         }
         if visible {
             return Some(TimelineSegment::Work(first..last + 1));
@@ -1495,6 +1514,7 @@ fn code_block(
 pub fn shows_in_detail(item: &TurnItem) -> bool {
     match item {
         TurnItem::Reasoning { text } => !text.trim().is_empty(),
+        TurnItem::OutputImages { tool, .. } => !tool,
         TurnItem::Plan { .. } | TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_)
         | TurnItem::Attachment { .. } | TurnItem::Hook(_) | TurnItem::HookContext(_) => false,
         _ => true,
@@ -1525,7 +1545,7 @@ pub fn item_text(item: &TurnItem) -> Option<String> {
         TurnItem::McpCall { server, tool } => Some(format!("{server} / {tool}")),
         TurnItem::OtherTool { name } => Some(name.clone()),
         TurnItem::Subagent { .. } | TurnItem::ProviderSubagent(_) | TurnItem::Attachment { .. }
-        | TurnItem::Hook(_) | TurnItem::HookContext(_) => None,
+        | TurnItem::Hook(_) | TurnItem::HookContext(_) | TurnItem::OutputImages { .. } => None,
     }
 }
 

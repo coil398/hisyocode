@@ -1577,6 +1577,12 @@ fn map_user_tool_result(value: &Value, state: &Arc<Mutex<LiveState>>) -> Mapped 
             exit_code: None,
             outcome: failed.then_some(super::ItemOutcome::Failed),
         });
+        let images = crate::conversation_image::content_images(&block["content"]);
+        if !images.is_empty() {
+            events.push(AgentEvent::OutputImages {
+                turn_id: turn_id.clone(), item_id: item_id.clone(), images, tool: true,
+            });
+        }
         let mut st = lock(state);
         if st.agent_tools.contains_key(&item_id) {
             if let Some(res) = result.filter(|res| res["isAsync"] == true) {

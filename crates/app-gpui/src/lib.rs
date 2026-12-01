@@ -17,6 +17,7 @@ pub mod remote;
 pub mod palette;
 mod prose;
 mod transcript_link;
+mod transcript_image;
 mod transcript_cache;
 mod transcript_markdown;
 mod transcript_view;

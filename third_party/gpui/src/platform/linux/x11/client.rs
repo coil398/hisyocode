@@ -1554,13 +1554,19 @@ impl LinuxClient for X11Client {
 
     fn write_to_clipboard(&self, item: crate::ClipboardItem) {
         let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
+        let selection = clipboard::ClipboardKind::Clipboard;
+        let wait = clipboard::WaitConfig::None;
+        let result = match item.entries() {
+            [crate::ClipboardEntry::Image(image)] => {
+                state.clipboard.set_image(image.clone(), selection, wait)
+            }
+            _ => state.clipboard.set_text(
                 std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
+                selection,
+                wait,
+            ),
+        };
+        result
             .context("X11: Failed to write to clipboard (clipboard)")
             .log_with_level(log::Level::Debug);
         state.clipboard_item.replace(item);

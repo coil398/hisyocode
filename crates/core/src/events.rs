@@ -42,7 +42,8 @@ impl Default for Retention {
 /// 1 行を追記する。本文は上限で切ってから書く。
 pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     let _timer = crate::dlog::slow("events.write");
-    let capped = cap_thread_event(event);
+    let mut capped = cap_thread_event(event);
+    store_output_images(base, &mut capped.event)?;
     let path = log_path(base, &capped.thread_id.0)?;
     if let Some(dir) = path.parent() {
         ensure_dir(dir)?;
@@ -53,6 +54,35 @@ pub fn append(base: &Path, event: &ThreadEvent) -> Result<(), &'static str> {
     file.write_all(&line).map_err(|_| IO)?;
     file.sync_all().map_err(|_| IO)?;
     let _ = crate::event_replay::cap_file(base, &capped.thread_id.0);
+    Ok(())
+}
+
+/// Store decoded bytes alongside the journal so image output does not consume the event window.
+fn store_output_images(base: &Path, event: &mut AgentEvent) -> Result<(), &'static str> {
+    use crate::conversation_image::{decode_base64, Format, ImageSource};
+    use sha2::{Digest, Sha256};
+
+    let AgentEvent::OutputImages { images, .. } = event else { return Ok(()) };
+    let dir = base.join(".hisyocode").join("event-images");
+    for image in images {
+        let ImageSource::Base64(data) = &image.source else { continue };
+        let Some((bytes, format)) = decode_base64(data).and_then(|bytes| {
+            let format = Format::detect(&bytes)?;
+            Some((bytes, format))
+        }) else {
+            image.source = ImageSource::Base64("".into());
+            continue;
+        };
+        ensure_dir(&dir)?;
+        let name = format!("{:x}.{}", Sha256::digest(&bytes), format.extension());
+        let path = dir.join(name);
+        if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+            file.set_modified(std::time::SystemTime::now()).map_err(|_| IO)?;
+        } else {
+            save_atomic(&dir, &path, &bytes)?;
+        }
+        image.source = ImageSource::Stored(path.to_string_lossy().as_ref().into());
+    }
     Ok(())
 }
 
@@ -87,11 +117,20 @@ pub fn window(records: Vec<ThreadEvent>, seq: u64) -> EventWindow {
 
 /// `now` から見て保持期間より古い行を落とす。消した行数を返す。
 pub fn prune(base: &Path, now: Timestamp, retention: Retention) -> Result<u32, &'static str> {
+    let cutoff = now.saturating_sub(u64::from(retention.days) * DAY_MS);
+    if let Ok(entries) = fs::read_dir(base.join(".hisyocode").join("event-images")) {
+        for entry in entries.flatten() {
+            let modified = entry.metadata().ok().and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            if modified.is_some_and(|time| time.as_millis() < u128::from(cutoff)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     let root = events_dir(base);
     if !root.exists() {
         return Ok(0);
     }
-    let cutoff = now.saturating_sub(u64::from(retention.days).saturating_mul(DAY_MS));
     let mut dropped = 0u32;
     for path in list_logs(&root)? {
         dropped += prune_file(&path, cutoff)?;

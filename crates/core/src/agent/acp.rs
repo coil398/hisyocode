@@ -1267,15 +1267,21 @@ fn emit_chunk(
     stream: DeltaStream,
     events: &Sender<AgentEvent>,
 ) {
-    let text = content_text(update.get("content"));
-    if text.is_empty() {
-        return;
-    }
     let item_id = update
         .get("messageId")
         .and_then(Value::as_str)
         .unwrap_or(fallback_id)
         .to_string();
+    if stream == DeltaStream::Message {
+        let images = crate::conversation_image::content_images(&update["content"]);
+        if !images.is_empty() {
+            let _ = events.send(AgentEvent::OutputImages {
+                turn_id: turn_id.to_string(), item_id: item_id.clone(), images, tool: false,
+            });
+        }
+    }
+    let text = content_text(update.get("content"));
+    if text.is_empty() { return; }
     let _ = events.send(AgentEvent::Delta {
         turn_id: turn_id.to_string(),
         item_id,
@@ -1324,14 +1330,21 @@ fn emit_tool(turn_id: String, update: &Value, started: bool, events: &Sender<Age
         _ => ItemPhase::Updated,
     };
     let _ = events.send(AgentEvent::Item {
-        turn_id,
-        item_id,
+        turn_id: turn_id.clone(),
+        item_id: item_id.clone(),
         phase,
         kind,
         text: bound(&text, ITEM_TEXT_MAX_BYTES),
         exit_code: None,
         outcome: (status == "failed").then_some(ItemOutcome::Failed),
     });
+    let mut images = crate::conversation_image::content_images(&update["content"]);
+    if images.is_empty() {
+        images = crate::conversation_image::content_images(&update["rawOutput"]["content"]);
+    }
+    if !images.is_empty() {
+        let _ = events.send(AgentEvent::OutputImages { turn_id, item_id, images, tool: true });
+    }
 }
 
 fn emit_plan(turn_id: &str, update: &Value, events: &Sender<AgentEvent>) {

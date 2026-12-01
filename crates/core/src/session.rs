@@ -202,6 +202,7 @@ pub enum TurnItem {
     Subagent { child: SessionId },
     ProviderSubagent(crate::subagents::Report),
     Attachment { path: PathBuf },
+    OutputImages { images: Vec<crate::conversation_image::ConversationImage>, tool: bool },
     Error { class: ErrorClass, message: String },
 }
 

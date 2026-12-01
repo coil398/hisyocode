@@ -4687,6 +4687,7 @@ struct CodexBuild {
     current: Option<usize>,
     commands: HashMap<String, usize>,
     pending: Vec<PendingPatch>,
+    image_calls: std::collections::HashSet<String>,
 }
 
 struct PendingPatch {
@@ -4722,6 +4723,7 @@ impl CodexBuild {
     fn note_event(&mut self, payload: &Value, at: u64) {
         let kind = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
+            "view_image_tool_call" | "image_generation_end" | "mcp_tool_call_end" => self.note_images(payload, at),
             "task_started" => {
                 self.trace.markers.push(CodexMarker {
                     at,
@@ -4773,7 +4775,7 @@ impl CodexBuild {
                             crate::session_prompts::codex_hook_contexts(item)
                                 .map(|context| (at, TurnItem::HookContext(context)))
                         ),
-                        _ => {}
+                        _ => self.note_images(item, at),
                     }
                 }
             }
@@ -4790,7 +4792,20 @@ impl CodexBuild {
             "function_call" if name == "shell" || name == "exec_command" => self.note_shell(payload, at),
             "function_call" if name == "update_plan" => self.note_plan(payload, at),
             "function_call" | "custom_tool_call" if name == "apply_patch" => self.note_apply_patch(payload, at),
-            _ => {}
+            _ => self.note_images(payload, at),
+        }
+    }
+
+    fn note_images(&mut self, item: &Value, at: u64) {
+        let mut images = crate::conversation_image::codex_images(item);
+        if images.is_empty() && matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")) {
+            images = crate::conversation_image::content_images(&item["output"]);
+        }
+        if !images.is_empty() {
+            let call_id = item["call_id"].as_str().or(item["id"].as_str());
+            if call_id.is_none_or(|id| id.is_empty() || self.image_calls.insert(id.into())) {
+                self.trace.extras.push((at, TurnItem::OutputImages { images, tool: true }));
+            }
         }
     }
 
@@ -5123,6 +5138,12 @@ impl ClaudeBuild {
             let exit = claude_result_exit(v);
             for block in blocks {
                 self.note_bash_result(block, exit);
+                if block["type"] == "tool_result" {
+                    let images = crate::conversation_image::content_images(&block["content"]);
+                    if !images.is_empty() {
+                        self.push_item(block, at, TurnItem::OutputImages { images, tool: true });
+                    }
+                }
             }
         }
     }

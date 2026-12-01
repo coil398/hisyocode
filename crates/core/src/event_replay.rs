@@ -591,7 +591,8 @@ impl ReplayState {
             AgentEvent::Item { turn_id, kind: ItemKind::HookContext { event }, .. } =>
                 self.hook_target(turn_id, event),
             AgentEvent::CacheCompactionStarted => last(),
-            AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. } => {
+            AgentEvent::Item { turn_id, .. } | AgentEvent::Delta { turn_id, .. }
+            | AgentEvent::OutputImages { turn_id, .. } => {
                 let id = output_turn_id(turn_id, self.native.as_deref(), self.last_started.as_deref());
                 self.turn_index.get(id).copied().or_else(|| {
                     unmapped_output_turn(&self.session.turns, self.hook_preamble.as_ref(), id,
@@ -896,6 +897,29 @@ impl ReplayState {
                     if source.is_some() {
                         record(pos, Change::Item { slot, part, prefix: prefix.map(Box::from) });
                     }
+                }
+            }
+            AgentEvent::OutputImages { turn_id, item_id, images, tool } => {
+                let turn_id = output_turn_id(turn_id, native.as_deref(), last_started.as_deref());
+                let pos = ensure_output_turn(turns, turn_index, hook_preamble, turn_id, ev, is_claude);
+                if is_claude && last_started.is_none() {
+                    *legacy_claude_turn = Some(pos);
+                }
+                let key = format!("image:{item_id}");
+                let turn = &mut turns[pos];
+                // Tool updates can repeat their current content. Message chunks append in stream order.
+                let duplicate = *tool && items.get(&key).and_then(|&(p, slot)| (p == pos).then_some(slot))
+                    .and_then(|slot| turn.items.get(slot))
+                    .is_some_and(|item| matches!(item, TurnItem::OutputImages { images: prior, .. } if prior == images));
+                if !duplicate {
+                    if *tool {
+                        items.insert(key, (pos, turn.items.len()));
+                    } else {
+                        // The next delta with the same provider ID starts a new text item after the image.
+                        items.remove(item_id);
+                    }
+                    push_event_item(turn, ev, TurnItem::OutputImages { images: images.clone(), tool: *tool });
+                    record(pos, Change::Push);
                 }
             }
             AgentEvent::Subagent { id, started, .. } => {
@@ -1302,6 +1326,7 @@ fn pushed_item(ev: &ThreadEvent) -> Option<TurnItem> {
             id: id.clone(), title: title.clone(), status: *status, summary: summary.clone(),
             started_at: (*status == Status::Running).then_some(ev.at_ms), updated_at: ev.at_ms,
         }),
+        AgentEvent::OutputImages { images, tool, .. } => TurnItem::OutputImages { images: images.clone(), tool: *tool },
         AgentEvent::Attachment { path } => TurnItem::Attachment { path: path.clone() },
         AgentEvent::Approval { request } => TurnItem::OtherTool { name: format!("承認 {}", approval_label(request)) },
         AgentEvent::ApprovalResolved { decision, .. } => TurnItem::OtherTool {
@@ -1608,6 +1633,12 @@ pub fn fork_history(base: &Path, session: &Session) -> Result<Vec<ThreadEvent>, 
         });
         push(AgentEvent::TurnStarted { turn_id: turn_id.clone() });
         for (index, item) in turn.items.iter().enumerate() {
+            if let TurnItem::OutputImages { images, tool } = item {
+                push(AgentEvent::OutputImages {
+                    turn_id: turn_id.clone(), item_id: format!("{turn_id}-{index}"), images: images.clone(), tool: *tool,
+                });
+                continue;
+            }
             let (kind, text) = match item {
                 TurnItem::UserMessage { text } => (ItemKind::UserMessage, text),
                 TurnItem::AssistantMessage { text } => (ItemKind::AgentMessage, text),

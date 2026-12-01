@@ -533,6 +533,7 @@ pub struct RootView {
     pending_open_frames: u8,
     file_tabs: BTreeMap<FileTabScope, FileTabs>,
     preview_loading: file_preview::PreviewLoading,
+    pub(crate) lightbox: Option<crate::transcript_image::Lightbox>,
     attachment_jobs: composer_controls::AttachmentJobs,
     pub last_action: Option<hisyocode_core::project_actions::ActionOutput>,
     pub running_actions: BTreeMap<(Option<std::path::PathBuf>, String), std::process::Child>,
@@ -842,6 +843,7 @@ impl RootView {
             pending_open_frames: 0,
             file_tabs: BTreeMap::new(),
             preview_loading: Default::default(),
+            lightbox: None,
             attachment_jobs: Default::default(),
             last_action: None,
             running_actions: BTreeMap::new(),
@@ -6160,6 +6162,9 @@ impl RootView {
                     session_list::TranscriptRow::WorkLog { open, .. } => {
                         (1u8, *open).hash(&mut hasher);
                     }
+                    session_list::TranscriptRow::WorkImages { range, .. } => {
+                        (6u8, range.start, range.end).hash(&mut hasher);
+                    }
                     session_list::TranscriptRow::WorkMore { hidden, .. } => {
                         (2u8, *hidden).hash(&mut hasher);
                     }
@@ -8184,6 +8189,7 @@ impl Render for RootView {
         self.open_pending_folder(cx);
         self.sync_composer_attachments();
         self.sync_file_preview(cx);
+        self.sync_image_lightbox(window, cx);
         self.sync_project_files(cx);
         self.sync_artifacts(cx);
         self.sync_session_hooks(cx);
@@ -8199,7 +8205,7 @@ impl Render for RootView {
         }
         self.sync_folder_browser(cx);
         self.reset_tool_expansion_for_thread();
-        let hide_hover = self.settings.open || self.palette.open
+        let hide_hover = self.lightbox.is_some() || self.settings.open || self.palette.open
             || self.pending_confirm.is_some() || self.thread_actions_open || self.sidebar_context.is_some();
         crate::theme::hide_hover_tooltips(cx, hide_hover);
         if hide_hover {
@@ -8216,7 +8222,9 @@ impl Render for RootView {
         self.sync_unread_visibility(window);
         let theme = Theme::current();
         let focus = self.ensure_focus(cx).tab_stop(self.settings.open);
-        if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
+        if let Some(lightbox) = &self.lightbox {
+            lightbox.focus(window);
+        } else if std::mem::take(&mut self.settings.focus_nav) || window.focused(cx).is_none()
             || (self.focus != Focus::List && self.focus != Focus::Settings && self.input_target().is_some())
         {
             focus.focus(window);
@@ -8291,7 +8299,9 @@ impl Render for RootView {
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let stroke = keystroke_label(&event.keystroke);
-                if stroke == "escape" && cx.stop_active_drag(window) {
+                if this.image_key(&stroke, window, cx) {
+                    cx.stop_propagation();
+                } else if stroke == "escape" && cx.stop_active_drag(window) {
                     cx.stop_propagation();
                 } else if this.pending_confirm.is_some() {
                     this.last_error = this.handle_key(&stroke).err();
@@ -8571,7 +8581,8 @@ impl Render for RootView {
             })
             .child(crate::mcp_settings::approval(self, theme, cx))
             .child(self.text_mouse_capture(cx))
-            .children(self.render_context_menu(cx));
+            .children(self.render_context_menu(cx))
+            .children(self.render_image_lightbox(window, cx));
         ui_diagnostics::TimedElement(body.into_element())
     }
 }
@@ -9373,6 +9384,55 @@ mod tests {
             assert!(table.contains(&row.center()));
             assert!(row.contains(&cx.debug_bounds(cost).unwrap().center()));
         }
+    }
+
+    #[gpui::test]
+    fn conversation_image_lightbox_opens_steps_and_dismisses(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::conversation_image::ConversationImage;
+
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut row = session("images", "画像", TurnStatus::Completed);
+            row.turns[0].items = vec![
+                TurnItem::OtherTool { name: "Read".into() },
+                TurnItem::OutputImages {
+                    images: vec![
+                        ConversationImage::reference("/missing/chart.png", ""),
+                        ConversationImage::reference("/missing/screenshot.png", ""),
+                    ],
+                    tool: true,
+                },
+            ];
+            let mut root = RootView::with_sessions(vec![row]);
+            root.list.select(0);
+            root
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("work-log").is_some());
+        let thumbnail = cx.debug_bounds("transcript-image-thumbnail").unwrap().center();
+        cx.simulate_click(thumbnail, gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        assert!(cx.debug_bounds("transcript-image-lightbox").is_some());
+        assert!(view.read_with(cx, |root, _| root.lightbox.is_some()));
+
+        cx.simulate_keystrokes("left");
+        assert_eq!(view.read_with(cx, |root, _| root.lightbox.as_ref().unwrap().image_index()), 0);
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let next = cx.debug_bounds("image-next").unwrap().center();
+        cx.simulate_click(next, gpui::Modifiers::default());
+        assert_eq!(view.read_with(cx, |root, _| root.lightbox.as_ref().unwrap().image_index()), 1);
+        cx.simulate_keystrokes("left");
+        cx.simulate_keystrokes("right");
+        assert_eq!(view.read_with(cx, |root, _| root.lightbox.as_ref().unwrap().image_index()), 1);
+        cx.simulate_keystrokes("escape");
+        assert!(view.read_with(cx, |root, _| root.lightbox.is_none()), "Escape closes the viewer");
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let thumbnail = cx.debug_bounds("transcript-image-thumbnail").unwrap().center();
+        cx.simulate_click(thumbnail, gpui::Modifiers::default());
+        assert!(view.read_with(cx, |root, _| root.lightbox.is_some()));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let backdrop = cx.debug_bounds("image-backdrop").unwrap();
+        cx.simulate_click(backdrop.origin + gpui::point(px(10.), px(10.)), gpui::Modifiers::default());
+        assert!(view.read_with(cx, |root, _| root.lightbox.is_none()), "Backdrop click closes the viewer");
     }
 
     #[gpui::test]

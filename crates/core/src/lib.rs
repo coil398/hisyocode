@@ -100,6 +100,7 @@ pub mod usage_dash;
 pub mod usage_history;
 pub mod defaults;
 pub mod context_chips;
+pub mod conversation_image;
 pub mod mode_filter;
 pub mod plan_card;
 pub mod ui_prefs;

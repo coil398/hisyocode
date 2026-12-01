@@ -174,7 +174,8 @@ fn visible_shimmer_clip(
 
 impl RootView {
     pub(super) fn can_paint_over_main_view(&self) -> bool {
-        !self.palette.open
+        self.lightbox.is_none()
+            && !self.palette.open
             && self.workspace_editor.is_none()
             && self.sidebar_context.is_none()
             && self.pending_confirm.is_none()

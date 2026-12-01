@@ -420,6 +420,12 @@ pub enum AgentEvent {
         summary: String,
         started: bool,
     },
+    OutputImages {
+        turn_id: String,
+        item_id: String,
+        images: Vec<crate::conversation_image::ConversationImage>,
+        tool: bool,
+    },
     Attachment {
         path: std::path::PathBuf,
     },

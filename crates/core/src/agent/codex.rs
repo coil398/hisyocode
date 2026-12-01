@@ -1008,6 +1008,11 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         }
         return Mapped::Events(contexts);
     }
+    let images = if phase == ItemPhase::Completed {
+        crate::conversation_image::codex_images(item)
+    } else {
+        Vec::new()
+    };
     let (kind, text) = item_kind_text(typ, item);
     let (exit_code, outcome) = item_result(typ, item);
     let event = AgentEvent::Item {
@@ -1019,7 +1024,15 @@ fn map_item(params: &Value, phase: ItemPhase) -> Mapped {
         exit_code,
         outcome,
     };
-    if typ == "collabAgentToolCall" {
+    if !images.is_empty() {
+        let image = AgentEvent::OutputImages {
+            turn_id: params["turnId"].as_str().unwrap_or("").into(),
+            item_id: item["id"].as_str().unwrap_or("").into(),
+            images,
+            tool: true,
+        };
+        Mapped::Events(vec![event, image])
+    } else if typ == "collabAgentToolCall" {
         let mut report = collab_events(item);
         report.insert(0, event);
         Mapped::Events(report)

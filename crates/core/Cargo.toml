@@ -9,7 +9,7 @@ name = "hisyocode_core"
 
 [dependencies]
 alacritty_terminal = "0.26.0"
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 toml = "0.8"
 yaml-rust2 = { version = "0.13", default-features = false }
@@ -18,6 +18,10 @@ regex = "1"
 shlex = "2"
 subtle = "2"
 sha2 = "0.10"
+base64 = "0.22"
+url = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+percent-encoding = "2"
 reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 semver = "1"
 tungstenite = "0.26"

@@ -26,6 +26,8 @@ pub(crate) struct MarkdownView<'a> {
     cwd: Option<std::path::PathBuf>,
     location: Location,
     mono: SharedString,
+    image_context: Arc<hisyocode_core::conversation_image::ImageContext>,
+    local: bool,
 }
 
 fn transcript_link_item(
@@ -54,6 +56,7 @@ impl<'a> MarkdownView<'a> {
         theme: Theme,
         find_query: Option<&'a str>,
         mono: SharedString,
+        local: bool,
         cx: &Context<RootView>,
     ) -> Self {
         let entity = cx.entity().downgrade();
@@ -95,6 +98,8 @@ impl<'a> MarkdownView<'a> {
             cwd,
             location,
             mono,
+            image_context: Arc::new(session.into()),
+            local,
         }
     }
 
@@ -120,6 +125,16 @@ impl<'a> MarkdownView<'a> {
                     .id(SharedString::from(format!("markdown-{}-{}", key.0, key.1)))
                     .child(selection.wrap(blocks, cx)),
             )
+    }
+
+    pub(crate) fn images(&self, images: &[hisyocode_core::conversation_image::ConversationImage], id: &str) -> Div {
+        if self.local {
+            crate::transcript_image::Gallery::new(images, self.image_context.clone(), self.thread.clone())
+                .thumbnails(self.entity.clone(), self.theme, id)
+        } else {
+            div().flex().flex_col().children(images.iter().map(|image| div()
+                .text_color(rgb(self.theme.fg[1])).child(image.label.clone())))
+        }
     }
 
     fn blocks(&self, blocks: &[Block], selection: &SelectableText, next: &mut usize) -> Div {
@@ -176,6 +191,7 @@ impl<'a> MarkdownView<'a> {
                 rows,
                 widths,
             } => self.table(align, rows, widths, selection),
+            Block::Images(images) => self.images(images, &format!("markdown-{id}")),
             Block::Rule => div().my_2().h(px(1.)).bg(rgb(theme.line)),
         };
         div()

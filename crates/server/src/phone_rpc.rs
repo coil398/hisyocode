@@ -44,6 +44,7 @@ pub(crate) fn status(home: &Path) -> Value {
 
 #[derive(Default)]
 pub(crate) struct Phone {
+    pub(crate) images: crate::phone_images::PhoneImages,
     sessions: Vec<Session>,
     scanned: Option<Instant>,
     titles: GeneratedTitles,
@@ -169,6 +170,15 @@ struct Item {
     tool: Option<tool_view::Activity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     arguments: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    images: Vec<PhoneImage>,
+}
+
+#[derive(Serialize)]
+struct PhoneImage {
+    id: String,
+    label: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -426,7 +436,7 @@ impl Phone {
                 if web.is_none() {
                     self.refresh(backend);
                 }
-                self.thread_call(backend, home, &method, body, sidebar.as_deref(), web.is_some())
+                self.thread_call(backend, home, &method, body, sidebar.as_deref(), kind == DeviceKind::Web, web.is_some())
             }
             _ => Err("unknown method".into()),
         };
@@ -668,6 +678,7 @@ impl Phone {
         method: &str,
         body: Value,
         sidebar: Option<&SidebarSnapshot>,
+        web_device: bool,
         mirrored: bool,
     ) -> Result<Value, String> {
         let target: Target = decode(body.clone())?;
@@ -767,13 +778,15 @@ impl Phone {
                 let reads = ThreadReads::load(home);
                 let archived = mirrored && hisyocode_core::threads::is_archived(meta.threads.get(&key));
                 let before = body.get("before").and_then(Value::as_u64);
+                let web = web_device || body.get("web").and_then(Value::as_bool) == Some(true);
+                let image_context = hisyocode_core::conversation_image::ImageContext::from(&session);
                 let turns = session
                     .turns
                     .iter()
                     .rev()
                     .filter(|turn| before.is_none_or(|before| u64::from(turn.index) < before))
                     .take(25)
-                    .map(|row| turn(row, body.get("web").and_then(Value::as_bool) == Some(true)))
+                    .map(|row| turn(row, web, &key.0, &image_context, &self.images))
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -1403,11 +1416,40 @@ fn summary(
     }
 }
 
-fn turn(turn: &hisyocode_core::session::Turn, web: bool) -> PhoneTurn {
-    let items: Vec<_> = turn.items.iter().enumerate().map(|(index, item)| {
+fn turn(
+    turn: &hisyocode_core::session::Turn,
+    web: bool,
+    thread: &str,
+    context: &hisyocode_core::conversation_image::ImageContext,
+    registry: &crate::phone_images::PhoneImages,
+) -> PhoneTurn {
+    let register = |image: hisyocode_core::conversation_image::ConversationImage| {
+        let label = image.label.clone();
+        let name = image.filename();
+        PhoneImage { id: registry.register(thread, context, image), label, name }
+    };
+    let items: Vec<_> = turn.items.iter().enumerate().filter_map(|(index, item)| {
+        let mut images = Vec::new();
         let (kind, text, detail) = match item {
             TurnItem::UserMessage { text } => ("user", text.clone(), None),
-            TurnItem::AssistantMessage { text } => ("assistant", text.clone(), None),
+            TurnItem::AssistantMessage { text } => {
+                let text = if web {
+                    hisyocode_core::markdown::replace_images(text, |image| {
+                        let image = register(image);
+                        let marker = format!("![](/phone/image/{})", image.id);
+                        images.push(image);
+                        marker
+                    })
+                } else {
+                    text.clone()
+                };
+                ("assistant", text, None)
+            }
+            TurnItem::OutputImages { images: output, tool } => {
+                if !web { return None; }
+                images = output.iter().cloned().map(&register).collect();
+                (if *tool { "toolImages" } else { "images" }, String::new(), None)
+            }
             TurnItem::Notice { text } => ("notice", text.clone(), None),
             TurnItem::Error { message, .. } => ("error", message.clone(), None),
             TurnItem::Reasoning { text }
@@ -1463,12 +1505,12 @@ fn turn(turn: &hisyocode_core::session::Turn, web: bool) -> PhoneTurn {
         } else {
             (text, None)
         };
-        Item { kind, text, detail, tool, arguments }
+        Some(Item { kind, text, detail, tool, arguments, images })
     }).collect();
     let mut work_logs = BTreeMap::new();
     if web {
         let boundaries = items.iter().enumerate().filter_map(|(index, item)| {
-            matches!(item.kind, "user" | "assistant" | "notice" | "error").then_some(index)
+            matches!(item.kind, "user" | "assistant" | "notice" | "error" | "images").then_some(index)
         });
         let mut start = 0;
         for end in boundaries.chain(std::iter::once(items.len())) {

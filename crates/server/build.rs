@@ -38,6 +38,14 @@ fn main() {
     css.push_str("}\n@media (prefers-color-scheme: dark) {\n:root:not([data-theme=light]) {\n");
     variables(&mut css, &colors["dark"]);
     css.push_str("}\n}\n");
+    css.push_str(".image-dialog {\n");
+    for (name, token) in [
+        ("overlay", "bg_canvas"), ("control", "bg_elevated"),
+        ("text", "fg_primary"), ("border", "line_strong"),
+    ] {
+        writeln!(css, "  --image-{name}: {};", colors["dark"][token].as_str().unwrap()).unwrap();
+    }
+    css.push_str("}\n");
     css.push_str(&source("webapp/app.css"));
     fs::write(out.join("app.css"), css).unwrap();
 

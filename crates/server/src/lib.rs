@@ -17,6 +17,7 @@ pub mod search_rpc;
 pub mod link;
 pub mod pairing;
 pub mod phone_auth;
+mod phone_images;
 mod phone_rpc;
 pub mod phone_sidebar;
 pub mod phone_push;
