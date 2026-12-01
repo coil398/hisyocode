@@ -709,18 +709,7 @@ impl RootView {
                             cx.notify();
                         })))
                     .when(self.composer_menu == Some(ComposerMenu::Location), |place| {
-                        place.child(
-                            div().absolute().top(gpui::relative(1.)).left_0().child(
-                                gpui::deferred(
-                                    gpui::anchored()
-                                        .anchor(gpui::Corner::TopLeft)
-                                        .offset(gpui::point(px(0.), px(4.)))
-                                        .snap_to_window_with_margin(px(8.))
-                                        .child(self.render_location_picker(cx)),
-                                )
-                                .with_priority(2),
-                            ),
-                        )
+                        place.child(self.render_location_picker(gpui::Corner::TopLeft, cx))
                     }))
                 .child(div().min_w_0()
                     .when(!picking_main, |field| field.flex_shrink_0())

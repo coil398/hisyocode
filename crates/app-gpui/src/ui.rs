@@ -445,6 +445,100 @@ pub fn popover_surface(theme: Theme) -> Div {
         .occlude()
 }
 
+/// ボタンと同じ大きさのアンカーに、メニューを独立してレイアウトする。
+pub fn trigger_popover(
+    corner: gpui::Corner,
+    surface: Stateful<Div>,
+    max_height: Option<Pixels>,
+) -> impl IntoElement {
+    use gpui::{point, size, AvailableSpace, Corner};
+
+    gpui::canvas(move |anchor, window, cx| {
+        let viewport = window.viewport_size();
+        let margin = theme::SP_2 + window.client_inset().unwrap_or_default();
+        let gap = px(6.);
+        let width = (viewport.width - margin * 2.).max(px(0.));
+        let above = (anchor.top() - gap - margin).max(px(0.));
+        let below = (viewport.height - anchor.bottom() - gap - margin).max(px(0.));
+        let available = above.max(below);
+        let height = max_height.map_or(available, |limit| limit.min(available));
+        let mut panel = surface.max_w(width).max_h(height).into_any_element();
+        let measured = panel.layout_as_root(
+            size(AvailableSpace::Definite(width), AvailableSpace::MaxContent), window, cx,
+        );
+
+        let prefer_above = matches!(corner, Corner::BottomLeft | Corner::BottomRight);
+        let (preferred, opposite) = if prefer_above { (above, below) } else { (below, above) };
+        let use_preferred = measured.height <= preferred || preferred >= opposite;
+        let y = if prefer_above == use_preferred {
+            anchor.top() - gap - measured.height
+        } else {
+            anchor.bottom() + gap
+        };
+        let x = match corner {
+            Corner::BottomRight | Corner::TopRight => anchor.right() - measured.width,
+            Corner::BottomLeft | Corner::TopLeft => anchor.left(),
+        };
+        let x = x.min(viewport.width - margin - measured.width).max(margin);
+        window.defer_draw(panel, point(x, y), 2);
+    }, |_, (), _, _| {}).absolute().inset_0()
+}
+
+#[gpui::test]
+fn trigger_popover_opens_below_and_scrolls_only_when_needed(cx: &mut gpui::TestAppContext) {
+    use gpui::{px, size, Context, Corner, Render, Window};
+
+    struct Menu {
+        rows: usize,
+    }
+
+    impl Render for Menu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div().absolute().top(px(24.)).left(px(50.)).w(px(100.)).h(px(28.))
+                    .debug_selector(|| "trigger".into())
+                    .child(trigger_popover(
+                        Corner::BottomLeft,
+                        popover_surface(Theme::current()).id("menu")
+                            .debug_selector(|| "menu".into())
+                            .w(px(240.)).flex().flex_col().overflow_y_scroll()
+                            .children((0..self.rows).map(|index| {
+                                div().debug_selector(move || format!("row-{index}"))
+                                    .h(px(40.)).flex_shrink_0()
+                            })),
+                        None,
+                    )),
+            )
+        }
+    }
+
+    let (view, cx) = cx.add_window_view(|_, _| Menu { rows: 4 });
+    cx.simulate_resize(size(px(400.), px(320.)));
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let trigger = cx.debug_bounds("trigger").unwrap();
+    let menu = cx.debug_bounds("menu").unwrap();
+    assert_eq!(menu.top(), trigger.bottom() + px(6.));
+    assert_eq!(menu.size.height, px(162.));
+
+    view.update(cx, |menu, cx| {
+        menu.rows = 10;
+        cx.notify();
+    });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    let clipped = cx.debug_bounds("menu").unwrap();
+    assert_eq!(clipped.top(), menu.top());
+    assert_eq!(clipped.bottom(), px(320.) - theme::SP_2);
+    assert!(!clipped.contains(&cx.debug_bounds("row-9").unwrap().center()));
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: clipped.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-240.))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.update(crate::ui_diagnostics::draw_for_bounds);
+    assert!(clipped.contains(&cx.debug_bounds("row-9").unwrap().center()));
+}
+
 /// 確認ダイアログやモーダルの共通外枠。
 pub fn modal_surface(theme: Theme) -> Div {
     popover_surface(theme).p_5().flex().flex_col().gap_3()

@@ -447,7 +447,6 @@ pub struct RootView {
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
     picker: Picker,
-    model_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
     folder_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     turn_options: BTreeMap<ThreadKey, TurnOptions>,
     launched_efforts: BTreeMap<String, String>,
@@ -730,7 +729,6 @@ impl RootView {
             composer,
             composer_menu: None,
             picker: Picker::default(),
-            model_anchor: Default::default(),
             folder_anchor: Default::default(),
             turn_options: BTreeMap::new(),
             launched_efforts: BTreeMap::new(),
@@ -9640,7 +9638,25 @@ mod tests {
         let popup = cx.debug_bounds("model-picker-popup").unwrap();
         // モデル名の長さで左端が動いても、パネルは動かない右端にそろう。
         assert!((popup.right() - chip.right()).abs() < px(1.), "{popup:?} {chip:?}");
-        assert!(popup.bottom() <= chip.top(), "{popup:?} {chip:?}");
+        assert!((chip.top() - popup.bottom() - px(6.)).abs() <= px(1.), "{popup:?} {chip:?}");
+
+        let place = cx.debug_bounds("model-picker-place").unwrap();
+        cx.simulate_click(place.center(), gpui::Modifiers::default());
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let location = cx.debug_bounds("location-picker-popup").unwrap();
+        assert!((chip.top() - location.bottom() - px(6.)).abs() <= px(1.));
+        assert!((location.right() - chip.right()).abs() <= px(1.));
+        assert!(location.size.height < popup.size.height);
+
+        view.update(cx, |root, cx| {
+            root.focus_composer();
+            root.open_model_picker();
+            root.set_picker_query("存在しないモデル".into());
+            cx.notify();
+        });
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let filtered = cx.debug_bounds("model-picker-popup").unwrap();
+        assert!(filtered.size.height < popup.size.height);
     }
 
     #[test]
@@ -13627,11 +13643,13 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (view, cx) = cx.add_window_view(|_, _| {
-            let mut root = RootView::with_sessions(vec![session(
+            let mut thread = session(
                 "s-popup",
                 "ポップアップ位置",
                 TurnStatus::Completed,
-            )]);
+            );
+            thread.agent = AgentKind::Claude;
+            let mut root = RootView::with_sessions(vec![thread]);
             root.list.select(0);
             root
         });
@@ -13643,12 +13661,12 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
 
         let popup_bounds = cx.debug_bounds("composer-permissions-popup").unwrap();
-        assert!(
-            popup_bounds.bottom() <= approval_trigger.top(),
-            "popup bottom {:?} overlaps trigger top {:?}",
-            popup_bounds.bottom(),
-            approval_trigger.top()
-        );
+        assert!((approval_trigger.top() - popup_bounds.bottom() - px(6.)).abs() <= px(1.),
+            "popup={popup_bounds:?} trigger={approval_trigger:?}");
+        let last = cx.debug_bounds("permission-option-3").unwrap();
+        let bottom_padding = cx.update(|window, _| window.rem_size() * 0.5 + px(1.));
+        assert!((popup_bounds.bottom() - last.bottom() - bottom_padding).abs() <= px(1.),
+            "popup={popup_bounds:?} last={last:?}");
         let opt0_before = cx.debug_bounds("permission-option-0").unwrap();
         let opt1_before = cx.debug_bounds("permission-option-1").unwrap();
         assert!(opt0_before.bottom() <= opt1_before.top());
@@ -13659,6 +13677,13 @@ mod tests {
         let opt1_after = cx.debug_bounds("permission-option-1").unwrap();
         assert_eq!(opt0_before, opt0_after);
         assert_eq!(opt1_before, opt1_after);
+
+        cx.simulate_resize(gpui::size(px(1380.), px(1480.)));
+        cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let tall_trigger = cx.debug_bounds("composer-approval").unwrap();
+        let tall_popup = cx.debug_bounds("composer-permissions-popup").unwrap();
+        assert!((tall_trigger.top() - tall_popup.bottom() - px(6.)).abs() <= px(1.));
+        assert_eq!(tall_popup.size.height, popup_bounds.size.height);
 
         view.update(cx, |root, cx| {
             root.toggle_composer_menu(ComposerMenu::Actions);
@@ -13673,6 +13698,24 @@ mod tests {
             actions_menu.bottom(),
             actions_trigger.top()
         );
+
+        let (_, shorter) = cx.add_window_view(|_, _| {
+            let mut thread = session("s-popup-short", "ポップアップ位置", TurnStatus::Completed);
+            thread.agent = AgentKind::Cursor;
+            let mut root = RootView::with_sessions(vec![thread]);
+            root.list.select(0);
+            root
+        });
+        shorter.simulate_resize(gpui::size(px(960.), px(720.)));
+        shorter.update(crate::ui_diagnostics::draw_for_bounds);
+        let trigger = shorter.debug_bounds("composer-approval").unwrap();
+        shorter.simulate_click(trigger.center(), gpui::Modifiers::default());
+        shorter.update(crate::ui_diagnostics::draw_for_bounds);
+        let panel = shorter.debug_bounds("composer-permissions-popup").unwrap();
+        let last = shorter.debug_bounds("permission-option-2").unwrap();
+        assert!((trigger.top() - panel.bottom() - px(6.)).abs() <= px(1.));
+        assert!((panel.bottom() - last.bottom() - bottom_padding).abs() <= px(1.));
+        assert!(panel.size.height < popup_bounds.size.height);
     }
 
     #[gpui::test]

@@ -1,12 +1,13 @@
 //! 入力欄のフッター、選択用ポップオーバー、新規画面。
 
-use gpui::{anchored, deferred, uniform_list, Corner, ListSizingBehavior, Pixels};
+use gpui::{deferred, uniform_list, Corner, ListSizingBehavior, Pixels};
 use hisyocode_core::model_catalog::ModelState;
 use hisyocode_core::workspaces::Workspace;
 
 use super::*;
 
 use crate::composer::{permission_description, permission_label};
+use crate::ui::trigger_popover;
 
 fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoElement {
     let special = |level: &str| matches!(level, "max" | "ultra" | "ultracode" | "default");
@@ -47,23 +48,6 @@ fn effort_glyph(effort: &str, levels: &[String], theme: Theme) -> impl IntoEleme
                     }))
             }))
         })
-}
-
-fn popup_above(corner: Corner, child: impl IntoElement) -> impl IntoElement {
-    let anchor = match corner {
-        Corner::BottomRight | Corner::TopRight => div().absolute().top_0().right_0(),
-        Corner::BottomLeft | Corner::TopLeft => div().absolute().top_0().left_0(),
-    };
-    anchor.child(
-        deferred(
-            anchored()
-                .anchor(corner)
-                .offset(gpui::point(px(0.), px(-6.)))
-                .snap_to_window_with_margin(px(8.))
-                .child(child),
-        )
-        .with_priority(2),
-    )
 }
 
 fn popup_surface(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
@@ -211,7 +195,6 @@ impl RootView {
             156.
         };
         let effort = self.current_effort();
-        let model_anchor = self.model_anchor.clone();
         let model_width =
             (text_width(&model_trigger, window) + 16. + if effort.is_some() { 34. } else { 0. })
                 .min(if compact { 174. } else { 252. });
@@ -272,13 +255,14 @@ impl RootView {
                     })))
                 .when(self.composer_menu == Some(ComposerMenu::Actions), |trigger| {
                     use super::command_button;
-                    trigger.child(popup_above(
+                    trigger.child(trigger_popover(
                         Corner::BottomLeft,
                         popup_surface("composer-actions-menu", theme)
                             .debug_selector(|| "composer-actions-menu".into())
                             .w(px(260.))
                             .p_1()
                             .gap_1()
+                            .overflow_y_scroll()
                         .when(ready, |menu| menu.child(command_button(cx, "composer.sendAndNew", "送って新規スレッド", theme)))
                         .when(ready || self.list.selected_session().is_some(), |menu| menu.child(command_button(
                             cx, "composer.commitMessage", "コミットメッセージ候補", theme)))
@@ -287,6 +271,7 @@ impl RootView {
                             if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" }, theme)))
                         .when(hisyocode_core::voice_input::command().is_some(), |menu| menu.child(
                             command_button(cx, "voice.start", "音声入力を開始", theme))),
+                        None,
                     ))
                 }))
             .child(div().flex_1().min_w_0())
@@ -295,9 +280,6 @@ impl RootView {
                     .relative()
                     .min_w_0()
                     .flex_shrink()
-                    .on_children_prepainted(move |bounds, _, _| {
-                        model_anchor.set(bounds.first().copied());
-                    })
                     .child(
                         toolbar_button_shell(
                             "composer-model",
@@ -338,18 +320,14 @@ impl RootView {
                         )),
                     )
                     .when(self.composer_menu == Some(ComposerMenu::Model), |trigger| {
-                        let max_height = self.model_anchor.get().map_or(
-                            window.viewport_size().height * 0.45,
-                            |bounds| (bounds.top() - px(16.)).max(px(0.)),
-                        );
+                        if self.picker.location_open {
+                            return trigger.child(self.render_location_picker(Corner::BottomRight, cx));
+                        }
                         // チップの左端はモデル名の長さで動くので、位置の変わらない右端に合わせて開く。
-                        trigger.child(popup_above(
+                        trigger.child(trigger_popover(
                             Corner::BottomRight,
-                            self.render_model_picker(
-                                max_height,
-                                window.viewport_size().width - px(16.),
-                                cx,
-                            ),
+                            self.render_model_picker(window.viewport_size().width - px(16.), cx),
+                            None,
                         ))
                     }),
             )
@@ -468,12 +446,14 @@ impl RootView {
                 })),
             )
             .when(self.composer_menu == Some(menu), |trigger| {
-                trigger.child(popup_above(
+                trigger.child(trigger_popover(
                     Corner::BottomRight,
                     popup_surface("composer-permissions-popup", theme)
                         .debug_selector(|| "composer-permissions-popup".into())
                         .w(px(300.))
+                        .overflow_y_scroll()
                         .child(self.render_permission_section(true, cx)),
+                    None,
                 ))
             })
     }
@@ -494,6 +474,7 @@ impl RootView {
             return div()
                 .flex()
                 .flex_col()
+                .flex_shrink_0()
                 .gap_1()
                 .p_2()
                 .child(div().px_2().pb_1().child(subdued("承認方法", theme)))
@@ -655,10 +636,7 @@ impl RootView {
             .into_any_element()
     }
 
-    fn render_model_picker(&self, max_height: Pixels, max_width: Pixels, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.picker.location_open {
-            return self.render_location_picker(cx).into_any_element();
-        }
+    fn render_model_picker(&self, max_width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let theme = Theme::current();
         let tabs = self.composer_provider_tabs();
         let rows = self.current_model_rows();
@@ -716,8 +694,9 @@ impl RootView {
                     .collect()
             }),
         )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
         .track_scroll(self.picker.scroll.clone())
-        .flex_1()
+        .flex_grow()
         .w_full()
         .min_h_0();
 
@@ -726,12 +705,10 @@ impl RootView {
         popup_surface("model-picker-popup", theme)
             .debug_selector(|| "model-picker-popup".into())
             .w(popup_w)
-            .max_w(max_width)
-            .max_h(max_height)
             .child(
                 div()
                     .flex()
-                    .h(px(346.))
+                    .max_h(px(346.))
                     .min_h_0()
                     .min_w_0()
                     .when(!searching, |pane| {
@@ -759,7 +736,7 @@ impl RootView {
                                         }))
                                 })
                                 .child(div().id("picker-provider-scroll").flex().flex_col()
-                                .flex_1().min_h_0().gap_1().overflow_y_scroll()
+                                .flex_grow().min_h_0().gap_1().overflow_y_scroll()
                                 .when(self.new_composer() && self.new_thread.remote.is_none()
                                     && self.picker.account_location.as_ref() == Some(&location)
                                     && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
@@ -888,7 +865,6 @@ impl RootView {
                         .child(self.render_permission_section(false, cx)),
                 )
             })
-            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1344,7 +1320,7 @@ impl RootView {
             })
     }
 
-    pub(in crate::root) fn render_location_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::root) fn render_location_picker(&self, corner: Corner, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let mut locations: Vec<_> = self.live.locations.iter().cloned().map(|location| {
             (None, crate::live::location_label(&location), true, location)
@@ -1359,9 +1335,9 @@ impl RootView {
                 )));
             }
         }
-        popup_surface("location-picker-popup", theme)
+        let panel = popup_surface("location-picker-popup", theme)
+            .debug_selector(|| "location-picker-popup".into())
             .w(px(280.))
-            .max_h(px(256.))
             .overflow_y_scroll()
             .p_2()
             .children(locations.into_iter().enumerate().map(
@@ -1397,7 +1373,8 @@ impl RootView {
                             ))
                         })
                 },
-            ))
+            ));
+        trigger_popover(corner, panel, Some(px(256.)))
     }
 
     pub(crate) fn render_fresh_chat(
@@ -1553,7 +1530,7 @@ impl RootView {
                     .when(
                         self.workspace_editor.is_none() && self.composer_menu == Some(ComposerMenu::Location),
                         |trigger| {
-                            trigger.child(popup_above(Corner::BottomLeft, self.render_location_picker(cx)))
+                            trigger.child(self.render_location_picker(Corner::BottomLeft, cx))
                         },
                     ),
             )
