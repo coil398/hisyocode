@@ -23,7 +23,7 @@ function rows(page) {
   return page.locator("#list [data-section]").evaluateAll(sections => sections.map(section => [
     section.dataset.section,
     section.dataset.group || null,
-    section.querySelector("h2, h3")?.textContent.replace(/^›/, "") || "",
+    section.querySelector(".section-name, h2:not(:has(button)), h3:not(:has(button))")?.textContent || "",
     Array.from(section.querySelectorAll("[data-thread]"), row => row.dataset.thread),
   ]));
 }

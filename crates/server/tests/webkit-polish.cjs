@@ -7,6 +7,7 @@ const path = require("node:path");
 const { devices, webkit } = require("playwright");
 
 const [generated, output, phase, source = path.join(__dirname, "../webapp")] = process.argv.slice(2);
+const after = phase === "after";
 const location = { type: "local" };
 const project = { id: "studio", name: "hisyocode", cwd: "/workspace/hisyocode", location };
 const rows = [
@@ -26,8 +27,8 @@ const sidebar = {
     { id: "working", name: "実行中", threads: rows.slice(0, 1) },
     { id: "workspace", name: "ワークスペース", threads: [] },
     { id: "studio", group: "workspace", name: "hisyocode", unreadCount: 2, threads: rows },
-    { id: "other", name: "その他", threads: rows.slice(1).map(row => ({
-      ...row, key: row.key + "-other", threadId: row.threadId + "-other",
+    { id: "other", name: "その他", threads: [...rows.slice(1), ...rows.slice(1)].map((row, index) => ({
+      ...row, key: row.key + "-other-" + index, threadId: row.threadId + "-other-" + index,
     })) },
   ],
   projects: [project],
@@ -128,6 +129,34 @@ async function checkContrast(page) {
   }
 }
 
+async function motionFrames(page, shot, selector, name, property) {
+  const locator = page.locator(selector);
+  await page.waitForFunction(selector => document.querySelector(selector)?.getAnimations().some(animation =>
+    animation.effect.getTiming().iterations === 1), selector);
+  const duration = await locator.evaluate(node => {
+    const animations = node.getAnimations().filter(animation => animation.effect.getTiming().iterations === 1);
+    for (const animation of animations) animation.pause();
+    return Math.max(...animations.map(animation => animation.effect.getTiming().duration));
+  });
+  const samples = new Set();
+  for (const time of [0, Math.round(duration / 3), duration]) {
+    const value = await locator.evaluate((node, { time, property }) => {
+      for (const animation of node.getAnimations()) {
+        if (animation.playState === "paused") animation.currentTime = time;
+      }
+      return getComputedStyle(node).getPropertyValue(property);
+    }, { time, property });
+    samples.add(value);
+    await shot(`motion-${name}-${String(time).padStart(3, "0")}ms`);
+  }
+  assert.equal(samples.size, 3, `${name} ${property} did not animate: ${[...samples]}`);
+  await locator.evaluate(node => {
+    for (const animation of node.getAnimations()) {
+      if (animation.playState === "paused") animation.finish();
+    }
+  });
+}
+
 async function run() {
   const browser = await webkit.launch();
   const server = http.createServer((request, response) => {
@@ -180,62 +209,136 @@ async function run() {
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
       await page.routeWebSocket("**/phone", socket => socket.close());
-      const shot = name => page.screenshot({ path: path.join(output, `polish-${phase}-${name}-${colorScheme}.png`), scale: "css" });
-      let release, connecting = true, unauthorized = false, empty = false;
+      const shot = name => page.screenshot({ path: path.join(output, `dsG-${phase}-${name}-${colorScheme}.png`), scale: "css" });
+      let release, connecting = true, unauthorized = false, empty = false, detailStatus;
+      const connected = page.getByText(after ? "接続した" : "接続しました", { exact: true });
       const firstList = new Promise(resolve => { release = resolve; });
       await page.route("**/phone", async route => {
         if (unauthorized) return route.fulfill({ status: 401, json: {} });
         if (empty) {
           const { id } = route.request().postDataJSON();
-          return route.fulfill({ json: { id, body: { sections: [], projects: [] } } });
+          return route.fulfill({ json: { id, body: { sections: [], projects: [project] } } });
+        }
+        if (detailStatus && route.request().postDataJSON().method === "phone.detail") {
+          const response = await route.fetch();
+          const result = await response.json();
+          result.body.thread.status = detailStatus;
+          delete result.body.thread.statusLabel;
+          return route.fulfill({ response, json: result });
         }
         if (connecting) await firstList;
         return route.continue();
       });
-      await page.goto(origin + "/#k=fixture-invite-for-webkit");
-      const connection = page.getByText("接続中…", { exact: true });
+      let releaseStartup;
+      const startup = new Promise(resolve => { releaseStartup = resolve; });
+      await page.route("**/startup.js", async route => { await startup; await route.continue(); });
+      const startupRequested = page.waitForRequest("**/startup.js");
+      await page.goto(origin + "/#k=fixture-invite-for-webkit", { waitUntil: "commit" });
+      await startupRequested;
+      if (after) await page.locator("#startup-progress").waitFor();
+      try { await shot("first-paint"); }
+      finally { releaseStartup(); }
+      const connection = after ? page.locator("#startup-label") : page.getByText("接続中…", { exact: true });
       await connection.waitFor();
-      if (phase === "after") {
-        const animation = () => connection.evaluate(node => getComputedStyle(node.parentElement, "::before").animationName);
-        const shimmer = () => connection.evaluate(node => getComputedStyle(node).animationName);
+      if (after) {
+        const spinner = page.locator("#startup-progress .spinner");
+        const animation = () => spinner.evaluate(node => getComputedStyle(node).animationName);
         assert.equal(await animation(), "none");
-        assert.equal(await shimmer(), "none");
         await page.emulateMedia({ reducedMotion: "no-preference" });
         assert.equal(await animation(), "spin");
-        assert.equal(await shimmer(), "text-shimmer");
         await page.emulateMedia({ reducedMotion: "reduce" });
       }
       await shot("connecting");
+      if (after) await page.emulateMedia({ reducedMotion: "no-preference" });
       connecting = false;
       release();
-      await page.getByText("接続しました", { exact: true }).waitFor();
+      await connected.waitFor();
+      if (after) {
+        await motionFrames(page, shot, "#connection", "toast", "opacity");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      }
       await shot("connected");
-      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
+      await connected.waitFor({ state: "hidden" });
       await shot("list");
-      if (phase === "after") {
+      if (after) {
         await checkContrast(page);
         const heights = await page.locator(".thread, .project-toggle, #new-thread").evaluateAll(nodes =>
           nodes.map(node => node.getBoundingClientRect().height));
         assert.ok(heights.every(height => height >= 44));
+        assert.equal(await page.locator('[data-thread="codex/review"]').count(), 1);
+        assert.equal(await page.locator('[data-section="workspace"]').count(), 0);
+        const aligned = await page.locator('[data-section="studio"] .thread').evaluateAll(links => links
+          .filter(link => link.style.getPropertyValue("--depth") === "0")
+          .map(link => ["title", "logo"].map((_, index) => link.querySelector(index ? ".provider-mark" : ".thread-title").offsetLeft)));
+        assert.ok(aligned.every(row => String(row) === String(aligned[0])));
+        assert.deepEqual(await page.locator(".topbar").evaluate(node => {
+          const style = getComputedStyle(node);
+          return [style.backgroundColor, style.borderBottomWidth, style.backdropFilter];
+        }), await page.evaluate(() => {
+          const probe = document.createElement("span");
+          probe.style.color = "var(--bg-rail)";
+          document.body.append(probe);
+          const color = getComputedStyle(probe).color;
+          probe.remove();
+          return [color, "1px", "none"];
+        }));
       }
       await page.locator("#thread-list").evaluate(node => { node.scrollTop = 152; });
-      if (phase === "after") await page.waitForFunction(() => Number(getComputedStyle(document.querySelector("#title")).opacity) > .95);
+      if (after) await page.waitForFunction(() => Number(getComputedStyle(document.querySelector("#title")).opacity) > .95);
       await shot("list-compact");
       await page.locator("#thread-list").evaluate(node => { node.scrollTop = 0; });
+      if (after) {
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        await page.locator('[data-section="studio"] .project-toggle').evaluate(node => node.click());
+        await motionFrames(page, shot, '[data-section="studio"] .thread-group-shell', "group-close", "grid-template-rows");
+        await page.locator('[data-section="studio"] .project-toggle').evaluate(node => node.click());
+        await motionFrames(page, shot, '[data-section="studio"] .thread-group-shell', "group-open", "grid-template-rows");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      }
 
-      await page.locator('[data-thread="codex/review"]').first().click();
+      if (after) {
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        await page.locator('[data-thread="codex/review"]').first().evaluate(node => node.click());
+        await motionFrames(page, shot, "#conversation", "conversation", "translate");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      } else await page.locator('[data-thread="codex/review"]').first().click();
       await page.getByRole("heading", { name: "実装を確認しました" }).waitFor();
       const transcript = page.locator("#transcript");
       const top = () => transcript.evaluate(node => { node.scrollTop = 0; });
       await top();
       await shot("work-closed");
+      if (after) {
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        const activity = page.locator("#activity-label");
+        await activity.scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => getComputedStyle(document.querySelector("#activity-label")).animationName === "text-shimmer");
+        const values = new Set();
+        for (const time of [0, 450, 900]) {
+          values.add(await activity.evaluate((node, time) => {
+            const shimmer = node.getAnimations()[0];
+            shimmer.pause();
+            shimmer.currentTime = time;
+            return getComputedStyle(node).backgroundPosition;
+          }, time));
+          await shot(`motion-shimmer-${time}ms`);
+        }
+        assert.equal(values.size, 3);
+        await top();
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      }
       await transcript.locator(".work > summary").click();
       await top();
       await shot("work-open");
+      if (after) {
+        const step = transcript.getByText("コマンドを実行", { exact: true });
+        await step.click();
+        await transcript.getByText("npm run check", { exact: true }).waitFor();
+        await shot("work-step");
+      }
       await transcript.locator(".work > summary").click();
       await transcript.locator(".code-block").scrollIntoViewIfNeeded();
       await shot("code");
-      if (phase === "after") {
+      if (after) {
         await checkContrast(page);
         assert.ok(await transcript.locator(".code-block pre").evaluate(node => {
           node.scrollLeft = 40;
@@ -248,16 +351,40 @@ async function run() {
       await page.locator('[data-thread="opencode/permission"]').first().click();
       await page.getByRole("button", { name: "許可", exact: true }).waitFor();
       await shot("approval");
-      if (phase === "after") await checkContrast(page);
+      if (after) {
+        await checkContrast(page);
+        assert.equal(await page.locator("#thread-status").textContent(), "要対応");
+        const approval = page.locator(".approval");
+        assert.equal(await approval.evaluate(node => getComputedStyle(node).backgroundColor),
+          await page.evaluate(() => {
+            const probe = document.createElement("span");
+            probe.style.color = "var(--card)";
+            document.body.append(probe);
+            const color = getComputedStyle(probe).color;
+            probe.remove();
+            return color;
+          }));
+      }
       await page.locator("#back").click();
       await page.locator('[data-thread="claude/release"]').first().click();
+      if (after) {
+        await page.locator("#thread-status").getByText("完了", { exact: true }).waitFor();
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        detailStatus = "failed";
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await motionFrames(page, shot, "#thread-status .state-dot", "status", "background-color");
+        detailStatus = undefined;
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await page.locator("#thread-status").getByText("完了", { exact: true }).waitFor();
+      }
       await page.locator("#prompt").fill("一覧の余白を確認しました。");
       await page.locator("#prompt").focus();
       await page.evaluate(() => {
         Object.defineProperty(visualViewport, "height", { configurable: true, value: 526 });
         visualViewport.dispatchEvent(new Event("resize"));
       });
-      if (phase === "after") assert.ok(await page.locator("body").evaluate(node => node.hasAttribute("data-keyboard")));
+      if (after) assert.ok(await page.locator("body").evaluate(node => node.hasAttribute("data-keyboard")));
       assert.ok(await page.locator("#compose").evaluate(node => node.getBoundingClientRect().bottom <= visualViewport.height + 1));
       await shot("composer-keyboard");
       await page.locator("#prompt").blur();
@@ -271,12 +398,38 @@ async function run() {
       await page.locator("#initial-prompt").fill("次の変更を確認してください。");
       await page.locator("#initial-prompt").blur();
       await shot("new");
+      if (after) {
+        assert.equal(await page.locator("#permission option").first().textContent(), "Read Only");
+        assert.equal(await page.locator("#launch-model-button").textContent(), "GPT-6");
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        await page.locator("#launch-model-button").evaluate(node => node.click());
+        await motionFrames(page, shot, "#launch-model", "sheet-open", "translate");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await page.locator("#launch-model").waitFor();
+        await page.locator("#model-name").selectOption("gpt-6");
+        await page.locator("#effort").selectOption("high");
+        await shot("new-model");
+        await page.locator("#launch-model [data-close]").click();
+        assert.match(await page.locator("#launch-model-button").getAttribute("aria-label"), /high/);
+      }
       await page.locator("#model [data-close]").click();
       await page.getByRole("button", { name: "設定", exact: true }).click();
       await page.getByRole("switch", { name: "実行中の見出し" }).waitFor();
       await shot("settings");
-      if (phase === "after") await checkContrast(page);
-      await page.getByRole("button", { name: "この端末", exact: true }).click();
+      if (after) {
+        await checkContrast(page);
+        assert.equal(await page.getByRole("heading", { name: "一般", exact: true }).count(), 0);
+        const back = page.locator("#settings-back");
+        assert.equal(await back.evaluate(node => node.matches(":focus-visible")), false);
+        await page.keyboard.press("Tab");
+        assert.ok(await page.evaluate(() => getComputedStyle(document.activeElement).outlineWidth !== "0px"));
+      }
+      if (after) {
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        await page.getByRole("button", { name: "この端末", exact: true }).evaluate(node => node.click());
+        await motionFrames(page, shot, ".tab-underline", "tab", "translate");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      } else await page.getByRole("button", { name: "この端末", exact: true }).click();
       await shot("settings-device");
       await page.locator("#settings-back").click();
       await page.locator("#settings").waitFor({ state: "hidden" });
@@ -284,10 +437,20 @@ async function run() {
       await page.evaluate(() => localStorage.clear());
       await page.goto(origin + "/");
       await page.locator("#thread-list").waitFor();
-      await page.getByText("接続しました", { exact: true }).waitFor({ state: "hidden" });
+      await connected.waitFor({ state: "hidden" });
       assert.equal(await page.locator("#list").innerText(), "");
       assert.equal(await page.locator("#settings").isVisible(), false);
+      if (after) {
+        await page.getByText("スレッドはまだない", { exact: true }).waitFor();
+        await page.locator("#empty-new-thread").waitFor();
+        assert.equal(await page.locator("#search").isVisible(), false);
+      }
       await shot("empty");
+      if (after) {
+        await page.emulateMedia({ reducedMotion: "no-preference" });
+        await page.waitForFunction(() => document.getAnimations().length === 0);
+        await page.emulateMedia({ reducedMotion: "reduce" });
+      }
       unauthorized = true;
       await page.evaluate(() => localStorage.clear());
       await page.goto(origin + "/");
@@ -295,11 +458,11 @@ async function run() {
       await shot("pair");
       await page.locator("#pair-link").fill("https://example.invalid/");
       await page.getByRole("button", { name: "つなぐ", exact: true }).click();
-      await page.getByText("共有 URL を確認", { exact: true }).waitFor();
+      await page.getByText(after ? "PC につながらない。共有 URL と PC の接続サーバーを確かめる" : "共有 URL を確認", { exact: true }).waitFor();
       await shot("pair-error");
       assert.deepEqual(errors, []);
       await page.close();
-      console.log(`${phase} ${colorScheme}: 15 captures`);
+      console.log(`${phase} ${colorScheme}: static captures passed`);
     }
   } finally {
     await browser.close();

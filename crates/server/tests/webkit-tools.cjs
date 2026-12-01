@@ -14,13 +14,15 @@ async function main() {
     page.on("pageerror", error => errors.push(error.message));
     const capture = name => {
       const output = process.env.HISYOCODE_TOOLFMT_SCREENSHOTS;
-      if (output) return page.screenshot({ path: path.join(output, `toolfmt-mobile-${name}.png`), scale: "css" });
+      if (output) return page.screenshot({
+        path: path.join(output, `toolfmt-mobile-${name}.png`), scale: "css", animations: "disabled",
+      });
     };
     const openThread = title => page.getByText(title, { exact: true }).click();
     const work = page.locator(".work");
     const header = work.locator(":scope > summary");
-    const disclosed = work.locator(".work-entry[open] > pre");
-    const activity = page.locator("#activity-label");
+    const disclosed = work.locator(".work-entry[open] .work-output > pre");
+    const activity = page.locator(".work-current");
     const label = "cargo test --workspace を実行中";
 
     await page.goto(process.argv[2]);
@@ -28,32 +30,40 @@ async function main() {
     await activity.waitFor();
     assert.equal(await activity.innerText(), label);
     assert.equal(await page.getByText(label, { exact: true }).count(), 2);
-    assert.deepEqual(await page.getByText(label, { exact: true }).evaluateAll(nodes =>
-      nodes.filter(node => !node.closest("details:not([open])")).map(node => node.id)), ["activity-label"]);
-    assert.match(await header.innerText(), /^ツール 2 件 · \d+:\d{2}$/);
-    assert.equal(await activity.evaluate(node => getComputedStyle(node).animationName), "text-shimmer");
-    assert.match(await activity.evaluate(node => getComputedStyle(node).fontFamily), /Mono|monospace/);
-    assert.equal(await page.locator("#activity-commands").innerText(), ">_ 1");
+    assert.equal(await work.locator(".work-step .shimmer").evaluate(node => getComputedStyle(node).animationName), "none");
+    assert.match(await header.locator("time").innerText(), /^\d+:\d{2}$/);
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".work-current")).animationName === "text-shimmer");
+    assert.equal(await page.locator("#activity").isVisible(), false);
     await capture("running");
 
     await header.click();
     await work.getByText("テストの完了を待った", { exact: true }).waitFor();
-    const command = work.locator("summary").filter({ hasText: label });
+    const command = work.locator(".work-entry > summary").filter({ hasText: label });
     await command.waitFor();
     assert.equal(await disclosed.count(), 0);
     const monitor = work.locator("summary").filter({ hasText: "テストの完了を待った" });
     await monitor.click();
+    await page.waitForFunction(() => {
+      const output = document.querySelector(".work-entry[open] .work-output");
+      if (!output?.innerText.trim()) return false;
+      const clip = output.parentElement.getBoundingClientRect();
+      return clip.bottom >= output.getBoundingClientRect().bottom - .5;
+    });
     assert.equal(await disclosed.innerText(),
       '{\n  "description": "テストの完了",\n  "timeout_ms": 1800000\n}');
     await capture("open");
     await command.click();
-    assert.match(await disclosed.filter({ hasText: "R=/home/operator/runs" }).innerText(),
+    const commandOutput = disclosed.filter({ hasText: "R=/home/operator/runs" });
+    await page.waitForFunction(() => Array.from(document.querySelectorAll(".work-entry[open] .work-output pre"))
+      .some(node => node.innerText.startsWith("R=/home/operator/runs")));
+    assert.match(await commandOutput.innerText(),
       /^R=\/home\/operator\/runs; cd/);
 
     await page.locator("#back").click();
     await openThread("完了したツール");
     await header.waitFor();
-    assert.equal(await header.innerText(), "ツール 2 件 · 0:26");
+    assert.equal(await header.locator(".work-label").innerText(), "ツール 2 件");
+    assert.equal(await header.locator("time").innerText(), "0:26");
     assert.equal(await page.locator("#activity").isVisible(), false);
     await capture("done");
     assert.deepEqual(errors, []);

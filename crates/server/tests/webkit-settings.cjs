@@ -34,6 +34,7 @@ async function main() {
       const response = changed();
       await action();
       assert.ok((await (await response).json()).body);
+      await page.locator("#settings-content:not([inert])").waitFor({ state: "attached" });
     };
 
     await page.goto(qr);

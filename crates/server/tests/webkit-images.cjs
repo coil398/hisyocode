@@ -15,6 +15,7 @@ async function main() {
     await page.goto(process.argv[2]);
     await page.getByText("画像の確認", { exact: true }).tap();
     const first = page.locator(".assistant .image-thumbnail");
+    await first.first().waitFor({ state: "attached" });
     assert.equal(await first.count(), 2);
     await first.last().locator("img[src]").waitFor();
     await page.waitForFunction(() => document.querySelectorAll('.assistant .image-thumbnail[data-state="ready"]').length === 2);
