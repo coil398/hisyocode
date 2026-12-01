@@ -495,7 +495,7 @@ impl RootView {
         let hook = &row.hook;
         let (scope, plugin_id) = match &hook.scope {
             Scope::User => (None, None),
-            Scope::Project => (Some("このプロジェクトだけ"), None),
+            Scope::Project => (Some("フォルダの設定"), None),
             Scope::Plugin(name) => {
                 let display = name.split_once('@').map_or(name.as_str(), |(name, _)| name);
                 (Some(display), Some(name.clone()))

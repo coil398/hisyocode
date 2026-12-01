@@ -83,13 +83,13 @@ impl CacheCompactPrefs {
         self, provider: &str, used: u64, last_activity: u64, now: u64,
     ) -> Option<u64> {
         let minutes = match provider {
-            "claude" => self.claude_minutes,
+            "claude" if self.enabled => self.claude_minutes,
             "codex" if self.codex_enabled => self.codex_minutes,
             "opencode" if self.opencode_enabled => self.opencode_minutes,
             _ => return None,
         };
         let cutoff = now.checked_sub(u64::from(minutes) * 60_000)?;
-        (self.enabled && used > self.min_tokens && last_activity < cutoff).then_some(cutoff)
+        (used > self.min_tokens && last_activity < cutoff).then_some(cutoff)
     }
 }
 
@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(prefs.expired_cache_cutoff("grok", limit + 1, last, last + ttl + 1), None);
         prefs.enabled = false;
         assert_eq!(prefs.expired_cache_cutoff("claude", limit + 1, last, last + ttl + 1), None);
-        assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + ttl + 1), None);
+        assert_eq!(prefs.expired_cache_cutoff("codex", limit + 1, last, last + 30 * 60_000 + 1), Some(last + 1));
     }
 
     #[test]

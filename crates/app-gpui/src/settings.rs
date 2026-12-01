@@ -3076,7 +3076,7 @@ fn cache_compact_stepper(
     cx: &mut Context<crate::root::RootView>,
 ) -> impl IntoElement {
     let (value, unit) = match id {
-        "cache-compact-tokens" => (prefs.min_tokens, "トークン"),
+        "cache-compact-tokens" => (prefs.min_tokens, "トークン超"),
         "cache-compact-codex-ttl" => (prefs.codex_minutes.into(), "分"),
         _ => (prefs.opencode_minutes.into(), "分"),
     };
@@ -3680,8 +3680,8 @@ mod tests {
                     "features.toggleAutoSettle",
                     "features.toggleAutoCompact",
                     "compact-threshold",
-                    "features.toggleCacheCompact",
                     "cache-compact-tokens",
+                    "features.toggleCacheCompact",
                     "cache-compact-claude-ttl",
                     "features.toggleCodexCacheCompact",
                     "cache-compact-codex-ttl",

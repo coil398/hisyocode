@@ -106,27 +106,32 @@ impl Page {
                             "応答が終わったら完了にする",
                             "",
                         ),
-                        Row("features.toggleAutoCompact", "会話を自動で圧縮", ""),
+                    ],
+                ),
+                Group::Settings(
+                    "会話の圧縮",
+                    &[
+                        Row(
+                            "features.toggleAutoCompact",
+                            "使用率で自動圧縮",
+                            "会話の使用率が下の値に達したら圧縮",
+                        ),
                         Row("compact-threshold", "圧縮を始める使用率", ""),
                     ],
                 ),
                 Group::Settings(
-                    "送信前の圧縮",
+                    "時間が空いた会話の圧縮",
                     &[
                         Row(
-                            "features.toggleCacheCompact",
-                            "キャッシュ切れ後は圧縮してから送る",
-                            "",
+                            "cache-compact-tokens",
+                            "対象にする会話の長さ",
+                            "キャッシュ期限が切れてから送るとき、これより長い会話は先に圧縮して料金を抑える",
                         ),
-                        Row("cache-compact-tokens", "圧縮を始めるトークン数", ""),
+                        Row("features.toggleCacheCompact", "Claude に使う", ""),
                         Row("cache-compact-claude-ttl", "Claude のキャッシュ期限", ""),
-                        Row("features.toggleCodexCacheCompact", "Codex でも圧縮", ""),
+                        Row("features.toggleCodexCacheCompact", "Codex に使う", ""),
                         Row("cache-compact-codex-ttl", "Codex のキャッシュ期限", ""),
-                        Row(
-                            "features.toggleOpenCodeCacheCompact",
-                            "OpenCode でも圧縮",
-                            "",
-                        ),
+                        Row("features.toggleOpenCodeCacheCompact", "OpenCode に使う", ""),
                         Row(
                             "cache-compact-opencode-ttl",
                             "OpenCode のキャッシュ期限",
@@ -325,10 +330,12 @@ impl Row {
     }
 }
 
+pub const PROJECT_ONLY: &str = "開いているフォルダだけに保存";
+
 pub fn layer_description(description: &str, flag: &settings_layers::ResolvedFlag) -> String {
     match (flag.source, description) {
-        (Layer::Project, "") => "このプロジェクトだけ".into(),
-        (Layer::Project, text) => format!("{text} · このプロジェクトだけ"),
+        (Layer::Project, "") => PROJECT_ONLY.into(),
+        (Layer::Project, text) => format!("{text} · {PROJECT_ONLY}"),
         _ => description.into(),
     }
 }

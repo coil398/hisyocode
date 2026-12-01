@@ -2137,7 +2137,7 @@ mod tests {
         assert_eq!(title["value"], false);
         assert_eq!(title["layer"], "プロジェクト");
         assert_eq!(title["conflict"], true);
-        assert_eq!(title["description"], "このプロジェクトだけ");
+        assert_eq!(title["description"], hisyocode_core::settings_catalog::PROJECT_ONLY);
 
         set("features.toggleWorking", json!(false));
         assert!(!ui_prefs::load(home.path()).show_working);
