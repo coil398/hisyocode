@@ -8716,6 +8716,7 @@ fn start_refresh_tick(window: &mut Window, cx: &mut Context<RootView>) {
                 if !root.desktop_services {
                     return;
                 }
+                root.refresh_resources(cx);
                 #[cfg(windows)]
                 root.open_unread_notification(handle, cx);
                 let models = {
@@ -8817,10 +8818,10 @@ fn start_terminal_tick(window: &mut Window, monitor: std::sync::Arc<ui_diagnosti
                     cx.notify();
                 }
                 let terminal_visible = !root.settings.open && !root.usage_page.open && root.project_terminal_open();
-                match (root.unread.focused, terminal_visible) {
-                    (true, true) => Duration::from_millis(40),
-                    (true, false) => Duration::from_millis(100),
-                    (false, _) => Duration::from_millis(200),
+                if root.unread.focused && terminal_visible {
+                    Duration::from_millis(40)
+                } else {
+                    Duration::from_millis(200)
                 }
             }) else {
                 break;

@@ -1004,8 +1004,8 @@ impl RootView {
     pub(super) fn refresh_frame_periodically(&mut self, active: bool, cx: &mut Context<Self>) {
         let interval = match (active, self.settings.open) {
             (true, true) => Duration::from_secs(2),
-            (true, false) => Duration::from_secs(10),
-            (false, _) => Duration::from_secs(30),
+            (true, false) => Duration::from_secs(30),
+            (false, _) => Duration::from_secs(60),
         };
         let now = cx.background_executor().now();
         if self.refresh.frame_started.is_none_or(|started| now - started >= interval) {

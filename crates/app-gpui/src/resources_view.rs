@@ -11,8 +11,8 @@ use crate::theme::{Theme, SP_2, SP_3, SP_4, TEXT_BASE, TEXT_MICRO, TEXT_SM, TEXT
 use crate::ui::{self, ButtonVariant, Icon};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(2500);
-const SAMPLE_FOOTER: Duration = Duration::from_secs(10);
-const SAMPLE_BACKGROUND: Duration = Duration::from_secs(30);
+const SAMPLE_FOOTER: Duration = Duration::from_secs(30);
+const SAMPLE_BACKGROUND: Duration = Duration::from_secs(60);
 const HISTORY: Duration = Duration::from_secs(5 * 60);
 const MEMORY_COOLDOWN: Duration = Duration::from_secs(120);
 const MEMORY_FLOOR: u64 = 256 * 1024 * 1024;
@@ -63,9 +63,20 @@ pub(super) struct ResourcesView {
     button_hovered: bool,
     card_hovered: bool,
     pressure: MemoryPressure,
+    sampler: Option<(Sampler, Supervisor)>,
+    last_sample: Option<Instant>,
 }
 
 impl ResourcesView {
+    fn sample_due(&self, now: Instant, footer: bool, detail: bool) -> bool {
+        let interval = match (detail, footer) {
+            (true, _) => SAMPLE_EVERY,
+            (false, true) => SAMPLE_FOOTER,
+            (false, false) => SAMPLE_BACKGROUND,
+        };
+        self.last_sample.is_none_or(|last| now - last >= interval)
+    }
+
     fn receive(&mut self, sample: Sample) {
         for domain in domains(&sample) {
             let readings = self.history.entry(domain.distro.clone()).or_default();
@@ -149,55 +160,61 @@ fn sum<'a>(processes: impl Iterator<Item = &'a Process>) -> Usage {
 }
 
 impl RootView {
-    pub(super) fn start_resource_sampler(&self, supervisor: Supervisor, cx: &mut Context<Self>) {
-        if !Sampler::SUPPORTED {
+    pub(super) fn start_resource_sampler(&mut self, supervisor: Supervisor, cx: &mut Context<Self>) {
+        if Sampler::SUPPORTED {
+            self.resources.sampler = Some((Sampler::default(), supervisor));
+            self.refresh_resources(cx);
+        }
+    }
+
+    fn resources_visible(&self) -> (bool, bool) {
+        let active = self.unread.focused;
+        let footer = active && !self.settings.open && self.fill.prefs.show_resources;
+        let detail = active && ((footer && self.resources.hovered())
+            || self.settings.open && self.settings.page() == crate::settings::Page::Resources);
+        (footer, detail)
+    }
+
+    pub(super) fn refresh_resources(&mut self, cx: &mut Context<Self>) {
+        let (footer, detail) = self.resources_visible();
+        let now = cx.background_executor().now();
+        if !self.resources.sample_due(now, footer, detail) {
             return;
         }
+        let Some((mut sampler, supervisor)) = self.resources.sampler.take() else {
+            return;
+        };
+        self.resources.last_sample = Some(now);
         cx.spawn(async move |root, cx| {
-            let mut sampler = Sampler::default();
-            let mut supervisor = supervisor;
-            loop {
-                let started = cx.background_executor().now();
-                let (next_sampler, next_supervisor, sample) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let sample = sampler.sample(&supervisor.agent_processes());
-                        (sampler, supervisor, sample)
-                    })
-                    .await;
-                sampler = next_sampler;
-                supervisor = next_supervisor;
-                let Ok(interval) = root.update(cx, |root, cx| {
-                    let active = root.unread.focused;
-                    let footer = active && !root.settings.open && root.fill.prefs.show_resources;
-                    let detail = active && (root.resources.hovered()
-                        || root.settings.open && root.settings.page() == crate::settings::Page::Resources);
-                    let before = footer.then(|| root.resources.compact_text());
-                    if let Some(rss) = sample.host.processes.iter()
-                        .find(|process| matches!(process.owner, Owner::App)).and_then(|process| process.usage.memory)
-                    {
-                        if let Some(limit) = root.resources.pressure.threshold(sample.host.at, rss) {
-                            root.release_memory_pressure(rss, limit, cx);
-                        }
+            let (sampler, supervisor, sample) = cx
+                .background_executor()
+                .spawn(async move {
+                    let sample = sampler.sample(&supervisor.agent_processes());
+                    (sampler, supervisor, sample)
+                })
+                .await;
+            let _ = root.update(cx, |root, cx| {
+                root.resources.sampler = Some((sampler, supervisor));
+                let (footer, detail) = root.resources_visible();
+                let before = footer.then(|| root.resources.compact_text());
+                if let Some(rss) = sample.host.processes.iter()
+                    .find(|process| matches!(process.owner, Owner::App)).and_then(|process| process.usage.memory)
+                {
+                    if let Some(limit) = root.resources.pressure.threshold(sample.host.at, rss) {
+                        root.release_memory_pressure(rss, limit, cx);
                     }
-                    root.resources.receive(sample);
-                    if detail && !footer {
+                }
+                root.resources.receive(sample);
+                if detail && !footer {
+                    cx.notify();
+                } else if footer && (detail || before.is_some_and(|text| text != root.resources.compact_text())) {
+                    if let Some(views) = &root.window_regions {
+                        gpui::App::notify(cx, views.sidebar.entity_id());
+                    } else {
                         cx.notify();
-                    } else if footer && (detail || before.is_some_and(|text| text != root.resources.compact_text())) {
-                        if let Some(views) = &root.window_regions {
-                            gpui::App::notify(cx, views.sidebar.entity_id());
-                        } else {
-                            cx.notify();
-                        }
                     }
-                    if detail { SAMPLE_EVERY } else if footer { SAMPLE_FOOTER } else { SAMPLE_BACKGROUND }
-                }) else {
-                    break;
-                };
-                cx.background_executor()
-                    .timer(interval.saturating_sub(started.elapsed()))
-                    .await;
-            }
+                }
+            });
         })
         .detach();
     }
@@ -718,7 +735,7 @@ fn chart(metric: Metric, series: Vec<(f32, Option<f64>)>, theme: Theme) -> Div {
                                         let p = point(x_pos, y_pos);
                                         if previous.is_some_and(|last| {
                                             x - last
-                                                <= SAMPLE_EVERY.as_secs_f32() * 8.
+                                                <= (SAMPLE_BACKGROUND + Duration::from_secs(2)).as_secs_f32()
                                                     / HISTORY.as_secs_f32()
                                         }) {
                                             path.line_to(p);
@@ -758,6 +775,27 @@ mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use hisyocode_core::agent::{location::Location, ProviderId, ThreadId};
+
+    #[test]
+    fn inactive_resources_skip_footer_samples_and_resume_when_opened() {
+        let mut root = RootView::with_sessions(Vec::new());
+        let at = Instant::now();
+        root.resources.last_sample = Some(at);
+        root.resources.button_hovered = true;
+        root.fill.prefs.show_resources = true;
+        root.unread.focused = false;
+        assert_eq!(root.resources_visible(), (false, false));
+        assert!(!root.resources.sample_due(at + SAMPLE_FOOTER, false, false));
+        assert!(root.resources.sample_due(at + SAMPLE_BACKGROUND, false, false));
+
+        root.unread.focused = true;
+        assert_eq!(root.resources_visible(), (true, true));
+        assert!(root.resources.sample_due(at + SAMPLE_EVERY, true, true));
+        root.resources.close_card();
+        assert_eq!(root.resources_visible(), (true, false));
+        assert!(!root.resources.sample_due(at + SAMPLE_EVERY, true, false));
+        assert!(root.resources.sample_due(at + SAMPLE_FOOTER, true, false));
+    }
 
     fn fake_sample(at: Instant) -> Sample {
         let agent = AgentProcess {
