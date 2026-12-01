@@ -493,6 +493,8 @@ pub const TEXT_TITLE: Rems = text_units(24.);
 
 /// 寸法。
 pub const TOPBAR_H: Rems = text_units(44.);
+pub const CODE_HEADER_H: Rems = text_units(28.);
+pub const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 pub const CONTROL_SM_H: Rems = text_units(26.);
 pub const CONTROL_H: Rems = text_units(32.);
 pub const ROW_MIN_H: Rems = text_units(44.);
@@ -506,6 +508,8 @@ pub const DIALOG_W: Pixels = px(560.);
 pub const SETTINGS_W: Pixels = px(640.);
 pub const WIDE_W: Pixels = px(720.);
 pub const SIDEBAR_FOOTER_INLINE_W: Pixels = px(264.);
+pub const THREAD_MENU_MAX_H: Pixels = px(490.);
+pub const THREAD_INFO_COST_W: Pixels = px(60.);
 pub const CHAT_W: Pixels = px(760.);
 
 pub const RIGHT_PANEL_W_MIN_PX: f32 = 248.;

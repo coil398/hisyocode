@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Bounds, GlobalElementId, Hsla, PaintOperation, Pixels, Point, Primitive, Rgba, ScaledPixels,
-    Scene, TransformationMatrix, point, px,
+    Scene, TransformationMatrix,
 };
 
 /// Timing for a one-shot paint animation. Geometry and hit testing stay at their final layout.
@@ -32,6 +32,8 @@ impl PaintTiming {
 pub enum PaintTransition {
     /// Animate from this offset to the element's final position.
     Offset(Point<Pixels>),
+    /// Fade in while moving from the supplied offset. A zero offset preserves row geometry.
+    Appear(Point<Pixels>),
     /// Animate a quad from another rectangle to its final bounds.
     QuadBounds(Bounds<Pixels>),
     /// Rotate an SVG from this difference in turns around its center.
@@ -65,7 +67,7 @@ pub(super) struct SurfaceMotion {
     pub(super) exit: Duration,
     pub(super) ease_in: fn(f32) -> f32,
     pub(super) ease_out: fn(f32) -> f32,
-    pub(super) shift: Pixels,
+    pub(super) shift: Point<Pixels>,
     pub(super) started: Instant,
 }
 
@@ -151,8 +153,8 @@ impl PaintMotion {
             let (opacity, shift) = entering
                 .iter()
                 .filter(|(surface, _)| surface.range.contains(&index))
-                .fold((1., px(0.)), |(alpha, y), (surface, progress)| {
-                    (alpha * progress, y + surface.shift * (1. - progress))
+                .fold((1., Point::default()), |(alpha, offset), (surface, progress)| {
+                    (alpha * progress, offset + surface.shift * (1. - progress))
                 });
             let effects = controls
                 .iter()
@@ -162,7 +164,7 @@ impl PaintMotion {
                 &mut self.scratch,
                 operation,
                 opacity,
-                point(px(0.), shift).scale(scale),
+                shift.scale(scale),
                 effects,
                 scale,
             );
@@ -172,7 +174,7 @@ impl PaintMotion {
             let elapsed = now.saturating_duration_since(motion.started);
             let progress = (motion.ease_out)(elapsed.as_secs_f32() / motion.exit.as_secs_f32());
             let opacity = ghost.opacity * (1. - progress);
-            let offset = point(px(0.), motion.shift * (1. - opacity)).scale(scale);
+            let offset = (motion.shift * (1. - opacity)).scale(scale);
             for operation in &ghost.operations {
                 replay_op(
                     &mut self.scratch,
@@ -203,13 +205,21 @@ impl SurfaceMotion {
 fn replay_op(
     scene: &mut Scene,
     operation: &PaintOperation,
-    opacity: f32,
+    mut opacity: f32,
     mut offset: Point<ScaledPixels>,
     effects: impl Iterator<Item = (PaintTransition, f32)>,
     scale: f32,
 ) {
     let mut effects = effects.peekable();
-    while let Some((PaintTransition::Offset(translation), progress)) = effects.peek().copied() {
+    while let Some((effect, progress)) = effects.peek().copied() {
+        let translation = match effect {
+            PaintTransition::Offset(translation) => translation,
+            PaintTransition::Appear(translation) => {
+                opacity *= progress;
+                translation
+            }
+            _ => break,
+        };
         offset += (translation * (1. - progress)).scale(scale);
         effects.next();
     }
@@ -265,6 +275,10 @@ fn replay_op(
                         quad.background = Hsla::from(color).into();
                     }
                     (PaintTransition::Offset(translation), _) => {
+                        offset += (translation * (1. - progress)).scale(scale);
+                    }
+                    (PaintTransition::Appear(translation), _) => {
+                        opacity *= progress;
                         offset += (translation * (1. - progress)).scale(scale);
                     }
                     _ => {}

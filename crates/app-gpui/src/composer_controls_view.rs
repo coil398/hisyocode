@@ -1362,9 +1362,8 @@ impl RootView {
                     .pb(crate::theme::SP_6)
                     .flex_shrink_0()
                     .child(div().flex().flex_col().w_full().max_w(CHAT_W).mx_auto()
-                        .child(self.render_fresh_git_controls(cx))
                         .child(self.render_fresh_context(window, cx))
-                        .child(self.render_composer_notices(cx))
+                        .child(self.render_composer_notices(px(self.window_widths(window).content), cx))
                         // 折り返す下書きでも操作の行を入力欄の幅に合わせる。会話画面と同じく flex の列にする。
                         .child(div().relative().flex().flex_col().children(composer_popups).child(composer))),
             )
@@ -1452,6 +1451,7 @@ impl RootView {
                 ComposerMenu::Approval,
                 cx,
             ))
+            .child(self.render_fresh_git_controls(cx))
     }
 }
 

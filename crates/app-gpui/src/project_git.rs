@@ -339,7 +339,7 @@ impl RootView {
         };
         let label = if self.project_git.switching { "切り替え中…" } else { branch };
         div().id("fresh-git-controls").flex().items_center().gap_1()
-            .min_w_0().pb_2().text_size(crate::theme::TEXT_XS)
+            .min_w_0().text_size(crate::theme::TEXT_XS)
             .child(div().relative().min_w_0()
                 .child(toolbar_button("composer-branch", label, "ブランチを選ぶ", theme)
                     .debug_selector(|| "composer-branch".into())
@@ -363,8 +363,8 @@ impl RootView {
                         ),
                     )
                 }))
-            .child(div().id("branch-change-count").text_color(rgb(theme.fg[1]))
-                .child(format!("変更 {} 件", branches.changed)))
+            .when(branches.changed > 0, |row| row.child(div().id("branch-change-count").flex_shrink_0()
+                .text_color(rgb(theme.fg[1])).child(format!("変更 {} 件", branches.changed))))
             .when(self.new_thread.open && self.new_thread.workspace.is_none() && branches.has_head, |row| row
                 .children([("この場所で", false), ("新しい worktree", true)].map(|(label, mode)| {
                     toolbar_button(("workspace-mode", usize::from(mode)), label, label, theme)
@@ -469,7 +469,7 @@ impl RootView {
                             cx.notify();
                         }))
                 })))
-                .child(super::command_button(cx, "review.guide", "レビュー案内", theme)))
+                .child(super::command_button(cx, "review.guide", "レビュー", theme)))
             .when_some(summary, |panel, (_, text)| panel.child(
                 ui::surface_motion(("diff-summary-motion", summary.map_or(0, |(tab, _)| *tab as usize)),
                     div().id("diff-summary").max_h(theme::SP_12 * 3.).overflow_y_scroll()

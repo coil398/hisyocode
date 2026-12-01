@@ -106,6 +106,7 @@ struct Summary {
     location: Location,
     parent: Option<String>,
     status: &'static str,
+    status_label: &'static str,
     unread: bool,
     approval_count: usize,
     notice: Option<String>,
@@ -1237,11 +1238,16 @@ fn phone_options(backend: &impl Backend, home: &Path, body: &Value) -> Result<Va
             project.is_none_or(|project| providers.is_enabled(project, &row.id.0))
         }))
         .map(|row| {
+            let permissions = mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref());
+            let permission_labels: BTreeMap<_, _> = permissions.iter().map(|mode| {
+                (mode, hisyocode_core::settings_catalog::provider_permission_text(Some(&row.id.0), mode).0)
+            }).collect();
             let mut option = json!({
                 "id": row.id,
                 "images": row.capabilities.images,
                 "accounts": account_profiles::names(home, &row.id.0),
-                "permissions": mode_filter::allowed(mode_filter::declared_for(&row.id.0).as_deref()),
+                "permissions": permissions,
+                "permissionLabels": permission_labels,
             });
             if let Some((_, defaults, models, _)) = &launch {
                 option["defaults"] = json!(defaults.provider(&row.id.0, models));
@@ -1407,6 +1413,7 @@ fn summary(
         location: session.location.clone().unwrap_or_default(),
         parent: session.parent.as_ref().map(|parent| parent.0.clone()),
         status,
+        status_label: hisyocode_core::session::thread_status_label(status),
         approval_count: live.map_or(session.pending_approvals.len(), |info| {
             info.pending_approvals_count
         }),
@@ -2152,7 +2159,8 @@ mod tests {
         assert_eq!(
             options.body.unwrap(),
             json!([
-                { "id": "fake", "images": false, "accounts": [], "permissions": ["Supervised"] }
+                { "id": "fake", "images": false, "accounts": [], "permissions": ["Supervised"],
+                  "permissionLabels": {"Supervised": "毎回確認"} }
             ])
         );
         let launch = call(&mut phone, &mut backend, home.path(), "phone.options", json!({ "cwd": folder.path() }));

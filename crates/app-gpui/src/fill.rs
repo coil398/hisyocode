@@ -72,6 +72,8 @@ pub fn until_label(until_ms: u64, now_ms: u64) -> String {
     let minutes = until_ms.saturating_sub(now_ms).div_ceil(60_000);
     if minutes < 60 {
         format!("あと {minutes} 分")
+    } else if minutes < 24 * 60 && minutes % 60 == 0 {
+        format!("あと {} 時間", minutes / 60)
     } else if minutes < 24 * 60 {
         format!("あと {} 時間 {} 分", minutes / 60, minutes % 60)
     } else {

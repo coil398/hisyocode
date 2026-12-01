@@ -6,11 +6,7 @@ const show = (id, visible) => {
   const node = $(id);
   if (node.hidden === Boolean(visible)) node.hidden = !visible;
 };
-const statusNames = {
-  starting: "起動中", running: "実行中", waitingApproval: "要対応", attention: "要対応",
-  completed: "完了", failed: "失敗", interrupted: "停止", exited: "停止",
-};
-const threadStatusName = thread => thread.statusLabel || statusNames[thread.status] || "";
+const threadStatusName = thread => thread.statusLabel || "";
 const providers = {
   codex: "Codex", claude: "Claude", opencode: "OpenCode",
   cursor: "Cursor", grok: "Grok", devin: "Devin", agy: "Antigravity",
@@ -791,7 +787,7 @@ function drawActivity(detail) {
   const active = ["starting", "running"].includes(detail.thread.status) && !$("turns").querySelector(".work.is-running");
   const activity = detail.thread.status === "running" ? detail.turns.at(-1)?.activity : null;
   const label = $("activity-label");
-  const text = activity?.text || (detail.thread.status === "starting" ? statusNames.starting : "考え中");
+  const text = activity?.text || (detail.thread.status === "starting" ? threadStatusName(detail.thread) : "考え中");
   statusLabel(label, active ? text : "", active);
   show("activity", active);
 }
@@ -1353,14 +1349,6 @@ function fillEfforts(effort = "") {
   updateLaunchModel();
 }
 
-// Labels match the desktop composer for clients served by the existing options endpoint.
-const permissionLabels = {
-  claude: { Supervised: "Default", AutoEdits: "Accept edits", Auto: "Auto", FullAccess: "Bypass permissions" },
-  agy: { Supervised: "Default", AutoEdits: "Accept edits", Auto: "Auto", FullAccess: "Bypass" },
-  codex: { Supervised: "Read Only", AutoEdits: "Ask for approval", Auto: "Workspace (never)", FullAccess: "Full Access" },
-  default: { Supervised: "毎回確認", AutoEdits: "編集のみ自動", Auto: "自動判定", FullAccess: "確認なし" },
-};
-
 function updateLaunchModel() {
   if (!picker.project) return;
   const provider = $("provider").value;
@@ -1398,7 +1386,8 @@ function fillLaunchOptions() {
   show("account-label", accounts.length > 0);
   const modes = agent?.permissions || [];
   const names = permissionLabels[agent?.id] || permissionLabels.default;
-  $("permission").replaceChildren(...modes.map(mode => new Option(names[mode], mode)));
+  $("permission").replaceChildren(...modes.map(mode =>
+    new Option(agent?.permissionLabels?.[mode] || names[mode] || mode, mode)));
   const permissionMode = saved && modes.includes(saved.permissionMode)
     ? saved.permissionMode : agent?.defaultPermission;
   if (modes.includes(permissionMode)) $("permission").value = permissionMode;

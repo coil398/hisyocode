@@ -698,7 +698,7 @@ impl RootView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let navigation = |cx: &mut Context<Self>, command, glyph, label, tooltip: String, active| {
+        let navigation = |cx: &mut Context<Self>, command: &'static str, glyph, label: &'static str, tooltip: String, active| {
             let button = if collapsed {
                 crate::ui::icon_button(command, glyph, tooltip,
                     crate::ui::ButtonVariant::Ghost, active, true, theme)
@@ -706,7 +706,7 @@ impl RootView {
                 crate::ui::compact_button(command, label, crate::ui::ButtonVariant::Ghost,
                     active, true, theme).tooltip(theme::tooltip(tooltip))
             };
-            button.flex_shrink_0().on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+            button.debug_selector(move || command.into()).flex_shrink_0().on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
                 root.activate_from_button(command, window, cx);
             }))
         };
@@ -2200,7 +2200,7 @@ mod limit_tests {
             cx.simulate_click(point, gpui::Modifiers::default());
             draw(cx);
         };
-        cx.simulate_resize(size(px(1380.), px(760.)));
+        cx.simulate_resize(size(px(1800.), px(760.)));
         draw(cx);
         click(cx, "thread-info");
         assert!(cx.debug_bounds("thread-info-popover").is_some());

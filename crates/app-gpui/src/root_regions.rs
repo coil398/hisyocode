@@ -204,6 +204,7 @@ impl RootView {
             .element(
                 &self.text_input,
                 bar,
+                px(self.window_widths(window).content),
                 self.focus == Focus::Composer
                     && window.is_window_active()
                     && self.composer_menu.is_none(),

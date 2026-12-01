@@ -60,7 +60,7 @@ pub fn format_context_tokens(value: Option<u64>) -> String {
     if value < 999_500 {
         return format!("{}k", (value + 500) / 1_000);
     }
-    format!("{}m", format!("{:.1}", value as f64 / 1_000_000.0).trim_end_matches(".0"))
+    format!("{}M", format!("{:.1}", value as f64 / 1_000_000.0).trim_end_matches(".0"))
 }
 
 pub fn format_usd(value: f64) -> String {
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(format_exact_tokens(0), "0");
         assert_eq!(format_exact_tokens(7_703_719), "7,703,719");
         assert_eq!(format_context_tokens(Some(9_500)), "9.5k");
-        assert_eq!(format_context_tokens(Some(999_500)), "1m");
+        assert_eq!(format_context_tokens(Some(999_500)), "1M");
     }
 
     #[test]

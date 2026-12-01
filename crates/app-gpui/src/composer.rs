@@ -397,6 +397,7 @@ impl Composer {
         &self,
         input: &crate::root::TextInput,
         toolbar: impl IntoElement,
+        width: gpui::Pixels,
         focused: bool,
         images_supported: bool,
         window: &gpui::Window,
@@ -466,7 +467,8 @@ impl Composer {
                                 })))
                     })),
             ))
-            .child(
+            .child(crate::ui::animated_height(
+                "composer-input-height", (width - px(2.)).max(px(0.)),
                 div()
                     .id("composer-input")
                     .cursor_text()
@@ -477,7 +479,8 @@ impl Composer {
                     .whitespace_normal()
                     .child(crate::root::input_field(input, crate::root::InputField::Composer, &self.draft, "指示を入力", cx)
                         .max_h(input_height)),
-            )
+                crate::theme::MOTION_FAST,
+            ))
             .child(toolbar)
     }
 }
@@ -512,22 +515,7 @@ pub fn permission_label(provider: Option<&str>, mode: &PermissionMode) -> &'stat
     permission_text(provider, mode).0
 }
 
-fn permission_text(provider: Option<&str>, mode: &PermissionMode) -> (&'static str, &'static str) {
-    use PermissionMode::*;
-
-    match (provider, mode) {
-        (Some("claude" | "agy"), Supervised) => ("Default", "承認が必要な操作を確認"),
-        (Some("claude" | "agy"), AutoEdits) => ("Accept edits", "ファイル編集は自動で許可、ほかは都度確認"),
-        (Some("claude" | "agy"), Auto) => ("Auto", "危険な操作だけ確認"),
-        (Some("claude"), FullAccess) => ("Bypass permissions", "操作を確認なしで実行"),
-        (Some("agy"), FullAccess) => ("Bypass", "許可できる操作を自動で承認"),
-        (Some("codex"), Supervised) => ("Read Only", "読み取りのみ、編集と通信は確認"),
-        (Some("codex"), AutoEdits) => ("Ask for approval", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
-        (Some("codex"), Auto) => ("Workspace (never)", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
-        (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
-        _ => hisyocode_core::settings_catalog::permission_text(mode),
-    }
-}
+use hisyocode_core::settings_catalog::provider_permission_text as permission_text;
 
 pub fn effort_label(effort: &ReasoningEffort) -> String {
     match effort {

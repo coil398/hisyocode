@@ -188,7 +188,7 @@ impl RootView {
     }
 
     pub(super) fn render_thread_actions(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div().absolute().right(px(0.)).top(px(32.))
+        div().absolute().right(px(0.)).top(crate::theme::CONTROL_H)
             .when_some(self.displayed_key(), |menu, key| {
                 menu.child(self.thread_menu(&key, self.thread_menu_items(&key), theme, cx))
             })
@@ -212,7 +212,7 @@ impl RootView {
                         let viewport = window.viewport_size();
                         let items = self.thread_menu_items(key);
                         let groups = usize::from(!items.pr.is_empty()) + usize::from(!items.other.is_empty());
-                        let height = px((items.primary.len() + groups) as f32 * 28. + 20.);
+                        let height = crate::theme::CONTROL_H.to_pixels(window.rem_size()) * (items.primary.len() + groups) as f32 + crate::theme::SP_5;
                         let left = position.x.min(viewport.width - MENU_WIDTH - px(4.)).max(px(4.));
                         div().absolute()
                             .left(left)
@@ -281,23 +281,28 @@ impl RootView {
             else if items.pr.is_empty() { &groups[1..] } else { &groups[..] };
         let group_count = groups.len();
         let group_rows = Rc::new(Cell::new([Bounds::default(); 2]));
+        let delete = items.primary.iter().copied().find(|(id, _)| *id == "thread.delete");
+        let trailing = usize::from(delete.is_some()) * 2;
         let mut primary = thread_menu_surface(theme)
             .on_children_prepainted({
                 let group_rows = group_rows.clone();
                 move |bounds, _, _| {
                     let mut rows = [Bounds::default(); 2];
-                    rows[..group_count].copy_from_slice(&bounds[bounds.len() - group_count..]);
+                    let end = bounds.len() - trailing;
+                    rows[..group_count].copy_from_slice(&bounds[end - group_count..end]);
                     group_rows.set(rows);
                 }
             })
             .id("thread-menu")
             .debug_selector(|| "thread-menu".into())
-            .children(items.primary.into_iter().map(&mut action))
+            .children(items.primary.into_iter().filter(|(id, _)| *id != "thread.delete").map(&mut action))
             .when(group_count > 0, |menu| menu.child(div().mx_1().my_1().h(px(1.)).bg(rgb(theme.line))));
 
         for &(group, id, label) in groups {
             primary = primary.child(thread_menu_row(id, label, theme)
                 .debug_selector(move || id.into())
+                .child(crate::ui::icon(crate::ui::Icon::ChevronRight, crate::theme::SP_4, theme.fg[1])
+                    .debug_selector(|| "thread-submenu-chevron".into()))
                 .when(self.thread_submenu == Some(group), |row| row.bg(rgb(theme.bg[2])))
                 .on_hover(cx.listener(move |root, hovered: &bool, _, cx| {
                     if *hovered && root.thread_submenu != Some(group) {
@@ -309,6 +314,11 @@ impl RootView {
                     root.thread_submenu = Some(group);
                     cx.notify();
                 })));
+        }
+
+        if let Some(delete) = delete {
+            primary = primary.child(div().mx(crate::theme::SP_1).my(crate::theme::SP_1).h(px(1.)).bg(rgb(theme.line)))
+                .child(action(delete));
         }
 
         let flyout = groups.iter().position(|(group, _, _)| self.thread_submenu == Some(*group))
@@ -333,18 +343,12 @@ impl RootView {
             let rows = group_rows.get();
             let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
             let mut elements = Vec::new();
-            let chevron = if opens_right { "›" } else { "‹" };
-            for row in &rows[..group_count] {
-                let mut arrow = div().w(row.size.width).h(row.size.height).px_2()
-                    .flex().items_center().justify_end().text_size(crate::theme::TEXT_XS)
-                    .text_color(rgb(theme.fg[1])).child(chevron)
-                    .debug_selector(move || chevron.into())
-                    .into_any_element();
-                arrow.prepaint_as_root(row.origin, space, window, cx);
-                elements.push(arrow);
-            }
             if let Some((index, menu)) = flyout {
-                let mut menu = menu.w(width).max_h(viewport.height.min(px(490.))).into_any_element();
+                let shift = if opens_right { -crate::theme::MOTION_SHIFT } else { crate::theme::MOTION_SHIFT };
+                let mut menu = crate::ui::offset_surface_motion(("thread-submenu-motion", index),
+                    menu.w(width).max_h((viewport.height - crate::theme::SP_4).min(crate::theme::THREAD_MENU_MAX_H)),
+                    crate::theme::MOTION_POP, point(shift, px(0.)),
+                ).into_any_element();
                 let measured = menu.layout_as_root(space, window, cx);
                 let left = parent.left() - SUBMENU_GAP - measured.width;
                 let x = if opens_right { right } else { left };
@@ -495,10 +499,9 @@ fn thread_menu_surface(theme: Theme) -> gpui::Div {
 }
 
 fn thread_menu_row(id: &'static str, label: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
-    div().id(id).flex().items_center().justify_between().gap_2().px_2().h(px(28.)).flex_shrink_0()
-        .rounded(crate::theme::R_SM).cursor_pointer()
-        .hover(|row| row.bg(rgb(theme.bg[2])))
-        .child(label)
+    crate::ui::menu_row_shell(id, true, theme)
+        .child(crate::theme::single_line(label).flex_1().min_w_0()
+            .text_color(rgb(if id == "thread.delete" { theme.danger } else { theme.fg[0] })))
 }
 
 fn session_provider(session: &hisyocode_core::session::Session) -> ProviderId {
@@ -524,7 +527,7 @@ mod tests {
         let trigger = cx.debug_bounds("thread-actions").unwrap();
         cx.simulate_click(trigger.center(), gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert!(cx.debug_bounds("›").is_some());
+        assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
         assert!(cx.debug_bounds("thread-submenu").is_none());
 
         let row = cx.debug_bounds("thread-menu-other").unwrap();
@@ -545,7 +548,7 @@ mod tests {
         assert_eq!(submenu.right() + SUBMENU_GAP, parent.left());
         assert_eq!(submenu.top(), row.top());
         assert!(submenu.left() >= px(0.));
-        assert!(cx.debug_bounds("‹").is_some());
+        assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
     }
 
     #[gpui::test]
@@ -573,12 +576,13 @@ mod tests {
         let parent = cx.debug_bounds("thread-menu").unwrap();
         let submenu = cx.debug_bounds("thread-submenu").unwrap();
         assert_eq!(submenu.left(), parent.right() + SUBMENU_GAP);
-        assert_eq!(submenu.top(), row.top());
+        assert_eq!(submenu.top(), row.top().min(px(800.) - submenu.size.height));
 
         let row = cx.debug_bounds("thread-menu-other").unwrap();
         cx.simulate_mouse_move(row.center(), None, gpui::Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear());
-        assert_eq!(cx.debug_bounds("thread-submenu").unwrap().top(), row.top());
+        let submenu = cx.debug_bounds("thread-submenu").unwrap();
+        assert_eq!(submenu.top(), row.top().min(px(800.) - submenu.size.height));
         let viewport = size(px(480.), px(320.));
         cx.simulate_resize(viewport);
         cx.update(|window, cx| window.draw(cx).clear());
@@ -586,7 +590,7 @@ mod tests {
         assert!(submenu.left() >= px(0.) && submenu.right() <= viewport.width);
         assert!(submenu.top() >= px(0.) && submenu.bottom() <= viewport.height);
         assert!(submenu.top() < cx.debug_bounds("thread-menu-other").unwrap().top());
-        assert!(cx.debug_bounds("‹").is_some());
+        assert!(cx.debug_bounds("thread-submenu-chevron").is_some());
     }
 
     #[test]

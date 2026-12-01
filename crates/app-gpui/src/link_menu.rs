@@ -206,6 +206,26 @@ impl RootView {
         self.fill.note("コードをコピー");
     }
 
+    pub(crate) fn copy_markdown_block(
+        &mut self, region: super::TextRegion, id: usize, text: &str, cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        let now = cx.background_executor().now();
+        self.markdown_cache.borrow_mut().copied_code = Some((region, id, now));
+        cx.notify();
+        let timer = cx.background_executor().timer(crate::theme::COPY_FEEDBACK);
+        cx.spawn(async move |root, cx| {
+            timer.await;
+            let _ = root.update(cx, |root, cx| {
+                let mut cache = root.markdown_cache.borrow_mut();
+                if cache.copied_code.as_ref().is_some_and(|(_, _, started)| *started == now) {
+                    cache.copied_code = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn open_link_item(&mut self, item: &LinkItem) -> Result<(), String> {
         match &item.kind {
             LinkKind::Web { url } => {
@@ -523,6 +543,8 @@ mod tests {
             assert_eq!(root.focus, Focus::Composer);
         });
 
+        let line = cx.debug_bounds("transcript-prose-line").unwrap();
+        let at = gpui::point(line.left() + px(10.), line.center().y);
         right_click(cx, at);
         assert!(view.read_with(cx, |root, _| !root.has_readonly_selection()));
         choose(cx, "text-menu-copy-message");

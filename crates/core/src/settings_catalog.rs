@@ -420,6 +420,23 @@ pub fn provider_label(id: &str) -> &str {
     }
 }
 
+pub fn provider_permission_text(provider: Option<&str>, mode: &crate::session::PermissionMode) -> (&'static str, &'static str) {
+    use crate::session::PermissionMode::*;
+
+    match (provider, mode) {
+        (Some("claude" | "agy"), Supervised) => ("Default", "承認が必要な操作を確認"),
+        (Some("claude" | "agy"), AutoEdits) => ("Accept edits", "ファイル編集は自動で許可、ほかは都度確認"),
+        (Some("claude" | "agy"), Auto) => ("Auto", "危険な操作だけ確認"),
+        (Some("claude"), FullAccess) => ("Bypass permissions", "操作を確認なしで実行"),
+        (Some("agy"), FullAccess) => ("Bypass", "許可できる操作を自動で承認"),
+        (Some("codex"), Supervised) => ("Read Only", "読み取りのみ、編集と通信は確認"),
+        (Some("codex"), AutoEdits) => ("Ask for approval", "フォルダ内で編集・実行、範囲外の編集と通信は確認"),
+        (Some("codex"), Auto) => ("Workspace (never)", "フォルダ内で編集・実行、範囲外の編集と通信は制限"),
+        (Some("codex"), FullAccess) => ("Full Access", "サンドボックスと承認確認なしで実行"),
+        _ => permission_text(mode),
+    }
+}
+
 pub fn permission_text(mode: &crate::session::PermissionMode) -> (&'static str, &'static str) {
     use crate::session::PermissionMode::*;
     match mode {

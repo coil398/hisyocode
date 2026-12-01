@@ -39,6 +39,7 @@ pub(crate) enum Block {
         align: Vec<Alignment>,
         rows: Vec<Vec<Arc<Line>>>,
         widths: Vec<f32>,
+        numeric: Vec<bool>,
     },
     Images(Vec<ConversationImage>),
     Rule,
@@ -234,10 +235,16 @@ fn blocks<'a>(
                         *width = f32::max(*width, (units + 24.).min(300.));
                     }
                 }
+                let numeric = (0..align.len()).map(|index| {
+                    rows.len() > 1 && rows[1..].iter().all(|row| row.get(index).is_some_and(|cell| {
+                        cell.text.trim().parse::<f64>().is_ok_and(f64::is_finite)
+                    }))
+                }).collect();
                 Block::Table {
                     align,
                     rows,
                     widths,
+                    numeric,
                 }
             }
             Event::Rule => Block::Rule,

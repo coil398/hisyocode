@@ -2081,7 +2081,7 @@ impl Window {
     /// view, and on removal only those operations are retained. Hit testing follows the layout.
     pub fn paint_fading_surface(
         &mut self, id: &GlobalElementId, now: Instant, enter: Duration, exit: Duration,
-        ease_in: fn(f32) -> f32, ease_out: fn(f32) -> f32, shift: Pixels, f: impl FnOnce(&mut Self),
+        ease_in: fn(f32) -> f32, ease_out: fn(f32) -> f32, shift: Point<Pixels>, f: impl FnOnce(&mut Self),
     ) {
         let start = self.next_frame.scene.len();
         f(self);

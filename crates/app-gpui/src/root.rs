@@ -382,7 +382,6 @@ const THREAD_INFO_ITEMS: [(&str, &str, ThreadInfoItem); 8] = [
 ];
 
 const THREAD_INFO_WIDTH: f32 = 320.;
-const THREAD_INFO_WIDE: f32 = 840.;
 const THREAD_INFO_PILL_WIDTH: f32 = 272.;
 impl DetailFollow {
     /// 描画前の位置が下端なら、次のレイアウトでも下端へ送る。
@@ -438,6 +437,9 @@ pub struct RootView {
     detail_list: gpui::ListState,
     detail_list_widths: Option<(gpui::Pixels, gpui::Pixels)>,
     detail_rows: Arc<Vec<session_list::TranscriptRow>>,
+    presented_transcript: Option<(ThreadKey, Arc<Vec<session_list::TranscriptRow>>)>,
+    transcript_entrances: BTreeMap<session_list::TranscriptAppearance, Instant>,
+    transcript_switch: Option<Instant>,
     detail_row_stamps: Vec<u64>,
     detail_list_key: Option<ThreadKey>,
     detail_list_hit: Option<(u32, usize)>,
@@ -832,6 +834,9 @@ impl RootView {
             detail_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, TRANSCRIPT_OVERDRAW),
             detail_list_widths: None,
             detail_rows: Default::default(),
+            presented_transcript: None,
+            transcript_entrances: BTreeMap::new(),
+            transcript_switch: None,
             detail_row_stamps: Vec::new(),
             detail_list_key: None,
             detail_list_drawn: None,
@@ -963,9 +968,9 @@ impl RootView {
 
     pub fn handle_key(&mut self, keystroke: &str) -> Result<(), String> {
         let normalized = keys::normalize(keystroke);
-        if self.pending_confirm.is_some() {
+        if let Some(pending) = &self.pending_confirm {
             return match normalized.as_str() {
-                "enter" => self.dispatch("confirm"),
+                "enter" if !confirm_is_destructive(&pending.command) => self.dispatch("confirm"),
                 "escape" => self.dispatch("palette.close"),
                 _ => Ok(()),
             };
@@ -4105,7 +4110,7 @@ impl RootView {
                         status: statuses.get(key),
                         hide_model: shared_model.is_some() && *depth == 0,
                         show_status_label: !matches!((section_status, statuses.get(key)),
-                            ("settled", RowStatus::Completed))
+                            ("settled", RowStatus::Completed) | ("active", RowStatus::Attention(_)))
                             && (section_status != "working" || !self.sidebar_section_heading(name, open_section)
                                 || statuses.get(key) != RowStatus::Running),
                     };
@@ -4132,18 +4137,6 @@ impl RootView {
         }
         if !self.initial_list_pending() || !current_rows.is_empty() {
             *previous_rows = Some(current_rows);
-        }
-        if section_list.iter().all(|(_, _, keys)| keys.is_empty())
-            && self.workspaces.workspaces.is_empty() && !list_loading && !self.initial_list_pending()
-        {
-            list = list.child(crate::ui::empty_page(Icon::Folder, "ワークスペースがない", theme)
-                .child(crate::ui::compact_button("empty-add-folder", "フォルダを追加",
-                    ButtonVariant::Primary, false, true, theme)
-                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                        root.edit_workspace(None);
-                        root.ensure_focus(cx).focus(window);
-                        cx.notify();
-                    }))));
         }
         if list_loading {
             list = list.child(div().px(crate::theme::SP_2).pt(crate::theme::SP_3)
@@ -4250,7 +4243,7 @@ impl RootView {
             };
             if workspace_section && depth == 0 {
                 let repo = session_list::repo_label(session);
-                if repo != "—" { return if meta.is_empty() { repo } else { format!("{meta} · {repo}") }; }
+                if repo != "—" { return session_list::join_meta([meta, repo]); }
             }
             meta
         }).unwrap_or_default()
@@ -4307,6 +4300,16 @@ impl RootView {
                 cx.notify();
             }));
         let meta = self.sidebar_thread_subtitle(key, session, workspace_section, *depth, *hide_model);
+        let subtitle = if status == RowStatus::Running && opacity == 1. && self.can_paint_over_main_view()
+            && session.and_then(session_list::session_activity).is_some()
+            && !crate::theme::reduce_motion(cx)
+        {
+            self.turn_spinner.as_ref().map(|spinner| spinner.sidebar_shimmer(
+                key.0.clone(), meta.clone(), theme.fg[1], theme.fg[0],
+            ))
+        } else {
+            None
+        }.unwrap_or_else(|| crate::theme::single_line(meta));
         let mut toggle = None;
         if *kid_count > 0 {
             let toggle_key = key.clone();
@@ -4354,7 +4357,7 @@ impl RootView {
                         .children(session.and_then(|session| crate::ui::provider_logo(
                             session_list::runtime_name(&session.agent), px(14.),
                         )).map(|logo| logo.debug_selector(|| format!("thread-provider-logo-{}", key.0))))
-                        .child(crate::theme::single_line(meta).flex_1()
+                        .child(subtitle.flex_1().min_w_0().overflow_hidden()
                             .text_size(crate::theme::TEXT_MICRO)
                             .text_color(rgb(theme.fg[1])))
                         .children(session.filter(|_| status == RowStatus::Running)
@@ -6240,7 +6243,7 @@ impl RootView {
         session_list::render_rows(
             session, rows, local, self.expand_all_tools, hit, query,
             &self.expanded_tools, &self.expanded_reasoning, &self.markdown_cache, pending, self.visible_live_durations(),
-            self.transcript_plan(session), cx,
+            self.transcript_plan(session), Some((&self.transcript_entrances, self.detail_list_key.is_some())), cx,
         ).into_any_element()
     }
 
@@ -6461,6 +6464,29 @@ impl RootView {
                 self.pending_prompts.remove(key.as_ref().unwrap());
             }
         }
+        let now = cx.background_executor().now();
+        self.transcript_entrances.retain(|_, started| now.saturating_duration_since(*started) < crate::theme::MOTION_BASE);
+        if let Some(key) = key.as_ref() {
+            match &self.presented_transcript {
+                Some((previous_key, previous_rows)) if previous_key == key => {
+                    if !Arc::ptr_eq(previous_rows, &rows) && previous_rows != &rows {
+                        let prefix = previous_rows.iter().zip(rows.iter()).take_while(|(a, b)| a == b).count();
+                        let existing: BTreeSet<_> = previous_rows[prefix..].iter()
+                            .filter_map(session_list::TranscriptRow::appearance_key).collect();
+                        for item in rows[prefix..].iter().filter_map(session_list::TranscriptRow::appearance_key) {
+                            if !existing.contains(&item) {
+                                self.transcript_entrances.insert(item, now);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.transcript_entrances.clear();
+                    self.transcript_switch = Some(now);
+                }
+            }
+            self.presented_transcript = Some((key.clone(), rows.clone()));
+        }
         let reveal_sent = self.reveal_pending_prompt.take().is_some_and(|(thread, _)| key.as_ref() == Some(&thread));
         let mut detail = div().id("detail").debug_selector(|| "detail".into())
             .tab_group()
@@ -6648,7 +6674,7 @@ impl RootView {
                         // リストの内在幅の計測でも、吹き出しの割合は会話の幅を基準にする。
                         div().w_full().px(crate::theme::SP_4)
                             .child(div().w(content_width).mx_auto()
-                                .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before() })
+                                .pt(if index == 0 { crate::theme::SP_3 } else { rows[index - 1].gap_before(index.checked_sub(2).and_then(|previous| rows.get(previous))) })
                                 .child(if index == 0 {
                                     root.render_transcript_header(cx).into_any_element()
                                 } else {
@@ -6682,22 +6708,33 @@ impl RootView {
             ));
         }
         let theme = Theme::current();
-        detail.when(away, |detail| detail.child(
-            div().id("transcript-latest").debug_selector(|| "transcript-latest".into())
-                .absolute().bottom_2().right_5().cursor_pointer()
-                .rounded(crate::theme::R_MD).border_1().border_color(rgb(theme.line_strong))
-                .bg(rgb(theme.card)).px_3().py_1().child("最新へ")
-                .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
-                    if root.detail_list_key.is_some() {
-                        root.detail_list.scroll_to(gpui::ListOffset {
-                            item_ix: root.detail_list.item_count(), offset_in_item: px(0.),
-                        });
-                    } else {
-                        root.detail_scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                })),
-        )).into_any_element()
+        let detail = detail.when(away, |detail| detail.child(
+            div().absolute().bottom(crate::theme::SP_2).left_0().right_0()
+                .flex().justify_center()
+                .child(crate::ui::surface_motion("transcript-latest-motion",
+                    icon_button("transcript-latest", Icon::ArrowDown, "最新へ", ButtonVariant::Secondary,
+                        false, true, theme)
+                        .debug_selector(|| "transcript-latest".into())
+                        .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                            if root.detail_list_key.is_some() {
+                                root.detail_list.scroll_to(gpui::ListOffset {
+                                    item_ix: root.detail_list.item_count(), offset_in_item: px(0.),
+                                });
+                            } else {
+                                root.detail_scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        })),
+                    crate::theme::MOTION_POP, crate::theme::MOTION_SHIFT,
+                )),
+        ));
+        if let Some(started) = self.transcript_switch.filter(|started|
+            now.saturating_duration_since(*started) < crate::theme::MOTION_FAST)
+        {
+            crate::ui::timed_appearance(detail, started, crate::theme::MOTION_FAST, px(0.)).into_any_element()
+        } else {
+            detail.into_any_element()
+        }
     }
 
     fn thread_header_data(&self) -> ThreadHeaderData<'_> {
@@ -6756,9 +6793,9 @@ impl RootView {
             .h(crate::theme::TOPBAR_H)
             .border_b_1().border_color(rgb(theme.line))
             .child(
-                div().flex().items_center().gap_2().w_full().min_w_0().max_w(crate::theme::CHAT_W)
+                div().flex().items_center().gap_2().w(content_width).min_w_0().max_w_full()
                     .child(crate::theme::single_line(title.to_owned()).flex_1().min_w(crate::theme::SP_6)
-                        .font_weight(gpui::FontWeight::SEMIBOLD))
+                        .font_weight(gpui::FontWeight::MEDIUM))
                     .child(session_list::status_badge(status, theme))
                     .when(content_width >= px(480.), |header| {
                         header.children(usage.as_ref().and_then(|usage| {
@@ -7056,7 +7093,7 @@ impl RootView {
             None => crate::live::location_label(location.unwrap_or(&Location::Native)),
         };
         let identity = match &agent {
-            Some((_, agent)) => format!("{agent} · {location_name}"),
+            Some((_, agent)) => session_list::join_meta([agent.as_str(), &location_name]),
             None => location_name,
         };
         let cwd = session.and_then(|session| session.cwd.as_ref());
@@ -7073,19 +7110,34 @@ impl RootView {
             let project = Self::local_project(cwd, self.composer_location()).ok()?;
             hisyocode_core::project_files::filesystem_root(&project).ok()
         });
+        let folder_visible = visible(ThreadInfoItem::Folder) && cwd.is_some_and(|cwd| !cwd.as_os_str().is_empty());
+        let mut editor = editor_path.map(|path| {
+            icon_button("thread-info-editor", Icon::ExternalLink, "エディタで開く",
+                ButtonVariant::Ghost, false, true, theme)
+                .debug_selector(|| "thread-info-editor".into())
+                .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                    root.close_thread_info();
+                    root.last_error = root.command_with_value("file.openEditor", &path.to_string_lossy()).err();
+                    cx.notify();
+                }))
+        });
         div().flex().flex_col().flex_shrink_0().gap_2().min_w_0()
             .when(visible(ThreadInfoItem::Identity), |panel| panel.child(div()
                 .debug_selector(|| "thread-info-identity".into()).flex().items_center().gap_1().min_w_0().flex_shrink_0()
                 .children(agent.as_ref().and_then(|(id, _)| crate::ui::provider_logo(id, px(14.))))
                 .child(thread_info_value(cx, "thread-identity", &identity, crate::theme::single_line(identity.clone())))))
-            .when_some(cwd.filter(|cwd| visible(ThreadInfoItem::Folder) && !cwd.as_os_str().is_empty()), |panel, cwd| {
+            .when_some(cwd.filter(|_| folder_visible), |panel, cwd| {
                 let path = cwd.to_string_lossy().into_owned();
                 let folder = cwd.file_name().map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| display_path(cwd));
-                panel.child(thread_header_context(cx, "chip-cwd", "フォルダ", folder, path, theme))
+                panel.child(div().flex().min_w_0().items_center().justify_between()
+                    .gap(crate::theme::SP_2)
+                    .child(thread_header_context(cx, "chip-cwd", "フォルダ", folder, path, theme))
+                    .children(editor.take()))
+
             })
             .when_some(branch.filter(|branch| visible(ThreadInfoItem::Branch) && !branch.trim().is_empty()), |panel, branch| {
-                panel.child(div().flex().items_center().gap_2().min_w_0()
+                panel.child(div().flex().items_center().justify_between().gap(crate::theme::SP_2).min_w_0()
                     .child(thread_header_context(cx, "chip-branch", "ブランチ", branch.to_owned(), branch.to_owned(), theme))
                     .when(branches.is_some(), |row| {
                         let switching = self.project_git.switching;
@@ -7108,12 +7160,13 @@ impl RootView {
                 let changes = visible(ThreadInfoItem::Changes);
                 let pr = changes.then(|| self.render_github_pr_status(theme, cx)).flatten();
                 let branches = branches.filter(|_| changes);
-                if pr.is_none() && branches.is_none() && editor_path.is_none() {
+                if pr.is_none() && branches.is_none() && editor.is_none() {
                     return panel;
                 }
                 panel.child(div().flex().flex_wrap().gap_1().children(pr)
                     .when_some(branches, |row, branches| {
-                        row.child(toolbar_button("thread-info-diff", &format!("変更 {} 件", branches.changed), "差分を開く", theme)
+                        let label = if branches.changed == 0 { "差分".into() } else { format!("変更 {} 件", branches.changed) };
+                        row.child(toolbar_button("thread-info-diff", &label, "差分を開く", theme)
                             .debug_selector(|| "thread-info-diff".into())
                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                 root.close_thread_info();
@@ -7122,24 +7175,24 @@ impl RootView {
                                 cx.notify();
                             })))
                     })
-                    .when_some(editor_path, |row, path| {
-                        row.child(toolbar_button("thread-info-editor", "エディタで開く", "フォルダをエディタで開く", theme)
-                            .debug_selector(|| "thread-info-editor".into())
-                            .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
-                                root.close_thread_info();
-                                root.last_error = root.command_with_value("file.openEditor", &path.to_string_lossy()).err();
-                                cx.notify();
-                            })))
-                    }))
+                    .children(editor))
             })
             .when(visible(ThreadInfoItem::Model), |panel| {
+                let has_model_table = visible(ThreadInfoItem::Cost)
+                    && usage.as_ref().and_then(|usage| usage.breakdown.as_ref())
+                        .is_some_and(|usage| !usage.models.is_empty());
                 panel.children(usage.as_ref().and_then(|usage| self.render_header_usage(usage, theme, cx)))
+                    .when(!has_model_table, |panel| panel.children(self.current_model_label().map(|model| {
+                        div().flex().flex_col().gap(crate::theme::SP_1)
+                            .child(crate::ui::section_heading("モデル", theme))
+                            .child(thread_cost_row(&model, Default::default(), [false; 5], false))
+                    })))
             })
             .when(visible(ThreadInfoItem::Usage), |panel| {
                 panel.children(limits.as_ref().map(|limit| limit.render(self.sidebar.now_ms, theme)))
             })
             .when(visible(ThreadInfoItem::Cost), |panel| panel
-                .children(usage.as_ref().map(|usage| self.render_thread_cost(usage, theme))))
+                .children(usage.as_ref().map(|usage| self.render_thread_cost(usage, data, theme))))
     }
 
     fn thread_header_usage(
@@ -7215,25 +7268,9 @@ impl RootView {
             row = row.child(thread_info_value(cx, "thread-context-usage", &value,
                 div().flex_shrink_0().child(value.clone())));
         }
-        let price = data.breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total));
         let has_tokens = data.context.is_some() || data.agy_tokens.is_some();
-        let has_usage = has_tokens || price.is_some();
-        if let Some(price) = price {
-            row = row.when(has_tokens, |row| row.child("·"))
-                .child(thread_info_value(cx, "thread-price", &price, div().flex_shrink_0().child(price.clone())));
-        }
-        let model = self.current_model_label();
-        if !has_usage && model.is_none() {
-            return None;
-        }
-        Some(div().id("header-usage").flex().flex_col().gap_1()
-            .text_color(rgb(theme.fg[1]))
-            .when_some(model.as_ref(), |usage, model| {
-                let selector = format!("thread-info-model-{model}");
-                usage.child(thread_info_value(cx, "thread-model", model,
-                    crate::theme::single_line(model.clone()).debug_selector(move || selector.clone())))
-            })
-            .when(has_usage, |usage| usage.child(row))
+        has_tokens.then(|| div().id("header-usage").flex().flex_col().gap(crate::theme::SP_1)
+            .text_color(rgb(theme.fg[1])).child(row)
             .when(!data.lines.is_empty(), |usage| usage.tooltip(crate::theme::tooltip(data.lines.join("\n")))))
     }
 
@@ -7241,25 +7278,34 @@ impl RootView {
         totals.cost.map(|_| usage_view::amount(totals, false))
     }
 
-    fn render_thread_cost(&self, data: &ThreadHeaderUsage, theme: Theme) -> gpui::Div {
+    fn render_thread_cost(&self, data: &ThreadHeaderUsage, header: &ThreadHeaderData<'_>, theme: Theme) -> gpui::Div {
         let table = data.breakdown.as_ref().filter(|usage| !usage.models.is_empty());
         let today = self.today_usage().and_then(Self::thread_cost_label);
-        div().debug_selector(|| "thread-cost".into()).flex().flex_col().gap_1()
-            .border_t_1().border_color(rgb(theme.line)).pt_2()
-            .when_some(table, |panel, usage| {
-                panel.child(thread_cost_row("モデル", ["入力", "出力", "読込", "書込", "費用"].map(str::to_owned), false))
-                    .children(usage.models.iter().map(|(model, total)| {
-                        thread_cost_row(model.as_deref().unwrap_or_default(), thread_cost_values(total), true)
-                    }))
-                    .child(thread_cost_row("合計", thread_cost_values(&usage.total), true)
-                        .border_t_1().border_color(rgb(theme.line)).pt_1())
+        div().debug_selector(|| "thread-cost".into()).flex().flex_col().gap(crate::theme::SP_1)
+            .when(table.is_some() || today.is_some() || data.turns > 0, |panel| {
+                panel.border_t_1().border_color(rgb(theme.line)).pt(crate::theme::SP_2)
             })
-            .child(div().flex().justify_between().text_color(rgb(theme.fg[1]))
+            .when_some(table, |panel, usage| {
+                let columns = thread_cost_values(&usage.total).map(|value| !value.is_empty());
+                panel.child(thread_cost_row("モデル", ["入力", "出力", "読込", "書込", "費用"].map(str::to_owned), columns, false))
+                    .children(usage.models.iter().map(|(model, total)| {
+                        let id = model.as_deref().unwrap_or_default();
+                        let label = header.agent.as_ref().zip(header.session).map_or_else(|| id.to_owned(), |((provider, _), session)| {
+                            let location = self.live.session_location(session);
+                            header.remote.map_or_else(|| self.models.display_name(provider, &location, id),
+                                |(remote, _)| remote.models.display_name(provider, &location, id)).to_owned()
+                        });
+                        thread_cost_row(&label, thread_cost_values(total), columns, true)
+                    }))
+                    .child(thread_cost_row("合計", thread_cost_values(&usage.total), columns, true)
+                        .border_t_1().border_color(rgb(theme.line)).pt(crate::theme::SP_1))
+            })
+            .when(data.turns > 0, |panel| panel.child(div().flex().justify_between().text_color(rgb(theme.fg[1]))
                 .child(format!("{} ターン", data.turns))
                 .when(table.is_some_and(|usage| usage.total.unpriced && usage.total.cost.is_some()),
-                    |row| row.child("価格判明分")))
+                    |row| row.child("価格判明分"))))
             .when_some(today, |panel, today| panel.child(
-                div().debug_selector(|| "thread-cost-today".into()).child(format!("今日の合計（全スレッド） {today}"))
+                div().debug_selector(|| "thread-cost-today".into()).child(format!("今日 {today}"))
             ))
     }
 
@@ -7548,15 +7594,35 @@ impl RootView {
                 );
             }
             body = body.child(session_list::session_detail_header(session, &self.list.sessions, cx));
-        } else if self.active_login_terminal_ref().is_none() {
-            body = body.child(
-                div().id("empty-guide").flex().flex_1().justify_center().items_center().py(crate::theme::SP_8)
-                    .child(gpui::img(crate::theme::logo()).size(px(48.))),
-            );
+        } else if self.active_login_terminal_ref().is_none() && !self.initial_list_pending()
+            && self.list.sessions.is_empty() && self.remotes.is_empty()
+        {
+            body = body.child(self.empty_conversation(theme, cx));
         }
         body.when(self.active_login_terminal_ref().is_some(), |body| {
             body.child(self.render_login_terminal(cx))
         })
+    }
+
+    fn empty_conversation(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let no_workspaces = self.workspaces.workspaces.is_empty();
+        let (glyph, title, action) = if no_workspaces {
+            (Icon::Folder, "ワークスペースがない", "フォルダを追加")
+        } else {
+            (Icon::MessageSquare, "スレッドがない", "新規スレッド")
+        };
+        crate::ui::empty_page(glyph, title, theme)
+            .child(crate::ui::compact_button("empty-conversation-action", action, ButtonVariant::Primary,
+                false, true, theme)
+                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                    if no_workspaces {
+                        root.edit_workspace(None);
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    } else {
+                        root.activate_from_button("thread.new", window, cx);
+                    }
+                })))
     }
 
     fn close_provider_terminal(&mut self) {
@@ -7628,6 +7694,7 @@ impl RootView {
             _ => None,
         });
         let live = request.map(|request| {
+            let mut options = &[][..];
             let kind = match &request.kind {
                 hisyocode_core::agent::ApprovalKind::Command { command, .. } => {
                     format!("コマンド  {}", approval_command_label(command))
@@ -7640,15 +7707,16 @@ impl RootView {
                         .or_else(|| self.local_approvals().next().map(|(owner, _)| ThreadKey(owner.0.clone())));
                     let index = key.and_then(|key| self.input_answers.get(&(key, request.id.clone()))).map_or(0, BTreeMap::len);
                     if let Some(question) = questions.get(index) {
+                        options = &question.options;
                         let progress = if questions.len() > 1 { format!("{}/{}  ", index + 1, questions.len()) } else { String::new() };
                         format!("{progress}{}  {}", question.header, question.question)
                     } else { prompt.clone() }
                 }
                 hisyocode_core::agent::ApprovalKind::Other { summary } => summary.clone(),
             };
-            (kind, matches!(request.kind, ApprovalKind::UserInput { .. }), count)
+            (kind, options, matches!(request.kind, ApprovalKind::UserInput { .. }), count)
         });
-        let Some((body, is_input, total)) = live else {
+        let Some((body, options, is_input, total)) = live else {
             return div().id("approval-dock-empty").into_any();
         };
         let rest = total.saturating_sub(1);
@@ -7662,10 +7730,10 @@ impl RootView {
             .w_full().min_w_0().flex_shrink_0()
             .px(crate::theme::SP_3)
             .py(crate::theme::SP_3)
-            .rounded(crate::theme::R_MD)
+            .rounded(crate::theme::R_LG)
             .bg(rgb(theme.card))
             .border_1()
-            .border_color(Theme::mix(theme.warn, theme.line, 45))
+            .border_color(rgb(theme.warn))
             .child(
                 div()
                     .flex()
@@ -7673,7 +7741,7 @@ impl RootView {
                     .gap_2()
                     .text_color(rgb(theme.fg[0]))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(crate::theme::dot(theme.warn))
+                    .child(icon(Icon::ShieldAlert, crate::theme::SP_4, theme.warn))
                     .child(if is_input { "質問".to_owned() } else if rest > 0 {
                         format!("承認 · あと {rest} 件")
                     } else { "承認".to_owned() }),
@@ -7688,6 +7756,19 @@ impl RootView {
                     .when_some(full_command, |body, command| body.tooltip(crate::theme::tooltip(command.to_owned())))
                     .child(session_list::stacked_text(&body, theme, None)),
             );
+        if !options.is_empty() {
+            dock = dock.child(div().flex().flex_col().children(options.iter().enumerate().map(|(index, option)| {
+                let label = option.label.clone();
+                crate::ui::menu_row(("question-option", index), None, option.label.clone(), false, true, theme)
+                    .tooltip(crate::theme::tooltip(option.description.clone()))
+                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
+                        root.composer.set_draft(label.clone());
+                        root.focus_composer();
+                        root.ensure_focus(cx).focus(window);
+                        cx.notify();
+                    }))
+            })));
+        }
         let actions = div().flex().flex_wrap().flex_shrink_0().justify_end().gap_1();
         let hermes_choices = self.displaying_hermes().then(|| self.hermes.prompt_choices()).flatten();
         let choice = |name: &str| hermes_choices.is_none_or(|choices| choices.iter().any(|choice| choice == name));
@@ -7712,7 +7793,8 @@ impl RootView {
                 .when(choice("once"), |actions| actions.child(button(cx, "approval-allow",
                     &keys::approval_allow_label(), theme.accent, theme.on_accent, "approval.allow")))
         });
-        dock.into_any()
+        crate::ui::surface_motion("approval-dock-motion", dock,
+            crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT).into_any_element()
     }
 
     fn one_line(text: &str, max: usize) -> String {
@@ -7726,9 +7808,9 @@ impl RootView {
         out
     }
 
-    fn render_composer_notices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer_notices(&self, width: gpui::Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        div().flex().flex_col().min_w_0()
+        crate::ui::animated_height("composer-notice-height", width, div().flex().flex_col().min_w_0()
             .when_some(self.sidebar.visible_toast(), |parent, toast| {
                 let revision = toast.revision;
                 let body = crate::ui::toast("undo-toast", theme)
@@ -7776,7 +7858,7 @@ impl RootView {
                         .child(summary)
                         .when(has_detail && expanded, |banner| banner.child(crate::ui::error_banner_details(detail, theme))),
                     crate::theme::MOTION_BASE, crate::theme::MOTION_SHIFT))
-            })
+            }), crate::theme::MOTION_BASE)
     }
 
     fn render_context_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8016,7 +8098,7 @@ impl RootView {
             .flex_col()
             .flex_shrink_0()
             .w_full()
-            .max_w(crate::theme::WIDE_W)
+            .max_w(crate::theme::CHAT_W)
             .p_1()
             .gap_0p5()
             .child(list)
@@ -8122,12 +8204,12 @@ fn thread_cost_values(totals: &Totals) -> [String; 5] {
     [input, output, read, write, cost]
 }
 
-fn thread_cost_row(model: &str, values: [String; 5], numeric: bool) -> gpui::Div {
+fn thread_cost_row(model: &str, values: [String; 5], columns: [bool; 5], numeric: bool) -> gpui::Div {
     let selector = format!("thread-cost-row-{model}");
     div().debug_selector(move || selector.clone()).flex().items_center().min_w_0().gap_1()
         .child(crate::theme::single_line(model.to_owned()).flex_1().min_w_0())
-        .children(values.into_iter().zip([34., 34., 34., 34., 60.]).map(|(value, width)| {
-            div().w(px(width)).flex_shrink_0().text_right().whitespace_nowrap()
+        .children(values.into_iter().zip(columns).enumerate().filter(|(_, (_, show))| *show).map(|(index, (value, _))| {
+            div().w(if index == 4 { crate::theme::THREAD_INFO_COST_W } else { crate::theme::SP_8 }).flex_shrink_0().text_right().whitespace_nowrap()
                 .when(numeric, |cell| cell.font_family(crate::theme::font_mono()))
                 .when(!value.is_empty(), |cell| {
                     let selector = format!("thread-cost-value-{value}");
@@ -8518,9 +8600,10 @@ impl Render for RootView {
         let composer_column = || div().flex().flex_col().w(px(content_width)).min_w_0().mx_auto();
         self.resize_project_terminal(window, widths.conversation + widths.panel);
         let file_open = self.file_preview_visible();
-        let terminal_visible = self.project_terminal_open()
+        let terminal_visible = self.project_terminal_drawing(window, cx)
             && (!self.displaying_web_plugin() || file_open);
-        let wide_info = widths.conversation >= THREAD_INFO_WIDE;
+        let wide_info = (widths.conversation - widths.content) * 0.5
+            >= THREAD_INFO_WIDTH + f32::from(crate::theme::SP_4 + crate::theme::SP_2);
         self.thread_info_card_wide = wide_info;
         self.refresh_usage_on_render(window.is_window_active(), cx);
         let sidebar_layout = self.cached_sidebar_layout();
@@ -8740,8 +8823,7 @@ impl Render for RootView {
                     .flatten();
                 let header_data = self.thread_header_data();
                 let show_info = self.show_thread_info_card(header_data.limits.is_some());
-                let float_visible = show_info && (wide_info || self.thread_info_chip_open
-                    || self.fill.prefs.thread_info.expanded);
+                let float_visible = show_info && (wide_info || self.thread_info_chip_open);
                 view.child(
                     div().id("thread-work-area").flex().flex_col().flex_1().min_w_0().min_h_0()
                     .child(div().id("thread-work-row").flex().flex_row().flex_1().min_w_0().min_h_0()
@@ -8773,36 +8855,34 @@ impl Render for RootView {
                                         .when(web_full, |chat| chat.child(self.render_web_plugin_body(cx)))
                                         .when(!file_open && !web_full && detail.is_none()
                                             && self.list.sessions.is_empty() && self.remotes.is_empty(), |chat| {
-                                            chat.child(crate::ui::empty_page(Icon::MessageSquare, "スレッドがない", theme)
-                                                .child(crate::ui::compact_button("empty-new-thread", "新規スレッド",
-                                                    crate::ui::ButtonVariant::Primary, false, true, theme)
-                                                    .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                                                        root.activate_from_button("thread.new", window, cx);
-                                                    }))))
+                                            chat.child(self.empty_conversation(theme, cx))
                                         })
                                         .when_some(detail, |chat, detail| {
                                             chat.child(div().flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden()
                                                 .when(show_info && !wide_info, |area| area.child(
-                                                    div().flex().flex_col().items_end().flex_shrink_0().px_4().pt_2()
-                                                        .child(crate::settings::control_button("thread-info-chip",
-                                                            "スレッド情報", self.thread_info_chip_open, theme)
+                                                    div().flex().flex_col().items_end().flex_shrink_0()
+                                                        .px(crate::theme::SP_4).pt(crate::theme::SP_2)
+                                                        .child(crate::ui::compact_button("thread-info-chip",
+                                                            "スレッド情報", ButtonVariant::Ghost, self.thread_info_chip_open, true, theme)
+                                                            .debug_selector(|| "thread-info-chip".into())
                                                             .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
                                                                 root.thread_info_chip_open = !root.thread_info_chip_open;
                                                                 if !root.thread_info_chip_open {
                                                                     root.project_git.picker = false;
                                                                 }
                                                                 cx.notify();
-                                                            }))),
+                                                            })))
+                                                        .when(float_visible, |chip| chip.child(
+                                                            div().id("floating-thread-info-scroll").debug_selector(|| "floating-thread-info-scroll".into()).max_h(viewport_height * 0.35).overflow_y_scroll()
+                                                                .child(self.render_thread_info_card(&header_data, window,
+                                                                    !self.fill.prefs.thread_info.expanded, cx)))),
                                                 ))
-                                                .child(div().relative().flex().flex_col().flex_1().min_h_0()
-                                                    .child(detail)
-                                                    .when(float_visible, |area| area.child(
-                                                        div().absolute().left_4().right_4().bottom_3()
-                                                            .top(if wide_info { crate::theme::SP_3 } else { crate::theme::SP_2 })
+                                                .child(div().relative().flex().flex_col().flex_1().min_h_0().child(detail)
+                                                    .when(float_visible && wide_info, |transcript| transcript.child(
+                                                        div().absolute().right(crate::theme::SP_4)
+                                                            .bottom(crate::theme::SP_3).top(crate::theme::SP_3)
                                                             .flex().justify_end().items_start()
-                                                            .when(!wide_info, |overlay| overlay.max_h(viewport_height * 0.35))
-                                                            .child(self.render_thread_info_card(&header_data, window,
-                                                                !wide_info && !self.fill.prefs.thread_info.expanded, cx)),
+                                                            .child(self.render_thread_info_card(&header_data, window, false, cx)),
                                                     ))))
                                         })
                                 })
@@ -8813,12 +8893,14 @@ impl Render for RootView {
                                             .when(!self.displaying_hermes(), |dock| dock.child(
                                                 div().id("composer-context").flex().flex_col().flex_shrink_0()
                                                     .max_h(viewport_height * 0.18).overflow_y_scroll()
-                                                    .child(self.render_queue(cx))
+                                                    .child(crate::ui::animated_height("composer-queue-height", px(content_width),
+                                                        self.render_queue(cx), crate::theme::MOTION_BASE))
                                                     .child(self.render_context_chips(cx))
                                                     .child(self.render_fill_panel())
                                                     .when(self.empty_composer(), |context| context.child(self.render_fresh_context(window, cx)))))
-                                            .child(self.render_composer_notices(cx))
-                                            .child(self.render_approval_dock(cx)))
+                                            .child(self.render_composer_notices(px(content_width), cx))
+                                            .child(crate::ui::animated_height("approval-dock-height", px(content_width),
+                                                self.render_approval_dock(cx), crate::theme::MOTION_BASE)))
                                         .when(!file_open, |stack| stack
                                             .children(self.render_turn_progress())
                                             .children(self.render_fresh_launch_status())
@@ -8914,6 +8996,11 @@ impl Render for RootView {
 }
 
 
+fn confirm_is_destructive(command: &str) -> bool {
+    command == "thread.rollback" || ["storage.cleanup", "delete", "remove", "drop", "stop", "purge"]
+        .iter().any(|action| command.contains(action))
+}
+
 impl RootView {
     fn render_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
@@ -8939,22 +9026,17 @@ impl RootView {
                         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
                         .child(
                             div()
-                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_size(crate::theme::TEXT_BASE)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(SharedString::from(pending.title.clone())),
                         )
-                        .child(if pending.command == "storage.cleanup" {
-                            div().id("storage-cleanup-detail").max_h(px(280.)).overflow_y_scroll()
-                                .child(SharedString::from(pending.detail.clone())).into_any_element()
-                        } else {
-                            SharedString::from(pending.detail.clone()).into_any_element()
-                        })
+                        .child(div().id(if pending.command == "storage.cleanup" { "storage-cleanup-detail" } else { "confirm-detail" })
+                            .text_color(rgb(theme.fg[1]))
+                            .when(pending.command == "storage.cleanup", |detail|
+                                detail.max_h(px(280.)).overflow_y_scroll())
+                            .child(SharedString::from(pending.detail.clone())))
                         .child({
-                            let destructive = pending.command.contains("storage.cleanup")
-                                || pending.command.contains("delete")
-                                || pending.command.contains("remove")
-                                || pending.command.contains("drop")
-                                || pending.command.contains("stop")
-                                || pending.command.contains("purge");
+                            let destructive = confirm_is_destructive(&pending.command);
                             let yes_variant = if destructive {
                                 crate::ui::ButtonVariant::Danger
                             } else {
@@ -8989,7 +9071,11 @@ impl RootView {
                                         theme,
                                     )
                                     .debug_selector(|| "confirm-yes".into())
-                                    .child(SharedString::from(if pending.command == "action.trust" { "許可する" } else { "実行" }))
+                                    .child(match pending.command.as_str() {
+                                        "action.trust" => "許可する",
+                                        "thread.rollback" => "巻き戻す",
+                                        _ => "実行",
+                                    })
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         let _ = this.dispatch("confirm");
                                         cx.notify();
@@ -9394,10 +9480,10 @@ mod tests {
             ("差分", false),
             ("ターンの差分", true),
             ("ブランチを比較", true),
-            ("レビュー案内", true),
+            ("レビュー", true),
         ];
         let settings_labels = [("一般", false), ("キー", true)];
-        let palette_labels = [("レビュー案内を見る", true)];
+        let palette_labels = [("レビューを開く", true)];
         cx.update(|app| app.set_global(Labels(
             diff_labels.iter().chain(&settings_labels).chain(&palette_labels)
                 .map(|(label, _)| (SharedString::from(*label), None)).collect(),
@@ -9609,7 +9695,7 @@ mod tests {
         draw(cx);
         let card = cx.debug_bounds("context-gauge-hover").unwrap();
         for label in ["コンテキスト 23450 / 100000 トークン (23.4%)", "自動圧縮 80000 トークン",
-            "入力 12,000・出力 320", "5 時間 残り 68%", "週間 残り 90%（リセット あと 7 日）",
+            "入力 12,000 · 出力 320", "5 時間 残り 68%", "週間 残り 90%（リセット あと 7 日）",
             "スレッドの費用 $0.44"] {
             let bounds = cx.debug_bounds(label).unwrap_or_else(|| panic!("missing row: {label}"));
             assert!(card.contains(&bounds.center()), "{label}");
@@ -9836,7 +9922,7 @@ mod tests {
                         };
                         assert!((detail.right() - main_right).abs() <= px(1.), "{state:?}");
                         if card_visible {
-                            let selector = if detail.size.width < px(THREAD_INFO_WIDE) {
+                            let selector = if detail.size.width < crate::theme::CHAT_W + (px(THREAD_INFO_WIDTH) + crate::theme::SP_4 + crate::theme::SP_2) * 2. {
                                 "thread-info-pill"
                             } else {
                                 "thread-info-float-card"
@@ -9864,7 +9950,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn floating_thread_info_overlays_transcript_and_persists_switches(cx: &mut gpui::TestAppContext) {
+    fn floating_thread_info_uses_the_gutter_and_persists_switches(cx: &mut gpui::TestAppContext) {
         let home = temp_home("thread-info");
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut row = session("float-card", "会話", TurnStatus::Completed);
@@ -9884,13 +9970,13 @@ mod tests {
             cx.simulate_click(point, gpui::Modifiers::default());
             draw(cx);
         };
-        cx.simulate_resize(size(px(1380.), px(650.)));
+        cx.simulate_resize(size(px(1800.), px(650.)));
         draw(cx);
         let card = cx.debug_bounds("thread-info-float-card").unwrap();
         let detail = cx.debug_bounds("detail").unwrap();
         assert!(cx.debug_bounds("thread-info-identity").is_some());
         assert!(cx.debug_bounds("chip-cwd-project").is_some());
-        assert!(cx.debug_bounds("transcript-rows").unwrap().right() > card.left());
+        assert!(cx.debug_bounds("transcript-rows").unwrap().right() <= card.left());
         assert!(card.right() <= detail.right());
         assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
         click(cx, "thread-info-collapse");
@@ -10077,11 +10163,11 @@ mod tests {
         let card = cx.debug_bounds("thread-info-float-card").unwrap();
         let branch = cx.debug_bounds("chip-branch-feature/header").unwrap();
         assert!(card.contains(&branch.center()));
-        assert!(card.contains(&cx.debug_bounds("thread-info-model-test-model").unwrap().center()));
+        assert!(card.contains(&cx.debug_bounds("thread-cost-row-test-model").unwrap().center()));
         assert!(cx.debug_bounds("context-usage-bar").is_some());
         assert!(cx.debug_bounds("chip-cwd-header-project").is_some());
-        assert!(card.top() >= cx.debug_bounds("detail").unwrap().top());
-        assert_eq!(cx.debug_bounds("detail").unwrap().top(), chip.bottom());
+        assert!(card.top() >= chip.bottom());
+        assert!(cx.debug_bounds("floating-thread-info-scroll").unwrap().bottom() <= cx.debug_bounds("detail").unwrap().top());
         cx.simulate_click(branch.center(), gpui::Modifiers::default());
         draw(cx);
         view.read_with(cx, |root, _| {
@@ -10310,7 +10396,7 @@ mod tests {
             assert_eq!(view.read_with(cx, |root, _| root.detail_list_key.is_some()), virtualized);
             let bubble = cx.debug_bounds("user-message-bubble").unwrap();
             let prose = cx.debug_bounds("transcript-prose-line").unwrap();
-            let line_height = crate::theme::TEXT_BASE.to_pixels(crate::theme::text_rem_size(TextSize::Standard)) * 1.55;
+            let line_height = crate::theme::TEXT_BASE.to_pixels(crate::theme::text_rem_size(TextSize::Standard)) * 1.6;
             let text_bottom = prose.bottom().max(prose.top() + line_height * lines);
             assert!(prose.top() >= bubble.top()
                 && text_bottom <= bubble.bottom() - crate::theme::SP_2 + px(0.5),
@@ -10321,7 +10407,7 @@ mod tests {
         };
         let narrow = draw_bubble(cx, 720., 2.);
         let wide = draw_bubble(cx, 1200., 1.);
-        assert!(wide.size.width < cx.debug_bounds("transcript-rows").unwrap().size.width * 0.88);
+        assert!(wide.size.width < cx.debug_bounds("transcript-rows").unwrap().size.width * 0.8);
         assert!(narrow.size.width < wide.size.width);
         assert_eq!(draw_bubble(cx, 720., 2.).size, narrow.size);
     }
@@ -12178,7 +12264,7 @@ mod tests {
         cx.simulate_mouse_move(new, None, gpui::Modifiers::default());
         draw(cx);
         click(cx, "thread.delete-codex/new");
-        assert!(cx.debug_bounds("section-count-archive-0").is_some());
+        assert!(cx.debug_bounds("section-count-archive-0").is_none());
         assert!(view.read_with(cx, |root, _| !root.visible_sidebar_keys().contains(&archive_rows[0])));
 
         let mut restarted = RootView::with_sessions(Vec::new());
@@ -12713,7 +12799,9 @@ mod tests {
                 requested_at: None,
                 call_id: index.to_string(),
             }).collect();
+            let key = ThreadKey::of(&row);
             let mut root = RootView::with_sessions(vec![row]);
+            root.sidebar.store.pin(key, 1);
             root.fill.sidebar.width = 180;
             root
         });

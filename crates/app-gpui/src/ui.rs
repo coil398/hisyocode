@@ -491,12 +491,13 @@ pub fn trigger_popover(
         let below = (viewport.height - anchor.bottom() - gap - margin).max(px(0.));
         let available = above.max(below);
         let height = max_height.map_or(available, |limit| limit.min(available));
-        let shift = Rc::new(Cell::new(theme::MOTION_SHIFT));
+        let shift = Rc::new(Cell::new(point(px(0.), theme::MOTION_SHIFT)));
         let mut panel = SurfaceMotion {
             id: "trigger-surface".into(),
             child: surface.max_w(width).max_h(height).into_any_element(),
             duration: theme::MOTION_POP,
             shift: shift.clone(),
+            started: None,
         }.into_any_element();
         let measured = panel.layout_as_root(
             size(AvailableSpace::Definite(width), AvailableSpace::MaxContent), window, cx,
@@ -515,7 +516,7 @@ pub fn trigger_popover(
             Corner::BottomLeft | Corner::TopLeft => anchor.left(),
         };
         let x = x.min(viewport.width - margin - measured.width).max(margin);
-        shift.set(if prefer_above == use_preferred { theme::MOTION_SHIFT } else { -theme::MOTION_SHIFT });
+        shift.set(point(px(0.), if prefer_above == use_preferred { theme::MOTION_SHIFT } else { -theme::MOTION_SHIFT }));
         window.defer_draw(panel, point(x, y), theme::Z_POPOVER);
     }, |_, (), _, _| {}).absolute().inset_0()
 }
@@ -950,17 +951,111 @@ fn can_animate(bounds: Bounds<Pixels>, window: &Window, cx: &App) -> bool {
     !theme::reduce_motion(cx) && bounds.intersects(&window.content_mask().bounds)
 }
 
+pub(crate) fn animated_height(
+    id: &'static str, width: Pixels, child: impl IntoElement, duration: Duration,
+) -> impl IntoElement {
+    AnimatedHeight { id: id.into(), width, child: child.into_any_element(), duration }
+}
+
+struct AnimatedHeight {
+    id: ElementId,
+    width: Pixels,
+    child: AnyElement,
+    duration: Duration,
+}
+
+impl IntoElement for AnimatedHeight {
+    type Element = Self;
+    fn into_element(self) -> Self { self }
+}
+
+impl Element for AnimatedHeight {
+    type RequestLayoutState = Option<(Pixels, bool)>;
+    type PrepaintState = Option<gpui::ContentMask<Pixels>>;
+
+    fn id(&self) -> Option<ElementId> { Some(self.id.clone()) }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self, id: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        if theme::reduce_motion(cx) || !window.is_window_active() {
+            return (self.child.request_layout(window, cx), None);
+        }
+
+        // Measure the content at its final width. Only the outside box changes height.
+        let available = gpui::size(gpui::AvailableSpace::Definite(self.width), gpui::AvailableSpace::MinContent);
+        let natural = self.child.layout_as_root(available, window, cx);
+        let now = cx.background_executor().now();
+        let (height, moving) = window.with_element_state(id.unwrap(), |state: Option<Tween<Pixels>>, _| {
+            let mut tween = state.unwrap_or(Tween { from: natural.height, to: natural.height, start: now });
+            let shrinking = natural.height < tween.from || natural.height < tween.to;
+            let (duration, easing) = if shrinking {
+                (theme::MOTION_FAST, theme::ease_exit as fn(f32) -> f32)
+            } else {
+                (self.duration, theme::ease_out as fn(f32) -> f32)
+            };
+            let value = tween.retarget(natural.height, now, duration, easing, true,
+                |from, to, t| from + (to - from) * t);
+            (value, tween)
+        });
+        let mut style = gpui::Style::default();
+        style.size = gpui::size(self.width.into(), height.into());
+        style.flex_shrink = 0.;
+        (window.request_layout(style, None, cx), Some((natural.height, moving)))
+    }
+
+    fn prepaint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, state: &mut Self::RequestLayoutState, window: &mut Window, cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some((natural, moving)) = *state else {
+            self.child.prepaint(window, cx);
+            return None;
+        };
+        let mask = moving.then_some(gpui::ContentMask { bounds });
+        if moving && Bounds::new(bounds.origin, gpui::size(bounds.size.width, natural.max(bounds.size.height)))
+            .intersects(&window.content_mask().bounds)
+        {
+            window.request_animation_frame();
+        }
+        window.with_content_mask(mask.clone(), |window| self.child.prepaint_at(bounds.origin, window, cx));
+        mask
+    }
+
+    fn paint(
+        &mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>, _: &mut Self::RequestLayoutState, mask: &mut Self::PrepaintState, window: &mut Window, cx: &mut App,
+    ) {
+        window.with_content_mask(mask.clone(), |window| self.child.paint(window, cx));
+    }
+}
+
 pub fn surface_motion(
     id: impl Into<ElementId>, child: impl IntoElement, duration: Duration, shift: Pixels,
 ) -> impl IntoElement {
-    SurfaceMotion { id: id.into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(shift)) }
+    offset_surface_motion(id, child, duration, gpui::point(px(0.), shift))
+}
+
+pub(crate) fn offset_surface_motion(
+    id: impl Into<ElementId>, child: impl IntoElement, duration: Duration, shift: gpui::Point<Pixels>,
+) -> impl IntoElement {
+    SurfaceMotion { id: id.into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(shift)), started: None }
+}
+
+pub(crate) fn timed_appearance(
+    child: impl IntoElement, started: std::time::Instant, duration: Duration, shift: Pixels,
+) -> impl IntoElement {
+    SurfaceMotion { id: "appearance".into(), child: child.into_any_element(), duration, shift: Rc::new(Cell::new(gpui::point(px(0.), shift))), started: Some(started) }
 }
 
 struct SurfaceMotion {
     id: ElementId,
     child: AnyElement,
     duration: Duration,
-    shift: Rc<Cell<Pixels>>,
+    shift: Rc<Cell<gpui::Point<Pixels>>>,
+    started: Option<std::time::Instant>,
 }
 
 impl IntoElement for SurfaceMotion {
@@ -996,12 +1091,21 @@ impl Element for SurfaceMotion {
         _: Bounds<Pixels>, _: &mut (), visible: &mut bool, window: &mut Window, cx: &mut App,
     ) {
         if *visible && !theme::reduce_motion(cx) {
-            window.paint_fading_surface(id.unwrap(), cx.background_executor().now(),
-                self.duration, theme::MOTION_FAST, theme::ease_out, theme::ease_exit, self.shift.get(),
-                |window| self.child.paint(window, cx));
-        } else {
-            self.child.paint(window, cx);
+            let now = cx.background_executor().now();
+            if let Some(started) = self.started {
+                if window.is_window_active() && now.saturating_duration_since(started) < self.duration {
+                    let timing = gpui::PaintTiming { started, duration: self.duration, easing: theme::ease_out };
+                    window.paint_with_transition(timing, gpui::PaintTransition::Appear(self.shift.get()),
+                        |window| self.child.paint(window, cx));
+                    return;
+                }
+            } else {
+                window.paint_fading_surface(id.unwrap(), now, self.duration, theme::MOTION_FAST,
+                    theme::ease_out, theme::ease_exit, self.shift.get(), |window| self.child.paint(window, cx));
+                return;
+            }
         }
+        self.child.paint(window, cx);
     }
 }
 

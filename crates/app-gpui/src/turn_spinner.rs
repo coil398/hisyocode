@@ -37,6 +37,7 @@ type ShimmerSlots = Rc<RefCell<HashMap<String, Rc<RefCell<Option<ShimmerPlacemen
 pub(super) struct TurnSpinner {
     placement: Rc<Cell<Option<Placement>>>,
     shimmers: ShimmerSlots,
+    sidebar_shimmers: ShimmerSlots,
     sidebar_pulses: Rc<RefCell<Vec<Placement>>>,
 }
 
@@ -44,7 +45,8 @@ impl Default for TurnSpinner {
     fn default() -> Self {
         Self {
             placement: Rc::new(Cell::new(None)),
-            shimmers: Rc::new(RefCell::new(HashMap::new())),
+            shimmers: Rc::default(),
+            sidebar_shimmers: Rc::default(),
             sidebar_pulses: Rc::default(),
         }
     }
@@ -58,6 +60,7 @@ impl TurnSpinner {
 
     pub(super) fn clear_sidebar_pulses(&self) {
         self.sidebar_pulses.borrow_mut().clear();
+        self.sidebar_shimmers.borrow_mut().clear();
     }
 
     pub(super) fn pulse_dot(&self, color: u32) -> impl IntoElement {
@@ -84,15 +87,22 @@ impl TurnSpinner {
     }
 
     pub(super) fn shimmer_text(
-        &self,
-        id: impl Into<String>,
-        text: impl Into<gpui::SharedString>,
-        base: u32,
-        highlight: u32,
+        &self, id: impl Into<String>, text: impl Into<gpui::SharedString>, base: u32, highlight: u32,
+    ) -> gpui::Div {
+        Self::shimmer_slot(&self.shimmers, id, text, base, highlight)
+    }
+
+    pub(super) fn sidebar_shimmer(
+        &self, id: impl Into<String>, text: impl Into<gpui::SharedString>, base: u32, highlight: u32,
+    ) -> gpui::Div {
+        Self::shimmer_slot(&self.sidebar_shimmers, id, text, base, highlight)
+    }
+
+    fn shimmer_slot(
+        slots: &ShimmerSlots, id: impl Into<String>, text: impl Into<gpui::SharedString>, base: u32, highlight: u32,
     ) -> gpui::Div {
         let id = id.into();
         let text = text.into();
-        let slots = self.shimmers.clone();
         let placement = {
             let mut slots = slots.borrow_mut();
             slots.entry(id.clone())
@@ -248,6 +258,7 @@ impl Render for TurnSpinnerWindow {
         let placement = self.spinner.placement.clone();
         let shimmers = self.spinner.shimmers.clone();
         let pulses = self.spinner.sidebar_pulses.clone();
+        let sidebar_shimmers = self.spinner.sidebar_shimmers.clone();
         let show_pulses = !self.root.read(cx).settings.open && !self.root.read(cx).sidebar.collapsed;
         let durations = self.durations.clone();
         let handle = cx.weak_entity();
@@ -281,6 +292,7 @@ impl Render for TurnSpinnerWindow {
                     let _ = handle.update(cx, |_, cx| cx.notify());
                 });
                 paint_shimmers(&shimmers, window, cx, shimmer_allowed && animate);
+                paint_shimmers(&sidebar_shimmers, window, cx, show_pulses && shimmer_allowed && animate);
                 let pulses = pulses.borrow();
                 if show_pulses && !pulses.is_empty() {
                     let opacity = if animate && shimmer_allowed {

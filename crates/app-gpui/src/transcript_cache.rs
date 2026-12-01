@@ -67,6 +67,7 @@ pub(crate) struct MarkdownCache {
     scheduled: bool,
     busy: bool,
     mono: OnceCell<SharedString>,
+    pub(crate) copied_code: Option<(crate::root::TextRegion, usize, std::time::Instant)>,
 }
 
 impl MarkdownCache {

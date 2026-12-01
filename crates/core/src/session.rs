@@ -167,6 +167,18 @@ pub enum TurnStatus {
     Unknown,
 }
 
+pub fn thread_status_label(status: &str) -> &'static str {
+    match status {
+        "starting" => "起動中",
+        "running" => "実行中",
+        "waitingApproval" | "attention" => "要対応",
+        "completed" => "完了",
+        "failed" => "失敗",
+        "interrupted" | "exited" => "停止",
+        _ => "",
+    }
+}
+
 impl TurnStatus {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Running | Self::WaitingApproval)
@@ -297,7 +309,7 @@ pub enum ApprovalKind {
 }
 
 /// 送信と設定側。ログからは読まない。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PermissionMode {
     Supervised,
     AutoEdits,

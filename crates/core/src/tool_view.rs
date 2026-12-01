@@ -241,6 +241,34 @@ pub fn tool_activity(turn: &Turn, index: usize) -> Option<Activity> {
     Some(Activity::new(operation, &target, running))
 }
 
+/// Short summaries for the transcript. The raw command is available when the row is opened.
+pub fn work_log_activity(turn: &Turn, index: usize, cwd: Option<&std::path::Path>) -> Option<Activity> {
+    let activity = tool_activity(turn, index)?;
+    let running = is_running(turn, index);
+    if activity.monospace {
+        let mut words = activity.text.split_whitespace();
+        let operation = match (words.next(), words.next()) {
+            (Some("git"), Some("status" | "diff" | "log" | "show")) => "Git の状態を確認",
+            (Some("cargo" | "npm" | "go" | "pnpm" | "yarn"), Some("test"))
+            | (Some("pytest" | "vitest"), _) => "テストを実行",
+            _ => "コマンドを実行",
+        };
+        let text = if running { format!("{operation}中") } else { operation.to_owned() };
+        return Some(Activity { text, monospace: false });
+    }
+    if let TurnItem::FileChange { path, .. } = &turn.items[index] {
+        if let Some(relative) = cwd.and_then(|cwd| path.strip_prefix(cwd).ok())
+            .or_else(|| (!path.is_absolute()).then_some(path.as_path()))
+        {
+            let file = file_name(&path.to_string_lossy()).to_owned();
+            let text = activity.text.replacen(&truncate_text(&file, 48),
+                &truncate_text(&relative.to_string_lossy(), 48), 1);
+            return Some(Activity { text, monospace: false });
+        }
+    }
+    Some(activity)
+}
+
 pub fn tool_arguments(turn: &Turn, index: usize) -> Option<String> {
     if let Some(args) = turn.tool_updates.get(&index).and_then(|update| update.arguments.as_deref()) {
         return Some(pretty_arguments(args));

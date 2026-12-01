@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
@@ -59,6 +60,7 @@ struct Fullscreen {
 struct Panel {
     open: bool,
     motion_revision: u64,
+    closed_at: Option<Instant>,
     prefs: PanelPrefs,
     tabs: Vec<Tab>,
     active: usize,
@@ -100,6 +102,7 @@ impl Panel {
         });
         self.active = self.tabs.len() - 1;
         self.open = true;
+        self.closed_at = None;
     }
 
     fn remove(&mut self, index: usize) -> Tab {
@@ -406,12 +409,15 @@ impl RootView {
         let panel = self.project_terminals.projects.entry(project.key()).or_default();
         if panel.open {
             panel.open = false;
+            panel.closed_at = Some(Instant::now());
+            panel.motion_revision = panel.motion_revision.wrapping_add(1);
             self.focus_composer();
         } else {
             if panel.tabs.is_empty() {
                 self.spawn_shell_tab(Some(project))?;
             } else {
                 panel.open = true;
+                panel.closed_at = None;
                 panel.motion_revision = panel.motion_revision.wrapping_add(1);
             }
             self.focus = Focus::Terminal;
@@ -763,12 +769,25 @@ impl RootView {
         }
     }
 
+    fn closing_project_terminal(&self) -> Option<(&Panel, &Tab)> {
+        let key = self.terminal_project().ok()?.key();
+        let panel = self.project_terminals.projects.get(&key)?;
+        (!panel.open && panel.closed_at.is_some_and(|closed| closed.elapsed() < crate::theme::MOTION_FAST))
+            .then(|| panel.tabs.get(panel.active).map(|tab| (panel, tab))).flatten()
+    }
+
+    pub(super) fn project_terminal_drawing(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.project_terminal_open() || window.is_window_active() && !crate::theme::reduce_motion(cx)
+            && self.closing_project_terminal().is_some()
+    }
+
     pub(super) fn render_project_terminal(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some((panel, tab)) = self.visible_project_terminal() else {
+        let visible = self.visible_project_terminal();
+        let Some((panel, tab)) = visible.or_else(|| self.closing_project_terminal()) else {
             return div().into_any_element();
         };
         let theme = Theme::current();
@@ -781,6 +800,7 @@ impl RootView {
         let height = panel.prefs.height.clamp(MIN_HEIGHT, max_height(window));
         let drawer_height = px(height);
         let motion_revision = panel.motion_revision;
+        let closing = visible.is_none();
 
         let body = div()
             .id("project-terminal")
@@ -950,18 +970,23 @@ impl RootView {
                 .overflow_hidden()
                 .when(fullscreen, |mask| mask.flex_1().min_w_0())
                 .when(!fullscreen, |mask| mask.w(drawer_width))
-                .h(if fullscreen { drawer_height } else { px(0.) })
+                .h(if fullscreen || closing { drawer_height } else { px(0.) })
                 .mt(if fullscreen { viewport_height - drawer_height } else { px(0.) })
                 .child(body)
-                .with_animation(("project-terminal-drawer", motion_revision), Animation::new(crate::theme::MOTION_BASE)
-                .with_easing(crate::theme::ease_out), move |body, progress| {
-                    let height = if fullscreen {
+                .when(closing, |mask| mask.child(div().absolute().inset_0().occlude()))
+                .with_animation(("project-terminal-drawer", motion_revision),
+                    Animation::new(if closing { crate::theme::MOTION_FAST } else { crate::theme::MOTION_BASE })
+                        .with_easing(if closing { crate::theme::ease_exit } else { crate::theme::ease_out }),
+                    move |body, progress| {
+                    let height = if closing {
+                        drawer_height * (1. - progress)
+                    } else if fullscreen {
                         drawer_height + (viewport_height - drawer_height) * progress
                     } else {
                         drawer_height * progress
                     };
                     let offset = if fullscreen { viewport_height * (1. - progress) } else { px(0.) };
-                    body.mt(offset).h(height).opacity(progress)
+                    body.mt(offset).h(height).opacity(if closing { 1. - progress } else { progress })
                 }).into_any_element()
         }
     }

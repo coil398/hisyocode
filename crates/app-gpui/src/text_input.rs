@@ -713,6 +713,8 @@ pub(crate) struct SelectableText {
 }
 
 impl SelectableText {
+    pub(crate) fn region(&self) -> &TextRegion { &self.region }
+
     pub(crate) fn new(region: TextRegion, text: Arc<str>, markdown: Option<Arc<str>>, cx: &Context<RootView>) -> Self {
         Self {
             region,

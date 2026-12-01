@@ -383,7 +383,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("git.compare", "ブランチを比較"),
         ("file.markSeen", "ファイルを既読にする"),
         ("file.unmarkSeen", "既読を外す"),
-        ("review.guide", "レビュー案内を見る"),
+        ("review.guide", "レビューを開く"),
         ("provider.login", "プロバイダーへログイン"),
         ("instance.list", "インスタンス一覧"),
         ("instance.upsert", "インスタンスを保存"),

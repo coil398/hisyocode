@@ -956,7 +956,7 @@ impl LivePanel {
                     rows.sort_by_key(|(status, _)| status.priority());
                     rows.into_iter().map(|(status, thread)| {
                         div().flex().items_center().gap_2()
-                            .child(format!("{} · {}", provider_label(&thread.provider.0), location_label(&thread.location)))
+                            .child(crate::session_list::join_meta([provider_label(&thread.provider.0), &location_label(&thread.location)]))
                             .child(crate::session_list::status_badge(status, theme))
                     })
                 },
