@@ -913,6 +913,7 @@ fn render_attachments(
         if *is_image {
             if let Some(file_path) = resolved.clone() {
                 let thumb = div()
+                    .image_cache(crate::ui::file_image_cache(&file_path))
                     .id(SharedString::from(format!("transcript-attachment-{turn}-{item_index}-{index}")))
                     .debug_selector(|| "transcript-attachment-thumb".into())
                     .flex_shrink_0()

@@ -1026,7 +1026,8 @@ impl RootView {
             let id = if row.git { "git-artifact" } else { "thread-artifact" };
             let mut item = artifact_row((id, row.index), row.label.clone(), row.detail.clone(), row.kind, theme)
                 .when_some(row.thumb.clone(), |row, path| {
-                    row.child(img(path).w_full().h(px(96.)).object_fit(gpui::ObjectFit::Contain))
+                    row.child(div().image_cache(crate::ui::file_image_cache(&path)).w_full().h(px(96.))
+                        .child(img(path).size_full().object_fit(gpui::ObjectFit::Contain)))
                 });
             if let Some(path) = row.path.clone() {
                 let git = row.git;

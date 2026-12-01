@@ -11,6 +11,11 @@ use crate::theme::{
     self, CONTROL_H, CONTROL_SM_H, R_LG, R_MD, R_SM, R_XS, TEXT_MICRO, TEXT_SM, TEXT_XS, Theme,
 };
 
+/// Keep decoded file images for the lifetime of their element and file path.
+pub(crate) fn file_image_cache(path: &std::path::Path) -> gpui::RetainAllImageCacheProvider {
+    gpui::retain_all(std::sync::Arc::<std::path::Path>::from(path))
+}
+
 /// ボタンの役割。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {

@@ -444,10 +444,12 @@ impl Composer {
                     .children(self.attachments.iter().enumerate().map(|(index, item)| {
                         let path = item.path.clone();
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                        div().id(("composer-attachment", index)).flex().items_center().gap_1()
+                        let image = is_image(&path);
+                        div().when(image, |chip| chip.image_cache(crate::ui::file_image_cache(&path)))
+                            .id(("composer-attachment", index)).flex().items_center().gap_1()
                             .h(px(36.)).max_w(px(200.)).px_1().rounded(crate::theme::R_SM)
                             .bg(rgb(theme.bg[2])).text_size(crate::theme::TEXT_MICRO)
-                            .when(is_image(&path), |chip| chip.child(
+                            .when(image, |chip| chip.child(
                                 gpui::img(path.clone()).size(px(28.)).flex_shrink_0()
                                     .object_fit(gpui::ObjectFit::Contain)))
                             .child(crate::theme::single_line(name))

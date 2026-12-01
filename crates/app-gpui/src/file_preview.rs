@@ -487,9 +487,10 @@ impl RootView {
         let preview_name = path_selection.with_context_menu(preview_name, None);
         let selection = SelectableText::new(TextRegion::File(file_id), text.clone(), None, cx);
         let content = match file.kind {
-            Kind::Image => img(file.path.clone())
+            Kind::Image => div()
+                .image_cache(crate::ui::file_image_cache(&file.path))
                 .size_full()
-                .object_fit(ObjectFit::Contain)
+                .child(img(file.path.clone()).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element(),
             Kind::Pdf => div().p_4().child(file.text.clone()).into_any_element(),
             Kind::Html | Kind::Text if is_prose(file) => {
