@@ -2982,7 +2982,11 @@ mod tests {
             vec![model("gpt-6", "GPT 6", true)],
         );
         root.handle_key("ctrl-n").unwrap();
-        assert_eq!(root.handle_key("enter"), Err("空".into()));
+        // 空の入力欄で Enter を押しても、エラーを出さずに何もしない。
+        assert_eq!(root.handle_key("enter"), Ok(()));
+        assert_eq!(root.handle_key("ctrl-shift-enter"), Ok(()));
+        assert!(root.last_error.is_none());
+        assert!(root.new_thread.open);
         let folder = std::env::temp_dir();
         root.open_folder_picker();
         root.select_browser_folder(folder.to_str().unwrap().to_owned());

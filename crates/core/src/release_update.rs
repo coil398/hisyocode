@@ -11,7 +11,17 @@ use sha2::{Digest, Sha256};
 
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const LATEST: &str = "https://api.github.com/repos/coil398/hisyocode/releases/latest";
-pub const UNSUPPORTED: &str = "この OS の配布版はまだない";
+#[cfg(target_os = "macos")]
+pub const UNSUPPORTED: &str = "macOS はアプリ内で更新できません";
+#[cfg(not(target_os = "macos"))]
+pub const UNSUPPORTED: &str = "この環境はアプリ内で更新できません";
+/// 古い配布は `.txt` 付き、新しい配布は拡張子なしで公開している。
+const SUMS: [&str; 2] = ["SHA256SUMS", "SHA256SUMS.txt"];
+
+/// 配布版を入れ替えられる OS と CPU か。
+pub fn supported() -> bool {
+    Platform::current().is_some()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
@@ -67,6 +77,12 @@ impl Release {
             .find(|asset| asset.name == name)
             .map(|asset| asset.browser_download_url.as_str())
             .ok_or_else(|| format!("配布ファイルが見つからない（{name}）"))
+    }
+
+    fn sums_url(&self) -> Result<&str, String> {
+        SUMS.iter()
+            .find_map(|name| self.asset_url(name).ok())
+            .ok_or_else(|| format!("配布ファイルが見つからない（{}）", SUMS[0]))
     }
 }
 
@@ -133,7 +149,7 @@ pub fn check() -> Result<Option<Release>, String> {
     );
     if available {
         release.asset_url(platform.asset())?;
-        release.asset_url("SHA256SUMS.txt")?;
+        release.sums_url()?;
     }
     Ok(available.then_some(release))
 }
@@ -169,7 +185,7 @@ pub fn install(release: &Release, mut progress: impl FnMut(Progress)) -> Result<
     let started = Instant::now();
     progress(Progress::Downloading);
     let bytes = get(&client, release.asset_url(platform.asset())?)?;
-    let sums = get(&client, release.asset_url("SHA256SUMS.txt")?)?;
+    let sums = get(&client, release.sums_url()?)?;
     let sums = std::str::from_utf8(&sums).map_err(|e| e.to_string())?;
     let result = apply(platform, &exe, bytes, sums, progress, restart);
     crate::dlog::kv(
@@ -456,6 +472,19 @@ pub fn cleanup_backups() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums_are_found_with_or_without_the_txt_extension() {
+        let release = |name: &str| Release {
+            tag_name: "v1.0.0".into(),
+            html_url: String::new(),
+            assets: vec![Asset { name: name.into(), browser_download_url: format!("https://example.com/{name}") }],
+        };
+        for name in SUMS {
+            assert_eq!(release(name).sums_url().unwrap(), format!("https://example.com/{name}"));
+        }
+        assert!(release("other").sums_url().is_err());
+    }
 
     #[test]
     fn compares_release_versions() {

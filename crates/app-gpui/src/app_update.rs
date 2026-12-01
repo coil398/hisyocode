@@ -37,6 +37,16 @@ pub(super) struct AppUpdate {
     installed_source: bool,
 }
 
+/// 開発ビルドはソースから更新する。macOS はこの経路を使わない。
+fn source_update_possible() -> bool {
+    !cfg!(target_os = "macos") && release_update::development()
+}
+
+/// アプリ内で配布版かソースのどちらかに更新できるか。
+fn updatable() -> bool {
+    release_update::supported() || source_update_possible()
+}
+
 impl RootView {
     pub(crate) fn request_app_update(&mut self, install: bool) -> Result<(), String> {
         if self.app_update.busy {
@@ -66,6 +76,7 @@ impl RootView {
         let install = match state.requested.take() {
             Some(install) => install,
             None if self.desktop_services
+                && updatable()
                 && state
                     .checked
                     .is_none_or(|at| at.elapsed() >= release_update::INTERVAL) =>
@@ -99,7 +110,7 @@ impl RootView {
                             Some(Available::Source(_)) => update::install().map(|_| None),
                             None => Err("更新なし".into()),
                         }
-                    } else if !cfg!(target_os = "macos") && release_update::development() {
+                    } else if source_update_possible() {
                         update::check()
                             .map(|source| source.available.then_some(Available::Source(source)))
                     } else {
@@ -171,7 +182,9 @@ impl RootView {
             Some(Available::Release(release)) => Some(release.html_url.clone()),
             _ => None,
         };
-        let status = state.progress.or(if state.error.is_some() {
+        let status = state.progress.or(if !updatable() {
+            Some(release_update::UNSUPPORTED)
+        } else if state.error.is_some() {
             Some("確認できない")
         } else if state.available.is_some() {
             None
@@ -223,7 +236,7 @@ impl RootView {
                     },
                 ))
             })
-            .when(state.available.is_none(), |row| {
+            .when(state.available.is_none() && updatable(), |row| {
                 row.child(
                     crate::ui::compact_button(
                         "update-check",

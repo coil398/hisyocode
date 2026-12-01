@@ -2383,9 +2383,17 @@ impl RootView {
         Ok(())
     }
 
+    fn composer_has_prompt(&self) -> bool {
+        !self.composer.draft.trim().is_empty() || !self.composer.attachments.is_empty()
+    }
+
     fn send_composer(&mut self) -> Result<(), String> {
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
+        }
+        // 空の入力欄では送るものがないので、エラーも出さずに何もしない。
+        if !self.composer_has_prompt() {
+            return Ok(());
         }
         if self.empty_composer() {
             self.composer.message()?;
@@ -2412,6 +2420,10 @@ impl RootView {
     fn send_and_new(&mut self) -> Result<(), String> {
         if self.queue_editing.is_some() {
             return self.queue_apply_edit();
+        }
+        // 空の入力欄では送るものがないので、エラーも出さずに何もしない。
+        if !self.composer_has_prompt() {
+            return Ok(());
         }
         if self.empty_composer() {
             self.composer.message()?;
