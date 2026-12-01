@@ -75,6 +75,9 @@ cat > "$contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# リンカーの署名は実行ファイル単体だけなので、Info.plist と同梱物ごと封をする。
+codesign --force --deep --sign - "$stage/hisyocode.app"
+codesign --verify --deep --strict "$stage/hisyocode.app"
 rm -rf "$out"
 mv "$stage/hisyocode.app" "$out"
 # アプリ内更新が落とす配布物。.app ごと固め、実行権限と属性を保つ。
