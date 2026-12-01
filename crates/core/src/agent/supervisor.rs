@@ -571,6 +571,45 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Stop the thread's process, run `switch`, then keep `profile` for the next resume.
+    /// The process must be idle. Its last events are persisted before `switch` runs.
+    pub fn switch_account(
+        &self, thread_id: &ThreadId, profile: Option<String>, switch: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let live = {
+            let guard = self.lock();
+            match find(&guard.sessions, thread_id) {
+                Some(session) if matches!(session.status, SessionStatus::Running | SessionStatus::WaitingApproval) => {
+                    return Err("応答中はアカウントを替えられない".into());
+                }
+                session => session.map(|session| Arc::clone(&session.live)),
+            }
+        };
+        if let Some(live) = live {
+            live.stop().map_err(|error| error.to_string())?;
+            let pump = self.lock().sessions.iter_mut()
+                .find(|session| &session.thread_id == thread_id).and_then(|session| session.pump.take());
+            if let Some(pump) = pump {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !pump.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !pump.is_finished() {
+                    if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+                        session.pump = Some(pump);
+                    }
+                    return Err("前のプロセスを止められない".into());
+                }
+                let _ = pump.join();
+            }
+        }
+        switch()?;
+        if let Some(session) = self.lock().sessions.iter_mut().find(|session| &session.thread_id == thread_id) {
+            session.params.account_profile = profile;
+        }
+        Ok(())
+    }
+
     pub fn start_meta(&self, thread_id: &ThreadId) -> Option<(ProviderId, StartParams, Option<String>)> {
         let guard = self.lock();
         guard.sessions.iter().find(|session| &session.thread_id == thread_id).map(|session| {
@@ -1355,6 +1394,23 @@ mod tests {
         let fake = Arc::new(FakeAdapter::new(script));
         let sup = Supervisor::new(vec![fake.clone()]);
         (fake, sup)
+    }
+
+    #[test]
+    fn account_switch_stops_the_idle_process_and_keeps_the_new_account() {
+        let (_, sup) = boot(FakeScript::new("native-account"));
+        let id = sup.start(&provider(), params()).unwrap();
+        sup.lock().sessions[0].status = SessionStatus::Running;
+        assert_eq!(sup.switch_account(&id, Some("work".into()), || Ok(())).unwrap_err(), "応答中はアカウントを替えられない");
+        sup.lock().sessions[0].status = SessionStatus::Idle;
+        assert!(sup.switch_account(&id, Some("work".into()), || Err("写せない".into())).is_err());
+        assert!(sup.status(&id).unwrap().is_exited());
+        assert!(sup.start_meta(&id).unwrap().1.account_profile.is_none());
+        let mut ran = false;
+        sup.switch_account(&id, Some("work".into()), || { ran = true; Ok(()) }).unwrap();
+        assert!(ran);
+        assert_eq!(sup.start_meta(&id).unwrap().1.account_profile.as_deref(), Some("work"));
+        sup.shutdown();
     }
 
     #[test]

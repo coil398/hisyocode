@@ -116,8 +116,9 @@ enum PickerFocus {
 #[derive(Default)]
 pub(super) struct Picker {
     account_profiles: BTreeMap<String, Vec<String>>,
-    account_location: Option<Location>,
+    account_target: Option<AccountTarget>,
     account_job: Option<gpui::Task<()>>,
+    thread_account: Option<ThreadAccount>,
     tab: Option<ProviderId>,
     favorites: bool,
     location_open: bool,
@@ -138,6 +139,24 @@ pub(super) struct Picker {
     model_job: Option<gpui::Task<()>>,
     rows: Arc<Vec<PickerRow>>,
     model_catalog: Option<(Option<String>, u64, Arc<ModelCatalog>)>,
+}
+
+/// Where the picker lists accounts. `session` is set for an existing local thread.
+#[derive(Clone, PartialEq, Eq)]
+struct AccountTarget {
+    location: Location,
+    session: Option<String>,
+}
+
+/// The saved account of the selected thread, read off the UI thread.
+#[derive(Clone)]
+struct ThreadAccount {
+    thread: ThreadId,
+    provider: ProviderId,
+    location: Location,
+    cwd: PathBuf,
+    native_id: String,
+    current: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1104,38 +1123,120 @@ impl RootView {
         }
     }
 
+    fn account_target(&self) -> Option<AccountTarget> {
+        if self.composer_menu != Some(ComposerMenu::Model) {
+            return None;
+        }
+        if self.new_composer() {
+            return self.new_thread.remote.is_none()
+                .then(|| AccountTarget { location: self.composer_location(), session: None });
+        }
+        if self.remote_selected.is_some() || self.displaying_hermes() || self.displaying_web_plugin() {
+            return None;
+        }
+        let session = self.list.selected_session()?;
+        self.composer_provider().filter(|id| hisyocode_core::account_profiles::supported(id.as_str()))?;
+        Some(AccountTarget { location: self.composer_location(), session: Some(session.id.0.clone()) })
+    }
+
     pub(super) fn refresh_picker_accounts(&mut self, cx: &mut Context<Self>) {
-        let local = self.composer_menu == Some(ComposerMenu::Model)
-            && self.new_composer() && self.new_thread.remote.is_none();
-        let location = local.then(|| self.composer_location());
-        if self.picker.account_location == location {
+        let target = self.account_target();
+        if self.picker.account_target == target {
             return;
         }
         self.picker.account_job = None;
         self.picker.account_profiles.clear();
-        self.picker.account_location = location.clone();
-        let Some(location) = location else { return; };
-        let place = location.clone();
+        self.picker.thread_account = None;
+        self.picker.account_target = target.clone();
+        let Some(target) = target else { return; };
+        let place = target.clone();
+        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let provider = self.composer_provider();
+        let session_cwd = self.list.selected_session().and_then(|session| session.cwd.clone());
+        let supervisor = self.live.supervisor_handle();
         let worker = cx.background_executor().spawn(async move {
             use hisyocode_core::account_profiles::{AccountHome, PROVIDERS};
-            let home = AccountHome::for_location(&hisyocode_core::sys::home_dir(), &place)?;
-            PROVIDERS.into_iter().map(|provider| {
+            let home = AccountHome::for_location(&hisyocode_core::sys::home_dir(), &place.location)?;
+            let profiles = PROVIDERS.into_iter().map(|provider| {
                 home.names(provider).map(|names| (provider.to_owned(), names))
-            }).collect::<Result<BTreeMap<_, _>, _>>()
+            }).collect::<Result<BTreeMap<_, _>, _>>()?;
+            // Only threads this app saved can switch: their next resume reads the saved account.
+            let thread = place.session.as_deref().zip(provider).and_then(|(session, provider)| {
+                use hisyocode_core::event_replay::{load_meta, thread_id_for};
+                let (thread, meta) = match load_meta(&base, session) {
+                    Some(meta) => (ThreadId(session.to_owned()), meta),
+                    None => {
+                        let thread = thread_id_for(&base, session)?;
+                        let meta = load_meta(&base, &thread)?;
+                        (ThreadId(thread), meta)
+                    }
+                };
+                let started = supervisor.as_ref().and_then(|supervisor| supervisor.start_meta(&thread));
+                let native_id = started.as_ref().and_then(|(_, _, native)| native.clone())
+                    .or(meta.native_session_id)?;
+                let current = match started {
+                    Some((_, params, _)) => params.account_profile,
+                    None => meta.account_profile,
+                };
+                let cwd = meta.cwd.map(PathBuf::from).or(session_cwd)?;
+                Some(ThreadAccount { thread, provider, location: place.location.clone(), cwd, native_id, current })
+            });
+            Ok::<_, String>((profiles, thread))
         });
         self.picker.account_job = Some(cx.spawn(async move |this, cx| {
             let result = worker.await;
             let _ = this.update(cx, |root, cx| {
-                if root.picker.account_location.as_ref() == Some(&location) {
+                if root.picker.account_target.as_ref() == Some(&target) {
                     root.picker.account_job = None;
                     match result {
-                        Ok(profiles) => root.picker.account_profiles = profiles,
+                        Ok((profiles, thread)) => {
+                            root.picker.account_profiles = profiles;
+                            root.picker.thread_account = thread;
+                        }
                         Err(error) => hisyocode_core::dlog::err("provider.accounts.picker", &error),
                     }
                     cx.notify();
                 }
             });
         }));
+    }
+
+    /// Carry the conversation into another account. The next send resumes it there.
+    pub(super) fn switch_thread_account(&mut self, name: Option<String>) -> Result<(), String> {
+        let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられない")?;
+        if account.current == name {
+            return Ok(());
+        }
+        if self.is_selected_busy() {
+            return Err("応答中はアカウントを替えられない".into());
+        }
+        let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
+        let client = self.live.client();
+        let target = name.clone();
+        self.serial_command("thread.account", move || {
+            let supervisor = client.supervisor_handle().ok_or("このスレッドはアプリから操作できない")?;
+            supervisor.switch_account(&account.thread, target.clone(), || {
+                let conversation = hisyocode_core::account_transfer::Conversation {
+                    provider: account.provider.as_str(), location: &account.location,
+                    cwd: &account.cwd, native_id: &account.native_id,
+                };
+                hisyocode_core::account_transfer::copy_conversation(
+                    &hisyocode_core::sys::home_dir(), &conversation, account.current.as_deref(), target.as_deref(),
+                )?;
+                let mut meta = hisyocode_core::event_replay::load_meta(&base, &account.thread.0)
+                    .ok_or("会話の履歴を読めない")?;
+                meta.account_profile = target.clone();
+                hisyocode_core::event_replay::save_meta(&base, &meta)
+            })?;
+            Ok(account.thread)
+        }, move |root, result| {
+            let thread = result?;
+            if let Some(account) = root.picker.thread_account.as_mut().filter(|account| account.thread == thread) {
+                account.current = name.clone();
+            }
+            root.fill.note(format!("{}で続ける", name.as_deref().map_or_else(|| "既定のアカウント".to_owned(), |name| format!("アカウント「{name}」"))));
+            Ok(())
+        })
     }
 
     pub(super) fn sync_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -2545,6 +2646,88 @@ mod tests {
                 assert_eq!(restored.account_profile, params.account_profile);
             });
         }
+    }
+
+    #[gpui::test]
+    fn account_picker_moves_an_existing_conversation_to_another_account(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::AgentKind;
+        let home = hisyocode_core::sys::home_dir();
+        let profiles = home.join(".hisyocode/claude-profiles");
+        for name in ["personal", "work"] { std::fs::create_dir_all(profiles.join(name)).unwrap(); }
+        let native = "7d1c2f4e-5a6b-4c8d-9e0f-1a2b3c4d5e6f";
+        let cwd = home.join("switch-account-project");
+        let project: String = cwd.to_string_lossy().chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let claude = hisyocode_core::provider_paths::ProviderPaths::native(&home).claude().to_owned();
+        let transcript = claude.join("projects").join(&project).join(format!("{native}.jsonl"));
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+        let thread = ThreadId("h-switch-account".into());
+        let meta = hisyocode_core::event_replay::ThreadMeta {
+            account_profile: None, thread_id: thread.0.clone(), agent: "claude".into(),
+            cwd: Some(cwd.to_string_lossy().into_owned()), location: Some(Location::Native), title: None,
+            native_session_id: Some(native.into()), model: None, parent: None,
+        };
+        hisyocode_core::event_replay::save_meta(&home, &meta).unwrap();
+        let mut session = hisyocode_core::event_replay::session_from_events(&thread.0, Some(&meta), &[]);
+        session.id.0 = thread.0.clone();
+        session.agent = AgentKind::Claude;
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut root = RootView::with_sessions(vec![session.clone()]);
+            let mut script = FakeScript::new(native);
+            script.provider_id = Some("claude".into());
+            root.live = LivePanel::fake(script);
+            root.list.select(0);
+            catalog(&mut root, "claude", Location::Native, vec![model("ready", "Ready", true)]);
+            root.open_model_picker();
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+            cx.run_until_parked();
+            cx.update(crate::ui_diagnostics::draw_for_bounds);
+        };
+        draw(cx);
+        let work = cx.debug_bounds("claude-profile-2").expect("accounts in an existing thread");
+        cx.simulate_click(work.center(), gpui::Modifiers::default());
+        let saved = hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap();
+        assert_eq!(saved.account_profile.as_deref(), Some("work"));
+        let copied = profiles.join("work/projects").join(&project).join(format!("{native}.jsonl"));
+        assert_eq!(std::fs::read(&copied).unwrap(), std::fs::read(&transcript).unwrap());
+        let (params, _) = hisyocode_core::event_replay::owned_start_params(
+            &home, &thread, &session, PermissionMode::Supervised, &Default::default(), true,
+        ).unwrap();
+        assert_eq!(params.account_profile.as_deref(), Some("work"));
+        assert_eq!(params.resume_native_id.as_deref(), Some(native));
+
+        // The next send resumes with the new account. Switching back stops that process first.
+        view.update(cx, |root, _| {
+            let client = root.live.client();
+            LivePanel::resume_session_in(client.as_ref(), &home, &session, &Default::default(), PermissionMode::Supervised).unwrap();
+            let supervisor = root.live.supervisor_handle().unwrap();
+            assert_eq!(supervisor.start_meta(&thread).unwrap().1.account_profile.as_deref(), Some("work"));
+            assert_eq!(root.picker.thread_account.as_ref().unwrap().current.as_deref(), Some("work"));
+        });
+        draw(cx);
+        let default = cx.debug_bounds("claude-profile-0").unwrap();
+        cx.simulate_click(default.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            let supervisor = root.live.supervisor_handle().unwrap();
+            assert!(supervisor.status(&thread).unwrap().is_exited());
+            assert!(supervisor.start_meta(&thread).unwrap().1.account_profile.is_none());
+            assert!(root.last_error.is_none());
+        });
+        assert!(hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap().account_profile.is_none());
+
+        // A missing record keeps the account.
+        std::fs::remove_file(&transcript).unwrap();
+        std::fs::remove_file(&copied).unwrap();
+        let work = cx.debug_bounds("claude-profile-2").unwrap();
+        cx.simulate_click(work.center(), gpui::Modifiers::default());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.last_error.as_deref(), Some("Claude の会話ファイルが見つからない"));
+        });
+        assert!(hisyocode_core::event_replay::load_meta(&home, &thread.0).unwrap().account_profile.is_none());
     }
 
     #[test]

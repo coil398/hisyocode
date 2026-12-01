@@ -666,13 +666,18 @@ impl RootView {
                                 })
                                 .child(div().id("picker-provider-scroll").flex().flex_col()
                                 .flex_grow().min_h_0().gap_1().overflow_y_scroll()
-                                .when(self.new_composer() && self.new_thread.remote.is_none()
-                                    && self.picker.account_location.as_ref() == Some(&location)
+                                .when(self.picker.account_target.as_ref().is_some_and(|target| target.location == location)
+                                    && (self.new_composer() || self.picker.thread_account.as_ref().is_some_and(|account| Some(&account.provider) == tab.as_ref()))
                                     && tab.as_ref().is_some_and(|id| hisyocode_core::account_profiles::supported(id.as_str())), |pane| {
                                     let Some(provider) = tab.as_ref() else { return pane; };
                                     let Some(names) = self.picker.account_profiles.get(provider.as_str()) else { return pane; };
-                                    if names.is_empty() && self.new_thread.account_profile.is_none() { return pane; }
-                                    let selected = self.new_thread.account_profile.as_deref().filter(|_| self.new_thread.provider.as_ref() == Some(provider));
+                                    let fresh = self.new_composer();
+                                    let selected = if fresh {
+                                        self.new_thread.account_profile.as_deref().filter(|_| self.new_thread.provider.as_ref() == Some(provider))
+                                    } else {
+                                        self.picker.thread_account.as_ref().and_then(|account| account.current.as_deref())
+                                    };
+                                    if names.is_empty() && selected.is_none() { return pane; }
                                     pane.children(std::iter::once(None).chain(names.iter().cloned().map(Some)).enumerate().map(|(index, name)| {
                                         let is_selected = name.as_deref() == selected;
                                         let label = name.as_deref().unwrap_or("既定のアカウント").to_owned();
@@ -681,6 +686,14 @@ impl RootView {
                                         crate::ui::menu_row(("account-profile", index), None, label, is_selected, true, theme)
                                             .debug_selector(move || selector)
                                             .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                                                if !fresh {
+                                                    if let Err(error) = root.switch_thread_account(name.clone()) {
+                                                        root.fill.announce(hisyocode_core::announce::error(&error));
+                                                        root.last_error = Some(error);
+                                                    }
+                                                    cx.notify();
+                                                    return;
+                                                }
                                                 if root.composer_provider().as_ref() != Some(&provider) {
                                                     root.new_thread.provider = Some(provider.clone());
                                                     root.composer.set_model(None);
