@@ -1203,6 +1203,7 @@ impl RootView {
         }
         match key {
             "enter" if self.input_target() == Some(InputField::ProviderAccountName) => return self.add_provider_account(),
+            "enter" if self.input_target() == Some(InputField::ProviderAccountCode) => return self.send_token_login_code(),
             "up" | "down" => {
                 let delta = if key == "up" { -1 } else { 1 };
                 if self.settings.query.trim().is_empty() {
@@ -8641,6 +8642,7 @@ impl Render for RootView {
         if self.settings.open && self.settings.page() == crate::settings::Page::Providers {
             self.refresh_provider_accounts(cx);
         }
+        self.poll_token_login();
         self.refresh_picker_accounts(cx);
         self.sync_empty_composer();
         if self.fullscreen_terminal() {

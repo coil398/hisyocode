@@ -154,6 +154,10 @@ struct LiveState {
     stream_messages: HashMap<Option<String>, String>,
     task_ids: HashMap<String, String>,
     agent_tools: HashMap<String, bool>,
+    /// The mode hisyocode asked for, spelled as Claude's wire value.
+    permission: &'static str,
+    /// Set after putting the mode back once; cleared by the next submit or mode change.
+    permission_restored: bool,
 }
 
 struct SubmittedTurn {
@@ -243,6 +247,7 @@ impl ClaudeLive {
         }
         // UserPromptSubmit can arrive before the session init or the first model output.
         write_json(&self.proc, &message)?;
+        state.permission_restored = false;
         let sequence = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
         let turn = SubmittedTurn {
             id: format!("claude-{}-{sequence}", crate::agent::supervisor::now_ms()),
@@ -275,6 +280,15 @@ impl ClaudeLive {
         result
     }
 
+    fn apply_permission(&self, mode: &PermissionMode) -> Result<(), AgentError> {
+        let wire = permission_wire(mode);
+        self.apply_control(json!({"subtype": "set_permission_mode", "mode": wire}))?;
+        let mut state = lock(&self.state);
+        state.permission = wire;
+        state.permission_restored = false;
+        Ok(())
+    }
+
     fn has_slash(&self, name: &str) -> bool {
         lock(&self.state)
             .slash_commands
@@ -305,14 +319,14 @@ impl Live for ClaudeLive {
 
     fn set_permission_mode(&self, mode: &PermissionMode) -> Result<(), AgentError> {
         let _guard = lock(&self.prompt_gate);
-        self.apply_control(json!({"subtype": "set_permission_mode", "mode": permission_flag(mode).unwrap_or("default")}))
+        self.apply_permission(mode)
     }
 
     fn send_prompt_with_options(&self, parts: &[super::PromptPart], options: &super::TurnOptions) -> Result<(), AgentError> {
         let (message, text) = user_prompt(parts)?;
         let _guard = lock(&self.prompt_gate);
         if let Some(mode) = &options.permission_mode {
-            self.apply_control(json!({"subtype": "set_permission_mode", "mode": permission_flag(mode).unwrap_or("default")}))?;
+            self.apply_permission(mode)?;
         }
         if let Some(model) = &options.model {
             self.apply_control(json!({"subtype": "set_model", "model": model}))?;
@@ -433,8 +447,16 @@ pub(super) fn start_claude(
 ) -> Result<Box<dyn Live>, AgentError> {
     let home = crate::sys::home_dir();
     let profile = crate::account_profiles::selected(&home, &params.location, "claude", params.account_profile.as_deref())?;
+    if let (Some(profile), Some(id)) = (&profile, params.resume_native_id.as_deref().or(params.fork_from_native_id.as_deref())) {
+        if profile.uses_token() {
+            if let Ok(paths) = crate::provider_paths::ProviderPaths::resolve(&home, &params.location) {
+                let cwd = super::location::location_cwd(&params.cwd.to_string_lossy(), &params.location, HostOs::current()).ok();
+                crate::account_profiles::sync_transcript(profile, &paths.claude().join("projects"), cwd.as_deref(), id);
+            }
+        }
+    }
     let mcp = crate::mcp_selection::claude_launch(
-        &home, &params.location, &params.cwd, profile.as_ref().map(|profile| profile.host.as_path()),
+        &home, &params.location, &params.cwd, profile.as_ref().and_then(|profile| profile.config_host()),
     )?;
     let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
     if let Some(profile) = &profile {
@@ -479,8 +501,8 @@ fn native_transcript(
         return Err("Claude の会話 ID を確認できない".into());
     }
     let projects = match crate::account_profiles::selected(home, location, "claude", profile).map_err(|err| err.to_string())? {
-        Some(profile) => profile.host.join("projects"),
-        None => crate::provider_paths::ProviderPaths::resolve(home, location)
+        Some(profile) if !profile.uses_token() => profile.host.join("projects"),
+        _ => crate::provider_paths::ProviderPaths::resolve(home, location)
             .map_err(|err| err.to_string())?.claude().join("projects"),
     };
     let normalized = super::location::location_cwd(&cwd.to_string_lossy(), location, HostOs::current())
@@ -709,6 +731,8 @@ fn start_live(
         stream_messages: HashMap::new(),
         task_ids: HashMap::new(),
         agent_tools: HashMap::new(),
+        permission: permission_wire(&params.permission_mode),
+        permission_restored: false,
     }));
     if let Some(title) = branch_title {
         match materialize_branch(&proc, &incoming, title, &state, &events) {
@@ -788,7 +812,10 @@ fn launch_spec(
     };
     let mut spec = CommandSpec { program, args, cwd: Some(cwd), env };
     if let Some(profile) = profile {
-        spec.args.extend(["--setting-sources".into(), "user".into()]);
+        // A token account keeps the normal ~/.claude, project settings included.
+        if !profile.uses_token() {
+            spec.args.extend(["--setting-sources".into(), "user".into()]);
+        }
         profile.configure("claude", &params.location, &mut spec);
     }
     build_launch(&params.location, &spec, host)
@@ -851,6 +878,30 @@ fn branch_args(params: &StartParams, resume_at: Option<&str>) -> Vec<String> {
         args.extend(["--resume-session-at".into(), uuid.into()]);
     }
     args
+}
+
+fn permission_wire(mode: &PermissionMode) -> &'static str {
+    permission_flag(mode).unwrap_or("default")
+}
+
+/// Claude can leave auto mode by itself mid-turn and only says so in a
+/// status line. Put the chosen mode back once so the thread keeps the
+/// mode the user picked; a second drop in the same turn is left alone.
+fn restore_permission(value: &Value, proc: &ChildProc, state: &Arc<Mutex<LiveState>>) {
+    if value["subtype"] != "status" || value["permissionMode"] != "default" {
+        return;
+    }
+    let request = {
+        let mut st = lock(state);
+        if st.permission == "default" || st.permission_restored || st.stopped {
+            return;
+        }
+        st.permission_restored = true;
+        let id = format!("hisyocode-{}", st.next_control.fetch_add(1, Ordering::Relaxed));
+        json!({"type": "control_request", "request_id": id,
+            "request": {"subtype": "set_permission_mode", "mode": st.permission}})
+    };
+    let _ = write_json(proc, &request);
 }
 
 pub fn permission_flag(mode: &PermissionMode) -> Option<&'static str> {
@@ -988,7 +1039,10 @@ fn handle_line(
 ) {
     let typ = value.get("type").and_then(Value::as_str).unwrap_or("");
     match typ {
-        "system" => handle_system(value, state, events),
+        "system" => {
+            restore_permission(value, proc, state);
+            handle_system(value, state, events)
+        }
         "attachment" => emit_hook_contexts(value, &lock(state), events),
         "assistant" => handle_assistant(value, state, events),
         "user" => emit_mapped(map_user_tool_result(value, state), state, events),
@@ -2129,6 +2183,8 @@ fn replay(lines: &str) -> (Vec<AgentEvent>, Arc<Mutex<LiveState>>) {
         stream_messages: HashMap::new(),
         task_ids: HashMap::new(),
         agent_tools: HashMap::new(),
+        permission: "default",
+        permission_restored: false,
     }));
     for line in lines.lines().filter(|l| !l.is_empty()) {
         match serde_json::from_str::<Value>(line) {
@@ -2809,6 +2865,43 @@ mod tests {
             if pred(&event) {
                 return event;
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_leaving_auto_by_itself_is_put_back_once_per_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdin.jsonl");
+        let spec = super::super::location::LaunchSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), format!("cat > '{}'", log.display())],
+            cwd: None,
+            env: Vec::new(),
+        };
+        let proc = ChildProc::spawn(&spec).unwrap();
+        let (_, state) = replay("");
+        let drop_to_default = json!({"type":"system","subtype":"status","status":null,"permissionMode":"default"});
+        restore_permission(&drop_to_default, &proc, &state);
+        lock(&state).permission = "auto";
+        restore_permission(&json!({"type":"system","subtype":"status","permissionMode":"plan"}), &proc, &state);
+        restore_permission(&drop_to_default, &proc, &state);
+        restore_permission(&drop_to_default, &proc, &state);
+        lock(&state).permission_restored = false;
+        restore_permission(&drop_to_default, &proc, &state);
+        proc.stop(Duration::from_millis(500)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let lines = loop {
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            if text.lines().count() >= 2 || std::time::Instant::now() > deadline {
+                break text;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sent: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(sent.len(), 2, "{lines}");
+        for line in sent {
+            assert_eq!(line["request"], json!({"subtype":"set_permission_mode","mode":"auto"}));
         }
     }
 

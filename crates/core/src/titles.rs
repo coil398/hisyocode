@@ -339,12 +339,13 @@ impl TitleCli {
         let launch =
             location::build_launch(location, &spec, HostOs::current()).map_err(|_| "location")?;
         let mut command = crate::sys::cmd(&launch.program);
-        location::apply_to_command(&launch, &mut command);
+        // Remove inherited credentials first so a token account's own token stays.
         if profile.is_some() {
             for key in crate::account_profiles::native_env_remove(provider) {
                 command.env_remove(key);
             }
         }
+        location::apply_to_command(&launch, &mut command);
         let mut child = command
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_ENTRYPOINT")

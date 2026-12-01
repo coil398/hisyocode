@@ -359,6 +359,7 @@ pub(crate) enum InputField {
     SettingsSearch,
     SettingsFilter,
     ProviderAccountName,
+    ProviderAccountCode,
     HermesHost,
     HermesProfile,
     PluginSettingsUrl,
@@ -1335,6 +1336,8 @@ impl RootView {
                 Some(InputField::SettingsFilter)
             } else if self.settings.search_focused {
                 Some(InputField::SettingsSearch)
+            } else if self.settings.token_login.as_ref().is_some_and(|login| login.code_focused) {
+                Some(InputField::ProviderAccountCode)
             } else if self.settings.account_form.is_some() {
                 Some(InputField::ProviderAccountName)
             } else if let Some((field, _)) = self.plugins.settings_editing {
@@ -1588,6 +1591,7 @@ impl RootView {
             InputField::SettingsSearch => &self.settings.query,
             InputField::SettingsFilter => self.settings.filter_text(),
             InputField::ProviderAccountName => self.settings.account_form.as_ref().map_or("", |form| &form.name),
+            InputField::ProviderAccountCode => self.settings.token_login.as_ref().map_or("", |login| &login.code),
             InputField::HermesHost => &self.hermes.host,
             InputField::HermesProfile => &self.hermes.profile,
             InputField::PluginSettingsUrl => self.plugins.editing_url_text(),
@@ -1824,6 +1828,11 @@ impl RootView {
                     form.name = text;
                 }
             }
+            InputField::ProviderAccountCode => {
+                if let Some(login) = &mut self.settings.token_login {
+                    login.code = text;
+                }
+            }
             InputField::HermesHost => self.hermes.host = text,
             InputField::HermesProfile => self.hermes.profile = text,
             InputField::PluginSettingsUrl => self.plugins.set_editing_url_text(text),
@@ -1897,10 +1906,13 @@ impl RootView {
                 self.focus_composer();
                 self.plugins.page_editing = Some(field);
             }
-            InputField::ProviderAccountName => {
+            InputField::ProviderAccountName | InputField::ProviderAccountCode => {
                 self.focus = Focus::Settings;
                 self.settings.search_focused = false;
                 self.settings.focused_filter = None;
+                if let Some(login) = &mut self.settings.token_login {
+                    login.code_focused = field == InputField::ProviderAccountCode;
+                }
             }
             InputField::SettingsSearch | InputField::SettingsFilter => {
                 self.focus = Focus::Settings;
