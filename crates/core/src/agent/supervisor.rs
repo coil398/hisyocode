@@ -578,12 +578,7 @@ impl Supervisor {
     ) -> Result<(), String> {
         let live = {
             let guard = self.lock();
-            match find(&guard.sessions, thread_id) {
-                Some(session) if matches!(session.status, SessionStatus::Running | SessionStatus::WaitingApproval) => {
-                    return Err("応答中はアカウントを替えられない".into());
-                }
-                session => session.map(|session| Arc::clone(&session.live)),
-            }
+            find(&guard.sessions, thread_id).map(|session| Arc::clone(&session.live))
         };
         if let Some(live) = live {
             live.stop().map_err(|error| error.to_string())?;
@@ -1400,9 +1395,6 @@ mod tests {
     fn account_switch_stops_the_idle_process_and_keeps_the_new_account() {
         let (_, sup) = boot(FakeScript::new("native-account"));
         let id = sup.start(&provider(), params()).unwrap();
-        sup.lock().sessions[0].status = SessionStatus::Running;
-        assert_eq!(sup.switch_account(&id, Some("work".into()), || Ok(())).unwrap_err(), "応答中はアカウントを替えられない");
-        sup.lock().sessions[0].status = SessionStatus::Idle;
         assert!(sup.switch_account(&id, Some("work".into()), || Err("写せない".into())).is_err());
         assert!(sup.status(&id).unwrap().is_exited());
         assert!(sup.start_meta(&id).unwrap().1.account_profile.is_none());

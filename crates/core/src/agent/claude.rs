@@ -21,6 +21,15 @@
 //!
 //! 承認の受け口は `--permission-prompt-tool stdio`。
 //!
+//! ## 自動圧縮
+//!
+//! オフは `--settings '{"autoCompactEnabled":false}'` で起動し、実行中は
+//! `apply_flag_settings` で切り替える。どちらも flag settings の層なので、
+//! 利用者の `settings.json` や `~/.claude.json` は書き換えない。
+//! オンに戻すときは `null` で層から消し、利用者の設定に任せる。
+//! 起動時に渡した `--settings` は `null` では消えないので、その場合だけ `true` を送る
+//! （Claude Code 2.1.331 の `get_settings` で確認）。
+//!
 //! ## steer
 //!
 //! `steer` は未対応（`Unsupported`）。init の capabilities に
@@ -51,7 +60,7 @@ use super::SlashCommand;
 use super::location::{build_launch, CommandSpec, HostOs, Location};
 use super::proc::{ChildProc, ProcLine};
 use super::{
-    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    bound, Adapter, AgentError, AgentEvent, ApprovalDecision, ApprovalKind, ApprovalRequest, InputOption, InputQuestion,
     Availability, Capabilities, DeltaStream, DETAIL_MAX_BYTES, HookStatus, ItemKind, ItemPhase,
     ITEM_TEXT_MAX_BYTES, Live, ProviderId, RateLimitSnapshot, RateWindow, RunStatus, StartParams,
     TurnOutcome,
@@ -189,6 +198,7 @@ impl LiveState {
 #[derive(Default)]
 struct ClaudeContext {
     settings: ClaudeCompactSettings,
+    auto_compact_off: bool,
     model: String,
     reported_max: Option<u64>,
     used: Option<u64>,
@@ -200,7 +210,9 @@ impl ClaudeContext {
     fn publish(&mut self, used: u64, events: &Sender<AgentEvent>) {
         self.used = Some(used);
         let max = self.reported_max.or_else(|| context_window_max(&self.model));
-        let threshold = self.settings.window(&self.model).and_then(|window| claude_threshold(window, max));
+        let threshold = (!self.auto_compact_off)
+            .then(|| self.settings.window(&self.model)).flatten()
+            .and_then(|window| claude_threshold(window, max));
         let _ = events.send(AgentEvent::ContextWindow {
             context: ContextWindow { used, max, auto_compact_threshold: Some(threshold.unwrap_or(0)) },
         });
@@ -227,6 +239,8 @@ struct PendingApproval {
     input: Value,
     suggestions: Option<Value>,
     _tool_use_id: Option<String>,
+    /// `AskUserQuestion` の質問文（切り詰め前）。`InputQuestion.id` の番号で引く。
+    questions: Option<Vec<String>>,
 }
 
 struct ClaudeLive {
@@ -236,7 +250,50 @@ struct ClaudeLive {
     /// 最後に CLI に送った ultracode。思考量だけ変えると CLI は ultracode を外すので、毎回これも送る。
     ultracode: Mutex<bool>,
     events: Sender<AgentEvent>,
+    auto_compact: Mutex<AutoCompact>,
     _mcp_config: Option<tempfile::TempPath>,
+}
+
+/// 自動圧縮の今の状態と、起動時に止めたか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCompact {
+    on: bool,
+    launched_off: bool,
+}
+
+impl AutoCompact {
+    fn launched(on: bool) -> Self {
+        Self { on, launched_off: !on }
+    }
+}
+
+/// 自動圧縮を切り替える `apply_flag_settings`。
+fn auto_compact_request(on: bool, launched_off: bool) -> Value {
+    let value = match (on, launched_off) {
+        (false, _) => json!(false),
+        (true, true) => json!(true),
+        (true, false) => Value::Null,
+    };
+    json!({"subtype": "apply_flag_settings", "settings": {"autoCompactEnabled": value}})
+}
+
+/// 自動圧縮を止める起動引数。既にある `--settings` には混ぜる（後の `--settings` が前を消すため）。
+fn add_auto_compact_arg(args: &mut Vec<String>, on: bool) {
+    if on {
+        return;
+    }
+    let existing = args.windows(2).position(|pair| pair[0] == "--settings")
+        .and_then(|index| {
+            let value = serde_json::from_str::<Value>(&args[index + 1]).ok()?;
+            value.is_object().then_some((index, value))
+        });
+    match existing {
+        Some((index, mut settings)) => {
+            settings["autoCompactEnabled"] = json!(false);
+            args[index + 1] = settings.to_string();
+        }
+        None => args.extend(["--settings".into(), json!({"autoCompactEnabled": false}).to_string()]),
+    }
 }
 
 impl ClaudeLive {
@@ -289,11 +346,39 @@ impl ClaudeLive {
         Ok(())
     }
 
+    /// 次の送信の前に自動圧縮を合わせる。失敗しても送信は止めない。
+    fn sync_auto_compact(&self, want: Option<bool>) {
+        let Some(want) = want else { return };
+        let current = *lock(&self.auto_compact);
+        if current.on == want {
+            return;
+        }
+        match self.apply_control(auto_compact_request(want, current.launched_off)) {
+            Ok(()) => {
+                lock(&self.auto_compact).on = want;
+                lock(&self.state).context.auto_compact_off = !want;
+            }
+            Err(error) => crate::dlog::err("claude.auto_compact", &error.to_string()),
+        }
+    }
+
     fn has_slash(&self, name: &str) -> bool {
         lock(&self.state)
             .slash_commands
             .iter()
             .any(|item| item.name == name)
+    }
+
+    fn resolved(&self, approval_id: &str, decision: ApprovalDecision) {
+        let _ = self.events.send(AgentEvent::ApprovalResolved {
+            approval_id: approval_id.to_string(),
+            decision: Some(decision),
+        });
+        if lock(&self.state).pending.is_empty() {
+            let _ = self.events.send(AgentEvent::Status {
+                status: RunStatus::Running,
+            });
+        }
     }
 }
 
@@ -341,6 +426,7 @@ impl Live for ClaudeLive {
             self.apply_control(json!({"subtype": "apply_flag_settings", "settings": settings}))?;
             *ultracode = next;
         }
+        self.sync_auto_compact(options.auto_compact);
         self.submit(message, &text, options.send_id.clone())
     }
 
@@ -395,15 +481,33 @@ impl Live for ClaudeLive {
                 })?
         };
         write_json(&self.proc, &control_response(&pending, decision))?;
-        let _ = self.events.send(AgentEvent::ApprovalResolved {
-            approval_id: approval_id.to_string(),
-            decision: Some(decision),
-        });
-        if lock(&self.state).pending.is_empty() {
-            let _ = self.events.send(AgentEvent::Status {
-                status: RunStatus::Running,
-            });
-        }
+        self.resolved(approval_id, decision);
+        Ok(())
+    }
+
+    fn answer_input(
+        &self,
+        approval_id: &str,
+        answers: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), AgentError> {
+        let pending = {
+            let mut state = lock(&self.state);
+            let pending = state
+                .pending
+                .remove(approval_id)
+                .ok_or_else(|| AgentError::NotFound {
+                    what: approval_id.to_string(),
+                })?;
+            if pending.questions.is_none() {
+                state.pending.insert(approval_id.to_string(), pending);
+                return Err(AgentError::Rejected {
+                    message: "not a user input request".into(),
+                });
+            }
+            pending
+        };
+        write_json(&self.proc, &answers_response(&pending, answers))?;
+        self.resolved(approval_id, ApprovalDecision::Accept);
         Ok(())
     }
 
@@ -455,9 +559,11 @@ pub(super) fn start_claude(
             }
         }
     }
-    let mcp = crate::mcp_selection::claude_launch(
+    let mut mcp = crate::mcp_selection::claude_launch(
         &home, &params.location, &params.cwd, profile.as_ref().and_then(|profile| profile.config_host()),
     )?;
+    let auto_compact = crate::ui_prefs::load(&home).claude_auto_compact;
+    add_auto_compact_arg(&mut mcp.args, auto_compact);
     let spec = launch_spec(&params, resume_at, &mcp, profile.as_ref(), HostOs::current())?;
     if let Some(profile) = &profile {
         use crate::provider_status::{account_status, AuthState};
@@ -467,7 +573,7 @@ pub(super) fn start_claude(
     }
     let title = branch_title.or_else(|| params.fork_from_native_id.as_ref().map(|_| "分岐"));
     let proc = ChildProc::spawn_for(&spec, "claude", &params)?;
-    start_live(proc, params, events, title, mcp.config)
+    start_live(proc, params, events, title, mcp.config, auto_compact)
 }
 
 pub(crate) struct NativeTurn {
@@ -688,9 +794,11 @@ fn start_live(
     events: Sender<AgentEvent>,
     branch_title: Option<&str>,
     mcp_config: Option<tempfile::TempPath>,
+    auto_compact: bool,
 ) -> Result<Box<dyn Live>, AgentError> {
     let context = ClaudeContext {
         settings: ClaudeCompactSettings::load(Some(&params.cwd)),
+        auto_compact_off: !auto_compact,
         model: params.model.clone().unwrap_or_default(),
         ..ClaudeContext::default()
     };
@@ -753,7 +861,10 @@ fn start_live(
         .name("claude-pump".into())
         .spawn(move || pump(incoming, pump_proc, pump_state, pump_events));
 
-    let live = ClaudeLive { proc, state, prompt_gate: Mutex::new(()), ultracode: Mutex::new(false), events, _mcp_config: mcp_config };
+    let live = ClaudeLive {
+        proc, state, prompt_gate: Mutex::new(()), ultracode: Mutex::new(false), events,
+        auto_compact: Mutex::new(AutoCompact::launched(auto_compact)), _mcp_config: mcp_config,
+    };
     if let Some(prompt) = params.initial_prompt.as_deref() {
         if let Err(err) = live.send(prompt) {
             let _ = live.stop();
@@ -1953,6 +2064,8 @@ fn handle_control_request(
         .map(str::to_string);
     let input = request.get("input").cloned().unwrap_or(Value::Null);
     let suggestions = request.get("permission_suggestions").cloned();
+    // CLI は承認方法に関係なく AskUserQuestion をここへ回す（dontAsk を除く）。自動で答えず必ず利用者に出す。
+    let questions = (tool == ASK_USER_QUESTION).then(|| ask_user_questions(&input)).flatten();
     let approval_id = request_id.clone();
     let turn_id = request
         .get("session_id")
@@ -1968,11 +2081,23 @@ fn handle_control_request(
                 input: input.clone(),
                 suggestions,
                 _tool_use_id: tool_use_id.clone(),
+                questions: questions
+                    .as_ref()
+                    .map(|items| items.iter().map(|(text, _)| text.clone()).collect()),
             },
         );
     }
-    let kind = approval_kind(tool, &input);
-    let detail = summarize_input(&input);
+    let (kind, detail) = match questions {
+        Some(items) => {
+            let prompt = items.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("\n");
+            let kind = ApprovalKind::UserInput {
+                prompt: bound(&prompt, ITEM_TEXT_MAX_BYTES),
+                questions: items.into_iter().map(|(_, question)| question).collect(),
+            };
+            (kind, String::new())
+        }
+        None => (approval_kind(tool, &input), summarize_input(&input)),
+    };
     let _ = events.send(AgentEvent::Status {
         status: RunStatus::WaitingApproval,
     });
@@ -1989,6 +2114,89 @@ fn handle_control_request(
             },
         },
     });
+}
+
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+
+/// `AskUserQuestion` の入力 `{questions: [{question, header, options: [{label, description}], multiSelect}]}`。
+/// id は質問の番号。回答では番号から元の質問文へ戻す。
+fn ask_user_questions(input: &Value) -> Option<Vec<(String, InputQuestion)>> {
+    let items: Vec<_> = input
+        .get("questions")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, question)| {
+            let text = question.get("question").and_then(Value::as_str)?.to_string();
+            let header = question.get("header").and_then(Value::as_str).unwrap_or("");
+            let options = question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    Some(InputOption {
+                        label: bound(option.get("label").and_then(Value::as_str)?, DETAIL_MAX_BYTES),
+                        description: bound(
+                            option.get("description").and_then(Value::as_str).unwrap_or(""),
+                            DETAIL_MAX_BYTES,
+                        ),
+                    })
+                })
+                .collect();
+            let input = InputQuestion {
+                id: index.to_string(),
+                header: bound(header, DETAIL_MAX_BYTES),
+                question: bound(&text, ITEM_TEXT_MAX_BYTES),
+                options,
+                is_secret: false,
+                // 選択肢に無い答えも書ける。
+                is_other: true,
+                multi_select: question.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+            };
+            Some((text, input))
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Agent SDK の回答形。`updatedInput` は元の入力に `answers`（質問文 → ラベル。複数は ", " でつなぐ）を足したもの。
+fn answers_response(
+    pending: &PendingApproval,
+    answers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Value {
+    let questions = pending.questions.as_deref().unwrap_or_default();
+    let mut map = serde_json::Map::new();
+    for (id, values) in answers {
+        let values: Vec<&str> = values
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        let key = id
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| questions.get(index))
+            .cloned()
+            .unwrap_or_else(|| id.clone());
+        map.insert(key, Value::String(values.join(", ")));
+    }
+    let mut updated = match &pending.input {
+        Value::Object(input) => input.clone(),
+        _ => serde_json::Map::new(),
+    };
+    updated.insert("answers".into(), Value::Object(map));
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": pending.request_id,
+            "response": { "behavior": "allow", "updatedInput": updated }
+        }
+    })
 }
 
 fn approval_kind(tool: &str, input: &Value) -> ApprovalKind {
@@ -2137,7 +2345,7 @@ pub(super) fn start_live_for_test(
     params: StartParams,
     events: Sender<AgentEvent>,
 ) -> Result<Box<dyn Live>, AgentError> {
-    start_live(ChildProc::spawn(&spec)?, params, events, None, None)
+    start_live(ChildProc::spawn(&spec)?, params, events, None, None, true)
 }
 
 #[cfg(test)]
@@ -2153,6 +2361,7 @@ pub fn response_for(
             input,
             suggestions,
             _tool_use_id: None,
+            questions: None,
         },
         decision,
     )
@@ -2231,6 +2440,7 @@ mod tests {
     use crate::agent::location::{build_launch, CommandSpec, HostOs};
     use crate::session::PermissionMode;
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc;
@@ -2471,6 +2681,46 @@ mod tests {
         let args = cli_args(&fork);
         assert!(args.windows(2).any(|w| w == ["--resume", "sess-1"]));
         assert!(args.contains(&"--fork-session".into()));
+    }
+
+    #[test]
+    fn auto_compact_off_merges_into_launch_settings_and_switches_by_flag_settings() {
+        let mut args = vec!["--mcp-config".to_string(), "/tmp/mcp.json".into()];
+        add_auto_compact_arg(&mut args, true);
+        assert_eq!(args, ["--mcp-config", "/tmp/mcp.json"]);
+        add_auto_compact_arg(&mut args, false);
+        assert_eq!(args[2], "--settings");
+        assert_eq!(serde_json::from_str::<Value>(&args[3]).unwrap(), json!({"autoCompactEnabled": false}));
+
+        let mut args = vec!["--settings".to_string(), json!({"deniedMcpServers": [{"serverName": "x"}]}).to_string()];
+        add_auto_compact_arg(&mut args, false);
+        assert_eq!(args.len(), 2, "Claude は最後の --settings だけを使う");
+        assert_eq!(serde_json::from_str::<Value>(&args[1]).unwrap(),
+            json!({"deniedMcpServers": [{"serverName": "x"}], "autoCompactEnabled": false}));
+
+        let settings = |on, launched_off| auto_compact_request(on, launched_off)["settings"]["autoCompactEnabled"].clone();
+        assert_eq!(settings(false, false), json!(false));
+        assert_eq!(settings(true, false), Value::Null);
+        assert_eq!(settings(true, true), json!(true));
+        assert_eq!(auto_compact_request(false, false)["subtype"], "apply_flag_settings");
+    }
+
+    #[test]
+    fn auto_compact_off_hides_the_claude_compact_marker() {
+        let (tx, rx) = mpsc::channel();
+        let mut context = ClaudeContext {
+            model: "claude-opus-4-5".into(),
+            settings: ClaudeCompactSettings::from_files(vec![json!({"autoCompactWindow": 150_000})]),
+            ..ClaudeContext::default()
+        };
+        context.publish(10, &tx);
+        context.auto_compact_off = true;
+        context.publish(20, &tx);
+        let thresholds: Vec<_> = rx.try_iter().map(|event| match event {
+            AgentEvent::ContextWindow { context } => context.auto_compact_threshold,
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(thresholds, [Some(117_000), Some(0)]);
     }
 
     #[test]
@@ -2814,6 +3064,88 @@ mod tests {
         assert_eq!(cancel["response"]["response"]["interrupt"], true);
     }
 
+    fn ask_user_question_input() -> Value {
+        json!({"questions": [
+            {"question": "How should I format the output?", "header": "Format", "multiSelect": false,
+             "options": [{"label": "Summary", "description": "Brief overview"},
+                         {"label": "Detailed", "description": "Full explanation"}]},
+            {"question": "Which sections should I include?", "header": "Sections", "multiSelect": true,
+             "options": [{"label": "Introduction", "description": "Opening context"},
+                         {"label": "Conclusion", "description": "Final summary"}]}
+        ]})
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ask_user_question_becomes_a_question_with_options() {
+        let spec = super::super::location::LaunchSpec {
+            program: "cat".into(), args: Vec::new(), cwd: None, env: Vec::new(),
+        };
+        let proc = Arc::new(ChildProc::spawn(&spec).unwrap());
+        let (_, state) = replay("");
+        let (tx, rx) = mpsc::channel();
+        let request = json!({"type": "control_request", "request_id": "ask-1", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "toolu-ask",
+            "input": ask_user_question_input(),
+        }});
+        handle_control_request(&request, &proc, &state, &tx);
+        let request = rx.try_iter().find_map(|event| match event {
+            AgentEvent::Approval { request } => Some(request),
+            _ => None,
+        }).unwrap();
+        assert_eq!(request.detail, None);
+        let ApprovalKind::UserInput { prompt, questions } = request.kind else { panic!("{:?}", request.kind) };
+        assert_eq!(prompt, "How should I format the output?\nWhich sections should I include?");
+        assert_eq!(questions.len(), 2);
+        assert_eq!((questions[0].id.as_str(), questions[0].header.as_str()), ("0", "Format"));
+        assert_eq!(questions[0].options[1], InputOption { label: "Detailed".into(), description: "Full explanation".into() });
+        assert!(!questions[0].multi_select && questions[1].multi_select && questions[1].is_other);
+        assert_eq!(lock(&state).pending["ask-1"].questions.as_ref().unwrap()[1], "Which sections should I include?");
+        proc.stop(Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn ask_user_question_answers_use_question_text_and_join_labels() {
+        let pending = PendingApproval {
+            request_id: "ask-1".into(),
+            input: ask_user_question_input(),
+            suggestions: None,
+            _tool_use_id: None,
+            questions: Some(vec!["How should I format the output?".into(), "Which sections should I include?".into()]),
+        };
+        let answers = BTreeMap::from([
+            ("0".to_string(), vec!["Summary".to_string()]),
+            ("1".to_string(), vec!["Introduction".to_string(), "Conclusion".to_string()]),
+        ]);
+        assert_eq!(answers_response(&pending, &answers), json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "ask-1",
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": {
+                        "questions": ask_user_question_input()["questions"],
+                        "answers": {
+                            "How should I format the output?": "Summary",
+                            "Which sections should I include?": "Introduction, Conclusion"
+                        }
+                    }
+                }
+            }
+        }));
+        let free = BTreeMap::from([("0".to_string(), vec!["  表にして  ".to_string()]), ("1".to_string(), vec![])]);
+        let response = answers_response(&pending, &free);
+        assert_eq!(response["response"]["response"]["updatedInput"]["answers"],
+            json!({"How should I format the output?": "表にして"}));
+    }
+
+    #[test]
+    fn plain_tools_cannot_be_answered_as_questions() {
+        assert!(ask_user_questions(&json!({"command": "ls"})).is_none());
+        assert!(ask_user_questions(&json!({"questions": []})).is_none());
+    }
+
     #[test]
     fn steer_is_unsupported() {
         assert!(!ClaudeAdapter::new().capabilities().steer);
@@ -3004,6 +3336,7 @@ mod tests {
                 effort: Some("high".into()),
                 ultracode: Some(true),
                 permission_mode: Some(PermissionMode::AutoEdits),
+                auto_compact: Some(false),
                 send_id: Some("composer-send".into()),
             },
         ).unwrap();
@@ -3025,7 +3358,34 @@ mod tests {
         assert_eq!(wire[2]["request"], json!({"subtype":"set_permission_mode","mode":"acceptEdits"}));
         assert_eq!(wire[3]["request"], json!({"subtype":"set_model","model":"sonnet"}));
         assert_eq!(wire[4]["request"], json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high","ultracode":true}}));
-        assert_eq!(wire[5], user_message("next message"));
+        assert_eq!(wire[5]["request"], json!({"subtype":"apply_flag_settings","settings":{"autoCompactEnabled":false}}));
+        assert_eq!(wire[6], user_message("next message"));
+
+        // 同じ値は送り直さない。オンに戻すと flag settings から消す。
+        let send = |text: &str, auto_compact| live.send_prompt_with_options(
+            &[crate::agent::PromptPart::Text(text.into())],
+            &crate::agent::TurnOptions { auto_compact, ..Default::default() },
+        ).unwrap();
+        send("still off", Some(false));
+        send("back on", Some(true));
+        send("unchanged", None);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let wire: Vec<Value> = loop {
+            let wire: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect();
+            if wire.iter().any(|line| *line == user_message("unchanged")) || std::time::Instant::now() >= deadline {
+                break wire;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let from = wire.iter().position(|line| *line == user_message("still off")).unwrap();
+        assert_eq!(&wire[from..], &[
+            user_message("still off"),
+            json!({"type":"control_request","request_id":wire[from + 1]["request_id"],
+                "request":{"subtype":"apply_flag_settings","settings":{"autoCompactEnabled":null}}}),
+            user_message("back on"),
+            user_message("unchanged"),
+        ]);
         live.stop().unwrap();
         live.stop().unwrap();
         let _ = fs::remove_dir_all(&dir);

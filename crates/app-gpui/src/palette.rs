@@ -380,6 +380,7 @@ pub fn commands() -> &'static [(&'static str, &'static str)] {
         ("composer.citeTerminal", "会話に貼る"),
         ("composer.citePreview", "プレビュー注釈を入れる"),
         ("composer.toggleSteer", "割り込み送信を切り替え"),
+        ("composer.toggleAutoCompact", "Claude の自動圧縮を切り替え"),
         ("thread.resumeAtReset", "リセット後に再開"),
         ("diff.turn", "ターンの差分を見る"),
         ("git.compare", "ブランチを比較"),

@@ -690,6 +690,22 @@ pub fn menu_row(
         .children(selected.then(|| icon(Icon::Check, px(16.), color)))
 }
 
+/// 説明付きのメニューの行。質問の選択肢に使う。説明は折り返す。
+pub fn choice_row(
+    id: impl Into<ElementId>, label: impl Into<SharedString>, description: impl Into<SharedString>,
+    selected: bool, theme: Theme,
+) -> Stateful<Div> {
+    let description = description.into();
+    menu_row_shell(id, true, theme)
+        .h_auto().min_h(CONTROL_H).py(theme::SP_1)
+        .child(div().flex().flex_col().flex_1().min_w_0()
+            .child(theme::single_line(label).min_w_0().text_color(rgb(theme.fg[0])))
+            .when(!description.is_empty(), |text| text.child(
+                div().min_w_0().whitespace_normal().text_size(TEXT_XS).font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(theme.fg[1])).child(description))))
+        .children(selected.then(|| icon(Icon::Check, px(16.), theme.fg[0])))
+}
+
 pub(crate) fn menu_row_shell(
     id: impl Into<ElementId>, enabled: bool, theme: Theme,
 ) -> Stateful<Div> {

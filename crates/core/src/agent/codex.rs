@@ -1511,6 +1511,7 @@ fn parse_user_input_questions(params: &Value) -> Vec<crate::agent::InputQuestion
                     .get("isOther")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                multi_select: false,
             })
         })
         .collect()

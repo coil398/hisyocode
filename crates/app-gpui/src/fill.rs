@@ -151,6 +151,7 @@ impl RootView {
             "composer.citeTerminal" => self.cite_terminal(),
             "composer.citePreview" => self.cite_preview(),
             "composer.toggleSteer" => self.toggle_steer(),
+            "composer.toggleAutoCompact" => self.toggle_claude_auto_compact(),
             "thread.resumeAtReset" => self.resume_at_reset(),
             "diff.turn" => self.show_turn_diff(),
             "git.compare" => self.show_branch_compare(),
@@ -453,6 +454,23 @@ impl RootView {
             self.fill.note("キューに戻した");
         }
         Ok(())
+    }
+
+    fn toggle_claude_auto_compact(&mut self) -> Result<(), String> {
+        self.fill.prefs.claude_auto_compact = !self.fill.prefs.claude_auto_compact;
+        self.save_ui_preferences()?;
+        self.fill.note(if self.fill.prefs.claude_auto_compact {
+            "Claude の自動圧縮をオン。次の送信から"
+        } else {
+            "Claude の自動圧縮をオフ。次の送信から"
+        });
+        Ok(())
+    }
+
+    /// 手元の Claude を選んでいるときだけ、入力欄から自動圧縮を切り替えられる。
+    pub(super) fn claude_auto_compact_available(&self) -> bool {
+        self.composer_remote().is_none()
+            && self.composer_provider().is_some_and(|provider| provider.as_str() == "claude")
     }
 
     pub(super) fn steer_allowed(&self) -> bool {

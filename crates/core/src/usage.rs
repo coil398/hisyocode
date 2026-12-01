@@ -158,6 +158,11 @@ impl ClaudeCompactSettings {
         Self { files, env: CLAUDE_COMPACT_ENV.map(|name| std::env::var(name).ok()) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_files(files: Vec<Value>) -> Self {
+        Self { files, env: Default::default() }
+    }
+
     pub(crate) fn window(&self, model: &str) -> Option<u64> {
         resolve_claude_auto_compact_window(&self.files, |name| {
             let index = CLAUDE_COMPACT_ENV.iter().position(|key| *key == name)?;

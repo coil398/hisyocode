@@ -804,6 +804,10 @@ impl RootView {
                 options.permission_mode = Some(PermissionMode::Auto);
             }
         }
+        // 手元の Claude だけ。接続先の PC はその PC の設定で起動する。
+        if key.0.starts_with("claude/") {
+            options.auto_compact = Some(self.fill.prefs.claude_auto_compact);
+        }
         options
     }
 
@@ -1206,9 +1210,6 @@ impl RootView {
         let account = self.picker.thread_account.clone().ok_or("このスレッドはアカウントを替えられない")?;
         if account.current == name {
             return Ok(());
-        }
-        if self.is_selected_busy() {
-            return Err("応答中はアカウントを替えられない".into());
         }
         let base = self.term_base.clone().unwrap_or_else(hisyocode_core::sys::home_dir);
         let client = self.live.client();

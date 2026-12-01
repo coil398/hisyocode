@@ -276,6 +276,7 @@ fn cap_approval(mut request: ApprovalRequest) -> ApprovalRequest {
                         .collect(),
                     is_secret: q.is_secret,
                     is_other: q.is_other,
+                    multi_select: q.multi_select,
                 })
                 .collect(),
         },

@@ -209,6 +209,9 @@ pub struct UiPrefs {
     pub shift_enter_sends: bool,
     #[serde(default)]
     pub cache_compact: CacheCompactPrefs,
+    /// Claude の自動圧縮。オフなら hisyocode が起動する Claude にだけ止める設定を渡す。
+    #[serde(default = "claude_auto_compact_by_default")]
+    pub claude_auto_compact: bool,
     #[serde(default)]
     pub mcp: crate::mcp_selection::Preferences,
     /// 最後に開いた設定のカテゴリ。
@@ -243,6 +246,7 @@ impl Default for UiPrefs {
             prefer_steer: false,
             shift_enter_sends: false,
             cache_compact: CacheCompactPrefs::default(),
+            claude_auto_compact: claude_auto_compact_by_default(),
             mcp: crate::mcp_selection::Preferences::default(),
             settings_page: String::new(),
             usage_tab: UsageTab::default(),
@@ -279,6 +283,8 @@ impl UiPrefs {
 fn show_working_by_default() -> bool { true }
 
 fn show_resources_by_default() -> bool { true }
+
+fn claude_auto_compact_by_default() -> bool { true }
 
 fn storage_cleanup_enabled() -> bool { true }
 

@@ -493,6 +493,8 @@ pub struct RootView {
     failed_send_drafts: BTreeMap<ThreadKey, (PromptStash, String)>,
     approval_answers: BTreeMap<(ThreadKey, String), bool>,
     input_answers: BTreeMap<(ThreadKey, String), BTreeMap<String, Vec<String>>>,
+    /// 複数選択の質問で選んだ選択肢。（質問の番号, 選択肢の番号）。
+    input_choices: BTreeMap<(ThreadKey, String), (usize, BTreeSet<usize>)>,
     remote_busy: bool,
     pub composer: Composer,
     composer_menu: Option<ComposerMenu>,
@@ -791,6 +793,7 @@ impl RootView {
             failed_send_drafts: BTreeMap::new(),
             approval_answers: BTreeMap::new(),
             input_answers: BTreeMap::new(),
+            input_choices: BTreeMap::new(),
             remote_busy: false,
             composer,
             composer_menu: None,
@@ -2396,18 +2399,26 @@ impl RootView {
 
     fn answer_user_input(&mut self) -> Result<(), String> {
         let _span = ui_diagnostics::span("approval.input");
-        let text = self.composer.draft.clone();
-        if text.trim().is_empty() {
-            return Err("空".into());
-        }
         if self.displaying_web_plugin() {
             return Err("入力待ちがない".into());
         }
         if self.displaying_hermes() {
+            let text = self.composer.draft.clone();
+            if text.trim().is_empty() {
+                return Err("空".into());
+            }
             if !matches!(self.hermes.approval().map(|request| &request.kind), Some(ApprovalKind::UserInput { .. })) {
                 return Err("入力待ちがない".into());
             }
             return self.respond_hermes(text);
+        }
+        self.submit_input_answer(None)
+    }
+
+    /// 開いている質問。（スレッド, 依頼元, 依頼, 他PC）。
+    fn pending_user_input(&mut self) -> Result<(ThreadKey, ThreadId, ApprovalRequest, Option<RemoteAgent>), String> {
+        if self.displaying_web_plugin() || self.displaying_hermes() {
+            return Err("入力待ちがない".into());
         }
         if !self.desktop_services && self.remote_selected.is_none() { self.live.refresh(); }
         let (key, owner, request, remote) = if let Some((remote, thread)) = self.selected_remote() {
@@ -2417,23 +2428,66 @@ impl RootView {
             let (owner, request) = self.local_approvals().next().ok_or("入力待ちがない")?;
             (ThreadKey(owner.0.clone()), owner.clone(), request.clone(), None)
         };
+        if !matches!(request.kind, ApprovalKind::UserInput { .. }) { return Err("入力待ちがない".into()); }
+        Ok((key, owner, request, remote))
+    }
+
+    /// 質問の選択肢を押した。1 つだけ選ぶ質問はそのまま答え、複数選べる質問は選択を切り替える。
+    fn choose_input_option(&mut self, approval_id: &str, question: usize, option: usize) -> Result<(), String> {
+        let (key, _, request, _) = self.pending_user_input()?;
+        let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがない".into()); };
+        let target = (key, request.id.clone());
+        let current = self.input_answers.get(&target).map_or(0, BTreeMap::len);
+        if request.id != approval_id || current != question {
+            return Err("質問が変わった".into());
+        }
+        let item = questions.get(question).ok_or("質問がない")?;
+        let label = item.options.get(option).ok_or("選択肢がない")?.label.clone();
+        if !item.multi_select {
+            return self.submit_input_answer(Some(vec![label]));
+        }
+        let choices = self.input_choices.entry(target).or_default();
+        if choices.0 != question { *choices = (question, BTreeSet::new()); }
+        if !choices.1.remove(&option) { choices.1.insert(option); }
+        Ok(())
+    }
+
+    /// `picked` は押した選択肢。無ければ複数選択の選択と送信欄の文を答えにする。
+    fn submit_input_answer(&mut self, picked: Option<Vec<String>>) -> Result<(), String> {
+        let (key, owner, request, remote) = self.pending_user_input()?;
         let ApprovalKind::UserInput { questions, .. } = &request.kind else { return Err("入力待ちがない".into()); };
         let target = (key.clone(), request.id.clone());
+        let index = self.input_answers.get(&target).map_or(0, BTreeMap::len);
+        let text = self.composer.draft.clone();
+        let typed = picked.is_none() && !text.trim().is_empty();
+        let values = picked.unwrap_or_else(|| {
+            let chosen = self.input_choices.get(&target).filter(|(question, _)| *question == index)
+                .map(|(_, options)| options.clone()).unwrap_or_default();
+            let options = questions.get(index).map_or(&[][..], |question| &question.options[..]);
+            chosen.iter().filter_map(|option| options.get(*option)).map(|option| option.label.clone())
+                .chain(typed.then(|| text.clone())).collect()
+        });
+        if values.is_empty() {
+            return Err("空".into());
+        }
+        let draft = typed.then(|| text.clone());
         let saved = self.input_answers.entry(target.clone()).or_default();
-        let Some(answers) = collect_input_answer(saved, questions, &text)? else {
-            self.composer.set_draft("");
+        let Some(answers) = collect_input_answer(saved, questions, values)? else {
+            self.input_choices.remove(&target);
+            if typed { self.composer.set_draft(""); }
             return Ok(());
         };
         if let Some(agent) = remote {
-            return self.submit_approval(key, request.id, Some(text), move |id| agent.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, draft, move |id| agent.answer_input(&owner, id, &answers));
         }
         if self.desktop_services {
             let client = self.live.client();
-            return self.submit_approval(key, request.id, Some(text), move |id| client.answer_input(&owner, id, &answers));
+            return self.submit_approval(key, request.id, draft, move |id| client.answer_input(&owner, id, &answers));
         }
         self.live.answer_input(&owner, &request.id, &answers)?;
         self.input_answers.remove(&target);
-        self.composer.set_draft("");
+        self.input_choices.remove(&target);
+        if typed { self.composer.set_draft(""); }
         Ok(())
     }
 
@@ -3483,6 +3537,7 @@ impl RootView {
                     return root.thread_failed(Some(approval.0), error);
                 }
                 root.input_answers.remove(&approval);
+                root.input_choices.remove(&approval);
                 root.approval_answers.insert(approval, true);
                 if let Some(draft) = draft {
                     if root.displayed_key() == selected && root.composer.draft == draft {
@@ -3496,11 +3551,17 @@ impl RootView {
     }
 
     fn prune_approval_answers(&mut self) {
-        self.input_answers.retain(|(key, id), _| {
+        let mut answers = std::mem::take(&mut self.input_answers);
+        let mut choices = std::mem::take(&mut self.input_choices);
+        let open = |(key, id): &(ThreadKey, String)| {
             self.live.pending.iter().any(|(thread, request)| thread.0 == key.0 && request.id == *id)
                 || self.remotes.iter().any(|remote| remote.panel.pending.iter()
                     .any(|(thread, request)| remote.key(thread) == *key && request.id == *id))
-        });
+        };
+        answers.retain(|target, _| open(target));
+        choices.retain(|target, _| open(target));
+        self.input_answers = answers;
+        self.input_choices = choices;
         self.approval_answers.retain(|(key, id), completed| {
             !*completed || self.live.pending.iter().any(|(thread, request)| thread.0 == key.0 && request.id == *id)
                 || self.remotes.iter().any(|remote| remote.panel.pending.iter()
@@ -3866,16 +3927,16 @@ impl RootView {
 
 
 fn collect_input_answer(
-    saved: &mut BTreeMap<String, Vec<String>>, questions: &[hisyocode_core::agent::InputQuestion], text: &str,
+    saved: &mut BTreeMap<String, Vec<String>>, questions: &[hisyocode_core::agent::InputQuestion], values: Vec<String>,
 ) -> Result<Option<BTreeMap<String, Vec<String>>>, String> {
     let question = questions.get(saved.len()).ok_or("質問がない")?;
     if saved.len() + 1 < questions.len() {
-        saved.insert(question.id.clone(), vec![text.to_owned()]);
+        saved.insert(question.id.clone(), values);
         return Ok(None);
     }
     // The final reply can be retried without losing the earlier replies.
     let mut complete = saved.clone();
-    complete.insert(question.id.clone(), vec![text.to_owned()]);
+    complete.insert(question.id.clone(), values);
     Ok(Some(complete))
 }
 
@@ -7309,10 +7370,11 @@ impl RootView {
         }.cloned().or_else(|| (!self.desktop_services).then(|| Arc::new(
             ThreadBreakdown::from_session(session, provider, &ModelPrefs::default(), None)
         )));
+        let compact_off = remote.is_none() && session.agent == AgentKind::Claude && !self.fill.prefs.claude_auto_compact;
         let context = session.context.as_ref().map(|context| {
             let max = crate::live::context_window_max(Some(context), session.model.model.as_deref())
                 .filter(|max| *max > 0);
-            let threshold = (session.agent == AgentKind::Claude).then(|| {
+            let threshold = (session.agent == AgentKind::Claude && !compact_off).then(|| {
                 context.auto_compact_threshold.or_else(|| self.refresh.compact_threshold_for(&key))
                     .filter(|threshold| *threshold > 0)
             }).flatten();
@@ -7327,6 +7389,9 @@ impl RootView {
             });
             if let Some(threshold) = context.threshold {
                 lines.push(format!("自動圧縮 {threshold} トークン"));
+            }
+            if compact_off {
+                lines.push("自動圧縮 オフ".into());
             }
         }
         if let Some(cost) = breakdown.as_ref().and_then(|usage| Self::thread_cost_label(&usage.total)) {
@@ -7792,8 +7857,9 @@ impl RootView {
             ApprovalKind::Command { command, .. } => Some(command.as_str()),
             _ => None,
         });
+        // 今の質問の選択肢。（依頼 ID, 質問の番号, 複数選択, 選んだ番号, 選択肢）。
+        let mut question_options = None;
         let live = request.map(|request| {
-            let mut options = &[][..];
             let kind = match &request.kind {
                 hisyocode_core::agent::ApprovalKind::Command { command, .. } => {
                     format!("コマンド  {}", approval_command_label(command))
@@ -7804,18 +7870,23 @@ impl RootView {
                 ApprovalKind::UserInput { questions, prompt } => {
                     let key = self.selected_remote().map(|(remote, thread)| remote.key(thread))
                         .or_else(|| self.local_approvals().next().map(|(owner, _)| ThreadKey(owner.0.clone())));
-                    let index = key.and_then(|key| self.input_answers.get(&(key, request.id.clone()))).map_or(0, BTreeMap::len);
+                    let target = key.map(|key| (key, request.id.clone()));
+                    let index = target.as_ref().and_then(|target| self.input_answers.get(target)).map_or(0, BTreeMap::len);
                     if let Some(question) = questions.get(index) {
-                        options = &question.options;
+                        let chosen = target.as_ref().and_then(|target| self.input_choices.get(target))
+                            .filter(|(at, _)| *at == index).map(|(_, chosen)| chosen.clone()).unwrap_or_default();
+                        question_options = (!question.options.is_empty()).then(|| (
+                            request.id.clone(), index, question.multi_select, chosen, &question.options[..],
+                        ));
                         let progress = if questions.len() > 1 { format!("{}/{}  ", index + 1, questions.len()) } else { String::new() };
                         format!("{progress}{}  {}", question.header, question.question)
                     } else { prompt.clone() }
                 }
                 hisyocode_core::agent::ApprovalKind::Other { summary } => summary.clone(),
             };
-            (kind, options, matches!(request.kind, ApprovalKind::UserInput { .. }), count)
+            (kind, matches!(request.kind, ApprovalKind::UserInput { .. }), count)
         });
-        let Some((body, options, is_input, total)) = live else {
+        let Some((body, is_input, total)) = live else {
             return div().id("approval-dock-empty").into_any();
         };
         let rest = total.saturating_sub(1);
@@ -7855,18 +7926,21 @@ impl RootView {
                     .when_some(full_command, |body, command| body.tooltip(crate::theme::tooltip(command.to_owned())))
                     .child(session_list::stacked_text(&body, theme, None)),
             );
-        if !options.is_empty() {
-            dock = dock.child(div().flex().flex_col().children(options.iter().enumerate().map(|(index, option)| {
-                let label = option.label.clone();
-                crate::ui::menu_row(("question-option", index), None, option.label.clone(), false, true, theme)
-                    .tooltip(crate::theme::tooltip(option.description.clone()))
-                    .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                        root.composer.set_draft(label.clone());
-                        root.focus_composer();
-                        root.ensure_focus(cx).focus(window);
-                        cx.notify();
-                    }))
-            })));
+        if let Some((approval_id, question, multi, chosen, options)) = question_options {
+            let hint = if multi { "複数選べる。選んで「送信」。ほかの答えは入力欄に書く" } else { "選ぶと答える。ほかの答えは入力欄に書いて「送信」" };
+            dock = dock.child(div().flex().flex_col()
+                .children(options.iter().enumerate().map(|(index, option)| {
+                    let approval_id = approval_id.clone();
+                    crate::ui::choice_row(("question-option", index), option.label.clone(), option.description.clone(),
+                        chosen.contains(&index), theme)
+                        .debug_selector(move || format!("question-option-{index}"))
+                        .on_click(cx.listener(move |root, _: &ClickEvent, _, cx| {
+                            root.last_error = root.choose_input_option(&approval_id, question, index).err();
+                            cx.notify();
+                        }))
+                }))
+                .child(div().px(crate::theme::SP_2).pt(crate::theme::SP_1).text_size(crate::theme::TEXT_XS)
+                    .text_color(rgb(theme.fg[1])).child(hint)));
         }
         let actions = div().flex().flex_wrap().flex_shrink_0().justify_end().gap_1();
         let hermes_choices = self.displaying_hermes().then(|| self.hermes.prompt_choices()).flatten();
@@ -9834,6 +9908,73 @@ mod tests {
             assert_eq!(mode, expected);
             assert_eq!(focus, Focus::Composer);
         }
+    }
+
+    #[gpui::test]
+    fn composer_menu_toggles_claude_auto_compact_for_the_next_send(cx: &mut gpui::TestAppContext) {
+        use hisyocode_core::session::ContextWindow;
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut claude = session("auto-compact", "会話", TurnStatus::Completed);
+            claude.agent = AgentKind::Claude;
+            claude.context = Some(ContextWindow {
+                used: 23_450, max: Some(100_000), auto_compact_threshold: Some(80_000),
+            });
+            let mut root = RootView::with_sessions(vec![claude]);
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_resize(size(px(970.), px(560.)));
+        draw(cx);
+        let key = view.read_with(cx, |root, _| root.selected_key().unwrap());
+        assert_eq!(view.read_with(cx, |root, _| root.thread_turn_options(&key).auto_compact), Some(true));
+
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            let trigger = cx.debug_bounds("composer-actions").unwrap();
+            cx.simulate_click(trigger.center(), gpui::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear());
+            let row = cx.debug_bounds("composer.toggleAutoCompact").expect("Claude の自動圧縮");
+            cx.simulate_click(row.center(), gpui::Modifiers::default());
+            cx.update(|window, cx| window.draw(cx).clear());
+        };
+        toggle(cx);
+        view.read_with(cx, |root, _| {
+            assert!(!root.fill.prefs.claude_auto_compact);
+            assert_eq!(root.thread_turn_options(&key).auto_compact, Some(false));
+            assert!(root.composer_menu.is_none());
+        });
+        assert!(!hisyocode_core::ui_prefs::load(&hisyocode_core::sys::home_dir()).claude_auto_compact);
+        let gauge = cx.debug_bounds("thread-header-context-usage").unwrap();
+        cx.simulate_mouse_move(gauge.center(), None, gpui::Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("自動圧縮 オフ").is_some());
+        assert!(cx.debug_bounds("自動圧縮 80000 トークン").is_none());
+        cx.simulate_mouse_move(gpui::point(px(5.), px(300.)), None, gpui::Modifiers::default());
+        draw(cx);
+
+        toggle(cx);
+        view.read_with(cx, |root, _| {
+            assert!(root.fill.prefs.claude_auto_compact);
+            assert_eq!(root.thread_turn_options(&key).auto_compact, Some(true));
+        });
+
+        let (codex, cx) = cx.add_window_view(|_, _| {
+            let mut codex = session("auto-compact-codex", "Codex", TurnStatus::Completed);
+            codex.agent = AgentKind::Codex;
+            let mut root = RootView::with_sessions(vec![codex]);
+            root.list.select(0);
+            root
+        });
+        cx.simulate_resize(size(px(970.), px(560.)));
+        codex.update(cx, |root, cx| {
+            let key = root.selected_key().unwrap();
+            assert_eq!(root.thread_turn_options(&key).auto_compact, None);
+            root.toggle_composer_menu(ComposerMenu::Actions);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("composer-actions-menu").is_some());
+        assert!(cx.debug_bounds("composer.toggleAutoCompact").is_none());
     }
 
     #[gpui::test]
@@ -13165,13 +13306,109 @@ mod tests {
         use hisyocode_core::agent::InputQuestion;
         let questions = ["a", "b"].map(|id| InputQuestion {
             id: id.into(), header: String::new(), question: id.into(), options: vec![], is_secret: false, is_other: false,
+            multi_select: false,
         });
         let mut saved = BTreeMap::new();
-        assert_eq!(collect_input_answer(&mut saved, &questions, "one").unwrap(), None);
+        assert_eq!(collect_input_answer(&mut saved, &questions, vec!["one".into()]).unwrap(), None);
         for value in ["two", "retry"] {
-            let replies = collect_input_answer(&mut saved, &questions, value).unwrap().unwrap();
+            let replies = collect_input_answer(&mut saved, &questions, vec![value.into()]).unwrap().unwrap();
             assert_eq!(replies, [("a".into(), vec!["one".into()]), ("b".into(), vec![value.into()])].into());
         }
+    }
+
+    type RecordedAnswers = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, Vec<String>>)>>>;
+
+    /// 起動するとすぐ質問を出し、回答を記録するだけのアダプタ。
+    struct QuestionAdapter(RecordedAnswers);
+    struct QuestionLive(RecordedAnswers, std::sync::mpsc::Sender<hisyocode_core::agent::AgentEvent>);
+
+    impl hisyocode_core::agent::Adapter for QuestionAdapter {
+        fn id(&self) -> ProviderId { ProviderId("fake".into()) }
+        fn capabilities(&self) -> hisyocode_core::agent::Capabilities { hisyocode_core::agent::Capabilities::all() }
+        fn probe(&self) -> hisyocode_core::agent::Availability {
+            hisyocode_core::agent::Availability::Ready { version: "test".into() }
+        }
+        fn start(
+            &self, _: hisyocode_core::agent::StartParams, events: std::sync::mpsc::Sender<hisyocode_core::agent::AgentEvent>,
+        ) -> Result<Box<dyn hisyocode_core::agent::Live>, hisyocode_core::agent::AgentError> {
+            use hisyocode_core::agent::{AgentEvent, InputOption, InputQuestion};
+            let option = |label: &str| InputOption { label: label.into(), description: format!("{label} の説明") };
+            let questions = vec![
+                InputQuestion { id: "0".into(), header: "形式".into(), question: "どの形式？".into(),
+                    options: vec![option("要約"), option("詳細")], is_secret: false, is_other: true, multi_select: false },
+                InputQuestion { id: "1".into(), header: "節".into(), question: "どの節を入れる？".into(),
+                    options: vec![option("序論"), option("本論"), option("結論")], is_secret: false, is_other: true, multi_select: true },
+            ];
+            let _ = events.send(AgentEvent::Started { native_session_id: "native-question".into(), model: "m".into() });
+            let _ = events.send(AgentEvent::Approval { request: ApprovalRequest {
+                id: "ask".into(), turn_id: "turn".into(), item_id: None,
+                kind: ApprovalKind::UserInput { prompt: "どの形式？\nどの節を入れる？".into(), questions },
+                detail: None,
+            } });
+            Ok(Box::new(QuestionLive(self.0.clone(), events)))
+        }
+    }
+
+    impl hisyocode_core::agent::Live for QuestionLive {
+        fn native_session_id(&self) -> Option<String> { Some("native-question".into()) }
+        fn send(&self, _: &str) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn steer(&self, _: &str) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn interrupt(&self) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn respond(&self, _: &str, _: ApprovalDecision) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn stop(&self) -> Result<(), hisyocode_core::agent::AgentError> { Ok(()) }
+        fn answer_input(
+            &self, approval_id: &str, answers: &BTreeMap<String, Vec<String>>,
+        ) -> Result<(), hisyocode_core::agent::AgentError> {
+            let _ = &self.1;
+            self.0.lock().unwrap().push((approval_id.into(), answers.clone()));
+            Ok(())
+        }
+    }
+
+    #[gpui::test]
+    fn question_options_answer_on_click_and_allow_several_choices(cx: &mut gpui::TestAppContext) {
+        let recorded = RecordedAnswers::default();
+        let adapter = QuestionAdapter(recorded.clone());
+        let (view, cx) = cx.add_window_view(move |_, _| {
+            let mut live = LivePanel::new(Box::new(crate::live::LocalAgent::new(vec![Arc::new(adapter)])));
+            live.cwd = "/tmp/example".into();
+            let id = live.start().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while live.pending.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                live.refresh();
+            }
+            assert_eq!(live.pending.len(), 1);
+            let mut root = RootView::with_sessions(vec![session(&id.0, "質問", TurnStatus::WaitingApproval)]);
+            root.live = live;
+            root.list.select(0);
+            root
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(crate::ui_diagnostics::draw_for_bounds);
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            draw(cx);
+        };
+        cx.simulate_resize(size(px(1000.), px(900.)));
+        draw(cx);
+        assert!(cx.debug_bounds("question-option-2").is_none());
+        click(cx, "question-option-1");
+        assert!(recorded.lock().unwrap().is_empty());
+        // 2 問目は複数選択。押しても送らず、選び直せる。
+        for option in ["question-option-0", "question-option-1", "question-option-2", "question-option-1"] {
+            click(cx, option);
+        }
+        assert!(recorded.lock().unwrap().is_empty());
+        view.read_with(cx, |root, _| {
+            assert_eq!(root.input_choices.values().next().map(|(_, chosen)| chosen.clone()), Some(BTreeSet::from([0, 2])));
+        });
+        click(cx, "approval-send");
+        assert_eq!(*recorded.lock().unwrap(), vec![("ask".to_string(), BTreeMap::from([
+            ("0".to_string(), vec!["詳細".to_string()]),
+            ("1".to_string(), vec!["序論".to_string(), "結論".to_string()]),
+        ]))]);
+        view.read_with(cx, |root, _| assert!(root.input_choices.is_empty() && root.input_answers.is_empty()));
     }
 
     #[test]

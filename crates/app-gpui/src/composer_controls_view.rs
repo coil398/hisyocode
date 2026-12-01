@@ -270,15 +270,17 @@ impl RootView {
                     })))
                 .when(self.composer_menu == Some(ComposerMenu::Actions), |trigger| {
                     let actions = [
-                        (ready, "composer.sendAndNew", "送って新規スレッド", Icon::Send),
+                        (ready, "composer.sendAndNew", "送って新規スレッド", Icon::Send, false),
                         (ready || self.list.selected_session().is_some(),
-                            "composer.commitMessage", "コミットメッセージ候補", Icon::GitBranch),
-                        (true, "thread.addToChat", "入力欄に参照を追加", Icon::MessageSquare),
-                        (true, "side.sendDraft", "サイドセッションで送る", Icon::MessageCircle),
+                            "composer.commitMessage", "コミットメッセージ候補", Icon::GitBranch, false),
+                        (true, "thread.addToChat", "入力欄に参照を追加", Icon::MessageSquare, false),
+                        (true, "side.sendDraft", "サイドセッションで送る", Icon::MessageCircle, false),
                         (self.steer_allowed(), "composer.toggleSteer",
                             if self.fill.prefs.prefer_steer { "キューに戻す" } else { "割り込み送信にする" },
-                            Icon::ListOrdered),
-                        (hisyocode_core::voice_input::command().is_some(), "voice.start", "音声入力を開始", Icon::MessageSquare),
+                            Icon::ListOrdered, false),
+                        (self.claude_auto_compact_available(), "composer.toggleAutoCompact",
+                            "Claude の自動圧縮", Icon::Minimize2, self.fill.prefs.claude_auto_compact),
+                        (hisyocode_core::voice_input::command().is_some(), "voice.start", "音声入力を開始", Icon::MessageSquare, false),
                     ];
                     trigger.child(self.composer_popover(
                         Corner::BottomLeft,
@@ -288,8 +290,8 @@ impl RootView {
                             .p(SP_1)
                             .overflow_y_scroll()
                             .children(actions.into_iter().filter(|(show, ..)| *show)
-                                .map(|(_, command, label, glyph)| {
-                                    crate::ui::menu_row(command, Some(glyph), label, false, true, theme)
+                                .map(|(_, command, label, glyph, checked)| {
+                                    crate::ui::menu_row(command, Some(glyph), label, checked, true, theme)
                                         .flex_shrink_0()
                                         .debug_selector(move || command.to_owned())
                                         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {

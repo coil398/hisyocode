@@ -164,6 +164,9 @@ pub struct TurnOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ultracode: Option<bool>,
     pub permission_mode: Option<PermissionMode>,
+    /// CLI の自動圧縮。`Some(false)` で止める。対応しないプロバイダーは無視する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<bool>,
     #[serde(skip)]
     pub send_id: Option<String>,
 }
@@ -319,6 +322,9 @@ pub struct InputQuestion {
     pub is_secret: bool,
     #[serde(default)]
     pub is_other: bool,
+    /// 複数の選択肢を選べる質問。
+    #[serde(default)]
+    pub multi_select: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
