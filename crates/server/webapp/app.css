@@ -96,7 +96,7 @@ input, textarea, select {
 :is(input, textarea, select):focus { border-color: var(--ring); outline: none; }
 ::placeholder { color: var(--fg-muted); opacity: 1; }
 
-.project-section { margin-inline-start: 16px; }
+.project-section { margin-inline-start: 6px; }
 .project-heading { display: flex; align-items: center; position: relative; color: var(--fg-secondary); }
 .project-heading :is(h2, h3) { flex: 1; min-width: 0; font-size: var(--text-xs); font-weight: 500; }
 .project-heading[data-count] .project-toggle { padding-inline-end: 38px; }
@@ -111,8 +111,9 @@ input, textarea, select {
   display: flex;
   align-items: center;
   width: 100%;
-  gap: 6px;
-  padding-inline: 6px;
+  min-height: var(--control-h);
+  gap: 4px;
+  padding-inline: 4px;
   text-align: start;
   font: inherit;
 }
@@ -131,9 +132,9 @@ input, textarea, select {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  min-height: var(--row-min-h);
-  margin-inline-start: calc(16px + var(--depth, 0) * 16px);
-  padding: 3px 12px;
+  min-height: 40px;
+  margin-inline-start: calc(6px + var(--depth, 0) * 8px);
+  padding: 2px 6px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   color: var(--fg-primary);
@@ -144,8 +145,9 @@ input, textarea, select {
 .thread-title, .thread-subtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-title { font-weight: 500; }
 .unread .thread-title { font-weight: 700; }
-.thread-meta { font-size: var(--text-micro); color: var(--fg-secondary); }
-.thread-meta .icon, .model-control .icon { width: 14px; height: 14px; }
+.thread-meta { font-size: calc(10px * var(--text-scale)); color: var(--fg-secondary); }
+.thread-meta .icon { width: 12px; height: 12px; }
+.model-control .icon { width: 14px; height: 14px; }
 .thread-subtitle { flex: 1; }
 .elapsed { font-variant-numeric: tabular-nums; }
 .status-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 28%; }
@@ -159,7 +161,8 @@ input, textarea, select {
   white-space: nowrap;
   --state-dot: var(--idle);
 }
-.thread-meta .state { min-width: 54px; justify-content: flex-end; }
+.thread-meta .state { gap: 4px; font-size: inherit; }
+.thread-meta .state::before { width: 4px; height: 4px; }
 .state::before, .unread-badge, .approval-title::before, .connection::before {
   content: "";
   display: inline-block;
