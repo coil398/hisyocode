@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,8 @@ const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 static WRITE: Mutex<()> = Mutex::new(());
 static LAST_SWEEP: Mutex<Option<Instant>> = Mutex::new(None);
-static WRITER: OnceLock<Option<mpsc::Sender<LogWrite>>> = OnceLock::new();
+static WRITER: OnceLock<Option<mpsc::SyncSender<LogWrite>>> = OnceLock::new();
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
 
 enum LogWrite {
     Entry { at: u128, kind: String, fields: Vec<(String, String)> },
@@ -28,9 +30,13 @@ enum LogWrite {
 /// continue to write immediately so they can exit without a separate flush.
 pub fn start_background_writer() {
     WRITER.get_or_init(|| {
-        let (sender, writes) = mpsc::channel();
+        let (sender, writes) = mpsc::sync_channel(1024);
         std::thread::Builder::new().name("dlog-writer".into()).spawn(move || {
             while let Ok(write) = writes.recv() {
+                let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                if dropped != 0 {
+                    write_entry(now_ms(), "dlog.queue_full", [("dropped", dropped.to_string().as_str())]);
+                }
                 match write {
                     LogWrite::Entry { at, kind, fields } => {
                         write_entry(at, &kind, fields.iter().map(|(key, value)| (key.as_str(), value.as_str())));
@@ -122,9 +128,11 @@ pub fn kv(kind: &str, fields: &[(&str, &str)]) {
     let at = now_ms();
     if let Some(writer) = WRITER.get().and_then(Option::as_ref) {
         let fields = fields.iter().map(|&(key, value)| {
-            (key.into(), if skip_key(key) { "…".into() } else { value.into() })
+            (key.into(), if skip_key(key) { "…".into() } else { clip(value, 400) })
         }).collect();
-        let _ = writer.send(LogWrite::Entry { at, kind: kind.into(), fields });
+        if matches!(writer.try_send(LogWrite::Entry { at, kind: kind.into(), fields }), Err(mpsc::TrySendError::Full(_))) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
     } else {
         write_entry(at, kind, fields.iter().copied());
     }
